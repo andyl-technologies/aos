@@ -1616,6 +1616,58 @@ theorem selectAllFromTiers_mem {req : List ScopedLabel} {recalls : RecallSet}
           exact ⟨hMem, hNotRec, t, List.mem_cons_of_mem _ ht, hSat⟩
         · cases hv
 
+/-- **Multi-Variant Recall Barrier (`selectAllFromTiers_respects_recall_barrier`):**
+When every matching variant in `tier` is recalled (`nonRecalled = []` and
+`matching.any (isRecalled recalls) = true`) and `tier.allowFallbackOnRecall = false`,
+`selectAllFromTiers` returns `[]` and NEVER falls back to `rest`. -/
+theorem selectAllFromTiers_respects_recall_barrier {req : List ScopedLabel} {recalls : RecallSet}
+    {keyVariants : List Variant} {tier : Tier} {rest : List Tier}
+    (hNoLive : (keyVariants.filter (Variant.satisfiesTier req tier)).filter
+      (fun v => !isRecalled recalls v) = [])
+    (hRecalled : (keyVariants.filter (Variant.satisfiesTier req tier)).any
+      (isRecalled recalls) = true)
+    (hNoFallback : tier.allowFallbackOnRecall = false) :
+    selectAllFromTiers req recalls keyVariants (tier :: rest) = [] := by
+  simp [selectAllFromTiers, hNoLive, hRecalled, hNoFallback]
+
+/-- **Multi-Variant Miss Barrier (`selectAllFromTiers_respects_miss_barrier`):**
+When no variant in `keyVariants` satisfies `tier` and `tier.allowFallbackOnMiss = false`,
+`selectAllFromTiers` returns `[]` and NEVER falls back to `rest`. -/
+theorem selectAllFromTiers_respects_miss_barrier {req : List ScopedLabel} {recalls : RecallSet}
+    {keyVariants : List Variant} {tier : Tier} {rest : List Tier}
+    (hEmpty : keyVariants.filter (Variant.satisfiesTier req tier) = [])
+    (hNoFallback : tier.allowFallbackOnMiss = false) :
+    selectAllFromTiers req recalls keyVariants (tier :: rest) = [] := by
+  simp [selectAllFromTiers, hEmpty, hNoFallback]
+
+/-- **Multi-Variant Tombstone Barrier (`selectAllFromTiers_tombstone_blocks_fallback`):**
+When a non-recalled `.tombstone` variant `tomb` satisfies `tier`,
+`selectAllFromTiers` returns ONLY `tier`'s non-recalled variants (including
+`tomb`) and NEVER falls back to `rest` — even when `allowFallbackOnMiss = true`
+and `allowFallbackOnRecall = true`! -/
+theorem selectAllFromTiers_tombstone_blocks_fallback {req : List ScopedLabel} {recalls : RecallSet}
+    {keyVariants : List Variant} {tier : Tier} {rest : List Tier} {tomb : Variant}
+    (hMem : tomb ∈ keyVariants) (hSat : tomb.satisfiesTier req tier = true)
+    (hNotRec : isRecalled recalls tomb = false) (_hTomb : tomb.kind = .tombstone) :
+    selectAllFromTiers req recalls keyVariants (tier :: rest) =
+      (keyVariants.filter (Variant.satisfiesTier req tier)).filter
+        (fun v => !isRecalled recalls v) ∧
+    tomb ∈ selectAllFromTiers req recalls keyVariants (tier :: rest) := by
+  have hIn : tomb ∈ (keyVariants.filter (Variant.satisfiesTier req tier)).filter
+      (fun v => !isRecalled recalls v) :=
+    List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hMem, hSat⟩, by simp [hNotRec]⟩
+  have hNonEmpty : (!((keyVariants.filter (Variant.satisfiesTier req tier)).filter
+      (fun v => !isRecalled recalls v)).isEmpty) = true := by
+    cases hL : (keyVariants.filter (Variant.satisfiesTier req tier)).filter
+        (fun v => !isRecalled recalls v) with
+    | nil => rw [hL] at hIn; cases hIn
+    | cons _ _ => rfl
+  have hEq : selectAllFromTiers req recalls keyVariants (tier :: rest) =
+      (keyVariants.filter (Variant.satisfiesTier req tier)).filter
+        (fun v => !isRecalled recalls v) := by
+    simp only [selectAllFromTiers, hNonEmpty, ite_true]
+  exact ⟨hEq, hEq ▸ hIn⟩
+
 /-- **Multi-Variant Soundness (`authorizedSelectAll_sound`):**
 Whenever `authorizedSelectAll` returns `some vs`, token validation,
 `catalogKeyAuthorized`, `selectorAdmittedByToken`, `freshnessPolicyAllowed`,

@@ -264,6 +264,11 @@ def keyFromJson (j : Json) : Except String Keys.Key := do
   | "wal_tombstone" =>
     let writer := (← j.getObjValAs? String "writer").toUTF8.toList
     return .walTombstone (← domain) writer (← id) (← nonce)
+  | "meta_tombstone" => return .metaTombstone (← domain) (← id)
+  | "wal_quarantine" =>
+    let writer := (← j.getObjValAs? String "writer").toUTF8.toList
+    let seq ← j.getObjValAs? Nat "seq"
+    return .walQuarantine (← domain) writer seq
   | other => throw s!"unknown key type: {other}"
 
 def keyToJson : Keys.Key → Json
@@ -282,6 +287,11 @@ def keyToJson : Keys.Key → Json
   | .walTombstone d writer id nonce =>
     Json.mkObj [("type", "wal_tombstone"), ("domain", domainToJson d), ("writer", ascii writer),
       ("id", digestToJson id), ("nonce", hex nonce)]
+  | .metaTombstone d id =>
+    Json.mkObj [("type", "meta_tombstone"), ("domain", domainToJson d), ("id", digestToJson id)]
+  | .walQuarantine d writer seq =>
+    Json.mkObj [("type", "wal_quarantine"), ("domain", domainToJson d), ("writer", ascii writer),
+      ("seq", seq)]
 
 def classToJson : Option Store.KeyClass → Json
   | some .immutable => "immutable"
@@ -294,12 +304,14 @@ def prefixFromJson (j : Json) : Except String (Bytes × Bool) :=
   match j with
   | .str "trash" => pure (Keys.trashPrefix, false)
   | .str "wal_trash" => pure (Keys.walTrashPrefix, false)
+  | .str "meta_trash" => pure (Keys.metaTrashPrefix, false)
+  | .str "wal_quarantine" => pure (Keys.walQuarantinePrefix, false)
   | _ =>
     match j.getObjVal? "domain", j.getObjVal? "packs" with
     | .ok d, _ => return (Keys.domainPrefix (← domainFromJson d), false)
     | _, .ok d => return (Keys.packsPrefix (← domainFromJson d), false)
     | _, _ =>
-      throw "a prefix is \"trash\", \"wal_trash\", {\"domain\": D}, or {\"packs\": D}"
+      throw "a prefix is \"trash\", \"wal_trash\", \"meta_trash\", \"wal_quarantine\", {\"domain\": D}, or {\"packs\": D}"
 
 /-- `keys`: renders a key, parses a key's text, or lists by prefix.
 
@@ -430,11 +442,20 @@ def records (j : Json) : Except String Json := do
       match key? with
       | some (.walTombstone domain writer id nonce) => some (domain, writer, id, nonce)
       | _ => none
+    let metaTombstones := rawItems.filterMap fun (_, key?, _, _) =>
+      match key? with
+      | some (.metaTombstone domain id) => some (domain, id)
+      | _ => none
+    let walQuarantines := rawItems.filterMap fun (_, key?, _, _) =>
+      match key? with
+      | some (.walQuarantine domain writer seq) => some (domain, writer, seq)
+      | _ => none
     let compactLeaseDomains := rawItems.filterMap fun (_, _, ck?, _) =>
       match ck? with
       | some (.compactLease domain) => some domain
       | _ => none
     let requests := Records.restoreRaw fresh current.tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines
     let after := Records.runRaw rawBucket requests
     let requestJson : Store.Request Bytes Bytes → Json
       | .swap key tag value =>
@@ -469,6 +490,14 @@ def records (j : Json) : Except String Json := do
     | "tombstone" =>
       return written Records.tombstoneLayout
         ⟨← described.getObjValAs? Nat "epoch", ← described.getObjValAs? Nat "written"⟩
+    | "meta_tombstone" =>
+      return written Records.metaTombstoneLayout
+        ⟨← described.getObjValAs? Nat "epoch", ← described.getObjValAs? Nat "written",
+          utf8 (← described.getObjValAs? String "targetKey")⟩
+    | "wal_quarantine" =>
+      return written Records.walQuarantineLayout
+        ⟨← described.getObjValAs? Nat "epoch", ← described.getObjValAs? Nat "quarantinedAt",
+          utf8 (← described.getObjValAs? String "reason")⟩
     | other => throw s!"unknown record type: {other}"
   if let some described := optional j "collector" then
     let store : Records.StoreRecord := { uuid := ← unhex (← described.getObjValAs? String "store") }
@@ -501,6 +530,13 @@ def records (j : Json) : Except String Json := do
   | "tombstone" =>
     return read (fun r => Json.mkObj [("type", "tombstone"), ("epoch", r.epoch),
       ("written", r.written)]) (Records.decodeTombstone bytes)
+  | "meta_tombstone" =>
+    return read (fun r => Json.mkObj [("type", "meta_tombstone"), ("epoch", r.epoch),
+      ("written", r.written), ("targetKey", ascii r.targetKey)]) (Records.decodeMetaTombstone bytes)
+  | "wal_quarantine" =>
+    return read (fun r => Json.mkObj [("type", "wal_quarantine"), ("epoch", r.epoch),
+      ("quarantinedAt", r.quarantinedAt), ("reason", nameToJson r.reason)])
+      (Records.decodeWalQuarantine bytes)
   | other => throw s!"unknown record type: {other}"
 
 /-- The `terrane-model` commands of this area: name and JSON function. -/

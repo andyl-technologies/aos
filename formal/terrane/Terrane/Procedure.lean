@@ -1282,40 +1282,54 @@ theorem Effect.walKeys_immutable (domain : Domains.Domain) (writer : Bytes)
 /-- The requests of `terrane restore` on `Format.Keys.Key`. -/
 def restore (fresh : Format.Records.StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
     List (Store.Request Format.Keys.Key Bytes) :=
-  Format.Records.restore fresh tag tombstones walTombstones
+  Format.Records.restore fresh tag tombstones walTombstones metaTombstones walQuarantines
 
 /-- A restore on `Format.Keys.Key` addresses no key of any domain. -/
 theorem restore_keys (fresh : Format.Records.StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
-    ∀ request ∈ restore fresh tag tombstones walTombstones, request.key.domain? = none := by
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
+    ∀ request ∈ restore fresh tag tombstones walTombstones metaTombstones walQuarantines,
+      request.key.domain? = none := by
   intro request mem
   simp only [restore, Format.Records.restore, Format.Records.tombstoneKeys,
-    Format.Records.walTombstoneKeys, List.mem_cons, List.mem_map, List.mem_append] at mem
-  rcases mem with rfl | ⟨key, rfl | ⟨entry, _, rfl⟩ | ⟨entry, _, rfl⟩, rfl⟩ <;> rfl
+    Format.Records.walTombstoneKeys, Format.Records.metaTombstoneKeys,
+    Format.Records.walQuarantineKeys, List.mem_cons, List.mem_map, List.mem_append] at mem
+  rcases mem with rfl | ⟨key, rfl | (((⟨entry, _, rfl⟩ | ⟨entry, _, rfl⟩) | ⟨entry, _, rfl⟩) | ⟨entry, _, rfl⟩), rfl⟩ <;> rfl
 
 /-- Complete raw byte-keyed `terrane restore` sequence including per-domain
-catalog compaction lease cleanup (`<domain>/leases/compact`). -/
+catalog compaction lease cleanup (`<domain>/leases/compact`), metadata
+tombstone cleanup (`gc/trash-meta/`), and WAL quarantine cleanup
+(`gc/quarantine-wal/`). -/
 def restoreWithCatalog (fresh : Format.Records.StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
-    (compactLeaseDomains : List Domains.Domain := []) :
+    (compactLeaseDomains : List Domains.Domain := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
     List (Store.Request Bytes Bytes) :=
   Format.Records.restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+    metaTombstones walQuarantines
 
 theorem restoreWithCatalog_keys (fresh : Format.Records.StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
-    (compactLeaseDomains : List Domains.Domain) :
-    ∀ request ∈ restoreWithCatalog fresh tag tombstones walTombstones compactLeaseDomains,
+    (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
+    ∀ request ∈ restoreWithCatalog fresh tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines,
       (∃ k : Format.Keys.Key, k.domain? = none ∧ request.key = Format.Keys.render k) ∨
       (∃ d ∈ compactLeaseDomains, request = .delete (Format.Keys.compactLeaseKey d)) := by
   intro request mem
   simp only [restoreWithCatalog, Format.Records.restoreRaw, List.mem_append, List.mem_map] at mem
   rcases mem with ⟨req, hReq, rfl⟩ | ⟨d, hd, rfl⟩
-  · refine .inl ⟨req.key, restore_keys fresh tag tombstones walTombstones req hReq, ?_⟩
+  · refine .inl ⟨req.key, restore_keys fresh tag tombstones walTombstones metaTombstones walQuarantines req hReq, ?_⟩
     cases req <;> rfl
   · exact .inr ⟨d, hd, rfl⟩
 
@@ -1343,110 +1357,249 @@ section Cycle
 
 variable {ι : Type}
 
-/-- One unified collector cycle (`Terrane.Collect.Catalog`): mark, tombstone
-candidate packs, wait `tm.grace`, mark again, then settle packs (delete doomed
-packs, restore live packs) and reclaim drained WAL segments (`deleteWal`) and
-expired superseded manifests (`deleteManifest`). -/
+/-- One complete unified collector cycle (`Terrane.Collect.Catalog`):
+1. **Early phase (mark + stage):** mark (`first`), tombstone candidate packs
+   (`tombstonePack`), tombstone unreferenced metadata artifacts (`tombstoneMeta`),
+   and quarantine stuck/corrupt/gapped WAL segments (`quarantineWal`). No
+   deletion happens before the grace wait.
+2. **Wait + re-mark:** `.tick tm.grace`, then `.mark epoch second`.
+3. **Late phase (settle + reclaim):** settle candidate packs (`deletePack` /
+   `restorePack`), settle candidate metadata artifacts (`deleteMeta` /
+   `restoreMeta`), delete drained WAL segments (`deleteWal`), delete doomed
+   quarantined WAL segments (`deleteQuarantinedWal`), delete expired superseded
+   manifests (`deleteManifest`), prune drained token recalls (`pruneRecall`),
+   and delete stale probe objects (`deleteProbe`). -/
 def cycle (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
     (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
     (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool)
     (drainedWals : List (Domains.Domain × Bytes × Nat) := [])
-    (expiredManifests : List (Domains.Domain × Nat × Nat) := []) :
+    (expiredManifests : List (Domains.Domain × Nat × Nat) := [])
+    (metaCandidates : List Bytes := [])
+    (metaDoomed : Bytes → Bool := fun _ => false)
+    (stuckWals : List (Domains.Domain × Bytes × Nat) := [])
+    (quarantinedDoomed : Domains.Domain × Bytes × Nat → Bool := fun _ => false)
+    (pruneRecallDomains : List (Option Domains.Domain) := [])
+    (staleProbes : List Bytes := []) :
     List (Collect.Catalog.CatalogEvent ι α) :=
-  [.mark epoch first] ++ candidates.map (.tombstonePack epoch) ++
+  [.mark epoch first] ++
+    candidates.map (.tombstonePack epoch) ++
+    metaCandidates.map (.tombstoneMeta epoch) ++
+    (stuckWals.map fun row => .quarantineWal epoch row.1 row.2.1 row.2.2) ++
     [.tick tm.grace, .mark epoch second] ++
     (candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack) ++
+    (metaCandidates.map fun key => if metaDoomed key then .deleteMeta epoch key else .restoreMeta epoch key) ++
     (drainedWals.map fun row => .deleteWal epoch row.1 row.2.1 row.2.2) ++
-    (expiredManifests.map fun row => .deleteManifest epoch row.1 row.2.1 row.2.2)
+    ((stuckWals.filter quarantinedDoomed).map fun row => .deleteQuarantinedWal epoch row.1 row.2.1 row.2.2) ++
+    (expiredManifests.map fun row => .deleteManifest epoch row.1 row.2.1 row.2.2) ++
+    (pruneRecallDomains.map (.pruneRecall epoch)) ++
+    (staleProbes.map (.deleteProbe epoch))
 
 omit [DecidableEq α] in
-/-- The cycle deletes NOTHING (no pack, no WAL segment, and no manifest) before
-the `tm.grace` wait and second mark; afterwards, every deleted pack was
-tombstoned before the wait and found doomed, every deleted WAL is in
-`drainedWals`, and every deleted manifest is in `expiredManifests`. -/
+/-- The cycle deletes NOTHING (no pack, no metadata artifact, no WAL segment,
+no quarantined WAL, no manifest, no recall pruning, and no probe) before the
+`tm.grace` wait and second mark; afterwards, every deleted pack was tombstoned
+before the wait and found doomed, every deleted metadata artifact was tombstoned
+before the wait and found doomed, every deleted quarantined WAL was quarantined
+before the wait and found doomed, and every `deleteWal`, `deleteManifest`,
+`pruneRecall`, and `deleteProbe` comes from its corresponding list. -/
 theorem cycle_order (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
     (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
     (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool)
     (drainedWals : List (Domains.Domain × Bytes × Nat) := [])
-    (expiredManifests : List (Domains.Domain × Nat × Nat) := []) :
-    ∃ early late, cycle tm epoch first candidates second doomed drainedWals expiredManifests =
+    (expiredManifests : List (Domains.Domain × Nat × Nat) := [])
+    (metaCandidates : List Bytes := [])
+    (metaDoomed : Bytes → Bool := fun _ => false)
+    (stuckWals : List (Domains.Domain × Bytes × Nat) := [])
+    (quarantinedDoomed : Domains.Domain × Bytes × Nat → Bool := fun _ => false)
+    (pruneRecallDomains : List (Option Domains.Domain) := [])
+    (staleProbes : List Bytes := []) :
+    ∃ early late,
+      cycle tm epoch first candidates second doomed drainedWals expiredManifests
+          metaCandidates metaDoomed stuckWals quarantinedDoomed pruneRecallDomains staleProbes =
         early ++ .tick tm.grace :: .mark epoch second :: late ∧
       (∀ e pack, .deletePack e pack ∉ early) ∧
+      (∀ e key, .deleteMeta e key ∉ early) ∧
       (∀ e d w seq, .deleteWal e d w seq ∉ early) ∧
+      (∀ e d w seq, .deleteQuarantinedWal e d w seq ∉ early) ∧
       (∀ e d ce seq, .deleteManifest e d ce seq ∉ early) ∧
+      (∀ e dom?, .pruneRecall e dom? ∉ early) ∧
+      (∀ e key, .deleteProbe e key ∉ early) ∧
       (∀ e pack, .deletePack e pack ∈ late →
         e = epoch ∧ doomed pack = true ∧ .tombstonePack epoch pack ∈ early) ∧
+      (∀ e key, .deleteMeta e key ∈ late →
+        e = epoch ∧ metaDoomed key = true ∧ .tombstoneMeta epoch key ∈ early) ∧
       (∀ e d w seq, .deleteWal e d w seq ∈ late →
         e = epoch ∧ (d, w, seq) ∈ drainedWals) ∧
+      (∀ e d w seq, .deleteQuarantinedWal e d w seq ∈ late →
+        e = epoch ∧ quarantinedDoomed (d, w, seq) = true ∧
+          .quarantineWal epoch d w seq ∈ early) ∧
       (∀ e d ce seq, .deleteManifest e d ce seq ∈ late →
-        e = epoch ∧ (d, ce, seq) ∈ expiredManifests) := by
-  refine ⟨[.mark epoch first] ++ candidates.map (.tombstonePack epoch),
+        e = epoch ∧ (d, ce, seq) ∈ expiredManifests) ∧
+      (∀ e dom?, .pruneRecall e dom? ∈ late →
+        e = epoch ∧ dom? ∈ pruneRecallDomains) ∧
+      (∀ e key, .deleteProbe e key ∈ late →
+        e = epoch ∧ key ∈ staleProbes) := by
+  refine ⟨[.mark epoch first] ++ candidates.map (.tombstonePack epoch) ++
+      metaCandidates.map (.tombstoneMeta epoch) ++
+      (stuckWals.map fun row => .quarantineWal epoch row.1 row.2.1 row.2.2),
     (candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack) ++
+      (metaCandidates.map fun key => if metaDoomed key then .deleteMeta epoch key else .restoreMeta epoch key) ++
       (drainedWals.map fun row => .deleteWal epoch row.1 row.2.1 row.2.2) ++
-      (expiredManifests.map fun row => .deleteManifest epoch row.1 row.2.1 row.2.2),
-    by simp [cycle, List.append_assoc], ?_, ?_, ?_, ?_, ?_, ?_⟩
+      ((stuckWals.filter quarantinedDoomed).map fun row => .deleteQuarantinedWal epoch row.1 row.2.1 row.2.2) ++
+      (expiredManifests.map fun row => .deleteManifest epoch row.1 row.2.1 row.2.2) ++
+      (pruneRecallDomains.map (.pruneRecall epoch)) ++
+      (staleProbes.map (.deleteProbe epoch)),
+    by simp [cycle, List.append_assoc], ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro e pack mem; simp at mem
+  · intro e key mem; simp at mem
+  · intro e d w seq mem; simp at mem
   · intro e d w seq mem; simp at mem
   · intro e d ce seq mem; simp at mem
+  · intro e dom? mem; simp at mem
+  · intro e key mem; simp at mem
   · intro e pack mem
     simp only [List.mem_append, List.mem_map] at mem
-    rcases mem with (⟨candidate, inCandidates, same⟩ | ⟨_, _, hW⟩) | ⟨_, _, hM⟩
+    rcases mem with (((((⟨candidate, inCandidates, same⟩ | ⟨_, _, hMeta⟩) | ⟨_, _, hW⟩) | ⟨_, _, hQ⟩) | ⟨_, _, hM⟩) | ⟨_, _, hR⟩) | ⟨_, _, hP⟩
     · split at same
-      · next isDoomed =>
-        cases same
-        exact ⟨rfl, isDoomed, by simp [inCandidates]⟩
+      · next isDoomed => cases same; exact ⟨rfl, isDoomed, by simp [inCandidates]⟩
       · cases same
+    · split at hMeta <;> cases hMeta
     · cases hW
+    · cases hQ
     · cases hM
+    · cases hR
+    · cases hP
+  · intro e key mem
+    simp only [List.mem_append, List.mem_map] at mem
+    rcases mem with (((((⟨_, _, same⟩ | ⟨mk, inMeta, hMeta⟩) | ⟨_, _, hW⟩) | ⟨_, _, hQ⟩) | ⟨_, _, hM⟩) | ⟨_, _, hR⟩) | ⟨_, _, hP⟩
+    · split at same <;> cases same
+    · split at hMeta
+      · next isDoomed => cases hMeta; exact ⟨rfl, isDoomed, by simp [inMeta]⟩
+      · cases hMeta
+    · cases hW
+    · cases hQ
+    · cases hM
+    · cases hR
+    · cases hP
   · intro e d w seq mem
     simp only [List.mem_append, List.mem_map] at mem
-    rcases mem with (⟨_, _, same⟩ | ⟨row, hRow, hW⟩) | ⟨_, _, hM⟩
+    rcases mem with (((((⟨_, _, same⟩ | ⟨_, _, hMeta⟩) | ⟨row, hRow, hW⟩) | ⟨_, _, hQ⟩) | ⟨_, _, hM⟩) | ⟨_, _, hR⟩) | ⟨_, _, hP⟩
     · split at same <;> cases same
+    · split at hMeta <;> cases hMeta
     · cases hW; exact ⟨rfl, hRow⟩
+    · cases hQ
     · cases hM
+    · cases hR
+    · cases hP
+  · intro e d w seq mem
+    simp only [List.mem_append, List.mem_map, List.mem_filter] at mem
+    rcases mem with (((((⟨_, _, same⟩ | ⟨_, _, hMeta⟩) | ⟨_, _, hW⟩) | ⟨row, ⟨hStuck, hDoom⟩, hQ⟩) | ⟨_, _, hM⟩) | ⟨_, _, hR⟩) | ⟨_, _, hP⟩
+    · split at same <;> cases same
+    · split at hMeta <;> cases hMeta
+    · cases hW
+    · cases hQ
+      refine ⟨rfl, hDoom, ?_⟩
+      simp only [List.mem_append, List.mem_map]
+      exact .inr ⟨row, hStuck, rfl⟩
+    · cases hM
+    · cases hR
+    · cases hP
   · intro e d ce seq mem
     simp only [List.mem_append, List.mem_map] at mem
-    rcases mem with (⟨_, _, same⟩ | ⟨_, _, hW⟩) | ⟨row, hRow, hM⟩
+    rcases mem with (((((⟨_, _, same⟩ | ⟨_, _, hMeta⟩) | ⟨_, _, hW⟩) | ⟨_, _, hQ⟩) | ⟨row, hRow, hM⟩) | ⟨_, _, hR⟩) | ⟨_, _, hP⟩
     · split at same <;> cases same
+    · split at hMeta <;> cases hMeta
     · cases hW
+    · cases hQ
     · cases hM; exact ⟨rfl, hRow⟩
+    · cases hR
+    · cases hP
+  · intro e dom? mem
+    simp only [List.mem_append, List.mem_map] at mem
+    rcases mem with (((((⟨_, _, same⟩ | ⟨_, _, hMeta⟩) | ⟨_, _, hW⟩) | ⟨_, _, hQ⟩) | ⟨_, _, hM⟩) | ⟨d?, hD, hR⟩) | ⟨_, _, hP⟩
+    · split at same <;> cases same
+    · split at hMeta <;> cases hMeta
+    · cases hW
+    · cases hQ
+    · cases hM
+    · cases hR; exact ⟨rfl, hD⟩
+    · cases hP
+  · intro e key mem
+    simp only [List.mem_append, List.mem_map] at mem
+    rcases mem with (((((⟨_, _, same⟩ | ⟨_, _, hMeta⟩) | ⟨_, _, hW⟩) | ⟨_, _, hQ⟩) | ⟨_, _, hM⟩) | ⟨_, _, hR⟩) | ⟨k, hK, hP⟩
+    · split at same <;> cases same
+    · split at hMeta <;> cases hMeta
+    · cases hW
+    · cases hQ
+    · cases hM
+    · cases hR
+    · cases hP; exact ⟨rfl, hK⟩
 
 omit [DecidableEq α] in
-/-- Every pack the cycle tombstones is settled in the second half (deleted if
-doomed, restored otherwise), and every drained WAL and expired manifest is
-deleted in the second half. -/
+/-- Every pack and metadata artifact the cycle tombstones is settled in the
+second half (deleted if doomed, restored otherwise), every doomed quarantined
+WAL is deleted in the second half, and every drained WAL, expired manifest,
+recall-pruning domain, and stale probe is cleaned up in the second half. -/
 theorem cycle_settles (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
     (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
     (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool)
     (drainedWals : List (Domains.Domain × Bytes × Nat) := [])
-    (expiredManifests : List (Domains.Domain × Nat × Nat) := []) :
+    (expiredManifests : List (Domains.Domain × Nat × Nat) := [])
+    (metaCandidates : List Bytes := [])
+    (metaDoomed : Bytes → Bool := fun _ => false)
+    (stuckWals : List (Domains.Domain × Bytes × Nat) := [])
+    (quarantinedDoomed : Domains.Domain × Bytes × Nat → Bool := fun _ => false)
+    (pruneRecallDomains : List (Option Domains.Domain) := [])
+    (staleProbes : List Bytes := []) :
+    let evs := cycle tm epoch first candidates second doomed drainedWals expiredManifests
+      metaCandidates metaDoomed stuckWals quarantinedDoomed pruneRecallDomains staleProbes
     (∀ pack ∈ candidates,
-      (doomed pack = true ∧
-        .deletePack epoch pack ∈
-          cycle tm epoch first candidates second doomed drainedWals expiredManifests) ∨
-      (doomed pack = false ∧
-        .restorePack epoch pack ∈
-          cycle tm epoch first candidates second doomed drainedWals expiredManifests)) ∧
-    (∀ row ∈ drainedWals,
-      .deleteWal epoch row.1 row.2.1 row.2.2 ∈
-        cycle tm epoch first candidates second doomed drainedWals expiredManifests) ∧
-    (∀ row ∈ expiredManifests,
-      .deleteManifest epoch row.1 row.2.1 row.2.2 ∈
-        cycle tm epoch first candidates second doomed drainedWals expiredManifests) := by
-  refine ⟨fun pack inCandidates => ?_, fun row hRow => ?_, fun row hRow => ?_⟩
+      (doomed pack = true ∧ .deletePack epoch pack ∈ evs) ∨
+      (doomed pack = false ∧ .restorePack epoch pack ∈ evs)) ∧
+    (∀ key ∈ metaCandidates,
+      (metaDoomed key = true ∧ .deleteMeta epoch key ∈ evs) ∨
+      (metaDoomed key = false ∧ .restoreMeta epoch key ∈ evs)) ∧
+    (∀ row ∈ drainedWals, .deleteWal epoch row.1 row.2.1 row.2.2 ∈ evs) ∧
+    (∀ row ∈ stuckWals, quarantinedDoomed row = true →
+      .deleteQuarantinedWal epoch row.1 row.2.1 row.2.2 ∈ evs) ∧
+    (∀ row ∈ expiredManifests, .deleteManifest epoch row.1 row.2.1 row.2.2 ∈ evs) ∧
+    (∀ dom? ∈ pruneRecallDomains, .pruneRecall epoch dom? ∈ evs) ∧
+    (∀ key ∈ staleProbes, .deleteProbe epoch key ∈ evs) := by
+  refine ⟨fun pack inCandidates => ?_, fun key inMeta => ?_, fun row hRow => ?_,
+    fun row hStuck hDoom => ?_, fun row hRow => ?_, fun dom? hDom => ?_, fun key hKey => ?_⟩
   · cases isDoomed : doomed pack with
     | true =>
       refine .inl ⟨rfl, ?_⟩
       simp only [cycle, List.mem_append]
-      exact .inl (.inl (.inr (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)))
+      exact .inl (.inl (.inl (.inl (.inl (.inl (.inr
+        (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)))))))
     | false =>
       refine .inr ⟨rfl, ?_⟩
       simp only [cycle, List.mem_append]
-      exact .inl (.inl (.inr (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)))
+      exact .inl (.inl (.inl (.inl (.inl (.inl (.inr
+        (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)))))))
+  · cases isDoomed : metaDoomed key with
+    | true =>
+      refine .inl ⟨rfl, ?_⟩
+      simp only [cycle, List.mem_append]
+      exact .inl (.inl (.inl (.inl (.inl (.inr
+        (List.mem_map.mpr ⟨key, inMeta, by simp [isDoomed]⟩))))))
+    | false =>
+      refine .inr ⟨rfl, ?_⟩
+      simp only [cycle, List.mem_append]
+      exact .inl (.inl (.inl (.inl (.inl (.inr
+        (List.mem_map.mpr ⟨key, inMeta, by simp [isDoomed]⟩))))))
   · simp only [cycle, List.mem_append]
-    exact .inl (.inr (List.mem_map.mpr ⟨row, hRow, rfl⟩))
+    exact .inl (.inl (.inl (.inl (.inr (List.mem_map.mpr ⟨row, hRow, rfl⟩)))))
   · simp only [cycle, List.mem_append]
-    exact .inr (List.mem_map.mpr ⟨row, hRow, rfl⟩)
+    exact .inl (.inl (.inl (.inr
+      (List.mem_map.mpr ⟨row, List.mem_filter.mpr ⟨hStuck, hDoom⟩, rfl⟩))))
+  · simp only [cycle, List.mem_append]
+    exact .inl (.inl (.inr (List.mem_map.mpr ⟨row, hRow, rfl⟩)))
+  · simp only [cycle, List.mem_append]
+    exact .inl (.inr (List.mem_map.mpr ⟨dom?, hDom, rfl⟩))
+  · simp only [cycle, List.mem_append]
+    exact .inr (List.mem_map.mpr ⟨key, hKey, rfl⟩)
 
 end Cycle
 

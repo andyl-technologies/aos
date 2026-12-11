@@ -40,7 +40,12 @@ inboxes. On `GET /v1/<domain>/catalog/<ns>/<key>`:
 * `POST /v1/<domain>/has`: raw buckets have no global object-to-pack index.
 * `GET /v1/<domain>/catalog/<ns>?...` (`catalogScan`): prefix scans require
   L0 WAL + L1 Prolly merging.
-* All writes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`).
+* `GET /v1/<domain>/catalog/<ns>/<key>?all=1` (`catalogGet ... true`):
+  multi-variant queries require the home gateway's full L1 + L0 overlay.
+* `GET /v1/<domain>/wal/<writer>` (`walHead`): writer chain inspection routes
+  to the home gateway.
+* All writes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`,
+  `globalRecall`).
 
 Theorems:
 
@@ -321,7 +326,10 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
     have known : domain ∈ token.readable := by
       have hDom := hRead rfl
       dsimp only [Route.required] at req
-      split at req <;> (cases req; exact hDom)
+      rw [Option.map_eq_some_iff] at req
+      obtain ⟨_, _, hReqEq⟩ := req
+      subst hReqEq
+      exact hDom
     simp only [Option.map_none, maskedForRoute,
       served_no_effect config token.readable token proof (route := .catalogGet domain ns key) rfl,
       serveRead, serveCatalogGet, selectOnShelf, masked, known, ↓reduceIte]

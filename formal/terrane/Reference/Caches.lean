@@ -596,7 +596,7 @@ def parseTreeToCatalogState (tree : Node) : Option (CatalogState × List Bytes) 
               referrers := upsertAssoc (repo, s, d) ⟨bs.length, mt⟩ referrers
             | none => pure ()
             manifests := upsertAssoc (repo, d)
-              (bs, ⟨mt, blobRefs, manRefs, subj, .inline (Ident.id .chunk bs)⟩) manifests
+              (bs, ⟨mt, blobRefs, manRefs, subj, (Format.Manifest.store bs).1⟩) manifests
           | _ => none
         -- Reject orphan refs / manifest-refs / media-types / subjects
         for (d, _) in refEntries do

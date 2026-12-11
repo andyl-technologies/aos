@@ -1,0 +1,49 @@
+{
+  "restore": {
+    "fresh": "f0e0d0c0b0a090807060504030201000",
+    "bucket": [
+      {
+        "key": "STORE",
+        "hex": "8250000102030405060708090a0b0c0d0e0f01"
+      },
+      {
+        "key": "gc/lease",
+        "hex": "8450000102030405060708090a0b0c0d0e0f6467632d31071903e8"
+      },
+      {
+        "key": "gc/trash/public/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10",
+        "hex": "8207190190"
+      },
+      {
+        "key": "gc/trash-wal/public/writer-1/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10",
+        "hex": "8207190190"
+      },
+      {
+        "key": "gc/trash-meta/public/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5",
+        "hex": "8307190190436b6579"
+      },
+      {
+        "key": "gc/quarantine-wal/public/writer-1/00000000000000000042",
+        "hex": "830719019067636f7272757074"
+      },
+      {
+        "key": "public/leases/compact",
+        "hex": "a10102"
+      },
+      {
+        "key": "public/manifests/00000000000000000001-00000000000000000001.manifest",
+        "hex": "a10103"
+      },
+      {
+        "key": "public/wal/writer-1/00000000000000000001.wal",
+        "hex": "8482005820ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5010080"
+      }
+    ],
+    "holding": {
+      "store": "000102030405060708090a0b0c0d0e0f",
+      "holder": "gc-1",
+      "epoch": 7
+    },
+    "now": 900
+  }
+}

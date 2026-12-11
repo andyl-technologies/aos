@@ -3885,4 +3885,571 @@ theorem prefixScan_normalize_eq (rs : List Record) (ns keyPrefix : Bytes) :
       cases hpx : p x <;> simp
   exact foldFilt rs [] ⟨List.Pairwise.nil, fun _ h => by cases h⟩
 
+/-! ## Canonical `pack-dir` Prolly Tree, Shard Layout, & `packDirRoot`
+
+Defines the exact canonical storage format for `<domain>/pack-dir/<nodeId64>.cbor`
+objects and `Manifest.packDirRoot`:
+
+1. A canonical `PackDir` table (`List (Digest × PackDirEntry)`) is sorted
+   strictly ascending by `objId.bytes` (guaranteeing no duplicate object IDs).
+2. `prollyPackDirShards` cuts a canonical `PackDir` into content-defined Prolly
+   leaf shards via `Prolly.cut multimapProfile.maxFanout` keyed on `objId.bytes`.
+3. Each leaf shard encodes canonically via `packDirShardLayout` (`Exact`), and
+   its object ID (`<domain>/pack-dir/<shardId64>.cbor`) is
+   `packDirShardDigest rows = BLAKE3("terrane-pack-dir-shard-v1\0" ++ encode rows)`.
+4. `packDirTreeRoot` commits to the ordered shard metadata directory
+   `List PackDirShardMeta` via
+   `BLAKE3("terrane-pack-dir-root-v1\0" ++ packDirIndexLayout.encode metas)`,
+   stored under `<domain>/pack-dir/<packDirRoot64>.cbor`.
+5. `lookupPackDirShard` verifies both the root index digest against
+   `manifest.packDirRoot` and the fetched leaf shard digest against
+   `meta.shardId`, giving an exact verified `Digest → Option PackDirEntry` lookup
+   (`lookupPackDir_exact`, `packDirRootWith_injective`).
+-/
+
+/-- Domain separation tag for `<domain>/pack-dir/<shardId64>.cbor` leaf shards. -/
+def packDirShardDomain : Bytes := ascii "terrane-pack-dir-shard-v1"
+
+theorem packDirShardDomain_no_zero : (0 : UInt8) ∉ packDirShardDomain := by decide
+
+/-- Domain separation tag for `<domain>/pack-dir/<packDirRoot64>.cbor` root index. -/
+def packDirRootDomain : Bytes := ascii "terrane-pack-dir-root-v1"
+
+theorem packDirRootDomain_no_zero : (0 : UInt8) ∉ packDirRootDomain := by decide
+
+/-- Sorted object-to-pack directory mapping `objId ↦ PackDirEntry`. -/
+abbrev PackDir := List (Digest × PackDirEntry)
+
+/-- Strict ascending key order on `PackDir` rows by `objId.bytes`. -/
+def packDirCanonical : PackDir → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => decide (a.1.bytes < b.1.bytes) && packDirCanonical (b :: rest)
+
+/-- Inserts or replaces `(objId, entry)` in a `PackDir` preserving strict
+ascending `objId.bytes` order and uniqueness. -/
+def insertPackDir (objId : Digest) (entry : PackDirEntry) : PackDir → PackDir
+  | [] => [(objId, entry)]
+  | (k, v) :: rest =>
+    if objId == k then (objId, entry) :: rest
+    else if objId.bytes < k.bytes then (objId, entry) :: (k, v) :: rest
+    else (k, v) :: insertPackDir objId entry rest
+
+/-- Canonicalizes an arbitrary list of `(objId, PackDirEntry)` pairs into a
+strictly sorted, duplicate-free `PackDir`. -/
+def normalizePackDir (rows : PackDir) : PackDir :=
+  rows.foldl (fun acc row => insertPackDir row.1 row.2 acc) []
+
+/-- Exact CBOR row encoder/decoder `[digest32B, packDirEntry]` inside a
+`pack-dir` leaf shard. -/
+private def packDirRowToValue (row : Digest × PackDirEntry) : Cbor.Value :=
+  .array [Format.digestValue row.1, packDirEntryLayout.toValue row.2]
+
+private def packDirRowFromValue : Cbor.Value → Option (Digest × PackDirEntry)
+  | .array [idV, entryV] =>
+    (Format.readDigest idV).bind fun id =>
+      (packDirEntryLayout.fromValue entryV).map fun entry => (id, entry)
+  | _ => none
+
+private theorem packDirRowFromValue_exact (v : Cbor.Value) (row : Digest × PackDirEntry)
+    (h : packDirRowFromValue v = some row) : packDirRowToValue row = v := by
+  unfold packDirRowFromValue at h
+  split at h
+  · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨id, hId, entry, hE, rfl⟩ := h
+    simp [packDirRowToValue, Format.digestValue_of_readDigest hId,
+      packDirEntryLayout_exact _ _ hE]
+  · cases h
+
+private def readCborItems {α : Type} (f : Cbor.Value → Option α) :
+    List Cbor.Value → Option (List α)
+  | [] => some []
+  | v :: vs => (f v).bind fun x => (readCborItems f vs).map (x :: ·)
+
+private theorem readCborItems_exact {α : Type} {f : Cbor.Value → Option α} {g : α → Cbor.Value}
+    (hf : ∀ v x, f v = some x → g x = v) :
+    ∀ vs xs, readCborItems f vs = some xs → xs.map g = vs
+  | [], xs, h => by cases h; rfl
+  | v :: vs, xs, h => by
+    unfold readCborItems at h
+    simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨x, hx, rest, hRest, rfl⟩ := h
+    simp [hf v x hx, readCborItems_exact hf vs rest hRest]
+
+/-- Canonical CBOR `Format.Layout` for a `pack-dir` Prolly leaf shard
+(`<domain>/pack-dir/<shardId64>.cbor`): `[ [objId32B, packDirEntry], ... ]`. -/
+def packDirShardLayout : Format.Layout PackDir where
+  toValue rows := .array (rows.map packDirRowToValue)
+  fromValue
+    | .array vs => readCborItems packDirRowFromValue vs
+    | _ => none
+
+/-- `packDirShardLayout` is exact. -/
+theorem packDirShardLayout_exact : packDirShardLayout.Exact := by
+  intro v rows h
+  unfold packDirShardLayout at h
+  dsimp only at h
+  split at h
+  · rename_i vs
+    simp [packDirShardLayout, readCborItems_exact packDirRowFromValue_exact vs rows h]
+  · cases h
+
+/-- Domain-separated preimage of a `pack-dir` leaf shard. -/
+def packDirShardPreimage (rows : PackDir) : Bytes :=
+  packDirShardDomain ++ 0x00 :: packDirShardLayout.encode rows
+
+/-- Digest of a `pack-dir` leaf shard under hash function `h`. -/
+def packDirShardDigestWith (h : Bytes → Bytes) (rows : PackDir) : Digest :=
+  ⟨h (packDirShardPreimage rows)⟩
+
+/-- BLAKE3-256 digest of a `pack-dir` leaf shard (`<domain>/pack-dir/<shardId64>.cbor`). -/
+def packDirShardDigest (rows : PackDir) : Digest :=
+  packDirShardDigestWith Blake3.hash256 rows
+
+/-- Metadata entry in the `pack-dir` root index for one Prolly leaf shard. -/
+structure PackDirShardMeta where
+  /-- Smallest object ID in this leaf shard (inclusive). -/
+  minObjId : Digest
+  /-- Largest object ID in this leaf shard (inclusive). -/
+  maxObjId : Digest
+  /-- Content-addressed shard digest (`packDirShardDigest rows`). -/
+  shardId : Digest
+  /-- Number of `(objId, PackDirEntry)` rows in this shard. -/
+  rowCount : Nat
+  deriving DecidableEq, Repr
+
+private def packDirShardMetaToValue (m : PackDirShardMeta) : Cbor.Value :=
+  .array [
+    Format.digestValue m.minObjId,
+    Format.digestValue m.maxObjId,
+    Format.digestValue m.shardId,
+    .uint m.rowCount
+  ]
+
+private def packDirShardMetaFromValue : Cbor.Value → Option PackDirShardMeta
+  | .array [minV, maxV, idV, .uint count] =>
+    (Format.readDigest minV).bind fun minId =>
+      (Format.readDigest maxV).bind fun maxId =>
+        (Format.readDigest idV).map fun sid =>
+          ⟨minId, maxId, sid, count⟩
+  | _ => none
+
+private theorem packDirShardMetaFromValue_exact (v : Cbor.Value) (m : PackDirShardMeta)
+    (h : packDirShardMetaFromValue v = some m) : packDirShardMetaToValue m = v := by
+  unfold packDirShardMetaFromValue at h
+  split at h
+  · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨minId, hMin, maxId, hMax, sid, hSid, rfl⟩ := h
+    simp [packDirShardMetaToValue, Format.digestValue_of_readDigest hMin,
+      Format.digestValue_of_readDigest hMax, Format.digestValue_of_readDigest hSid]
+  · cases h
+
+/-- Canonical CBOR `Format.Layout` for the `pack-dir` root index object
+(`<domain>/pack-dir/<packDirRoot64>.cbor`): an array of `PackDirShardMeta`
+entries in ascending `minObjId` order. -/
+def packDirIndexLayout : Format.Layout (List PackDirShardMeta) where
+  toValue metas := .array (metas.map packDirShardMetaToValue)
+  fromValue
+    | .array vs => readCborItems packDirShardMetaFromValue vs
+    | _ => none
+
+/-- `packDirIndexLayout` is exact. -/
+theorem packDirIndexLayout_exact : packDirIndexLayout.Exact := by
+  intro v metas h
+  unfold packDirIndexLayout at h
+  dsimp only at h
+  split at h
+  · rename_i vs
+    simp [packDirIndexLayout, readCborItems_exact packDirShardMetaFromValue_exact vs metas h]
+  · cases h
+
+/-- Prolly boundary predicate on `PackDir` rows keyed on `objId.bytes`. -/
+def packDirBoundary (row : Digest × PackDirEntry) : Bool :=
+  multimapProfile.ends 0 row.1.bytes
+
+/-- Content-defined Prolly leaf chunks of a `PackDir`. -/
+def prollyPackDirChunks (pd : PackDir) : List PackDir :=
+  Prolly.cut multimapProfile.limit packDirBoundary pd
+
+/-- Flattening `prollyPackDirChunks pd` always recovers `pd` identically. -/
+theorem prollyPackDirChunks_flatten (pd : PackDir) :
+    (prollyPackDirChunks pd).flatten = pd :=
+  Prolly.cut_flatten multimapProfile.limit packDirBoundary pd
+
+/-- Builds the canonical `(PackDirShardMeta, PackDir)` leaf shards for `pd`
+under hash function `h`. -/
+def prollyPackDirShardsWith (h : Bytes → Bytes) (pd : PackDir) :
+    List (PackDirShardMeta × PackDir) :=
+  (prollyPackDirChunks pd).filterMap fun chunk =>
+    match chunk, chunk.getLast? with
+    | first :: _, some last =>
+      some (⟨first.1, last.1, packDirShardDigestWith h chunk, chunk.length⟩, chunk)
+    | _, _ => none
+
+/-- Builds the canonical BLAKE3-256 `(PackDirShardMeta, PackDir)` leaf shards. -/
+def prollyPackDirShards (pd : PackDir) : List (PackDirShardMeta × PackDir) :=
+  prollyPackDirShardsWith Blake3.hash256 pd
+
+/-- Domain-separated preimage of the `pack-dir` root index. -/
+def packDirRootPreimage (metas : List PackDirShardMeta) : Bytes :=
+  packDirRootDomain ++ 0x00 :: packDirIndexLayout.encode metas
+
+/-- Root digest of a `pack-dir` index `metas` under hash function `h`. -/
+def packDirIndexRootWith (h : Bytes → Bytes) (metas : List PackDirShardMeta) : Digest :=
+  ⟨h (packDirRootPreimage metas)⟩
+
+/-- Canonical `Manifest.packDirRoot` computed from a `PackDir` under hash `h`. -/
+def packDirTreeRootWith (h : Bytes → Bytes) (pd : PackDir) : Digest :=
+  packDirIndexRootWith h ((prollyPackDirShardsWith h pd).map Prod.fst)
+
+/-- Canonical BLAKE3-256 `Manifest.packDirRoot` for a `PackDir`. -/
+def packDirTreeRoot (pd : PackDir) : Digest :=
+  packDirTreeRootWith Blake3.hash256 pd
+
+/-- Verified object-to-pack lookup through a `pack-dir` root index and
+content-addressed `<domain>/pack-dir/<shardId64>.cbor` leaf shard store:
+1. Authenticates `metas` against `expectedRoot` (`Manifest.packDirRoot`),
+2. Locates the shard whose `[minObjId, maxObjId]` range covers `objId`,
+3. Fetches the leaf shard, verifies `packDirShardDigest rows == meta.shardId`,
+   and returns `rows.lookup objId`. -/
+def lookupPackDirShard (expectedRoot : Digest) (metas : List PackDirShardMeta)
+    (fetchShard : Digest → Option PackDir) (objId : Digest) : Option PackDirEntry :=
+  if packDirIndexRootWith Blake3.hash256 metas != expectedRoot then
+    none
+  else
+    match metas.find? fun m =>
+        !decide (objId.bytes < m.minObjId.bytes) && !decide (m.maxObjId.bytes < objId.bytes) with
+    | none => none
+    | some sm =>
+      match fetchShard sm.shardId with
+      | none => none
+      | some rows =>
+        if packDirShardDigest rows == sm.shardId then
+          rows.lookup objId
+        else none
+
+private theorem prollyPackDirShardsWith_map_snd (h : Bytes → Bytes) (pd : PackDir) :
+    ((prollyPackDirShardsWith h pd).map Prod.snd).flatten = pd := by
+  have hNonEmpty : ∀ c ∈ prollyPackDirChunks pd, c ≠ [] :=
+    Prolly.cut_nonempty multimapProfile.limit packDirBoundary pd
+  have hGo : ∀ cs : List PackDir, (∀ c ∈ cs, c ≠ []) →
+      (cs.filterMap fun chunk =>
+        match chunk, chunk.getLast? with
+        | first :: _, some last =>
+          some ((⟨first.1, last.1, packDirShardDigestWith h chunk, chunk.length⟩ : PackDirShardMeta), chunk)
+        | _, _ => none).map Prod.snd = cs := by
+    intro cs hNe
+    induction cs with
+    | nil => rfl
+    | cons c rest ih =>
+      have hcNe : c ≠ [] := hNe c List.mem_cons_self
+      cases hc : c with
+      | nil => exact absurd hc hcNe
+      | cons first tl =>
+        have hLast : (first :: tl).getLast?.isSome = true := by
+          simp [List.getLast?_eq_some_getLast]
+        obtain ⟨last, hLastEq⟩ := Option.isSome_iff_exists.mp hLast
+        simp only [List.filterMap_cons, hLastEq, List.map_cons]
+        congr 1
+        exact ih fun x hx => hNe x (List.mem_cons_of_mem _ hx)
+  rw [prollyPackDirShardsWith, hGo (prollyPackDirChunks pd) hNonEmpty]
+  exact prollyPackDirChunks_flatten pd
+
+private theorem prollyPackDirShardsWith_shardId_valid (h : Bytes → Bytes)
+    {pd : PackDir} {m : PackDirShardMeta} {c : PackDir}
+    (hMem : (m, c) ∈ prollyPackDirShardsWith h pd) :
+    m.shardId = packDirShardDigestWith h c ∧
+      (∀ row ∈ c, row ∈ pd) := by
+  unfold prollyPackDirShardsWith at hMem
+  rw [List.mem_filterMap] at hMem
+  obtain ⟨chunk, hChunk, hEq⟩ := hMem
+  cases hC : chunk with
+  | nil => rw [hC] at hEq; cases hEq
+  | cons first tl =>
+    rw [hC] at hEq
+    cases hLast : (first :: tl).getLast? with
+    | none => rw [hLast] at hEq; cases hEq
+    | some last =>
+      rw [hLast] at hEq
+      cases hEq
+      refine ⟨rfl, fun row hRow => ?_⟩
+      rw [← prollyPackDirChunks_flatten pd]
+      exact List.mem_flatten.mpr ⟨first :: tl, hC ▸ hChunk, hRow⟩
+
+/-- **Injectivity of `packDirTreeRootWith` (`packDirRootWith_injective`):**
+Under any injective hash function `h`, two `PackDir` tables whose leaf shards
+and root index are layout-valid have equal `packDirTreeRootWith h` ONLY IF
+they are identical (`pd₁ = pd₂`). -/
+theorem packDirRootWith_injective {h : Bytes → Bytes} (hInj : Function.Injective h)
+    {pd₁ pd₂ : PackDir}
+    (hIdx₁ : packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₁).map Prod.fst))
+    (hIdx₂ : packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₂).map Prod.fst))
+    (hSh₁ : ∀ p ∈ prollyPackDirShardsWith h pd₁, packDirShardLayout.Valid p.2)
+    (hSh₂ : ∀ p ∈ prollyPackDirShardsWith h pd₂, packDirShardLayout.Valid p.2)
+    (hEq : packDirTreeRootWith h pd₁ = packDirTreeRootWith h pd₂) :
+    pd₁ = pd₂ := by
+  have hPreEq : packDirRootPreimage ((prollyPackDirShardsWith h pd₁).map Prod.fst) =
+      packDirRootPreimage ((prollyPackDirShardsWith h pd₂).map Prod.fst) :=
+    hInj (congrArg Digest.bytes hEq)
+  have hEncEq : packDirIndexLayout.encode ((prollyPackDirShardsWith h pd₁).map Prod.fst) =
+      packDirIndexLayout.encode ((prollyPackDirShardsWith h pd₂).map Prod.fst) := by
+    unfold packDirRootPreimage at hPreEq
+    exact List.cons.inj (List.append_cancel_left hPreEq) |>.2
+  have hMetasEq : (prollyPackDirShardsWith h pd₁).map Prod.fst =
+      (prollyPackDirShardsWith h pd₂).map Prod.fst := by
+    have hDec := congrArg packDirIndexLayout.decode hEncEq
+    rw [packDirIndexLayout.decode_encode hIdx₁, packDirIndexLayout.decode_encode hIdx₂] at hDec
+    exact Option.some.inj hDec
+  have hSndEq : ∀ (xs ys : List (PackDirShardMeta × PackDir)),
+      xs.map Prod.fst = ys.map Prod.fst →
+      (∀ p ∈ xs, p.1.shardId = packDirShardDigestWith h p.2 ∧ packDirShardLayout.Valid p.2) →
+      (∀ p ∈ ys, p.1.shardId = packDirShardDigestWith h p.2 ∧ packDirShardLayout.Valid p.2) →
+      xs.map Prod.snd = ys.map Prod.snd := by
+    intro xs
+    induction xs with
+    | nil =>
+      intro ys hM _ _
+      cases ys with
+      | nil => rfl
+      | cons _ _ => cases hM
+    | cons x xrest ih =>
+      intro ys hM hx hy
+      cases ys with
+      | nil => cases hM
+      | cons y yrest =>
+        simp only [List.map_cons, List.cons.injEq] at hM ⊢
+        obtain ⟨hHeadM, hTailM⟩ := hM
+        have ⟨hSidX, hValX⟩ := hx x List.mem_cons_self
+        have ⟨hSidY, hValY⟩ := hy y List.mem_cons_self
+        have hDigEq : packDirShardDigestWith h x.2 = packDirShardDigestWith h y.2 := by
+          rw [← hSidX, ← hSidY, hHeadM]
+        have hShPreEq : packDirShardPreimage x.2 = packDirShardPreimage y.2 :=
+          hInj (congrArg Digest.bytes hDigEq)
+        have hShEncEq : packDirShardLayout.encode x.2 = packDirShardLayout.encode y.2 := by
+          unfold packDirShardPreimage at hShPreEq
+          exact List.cons.inj (List.append_cancel_left hShPreEq) |>.2
+        have hChunkEq : x.2 = y.2 := by
+          have hDec := congrArg packDirShardLayout.decode hShEncEq
+          rw [packDirShardLayout.decode_encode hValX, packDirShardLayout.decode_encode hValY] at hDec
+          exact Option.some.inj hDec
+        exact ⟨hChunkEq, ih yrest hTailM
+          (fun p hp => hx p (List.mem_cons_of_mem _ hp))
+          (fun p hp => hy p (List.mem_cons_of_mem _ hp))⟩
+  have hChunksEq := hSndEq (prollyPackDirShardsWith h pd₁) (prollyPackDirShardsWith h pd₂) hMetasEq
+    (fun p hp => ⟨(prollyPackDirShardsWith_shardId_valid h hp).1, hSh₁ p hp⟩)
+    (fun p hp => ⟨(prollyPackDirShardsWith_shardId_valid h hp).1, hSh₂ p hp⟩)
+  rw [← prollyPackDirShardsWith_map_snd h pd₁, ← prollyPackDirShardsWith_map_snd h pd₂, hChunksEq]
+
+private theorem packDir_bytes_lt_asymm {a b : Bytes} (h : a < b) : ¬ (b < a) :=
+  fun hba => bytes_lt_irrefl a (bytes_lt_trans h hba)
+
+private theorem packDirCanonical_tail {a : Digest × PackDirEntry} {rest : PackDir}
+    (h : packDirCanonical (a :: rest) = true) : packDirCanonical rest = true := by
+  cases rest with
+  | nil => rfl
+  | cons b tl =>
+    simp only [packDirCanonical, Bool.and_eq_true] at h
+    exact h.2
+
+private theorem packDirCanonical_head_lt {a : Digest × PackDirEntry} {rest : PackDir}
+    (h : packDirCanonical (a :: rest) = true) :
+    ∀ x ∈ rest, a.1.bytes < x.1.bytes := by
+  induction rest generalizing a with
+  | nil => intro _ hx; cases hx
+  | cons b tl ih =>
+    simp only [packDirCanonical, Bool.and_eq_true, decide_eq_true_eq] at h
+    intro x hx
+    rcases List.mem_cons.mp hx with rfl | hTl
+    · exact h.1
+    · exact bytes_lt_trans h.1 (ih h.2 x hTl)
+
+private theorem packDirCanonical_append {xs ys : PackDir}
+    (h : packDirCanonical (xs ++ ys) = true) :
+    packDirCanonical xs = true ∧ packDirCanonical ys = true ∧
+      ∀ x ∈ xs, ∀ y ∈ ys, x.1.bytes < y.1.bytes := by
+  induction xs with
+  | nil => exact ⟨rfl, h, fun _ hx => by cases hx⟩
+  | cons a tl ih =>
+    have hAllLt : ∀ z ∈ tl ++ ys, a.1.bytes < z.1.bytes :=
+      packDirCanonical_head_lt h
+    obtain ⟨hTlCan, hYsCan, hCross⟩ := ih (packDirCanonical_tail h)
+    have hACan : packDirCanonical (a :: tl) = true := by
+      cases tl with
+      | nil => rfl
+      | cons b rest =>
+        simp only [packDirCanonical, Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨hAllLt b (List.mem_append_left _ List.mem_cons_self), hTlCan⟩
+    refine ⟨hACan, hYsCan, fun x hx y hy => ?_⟩
+    rcases List.mem_cons.mp hx with rfl | hXTl
+    · exact hAllLt y (List.mem_append_right _ hy)
+    · exact hCross x hXTl y hy
+
+private theorem packDir_lookup_append_left {xs ys : PackDir} {k : Digest}
+    (hNone : ys.lookup k = none) : (xs ++ ys).lookup k = xs.lookup k := by
+  induction xs with
+  | nil => exact hNone
+  | cons a tl ih =>
+    simp only [List.cons_append, List.lookup]
+    split
+    · rfl
+    · exact ih
+
+private theorem packDir_lookup_append_right {xs ys : PackDir} {k : Digest}
+    (hNone : xs.lookup k = none) : (xs ++ ys).lookup k = ys.lookup k := by
+  induction xs with
+  | nil => rfl
+  | cons a tl ih =>
+    simp only [List.cons_append, List.lookup] at hNone ⊢
+    split at hNone
+    · cases hNone
+    · exact ih hNone
+
+private theorem packDir_lookup_none_of_not_in_range {c : PackDir} {first last : Digest × PackDirEntry}
+    {k : Digest} (hCan : packDirCanonical c = true)
+    (hHead : c.head? = some first) (hLast : c.getLast? = some last)
+    (hOut : k.bytes < first.1.bytes ∨ last.1.bytes < k.bytes) :
+    c.lookup k = none := by
+  refine List.lookup_eq_none_iff.mpr fun p hp => bne_iff_ne.mpr fun hEq => ?_
+  cases c with
+  | nil => cases hHead
+  | cons a tl =>
+    cases hHead
+    have hFirstLe : first.1.bytes = p.1.bytes ∨ first.1.bytes < p.1.bytes := by
+      rcases List.mem_cons.mp hp with rfl | hTl
+      · exact .inl rfl
+      · exact .inr (packDirCanonical_head_lt hCan p hTl)
+    have hLastGe : p.1.bytes = last.1.bytes ∨ p.1.bytes < last.1.bytes := by
+      have hSplit : ∀ (l : PackDir), l.getLast? = some last → ∃ pre, l = pre ++ [last] := by
+        intro l
+        induction l with
+        | nil => intro h; cases h
+        | cons x xs ih =>
+          intro h
+          cases xs with
+          | nil => cases h; exact ⟨[], rfl⟩
+          | cons y ys =>
+            obtain ⟨pre, hPre⟩ := ih (by simpa [List.getLast?] using h)
+            exact ⟨x :: pre, by simp [hPre]⟩
+      obtain ⟨pre, hPre⟩ := hSplit (first :: tl) hLast
+      rw [hPre] at hp hCan
+      rcases List.mem_append.mp hp with hInPre | hInLast
+      · obtain ⟨_, _, hCross⟩ := packDirCanonical_append hCan
+        exact .inr (hCross p hInPre last List.mem_cons_self)
+      · simp only [List.mem_singleton] at hInLast
+        subst hInLast
+        exact .inl rfl
+    have hkEq : k.bytes = p.1.bytes := congrArg Digest.bytes hEq
+    rcases hOut with hLtFirst | hGtLast
+    · rw [hkEq] at hLtFirst
+      rcases hFirstLe with hSame | hGt
+      · rw [hSame] at hLtFirst; exact bytes_lt_irrefl _ hLtFirst
+      · exact packDir_bytes_lt_asymm hLtFirst hGt
+    · rw [hkEq] at hGtLast
+      rcases hLastGe with hSame | hLt
+      · rw [hSame] at hGtLast; exact bytes_lt_irrefl _ hGtLast
+      · exact packDir_bytes_lt_asymm hGtLast hLt
+
+/-- **Exact Verified `pack-dir` Lookup (`lookupPackDir_exact`):**
+For any canonical `pd : PackDir`, given its Prolly leaf shards
+`shards := prollyPackDirShards pd`, root index `metas := shards.map Prod.fst`,
+root digest `packDirTreeRoot pd`, and any shard store `fetchShard` serving each
+shard `p ∈ shards` at its content-addressed `p.1.shardId`,
+`lookupPackDirShard (packDirTreeRoot pd) metas fetchShard objId` ALWAYS returns
+the EXACT same result as `pd.lookup objId`! -/
+theorem lookupPackDir_exact {pd : PackDir} {fetchShard : Digest → Option PackDir}
+    (hCan : packDirCanonical pd = true)
+    (hFetch : ∀ p ∈ prollyPackDirShards pd, fetchShard p.1.shardId = some p.2)
+    (objId : Digest) :
+    lookupPackDirShard (packDirTreeRoot pd) ((prollyPackDirShards pd).map Prod.fst)
+      fetchShard objId = pd.lookup objId := by
+  unfold lookupPackDirShard
+  have hRoot : (packDirIndexRootWith Blake3.hash256 ((prollyPackDirShards pd).map Prod.fst) !=
+      packDirTreeRoot pd) = false := by
+    simp [packDirTreeRoot, packDirTreeRootWith, prollyPackDirShards]
+  rw [hRoot]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  have hAllValid : ∀ p ∈ prollyPackDirShards pd,
+      p.1.shardId = packDirShardDigest p.2 ∧
+      (∃ first, p.2.head? = some first ∧ first.1 = p.1.minObjId) ∧
+      (∃ last, p.2.getLast? = some last ∧ last.1 = p.1.maxObjId) := by
+    intro p hp
+    unfold prollyPackDirShards prollyPackDirShardsWith at hp
+    rw [List.mem_filterMap] at hp
+    obtain ⟨chunk, _, hEq⟩ := hp
+    cases hC : chunk with
+    | nil => rw [hC] at hEq; cases hEq
+    | cons first tl =>
+      rw [hC] at hEq
+      cases hLast : (first :: tl).getLast? with
+      | none => rw [hLast] at hEq; cases hEq
+      | some last =>
+        rw [hLast] at hEq
+        cases hEq
+        exact ⟨rfl, ⟨first, rfl, rfl⟩, ⟨last, hLast, rfl⟩⟩
+  have hFlat : ((prollyPackDirShards pd).map Prod.snd).flatten = pd :=
+    prollyPackDirShardsWith_map_snd Blake3.hash256 pd
+  have hCanFlat : packDirCanonical ((prollyPackDirShards pd).map Prod.snd).flatten = true := by
+    rw [hFlat]; exact hCan
+  have hGo : ∀ (xs : List (PackDirShardMeta × PackDir)),
+      packDirCanonical (xs.map Prod.snd).flatten = true →
+      (∀ p ∈ xs,
+        fetchShard p.1.shardId = some p.2 ∧
+        p.1.shardId = packDirShardDigest p.2 ∧
+        (∃ first, p.2.head? = some first ∧ first.1 = p.1.minObjId) ∧
+        (∃ last, p.2.getLast? = some last ∧ last.1 = p.1.maxObjId)) →
+      (match (xs.map Prod.fst).find? fun m =>
+          !decide (objId.bytes < m.minObjId.bytes) && !decide (m.maxObjId.bytes < objId.bytes) with
+        | none => none
+        | some sm =>
+          match fetchShard sm.shardId with
+          | none => none
+          | some rows =>
+            if packDirShardDigest rows == sm.shardId then rows.lookup objId else none) =
+        (xs.map Prod.snd).flatten.lookup objId := by
+    intro xs
+    induction xs with
+    | nil => intro _ _; rfl
+    | cons hd tl ih =>
+      intro hCanXs hProps
+      simp only [List.map_cons, List.flatten_cons, List.find?_cons] at hCanXs ⊢
+      obtain ⟨hHdCan, hTlCan, hCross⟩ := packDirCanonical_append hCanXs
+      obtain ⟨hFd, hSid, ⟨first, hFirst, hMinEq⟩, ⟨last, hLast, hMaxEq⟩⟩ :=
+        hProps hd List.mem_cons_self
+      have hPred : (!decide (objId.bytes < hd.1.minObjId.bytes) &&
+          !decide (hd.1.maxObjId.bytes < objId.bytes)) = true ∨
+          (!decide (objId.bytes < hd.1.minObjId.bytes) &&
+          !decide (hd.1.maxObjId.bytes < objId.bytes)) = false := by
+        cases (!decide (objId.bytes < hd.1.minObjId.bytes) &&
+          !decide (hd.1.maxObjId.bytes < objId.bytes)) <;> simp
+      rcases hPred with hHit | hMiss
+      · rw [hHit]
+        dsimp only
+        rw [hFd]
+        simp only [hSid, beq_self_eq_true, ↓reduceIte]
+        have hNotGtMax : ¬ (hd.1.maxObjId.bytes < objId.bytes) := by
+          simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at hHit
+          exact hHit.2
+        have hTlNone : (tl.map Prod.snd).flatten.lookup objId = none := by
+          refine List.lookup_eq_none_iff.mpr fun p hp => bne_iff_ne.mpr fun hEq => ?_
+          have hLastMem : last ∈ hd.2 := List.mem_of_getLast? hLast
+          have hLt : last.1.bytes < p.1.bytes := hCross last hLastMem p hp
+          rw [hMaxEq, ← congrArg Digest.bytes hEq] at hLt
+          exact hNotGtMax hLt
+        exact (packDir_lookup_append_left hTlNone).symm
+      · rw [hMiss]
+        have hOut : objId.bytes < first.1.bytes ∨ last.1.bytes < objId.bytes := by
+          rw [hMinEq, hMaxEq]
+          by_cases h1 : objId.bytes < hd.1.minObjId.bytes
+          · exact .inl h1
+          · by_cases h2 : hd.1.maxObjId.bytes < objId.bytes
+            · exact .inr h2
+            · simp [h1, h2] at hMiss
+        have hHdNone : hd.2.lookup objId = none :=
+          packDir_lookup_none_of_not_in_range hHdCan hFirst hLast hOut
+        rw [packDir_lookup_append_right hHdNone]
+        exact ih hTlCan fun p hp => hProps p (List.mem_cons_of_mem _ hp)
+  have hRes := hGo (prollyPackDirShards pd) hCanFlat fun p hp =>
+    ⟨hFetch p hp, hAllValid p hp⟩
+  rwa [hFlat] at hRes
+
 end Terrane.Multimap

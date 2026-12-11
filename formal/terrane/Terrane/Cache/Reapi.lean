@@ -1,6 +1,7 @@
 import Terrane.Authz
 import Terrane.Blake3
 import Terrane.Cache.Layout
+import Terrane.Format.Manifest
 import Terrane.Format.Node
 import Terrane.Multimap.Retention
 import Terrane.Provenance.Router
@@ -2072,11 +2073,12 @@ def writeBlob (st : CatalogState) (digest : BlobDigest) (bytes : Bytes) :
   if digestOf digest.alg bytes = digest then
     if bytes = [] then .ok st
     else
+      let contentRef := (Format.Manifest.store bytes).1
       let entry : Wal.WalEntry := {
         ns := reapiCasNamespace
         key := actionKey digest
         contentId := casBlobContentId bytes
-        metadata := []
+        metadata := reapiBlobMetaLayout.encode contentRef
         attestedAt := st.now
       }
       .ok { st with
@@ -2116,11 +2118,12 @@ BOTH `validHash action.hash` AND `action.size < Format.Keys.seqLimit` (matching
 def updateActionResult (st : CatalogState) (action : BlobDigest) (result : Bytes) :
     Except Error CatalogState :=
   if validHash action.hash && decide (action.size < Format.Keys.seqLimit) then
+    let contentRef := (Format.Manifest.store result).1
     let entry : Wal.WalEntry := {
       ns := reapiAcNamespace
       key := actionKey action
       contentId := actionResultContentId result
-      metadata := []
+      metadata := reapiActionMetaLayout.encode contentRef
       attestedAt := st.now
     }
     .ok { st with
@@ -2163,7 +2166,7 @@ theorem updateActionResultChecked_sound {st next : CatalogState}
         ns := reapiAcNamespace
         key := actionKey action
         contentId := actionResultContentId result
-        metadata := []
+        metadata := reapiActionMetaLayout.encode (Format.Manifest.store result).1
         attestedAt := st.now
       } [] ∧
       ∃ out, direct result = some out ∧

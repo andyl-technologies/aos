@@ -1,0 +1,11 @@
+{
+  "selectorRoundTrip": true,
+  "selectorHashIsBlake3OfCbor": true,
+  "selectorHashBindsEnvelope": true,
+  "rawRoundTrip": true,
+  "paddedRejected": true,
+  "oversizedRejected": true,
+  "headerName": "Terrane-Selector",
+  "encoded": "hIKFSG9mZmljaWFsgoMAR2J1aWxkZXJLb2ZmaWNpYWwtY2mDAUZzaWduZWROcmVsZWFzZS1xdW9ydW0YZAEAhUljb21tdW5pdHmAGDIBAYGDAkNlbnZEcHJvZIIBGQEsBw",
+  "cborBytesLen": 97
+}

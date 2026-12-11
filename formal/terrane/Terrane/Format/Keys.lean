@@ -99,6 +99,14 @@ def trashPart : Bytes := Ident.ascii "trash"
 disjoint from main-store `gc/trash/`. -/
 def trashWalPart : Bytes := Ident.ascii "trash-wal"
 
+/-- `trash-meta`, the phase-1 tombstone area for immutable catalog metadata
+artifacts (hotcache, hotcache shards, pack-dir nodes). -/
+def trashMetaPart : Bytes := Ident.ascii "trash-meta"
+
+/-- `quarantine-wal`, the phase-1 quarantine marker area for stuck/corrupt/gapped
+WAL segments awaiting post-quarantine grace before reclamation. -/
+def quarantineWalPart : Bytes := Ident.ascii "quarantine-wal"
+
 /-- `public`. -/
 def publicPart : Bytes := Ident.ascii "public"
 
@@ -333,6 +341,12 @@ inductive Key where
   `gc/trash-wal/<domain>/<writer>/<id>-<nonce>`, disjoint from main-store
   `gc/trash/<domain>/<id>-<nonce>`. -/
   | walTombstone (domain : Domain) (writer : Bytes) (id : Digest) (nonce : Bytes)
+  /-- Phase-1 tombstone marker for an immutable catalog metadata artifact:
+  `gc/trash-meta/<domain>/<id64>`. -/
+  | metaTombstone (domain : Domain) (id : Digest)
+  /-- Phase-1 quarantine marker for a stuck/corrupt/gapped WAL segment:
+  `gc/quarantine-wal/<domain>/<writer>/<seq20>`. -/
+  | walQuarantine (domain : Domain) (writer : Bytes) (seq : Nat)
   deriving DecidableEq, Repr
 
 /-- Whether a WAL writer name is valid: a valid UTF-8 protocol name that is
@@ -340,7 +354,8 @@ neither `*` nor `**`. Reuses `Terrane.validWriterName`. -/
 abbrev validWriterName : Bytes → Bool := Terrane.validWriterName
 
 /-- Whether a key can be written: a valid domain, a 32-byte identifier, a
-16-byte nonce, and a valid non-wildcard writer name for WAL tombstones. -/
+16-byte nonce, a bounded positive sequence number, and a valid non-wildcard
+writer name for WAL keys. -/
 def Key.valid : Key → Bool
   | .store | .lease => true
   | .probe nonce => nonce.length == nonceBytes
@@ -348,6 +363,10 @@ def Key.valid : Key → Bool
     domainValid d && id.bytes.length == 32 && nonce.length == nonceBytes
   | .walTombstone d writer id nonce =>
     domainValid d && validWriterName writer && id.bytes.length == 32 && nonce.length == nonceBytes
+  | .metaTombstone d id =>
+    domainValid d && id.bytes.length == 32
+  | .walQuarantine d writer seq =>
+    domainValid d && validWriterName writer && decide (0 < seq) && decide (seq < seqLimit)
 
 /-- A pack identifier as it appears in a key: 64 lowercase hexadecimal
 digits. -/
@@ -379,6 +398,10 @@ def Key.parts : Key → List Bytes
   | .tombstone d id nonce => gcPart :: trashPart :: (domainParts d ++ [packStem id nonce])
   | .walTombstone d writer id nonce =>
     gcPart :: trashWalPart :: (domainParts d ++ [writer, packStem id nonce])
+  | .metaTombstone d id =>
+    gcPart :: trashMetaPart :: (domainParts d ++ [hexId id])
+  | .walQuarantine d writer seq =>
+    gcPart :: quarantineWalPart :: (domainParts d ++ [writer, seqText seq])
 
 /-- The text of a key: its components joined with `/`. -/
 def render (key : Key) : Bytes :=
@@ -389,14 +412,16 @@ probe sends it every kind of request and nothing else uses it. -/
 def Key.keyClass : Key → Option Store.KeyClass
   | .store | .pack _ _ _ | .index _ _ _ => some .immutable
   | .lease => some .swap
-  | .tombstone _ _ _ | .walTombstone _ _ _ _ => some .tombstone
+  | .tombstone _ _ _ | .walTombstone _ _ _ _
+  | .metaTombstone _ _ | .walQuarantine _ _ _ => some .tombstone
   | .probe _ => none
 
 /-- The domain whose prefix a key lies under. The store record, probe keys,
-and the collector's keys, tombstones included, lie under none. -/
+and the collector's keys, tombstones and quarantine markers included, lie under none. -/
 def Key.domain? : Key → Option Domain
   | .pack d _ _ | .index d _ _ => some d
-  | .store | .probe _ | .lease | .tombstone _ _ _ | .walTombstone _ _ _ _ => none
+  | .store | .probe _ | .lease | .tombstone _ _ _ | .walTombstone _ _ _ _
+  | .metaTombstone _ _ | .walQuarantine _ _ _ => none
 
 /-- `PROBE/<nonce>` keys are the only keys outside the key classes. -/
 theorem keyClass_none_iff (key : Key) : key.keyClass = none ↔ ∃ nonce, key = .probe nonce := by
@@ -407,6 +432,16 @@ theorem keyClass_none_iff (key : Key) : key.keyClass = none ↔ ∃ nonce, key =
 /-- The digest a hexadecimal component denotes. -/
 def digest? (text : Bytes) : Option Digest :=
   (Ident.hexDecode text).map Digest.mk
+
+private def parseSeq20 (stem : Bytes) : Option Nat :=
+  if stem.length == seqWidth then number stem else none
+
+private theorem parseSeq20_seqText {seq : Nat} (small : seq < seqLimit) :
+    parseSeq20 (seqText seq) = some seq := by
+  have hLen : (seqText seq).length = seqWidth := digits_length seqWidth seq
+  have hNum : number (seqText seq) = some seq :=
+    number_digits (Nat.lt_trans small seqLimit_lt_pow)
+  simp [parseSeq20, hLen, hNum]
 
 /-- Reads `<id>-<nonce>` from a pack stem: 64 lowercase hexadecimal digits,
 `-`, and lowercase hexadecimal nonce digits. -/
@@ -466,6 +501,15 @@ def candidate : List Bytes → Option Key
           match domain? rest with
           | some (d, [writer, stem]) =>
             (parsePackStem stem).map fun (id, nonce) => .walTombstone d writer id nonce
+          | _ => none
+        else if second = trashMetaPart then
+          match domain? rest with
+          | some (d, [idHex]) => (digest? idHex).map (.metaTombstone d)
+          | _ => none
+        else if second = quarantineWalPart then
+          match domain? rest with
+          | some (d, [writer, seqStem]) =>
+            (parseSeq20 seqStem).map (.walQuarantine d writer)
           | _ => none
         else none
     else
@@ -570,6 +614,19 @@ theorem candidate_parts {key : Key} (valid : key.valid = true) :
     simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
       (by decide : gcPart ≠ probePart), (by decide : trashWalPart ≠ leasePart),
       (by decide : trashWalPart ≠ trashPart), domain?_parts, parsePackStem_packStem valid.1.2]
+  | metaTombstone d id =>
+    simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
+      (by decide : gcPart ≠ probePart), (by decide : trashMetaPart ≠ leasePart),
+      (by decide : trashMetaPart ≠ trashPart), (by decide : trashMetaPart ≠ trashWalPart),
+      domain?_parts, digest?, hexId, Ident.hexDecode_hexEncode]
+  | walQuarantine d writer seq =>
+    simp only [Key.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
+    simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
+      (by decide : gcPart ≠ probePart), (by decide : quarantineWalPart ≠ leasePart),
+      (by decide : quarantineWalPart ≠ trashPart), (by decide : quarantineWalPart ≠ trashWalPart),
+      (by decide : quarantineWalPart ≠ trashMetaPart), domain?_parts,
+      parseSeq20_seqText valid.2]
   | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
     have length := packStem_length valid.1.2 valid.2
@@ -608,6 +665,16 @@ theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts
     exact .cons (by decide) (.cons (by decide)
       ((domainParts_noSlash valid.1.1.1).append
         (.cons (validUtf8Name_no_slash hWriterUtf8) (.cons (packStem_no_slash id nonce) .nil))))
+  | metaTombstone d id =>
+    simp only [Key.valid, Bool.and_eq_true] at valid
+    exact .cons (by decide) (.cons (by decide)
+      ((domainParts_noSlash valid.1).append (.cons (hex id) .nil)))
+  | walQuarantine d writer seq =>
+    simp only [Key.valid, Bool.and_eq_true] at valid
+    have hWriterUtf8 : validUtf8Name writer = true := validWriterName_utf8 valid.1.1.2
+    exact .cons (by decide) (.cons (by decide)
+      ((domainParts_noSlash valid.1.1.1).append
+        (.cons (validUtf8Name_no_slash hWriterUtf8) (.cons (digits_no_slash seqWidth seq) .nil))))
   | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact (domainParts_noSlash valid.1.1).append
@@ -822,16 +889,6 @@ private theorem stripKeySuffix_append (stem suffix : Bytes) :
     stripKeySuffix (stem ++ suffix) suffix = some stem := by
   unfold stripKeySuffix
   simp
-
-private def parseSeq20 (stem : Bytes) : Option Nat :=
-  if stem.length == seqWidth then number stem else none
-
-private theorem parseSeq20_seqText {seq : Nat} (small : seq < seqLimit) :
-    parseSeq20 (seqText seq) = some seq := by
-  have hLen : (seqText seq).length = seqWidth := digits_length seqWidth seq
-  have hNum : number (seqText seq) = some seq :=
-    number_digits (Nat.lt_trans small seqLimit_lt_pow)
-  simp [parseSeq20, hLen, hNum]
 
 private def parseEpochSeq41 (stem : Bytes) : Option (Nat × Nat) :=
   if stem.length == 2 * seqWidth + 1 then
@@ -1202,7 +1259,8 @@ theorem CatalogKey.disjoint_format_key {ck : CatalogKey} {fk : Key}
   cases ck with
   | globalRecall id =>
     cases fk with
-    | store | probe _ | lease | tombstone _ _ _ | walTombstone _ _ _ _ =>
+    | store | probe _ | lease | tombstone _ _ _ | walTombstone _ _ _ _
+    | metaTombstone _ _ | walQuarantine _ _ _ =>
       simp only [CatalogKey.parts, CatalogKey.domain?, CatalogKey.relParts, Key.parts,
         List.cons.injEq] at hParts
       exact absurd hParts.1 (by decide)
@@ -1223,6 +1281,8 @@ theorem CatalogKey.disjoint_format_key {ck : CatalogKey} {fk : Key}
     | lease => exact absurd hParts (outside (by decide) (by decide) _)
     | tombstone _ _ _ => exact absurd hParts (outside (by decide) (by decide) _)
     | walTombstone _ _ _ _ => exact absurd hParts (outside (by decide) (by decide) _)
+    | metaTombstone _ _ => exact absurd hParts (outside (by decide) (by decide) _)
+    | walQuarantine _ _ _ => exact absurd hParts (outside (by decide) (by decide) _)
     | pack d id nonce =>
       obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
       simp only [CatalogKey.relParts, List.cons.injEq] at hRel
@@ -1475,6 +1535,14 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
         · exact absurd h1 (by decide)
         · exact absurd h2 (by decide)
       | walTombstone _ _ _ _ =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | metaTombstone _ _ =>
+        rcases domainParts_head hEqParts with h1 | h2
+        · exact absurd h1 (by decide)
+        · exact absurd h2 (by decide)
+      | walQuarantine _ _ _ =>
         rcases domainParts_head hEqParts with h1 | h2
         · exact absurd h1 (by decide)
         · exact absurd h2 (by decide)

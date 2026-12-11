@@ -1,0 +1,16 @@
+{
+  "status": 200,
+  "remembered": [
+    {
+      "timestamp": 1000,
+      "nonce": "wpp-dedup-1"
+    }
+  ],
+  "outcome": "ok",
+  "effects": [],
+  "detail": null,
+  "bytes": "8150a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+  "body": {
+    "nonce": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"
+  }
+}

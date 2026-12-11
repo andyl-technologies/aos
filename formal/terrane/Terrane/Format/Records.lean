@@ -10,13 +10,17 @@ one value of the canonical encoding (`Terrane.Cbor`), so each has exactly one
 byte string, and a reader refuses every other.
 
 ```text
-key                               value
-STORE                             [uuid, 1]  |  [uuid, 1, catalogId]
-gc/lease                          [store uuid, holder, epoch, expiry]
-gc/trash/<domain>/<id>-<nonce>    [epoch, written]
+key                                             value
+STORE                                           [uuid, 1]  |  [uuid, 1, catalogId]
+gc/lease                                        [store uuid, holder, epoch, expiry]
+gc/trash/<domain>/<id>-<nonce>                  [epoch, written]
+gc/trash-wal/<domain>/<writer>/<id>-<nonce>     [epoch, written]
+gc/trash-meta/<domain>/<id64>                   [epoch, written, targetKey]
+gc/quarantine-wal/<domain>/<writer>/<seq20>     [epoch, quarantinedAt, reason]
 
 uuid, store uuid, catalogId   byte string, 16 bytes
-holder                        text (UTF-8): the collector's name for itself
+targetKey                     byte string (rendered catalog key)
+holder, reason                text (UTF-8)
 everything else               unsigned integer; times are seconds of the store's clock
 ```
 
@@ -396,6 +400,128 @@ theorem decodeTombstone_eq_some_iff (bytes : Bytes) (r : Tombstone) :
   rw [← tombstoneLayout_valid_iff]
   exact Layout.decode_eq_some_iff tombstoneLayout_exact bytes r
 
+/-! ## The catalog metadata tombstone -/
+
+/-- The value under `gc/trash-meta/<domain>/<id64>` for two-phase GC of
+immutable catalog metadata artifacts (`hotcache`, `shards`, `pack-dir`). -/
+structure MetaTombstone where
+  /-- The lease epoch of the collector that wrote the tombstone. -/
+  epoch : Nat
+  /-- The store time at which the collector wrote the tombstone. -/
+  written : Nat
+  /-- The rendered S3 key of the tombstoned catalog metadata object. -/
+  targetKey : Bytes
+  deriving DecidableEq, Repr
+
+/-- Whether a metadata tombstone can be written. -/
+def MetaTombstone.wellFormed (r : MetaTombstone) : Bool :=
+  decide (r.epoch < Cbor.limit) && decide (r.written < Cbor.limit) &&
+    decide (r.targetKey.length < Cbor.limit)
+
+/-- How a metadata tombstone is written: `[epoch, written, targetKey]`. -/
+def metaTombstoneLayout : Layout MetaTombstone where
+  toValue r := .array [.uint r.epoch, .uint r.written, .bytes r.targetKey]
+  fromValue
+    | .array [.uint epoch, .uint written, .bytes targetKey] => some ⟨epoch, written, targetKey⟩
+    | _ => none
+
+/-- The metadata tombstone's reader accepts only what its writer writes. -/
+theorem metaTombstoneLayout_exact : metaTombstoneLayout.Exact := by
+  intro v r read
+  simp only [metaTombstoneLayout] at read ⊢
+  split at read
+  · cases read; rfl
+  · cases read
+
+/-- A metadata tombstone is valid exactly when it is well-formed. -/
+theorem metaTombstoneLayout_valid_iff (r : MetaTombstone) :
+    metaTombstoneLayout.Valid r ↔ r.wellFormed = true := by
+  simp [Layout.Valid, MetaTombstone.wellFormed, metaTombstoneLayout, Value.wellFormed,
+    Cbor.wellFormedItems, Cbor.limit, and_assoc]
+
+/-- The bytes of a metadata tombstone. -/
+def encodeMetaTombstone (r : MetaTombstone) : Bytes :=
+  metaTombstoneLayout.encode r
+
+/-- The metadata tombstone a byte string holds. -/
+def decodeMetaTombstone (bytes : Bytes) : Option MetaTombstone :=
+  metaTombstoneLayout.decode bytes
+
+/-- `decodeMetaTombstone` accepts exactly the encodings of well-formed metadata
+tombstones. -/
+theorem decodeMetaTombstone_eq_some_iff (bytes : Bytes) (r : MetaTombstone) :
+    decodeMetaTombstone bytes = some r ↔ r.wellFormed = true ∧ encodeMetaTombstone r = bytes := by
+  rw [← metaTombstoneLayout_valid_iff]
+  exact Layout.decode_eq_some_iff metaTombstoneLayout_exact bytes r
+
+/-! ## The WAL quarantine marker -/
+
+/-- The value under `gc/quarantine-wal/<domain>/<writer>/<seq20>` recording that
+a stuck, gapped, or corrupt WAL segment was quarantined before post-grace deletion. -/
+structure WalQuarantine where
+  /-- The lease epoch of the collector that quarantined the WAL segment. -/
+  epoch : Nat
+  /-- The store time at which the quarantine marker was written. -/
+  quarantinedAt : Nat
+  /-- UTF-8 diagnostic reason (e.g. `"corrupt"`, `"gap"`, `"stuck"`). -/
+  reason : Bytes
+  deriving DecidableEq, Repr
+
+/-- Whether a WAL quarantine marker can be written. -/
+def WalQuarantine.wellFormed (r : WalQuarantine) : Bool :=
+  decide (r.epoch < Cbor.limit) && decide (r.quarantinedAt < Cbor.limit) &&
+    validUtf8 r.reason && decide (r.reason.length < Cbor.limit)
+
+/-- How a WAL quarantine marker is written: `[epoch, quarantinedAt, reason]`. -/
+def walQuarantineLayout : Layout WalQuarantine where
+  toValue r := .array [.uint r.epoch, .uint r.quarantinedAt, .text r.reason]
+  fromValue
+    | .array [.uint epoch, .uint quarantinedAt, .text reason] =>
+      if validUtf8 reason = true then some ⟨epoch, quarantinedAt, reason⟩ else none
+    | _ => none
+
+/-- The WAL quarantine marker's reader accepts only what its writer writes. -/
+theorem walQuarantineLayout_exact : walQuarantineLayout.Exact := by
+  intro v r read
+  simp only [walQuarantineLayout] at read ⊢
+  split at read
+  · split at read
+    · cases read; rfl
+    · cases read
+  · cases read
+
+/-- A WAL quarantine marker is valid exactly when it is well-formed. -/
+theorem walQuarantineLayout_valid_iff (r : WalQuarantine) :
+    walQuarantineLayout.Valid r ↔ r.wellFormed = true := by
+  simp only [WalQuarantine.wellFormed, Bool.and_eq_true, Cbor.limit]
+  constructor
+  · rintro ⟨canonical, back⟩
+    simp only [walQuarantineLayout, Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
+      Cbor.limit] at canonical
+    have hUtf8 : validUtf8 r.reason = true := by
+      simpa [walQuarantineLayout] using back
+    exact ⟨⟨⟨canonical.2.1, canonical.2.2.1⟩, hUtf8⟩, canonical.2.2.2.1.1⟩
+  · rintro ⟨⟨⟨hEpoch, hAt⟩, hUtf8⟩, hLen⟩
+    constructor
+    · simp [walQuarantineLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit,
+        hEpoch, hAt, hUtf8, hLen]
+    · simp [walQuarantineLayout, hUtf8]
+
+/-- The bytes of a WAL quarantine marker. -/
+def encodeWalQuarantine (r : WalQuarantine) : Bytes :=
+  walQuarantineLayout.encode r
+
+/-- The WAL quarantine marker a byte string holds. -/
+def decodeWalQuarantine (bytes : Bytes) : Option WalQuarantine :=
+  walQuarantineLayout.decode bytes
+
+/-- `decodeWalQuarantine` accepts exactly the encodings of well-formed WAL
+quarantine markers. -/
+theorem decodeWalQuarantine_eq_some_iff (bytes : Bytes) (r : WalQuarantine) :
+    decodeWalQuarantine bytes = some r ↔ r.wellFormed = true ∧ encodeWalQuarantine r = bytes := by
+  rw [← walQuarantineLayout_valid_iff]
+  exact Layout.decode_eq_some_iff walQuarantineLayout_exact bytes r
+
 /-! ## The lease and the collector -/
 
 /-- What a running collector remembers between requests. -/
@@ -557,17 +683,28 @@ def walTombstoneKeys (walTombstones : List (Domains.Domain × Bytes × Digest ×
     List Keys.Key :=
   walTombstones.map fun entry => .walTombstone entry.1 entry.2.1 entry.2.2.1 entry.2.2.2
 
+/-- The key of each catalog metadata tombstone in a list of `(domain, id)`. -/
+def metaTombstoneKeys (metaTombstones : List (Domains.Domain × Digest)) : List Keys.Key :=
+  metaTombstones.map fun entry => .metaTombstone entry.1 entry.2
+
+/-- The key of each WAL quarantine marker in a list of `(domain, writer, seq)`. -/
+def walQuarantineKeys (walQuarantines : List (Domains.Domain × Bytes × Nat)) : List Keys.Key :=
+  walQuarantines.map fun entry => .walQuarantine entry.1 entry.2.1 entry.2.2
+
 /-- The requests of a restore, in order. `tag` is the entity tag of the
 `STORE` record as read; `tombstones` is every main-store tombstone a LIST of
 `gc/trash/` returns; `walTombstones` is every WAL delta-pack tombstone a LIST
-of `gc/trash-wal/` returns.
+of `gc/trash-wal/` returns; `metaTombstones` is every metadata tombstone a LIST
+of `gc/trash-meta/` returns; `walQuarantines` is every WAL quarantine marker a
+LIST of `gc/quarantine-wal/` returns.
 
 1. Swap `STORE` to a record with a fresh UUID. From here on no collector of
    the old store may act, whatever else is still in the bucket.
 2. Delete `gc/lease`. It names the old store.
-3. Delete every main-store and WAL delta-pack tombstone. A tombstone copied
-   from the old store carries a wait measured against the old collector's
-   marks; no mark of the new store licenses deleting its pack.
+3. Delete every main-store pack tombstone, WAL delta-pack tombstone, catalog
+   metadata tombstone, and WAL quarantine marker. A tombstone or quarantine
+   marker copied from the old store carries a wait measured against the old
+   collector's marks; no mark of the new store licenses deleting its target.
 
 A restore sends nothing else on `Keys.Key`: it never writes or deletes a ref,
 a log entry, a pack, or an index. For catalog-enabled stores, `restoreRaw`
@@ -579,10 +716,14 @@ the listings in step 3 must be complete (wait out the listing lag after the
 copy). -/
 def restore (fresh : StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
     List (Store.Request Keys.Key Bytes) :=
   .swap .store tag (encodeStore fresh) ::
-    (Keys.Key.lease :: (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones)).map .delete
+    (Keys.Key.lease ::
+      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+       metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines)).map .delete
 
 /-- A raw byte-keyed bucket. -/
 abbrev RawBucket := Store.Bucket Bytes Bytes
@@ -595,27 +736,35 @@ def renderRequest : Store.Request Keys.Key Bytes → Store.Request Bytes Bytes
   | .delete key => .delete (Keys.render key)
 
 /-- The complete raw byte-keyed restore sequence: swaps `STORE`, deletes
-`gc/lease`, deletes every main-store pack tombstone (`gc/trash/...`) and WAL
-delta-pack tombstone (`gc/trash-wal/...`), and deletes every copied per-domain
-compaction lease (`<domain>/leases/compact`) in `compactLeaseDomains`. -/
+`gc/lease`, deletes every main-store pack tombstone (`gc/trash/...`), WAL
+delta-pack tombstone (`gc/trash-wal/...`), catalog metadata tombstone
+(`gc/trash-meta/...`), WAL quarantine marker (`gc/quarantine-wal/...`), and
+copied per-domain compaction lease (`<domain>/leases/compact`) in
+`compactLeaseDomains`. -/
 def restoreRaw (fresh : StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
-    (compactLeaseDomains : List Domains.Domain := []) :
+    (compactLeaseDomains : List Domains.Domain := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
     List (Store.Request Bytes Bytes) :=
-  (restore fresh tag tombstones walTombstones).map renderRequest ++
+  (restore fresh tag tombstones walTombstones metaTombstones walQuarantines).map renderRequest ++
     compactLeaseDomains.map fun d => .delete (Keys.compactLeaseKey d)
 
 /-- DR bucket-copy restore starting from a decoded pre-restore `old : StoreRecord`
 and a fresh 16-byte instance UUID `freshUuid`: preserves `old.catalogId` in the
 new `STORE` record (`old.forRestore freshUuid`) while rotating `uuid` to fence
-all pre-restore leases and clearing `gc/lease`, tombstones, and compaction leases. -/
+all pre-restore leases and clearing `gc/lease`, tombstones, quarantines, and
+compaction leases. -/
 def restoreRawFrom (old : StoreRecord) (freshUuid : Bytes) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
-    (compactLeaseDomains : List Domains.Domain := []) :
+    (compactLeaseDomains : List Domains.Domain := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
     List (Store.Request Bytes Bytes) :=
   restoreRaw (old.forRestore freshUuid) tag tombstones walTombstones compactLeaseDomains
+    metaTombstones walQuarantines
 
 /-- The bucket after a list of requests. -/
 def run (bucket : Bucket) (requests : List (Store.Request Keys.Key Bytes)) : Bucket :=
@@ -666,18 +815,26 @@ theorem runRaw_deletes : ∀ (keys : List Bytes) (bucket : RawBucket) (key : Byt
       simp [Store.Bucket.apply, here, there]
 
 /-- What a restore leaves under every key: nothing under the lease and the
-listed main-store and WAL tombstones, the fresh record under `STORE`
-(preserving its creation time), and everything else as it was. -/
+listed main-store, WAL, metadata tombstones, and WAL quarantine markers, the
+fresh record under `STORE` (preserving its creation time), and everything else
+as it was. -/
 theorem restore_entries {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) (key : Keys.Key) :
-    (run bucket (restore fresh current.tag tombstones walTombstones)).entries key =
-      if key ∈ Keys.Key.lease :: (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones) then none
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) (key : Keys.Key) :
+    (run bucket (restore fresh current.tag tombstones walTombstones metaTombstones walQuarantines)).entries key =
+      if key ∈ Keys.Key.lease ::
+          (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+           metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines) then none
       else if key = .store then
         some ⟨encodeStore fresh, bucket.nextTag, current.created, bucket.now⟩
       else bucket.entries key := by
-  have deleted := run_deletes (Keys.Key.lease :: (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones))
+  have deleted := run_deletes
+    (Keys.Key.lease ::
+      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+       metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines))
     (bucket.apply (.swap .store current.tag (encodeStore fresh))).2 key
   simp only [run, restore, List.foldl_cons] at deleted ⊢
   rw [deleted]
@@ -687,34 +844,41 @@ theorem restore_entries {bucket : Bucket} {current : Store.Entry Bytes}
 theorem restore_store {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) {fresh : StoreRecord}
     (ok : fresh.wellFormed = true) (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
-    ((run bucket (restore fresh current.tag tombstones walTombstones)).entries .store).bind
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
+    ((run bucket (restore fresh current.tag tombstones walTombstones metaTombstones walQuarantines)).entries .store).bind
       (fun entry => decodeStore entry.value) = some fresh := by
   have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨ok, rfl⟩
-  rw [restore_entries read fresh tombstones walTombstones]
-  simp [tombstoneKeys, walTombstoneKeys, record]
+  rw [restore_entries read fresh tombstones walTombstones metaTombstones walQuarantines]
+  simp [tombstoneKeys, walTombstoneKeys, metaTombstoneKeys, walQuarantineKeys, record]
 
 /-- After a restore there is no lease: the first collector of the new store
 creates one. -/
 theorem restore_lease {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
-    (run bucket (restore fresh current.tag tombstones walTombstones)).entries .lease = none := by
-  rw [restore_entries read fresh tombstones walTombstones]
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
+    (run bucket (restore fresh current.tag tombstones walTombstones metaTombstones walQuarantines)).entries .lease = none := by
+  rw [restore_entries read fresh tombstones walTombstones metaTombstones walQuarantines]
   simp
 
-/-- A restore touches `STORE`, `gc/lease`, and tombstones (both main-store and
-WAL delta-pack tombstones), and nothing else: every ref, log entry, pack, and
-index is as it was. -/
+/-- A restore touches `STORE`, `gc/lease`, tombstones (`gc/trash/`,
+`gc/trash-wal/`, `gc/trash-meta/`), and WAL quarantine markers
+(`gc/quarantine-wal/`), and nothing else: every pack and index is as it was. -/
 theorem restore_untouched {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
-    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) {key : Keys.Key}
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) {key : Keys.Key}
     (kept : key.domain?.isSome = true) :
-    (run bucket (restore fresh current.tag tombstones walTombstones)).entries key = bucket.entries key := by
-  rw [restore_entries read fresh tombstones walTombstones]
-  cases key <;> simp [Keys.Key.domain?, tombstoneKeys, walTombstoneKeys] at kept ⊢
+    (run bucket (restore fresh current.tag tombstones walTombstones metaTombstones walQuarantines)).entries key = bucket.entries key := by
+  rw [restore_entries read fresh tombstones walTombstones metaTombstones walQuarantines]
+  cases key <;>
+    simp [Keys.Key.domain?, tombstoneKeys, walTombstoneKeys, metaTombstoneKeys, walQuarantineKeys] at kept ⊢
 
 /-- After a restore whose WAL tombstone listing was complete, no WAL delta pack
 retains a stale `gc/trash-wal/` tombstone. -/
@@ -722,13 +886,15 @@ theorem restore_clears_wal_tombstones {bucket : Bucket} {current : Store.Entry B
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     {walTombstones : List (Domains.Domain × Bytes × Digest × Bytes)}
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
     (completeWal : ∀ domain writer id nonce,
       bucket.entries (.walTombstone domain writer id nonce) ≠ none →
       (domain, writer, id, nonce) ∈ walTombstones)
     (domain : Domains.Domain) (writer : Bytes) (id : Digest) (nonce : Bytes) :
-    (run bucket (restore fresh current.tag tombstones walTombstones)).entries
+    (run bucket (restore fresh current.tag tombstones walTombstones metaTombstones walQuarantines)).entries
       (.walTombstone domain writer id nonce) = none := by
-  rw [restore_entries read fresh tombstones walTombstones]
+  rw [restore_entries read fresh tombstones walTombstones metaTombstones walQuarantines]
   by_cases listed : (domain, writer, id, nonce) ∈ walTombstones
   · have member : Keys.Key.walTombstone domain writer id nonce ∈ walTombstoneKeys walTombstones :=
       List.mem_map.mpr ⟨(domain, writer, id, nonce), listed, rfl⟩
@@ -738,26 +904,33 @@ theorem restore_clears_wal_tombstones {bucket : Bucket} {current : Store.Entry B
     simp [absent]
 
 /-- What `restoreRaw` leaves under every raw byte key: nothing under `gc/lease`,
-any listed main-store tombstone, any listed WAL delta-pack tombstone, or any
-listed per-domain compaction lease; the fresh store record under `STORE`
-(preserving its creation time); and every other key untouched. -/
+any listed tombstone (`gc/trash/`, `gc/trash-wal/`, `gc/trash-meta/`), any
+listed WAL quarantine marker (`gc/quarantine-wal/`), or any listed per-domain
+compaction lease; the fresh store record under `STORE` (preserving its creation
+time); and every other key untouched. -/
 theorem restoreRaw_entries {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
-    (compactLeaseDomains : List Domains.Domain := []) (key : Bytes) :
-    (runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones compactLeaseDomains)).entries key =
+    (compactLeaseDomains : List Domains.Domain := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) (key : Bytes) :
+    (runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines)).entries key =
       if key ∈ (Keys.render .lease ::
-          ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render) ++
+          ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+            metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render) ++
           compactLeaseDomains.map Keys.compactLeaseKey) then none
       else if key = Keys.render .store then
         some ⟨encodeStore fresh, bucket.nextTag, current.created, bucket.now⟩
       else bucket.entries key := by
   let delKeys : List Bytes :=
     Keys.render .lease ::
-      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render) ++
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render) ++
       compactLeaseDomains.map Keys.compactLeaseKey
-  have hMap : restoreRaw fresh current.tag tombstones walTombstones compactLeaseDomains =
+  have hMap : restoreRaw fresh current.tag tombstones walTombstones compactLeaseDomains
+        metaTombstones walQuarantines =
       .swap (Keys.render .store) current.tag (encodeStore fresh) :: delKeys.map .delete := by
     unfold restoreRaw restore
     simp only [delKeys, List.map_cons, renderRequest, List.cons_append, List.map_append,
@@ -787,6 +960,20 @@ private theorem render_store_ne_walTombstone (d : Domains.Domain) (w : Bytes) (i
   simp [Keys.render, Keys.Key.parts, SlashPath.join, Keys.storePart, Keys.gcPart] at h0
   exact absurd h0 (by decide)
 
+private theorem render_store_ne_metaTombstone (d : Domains.Domain) (id : Digest) :
+    Keys.render .store ≠ Keys.render (.metaTombstone d id) := by
+  intro h
+  have h0 := congrArg List.head? h
+  simp [Keys.render, Keys.Key.parts, SlashPath.join, Keys.storePart, Keys.gcPart] at h0
+  exact absurd h0 (by decide)
+
+private theorem render_store_ne_walQuarantine (d : Domains.Domain) (w : Bytes) (seq : Nat) :
+    Keys.render .store ≠ Keys.render (.walQuarantine d w seq) := by
+  intro h
+  have h0 := congrArg List.head? h
+  simp [Keys.render, Keys.Key.parts, SlashPath.join, Keys.storePart, Keys.gcPart] at h0
+  exact absurd h0 (by decide)
+
 private theorem render_store_ne_compactLease (d : Domains.Domain) :
     Keys.render .store ≠ Keys.compactLeaseKey d := by
   intro h
@@ -801,21 +988,26 @@ theorem restoreRaw_store {bucket : RawBucket} {current : Store.Entry Bytes}
     (ok : fresh.wellFormed = true)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
-    (compactLeaseDomains : List Domains.Domain := []) :
+    (compactLeaseDomains : List Domains.Domain := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) :
     ((runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones
-      compactLeaseDomains)).entries (Keys.render .store)).bind
+      compactLeaseDomains metaTombstones walQuarantines)).entries (Keys.render .store)).bind
       (fun entry => decodeStore entry.value) = some fresh := by
   have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨ok, rfl⟩
-  rw [restoreRaw_entries read fresh tombstones walTombstones compactLeaseDomains]
+  rw [restoreRaw_entries read fresh tombstones walTombstones compactLeaseDomains metaTombstones walQuarantines]
   have hNotDel : Keys.render .store ∉ (Keys.render .lease ::
-      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render) ++
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render) ++
       compactLeaseDomains.map Keys.compactLeaseKey) := by
     simp only [List.mem_cons, List.mem_append, List.mem_map, tombstoneKeys, walTombstoneKeys,
-      not_or, not_exists, not_and]
+      metaTombstoneKeys, walQuarantineKeys, not_or, not_exists, not_and]
     refine ⟨⟨render_store_ne_lease, ?_⟩, ?_⟩
-    · rintro k (⟨⟨d, id, nonce⟩, _, rfl⟩ | ⟨⟨d, w, id, nonce⟩, _, rfl⟩) hEq
+    · rintro k (((⟨⟨d, id, nonce⟩, _, rfl⟩ | ⟨⟨d, w, id, nonce⟩, _, rfl⟩) | ⟨⟨d, id⟩, _, rfl⟩) | ⟨⟨d, w, seq⟩, _, rfl⟩) hEq
       · exact render_store_ne_tombstone d id nonce hEq.symm
       · exact render_store_ne_walTombstone d w id nonce hEq.symm
+      · exact render_store_ne_metaTombstone d id hEq.symm
+      · exact render_store_ne_walQuarantine d w seq hEq.symm
     · intro d _ hEq
       exact render_store_ne_compactLease d hEq.symm
   simp only [hNotDel, ↓reduceIte, Option.bind_some, record]
@@ -826,22 +1018,28 @@ theorem restoreRaw_clears_main_tombstones (bucket : RawBucket) (fresh : StoreRec
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
     (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
     {domain : Domains.Domain} {id : Digest} {nonce : Bytes}
     (listed : (domain, id, nonce) ∈ tombstones) :
-    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains)).entries
+    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines)).entries
       (Keys.render (.tombstone domain id nonce)) = none := by
   unfold runRaw restoreRaw restore
   rw [List.foldl_append]
-  have hMap1 : ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map
+  have hMap1 : ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+      metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
       (Store.Request.delete (ν := Bytes))).map renderRequest =
-      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render).map
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render).map
         (Store.Request.delete (ν := Bytes)) := by
     rw [List.map_map, List.map_map]; rfl
   have hMap2 : (compactLeaseDomains.map fun d => (Store.Request.delete (Keys.compactLeaseKey d) : Store.Request Bytes Bytes)) =
       (compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete := by
     rw [List.map_map]; rfl
   simp only [List.map_cons, renderRequest, List.foldl_cons, hMap1, hMap2]
-  change (runRaw (runRaw _ (((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map
+  change (runRaw (runRaw _ (((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+    metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
     Keys.render).map Store.Request.delete))
     ((compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete)).entries
     (Keys.render (.tombstone domain id nonce)) = none
@@ -849,99 +1047,136 @@ theorem restoreRaw_clears_main_tombstones (bucket : RawBucket) (fresh : StoreRec
   have hMain : Keys.Key.tombstone domain id nonce ∈ tombstoneKeys tombstones :=
     List.mem_map.mpr ⟨(domain, id, nonce), listed, rfl⟩
   have hMem : Keys.render (.tombstone domain id nonce) ∈
-      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render :=
+      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+       metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render :=
     List.mem_map.mpr ⟨.tombstone domain id nonce,
-      List.mem_append_left _ hMain, rfl⟩
+      List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hMain)), rfl⟩
   simp only [hMem, ↓reduceIte]
   split <;> rfl
 
 /-- `restoreRaw` leaves every raw bucket key untouched unless it is `STORE`,
-`gc/lease`, a listed tombstone (`gc/trash/` or `gc/trash-wal/`), or a listed
-per-domain compaction lease (`<domain>/leases/compact`). In particular, all
-packs, indexes, L1 manifests, L1 shards, snapshots, timestamps, endorsements,
-recalls, WAL segments, and WAL delta packs survive restore unchanged. -/
+`gc/lease`, a listed tombstone (`gc/trash/`, `gc/trash-wal/`, `gc/trash-meta/`),
+a listed WAL quarantine marker (`gc/quarantine-wal/`), or a listed per-domain
+compaction lease (`<domain>/leases/compact`). In particular, all packs, indexes,
+L1 manifests, L1 shards, snapshots, timestamps, endorsements, recalls, WAL
+segments, and WAL delta packs survive restore unchanged. -/
 theorem restoreRaw_untouched {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
-    (compactLeaseDomains : List Domains.Domain := []) {key : Bytes}
+    (compactLeaseDomains : List Domains.Domain := [])
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) {key : Bytes}
     (hNotStore : key ≠ Keys.render .store)
     (hNotLease : key ≠ Keys.render .lease)
     (hNotTomb : ∀ d id nonce, (d, id, nonce) ∈ tombstones →
       key ≠ Keys.render (.tombstone d id nonce))
     (hNotWalTomb : ∀ d w id nonce, (d, w, id, nonce) ∈ walTombstones →
       key ≠ Keys.render (.walTombstone d w id nonce))
+    (hNotMetaTomb : ∀ d id, (d, id) ∈ metaTombstones →
+      key ≠ Keys.render (.metaTombstone d id))
+    (hNotWalQuar : ∀ d w seq, (d, w, seq) ∈ walQuarantines →
+      key ≠ Keys.render (.walQuarantine d w seq))
     (hNotCompact : ∀ d ∈ compactLeaseDomains, key ≠ Keys.compactLeaseKey d) :
     (runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones
-      compactLeaseDomains)).entries key = bucket.entries key := by
-  rw [restoreRaw_entries read fresh tombstones walTombstones compactLeaseDomains]
+      compactLeaseDomains metaTombstones walQuarantines)).entries key = bucket.entries key := by
+  rw [restoreRaw_entries read fresh tombstones walTombstones compactLeaseDomains metaTombstones walQuarantines]
   have hNotDel : key ∉ (Keys.render .lease ::
-      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render) ++
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render) ++
       compactLeaseDomains.map Keys.compactLeaseKey) := by
     simp only [List.mem_cons, List.mem_append, List.mem_map, tombstoneKeys, walTombstoneKeys,
-      not_or, not_exists, not_and]
+      metaTombstoneKeys, walQuarantineKeys, not_or, not_exists, not_and]
     refine ⟨⟨hNotLease, ?_⟩, ?_⟩
-    · rintro k (⟨⟨d, id, nonce⟩, hMem, rfl⟩ | ⟨⟨d, w, id, nonce⟩, hMem, rfl⟩) hEq
+    · rintro k (((⟨⟨d, id, nonce⟩, hMem, rfl⟩ | ⟨⟨d, w, id, nonce⟩, hMem, rfl⟩) | ⟨⟨d, id⟩, hMem, rfl⟩) | ⟨⟨d, w, seq⟩, hMem, rfl⟩) hEq
       · exact hNotTomb d id nonce hMem hEq.symm
       · exact hNotWalTomb d w id nonce hMem hEq.symm
+      · exact hNotMetaTomb d id hMem hEq.symm
+      · exact hNotWalQuar d w seq hMem hEq.symm
     · intro d hMem hEq
       exact hNotCompact d hMem hEq.symm
   simp only [hNotDel, hNotStore, ↓reduceIte]
 
 /-- Instantiated corollary of `restoreRaw_untouched` for main-store `Keys.Key`s:
-every valid non-`store`, non-`lease`, non-tombstone main-store key (packs,
-indexes, and probes) survives `restoreRaw` completely untouched. -/
+every valid non-`store`, non-`lease`, non-tombstone, non-quarantine main-store
+key (packs, indexes, and probes) survives `restoreRaw` completely untouched. -/
 theorem restoreRaw_preserves_main_key {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
     (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
     (hTombsValid : ∀ d id nonce, (d, id, nonce) ∈ tombstones →
       (Keys.Key.tombstone d id nonce).valid = true)
     (hWalTombsValid : ∀ d w id nonce, (d, w, id, nonce) ∈ walTombstones →
       (Keys.Key.walTombstone d w id nonce).valid = true)
+    (hMetaTombsValid : ∀ d id, (d, id) ∈ metaTombstones →
+      (Keys.Key.metaTombstone d id).valid = true)
+    (hWalQuarValid : ∀ d w seq, (d, w, seq) ∈ walQuarantines →
+      (Keys.Key.walQuarantine d w seq).valid = true)
     (hCompactValid : ∀ d ∈ compactLeaseDomains, Keys.domainValid d = true)
     {k : Keys.Key} (hkValid : k.valid = true)
     (hNotStore : k ≠ .store) (hNotLease : k ≠ .lease)
     (hNotTomb : ∀ d id nonce, k ≠ .tombstone d id nonce)
-    (hNotWalTomb : ∀ d w id nonce, k ≠ .walTombstone d w id nonce) :
+    (hNotWalTomb : ∀ d w id nonce, k ≠ .walTombstone d w id nonce)
+    (hNotMetaTomb : ∀ d id, k ≠ .metaTombstone d id)
+    (hNotWalQuar : ∀ d w seq, k ≠ .walQuarantine d w seq) :
     (runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones
-      compactLeaseDomains)).entries (Keys.render k) = bucket.entries (Keys.render k) := by
-  refine restoreRaw_untouched read fresh tombstones walTombstones compactLeaseDomains ?_ ?_ ?_ ?_ ?_
+      compactLeaseDomains metaTombstones walQuarantines)).entries (Keys.render k) =
+      bucket.entries (Keys.render k) := by
+  refine restoreRaw_untouched read fresh tombstones walTombstones compactLeaseDomains
+    metaTombstones walQuarantines ?_ ?_ ?_ ?_ ?_ ?_ ?_
   · intro hEq; exact hNotStore (Keys.render_injective hkValid rfl hEq)
   · intro hEq; exact hNotLease (Keys.render_injective hkValid rfl hEq)
   · intro d id nonce hMem hEq
     exact hNotTomb d id nonce (Keys.render_injective hkValid (hTombsValid d id nonce hMem) hEq)
   · intro d w id nonce hMem hEq
     exact hNotWalTomb d w id nonce (Keys.render_injective hkValid (hWalTombsValid d w id nonce hMem) hEq)
+  · intro d id hMem hEq
+    exact hNotMetaTomb d id (Keys.render_injective hkValid (hMetaTombsValid d id hMem) hEq)
+  · intro d w seq hMem hEq
+    exact hNotWalQuar d w seq (Keys.render_injective hkValid (hWalQuarValid d w seq hMem) hEq)
   · intro d hMem hEq
     exact Keys.CatalogKey.disjoint_format_key (ck := .compactLease d) (hCompactValid d hMem) hkValid hEq.symm
 
 /-- Instantiated corollary of `restoreRaw_untouched` for `CatalogKey`s: every
 valid non-`compactLease` catalog key (manifests, `_latest`, hotcaches, shards,
-pack directories, snapshots, timestamps, endorsements) survives `restoreRaw`
-completely untouched. -/
+pack directories, snapshots, timestamps, endorsements, recalls) survives
+`restoreRaw` completely untouched. -/
 theorem restoreRaw_preserves_catalog_key {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
     (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
     (hTombsValid : ∀ d id nonce, (d, id, nonce) ∈ tombstones →
       (Keys.Key.tombstone d id nonce).valid = true)
     (hWalTombsValid : ∀ d w id nonce, (d, w, id, nonce) ∈ walTombstones →
       (Keys.Key.walTombstone d w id nonce).valid = true)
+    (hMetaTombsValid : ∀ d id, (d, id) ∈ metaTombstones →
+      (Keys.Key.metaTombstone d id).valid = true)
+    (hWalQuarValid : ∀ d w seq, (d, w, seq) ∈ walQuarantines →
+      (Keys.Key.walQuarantine d w seq).valid = true)
     (hCompactValid : ∀ d ∈ compactLeaseDomains, Keys.domainValid d = true)
     {ck : Keys.CatalogKey} (hckValid : ck.valid = true)
     (hNotCompact : ∀ d, ck ≠ .compactLease d) :
     (runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones
-      compactLeaseDomains)).entries ck.render = bucket.entries ck.render := by
-  refine restoreRaw_untouched read fresh tombstones walTombstones compactLeaseDomains ?_ ?_ ?_ ?_ ?_
+      compactLeaseDomains metaTombstones walQuarantines)).entries ck.render =
+      bucket.entries ck.render := by
+  refine restoreRaw_untouched read fresh tombstones walTombstones compactLeaseDomains
+    metaTombstones walQuarantines ?_ ?_ ?_ ?_ ?_ ?_ ?_
   · exact Keys.CatalogKey.disjoint_format_key hckValid rfl
   · exact Keys.CatalogKey.disjoint_format_key hckValid rfl
   · intro d id nonce hMem
     exact Keys.CatalogKey.disjoint_format_key hckValid (hTombsValid d id nonce hMem)
   · intro d w id nonce hMem
     exact Keys.CatalogKey.disjoint_format_key hckValid (hWalTombsValid d w id nonce hMem)
+  · intro d id hMem
+    exact Keys.CatalogKey.disjoint_format_key hckValid (hMetaTombsValid d id hMem)
+  · intro d w seq hMem
+    exact Keys.CatalogKey.disjoint_format_key hckValid (hWalQuarValid d w seq hMem)
   · intro d hMem hEq
     exact hNotCompact d (Keys.CatalogKey.render_injective hckValid (hCompactValid d hMem) hEq)
 
@@ -953,21 +1188,33 @@ theorem restoreRaw_preserves_wal_key {bucket : RawBucket} {current : Store.Entry
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
     (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
     (hTombsValid : ∀ d id nonce, (d, id, nonce) ∈ tombstones →
       (Keys.Key.tombstone d id nonce).valid = true)
     (hWalTombsValid : ∀ d w id nonce, (d, w, id, nonce) ∈ walTombstones →
       (Keys.Key.walTombstone d w id nonce).valid = true)
+    (hMetaTombsValid : ∀ d id, (d, id) ∈ metaTombstones →
+      (Keys.Key.metaTombstone d id).valid = true)
+    (hWalQuarValid : ∀ d w seq, (d, w, seq) ∈ walQuarantines →
+      (Keys.Key.walQuarantine d w seq).valid = true)
     (hCompactValid : ∀ d ∈ compactLeaseDomains, Keys.domainValid d = true)
     {wk : Wal.WalKey} (hwkValid : wk.valid = true) :
     (runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones
-      compactLeaseDomains)).entries wk.render = bucket.entries wk.render := by
-  refine restoreRaw_untouched read fresh tombstones walTombstones compactLeaseDomains ?_ ?_ ?_ ?_ ?_
+      compactLeaseDomains metaTombstones walQuarantines)).entries wk.render =
+      bucket.entries wk.render := by
+  refine restoreRaw_untouched read fresh tombstones walTombstones compactLeaseDomains
+    metaTombstones walQuarantines ?_ ?_ ?_ ?_ ?_ ?_ ?_
   · exact Wal.disjoint_from_main_store hwkValid rfl
   · exact Wal.disjoint_from_main_store hwkValid rfl
   · intro d id nonce hMem
     exact Wal.disjoint_from_main_store hwkValid (hTombsValid d id nonce hMem)
   · intro d w id nonce hMem
     exact Wal.disjoint_from_main_store hwkValid (hWalTombsValid d w id nonce hMem)
+  · intro d id hMem
+    exact Wal.disjoint_from_main_store hwkValid (hMetaTombsValid d id hMem)
+  · intro d w seq hMem
+    exact Wal.disjoint_from_main_store hwkValid (hWalQuarValid d w seq hMem)
   · intro d hMem
     exact Wal.disjoint_from_catalog_key (ck := .compactLease d) hwkValid (hCompactValid d hMem)
 
@@ -976,9 +1223,12 @@ theorem restoreRaw_preserves_wal_key {bucket : RawBucket} {current : Store.Entry
 theorem restore_clears_compact_leases (bucket : RawBucket) (fresh : StoreRecord) (tag : Nat)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
-    (compactLeaseDomains : List Domains.Domain) {domain : Domains.Domain}
+    (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := []) {domain : Domains.Domain}
     (listed : domain ∈ compactLeaseDomains) :
-    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains)).entries
+    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines)).entries
       (Keys.compactLeaseKey domain) = none := by
   unfold runRaw restoreRaw
   rw [List.foldl_append]
@@ -999,22 +1249,28 @@ theorem restoreRaw_clears_wal_tombstones (bucket : RawBucket) (fresh : StoreReco
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
     (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest) := [])
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
     {domain : Domains.Domain} {writer : Bytes} {id : Digest} {nonce : Bytes}
     (listed : (domain, writer, id, nonce) ∈ walTombstones) :
-    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains)).entries
+    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines)).entries
       (Keys.render (.walTombstone domain writer id nonce)) = none := by
   unfold runRaw restoreRaw restore
   rw [List.foldl_append]
-  have hMap1 : ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map
+  have hMap1 : ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+      metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
       (Store.Request.delete (ν := Bytes))).map renderRequest =
-      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render).map
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render).map
         (Store.Request.delete (ν := Bytes)) := by
     rw [List.map_map, List.map_map]; rfl
   have hMap2 : (compactLeaseDomains.map fun d => (Store.Request.delete (Keys.compactLeaseKey d) : Store.Request Bytes Bytes)) =
       (compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete := by
     rw [List.map_map]; rfl
   simp only [List.map_cons, renderRequest, List.foldl_cons, hMap1, hMap2]
-  change (runRaw (runRaw _ (((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map
+  change (runRaw (runRaw _ (((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+    metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
     Keys.render).map Store.Request.delete))
     ((compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete)).entries
     (Keys.render (.walTombstone domain writer id nonce)) = none
@@ -1022,9 +1278,94 @@ theorem restoreRaw_clears_wal_tombstones (bucket : RawBucket) (fresh : StoreReco
   have hWal : Keys.Key.walTombstone domain writer id nonce ∈ walTombstoneKeys walTombstones :=
     List.mem_map.mpr ⟨(domain, writer, id, nonce), listed, rfl⟩
   have hMem : Keys.render (.walTombstone domain writer id nonce) ∈
-      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render :=
+      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+       metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render :=
     List.mem_map.mpr ⟨.walTombstone domain writer id nonce,
-      List.mem_append_right _ hWal, rfl⟩
+      List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hWal)), rfl⟩
+  simp only [hMem, ↓reduceIte]
+  split <;> rfl
+
+/-- `restoreRaw` clears every listed catalog metadata tombstone
+(`gc/trash-meta/...`) in a raw byte-keyed bucket. -/
+theorem restoreRaw_clears_meta_tombstones (bucket : RawBucket) (fresh : StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
+    (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest))
+    (walQuarantines : List (Domains.Domain × Bytes × Nat) := [])
+    {domain : Domains.Domain} {id : Digest}
+    (listed : (domain, id) ∈ metaTombstones) :
+    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines)).entries
+      (Keys.render (.metaTombstone domain id)) = none := by
+  unfold runRaw restoreRaw restore
+  rw [List.foldl_append]
+  have hMap1 : ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+      metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
+      (Store.Request.delete (ν := Bytes))).map renderRequest =
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render).map
+        (Store.Request.delete (ν := Bytes)) := by
+    rw [List.map_map, List.map_map]; rfl
+  have hMap2 : (compactLeaseDomains.map fun d => (Store.Request.delete (Keys.compactLeaseKey d) : Store.Request Bytes Bytes)) =
+      (compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete := by
+    rw [List.map_map]; rfl
+  simp only [List.map_cons, renderRequest, List.foldl_cons, hMap1, hMap2]
+  change (runRaw (runRaw _ (((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+    metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
+    Keys.render).map Store.Request.delete))
+    ((compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete)).entries
+    (Keys.render (.metaTombstone domain id)) = none
+  rw [runRaw_deletes, runRaw_deletes]
+  have hMeta : Keys.Key.metaTombstone domain id ∈ metaTombstoneKeys metaTombstones :=
+    List.mem_map.mpr ⟨(domain, id), listed, rfl⟩
+  have hMem : Keys.render (.metaTombstone domain id) ∈
+      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+       metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render :=
+    List.mem_map.mpr ⟨.metaTombstone domain id,
+      List.mem_append_left _ (List.mem_append_right _ hMeta), rfl⟩
+  simp only [hMem, ↓reduceIte]
+  split <;> rfl
+
+/-- `restoreRaw` clears every listed WAL quarantine marker
+(`gc/quarantine-wal/...`) in a raw byte-keyed bucket. -/
+theorem restoreRaw_clears_wal_quarantines (bucket : RawBucket) (fresh : StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes))
+    (compactLeaseDomains : List Domains.Domain)
+    (metaTombstones : List (Domains.Domain × Digest))
+    (walQuarantines : List (Domains.Domain × Bytes × Nat))
+    {domain : Domains.Domain} {writer : Bytes} {seq : Nat}
+    (listed : (domain, writer, seq) ∈ walQuarantines) :
+    (runRaw bucket (restoreRaw fresh tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines)).entries
+      (Keys.render (.walQuarantine domain writer seq)) = none := by
+  unfold runRaw restoreRaw restore
+  rw [List.foldl_append]
+  have hMap1 : ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+      metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
+      (Store.Request.delete (ν := Bytes))).map renderRequest =
+      ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+        metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render).map
+        (Store.Request.delete (ν := Bytes)) := by
+    rw [List.map_map, List.map_map]; rfl
+  have hMap2 : (compactLeaseDomains.map fun d => (Store.Request.delete (Keys.compactLeaseKey d) : Store.Request Bytes Bytes)) =
+      (compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete := by
+    rw [List.map_map]; rfl
+  simp only [List.map_cons, renderRequest, List.foldl_cons, hMap1, hMap2]
+  change (runRaw (runRaw _ (((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+    metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map
+    Keys.render).map Store.Request.delete))
+    ((compactLeaseDomains.map Keys.compactLeaseKey).map Store.Request.delete)).entries
+    (Keys.render (.walQuarantine domain writer seq)) = none
+  rw [runRaw_deletes, runRaw_deletes]
+  have hQuar : Keys.Key.walQuarantine domain writer seq ∈ walQuarantineKeys walQuarantines :=
+    List.mem_map.mpr ⟨(domain, writer, seq), listed, rfl⟩
+  have hMem : Keys.render (.walQuarantine domain writer seq) ∈
+      (tombstoneKeys tombstones ++ walTombstoneKeys walTombstones ++
+       metaTombstoneKeys metaTombstones ++ walQuarantineKeys walQuarantines).map Keys.render :=
+    List.mem_map.mpr ⟨.walQuarantine domain writer seq,
+      List.mem_append_right _ hQuar, rfl⟩
   simp only [hMem, ↓reduceIte]
   split <;> rfl
 
