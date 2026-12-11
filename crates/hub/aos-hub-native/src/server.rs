@@ -212,18 +212,24 @@ pub async fn router_with_hybrid_ingress_and_direct(
     .await
 }
 
-/// Builds a paired Native origin with an explicitly selected upload transport.
+/// Builds a paired Native origin with an explicitly selected upload transport,
+/// failing fast if router configuration is invalid.
 ///
 /// Worker proxy mode changes client discovery only. Signed ingress, remote
 /// storage execution, and rejection of bulk bodies at Native remain enforced.
-pub async fn router_with_hybrid_upload_mode(
+///
+/// # Errors
+///
+/// Returns an error if `state.deployment_id` is invalid or the direct-upload
+/// transport factory cannot be constructed.
+pub async fn try_router_with_hybrid_upload_mode(
     state: Arc<AppState>,
     key: Arc<aos_hub_db::hybrid_ingress::HybridIngressKey>,
     deployment_id: String,
     work: Arc<crate::storage_work::RemoteStorageWorkClient>,
     direct: Option<Arc<dyn crate::direct_upload::DirectUploadTransportFactory>>,
     upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
-) -> Router {
+) -> anyhow::Result<Router> {
     let surface: Arc<dyn aos_hub_service::fetch::SurfaceProvider> = Arc::new(
         crate::storage_work::HybridSurfaceProvider::new(Arc::clone(&state.db), Arc::clone(&work)),
     );
@@ -240,8 +246,8 @@ pub async fn router_with_hybrid_upload_mode(
         direct,
         upload_mode,
     )
-    .await;
-    Router::new()
+    .await?;
+    Ok(Router::new()
         .fallback_service(app)
         .layer(axum::middleware::from_fn(move |request, next| {
             let key = Arc::clone(&key);
@@ -259,7 +265,30 @@ pub async fn router_with_hybrid_upload_mode(
                 )
                 .await
             }
-        }))
+        })))
+}
+
+/// Builds a paired Native origin with an explicitly selected upload transport.
+///
+/// Worker proxy mode changes client discovery only. Signed ingress, remote
+/// storage execution, and rejection of bulk bodies at Native remain enforced.
+pub async fn router_with_hybrid_upload_mode(
+    state: Arc<AppState>,
+    key: Arc<aos_hub_db::hybrid_ingress::HybridIngressKey>,
+    deployment_id: String,
+    work: Arc<crate::storage_work::RemoteStorageWorkClient>,
+    direct: Option<Arc<dyn crate::direct_upload::DirectUploadTransportFactory>>,
+    upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+) -> Router {
+    match try_router_with_hybrid_upload_mode(state, key, deployment_id, work, direct, upload_mode)
+        .await
+    {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "hybrid router configuration is invalid");
+            Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+        }
+    }
 }
 
 async fn verify_hybrid_ingress(
@@ -531,6 +560,29 @@ async fn verify_hybrid_ingress(
     response
 }
 
+/// Builds the native router with optional listener-authenticated transport
+/// evidence, failing fast when configuration is invalid.
+///
+/// # Errors
+///
+/// Returns an error if `state.deployment_id` is invalid,
+/// `HUB_NATIVE_VERIFY_CONCURRENCY` cannot be parsed or is zero, or
+/// direct-upload runtime initialization fails.
+pub async fn try_router_with_transport(
+    state: Arc<AppState>,
+    transport: Option<aos_hub_service::connect::VerifiedTransport>,
+) -> anyhow::Result<Router> {
+    router_with_ports(
+        state,
+        transport,
+        None,
+        None,
+        None,
+        aos_hub_db::hybrid_upload::HybridUploadMode::default(),
+    )
+    .await
+}
+
 /// Builds the native router with optional listener-authenticated transport evidence.
 ///
 /// # Examples
@@ -547,15 +599,13 @@ pub async fn router_with_transport(
     state: Arc<AppState>,
     transport: Option<aos_hub_service::connect::VerifiedTransport>,
 ) -> Router {
-    router_with_ports(
-        state,
-        transport,
-        None,
-        None,
-        None,
-        aos_hub_db::hybrid_upload::HybridUploadMode::default(),
-    )
-    .await
+    match try_router_with_transport(state, transport).await {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "native router configuration is invalid");
+            Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+        }
+    }
 }
 
 async fn router_with_ports(
@@ -565,7 +615,7 @@ async fn router_with_ports(
     write_override: Option<Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider>>,
     direct_factory: Option<Arc<dyn crate::direct_upload::DirectUploadTransportFactory>>,
     upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
-) -> Router {
+) -> anyhow::Result<Router> {
     let hybrid_delivery = surface_override.is_some();
     let surface: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
         surface_override.clone().unwrap_or_else(|| {
@@ -634,18 +684,9 @@ async fn router_with_ports(
     .with_origin_fetch(Arc::new(crate::coreports::ReqwestOriginFetch::new(
         state.http.clone(),
     )));
-    rpc_service = match rpc_service.with_deployment_id(state.deployment_id.clone()) {
-        Ok(service) => service,
-        Err(_) => {
-            tracing::error!("configured deployment identity is invalid");
-            return Router::new().fallback(|| async {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "deployment identity configuration is invalid",
-                )
-            });
-        }
-    };
+    rpc_service = rpc_service
+        .with_deployment_id(state.deployment_id.clone())
+        .map_err(|error| anyhow::anyhow!("configured deployment identity is invalid: {error}"))?;
     if hybrid_delivery {
         // This branch is reached only with the actual paired RemoteStorageWorkClient.
         rpc_service = rpc_service
@@ -672,45 +713,45 @@ async fn router_with_ports(
     let native_direct = if !hybrid_delivery {
         let maximum_parallel = std::env::var("HUB_NATIVE_VERIFY_CONCURRENCY")
             .ok()
-            .map(|value| value.parse::<usize>())
-            .transpose()
-            .map_err(|_| ());
-        match maximum_parallel.and_then(|value| {
-            crate::direct_upload::native::NativeDirectUpload::new(
-                Arc::clone(&state.db),
-                Arc::clone(&rpc_service),
-                state.auth.jwt_keys.clone(),
-                state.deployment_id.clone(),
-                Arc::clone(&state.secret_versions),
-                state.http.clone(),
-                value.unwrap_or(4),
-            )
-            .map_err(|_| ())
-        }) {
-            Ok(runtime) => Some(runtime),
-            Err(_) => {
-                tracing::error!("Native direct upload configuration is invalid");
-                return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
-            }
-        }
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| {
+                value.trim().parse::<usize>().map_err(|error| {
+                    anyhow::anyhow!("HUB_NATIVE_VERIFY_CONCURRENCY must be an integer: {error}")
+                })
+            })
+            .transpose()?
+            .unwrap_or(4);
+        let runtime = crate::direct_upload::native::NativeDirectUpload::new(
+            Arc::clone(&state.db),
+            Arc::clone(&rpc_service),
+            state.auth.jwt_keys.clone(),
+            state.deployment_id.clone(),
+            Arc::clone(&state.secret_versions),
+            state.http.clone(),
+            maximum_parallel,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("native direct upload configuration is invalid: {error:#}")
+        })?;
+        Some(runtime)
     } else {
         None
     };
     let direct = match (direct_factory, state.deployment_id.as_deref()) {
-        (Some(factory), Some(deployment)) => match factory.build(
-            Arc::clone(&state.db),
-            Arc::clone(&rpc_service),
-            state.auth.jwt_keys.clone(),
-            deployment,
-        ) {
-            Ok(transport) => Some(transport),
-            Err(_) => {
-                tracing::error!("direct upload runtime configuration is invalid");
-                return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
-            }
-        },
+        (Some(factory), Some(deployment)) => Some(
+            factory
+                .build(
+                    Arc::clone(&state.db),
+                    Arc::clone(&rpc_service),
+                    state.auth.jwt_keys.clone(),
+                    deployment,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("direct upload runtime configuration is invalid: {error:#}")
+                })?,
+        ),
         (Some(_), None) => {
-            return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+            anyhow::bail!("direct upload runtime requires a configured HUB_DEPLOYMENT_ID");
         }
         (None, _) => None,
     };
@@ -813,7 +854,7 @@ async fn router_with_ports(
         ));
     // Typed domain/IP endpoints select the most-specific route before
     // any internal handler matches. Outermost so it runs first on the way in.
-    match transport {
+    let routed = match transport {
         Some(transport) => aos_hub_service::connect::with_route_dispatch_transport(
             app,
             dispatch_service,
@@ -825,7 +866,8 @@ async fn router_with_ports(
             dispatch_service,
             state.delivery_attestation_verifier.clone(),
         ),
-    }
+    };
+    Ok(routed)
 }
 
 /// Dispatches a nested registry console request ahead of browse wildcards.
@@ -2042,6 +2084,22 @@ mod hybrid_ingress_tests {
                 .unwrap()
                 .status(),
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn try_router_fails_fast_on_invalid_deployment_id() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let mut state = AppState::new(db, "https://hub.example.test".into()).await;
+        // Empty deployment_id is rejected by RpcService::with_deployment_id.
+        state.deployment_id = Some(String::new());
+        let err = try_router_with_transport(Arc::new(state), None)
+            .await
+            .err()
+            .expect("empty deployment_id must fail fast instead of serving 503");
+        assert!(
+            format!("{err:#}").contains("deployment identity"),
+            "unexpected error: {err:#}"
         );
     }
 }

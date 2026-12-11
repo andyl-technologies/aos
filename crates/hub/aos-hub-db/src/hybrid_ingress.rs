@@ -595,6 +595,50 @@ impl HybridIngressKey {
         })
     }
 
+    /// Creates a signer and verifier from a UTF-8 secret, trimming accidental
+    /// trailing CR/LF line endings so Worker secrets and mounted secret files
+    /// agree consistently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when the trimmed secret contains
+    /// fewer than 32 bytes.
+    pub fn from_utf8_secret(raw: &str) -> Result<Self, HybridIngressError> {
+        Self::new(raw.trim_end_matches(['\r', '\n']).as_bytes())
+    }
+
+    /// Adds a previous verification-only key for zero-downtime secret rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when the previous key contains
+    /// fewer than 32 bytes.
+    pub fn with_previous(mut self, previous: impl AsRef<[u8]>) -> Result<Self, HybridIngressError> {
+        let previous = previous.as_ref();
+        if previous.len() < 32 {
+            return Err(HybridIngressError::WeakKey);
+        }
+        if previous != self.bytes.as_slice()
+            && !self
+                .previous_keys
+                .iter()
+                .any(|existing| existing.as_slice() == previous)
+        {
+            self.previous_keys.push(previous.to_vec());
+        }
+        Ok(self)
+    }
+
+    /// Adds a previous UTF-8 verification-only key, trimming trailing CR/LF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when the trimmed key contains
+    /// fewer than 32 bytes.
+    pub fn with_previous_utf8(self, raw: &str) -> Result<Self, HybridIngressError> {
+        self.with_previous(raw.trim_end_matches(['\r', '\n']).as_bytes())
+    }
+
     /// Creates a multi-key signer and verifier that signs with `primary` and
     /// verifies against `primary` followed by every key in `previous`.
     ///
@@ -1277,6 +1321,60 @@ mod tests {
                 131,
             ),
             Err(HybridIngressError::InvalidTime)
+        );
+    }
+
+    #[test]
+    fn dual_key_rotation_and_utf8_newline_trimming() {
+        let old_secret = "old-hybrid-ingress-secret-material-0001";
+        let new_secret = "new-hybrid-ingress-secret-material-0002";
+        let old_key = HybridIngressKey::from_utf8_secret(&format!("{old_secret}\r\n")).unwrap();
+        let new_key = HybridIngressKey::from_utf8_secret(&format!("{new_secret}\n"))
+            .unwrap()
+            .with_previous_utf8(&format!("{old_secret}\n"))
+            .unwrap();
+        let stranger = HybridIngressKey::new([9; 32]).unwrap();
+
+        let old_signed = old_key.sign(&assertion()).unwrap();
+        let new_signed = new_key.sign(&assertion()).unwrap();
+        let stranger_signed = stranger.sign(&assertion()).unwrap();
+
+        assert_eq!(
+            new_key
+                .verify(
+                    &old_signed,
+                    "deployment-1",
+                    "POST",
+                    "/aos.hub.v1.RegistryService/List?view=all",
+                    b"body",
+                    110,
+                )
+                .unwrap(),
+            assertion()
+        );
+        assert_eq!(
+            new_key
+                .verify(
+                    &new_signed,
+                    "deployment-1",
+                    "POST",
+                    "/aos.hub.v1.RegistryService/List?view=all",
+                    b"body",
+                    110,
+                )
+                .unwrap(),
+            assertion()
+        );
+        assert_eq!(
+            new_key.verify(
+                &stranger_signed,
+                "deployment-1",
+                "POST",
+                "/aos.hub.v1.RegistryService/List?view=all",
+                b"body",
+                110,
+            ),
+            Err(HybridIngressError::InvalidSignature)
         );
     }
 

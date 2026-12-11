@@ -95,8 +95,9 @@ const COMPAT_DATE: &str = "2024-09-23";
 const INDEXER_CRON: &str = "*/15 * * * *";
 /// CPU budget for maintenance and Queue invocations that verify full surfaces.
 const WORKER_CPU_LIMIT_MS: u32 = 300_000;
-/// Subrequest budget for bounded walks of large published registry surfaces.
-const WORKER_SUBREQUEST_LIMIT: u32 = 100_000;
+/// Default subrequest budget matching the standard Cloudflare Workers Paid plan
+/// ceiling (higher Enterprise limits can be configured explicitly).
+const WORKER_SUBREQUEST_LIMIT: u32 = 1_000;
 /// Default DNS-over-HTTPS JSON endpoint for domain verification probes.
 pub const DEFAULT_DNS_JSON_ENDPOINT: &str = "https://dns.google/resolve";
 /// Default Worker request sharding mode (`"off"`, `"read"`, or `"on"`).
@@ -724,7 +725,6 @@ pub fn render_hybrid_wrangler_toml_with_extras(
     } else {
         ""
     };
-    let ratelimits = render_ratelimits(&extras.rate_limit_namespaces);
     let observability = render_observability(extras.observability, extras.head_sampling_rate);
 
     Ok(format!(
@@ -767,7 +767,6 @@ pub fn render_hybrid_wrangler_toml_with_extras(
          \n[[migrations]]\n\
          tag = \"hybrid-authority-state-v1\"\n\
          new_sqlite_classes = [\"HybridAuthorityState\"]\n\
-         {ratelimits}\
          {direct_bindings}\
          {observability}",
         name = toml_string(&cfg.name),
@@ -3031,14 +3030,10 @@ mod tests {
             Some(r#"{"version":1}"#)
         );
 
-        let ratelimits = parsed["ratelimits"].as_array().expect("ratelimits");
-        assert_eq!(ratelimits.len(), 3);
-        assert_eq!(ratelimits[0]["name"].as_str(), Some("RL_BURST5"));
-        assert_eq!(ratelimits[0]["namespace_id"].as_str(), Some("3001"));
-        assert_eq!(ratelimits[1]["name"].as_str(), Some("RL_BURST10"));
-        assert_eq!(ratelimits[1]["namespace_id"].as_str(), Some("3002"));
-        assert_eq!(ratelimits[2]["name"].as_str(), Some("RL_BROWSE120"));
-        assert_eq!(ratelimits[2]["namespace_id"].as_str(), Some("3003"));
+        // Hybrid Workers enforce admission through OriginShield rather than
+        // unused worker-only RL_* bindings.
+        assert!(parsed.get("ratelimits").is_none());
+        assert_eq!(parsed["limits"]["subrequests"].as_integer(), Some(1_000));
 
         let consumers = parsed["queues"]["consumers"]
             .as_array()

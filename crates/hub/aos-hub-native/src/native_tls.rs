@@ -7,7 +7,7 @@
 
 use std::io::{self, BufReader};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use axum::serve::Listener;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use futures_util::FutureExt as _;
+use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsStream;
@@ -27,14 +28,24 @@ use tokio_rustls::TlsAcceptor;
 // memory and CPU committed before a peer completes transport authentication.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PENDING_HANDSHAKES: usize = 128;
+const DEFAULT_CERT_RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
 type AcceptedTlsConnection = (TlsStream<tokio::net::TcpStream>, SocketAddr);
 type PendingHandshake = BoxFuture<'static, Option<AcceptedTlsConnection>>;
 
-/// A TCP listener that bounds TLS authentication and enforces one SNI name.
+/// A TCP listener that bounds TLS authentication, enforces one SNI name,
+/// and hot-reloads renewed PEM certificate and private-key files without
+/// restarting the process.
 pub struct NativeTlsListener {
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    certificate_file: PathBuf,
+    private_key_file: PathBuf,
+    last_fingerprint: [u8; 32],
+    reload_interval: Duration,
+    last_reload_check: tokio::time::Instant,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
     expected_server_name: Arc<str>,
     pending_handshakes: FuturesUnordered<PendingHandshake>,
     handshake_timeout: Duration,
@@ -48,8 +59,58 @@ pub struct NativeTlsPeer(
     pub SocketAddr,
 );
 
+fn read_tls_material(certificate_file: &Path, private_key_file: &Path) -> Result<(Vec<u8>, Vec<u8>, [u8; 32])> {
+    let cert_bytes = std::fs::read(certificate_file)
+        .with_context(|| format!("opening TLS certificate {}", certificate_file.display()))?;
+    let key_bytes = std::fs::read(private_key_file)
+        .with_context(|| format!("opening TLS private key {}", private_key_file.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update((cert_bytes.len() as u64).to_be_bytes());
+    hasher.update(&cert_bytes);
+    hasher.update((key_bytes.len() as u64).to_be_bytes());
+    hasher.update(&key_bytes);
+    let fingerprint: [u8; 32] = hasher.finalize().into();
+    Ok((cert_bytes, key_bytes, fingerprint))
+}
+
+fn build_tls_acceptor(cert_bytes: &[u8], key_bytes: &[u8]) -> Result<TlsAcceptor> {
+    let certificates = rustls_pemfile::certs(&mut BufReader::new(cert_bytes))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    anyhow::ensure!(!certificates.is_empty(), "TLS certificate file is empty");
+
+    let private_key = rustls_pemfile::private_key(&mut BufReader::new(key_bytes))?
+        .context("TLS private-key file contains no supported key")?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("selecting safe TLS protocol versions")?
+    .with_no_client_auth()
+    .with_single_cert(certificates, private_key)
+    .context("TLS certificate and private key are incompatible")?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
 impl NativeTlsListener {
+    /// Validates that `certificate_file` and `private_key_file` exist, parse
+    /// cleanly as PEM, and form a matching TLS certificate/key pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either file cannot be read, contains no usable
+    /// material, or the key does not match the certificate.
+    pub fn validate_files(certificate_file: &Path, private_key_file: &Path) -> Result<()> {
+        let (cert_bytes, key_bytes, _) = read_tls_material(certificate_file, private_key_file)?;
+        let _ = build_tls_acceptor(&cert_bytes, &key_bytes)?;
+        Ok(())
+    }
+
     /// Configures a TLS listener from PEM certificate and private-key files.
+    ///
+    /// Renewed files on disk are picked up automatically on a periodic check
+    /// interval (and immediately on `SIGHUP` on Unix). If a reload fails
+    /// (for example during an in-progress non-atomic write), the previously
+    /// valid certificate remains active.
     ///
     /// # Errors
     ///
@@ -61,28 +122,22 @@ impl NativeTlsListener {
         private_key_file: &Path,
         expected_server_name: String,
     ) -> Result<Self> {
-        let certificate = std::fs::File::open(certificate_file)
-            .with_context(|| format!("opening TLS certificate {}", certificate_file.display()))?;
-        let certificates = rustls_pemfile::certs(&mut BufReader::new(certificate))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        anyhow::ensure!(!certificates.is_empty(), "TLS certificate file is empty");
-
-        let private_key = std::fs::File::open(private_key_file)
-            .with_context(|| format!("opening TLS private key {}", private_key_file.display()))?;
-        let private_key = rustls_pemfile::private_key(&mut BufReader::new(private_key))?
-            .context("TLS private-key file contains no supported key")?;
-        let config = ServerConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .context("selecting safe TLS protocol versions")?
-        .with_no_client_auth()
-        .with_single_cert(certificates, private_key)
-        .context("TLS certificate and private key are incompatible")?;
+        let (cert_bytes, key_bytes, fingerprint) =
+            read_tls_material(certificate_file, private_key_file)?;
+        let acceptor = build_tls_acceptor(&cert_bytes, &key_bytes)?;
+        #[cfg(unix)]
+        let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
         Ok(Self {
             listener,
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+            acceptor,
+            certificate_file: certificate_file.to_path_buf(),
+            private_key_file: private_key_file.to_path_buf(),
+            last_fingerprint: fingerprint,
+            reload_interval: DEFAULT_CERT_RELOAD_INTERVAL,
+            last_reload_check: tokio::time::Instant::now(),
+            #[cfg(unix)]
+            sighup,
             expected_server_name: expected_server_name.into(),
             pending_handshakes: FuturesUnordered::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
@@ -90,7 +145,67 @@ impl NativeTlsListener {
         })
     }
 
+    /// Checks whether the PEM files changed on disk and hot-swaps the active
+    /// [`TlsAcceptor`] when valid new material is present.
+    fn maybe_reload(&mut self, force: bool) {
+        if !force && self.last_reload_check.elapsed() < self.reload_interval {
+            return;
+        }
+        self.last_reload_check = tokio::time::Instant::now();
+        let (cert_bytes, key_bytes, fingerprint) =
+            match read_tls_material(&self.certificate_file, &self.private_key_file) {
+                Ok(material) => material,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        certificate = %self.certificate_file.display(),
+                        "failed to read TLS certificate/key during reload; keeping active certificate"
+                    );
+                    return;
+                }
+            };
+        if fingerprint == self.last_fingerprint {
+            return;
+        }
+        match build_tls_acceptor(&cert_bytes, &key_bytes) {
+            Ok(acceptor) => {
+                self.acceptor = acceptor;
+                self.last_fingerprint = fingerprint;
+                tracing::info!(
+                    certificate = %self.certificate_file.display(),
+                    "reloaded native TLS certificate and private key"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    certificate = %self.certificate_file.display(),
+                    "failed to parse renewed TLS certificate/key; keeping active certificate"
+                );
+            }
+        }
+    }
+
+    async fn wait_sighup(#[cfg(unix)] sighup: &mut Option<tokio::signal::unix::Signal>) {
+        #[cfg(unix)]
+        {
+            match sighup {
+                Some(signal) => {
+                    if signal.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await
+        }
+    }
+
     fn start_handshake(&mut self, stream: tokio::net::TcpStream, peer: SocketAddr) {
+        self.maybe_reload(false);
         // A small response must not wait for acknowledgement of TLS handshake
         // records. This matters for control callers opening a fresh connection.
         if let Err(error) = stream.set_nodelay(true) {
@@ -147,10 +262,17 @@ impl Listener for NativeTlsListener {
             }
 
             if self.pending_handshakes.is_empty() {
-                match self.listener.accept().await {
-                    Ok((stream, peer)) => self.start_handshake(stream, peer),
-                    Err(error) => {
-                        tracing::warn!(%error, "native TLS listener failed to accept TCP connection");
+                tokio::select! {
+                    () = Self::wait_sighup(#[cfg(unix)] &mut self.sighup) => {
+                        self.maybe_reload(true);
+                    }
+                    accepted = self.listener.accept() => {
+                        match accepted {
+                            Ok((stream, peer)) => self.start_handshake(stream, peer),
+                            Err(error) => {
+                                tracing::warn!(%error, "native TLS listener failed to accept TCP connection");
+                            }
+                        }
                     }
                 }
 
@@ -163,6 +285,9 @@ impl Listener for NativeTlsListener {
                     if let Some(connection) = completed.flatten() {
                         return connection;
                     }
+                }
+                () = Self::wait_sighup(#[cfg(unix)] &mut self.sighup) => {
+                    self.maybe_reload(true);
                 }
                 accepted = self.listener.accept() => {
                     match accepted {
@@ -356,5 +481,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(bytes_read, 0);
+    }
+
+    #[tokio::test]
+    async fn hot_reloads_renewed_certificate_and_retains_valid_cert_on_corrupt_write() {
+        let mut fixture = tls_fixture(4, Duration::from_secs(5)).await;
+        fixture.listener.reload_interval = Duration::from_millis(1);
+        let cert_path = fixture._directory.path().join("certificate.pem");
+        let key_path = fixture._directory.path().join("private-key.pem");
+        let address = fixture.address;
+        let old_connector = fixture.connector;
+
+        let app = Router::new().route("/healthz", get(|| async { StatusCode::NO_CONTENT }));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                fixture.listener,
+                app.into_make_service_with_connect_info::<NativeTlsPeer>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Initial cert works.
+        let _first = connect_tls(old_connector.clone(), address).await;
+
+        // Corrupt mid-write must NOT break the active acceptor.
+        std::fs::write(&cert_path, b"not a pem").unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _still_valid = connect_tls(old_connector, address).await;
+
+        // Write a freshly generated replacement cert+key and trust only the new cert.
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let mut new_roots = RootCertStore::empty();
+        new_roots.add(cert.der().clone()).unwrap();
+        let new_client_config = ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(new_roots)
+        .with_no_client_auth();
+        let new_connector = TlsConnector::from(Arc::new(new_client_config));
+
+        let mut rotated = connect_tls(new_connector, address).await;
+        rotated
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: hub.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), rotated.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 204 No Content\r\n"));
+        server.abort();
     }
 }

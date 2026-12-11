@@ -3,7 +3,8 @@
 //! Limits are per Worker isolate; they do not claim a global origin budget.
 //! Cached control responses require Native's explicit public immutable policy.
 //! Object byte caches still require fresh Native authorization on every request.
-//! Each isolate admits 16 active origin calls and retains at most 4096 counters.
+//! Each isolate admits 64 active origin calls (configurable via
+//! `HUB_ORIGIN_SHIELD_MAX_ACTIVE`) and retains at most 4096 counters.
 //! Client budgets are 120 page reads or 2400 batched controls per minute. Cache
 //! entries are capped at 256 KiB and 60 seconds; mutable browse pages stay at Native.
 
