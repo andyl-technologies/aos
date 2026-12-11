@@ -312,12 +312,12 @@ async fn passkey_login_finish_inner(
         authenticator_data,
         signature,
     };
-    let user_id = match crate::auth::webauthn::finish_assertion(
+    let verified = match crate::auth::webauthn::verify_assertion(
         &deps.db, &rp.id, &rp.origin, &response,
     )
     .await
     {
-        Ok(id) => id,
+        Ok(verified) => verified,
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "passkey assertion rejected");
             return Ok((
@@ -327,6 +327,7 @@ async fn passkey_login_finish_inner(
                 .into_response());
         }
     };
+    let user_id = verified.user_id();
     // Pin re-authentication to the active session's user rather than silently
     // switching accounts if another passkey is presented while signed in.
     if let Some(active_session) = resolve_session_from_headers(&deps.db, &headers).await?
@@ -368,10 +369,21 @@ async fn passkey_login_finish_inner(
         }
     }
     let lifetime = effective_session_lifetime(&deps).await;
-    let secret = deps
-        .db
-        .create_session_with_authentication(user_id, lifetime, 1, &SessionAuthentication::Passkey)
-        .await?;
+    let secret = match crate::auth::webauthn::commit_assertion_with_session(
+        &deps.db, &verified, lifetime, 1,
+    )
+    .await
+    {
+        Ok(secret) => secret,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "passkey assertion commit rejected");
+            return Ok((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "passkey sign-in failed" })),
+            )
+                .into_response());
+        }
+    };
     let cookie = set_cookie_header(&secret, lifetime);
     Ok((
         [(header::SET_COOKIE, cookie)],

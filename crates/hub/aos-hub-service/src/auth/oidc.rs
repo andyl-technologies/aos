@@ -450,6 +450,64 @@ pub async fn complete_login(
     .await
 }
 
+/// A verified OIDC callback ready to commit atomically.
+///
+/// Created by [`verify_callback`] after peeking the staged flow, exchanging the
+/// authorization code, and validating the `id_token`. The underlying
+/// `oidc_flows` row remains unconsumed until [`commit_verified_login`] consumes
+/// it atomically alongside identity persistence and optional session creation.
+#[derive(Debug)]
+pub struct VerifiedOidcCallback {
+    state: String,
+    browser_binding_hash: String,
+    verifier_id: String,
+    config: IdpConfig,
+    claims: IdTokenClaims,
+    redirect_after: Option<String>,
+    existing_user_id: Option<i64>,
+    policy_email: Option<String>,
+}
+
+impl VerifiedOidcCallback {
+    /// Returns the existing hub user id if the verified subject resolves to an
+    /// existing account, or `None` when completion would JIT-provision a user.
+    #[must_use]
+    pub fn existing_user_id(&self) -> Option<i64> {
+        self.existing_user_id
+    }
+
+    /// Returns the email address that authentication-policy checks should
+    /// evaluate before committing the login.
+    #[must_use]
+    pub fn policy_email(&self) -> Option<&str> {
+        self.policy_email.as_deref()
+    }
+
+    /// Returns the IdP issuer that signed the verified `id_token`.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.config.issuer
+    }
+
+    /// Returns the owning organization id for the verified OIDC flow.
+    #[must_use]
+    pub fn org_id(&self) -> i64 {
+        self.config.org_id
+    }
+
+    /// Returns whether the target organization enforces SSO.
+    #[must_use]
+    pub fn enforce_sso(&self) -> bool {
+        self.config.enforce_sso
+    }
+
+    /// Returns the staged post-login redirect target, if any.
+    #[must_use]
+    pub fn redirect_after(&self) -> Option<&str> {
+        self.redirect_after.as_deref()
+    }
+}
+
 /// Complete an OIDC login while pinning to an existing browser session user if
 /// `active_user_id` is `Some`.
 ///
@@ -471,11 +529,49 @@ pub async fn complete_login_for_session(
     browser_binding: &str,
     active_user_id: Option<i64>,
 ) -> Result<OidcLogin> {
+    let verified = verify_callback(
+        db,
+        sealer,
+        http,
+        external_url,
+        params,
+        browser_binding,
+        active_user_id,
+    )
+    .await?;
+    let (login, _) = commit_verified_login(db, verified, None).await?;
+    Ok(login)
+}
+
+/// Verifies an OIDC callback without consuming its staged `oidc_flows` row yet.
+///
+/// Peeks the live browser-bound flow, exchanges the authorization code with the
+/// IdP, verifies the `id_token` signature and claims (including `nonce`), and
+/// enforces any `active_user_id` session pin. Callers run any final policy
+/// checks and then call [`commit_verified_login`] to consume the OIDC flow,
+/// persist the user/identity, and create any browser session in one atomic SQL
+/// batch (`IAM-12`).
+///
+/// # Errors
+///
+/// Returns an error when the flow is unknown/expired/unbound, token exchange or
+/// `id_token` verification fails, or `active_user_id` mismatches
+/// ([`CrossAccountLoginError`]).
+pub async fn verify_callback(
+    db: &Database,
+    sealer: &dyn SecretSealer,
+    http: &dyn HttpClient,
+    external_url: &str,
+    params: &CallbackParams,
+    browser_binding: &str,
+    active_user_id: Option<i64>,
+) -> Result<VerifiedOidcCallback> {
     validate_callback_params(params)?;
     let browser_binding_hash = browser_binding_digest(browser_binding)?;
-    // 1. Consume the flow (single-use, expiry-checked).
+    // 1. Peek the live flow without consuming it yet so token exchange, claim
+    //    verification, and policy checks precede the atomic commit batch.
     let flow = db
-        .take_oidc_flow(&params.state, &browser_binding_hash)
+        .peek_oidc_flow(&params.state, &browser_binding_hash)
         .await?
         .ok_or_else(|| anyhow!("unknown, expired, replayed, or unbound login state"))?;
 
@@ -538,51 +634,104 @@ pub async fn complete_login_for_session(
     // 3/4. Verify the id_token against the JWKS and the flow's nonce.
     let claims = verify_id_token(http, &config, &token.id_token, &flow.nonce).await?;
 
-    // 5. Reconcile the user within the current verifier namespace.
-    let email = claims.email.clone();
+    // 5. Resolve any existing linked user before consuming the flow so
+    //    cross-account and authentication-policy checks fail before commit.
     let email_verified = claims.email_verified.unwrap_or(false);
-    if let Some(active_uid) = active_user_id {
-        let resolved_existing = match db.identity_user(&verifier_id, &claims.sub).await? {
-            Some(uid) => Some(uid),
-            None if email_verified => match email.as_deref() {
-                Some(addr) => db.user_by_email(&addr.trim().to_lowercase()).await?,
-                None => None,
-            },
-            None => None,
-        };
-        if resolved_existing != Some(active_uid) {
-            return Err(anyhow!(CrossAccountLoginError));
-        }
-    }
-    let link = db
-        .link_or_create_identity(
+    let (existing_user_id, policy_email) = db
+        .resolve_oidc_candidate_user(
             &verifier_id,
             &config.issuer,
             &claims.sub,
-            email.as_deref(),
+            claims.email.as_deref(),
             email_verified,
             config.org_id,
-            config.allow_jit,
+        )
+        .await?;
+    if let Some(active_uid) = active_user_id
+        && existing_user_id != Some(active_uid)
+    {
+        return Err(anyhow!(CrossAccountLoginError));
+    }
+
+    Ok(VerifiedOidcCallback {
+        state: params.state.clone(),
+        browser_binding_hash,
+        verifier_id,
+        config,
+        claims,
+        redirect_after: flow.redirect_after,
+        existing_user_id,
+        policy_email,
+    })
+}
+
+/// Atomically commits a [`VerifiedOidcCallback`]: consumes the staged
+/// `oidc_flows` row, links or provisions the user identity, and (when
+/// `session` is `Some`) creates the browser session in a single checked SQL
+/// batch, then applies mapped organization roles.
+///
+/// # Errors
+///
+/// Returns an error when the staged flow was already consumed/expired, JIT
+/// provisioning is disabled for an unknown subject, role mapping fails, or on
+/// database failure.
+pub async fn commit_verified_login(
+    db: &Database,
+    verified: VerifiedOidcCallback,
+    session: Option<aos_hub_db::db::OidcSessionSpec>,
+) -> Result<(OidcLogin, Option<String>)> {
+    let email = verified.claims.email.clone();
+    let email_verified = verified.claims.email_verified.unwrap_or(false);
+    let (link, session_secret) = match db
+        .complete_oidc_flow_atomic(
+            &verified.state,
+            &verified.browser_binding_hash,
+            verified.config.org_id,
+            &verified.verifier_id,
+            &verified.config.issuer,
+            &verified.claims.sub,
+            email.as_deref(),
+            email_verified,
+            verified.config.allow_jit,
+            session,
         )
         .await?
-        .ok_or_else(|| {
-            anyhow!("just-in-time provisioning is disabled and this identity is unknown")
-        })?;
+    {
+        aos_hub_db::db::OidcFlowCompletion::Completed {
+            link,
+            session_secret,
+        } => (link, session_secret),
+        aos_hub_db::db::OidcFlowCompletion::FlowUnavailable => {
+            bail!("unknown, expired, replayed, or unbound login state");
+        }
+        aos_hub_db::db::OidcFlowCompletion::JitDisabled => {
+            bail!("just-in-time provisioning is disabled and this identity is unknown");
+        }
+    };
     let user_id = link.user_id();
 
     // Map groups → roles and grant memberships at the org scope. Re-evaluated
     // on every login; full deprovisioning/sync (revoking SSO-granted roles no
     // longer mapped) is a later phase — here we ensure the mapped roles are
     // granted, plus the default role so a JIT user is never left with nothing.
-    grant_mapped_roles(db, &config, &verifier_id, &claims).await?;
+    grant_mapped_roles(
+        db,
+        &verified.config,
+        &verified.verifier_id,
+        &verified.claims,
+    )
+    .await?;
 
-    Ok(OidcLogin {
-        user_id,
-        issuer: config.issuer,
-        email,
-        provisioned: matches!(link, aos_hub_db::db::IdentityLink::Created(_)),
-        redirect_after: flow.redirect_after.clone(),
-    })
+    Ok((
+        OidcLogin {
+            user_id,
+            issuer: verified.config.issuer,
+            email,
+            provisioned: matches!(link, aos_hub_db::db::IdentityLink::Created(_)),
+            redirect_after: verified.redirect_after,
+        },
+        session_secret,
+    ))
 }
 
 /// Verify an id_token: RS256 signature via JWKS, plus iss/aud/exp/nonce.

@@ -21,7 +21,7 @@ use crate::value::Row;
 use aos_hub_model::endpoint::DeliveryHost;
 use aos_hub_model::endpoint::EndpointOrigin;
 
-use super::{Database, unix_now};
+use super::{AtomicPlanCommit, Database, unix_now};
 
 fn endpoint_ready_route_probe_operation_id(
     domain_operation_id: &str,
@@ -1588,6 +1588,47 @@ impl Database {
             .context("created domain disappeared")
     }
 
+    /// Creates an immutable delivery domain and atomically commits its reviewed
+    /// control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid owner/hostname, duplicate hostname, an
+    /// expired/consumed plan, or database failure.
+    pub async fn apply_create_delivery_domain_plan(
+        &self,
+        stable_id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        hostname: &str,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.validate_owner_scope_binding(owner_scope_key, org_id)
+            .await?;
+        let hostname = normalize_hostname(hostname)?;
+        validate_identity_string(commit.plan_id, "domain creation plan id")?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "INSERT INTO domains (stable_id, org_id, owner_scope_key, hostname,
+                     creation_plan_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    vals![
+                        stable_id,
+                        org_id,
+                        owner_scope_key,
+                        hostname,
+                        commit.plan_id,
+                        commit.applied_at
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+    }
+
     /// Finds the exact domain created by one immutable control plan.
     ///
     /// # Errors
@@ -1773,6 +1814,47 @@ impl Database {
             .context("updated domain disappeared")
     }
 
+    /// Replaces desired DNS configuration under CAS and atomically commits its
+    /// reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration, a stale/missing domain, an
+    /// expired/consumed plan, or database failure.
+    pub async fn apply_configure_delivery_domain_dns_plan(
+        &self,
+        stable_id: &str,
+        configuration: &DeliveryDnsConfigurationSpec,
+        expected_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        configuration.validate()?;
+        validate_identity_string(commit.plan_id, "domain mutation plan id")?;
+        let configuration_json = canonical_json(configuration)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE domains SET dns_configuration_json = ?2,
+                     dns_state = 'pending', verified_at = NULL, observed_at = NULL,
+                     observation_error = NULL, observation_digest = NULL,
+                     probe_location = NULL, resource_version = resource_version + 1,
+                     last_mutation_plan_id = ?5,
+                     updated_at = ?4 WHERE stable_id = ?1 AND resource_version = ?3",
+                    vals![
+                        stable_id,
+                        configuration_json,
+                        expected_version,
+                        commit.applied_at,
+                        commit.plan_id
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+    }
+
     /// Replaces desired certificate configuration under a resource-version CAS.
     ///
     /// # Errors
@@ -1814,6 +1896,48 @@ impl Database {
         self.delivery_domain(stable_id)
             .await?
             .context("updated domain disappeared")
+    }
+
+    /// Replaces desired certificate configuration under CAS and atomically
+    /// commits its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration, a stale/missing domain, an
+    /// expired/consumed plan, or database failure.
+    pub async fn apply_configure_delivery_domain_certificate_plan(
+        &self,
+        stable_id: &str,
+        configuration: &DeliveryCertificateConfigurationSpec,
+        expected_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        configuration.validate()?;
+        validate_identity_string(commit.plan_id, "domain mutation plan id")?;
+        let configuration_json = canonical_json(configuration)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE domains SET certificate_configuration_json = ?2,
+                     certificate_state = 'pending',
+                     verified_at = NULL, observed_at = NULL, observation_error = NULL,
+                     observation_digest = NULL, probe_location = NULL,
+                     resource_version = resource_version + 1, last_mutation_plan_id = ?5,
+                     updated_at = ?4
+                     WHERE stable_id = ?1 AND resource_version = ?3",
+                    vals![
+                        stable_id,
+                        configuration_json,
+                        expected_version,
+                        commit.applied_at,
+                        commit.plan_id
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
     }
 
     /// Checks exact recovery state for a DNS or certificate configuration plan.
@@ -2239,6 +2363,39 @@ impl Database {
             bail!("domain is missing or stale");
         }
         Ok(())
+    }
+
+    /// Deletes an unreferenced delivery domain under CAS and atomically commits
+    /// its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale, missing, or referenced domain, an expired
+    /// or consumed plan, or database failure.
+    pub async fn apply_delete_delivery_domain_plan(
+        &self,
+        stable_id: &str,
+        expected_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "DELETE FROM domains WHERE stable_id = ?1 AND resource_version = ?2
+                       AND NOT EXISTS (SELECT 1 FROM topology_operations o
+                         WHERE o.state IN ('pending', 'running') AND (
+                           (o.primary_target_kind = 'domain'
+                             AND o.primary_target_stable_id = ?1)
+                           OR EXISTS (SELECT 1 FROM operation_secondary_targets t
+                             WHERE t.operation_id = o.operation_id
+                               AND t.target_kind = 'domain' AND t.stable_id = ?1)))",
+                    vals![stable_id, expected_version],
+                )
+                .expecting(1),
+            ])
+            .await
     }
 
     /// Creates a stable boundary and staged revision one atomically.

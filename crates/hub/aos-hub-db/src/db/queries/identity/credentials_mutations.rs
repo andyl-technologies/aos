@@ -562,6 +562,437 @@ impl Database {
         }
     }
 
+    /// Reads an unexpired OIDC flow by `state` and browser-binding digest
+    /// without consuming it.
+    ///
+    /// Used by atomic OIDC callback completion so code exchange, `id_token`
+    /// verification, and policy evaluation happen before the single checked
+    /// batch in [`Database::complete_oidc_flow_atomic`] consumes `oidc_flows`
+    /// alongside identity persistence and session creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn peek_oidc_flow(
+        &self,
+        state: &str,
+        browser_binding_hash: &str,
+    ) -> Result<Option<OidcFlowRecord>> {
+        let now = unix_now();
+        self.backend
+            .query_opt(
+                "SELECT state, org_id, verifier_id, nonce, code_verifier, redirect_after, expires_at
+                   FROM oidc_flows
+                  WHERE state = ?1 AND browser_binding_hash = ?2 AND expires_at > ?3",
+                &vals![state, browser_binding_hash, now],
+            )
+            .await
+            .context("loading oidc flow by state")?
+            .map(|row| row_to_oidc_flow(&row))
+            .transpose()
+    }
+
+    /// Resolves the existing live user id (if any) and candidate policy email
+    /// for a verified OIDC subject without mutating database state.
+    ///
+    /// Mirrors the exact precedence of [`Database::link_or_create_identity`] so
+    /// callers can run cross-account and SSO-policy checks before the atomic
+    /// commit batch in [`Database::complete_oidc_flow_atomic`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn resolve_oidc_candidate_user(
+        &self,
+        verifier_id: &str,
+        issuer: &str,
+        subject: &str,
+        email: Option<&str>,
+        email_verified: bool,
+        org_id: i64,
+    ) -> Result<(Option<i64>, Option<String>)> {
+        if let Some(user_id) = self.identity_user(verifier_id, subject).await? {
+            let user_email = self.user_email(user_id).await?;
+            return Ok((Some(user_id), user_email));
+        }
+
+        if self.issuer_has_single_verifier(issuer, verifier_id).await?
+            && let Some(user_id) = self.legacy_identity_user(issuer, subject).await?
+        {
+            let user_email = self.user_email(user_id).await?;
+            return Ok((Some(user_id), user_email));
+        }
+
+        let captured_email = self
+            .captured_oidc_email(email, email_verified, org_id)
+            .await?;
+        if let Some(address) = captured_email.as_deref()
+            && let Some(user_id) = self.user_by_email(address).await?
+        {
+            let user_email = self.user_email(user_id).await?;
+            return Ok((Some(user_id), user_email));
+        }
+
+        if let Some(address) = captured_email {
+            return Ok((None, Some(address)));
+        }
+
+        let digest = aos_hub_model::auth::token::sha256_hex(&format!("{verifier_id}\n{subject}"));
+        Ok((None, Some(format!("oidc-{digest}@identity.invalid"))))
+    }
+
+    async fn captured_oidc_email(
+        &self,
+        email: Option<&str>,
+        email_verified: bool,
+        org_id: i64,
+    ) -> Result<Option<String>> {
+        if !email_verified {
+            return Ok(None);
+        }
+        let Some(address) = email else {
+            return Ok(None);
+        };
+        let Some((_, domain)) = address.rsplit_once('@') else {
+            return Ok(None);
+        };
+        if self.org_for_domain(&domain.to_lowercase()).await? == Some(org_id) {
+            Ok(Some(address.to_string()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Atomically consumes a live OIDC flow, links or provisions the verified
+    /// user identity, and (when `session` is `Some`) mints the browser session
+    /// in a single checked SQL batch.
+    ///
+    /// Guarantees that consuming `oidc_flows` and creating the session cannot
+    /// split across a crash or allow concurrent callback replays to mint two
+    /// sessions from one OIDC state (`IAM-12`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session issuer metadata is invalid or on an
+    /// unexpected database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_oidc_flow_atomic(
+        &self,
+        state: &str,
+        browser_binding_hash: &str,
+        org_id: i64,
+        verifier_id: &str,
+        issuer: &str,
+        subject: &str,
+        email: Option<&str>,
+        email_verified: bool,
+        allow_jit: bool,
+        session: Option<OidcSessionSpec>,
+    ) -> Result<OidcFlowCompletion> {
+        let auth_meta = if session.is_some() {
+            let auth = SessionAuthentication::Oidc(issuer.to_string());
+            let (method, provider) = auth.database_values();
+            if let Some(provider) = provider {
+                anyhow::ensure!(
+                    !provider.is_empty()
+                        && provider.len() <= 2048
+                        && !provider.chars().any(char::is_control),
+                    "session authentication provider is invalid"
+                );
+            }
+            Some((method.to_string(), provider.map(str::to_string)))
+        } else {
+            None
+        };
+
+        let Some(flow) = self.peek_oidc_flow(state, browser_binding_hash).await? else {
+            return Ok(OidcFlowCompletion::FlowUnavailable);
+        };
+        if flow.org_id != org_id || flow.verifier_id != verifier_id {
+            return Ok(OidcFlowCompletion::FlowUnavailable);
+        }
+
+        enum Resolution {
+            Existing {
+                user_id: i64,
+                owner_incarnation: String,
+            },
+            AdoptLegacy {
+                user_id: i64,
+                owner_incarnation: String,
+            },
+            LinkCaptured {
+                user_id: i64,
+                owner_incarnation: String,
+            },
+            CreateCaptured {
+                user_id: i64,
+                owner_incarnation: String,
+                email: String,
+            },
+            CreateProvisional {
+                user_id: i64,
+                owner_incarnation: String,
+                email: String,
+            },
+        }
+
+        let resolution = if let Some(user_id) = self.identity_user(verifier_id, subject).await? {
+            if !self.principal_is_live("user", user_id).await? {
+                return Ok(OidcFlowCompletion::FlowUnavailable);
+            }
+            let owner_incarnation = self
+                .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+                .await?;
+            Resolution::Existing {
+                user_id,
+                owner_incarnation,
+            }
+        } else if self.issuer_has_single_verifier(issuer, verifier_id).await?
+            && let Some(user_id) = self.legacy_identity_user(issuer, subject).await?
+        {
+            if !self.principal_is_live("user", user_id).await? {
+                return Ok(OidcFlowCompletion::FlowUnavailable);
+            }
+            let owner_incarnation = self
+                .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+                .await?;
+            Resolution::AdoptLegacy {
+                user_id,
+                owner_incarnation,
+            }
+        } else {
+            let captured_email = self
+                .captured_oidc_email(email, email_verified, org_id)
+                .await?;
+            if let Some(address) = captured_email.as_deref()
+                && let Some(user_id) = self.user_by_email(address).await?
+            {
+                let owner_incarnation = self
+                    .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+                    .await?;
+                Resolution::LinkCaptured {
+                    user_id,
+                    owner_incarnation,
+                }
+            } else if !allow_jit {
+                return Ok(OidcFlowCompletion::JitDisabled);
+            } else {
+                let user_id = portable_relational_id(uuid::Uuid::new_v4());
+                let owner_incarnation = uuid::Uuid::new_v4().to_string();
+                if let Some(address) = captured_email {
+                    Resolution::CreateCaptured {
+                        user_id,
+                        owner_incarnation,
+                        email: address,
+                    }
+                } else {
+                    let digest = aos_hub_model::auth::token::sha256_hex(&format!(
+                        "{verifier_id}\n{subject}"
+                    ));
+                    Resolution::CreateProvisional {
+                        user_id,
+                        owner_incarnation,
+                        email: format!("oidc-{digest}@identity.invalid"),
+                    }
+                }
+            }
+        };
+
+        let now = unix_now();
+        let mut statements = vec![
+            Statement::new(
+                "DELETE FROM oidc_flows
+                  WHERE state = ?1
+                    AND browser_binding_hash = ?2
+                    AND org_id = ?3
+                    AND verifier_id = ?4
+                    AND expires_at > ?5",
+                vals![state, browser_binding_hash, org_id, verifier_id, now],
+            )
+            .expecting(1),
+        ];
+
+        let (link, user_id, owner_incarnation) = match resolution {
+            Resolution::Existing {
+                user_id,
+                owner_incarnation,
+            } => {
+                statements.push(
+                    Statement::new(
+                        "UPDATE oidc_identities
+                            SET email = ?3, last_login = ?4
+                          WHERE verifier_id = ?1 AND subject = ?2 AND user_id = ?5
+                            AND EXISTS (
+                              SELECT 1 FROM users u
+                               WHERE u.id = ?5 AND u.deleted_at IS NULL
+                                 AND u.principal_incarnation = ?6
+                            )",
+                        vals![verifier_id, subject, email, now, user_id, owner_incarnation],
+                    )
+                    .expecting(1),
+                );
+                (IdentityLink::Existing(user_id), user_id, owner_incarnation)
+            }
+            Resolution::AdoptLegacy {
+                user_id,
+                owner_incarnation,
+            } => {
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO oidc_identities
+                           (user_id, verifier_id, issuer, subject, email, last_login)
+                         SELECT u.id, ?2, ?3, ?4, ?5, ?6
+                           FROM users u
+                          WHERE u.id = ?1 AND u.deleted_at IS NULL
+                            AND u.principal_incarnation = ?7",
+                        vals![
+                            user_id,
+                            verifier_id,
+                            issuer,
+                            subject,
+                            email,
+                            now,
+                            owner_incarnation
+                        ],
+                    )
+                    .expecting(1),
+                );
+                (IdentityLink::Existing(user_id), user_id, owner_incarnation)
+            }
+            Resolution::LinkCaptured {
+                user_id,
+                owner_incarnation,
+            } => {
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO oidc_identities
+                           (user_id, verifier_id, issuer, subject, email, last_login)
+                         SELECT u.id, ?2, ?3, ?4, ?5, ?6
+                           FROM users u
+                          WHERE u.id = ?1 AND u.deleted_at IS NULL
+                            AND u.principal_incarnation = ?7",
+                        vals![
+                            user_id,
+                            verifier_id,
+                            issuer,
+                            subject,
+                            email,
+                            now,
+                            owner_incarnation
+                        ],
+                    )
+                    .expecting(1),
+                );
+                (IdentityLink::Linked(user_id), user_id, owner_incarnation)
+            }
+            Resolution::CreateCaptured {
+                user_id,
+                owner_incarnation,
+                email: mailbox_email,
+            } => {
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO users (id, email, display_name, created_at, principal_incarnation)
+                         VALUES (?1, ?2, NULL, ?3, ?4)",
+                        vals![user_id, mailbox_email, now, owner_incarnation],
+                    )
+                    .expecting(1),
+                );
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO user_mailboxes (email, user_id, verified_at)
+                         VALUES (?1, ?2, ?3)",
+                        vals![mailbox_email, user_id, now],
+                    )
+                    .expecting(1),
+                );
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO oidc_identities
+                           (user_id, verifier_id, issuer, subject, email, last_login)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        vals![user_id, verifier_id, issuer, subject, email, now],
+                    )
+                    .expecting(1),
+                );
+                (IdentityLink::Created(user_id), user_id, owner_incarnation)
+            }
+            Resolution::CreateProvisional {
+                user_id,
+                owner_incarnation,
+                email: provisional_email,
+            } => {
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO users (id, email, display_name, created_at, principal_incarnation)
+                         VALUES (?1, ?2, NULL, ?3, ?4)",
+                        vals![user_id, provisional_email, now, owner_incarnation],
+                    )
+                    .expecting(1),
+                );
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO oidc_identities
+                           (user_id, verifier_id, issuer, subject, email, last_login)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        vals![user_id, verifier_id, issuer, subject, email, now],
+                    )
+                    .expecting(1),
+                );
+                (IdentityLink::Created(user_id), user_id, owner_incarnation)
+            }
+        };
+
+        let session_secret = if let (Some(spec), Some((method, provider))) = (session, auth_meta) {
+            let secret = aos_hub_model::auth::session::new_session_secret();
+            let session_hash = aos_hub_model::auth::token::sha256_hex(&secret);
+            statements.push(
+                Statement::new(
+                    "INSERT INTO sessions
+                       (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level,
+                        last_authenticated_at, authentication_method, authentication_provider,
+                        owner_incarnation)
+                     SELECT ?1, u.id, ?3, ?3, ?4, ?5, ?3, ?6, ?7, u.principal_incarnation
+                       FROM users u
+                      WHERE u.id = ?2 AND u.deleted_at IS NULL
+                        AND u.principal_incarnation = ?8",
+                    vals![
+                        session_hash,
+                        user_id,
+                        now,
+                        now + spec.ttl_secs,
+                        spec.auth_level,
+                        method,
+                        provider,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+            );
+            Some(secret)
+        } else {
+            None
+        };
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(OidcFlowCompletion::Completed {
+                link,
+                session_secret,
+            }),
+            Err(error) => {
+                let flow_still_live = self
+                    .peek_oidc_flow(state, browser_binding_hash)
+                    .await?
+                    .is_some_and(|f| f.org_id == org_id && f.verifier_id == verifier_id);
+                if !flow_still_live {
+                    return Ok(OidcFlowCompletion::FlowUnavailable);
+                }
+                Err(error)
+            }
+        }
+    }
+
     // -- WebAuthn / passkeys (migration v17) --------------------------------
 
     /// Stage a WebAuthn ceremony challenge with a short TTL.

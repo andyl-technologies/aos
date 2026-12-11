@@ -10,17 +10,21 @@
 
 use std::io::{Read, Write};
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use rand::TryCryptoRng;
 use serde::Serialize;
 
 use super::{
-    hash_string, io, ObjectRequirementsCounts, ObjectRequirementsCoverage, ObjectRequirementsLimits,
+    ObjectRequirementsCounts, ObjectRequirementsCoverage, ObjectRequirementsLimits, hash_string, io,
 };
+use crate::snapshot::SnapshotSchemaManifest;
+use crate::snapshot::archive::FreshStreamKey;
+use crate::snapshot::archive::StreamContext;
+use crate::snapshot::archive::StreamDecoder;
+use crate::snapshot::archive::StreamEncoder;
+use crate::snapshot::archive::StreamLimits;
+use crate::snapshot::archive::StreamRole;
 use crate::snapshot::archive::records::DatabaseCaptureCounts;
-use crate::snapshot::archive::root::prepare_archive_keys;
-use crate::snapshot::archive::root::sign_declared_root;
-use crate::snapshot::archive::root::verify_declared_root;
 use crate::snapshot::archive::root::ArchiveSignerTrust;
 use crate::snapshot::archive::root::ArchiveSigningKey;
 use crate::snapshot::archive::root::ArchiveWrappingKeys;
@@ -29,13 +33,9 @@ use crate::snapshot::archive::root::FreshArchiveId;
 use crate::snapshot::archive::root::PreparedArchiveKeys;
 use crate::snapshot::archive::root::SignedDeclaredRoot;
 use crate::snapshot::archive::root::VerifiedDeclaredRoot;
-use crate::snapshot::archive::FreshStreamKey;
-use crate::snapshot::archive::StreamContext;
-use crate::snapshot::archive::StreamDecoder;
-use crate::snapshot::archive::StreamEncoder;
-use crate::snapshot::archive::StreamLimits;
-use crate::snapshot::archive::StreamRole;
-use crate::snapshot::SnapshotSchemaManifest;
+use crate::snapshot::archive::root::prepare_archive_keys;
+use crate::snapshot::archive::root::sign_declared_root;
+use crate::snapshot::archive::root::verify_declared_root;
 use crate::value::Row;
 
 /// Unpublished paired stream output, without object-completeness authority.
@@ -87,7 +87,7 @@ impl<M: Write, P: Write> ObjectRequirementsWriter<M, P> {
     ) -> Result<Self> {
         limits.validate()?;
         hash_string(source_capture_root_sha256)?;
-        let coverage = ObjectRequirementsCoverage::current29()?;
+        let coverage = ObjectRequirementsCoverage::current30()?;
         let archive = FreshArchiveId::generate(rng)?;
         let metadata_key = FreshStreamKey::generate(rng)?;
         let private_key = FreshStreamKey::generate(rng)?;
@@ -268,7 +268,8 @@ impl<M: Read, P: Read> ObjectRequirementsReader<M, P> {
         let generation25 = ObjectRequirementsCoverage::current25()?;
         let generation27 = ObjectRequirementsCoverage::current27()?;
         let generation28 = ObjectRequirementsCoverage::current28()?;
-        let current = ObjectRequirementsCoverage::current29()?;
+        let generation29 = ObjectRequirementsCoverage::current29()?;
+        let current = ObjectRequirementsCoverage::current30()?;
         let selection = metadata.select_exact(&[
             historical.header(&id, "metadata", source_capture_root_sha256),
             generation12.header(&id, "metadata", source_capture_root_sha256),
@@ -277,6 +278,7 @@ impl<M: Read, P: Read> ObjectRequirementsReader<M, P> {
             generation25.header(&id, "metadata", source_capture_root_sha256),
             generation27.header(&id, "metadata", source_capture_root_sha256),
             generation28.header(&id, "metadata", source_capture_root_sha256),
+            generation29.header(&id, "metadata", source_capture_root_sha256),
             current.header(&id, "metadata", source_capture_root_sha256),
         ])?;
         let coverage = match selection {
@@ -287,6 +289,7 @@ impl<M: Read, P: Read> ObjectRequirementsReader<M, P> {
             4 => generation25,
             5 => generation27,
             6 => generation28,
+            7 => generation29,
             _ => current,
         };
         private.compare(&coverage.header(&id, "private", source_capture_root_sha256))?;

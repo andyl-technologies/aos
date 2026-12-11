@@ -203,6 +203,37 @@ impl RpcService {
                 "exactly one domain configuration family is required",
             ));
         }
+        let kind = if dns.is_some() {
+            "configure_domain_dns"
+        } else {
+            "configure_domain_certificate"
+        };
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<DomainConfigurationPlanInput>(
+                &claims,
+                kind,
+                &idempotency_key,
+            )
+            .await?
+        {
+            let expected_matches = !expected_resource_version.is_empty()
+                && parse_resource_version(
+                    &expected_resource_version,
+                    stored.baseline_resource_version,
+                )
+                .ok()
+                    == Some(stored.baseline_resource_version);
+            if stored.stable_id != stable_id
+                || !expected_matches
+                || stored.dns != dns
+                || stored.certificate != certificate
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let current = self
             .db
             .delivery_domain(&stable_id)
@@ -219,11 +250,6 @@ impl RpcService {
                 "domain resource version is required and must be current".to_string(),
             ));
         }
-        let kind = if dns.is_some() {
-            "configure_domain_dns"
-        } else {
-            "configure_domain_certificate"
-        };
         let input = DomainConfigurationPlanInput {
             stable_id,
             owner_scope_key: current.owner_scope_key,
@@ -268,62 +294,78 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, DomainConfigurationPlanInput) = self
             .load_control_plan(auth, &req.plan_id, kind, Some(&req.confirmation_hash))
             .await?;
+        let claims = self.require_claims(auth)?;
         self.require_delivery_scope(auth, &input.owner_scope_key, Permission::DomainManage)
             .await?;
-        if self
+        let mut domain = self
             .db
-            .delivery_domain_matches_configuration_plan(
-                &input.stable_id,
-                input.baseline_resource_version + 1,
-                &plan.plan_id,
-                input.dns.as_ref(),
-                input.certificate.as_ref(),
-            )
+            .delivery_domain(&input.stable_id)
             .await
             .map_err(RpcError::internal)?
-        {
-            let domain = self
-                .db
-                .delivery_domain(&input.stable_id)
-                .await
-                .map_err(RpcError::internal)?
-                .ok_or_else(|| RpcError::not_found("domain"))?;
-            let response = pb::DomainResponse {
-                domain: Some(Self::delivery_domain_message(domain)?),
-            };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
-            return Ok(response);
+            .ok_or_else(|| RpcError::not_found("domain"))?;
+        if domain.resource_version != input.baseline_resource_version {
+            return Err(RpcError::FailedPrecondition(
+                "apply domain config: domain is missing or stale".to_string(),
+            ));
         }
-        let domain = match (input.dns.as_ref(), input.certificate.as_ref()) {
+        let now = clock::now_unix_secs();
+        match (input.dns.as_ref(), input.certificate.as_ref()) {
+            (Some(configuration), None) if kind == "configure_domain_dns" => {
+                domain.dns_configuration_json =
+                    Some(serde_json::to_string(configuration).map_err(RpcError::internal)?);
+                domain.dns_state = "pending".to_string();
+            }
+            (None, Some(configuration)) if kind == "configure_domain_certificate" => {
+                domain.certificate_configuration_json =
+                    Some(serde_json::to_string(configuration).map_err(RpcError::internal)?);
+                domain.certificate_state = "pending".to_string();
+            }
+            _ => {
+                return Err(RpcError::internal(anyhow::anyhow!(
+                    "invalid domain plan payload"
+                )));
+            }
+        }
+        domain.verified_at = None;
+        domain.observed_at = None;
+        domain.observation_error = None;
+        domain.observation_digest = None;
+        domain.probe_location = None;
+        domain.resource_version += 1;
+        domain.updated_at = now;
+        let response = pb::DomainResponse {
+            domain: Some(Self::delivery_domain_message(domain)?),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        let applied = match (input.dns.as_ref(), input.certificate.as_ref()) {
             (Some(configuration), None) if kind == "configure_domain_dns" => {
                 self.db
-                    .configure_delivery_domain_dns(
+                    .apply_configure_delivery_domain_dns_plan(
                         &input.stable_id,
                         configuration,
                         input.baseline_resource_version,
-                        &plan.plan_id,
+                        &commit,
                     )
                     .await
             }
             (None, Some(configuration)) if kind == "configure_domain_certificate" => {
                 self.db
-                    .configure_delivery_domain_certificate(
+                    .apply_configure_delivery_domain_certificate_plan(
                         &input.stable_id,
                         configuration,
                         input.baseline_resource_version,
-                        &plan.plan_id,
+                        &commit,
                     )
                     .await
             }
@@ -332,13 +374,24 @@ impl RpcService {
                     "invalid domain plan payload"
                 )));
             }
-        }
-        .map_err(|error| RpcError::FailedPrecondition(format!("apply domain config: {error:#}")))?;
-        let response = pb::DomainResponse {
-            domain: Some(Self::delivery_domain_message(domain)?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        if let Err(error) = applied {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    kind,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "apply domain config: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
