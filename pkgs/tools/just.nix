@@ -45,7 +45,7 @@
           slot = "source";
         }
       ];
-      hash = "sha256-ADCjggkHVPGm/kX2RpSH1oETg5lcspfZhTZGMhFvORw=";
+      hash = "sha256-5s1zMl2GmPhRM5Pi3HXr1c3sE8WmUC/iderBeBkyBPo=";
       materializer = {
         kind = "cargo-deps";
         sourceRoot = ".";
