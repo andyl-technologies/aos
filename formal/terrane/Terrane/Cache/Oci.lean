@@ -1529,8 +1529,16 @@ theorem oci_recalled_entry_never_served {st : CatalogState} (hs : Sound st) :
       (∀ name, st.tags.lookup (repo, name) = some digest →
         getManifest st repo (.tag name) = none ∧ name ∉ tagsList st repo) ∧
       (∀ subject (ref : Referrer), ref.digest = digest →
-        ref.size < Format.Keys.seqLimit → ref ∉ referrersList st repo subject)) := by
-  refine ⟨?_, ?_, ?_⟩
+        ref.size < Format.Keys.seqLimit → ref ∉ referrersList st repo subject)) ∧
+    (∀ repo subject (ref : Referrer) rm,
+      st.referrers.lookup (repo, subject, ref.digest) = some rm →
+      rm = ⟨ref.size, ref.mediaType⟩ →
+      ref.size < Format.Keys.seqLimit →
+      isOciRecordRecalled st (mkOciRecord st.domain (referrerKey repo subject ref.digest)
+        (ociReferrerContentId (encodeReferrerMeta rm)) (encodeReferrerMeta rm)
+        (st.attrOf (referrerKey repo subject ref.digest))) = true →
+      ref ∉ referrersList st repo subject) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro hash bytes hLk hRec
     simp [getBlob, hLk, hRec]
   · intro repo name digest hLk hRec
@@ -1571,6 +1579,16 @@ theorem oci_recalled_entry_never_served {st : CatalogState} (hs : Sound st) :
           simp at hManSome
         · simp [referrersList, hRepo, hSubj]
       · simp [referrersList, hRepo]
+  · intro repo subject ref rm _ hRmEq hSizeLt hRec
+    by_cases hRepo : validRepo repo = true
+    · by_cases hSubj : (parseDigest subject).isSome = true
+      · intro hIn
+        obtain ⟨_, _, _, _, hNotRecRef, _, _, _⟩ := (referrers_exact hs hRepo hSubj hSizeLt).mp hIn
+        rw [hRmEq] at hRec
+        rw [hRec] at hNotRecRef
+        cases hNotRecRef
+      · simp [referrersList, hRepo, hSubj]
+    · simp [referrersList, hRepo]
 
 /-! ## Unified Write Operations (WAL Micro-Batching & Atomic Referrer Indexing) -/
 
@@ -1605,12 +1623,13 @@ def manifestRefusal (st : CatalogState) (repo : Bytes) (reference : Reference)
         some .digestInvalid
       else if subject.isSome && !manifestRefs.isEmpty then
         some .denied
-      else if !(refs.all fun hash => validHash hash && (st.blobs.lookup hash).isSome) then
+      else if !(refs.all fun hash => validHash hash && (getBlob st hash).isSome) then
         some .manifestBlobUnknown
       else if !(manifestRefs.all fun child => (parseDigest child).isSome) then
         some .digestInvalid
       else if !(manifestRefs.all fun child =>
           decide (child ≠ digestOf bytes) &&
+            (getManifestByDigest st repo child).isSome &&
             match st.manifests.lookup (repo, child) with
             | some (_, cmeta) => cmeta.manifestRefs.isEmpty
             | none => false) then
@@ -1711,56 +1730,63 @@ def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error Cata
         else
           let manTomb := mkOciTombstoneEntry (manifestKey repo digest) st.now
           let batch0 := st.batch.stageEntry manTomb
+          let attrs0 := eraseAssoc (manifestKey repo digest) st.attributions
           let tags' := st.tags.filter fun entry => !(entry.1.1 == repo && entry.2 == digest)
-          let tagTombs := st.tags.filterMap fun entry =>
-            if entry.1.1 == repo && entry.2 == digest then
-              some (mkOciTombstoneEntry (tagKey repo entry.1.2) st.now)
-            else none
-          let batch1 := tagTombs.foldl (fun b e => b.stageEntry e) batch0
-          let (refs', batch2) :=
+          let deletedTagKeys := st.tags.filterMap fun entry =>
+            if entry.1.1 == repo && entry.2 == digest then some (tagKey repo entry.1.2) else none
+          let attrs1 := deletedTagKeys.foldl (fun a k => eraseAssoc k a) attrs0
+          let batch1 := deletedTagKeys.foldl (fun b k => b.stageEntry (mkOciTombstoneEntry k st.now)) batch0
+          let (refs', attrs2, batch2) :=
             match mmeta.subject with
             | some subj =>
-              let rEntry := mkOciTombstoneEntry (referrerKey repo subj digest) st.now
-              (eraseAssoc (repo, subj, digest) st.referrers, batch1.stageEntry rEntry)
-            | none => (st.referrers, batch1)
+              let rk := referrerKey repo subj digest
+              let rEntry := mkOciTombstoneEntry rk st.now
+              (eraseAssoc (repo, subj, digest) st.referrers, eraseAssoc rk attrs1,
+                batch1.stageEntry rEntry)
+            | none => (st.referrers, attrs1, batch1)
           .ok { st with
             manifests := eraseAssoc (repo, digest) st.manifests
             tags := tags'
             referrers := refs'
+            attributions := attrs2
             batch := batch2
             now := st.now + 1 }
     else .error .digestInvalid
   else .error .nameInvalid
 
-/-- Deletes a tag by erasing `(repo, name)` from `st.tags` and staging a unified
-`EntryKind.tombstone` WAL entry under `t/<repo>:<name>` into `st.batch`, leaving
-`st.manifests` completely untouched. -/
+/-- Deletes a tag by erasing `(repo, name)` from `st.tags` and its attribution,
+and staging a unified `EntryKind.tombstone` WAL entry under `t/<repo>:<name>`
+into `st.batch`, leaving `st.manifests` completely untouched. -/
 def deleteTag (repo name : Bytes) (st : CatalogState) : Except Error CatalogState :=
   if validRepo repo then
     if validTag name then
       match getTag st repo name with
       | some _ =>
-        let entry := mkOciTombstoneEntry (tagKey repo name) st.now
+        let tk := tagKey repo name
+        let entry := mkOciTombstoneEntry tk st.now
         .ok { st with
           tags := eraseAssoc (repo, name) st.tags
+          attributions := eraseAssoc tk st.attributions
           batch := st.batch.stageEntry entry
           now := st.now + 1 }
       | none => .error .manifestUnknown
     else .error .tagInvalid
   else .error .nameInvalid
 
-/-- Deletes a blob and stages a unified `EntryKind.tombstone` WAL entry for
-`b/<hash>`. Refused with `.denied` while any manifest in any repository
-references it. -/
+/-- Deletes a blob and its attribution, staging a unified `EntryKind.tombstone`
+WAL entry for `b/<hash>`. Refused with `.denied` while any manifest in any
+repository references it. -/
 def deleteBlob (hash : Bytes) (st : CatalogState) : Except Error CatalogState :=
   match st.blobs.lookup hash with
   | none => .error .blobUnknown
   | some _ =>
     if blobReferenced st hash then .error .denied
     else
-      let blobTomb := mkOciTombstoneEntry (blobKey hash) st.now
+      let bk := blobKey hash
+      let blobTomb := mkOciTombstoneEntry bk st.now
       .ok { st with
         blobs := eraseAssoc hash st.blobs
+        attributions := eraseAssoc bk st.attributions
         batch := st.batch.stageEntry blobTomb
         now := st.now + 1 }
 
@@ -1802,7 +1828,14 @@ theorem deleteTag_preserves_manifest {repo name : Bytes} {st st' : CatalogState}
       | none => rw [hG] at hDel; cases hDel
       | some d =>
         rw [hG] at hDel; cases hDel
-        exact ⟨rfl, fun _ _ => rfl⟩
+        refine ⟨rfl, fun r dg => ?_⟩
+        have hNeKey : manifestKey r dg ≠ tagKey repo name := by
+          intro hEq
+          have hH := congrArg List.head? hEq
+          simp [manifestKey, tagKey, tagPrefix, ascii] at hH
+        simp only [getManifest, getManifestByDigest, CatalogState.attrOf, lookup_eraseAssoc,
+          hNeKey, ↓reduceIte, isOciRecordRecalled]
+        rfl
     · cases hDel
   · cases hDel
 
@@ -1812,8 +1845,10 @@ When `putManifest` accepts a new manifest with `subject = some subj`, BOTH
 `st'.batch.entries` WAL segment. -/
 theorem putManifest_subject_same_segment {repo : Bytes} {reference : Reference}
     {bytes mediaType subj : Bytes} {refs manifestRefs : List Bytes} {st st' : CatalogState}
+    {writerTokenId : Digest} {originClaims : List Multimap.Label}
     (hFresh : st.manifests.lookup (repo, digestOf bytes) = none)
-    (hPut : putManifest repo reference bytes mediaType refs manifestRefs (some subj) st = .ok st') :
+    (hPut : putManifest repo reference bytes mediaType refs manifestRefs (some subj) st
+      writerTokenId originClaims = .ok st') :
     (∃ e ∈ st'.batch.entries, e.ns = ociNamespace ∧ e.key = manifestKey repo (digestOf bytes)) ∧
     (∃ e ∈ st'.batch.entries, e.ns = ociNamespace ∧ e.key = referrerKey repo subj (digestOf bytes)) := by
   unfold putManifest at hPut
@@ -1832,9 +1867,10 @@ theorem putManifest_subject_same_segment {repo : Bytes} {reference : Reference}
       refine ⟨⟨_, List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)), rfl, rfl⟩,
         ⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩⟩
 
-/-- `putBlob` preserves `Sound`. -/
+/-- `putBlob` preserves `Sound` for any writer token identity and origin claims. -/
 theorem putBlob_preserves_sound {hash bytes : Bytes} {st st' : CatalogState}
-    (hs : Sound st) (hPut : putBlob hash bytes st = .ok st') : Sound st' := by
+    {writerTokenId : Digest} {originClaims : List Multimap.Label}
+    (hs : Sound st) (hPut : putBlob hash bytes st writerTokenId originClaims = .ok st') : Sound st' := by
   unfold putBlob at hPut
   split at hPut
   · rename_i hEq
@@ -1863,11 +1899,13 @@ theorem putBlob_preserves_sound {hash bytes : Bytes} {st st' : CatalogState}
     }
   · cases hPut
 
-/-- `putManifest` preserves `Sound`. -/
+/-- `putManifest` preserves `Sound` for any writer token identity and origin claims. -/
 theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
     {bytes mediaType : Bytes} {refs manifestRefs : List Bytes} {subject : Option Bytes}
-    {st st' : CatalogState} (hs : Sound st)
-    (hPut : putManifest repo reference bytes mediaType refs manifestRefs subject st = .ok st') :
+    {st st' : CatalogState} {writerTokenId : Digest} {originClaims : List Multimap.Label}
+    (hs : Sound st)
+    (hPut : putManifest repo reference bytes mediaType refs manifestRefs subject st
+      writerTokenId originClaims = .ok st') :
     Sound st' := by
   unfold putManifest at hPut
   cases hRef : manifestRefusal st repo reference bytes refs manifestRefs subject with
@@ -1934,14 +1972,18 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
               · rename_i hBlobsNot
                 have hBlobsOk : ∀ h ∈ refs, (st.blobs.lookup h).isSome = true := by
                   intro h hh
-                  have hAll : (refs.all fun x => validHash x && (st.blobs.lookup x).isSome) = true := by
-                    cases ha : (refs.all fun x => validHash x && (st.blobs.lookup x).isSome) with
+                  have hAll : (refs.all fun x => validHash x && (getBlob st x).isSome) = true := by
+                    cases ha : (refs.all fun x => validHash x && (getBlob st x).isSome) with
                     | true => rfl
                     | false =>
                       exfalso
                       rw [ha] at hBlobsNot
                       exact hBlobsNot rfl
-                  exact (Bool.and_eq_true _ _ |>.mp (List.all_eq_true.mp hAll h hh)).2
+                  have hGB := (Bool.and_eq_true _ _ |>.mp (List.all_eq_true.mp hAll h hh)).2
+                  unfold getBlob at hGB
+                  cases hLk : st.blobs.lookup h with
+                  | none => simp [hLk] at hGB
+                  | some _ => rfl
                 split at hRef
                 · cases hRef
                 · split at hRef
@@ -1953,11 +1995,13 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                       intro c hc
                       have hAll : (manifestRefs.all fun child =>
                           decide (child ≠ digestOf bytes) &&
+                            (getManifestByDigest st repo child).isSome &&
                             match st.manifests.lookup (repo, child) with
                             | some (_, cmeta) => cmeta.manifestRefs.isEmpty
                             | none => false) = true := by
                         cases ha : (manifestRefs.all fun child =>
                             decide (child ≠ digestOf bytes) &&
+                              (getManifestByDigest st repo child).isSome &&
                               match st.manifests.lookup (repo, child) with
                               | some (_, cmeta) => cmeta.manifestRefs.isEmpty
                               | none => false) with
@@ -1967,7 +2011,8 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                           rw [ha] at hChildrenNot
                           exact hChildrenNot rfl
                       have hC := Bool.and_eq_true _ _ |>.mp (List.all_eq_true.mp hAll c hc)
-                      refine ⟨of_decide_eq_true hC.1, ?_⟩
+                      have hC1 := Bool.and_eq_true _ _ |>.mp hC.1
+                      refine ⟨of_decide_eq_true hC1.1, ?_⟩
                       cases hLk : st.manifests.lookup (repo, c) with
                       | none => rw [hLk] at hC; cases hC.2
                       | some pair =>
@@ -2343,8 +2388,11 @@ def writeResult (res : Except Error CatalogState) (done : Response) (st : Catalo
   | .ok st' => (done, st')
   | .error err => (.refused err, st)
 
-/-- Serves one OCI Distribution Spec v1.1 call against a `CatalogState`. -/
-def serve (call : Call) (st : CatalogState) : Response × CatalogState :=
+/-- Serves one OCI Distribution Spec v1.1 call against a `CatalogState`,
+threading caller `writerTokenId` and `originClaims` into write operations. -/
+def serve (call : Call) (st : CatalogState)
+    (writerTokenId : Digest := Wal.genesisHash)
+    (originClaims : List Multimap.Label := []) : Response × CatalogState :=
   if validRepo call.repo then
     let repo := call.repo
     let blobOf := fun (digest : Bytes) (answer : Bytes → Bytes → Response × CatalogState) =>
@@ -2368,7 +2416,7 @@ def serve (call : Call) (st : CatalogState) : Response × CatalogState :=
       else (.refused .nameInvalid, st)
     | .putBlob digest bytes =>
       match parseDigest digest with
-      | some hash => writeResult (putBlob hash bytes st) (.created digest) st
+      | some hash => writeResult (putBlob hash bytes st writerTokenId originClaims) (.created digest) st
       | none => (.refused .digestInvalid, st)
     | .headManifest reference =>
       match manifestRefRefusal reference with
@@ -2387,7 +2435,8 @@ def serve (call : Call) (st : CatalogState) : Response × CatalogState :=
     | .putManifest reference bytes mediaType refs manifestRefs subject =>
       match refs.mapM parseDigest with
       | some hashes =>
-        writeResult (putManifest repo reference bytes mediaType hashes manifestRefs subject st)
+        writeResult (putManifest repo reference bytes mediaType hashes manifestRefs subject st
+            writerTokenId originClaims)
           (.created (digestOf bytes)) st
       | none => (.refused .digestInvalid, st)
     | .listTags => (.tags (tagsList st repo), st)
@@ -2407,8 +2456,11 @@ def serve (call : Call) (st : CatalogState) : Response × CatalogState :=
   else (.refused .nameInvalid, st)
 
 /-- Serves one call while extracting `putManifest`'s `(refs, manifestRefs, subject)`
-deterministically from `bytes` via `parse` instead of trusting caller-supplied lists. -/
-def serveParsed (parse : Bytes → Option ParsedManifest) (call : Call) (st : CatalogState) :
+deterministically from `bytes` via `parse` instead of trusting caller-supplied lists,
+threading caller `writerTokenId` and `originClaims` into write operations. -/
+def serveParsed (parse : Bytes → Option ParsedManifest) (call : Call) (st : CatalogState)
+    (writerTokenId : Digest := Wal.genesisHash)
+    (originClaims : List Multimap.Label := []) :
     Response × CatalogState :=
   if validRepo call.repo then
     match call.request with
@@ -2418,10 +2470,11 @@ def serveParsed (parse : Bytes → Option ParsedManifest) (call : Call) (st : Ca
       | none =>
         match parse bytes with
         | some p =>
-          writeResult (putManifest call.repo reference bytes mediaType p.refs p.manifestRefs p.subject st)
+          writeResult (putManifest call.repo reference bytes mediaType p.refs p.manifestRefs p.subject st
+              writerTokenId originClaims)
             (.created (digestOf bytes)) st
         | none => (.refused .digestInvalid, st)
-    | _ => serve call st
+    | _ => serve call st writerTokenId originClaims
   else (.refused .nameInvalid, st)
 
 /-- `HEAD` of a manifest with invalid tag syntax fails with `tagInvalid` and

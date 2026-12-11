@@ -793,6 +793,9 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
           s.metaObjects.all fun mo =>
             if mo.id == key then mo.tombstone.isNone && decide (mo.born + tm.grace ≤ mk.taken)
             else true
+  | .restoreMeta epoch key =>
+    (epoch == s.lease) &&
+      s.metaObjects.any fun mo => mo.id == key && mo.tombstone.isSome
   | .deleteMeta epoch key =>
     (epoch == s.lease) &&
       match s.mark with

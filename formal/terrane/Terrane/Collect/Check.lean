@@ -527,6 +527,10 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
          (decide (∃ mo ∈ s.metaObjects, mo.id = key), .noSuchMeta),
          (decide (∀ mo ∈ s.metaObjects, mo.id = key → mo.tombstone = none), .metaAlreadyTombstoned),
          (decide (∀ mo ∈ s.metaObjects, mo.id = key → mo.born + tm.grace ≤ mk.taken), .metaTooYoung)]
+  | .restoreMeta epoch key =>
+    firstFailure
+      [(decide (epoch = s.lease), .staleLease),
+       (decide (∃ mo ∈ s.metaObjects, mo.id = key ∧ mo.tombstone.isSome = true), .metaNotTombstoned)]
   | .deleteMeta epoch key =>
     match s.mark with
     | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
@@ -723,6 +727,9 @@ theorem check_sound {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTimin
       simp only [firstFailure_cons, decide_eq_true_eq] at accepted
       obtain ⟨hEp, hNotLive, hEx, hNoTomb, hAged, _⟩ := accepted
       exact ⟨hEp, mk, hMk, hNotLive, hEx, fun mo hmo hid => ⟨hNoTomb mo hmo hid, hAged mo hmo hid⟩⟩
+  | restoreMeta epoch key =>
+    simp only [check, firstFailure_cons, decide_eq_true_eq] at accepted
+    exact ⟨accepted.1, accepted.2.1⟩
   | deleteMeta epoch key =>
     simp only [check] at accepted
     cases hMk : s.mark with
@@ -892,6 +899,11 @@ theorem check_complete {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTi
     exact ⟨hEp, hNotLive, hEx,
       fun mo hmo hid => (hCond mo hmo hid).1,
       fun mo hmo hid => (hCond mo hmo hid).2, empty⟩
+  | restoreMeta epoch key =>
+    obtain ⟨hEp, hTomb⟩ := allowed
+    refine .inl ?_
+    simp only [check, firstFailure_cons, decide_eq_true_eq]
+    exact ⟨hEp, hTomb, empty⟩
   | deleteMeta epoch key =>
     obtain ⟨hEp, mk, hMk, hNotLive, hEx, hAged⟩ := allowed
     refine .inl ?_

@@ -303,14 +303,19 @@ def evict (version key : Bytes) (st : CatalogState) (attestedAt : Nat := 0) :
     }
   | none => .error .notFound
 
-/-- Applies an `Op` at timestamp `attestedAt`. -/
-def apply (op : Op) (attestedAt : Nat) (st : CatalogState) : Except Error CatalogState :=
+/-- Applies an `Op` at timestamp `attestedAt`, threading optional caller
+`writerTokenId` and `originClaims` into `commit`. -/
+def apply (op : Op) (attestedAt : Nat) (st : CatalogState)
+    (writerTokenId : Digest := Wal.genesisHash)
+    (originClaims : List Multimap.Label := []) : Except Error CatalogState :=
   match op with
-  | .commit version key archive => commit version key archive attestedAt st
+  | .commit version key archive => commit version key archive attestedAt st writerTokenId originClaims
   | .evict version key => evict version key st attestedAt
 
 theorem commit_preserves_sound {version key archive : Bytes} {ts : Nat} {st st' : CatalogState}
-    (hs : Sound st) (hCom : commit version key archive ts st = .ok st') : Sound st' := by
+    {writerTokenId : Digest} {originClaims : List Multimap.Label}
+    (hs : Sound st)
+    (hCom : commit version key archive ts st writerTokenId originClaims = .ok st') : Sound st' := by
   unfold commit at hCom
   dsimp only at hCom
   split at hCom
@@ -383,11 +388,11 @@ theorem evict_preserves_sound {version key : Bytes} {st st' : CatalogState}
 The first commit of a key decides its content, and any second commit for the
 same version and case-insensitively equal key is refused with `.alreadyExists`. -/
 theorem commit_first_wins {version key key₂ archive second : Bytes} {ts ts₂ : Nat}
-    {st st' : CatalogState}
-    (hCom : commit version key archive ts st = .ok st')
+    {st st' : CatalogState} {w₁ w₂ : Digest} {c₁ c₂ : List Multimap.Label}
+    (hCom : commit version key archive ts st w₁ c₁ = .ok st')
     (sameKey : normalizeKey key₂ = normalizeKey key) :
     st'.getArchive version key = some archive ∧
-      commit version key₂ second ts₂ st' = .error .alreadyExists := by
+      commit version key₂ second ts₂ st' w₂ c₂ = .error .alreadyExists := by
   unfold commit at hCom
   dsimp only at hCom
   split at hCom
@@ -408,9 +413,10 @@ theorem commit_first_wins {version key key₂ archive second : Bytes} {ts ts₂ 
 /-- **Entry Stability (`entry_stable`):**
 An entry changes only by its own eviction. -/
 theorem entry_stable {op : Op} {ts : Nat} {st st' : CatalogState} {version key archive : Bytes}
+    {writerTokenId : Digest} {originClaims : List Multimap.Label}
     (hNorm : normalizeKey key = key)
     (present : st.getArchive version key = some archive)
-    (stepped : apply op ts st = .ok st')
+    (stepped : apply op ts st writerTokenId originClaims = .ok st')
     (kept : ∀ k, normalizeKey k = key → op ≠ .evict version k) :
     st'.getArchive version key = some archive := by
   cases op with

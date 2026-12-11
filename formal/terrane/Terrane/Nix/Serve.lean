@@ -298,6 +298,10 @@ structure CatalogEntry where
   /-- Writer token identity (`Authz.Token.id`) that produced this binding
   (matched against `.tokenId` recall entries in `isEntryRecalled`). -/
   writerTokenId : Digest := Wal.genesisHash
+  /-- Co-signer token identities appended via `commitAddSignatures` (also
+  checked against `.tokenId` recall entries in `isEntryRecalled` so post-hoc
+  revocation of any co-signer hides the co-signed narinfo). -/
+  cosignerTokenIds : List Digest := []
   /-- Whether this binding has been superseded by an HTTP `DELETE` tombstone
   `WalEntry` (may be superseded again by a later `PUT`). -/
   deleted : Bool := false
@@ -342,7 +346,7 @@ def isEntryRecalled (recalls : List Provenance.RecallEntry) (e : CatalogEntry) :
     match r.target with
     | .unsignedPayload d => e.payloadHashes.contains d
     | .contentDigest d => e.contentId == d
-    | .tokenId id _ => id == e.writerTokenId
+    | .tokenId id _ => id == e.writerTokenId || e.cosignerTokenIds.contains id
 
 /-- Live (non-deleted, non-recalled) catalog entries visible to reads and
 reference checks. -/
@@ -556,6 +560,7 @@ def commitAddSignatures (cfg : Config) (hash : Bytes) (sigs : List Bytes) (state
         held with
         narinfo := newText
         payloadHashes := held.payloadHashes ++ [newPh]
+        cosignerTokenIds := held.cosignerTokenIds ++ [writerTokenId]
         deleted := false
       }
       if isEntryRecalled state.recalls updatedEntry then .error .recalled

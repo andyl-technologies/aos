@@ -407,6 +407,8 @@ def parseStep (j : Json) : Except String (Input String String) := do
       (← j.getObjValAs? Nat "compactorEpoch") (← j.getObjValAs? Nat "seq"))
   | "tombstoneMeta" =>
     return .event (.tombstoneMeta (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
+  | "restoreMeta" =>
+    return .event (.restoreMeta (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
   | "deleteMeta" =>
     return .event (.deleteMeta (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
   | "createProbe" =>
