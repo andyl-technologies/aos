@@ -66,6 +66,7 @@ pub mod dialect;
 #[cfg(feature = "database")]
 pub mod value;
 
+pub mod coordination_manifest;
 pub mod direct_upload;
 pub mod hybrid_ingress;
 pub mod hybrid_upload;

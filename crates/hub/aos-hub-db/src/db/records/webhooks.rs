@@ -1,5 +1,35 @@
 //! Webhooks records returned by typed Hub persistence operations.
 
+/// Hard upper bound on consecutive crash-reclaim claims for one
+/// `webhook_deliveries` row before it lapses to `failed` (`CO-15`).
+pub const MAX_WEBHOOK_DELIVERY_CLAIMS: u32 = 18;
+
+/// Formats a webhook delivery claim token carrying its one-based claim counter
+/// (`"c:<count>:<32-hex>"`) within `KEYTEXT64` (`CO-15`).
+#[must_use]
+pub fn format_webhook_claim_token(claim_count: u32, nonce: &str) -> String {
+    format!("c:{claim_count}:{nonce}")
+}
+
+/// Parses the claim counter carried by a webhook delivery `claim_token`.
+///
+/// Returns `0` when no prior claim token exists, the parsed counter for
+/// `"c:<count>:<nonce>"`, or `1` for legacy unprefixed UUID claim tokens.
+#[must_use]
+pub fn parse_webhook_claim_count(claim_token: Option<&str>) -> u32 {
+    let Some(token) = claim_token else {
+        return 0;
+    };
+    if let Some(rest) = token.strip_prefix("c:")
+        && let Some((count_str, _nonce)) = rest.split_once(':')
+        && let Ok(count) = count_str.parse::<u32>()
+        && count > 0
+    {
+        return count;
+    }
+    1
+}
+
 /// One webhook subscription (system-of-record row).
 ///
 /// An org's HTTP notification endpoint plus the event types it wants and the

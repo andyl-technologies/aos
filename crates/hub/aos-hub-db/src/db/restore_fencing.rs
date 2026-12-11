@@ -1205,6 +1205,9 @@ mod tests {
             .unwrap();
         let job_op = "a".repeat(32);
         let job_digest = "b".repeat(64);
+        db.record_worker_job(&job_op, "reindex", &job_digest, 999)
+            .await
+            .unwrap();
         let WorkerJobClaim::Acquired {
             claim_token: pre_job_claim,
             ..

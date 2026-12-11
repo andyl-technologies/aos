@@ -407,10 +407,28 @@ pub(super) async fn router_from(
     let lease: Arc<dyn aos_hub_service::lease::PublishLease> = Arc::new(
         aos_hub_service::lease::CoordinatorLease::new(Arc::clone(&coordinator)),
     );
-    let reindexer: Arc<dyn aos_hub_service::reindex::Reindexer> =
-        Arc::new(aos_hub_service::reindex::QueuedReindexer::new(Arc::new(
-            crate::workerqueue::WorkerQueue::from_env(env)?,
-        )));
+    let queue: Arc<dyn aos_hub_service::jobs::Queue> = Arc::new(
+        crate::workerqueue::WorkerQueue::from_env_with_db(env, Arc::clone(&db))?,
+    );
+    // Validate Worker-only startup coordination mechanism admissibility
+    // fail-closed before admitting any request (`RUN-12`).
+    crate::runtime_gate::validate_worker_startup_mechanisms(
+        &crate::runtime_gate::WorkerMechanismWiring {
+            hybrid: false,
+            coordinator_publish_lease_wired: true,
+            worker_jobs_sql_wired: true,
+            hybrid_ingress_key_wired: false,
+            storage_work_guard_wired: false,
+        },
+    )
+    .map_err(|error| {
+        worker::Error::RustError(format!(
+            "worker coordination mechanism admissibility failed: {error:#}"
+        ))
+    })?;
+    let reindexer: Arc<dyn aos_hub_service::reindex::Reindexer> = Arc::new(
+        aos_hub_service::reindex::QueuedReindexer::new(Arc::clone(&queue)),
+    );
 
     let mut service = RpcService::new(
         Arc::clone(&db),
@@ -423,7 +441,7 @@ pub(super) async fn router_from(
         Arc::clone(&reindexer),
         Arc::new(
             aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler::new(Arc::clone(&db))
-                .with_wakeup(Arc::new(crate::workerqueue::WorkerQueue::from_env(env)?)),
+                .with_wakeup(Arc::clone(&queue)),
         ),
         Some(Arc::clone(&sealer)),
     )
@@ -440,7 +458,7 @@ pub(super) async fn router_from(
         ),
     ))
     .with_route_reservation_keyring(route_reservation_keyring)
-    .with_maintenance_jobs(Arc::new(crate::workerqueue::WorkerQueue::from_env(env)?))
+    .with_maintenance_jobs(queue)
     // Read-through cache hot point-key state (sessions/tokens/config/routing) off
     // the relational read path via Workers KV (the `SESSIONS` namespace). When the
     // binding is absent the service falls back to the database.

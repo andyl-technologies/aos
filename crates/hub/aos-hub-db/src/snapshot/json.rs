@@ -82,6 +82,28 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
             let _ = parse(value)?;
             Ok(Some(PrivateDependencyReason::OpaqueJson))
         }
+        "sealing_key_rotation_state" => {
+            let record: crate::db::SealingKeyRotationRecord = closed(parse(value)?)?;
+            record
+                .validate()
+                .map_err(|_| anyhow::anyhow!("snapshot sealing key rotation record is invalid"))?;
+            Ok(None)
+        }
+        "backup_retention_catalogue" => {
+            let catalogue: crate::db::BackupRetentionCatalogue = closed(parse(value)?)?;
+            catalogue
+                .validate()
+                .map_err(|_| anyhow::anyhow!("snapshot backup retention catalogue is invalid"))?;
+            Ok(None)
+        }
+        "mysql_migration_statement_ledger" => {
+            let ledger: crate::backend::schema_lineage::MysqlMigrationStatementLedger =
+                closed(parse(value)?)?;
+            ledger
+                .validate()
+                .map_err(|_| anyhow::anyhow!("snapshot mysql migration ledger is invalid"))?;
+            Ok(None)
+        }
         _ if key.starts_with("publication_incarnation:")
             || key.starts_with("registry_key_roster_floor:") =>
         {

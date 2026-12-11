@@ -10,7 +10,7 @@ use aos_hub_db::db::Database;
 use aos_hub_service::service::RpcService;
 use aos_hub_service::web::console::ConsoleDeps;
 
-use super::jobs::{run_cron, run_job_envelope};
+use super::jobs::{record_job_envelope, run_cron, run_job_envelope};
 #[cfg(feature = "do-e2e")]
 use super::router::router_from_do_e2e;
 use super::router::{RouterRuntimeKind, router_from};
@@ -300,6 +300,33 @@ impl DurableObject for HubDb {
                 &serde_json::json!({"accepted":result.is_ok(),"before":before,"after":after}),
             );
         }
+        let health_probe_request = matches!(req.method(), Method::Get | Method::Head)
+            && req
+                .url()
+                .is_ok_and(|url| matches!(url.path(), "/healthz" | "/-/health"));
+        if health_probe_request {
+            let check = self.verify_schema_for_health_probe().await;
+            let (status, drift_header, body) = match &check {
+                Ok(()) => crate::runtime_gate::worker_health_probe_outcome(Ok(())),
+                Err(err) => {
+                    let detail = format!("{err:#}");
+                    worker::console_error!("hubdb healthz schema drift: {detail}");
+                    crate::runtime_gate::worker_health_probe_outcome(Err(&detail))
+                }
+            };
+            let headers = worker::Headers::new();
+            headers.set("cache-control", "no-store, max-age=0")?;
+            headers.set("content-type", "text/plain; charset=utf-8")?;
+            headers.set("x-aos-schema-drift", drift_header)?;
+            headers.set("x-content-type-options", "nosniff")?;
+            let response = if req.method() == Method::Head {
+                Response::empty()?.with_status(status)
+            } else {
+                Response::ok(body)?.with_status(status)
+            };
+            return Ok(response.with_headers(headers));
+        }
+
         if !recovery_request {
             if let Err(err) = self.ensure_migrated().await {
                 return Response::error(format!("hubdb migrate: {err:#}"), 500);
@@ -378,7 +405,7 @@ impl DurableObject for HubDb {
                     let envelope = aos_hub_service::jobs::JobEnvelope::new(
                         aos_hub_service::jobs::Job::DispatchMaintenance,
                     );
-                    return match run_cron(Some(&self.state), &self.env, &envelope).await {
+                    return match run_cron(Some(&self.state), &self.env, &envelope, None).await {
                         Ok(()) => Response::ok("ok"),
                         Err(error) => Response::error(format!("cron: {error}"), 500),
                     };
@@ -514,6 +541,11 @@ impl DurableObject for HubDb {
                     Ok(envelope) => envelope,
                     Err(err) => return Response::error(format!("job decode: {err}"), 400),
                 };
+                if let Err(error) =
+                    record_job_envelope(&envelope, Some(&self.state), &self.env).await
+                {
+                    return Response::error(format!("job: {error}"), 500);
+                }
                 return match run_job_envelope(&envelope, Some(&self.state), &self.env).await {
                     Ok(()) => Response::ok("ok"),
                     Err(error) => Response::error(format!("job: {error}"), 500),
@@ -594,9 +626,24 @@ impl HubDb {
     /// periodically re-verifies schema lineage and `minimum_serving_generation`
     /// every 30 seconds (`LIFE-4`).
     async fn ensure_migrated(&self) -> anyhow::Result<()> {
+        self.run_schema_check(false).await
+    }
+
+    /// Actively verifies schema lineage and `minimum_serving_generation` for
+    /// `/healthz` and `/-/health` readiness probes without waiting for the
+    /// 30-second periodic cadence (`LIFE-4`).
+    async fn verify_schema_for_health_probe(&self) -> anyhow::Result<()> {
+        self.run_schema_check(true).await
+    }
+
+    async fn run_schema_check(&self, force_health_probe: bool) -> anyhow::Result<()> {
         let mut tracker = self.schema_drift.lock().await;
         let now = aos_hub_model::clock::now_unix_secs();
-        let action = tracker.check_at(now);
+        let action = if force_health_probe {
+            tracker.check_for_health_probe()
+        } else {
+            tracker.check_at(now)
+        };
         if action == crate::runtime_gate::SchemaCheckAction::Fresh {
             return Ok(());
         }
@@ -626,7 +673,7 @@ impl HubDb {
                 Ok(())
             }
             Err(error) => {
-                tracker.invalidate();
+                tracker.record_drift(format!("{error:#}"));
                 Err(error)
             }
         }
