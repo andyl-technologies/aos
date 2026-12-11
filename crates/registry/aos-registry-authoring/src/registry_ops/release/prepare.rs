@@ -101,11 +101,13 @@ pub(super) async fn prepare_release_registry_tree(
         let generated = nixcache::generate_static_cache(
             dir,
             &options.cache_dir,
-            options.cache_key.as_deref(),
-            options.cache_priority,
-            options.jobs,
-            membership.as_ref(),
-            options.no_skip,
+            &nixcache::StaticCacheOptions {
+                key_path: options.cache_key.as_deref(),
+                priority: options.cache_priority,
+                jobs: options.jobs,
+                membership: membership.as_ref(),
+                no_skip: options.no_skip,
+            },
             printer,
         )
         .await?;
@@ -351,9 +353,10 @@ pub(super) fn write_tuf_release_metadata(
 
 pub(super) fn tuf_signing_key_id(dir: &Path, trust_key: &str) -> Result<String> {
     if let Some(roster) = keys::load_keys_toml(dir)?
-        && let Some(entry) = roster.active.iter().find(|entry| entry.key == trust_key) {
-            return Ok(entry.id.clone());
-        }
+        && let Some(entry) = roster.active.iter().find(|entry| entry.key == trust_key)
+    {
+        return Ok(entry.id.clone());
+    }
     let (_registry, _algorithm, public_key) = parse_signing_key(trust_key)?;
     Ok(format!("key-{}", key_fingerprint(&public_key)))
 }
@@ -474,4 +477,3 @@ pub(super) fn resolve_tuf_metadata_signing_keys(
 
     Ok((owners, metadata_keys))
 }
-

@@ -231,10 +231,12 @@ fn run_with_diagnostics(
         &mut child,
         &leader,
         group,
-        input,
-        output_limit,
-        control,
-        deadline,
+        IoExchange {
+            input,
+            output_limit,
+            control,
+            deadline,
+        },
         diagnostics,
     );
     if result.is_err() {
@@ -243,15 +245,18 @@ fn run_with_diagnostics(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+struct IoExchange<'a> {
+    input: Option<&'a [u8]>,
+    output_limit: usize,
+    control: &'a dyn RuntimeControl,
+    deadline: Instant,
+}
+
 fn exchange_io(
     child: &mut Child,
     leader: &OwnedFd,
     group: rustix::process::Pid,
-    input: Option<&[u8]>,
-    output_limit: usize,
-    control: &dyn RuntimeControl,
-    deadline: Instant,
+    exchange: IoExchange<'_>,
     mut diagnostics: Option<&mut dyn Write>,
 ) -> Result<ProcessOutput, io::Error> {
     let mut stdout = child
@@ -264,7 +269,7 @@ fn exchange_io(
         .take()
         .ok_or_else(|| io::Error::other("process stderr is unavailable"))?;
     set_nonblocking(&stderr)?;
-    let mut stdin = match input {
+    let mut stdin = match exchange.input {
         Some(_) => {
             let pipe = child
                 .stdin
@@ -284,11 +289,11 @@ fn exchange_io(
     let mut group_terminated = false;
 
     loop {
-        require_budget(control, deadline)?;
+        require_budget(exchange.control, exchange.deadline)?;
 
-        if let (Some(bytes), Some(pipe)) = (input, stdin.as_mut()) {
+        if let (Some(bytes), Some(pipe)) = (exchange.input, stdin.as_mut()) {
             while input_offset < bytes.len() {
-                require_budget(control, deadline)?;
+                require_budget(exchange.control, exchange.deadline)?;
                 match pipe.write(&bytes[input_offset..]) {
                     Ok(0) => {
                         return Err(io::Error::new(
@@ -308,11 +313,23 @@ fn exchange_io(
         }
 
         if !stdout_eof {
-            stdout_eof = read_available(&mut stdout, &mut output, output_limit, control, deadline)?;
+            stdout_eof = read_available(
+                &mut stdout,
+                &mut output,
+                exchange.output_limit,
+                exchange.control,
+                exchange.deadline,
+            )?;
         }
         if !stderr_eof {
             let previous_length = errors.len();
-            stderr_eof = read_available(&mut stderr, &mut errors, output_limit, control, deadline)?;
+            stderr_eof = read_available(
+                &mut stderr,
+                &mut errors,
+                exchange.output_limit,
+                exchange.control,
+                exchange.deadline,
+            )?;
             if let Some(writer) = diagnostics.as_mut() {
                 // A closed operator console must not change mutation semantics.
                 let _ = writer.write_all(&errors[previous_length..]);

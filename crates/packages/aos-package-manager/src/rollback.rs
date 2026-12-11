@@ -203,26 +203,25 @@ pub async fn run(
     let current_by_hash = roots_by_hash(&current_roots);
     let target_by_hash = roots_by_hash(&target_roots);
 
-    if json_mode
-        && dry_run {
-            let registries = load_registries(config)?;
-            printer.json(&rollback_result_json(
-                "planned",
-                generation,
-                current.number,
-                target.number,
-                dry_run,
-                None,
-                &added,
-                &removed,
-                &target_by_hash,
-                &current_by_hash,
-                &current_roots,
-                &target_roots,
-                &registries,
-            ));
-            return Ok(());
-        }
+    if json_mode && dry_run {
+        let registries = load_registries(config)?;
+        printer.json(&rollback_result_json(&RollbackResultSummary {
+            status: "planned",
+            requested_generation: generation,
+            from_generation: current.number,
+            to_generation: target.number,
+            dry_run,
+            generation: None,
+            restored: &added,
+            removed: &removed,
+            restored_roots: &target_by_hash,
+            removed_roots: &current_by_hash,
+            current_roots: &current_roots,
+            target_roots: &target_roots,
+            registries: &registries,
+        }));
+        return Ok(());
+    }
 
     if printer.mode() != OutputMode::Json && (!added.is_empty() || !removed.is_empty()) {
         if !added.is_empty() {
@@ -242,21 +241,21 @@ pub async fn run(
     let registries = load_registries(config)?;
     let published = crate::install::native::rollback_locked(&profile, target, printer)?;
     if json_mode {
-        printer.json(&rollback_result_json(
-            "rolled_back",
-            generation,
-            current.number,
-            target.number,
+        printer.json(&rollback_result_json(&RollbackResultSummary {
+            status: "rolled_back",
+            requested_generation: generation,
+            from_generation: current.number,
+            to_generation: target.number,
             dry_run,
-            Some(published.number),
-            &added,
-            &removed,
-            &target_by_hash,
-            &current_by_hash,
-            &current_roots,
-            &target_roots,
-            &registries,
-        ));
+            generation: Some(published.number),
+            restored: &added,
+            removed: &removed,
+            restored_roots: &target_by_hash,
+            removed_roots: &current_by_hash,
+            current_roots: &current_roots,
+            target_roots: &target_roots,
+            registries: &registries,
+        }));
     } else {
         printer.success(&format!(
             "Restored generation {} as generation {}.",
@@ -267,35 +266,36 @@ pub async fn run(
     Ok(())
 }
 
-/// Build the JSON document emitted for `apm rollback` (planned or applied).
-#[allow(clippy::too_many_arguments)]
-fn rollback_result_json(
-    status: &str,
+struct RollbackResultSummary<'a> {
+    status: &'a str,
     requested_generation: Option<u32>,
     from_generation: u32,
     to_generation: u32,
     dry_run: bool,
     generation: Option<u32>,
-    restored: &[&str],
-    removed: &[&str],
-    restored_roots: &HashMap<&str, &PathBuf>,
-    removed_roots: &HashMap<&str, &PathBuf>,
-    current_roots: &[(String, PathBuf)],
-    target_roots: &[(String, PathBuf)],
-    registries: &RegistrySet,
-) -> serde_json::Value {
+    restored: &'a [&'a str],
+    removed: &'a [&'a str],
+    restored_roots: &'a HashMap<&'a str, &'a PathBuf>,
+    removed_roots: &'a HashMap<&'a str, &'a PathBuf>,
+    current_roots: &'a [(String, PathBuf)],
+    target_roots: &'a [(String, PathBuf)],
+    registries: &'a RegistrySet,
+}
+
+/// Build the JSON document emitted for `apm rollback` (planned or applied).
+fn rollback_result_json(summary: &RollbackResultSummary<'_>) -> serde_json::Value {
     serde_json::json!({
         "action": "rollback",
-        "status": status,
-        "requested_generation": requested_generation,
-        "from_generation": from_generation,
-        "to_generation": to_generation,
-        "dry_run": dry_run,
-        "generation": generation,
-        "restored": roots_json(restored, restored_roots, registries),
-        "removed": roots_json(removed, removed_roots, registries),
-        "current_roots": all_roots_json(current_roots, registries),
-        "target_roots": all_roots_json(target_roots, registries),
+        "status": summary.status,
+        "requested_generation": summary.requested_generation,
+        "from_generation": summary.from_generation,
+        "to_generation": summary.to_generation,
+        "dry_run": summary.dry_run,
+        "generation": summary.generation,
+        "restored": roots_json(summary.restored, summary.restored_roots, summary.registries),
+        "removed": roots_json(summary.removed, summary.removed_roots, summary.registries),
+        "current_roots": all_roots_json(summary.current_roots, summary.registries),
+        "target_roots": all_roots_json(summary.target_roots, summary.registries),
     })
 }
 

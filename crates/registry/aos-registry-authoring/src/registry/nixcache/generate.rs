@@ -28,15 +28,30 @@ use super::{
     StaticCacheReport,
 };
 
+/// Options controlling static Nix binary-cache generation.
+#[derive(Clone, Copy)]
+pub struct StaticCacheOptions<'a> {
+    /// Optional path to an Ed25519 signing key for emitted `.narinfo` files.
+    pub key_path: Option<&'a Path>,
+    /// Numeric priority written into `nix-cache-info`.
+    pub priority: u32,
+    /// Optional parallelism cap for NAR compression (defaults to [`resolve_jobs`]).
+    pub jobs: Option<usize>,
+    /// Optional remote cache membership index used to skip already-published paths.
+    pub membership: Option<&'a HeadMembership>,
+    /// When `true`, emit every path without skipping remote hits.
+    pub no_skip: bool,
+}
+
 /// Generate a complete static Nix binary cache for a registry's store paths.
 ///
 /// Collects every `store_path`, `source_drv`, and sysroot image path from
 /// the registry's package TOML files, expands each to its full closure with
 /// `nix-store -qR`, and writes `nix-cache-info`, a zstd NAR, and a narinfo
-/// for every member into `output_dir`. When `key_path` (or the signer's
+/// for every member into `output_dir`. When `options.key_path` (or the signer's
 /// default configuration) yields a signing key, narinfos are signed.
 ///
-/// `jobs` bounds compression parallelism (see [`resolve_jobs`]); a NAR
+/// `options.jobs` bounds compression parallelism (see [`resolve_jobs`]); a NAR
 /// already present in `output_dir` is reused without re-dumping or
 /// re-compressing.
 ///
@@ -46,29 +61,13 @@ use super::{
 /// span mixed store directories, a path is missing from the local Nix
 /// store, a `nix`/`nix-store` invocation fails, or an output file cannot be
 /// written.
-#[allow(clippy::too_many_arguments)]
 pub async fn generate_static_cache(
     registry_dir: &Path,
     output_dir: &Path,
-    key_path: Option<&Path>,
-    priority: u32,
-    jobs: Option<usize>,
-    membership: Option<&HeadMembership>,
-    no_skip: bool,
+    options: &StaticCacheOptions<'_>,
     printer: &Printer,
 ) -> Result<StaticCacheReport> {
-    generate_static_cache_with_roots(
-        registry_dir,
-        output_dir,
-        key_path,
-        priority,
-        jobs,
-        membership,
-        no_skip,
-        &[],
-        printer,
-    )
-    .await
+    generate_static_cache_with_roots(registry_dir, output_dir, options, &[], printer).await
 }
 
 /// Generates a registry cache that also retains explicitly supplied store roots.
@@ -81,18 +80,20 @@ pub async fn generate_static_cache(
 ///
 /// Returns an error for mixed store directories, missing local paths, failed
 /// Nix invocations, or unwritable cache files.
-#[allow(clippy::too_many_arguments)]
 pub async fn generate_static_cache_with_roots(
     registry_dir: &Path,
     output_dir: &Path,
-    key_path: Option<&Path>,
-    priority: u32,
-    jobs: Option<usize>,
-    membership: Option<&HeadMembership>,
-    no_skip: bool,
+    options: &StaticCacheOptions<'_>,
     additional_roots: &[String],
     printer: &Printer,
 ) -> Result<StaticCacheReport> {
+    let StaticCacheOptions {
+        key_path,
+        priority,
+        jobs,
+        membership,
+        no_skip,
+    } = *options;
     let mut inventory = collect_static_cache_root_inventory(registry_dir)?;
     inventory.roots.extend(additional_roots.iter().cloned());
     let roots = inventory.roots.into_iter().collect::<Vec<_>>();
@@ -626,7 +627,6 @@ pub(super) fn file_digest(nar_path: &Path) -> Result<(String, u64)> {
     Ok((digest.to_string(), size))
 }
 
-
 /// Stream `nix-store --dump <path>` through a zstd encoder straight to
 /// `dest`, returning the compressed file's `(file_hash, file_size)`.
 ///
@@ -725,4 +725,3 @@ pub(super) fn dump_nar_to_writer<W: Write>(store_path: &str, output: W) -> Resul
     dump.finish()?;
     Ok(digest)
 }
-

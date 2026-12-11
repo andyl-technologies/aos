@@ -108,14 +108,27 @@ pub async fn sync_git(
     sync_git_with_continuity(
         config,
         tracking_mode,
-        cache_dir,
-        registries_dir,
-        trusted_keys_dirs,
+        GitSyncDirectories {
+            cache_dir,
+            registries_dir,
+            trusted_keys_dirs,
+        },
         state,
         observer,
         SyncContinuity::default(),
     )
     .await
+}
+
+/// Host directories used during a git registry synchronization.
+#[derive(Clone, Copy, Debug)]
+pub struct GitSyncDirectories<'a> {
+    /// Base cache directory where per-registry bare repos and extracted catalogs live.
+    pub cache_dir: &'a Path,
+    /// Directory holding configured registry definitions and mirror lists.
+    pub registries_dir: &'a Path,
+    /// Ordered search directories for trusted signing keys.
+    pub trusted_keys_dirs: &'a [PathBuf],
 }
 
 /// Additional consumer cursors that must advance before extracted metadata or
@@ -139,17 +152,19 @@ pub struct SyncContinuity<'a> {
 ///
 /// Returns the same errors as [`sync_git`], including refusal of a new roster
 /// or selected release that does not descend from an additional anchor.
-#[allow(clippy::too_many_arguments)]
 pub async fn sync_git_with_continuity(
     config: &RegistryConfig,
     tracking_mode: &TrackingMode,
-    cache_dir: &Path,
-    registries_dir: &Path,
-    trusted_keys_dirs: &[PathBuf],
+    directories: GitSyncDirectories<'_>,
     state: &mut RegistryState,
     observer: &dyn TransferObserver,
     continuity: SyncContinuity<'_>,
 ) -> Result<SyncResult> {
+    let GitSyncDirectories {
+        cache_dir,
+        registries_dir,
+        trusted_keys_dirs,
+    } = directories;
     let git_url = normalize_git_url(&config.url);
     let repo_dir = cache_dir.join(&config.name).join("repo.git");
     let progress = observer.transfer(&format!("Updating registry '{}'", config.name), 0);
@@ -421,18 +436,18 @@ pub async fn sync_git_with_continuity(
 
     let verified_tuf = if enforcing {
         let enforce_tuf_expiry = !tracking_mode_is_immutable_pin(tracking_mode);
-        tuf::verify_commit_metadata(
-            &repo_dir,
-            &config.name,
-            &new_commit,
-            continuity
+        tuf::verify_commit_metadata(&tuf::CommitMetadataVerification {
+            repo_dir: &repo_dir,
+            registry: &config.name,
+            commit: &new_commit,
+            previous_commit: continuity
                 .tuf_previous
                 .or(previous_selected_commit.as_deref()),
-            &post_pin_trusted_keys,
+            trusted_keys: &post_pin_trusted_keys,
             state,
-            unix_now_secs(),
-            enforce_tuf_expiry,
-        )?
+            now_secs: unix_now_secs(),
+            enforce_expiry: enforce_tuf_expiry,
+        })?
     } else {
         None
     };
@@ -538,13 +553,14 @@ pub async fn sync_git_with_continuity(
     })
 }
 
-pub(super) fn resolved_head_from_verified_release(resolved: verify::VerifiedRelease) -> ResolvedHead {
+pub(super) fn resolved_head_from_verified_release(
+    resolved: verify::VerifiedRelease,
+) -> ResolvedHead {
     ResolvedHead {
         release_tag: Some(resolved.semver.to_string()),
         commit: resolved.commit,
     }
 }
-
 
 #[cfg(test)]
 mod tests;

@@ -83,7 +83,6 @@ pub fn prepare_command_environment(command: &PackageCommand) -> Result<()> {
     Ok(())
 }
 
-
 /// Main entry point for package-consumer and private runtime operations.
 ///
 /// Loads the [`config::ApmConfig`] for the scope implied by the command
@@ -131,9 +130,7 @@ pub async fn run(
             committed_during_recovery,
         } => {
             let generation = profile::deployment::current_committed_generation(profile)?;
-            if !*committed_during_recovery
-                && let Some(generation) = generation
-            {
+            if !*committed_during_recovery && let Some(generation) = generation {
                 profile::deployment::committed_generation(profile, generation)?;
             }
             println!("{}", serde_json::json!({"generation": generation}));
@@ -252,13 +249,15 @@ pub async fn run(
                 )?;
                 run_verify_package_attestation(
                     &config,
-                    event_log,
-                    measurement,
-                    catalog_files,
-                    &pcr15_baseline,
-                    generation_attestation.as_deref(),
-                    generation_policy_file.as_deref(),
-                    result_file.as_deref(),
+                    crate::attestation_cli::VerifyPackageAttestationRequest {
+                        event_log,
+                        measurement,
+                        catalog_files,
+                        pcr15_baseline: &pcr15_baseline,
+                        generation_attestation: generation_attestation.as_deref(),
+                        generation_policy_file: generation_policy_file.as_deref(),
+                        result_file: result_file.as_deref(),
+                    },
                     printer,
                 )
             }
@@ -478,7 +477,6 @@ pub async fn run(
     }
 }
 
-
 // Registry subcommands
 
 /// Dispatches an `apm registry` consumer command through `aos-registry-client`.
@@ -538,4 +536,3 @@ async fn run_apm_registry(
         }
     }
 }
-

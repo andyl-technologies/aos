@@ -55,16 +55,16 @@ pub(super) async fn commit_install(
         obsolete_installed_hashes_after_install(&installed, &explicit_names, &closures)
             .await
             .context("computing post-install profile roots")?;
-    let native = native::prepare(
+    let native = native::prepare(&native::PrepareRequest {
         config,
-        &profile,
-        &registries,
-        &installed,
-        &closures,
-        &realized_modules,
-        &obsolete_hashes,
-        None,
-    )?;
+        profile: &profile,
+        registries: &registries,
+        installed: &installed,
+        closures: &closures,
+        realized_modules: &realized_modules,
+        obsolete: &obsolete_hashes,
+        refresh_names: None,
+    })?;
     let new_gen = profile.new_generation()?;
 
     if let Some(ref prev) = prev_gen {

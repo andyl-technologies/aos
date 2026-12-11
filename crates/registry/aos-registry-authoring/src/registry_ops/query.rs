@@ -17,6 +17,27 @@ use aos_registry_client::registry::store::StoreMap;
 use aos_registry_format::consumer::validate_package_name;
 use std::collections::HashSet;
 
+/// Parameters for [`unpublish`].
+#[derive(Clone, Copy, Debug)]
+pub struct UnpublishRequest<'a> {
+    /// Package name to remove or trim from the registry catalog.
+    pub package: &'a str,
+    /// Optional specific version to remove; removes every version when `None`.
+    pub version: Option<&'a str>,
+    /// Optional platform filter; removes every platform when `None`.
+    pub platform: Option<&'a str>,
+    /// When `true`, modify working-tree files without committing or refreshing origin metadata.
+    pub no_commit: bool,
+    /// Optional explicit git commit message.
+    pub message: Option<&'a str>,
+    /// Optional SSH signing key path or literal key override.
+    pub key: Option<&'a str>,
+    /// Optional signing key identifier resolved from the registry roster.
+    pub key_id: Option<&'a str>,
+    /// Optional registry name override when more than one authoring clone exists.
+    pub registry: Option<&'a str>,
+}
+
 /// `apr unpublish <PACKAGE> [VERSION]` — removes package metadata from the
 /// registry.
 ///
@@ -34,19 +55,21 @@ use std::collections::HashSet;
 /// the package, the requested version, or the requested platform does not
 /// exist in the registry, or when a file write, the commit, or the
 /// object-store refresh fails.
-#[allow(clippy::too_many_arguments)]
 pub async fn unpublish(
     config: &ApmConfig,
-    package: &str,
-    version: Option<&str>,
-    platform: Option<&str>,
-    no_commit: bool,
-    message: Option<&str>,
-    key: Option<&str>,
-    key_id: Option<&str>,
-    registry: Option<&str>,
+    request: &UnpublishRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let UnpublishRequest {
+        package,
+        version,
+        platform,
+        no_commit,
+        message,
+        key,
+        key_id,
+        registry,
+    } = *request;
     validate_package_name(package)?;
     let dir = registry_dir(config, registry)?;
     let registry_name = resolve_registry_name(config, registry)?;
@@ -627,9 +650,10 @@ pub async fn verify(
     }
 
     if let Some(filter) = package
-        && !matched_package_filter {
-            bail!("package '{filter}' not found in registry");
-        }
+        && !matched_package_filter
+    {
+        bail!("package '{filter}' not found in registry");
+    }
 
     if fix {
         let content_addressed = registry_content_addressed(&dir);

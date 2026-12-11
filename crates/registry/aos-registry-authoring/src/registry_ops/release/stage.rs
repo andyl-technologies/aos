@@ -127,20 +127,21 @@ pub(super) async fn stage_registry_release(
             canonical_registry = target.registry;
         }
     }
+    let release_id = options.version.to_string();
     let captured = stages
-        .capture(
+        .capture(&crate::registry::staging::StageCaptureRequest {
             id,
-            &canonical_registry,
-            &options.version.to_string(),
-            &source_branch,
-            &workspace,
+            registry: &canonical_registry,
+            release_id: &release_id,
+            source_branch: &source_branch,
+            workspace: &workspace,
             expected_revision,
-            Some(&prepared.cache_dir),
-            &options.upload_urls,
-            &options.upload_auth,
+            cache_dir: Some(&prepared.cache_dir),
+            destinations: &options.upload_urls,
+            auth: &options.upload_auth,
             container_graph,
-            &graph_objects,
-        )
+            graph_objects: &graph_objects,
+        })
         .await?;
     let record = stages
         .upload(

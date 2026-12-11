@@ -37,29 +37,42 @@ pub(crate) async fn realize_modules(
         None => Vec::new(),
     };
     discover_modules(
-        config,
-        registries,
-        closures,
-        &[],
-        &retained_artifacts,
+        &ModuleDiscoveryRequest {
+            config,
+            registries,
+            closures,
+            original_envelopes: &[],
+            retained_artifacts: &retained_artifacts,
+            download_only,
+        },
         printer,
-        download_only,
         temporary_roots,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ModuleDiscoveryRequest<'a> {
+    pub(super) config: &'a ApmConfig,
+    pub(super) registries: &'a RegistrySet,
+    pub(super) closures: &'a [ResolvedClosure],
+    pub(super) original_envelopes: &'a [aos_deployment_format::model::Envelope],
+    pub(super) retained_artifacts: &'a [aos_deployment_format::model::Artifact],
+    pub(super) download_only: bool,
+}
+
 pub(super) async fn discover_modules(
-    config: &ApmConfig,
-    registries: &RegistrySet,
-    closures: &[ResolvedClosure],
-    original_envelopes: &[aos_deployment_format::model::Envelope],
-    retained_artifacts: &[aos_deployment_format::model::Artifact],
+    request: &ModuleDiscoveryRequest<'_>,
     printer: &aos_cli_ui::output::Printer,
-    download_only: bool,
     temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
 ) -> Result<Vec<(String, PackageMeta)>> {
+    let ModuleDiscoveryRequest {
+        config,
+        registries,
+        closures,
+        original_envelopes,
+        retained_artifacts,
+        download_only,
+    } = *request;
     let mut pending = closures
         .iter()
         .flat_map(|closure| {

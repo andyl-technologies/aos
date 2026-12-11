@@ -81,14 +81,18 @@ async fn discover_retained_runtime(
         registries: Vec::new(),
         scope: aos_registry_client::types::ProfileScope::User,
     };
+    let registries = RegistrySet::new(Vec::new());
+    let envelopes = [requester];
     discover_modules(
-        &config,
-        &RegistrySet::new(Vec::new()),
-        &[],
-        &[requester],
-        retained,
+        &super::ModuleDiscoveryRequest {
+            config: &config,
+            registries: &registries,
+            closures: &[],
+            original_envelopes: &envelopes,
+            retained_artifacts: retained,
+            download_only: false,
+        },
         &aos_cli_ui::output::Printer::new(0, true, false),
-        false,
         &mut None,
     )
     .await
@@ -246,9 +250,7 @@ fn interface_upgrade_changes_modules_without_selecting_provider_payloads() {
     );
     let mut reordered = solution.lock.clone();
     reordered.as_mut().unwrap().edges.reverse();
-    assert!(
-        !module_selection_changed(&selected, &solution.lock, &selected, &reordered).unwrap()
-    );
+    assert!(!module_selection_changed(&selected, &solution.lock, &selected, &reordered).unwrap());
     let mut original = selected.clone();
     original
         .modules

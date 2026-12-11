@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use aos_nar::cache::NarInfoSigner;
 use aos_nar::info;
-use aos_registry_authoring::registry::nixcache::generate_static_cache_with_roots;
+use aos_registry_authoring::registry::nixcache::{
+    StaticCacheOptions, generate_static_cache_with_roots,
+};
 use aos_registry_authoring::registry::release::verify_release_entries;
 use aos_registry_format::release::RegistryReleaseEntry;
 use aos_release_format::build::BuildReportV1;
@@ -93,11 +95,13 @@ pub(super) async fn run(
     let report = generate_static_cache_with_roots(
         &args.registry,
         &cache,
-        None,
-        args.priority,
-        args.jobs,
-        None,
-        true,
+        &StaticCacheOptions {
+            key_path: None,
+            priority: args.priority,
+            jobs: args.jobs,
+            membership: None,
+            no_skip: true,
+        },
         &source_roots,
         printer,
     )
@@ -231,8 +235,7 @@ async fn sign_narinfos(
 
     let mut operations = Vec::with_capacity(pending.len());
     for (item, response) in pending.into_iter().zip(responses) {
-        let signature =
-            aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
+        let signature = aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
         if signature.len() != 64 {
             bail!("cache provider returned a non-Ed25519 signature length");
         }

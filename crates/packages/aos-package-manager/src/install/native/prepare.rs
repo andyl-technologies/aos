@@ -61,18 +61,40 @@ pub(crate) fn validate_package_envelopes(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare(
-    config: &ApmConfig,
-    profile: &Profile,
-    registries: &RegistrySet,
-    installed: &[InstalledPackageRecord],
-    closures: &[ResolvedClosure],
-    realized_modules: &[(String, PackageMeta)],
-    obsolete: &HashSet<String>,
-    refresh_names: Option<&BTreeSet<String>>,
-) -> Result<Prepared> {
+pub(crate) struct PrepareRequest<'a> {
+    pub(crate) config: &'a ApmConfig,
+    pub(crate) profile: &'a Profile,
+    pub(crate) registries: &'a RegistrySet,
+    pub(crate) installed: &'a [InstalledPackageRecord],
+    pub(crate) closures: &'a [ResolvedClosure],
+    pub(crate) realized_modules: &'a [(String, PackageMeta)],
+    pub(crate) obsolete: &'a HashSet<String>,
+    pub(crate) refresh_names: Option<&'a BTreeSet<String>>,
+}
+
+pub(super) struct PrepareInputs<'a> {
+    pub(super) runtime: Option<&'a crate::runtime_modules::RuntimeModuleSnapshot>,
+    pub(super) base: Option<(EvaluationInput, Deployment)>,
+    pub(super) configured_names: &'a BTreeSet<String>,
+}
+
+pub(crate) fn prepare(request: &PrepareRequest<'_>) -> Result<Prepared> {
+    let configured_names = BTreeSet::new();
     prepare_with_inputs(
+        request,
+        PrepareInputs {
+            runtime: None,
+            base: None,
+            configured_names: &configured_names,
+        },
+    )
+}
+
+pub(super) fn prepare_with_inputs(
+    request: &PrepareRequest<'_>,
+    inputs: PrepareInputs<'_>,
+) -> Result<Prepared> {
+    let PrepareRequest {
         config,
         profile,
         registries,
@@ -81,26 +103,12 @@ pub(crate) fn prepare(
         realized_modules,
         obsolete,
         refresh_names,
-        None,
-        None,
-        &BTreeSet::new(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_with_inputs(
-    config: &ApmConfig,
-    profile: &Profile,
-    registries: &RegistrySet,
-    installed: &[InstalledPackageRecord],
-    closures: &[ResolvedClosure],
-    realized_modules: &[(String, PackageMeta)],
-    obsolete: &HashSet<String>,
-    refresh_names: Option<&BTreeSet<String>>,
-    runtime: Option<&crate::runtime_modules::RuntimeModuleSnapshot>,
-    base: Option<(EvaluationInput, Deployment)>,
-    configured_names: &BTreeSet<String>,
-) -> Result<Prepared> {
+    } = *request;
+    let PrepareInputs {
+        runtime,
+        base,
+        configured_names,
+    } = inputs;
     validate_package_envelopes(installed, closures)?;
 
     let executable = packaged_path("AOS_NIX_STORE")?;
@@ -252,15 +260,17 @@ pub(super) fn prepare_with_inputs(
         resolver.package(registry, meta)?;
     }
     let solver_cancellation = crate::cancellation::AbilityCancellationGuard::install()?;
-    let (packages, resolution_lock) = resolver.resolve_scope(
-        &aos_registry_format::platform::native_platform(),
-        roots,
-        &payloads,
-        !closures.is_empty() || refresh_names.is_some(),
-        refresh_names,
-        solver_cancellation.token(),
-        evaluation_inputs.os_release.as_ref(),
-    )?;
+    let system = aos_registry_format::platform::native_platform();
+    let (packages, resolution_lock) =
+        resolver.resolve_scope(crate::native_registry::ScopeResolutionRequest {
+            system: &system,
+            roots,
+            payloads: &payloads,
+            allow_resolution: !closures.is_empty() || refresh_names.is_some(),
+            refresh_names,
+            cancellation: solver_cancellation.token(),
+            os_release: evaluation_inputs.os_release.as_ref(),
+        })?;
     let packages = select_scope_payloads(packages, payloads)?;
     let additional = packages
         .artifacts

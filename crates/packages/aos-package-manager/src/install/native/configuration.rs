@@ -22,38 +22,55 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::{RegistrySet, store_path_hash};
 use aos_registry_format::consumer::PackageMeta;
 
+pub(crate) struct DescriptorApplyRequest<'a> {
+    pub(crate) config: &'a ApmConfig,
+    pub(crate) profile: &'a Profile,
+    pub(crate) installed: &'a [InstalledPackageRecord],
+    pub(crate) descriptor: EvaluationInput,
+    pub(crate) baseline: Deployment,
+    pub(crate) names: BTreeSet<String>,
+    pub(crate) cancellation: &'a CancellationToken,
+}
+
 /// Publishes acquired host roots and authored sources in one generation.
 ///
 /// The caller holds the profile mutation lock and has authenticated the supplied
 /// baseline and every new source before entering this path.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_from_descriptor(
-    config: &ApmConfig,
-    profile: &Profile,
-    installed: &[InstalledPackageRecord],
-    descriptor: EvaluationInput,
-    baseline: Deployment,
-    names: BTreeSet<String>,
-    cancellation: &CancellationToken,
+    request: DescriptorApplyRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let DescriptorApplyRequest {
+        config,
+        profile,
+        installed,
+        descriptor,
+        baseline,
+        names,
+        cancellation,
+    } = request;
     let packages = acquire(config, names, installed, printer)?;
     anyhow::ensure!(
         !cancellation.is_cancelled(),
         "host package acquisition cancelled"
     );
+    let obsolete = Default::default();
     let prepared = super::prepare_with_inputs(
-        config,
-        profile,
-        &packages.registries,
-        installed,
-        &packages.closures,
-        &packages.modules,
-        &Default::default(),
-        None,
-        None,
-        Some((descriptor, baseline)),
-        &packages.names,
+        &super::PrepareRequest {
+            config,
+            profile,
+            registries: &packages.registries,
+            installed,
+            closures: &packages.closures,
+            realized_modules: &packages.modules,
+            obsolete: &obsolete,
+            refresh_names: None,
+        },
+        super::PrepareInputs {
+            runtime: None,
+            base: Some((descriptor, baseline)),
+            configured_names: &packages.names,
+        },
     )?;
     let generation = profile.new_generation()?;
     stage(&generation, profile, installed, &packages, &prepared)?;

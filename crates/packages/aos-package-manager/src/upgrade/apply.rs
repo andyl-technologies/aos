@@ -46,16 +46,16 @@ pub(super) fn commit_upgrade(
     printer.step(6, 7, "Updating profile...");
     let profile = Profile::open(request.config.scope)?;
     let prev_gen = profile.current_generation()?;
-    let native = crate::install::native::prepare(
-        request.config,
-        &profile,
-        &registries,
-        &installed,
-        &native_closures,
-        &realized_modules,
-        &obsolete_hashes,
-        Some(&allowed_names),
-    )?;
+    let native = crate::install::native::prepare(&crate::install::native::PrepareRequest {
+        config: request.config,
+        profile: &profile,
+        registries: &registries,
+        installed: &installed,
+        closures: &native_closures,
+        realized_modules: &realized_modules,
+        obsolete: &obsolete_hashes,
+        refresh_names: Some(&allowed_names),
+    })?;
     let new_gen = profile.new_generation()?;
     all_new_metas.extend(native.additional.iter().map(|(_, meta)| meta.clone()));
 
@@ -158,18 +158,18 @@ pub(super) fn commit_upgrade(
         new_gen.number,
     ));
     if json_mode {
-        printer.json(&upgrade_result_json(
-            "upgraded",
-            request.packages,
-            request.exclude,
-            &to_upgrade,
-            &held_back,
-            false,
-            Some(new_gen.number),
-            &resolved,
-            downloaded_count,
-            imported_count,
-        ));
+        printer.json(&upgrade_result_json(&super::output::UpgradeResultSummary {
+            status: "upgraded",
+            packages: request.packages,
+            exclude: request.exclude,
+            upgrades: &to_upgrade,
+            held_back: &held_back,
+            dry_run: false,
+            generation: Some(new_gen.number),
+            planned_downloads: &resolved,
+            downloaded: downloaded_count,
+            imported: imported_count,
+        }));
     }
 
     Ok(())

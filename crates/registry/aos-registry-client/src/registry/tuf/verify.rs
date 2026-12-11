@@ -27,6 +27,27 @@ use super::history::{
     require_history_floor, snapshot_worktree,
 };
 
+/// Inputs controlling TUF metadata verification for a single registry commit.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitMetadataVerification<'a> {
+    /// Path to the local bare or working git repository.
+    pub repo_dir: &'a Path,
+    /// Logical registry name expected in every signed TUF envelope.
+    pub registry: &'a str,
+    /// Commit hash whose committed `tuf/` metadata and catalog are verified.
+    pub commit: &'a str,
+    /// Previously accepted commit hash used for root rotation and version continuity.
+    pub previous_commit: Option<&'a str>,
+    /// Trusted public key strings accepted for bootstrapping root verification.
+    pub trusted_keys: &'a [String],
+    /// Persisted registry state carrying previously accepted TUF version floors.
+    pub state: &'a RegistryState,
+    /// Current wall-clock time in Unix seconds for expiry checks.
+    pub now_secs: u64,
+    /// Whether missing metadata and expired envelopes are rejected.
+    pub enforce_expiry: bool,
+}
+
 /// Verify committed TUF metadata for a selected registry commit.
 ///
 /// Missing metadata is accepted only for immutable sync modes that do not
@@ -40,17 +61,19 @@ use super::history::{
 /// threshold, metadata is expired, versions go backwards, snapshot or
 /// timestamp hashes do not match, or the targets catalog does not match
 /// the selected commit's non-`tuf/` files.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_commit_metadata(
-    repo_dir: &Path,
-    registry: &str,
-    commit: &str,
-    previous_commit: Option<&str>,
-    trusted_keys: &[String],
-    state: &RegistryState,
-    now_secs: u64,
-    enforce_expiry: bool,
+    request: &CommitMetadataVerification<'_>,
 ) -> Result<Option<VerifiedMetadata>> {
+    let CommitMetadataVerification {
+        repo_dir,
+        registry,
+        commit,
+        previous_commit,
+        trusted_keys,
+        state,
+        now_secs,
+        enforce_expiry,
+    } = *request;
     let has_tuf_floors = state_has_tuf_floors(state);
     let Some(files) = load_commit_metadata(repo_dir, commit)? else {
         if has_tuf_floors {
@@ -443,14 +466,14 @@ pub fn verify_worktree_metadata(
             |value| value.version,
         )?;
     }
-    verify_commit_metadata(
+    verify_commit_metadata(&CommitMetadataVerification {
         repo_dir,
         registry,
-        &commit,
-        Some(&previous),
+        commit: &commit,
+        previous_commit: Some(&previous),
         trusted_keys,
-        &RegistryState::default(),
-        unix_now_secs(),
-        has_previous || has_current,
-    )
+        state: &RegistryState::default(),
+        now_secs: unix_now_secs(),
+        enforce_expiry: has_previous || has_current,
+    })
 }
