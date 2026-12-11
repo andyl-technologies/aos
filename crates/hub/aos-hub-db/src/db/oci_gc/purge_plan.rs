@@ -6,15 +6,15 @@
 //! invoke the existing terminal registry deletion transaction. Abort is also a
 //! reviewed action so writer admission cannot be reopened by an untracked call.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::Sha256Digest;
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::{OciRegistryPurgeBlockers, OciRegistryPurgeFenceRecord};
 use crate::backend::Statement;
-use crate::db::validate_key_bytes;
 use crate::db::Database;
+use crate::db::validate_key_bytes;
 
 /// Reviewed registry purge-fence transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -305,14 +305,16 @@ impl Database {
         {
             bail!("OCI purge-fence reviewed plan is stale or mismatched");
         }
-        let mut statements = vec![Statement::new(
-            "INSERT INTO oci_registry_state
+        let mut statements = vec![
+            Statement::new(
+                "INSERT INTO oci_registry_state
                (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
              SELECT id, 0, 0, 0, ?2 FROM registries WHERE id = ?1
              ON CONFLICT(registry_id) DO NOTHING",
-            vals![plan.registry_id, input.now],
-        )
-        .unchecked()];
+                vals![plan.registry_id, input.now],
+            )
+            .unchecked(),
+        ];
         match plan.action {
             OciRegistryPurgeFenceAction::Begin => {
                 let next_mutation_epoch = plan.captured_mutation_epoch.saturating_add(1);
@@ -353,7 +355,13 @@ impl Database {
                                AND (staged_revision.retire_after IS NULL
                                  OR staged_revision.retire_after > ?4))
                            AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions
-                             WHERE registry_id = ?1 AND state IN('active', 'completing'))
+                             WHERE registry_id = ?1
+                               AND (state IN('active', 'completing')
+                                 OR cleanup_state = 'pending'))
+                           AND NOT EXISTS (SELECT 1 FROM oci_upload_chunks chunk
+                             JOIN oci_upload_sessions upload ON upload.id = chunk.upload_id
+                             WHERE upload.registry_id = ?1
+                               AND upload.cleanup_state <> 'complete')
                            AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions
                              WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
                            AND NOT EXISTS (SELECT 1 FROM oci_leases
@@ -386,6 +394,15 @@ impl Database {
                              resource_version = resource_version + 1
                          WHERE registry_id = ?1 AND state = 'planned' AND expires_at <= ?2",
                         vals![plan.registry_id, input.now],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM oci_gc_placement_actions
+                         WHERE registry_id = ?1 AND state = 'pending'
+                           AND EXISTS (SELECT 1 FROM oci_gc_runs run
+                             WHERE run.id = oci_gc_placement_actions.run_id
+                               AND run.registry_id = ?1 AND run.state = 'aborted')",
+                        vals![plan.registry_id],
                     )
                     .unchecked(),
                     Statement::new(

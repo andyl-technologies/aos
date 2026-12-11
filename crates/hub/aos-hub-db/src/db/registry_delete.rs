@@ -15,11 +15,11 @@
 //! [`RegistryDeletionOutcome::Blocked`] with the exact blocker breakdown rather
 //! than as an opaque checked-batch failure.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use super::{
-    sanitize_log_text, unix_now, Database, NewTopologyEvent, RegistryDeletionReadiness,
-    RegistryRecord,
+    Database, NewTopologyEvent, RegistryDeletionReadiness, RegistryRecord, sanitize_log_text,
+    unix_now,
 };
 use crate::backend::CheckedStatement;
 use crate::backend::Statement;
@@ -246,7 +246,15 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM oci_blobs
                      WHERE registry_id = ?1)
                    AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions
-                     WHERE registry_id = ?1 AND state IN('active', 'completing'))
+                     WHERE registry_id = ?1
+                       AND (state IN('active', 'completing')
+                         OR cleanup_state = 'pending'))
+                   AND NOT EXISTS (SELECT 1 FROM oci_upload_chunks chunk
+                     JOIN oci_upload_sessions upload ON upload.id = chunk.upload_id
+                     WHERE upload.registry_id = ?1
+                       AND upload.cleanup_state <> 'complete')
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims
+                     WHERE registry_id = ?1)
                    AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions
                      WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
                    AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions s

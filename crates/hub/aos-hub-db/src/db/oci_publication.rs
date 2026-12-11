@@ -950,9 +950,9 @@ impl Database {
                         now,
                     )
                     .await?
-                {
-                    return Ok(existing);
-                }
+            {
+                return Ok(existing);
+            }
             return Err(error).context("freezing OCI publication object");
         }
         self.oci_publication(
@@ -1185,12 +1185,13 @@ impl Database {
         if let Some(existing) = self
             .oci_publication(publication_id, writer_id, token_id, now)
             .await?
-            && existing.state == "aborted" {
-                if existing.abort_idempotency_key.as_deref() == Some(idempotency_key) {
-                    return Ok(existing);
-                }
-                bail!("OCI publication was aborted by a different idempotency key");
+            && existing.state == "aborted"
+        {
+            if existing.abort_idempotency_key.as_deref() == Some(idempotency_key) {
+                return Ok(existing);
             }
+            bail!("OCI publication was aborted by a different idempotency key");
+        }
         let statements = vec![
             Statement::new(
                 "UPDATE org_usage SET
@@ -1216,6 +1217,27 @@ impl Database {
                    WHERE publication.id = ?1 AND publication.writer_id = ?2
                      AND publication.token_id = ?3 AND publication.state = 'preparing'
                      AND publication.resource_version = ?4)",
+                vals![
+                    publication_id,
+                    writer_id,
+                    token_id,
+                    expected_resource_version,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?5
+                 WHERE registry_id = (SELECT registry_id
+                   FROM oci_publication_sessions WHERE id = ?1
+                     AND writer_id = ?2 AND token_id = ?3
+                     AND state = 'preparing' AND resource_version = ?4)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
                 vals![
                     publication_id,
                     writer_id,
@@ -1261,30 +1283,16 @@ impl Database {
                 ],
             )
             .expecting(1),
-            Statement::new(
-                "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?4
-                 WHERE registry_id = (SELECT registry_id
-                   FROM oci_publication_sessions WHERE id = ?1
-                     AND writer_id = ?2 AND token_id = ?3 AND state = 'aborted')
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')",
-                vals![publication_id, writer_id, token_id, now],
-            )
-            .expecting(1),
         ];
         if let Err(error) = self.backend.checked_batch(&statements).await {
             if let Some(existing) = self
                 .oci_publication(publication_id, writer_id, token_id, now)
                 .await?
                 && existing.state == "aborted"
-                    && existing.abort_idempotency_key.as_deref() == Some(idempotency_key)
-                {
-                    return Ok(existing);
-                }
+                && existing.abort_idempotency_key.as_deref() == Some(idempotency_key)
+            {
+                return Ok(existing);
+            }
             return Err(error).context("aborting OCI publication");
         }
         self.oci_publication(publication_id, writer_id, token_id, now)
@@ -1315,8 +1323,24 @@ impl Database {
             bail!("OCI tag compare-and-swap metadata is invalid");
         }
         let history_id = Uuid::new_v4().simple().to_string();
-        let mut statements = vec![Statement::new(
-            "INSERT INTO oci_tag_history
+        let mut statements = vec![
+            // Lock and advance oci_registry_state first (`oci_registry_state < guarded`)
+            // so concurrent OCI GC apply and purge-fence acquisition serialize before
+            // tag history, tag mutation, and unreferenced_since updates.
+            Statement::new(
+                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
+                    updated_at = ?2
+                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
+                vals![input.repository_id, input.now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO oci_tag_history
                    (id, repository_id, registry_id, name, prior_digest,
                     next_digest, source_kind, actor_id, changed_at,
                     tag_resource_version)
@@ -1334,17 +1358,18 @@ impl Database {
                    AND ((CAST(?7 AS BIGINT) IS NULL AND current.name IS NULL)
                      OR (CAST(?7 AS BIGINT) IS NOT NULL AND current.resource_version = ?7
                        AND current.source_kind = 'manual'))",
-            vals![
-                history_id,
-                input.repository_id,
-                input.tag.as_str(),
-                input.digest.to_string(),
-                input.actor_id,
-                input.now,
-                input.expected_resource_version
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    history_id,
+                    input.repository_id,
+                    input.tag.as_str(),
+                    input.digest.to_string(),
+                    input.actor_id,
+                    input.now,
+                    input.expected_resource_version
+                ],
+            )
+            .expecting(1),
+        ];
         let tag_mutation = if let Some(expected) = input.expected_resource_version {
             Statement::new(
                 "UPDATE oci_tags SET digest = ?3, source_kind = 'manual',
@@ -1412,27 +1437,6 @@ impl Database {
             )
             .expecting(1),
         );
-        statements.push(
-            Statement::new(
-                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
-                    updated_at = ?3
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')
-                   AND EXISTS (SELECT 1 FROM oci_tags WHERE repository_id = ?1
-                     AND name = ?2 AND digest = ?4 AND source_kind = 'manual')",
-                vals![
-                    input.repository_id,
-                    input.tag.as_str(),
-                    input.now,
-                    input.digest.to_string()
-                ],
-            )
-            .expecting(1),
-        );
         if let Err(error) = self.backend.checked_batch(&statements).await {
             let current = self
                 .backend
@@ -1472,10 +1476,9 @@ impl Database {
                 )
                 .await?
                 .is_some();
-            if history
-                && let Some(replayed) = replayed {
-                    return Ok(replayed);
-                }
+            if history && let Some(replayed) = replayed {
+                return Ok(replayed);
+            }
             return Err(error).context("updating OCI manual tag");
         }
         self.backend
@@ -1512,6 +1515,21 @@ impl Database {
         }
         let unreferenced_guard = crate::db::oci::oci_blob_unreferenced_predicate("?4");
         let statements = vec![
+            // Lock and advance oci_registry_state first (`oci_registry_state < guarded`)
+            // so concurrent OCI GC apply and purge-fence acquisition serialize before
+            // manual tag deletion and unreferenced_since stamping.
+            Statement::new(
+                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
+                    updated_at = ?2
+                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
+                vals![repository_id, now],
+            )
+            .expecting(1),
             Statement::new(
                 "INSERT INTO oci_tag_history
                    (id, repository_id, registry_id, name, prior_digest,
@@ -1556,20 +1574,6 @@ impl Database {
                 vals![repository_id, tag.as_str(), actor_id, now],
             )
             .unchecked(),
-            Statement::new(
-                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
-                    updated_at = ?3
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags
-                     WHERE repository_id = ?1 AND name = ?2)",
-                vals![repository_id, tag.as_str(), now],
-            )
-            .expecting(1),
         ];
         if let Err(error) = self.backend.checked_batch(&statements).await {
             let absent = self
