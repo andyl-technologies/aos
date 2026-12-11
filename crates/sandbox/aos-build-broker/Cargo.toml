@@ -1,0 +1,43 @@
+[package]
+name = "aos-build-broker"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Per-sandbox attenuated Nix worker and REAPI v2 execution build broker for AOS sandboxes and Terrane"
+
+[lints]
+workspace = true
+
+[lib]
+name = "aos_build_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aos-build-broker"
+path = "src/main.rs"
+
+[dependencies]
+aos-sandbox-core = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+terrane-catalog = { workspace = true }
+terrane-core = { workspace = true }
+terrane-index = { workspace = true }
+terrane-nar = { workspace = true }
+terrane-surfaces = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

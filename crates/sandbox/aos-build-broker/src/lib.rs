@@ -1,0 +1,197 @@
+//! Per-sandbox attenuated Nix worker and REAPI v2 execution build broker for
+//! AOS local sandboxes and Terrane.
+//!
+//! Each listening Unix domain socket binds an immutable [`scope::BuildScope`]
+//! envelope assigned by the host daemon — never supplied or escalated by the
+//! guest caller. Every query, store upload, derivation build, FOD fetch, and
+//! REAPI action executes strictly inside that capability envelope with zero
+//! existence oracle outside the sandbox's closure and session-built store paths.
+//!
+//! # Architecture
+//!
+//! ```text
+//!  +-----------------------------+     per-sandbox attenuated UDS
+//!  | Guest Sandbox S (domain D)  | ------------------------------------+
+//!  +-----------------------------+                                     |
+//!                                                                      v
+//!  +------------------------------------------------------------------------+
+//!  |                          aos-build-broker (host)                       |
+//!  |                                                                        |
+//!  |  [scope.rs]  Immutable BuildScope (D_S, C_S, SessionBuilt, quotas)     |
+//!  |       |                                                                |
+//!  |       +---> [nix_wire.rs]    Nix worker wire protocol v1.35 server     |
+//!  |       |         |                                                      |
+//!  |       |         +---> [drv.rs]     ATerm .drv parser + Spec planner    |
+//!  |       |         +---> [fod.rs]     Singleflight host-side FOD fetcher  |
+//!  |       |         +---> [promote.rs] openat2 scanner + NAR + WAL/Binding |
+//!  |       |                                                                |
+//!  |       +---> [reapi_exec.rs]  REAPI v2 Execution / Operations broker    |
+//!  |                                    (closure.json verification + AC)    |
+//!  +------------------------------------------------------------------------+
+//!                                       |
+//!                                       v
+//!                 Flat ephemeral direct-PID-1 child sandbox
+//!                 (InitMode::Ephemeral, max_depth=0, offline)
+//! ```
+//!
+//! # Module map
+//!
+//! - [`scope`]: immutable per-socket [`scope::BuildScope`], Terrane disclosure
+//!   lattice taint propagation, and closure membership checks.
+//! - [`drv`]: pure-Rust ATerm `.drv` parser and flat ephemeral direct-PID-1
+//!   child sandbox [`aos_sandbox_core::spec::Spec`] planner.
+//! - [`nix_wire`]: complete Nix worker wire protocol (v1.35) binary codec,
+//!   async Unix socket server, pluggable [`nix_wire::BuildExecutor`], and
+//!   async [`nix_wire::NixWireClient`].
+//! - [`promote`]: host-side `<worker>/output` promoter using Linux
+//!   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`,
+//!   canonical NAR serialization, independent digesting, bounded reference
+//!   scanning, FOD hash verification, and Terrane catalog binding emission.
+//! - [`fod`]: host-side singleflight FOD fetcher deduplicating concurrent
+//!   upstream fetches with cryptographic hash verification before caching.
+//! - [`reapi_exec`]: REAPI v2 `Execution` / `Operations` dispatcher verifying
+//!   every `**/closure.json` entry against [`scope::BuildScope`], tainting
+//!   action cache keys, and planning offline ephemeral child sandboxes.
+//! - [`mod@bench`]: reproducible latency microbenchmark suite measuring planning,
+//!   `.trnindex` compilation, live Nix wire round-trips, and REAPI dispatch.
+
+#![deny(missing_docs)]
+#![deny(rustdoc::broken_intra_doc_links)]
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub mod bench;
+pub mod drv;
+pub mod fod;
+pub mod nix_wire;
+pub mod promote;
+pub mod reapi_exec;
+pub mod scope;
+
+/// Default store path used as the base root tree when planning ephemeral build
+/// workers if no explicit base is configured.
+pub const DEFAULT_EPHEMERAL_BASE: &str =
+    "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-ephemeral-base";
+
+/// Default maximum bytes accepted per `AddToStore` / `AddTextToStore` /
+/// `AddToStoreNar` streaming ingest (`64 MiB`).
+pub const DEFAULT_MAX_ADD_TO_STORE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum concurrent ephemeral child builds per sandbox socket.
+pub const DEFAULT_MAX_ACTIVE_BUILDS: u32 = 4;
+
+/// Protocol surface(s) served by an `aos-build-broker` listener instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrokerMode {
+    /// Serve the Nix worker wire protocol (v1.35) only.
+    Nix,
+    /// Serve the REAPI v2 execution broker only.
+    Reapi,
+    /// Serve both the Nix worker wire protocol and the REAPI v2 broker.
+    #[default]
+    Both,
+}
+
+impl BrokerMode {
+    /// Canonical lowercase mode name (`"nix"`, `"reapi"`, or `"both"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nix => "nix",
+            Self::Reapi => "reapi",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Host-assigned configuration for an `aos-build-broker` instance.
+///
+/// All security-relevant fields (`domain`, `parent_sandbox_id`, resource
+/// limits, and `closure_manifest`) are supplied by the host supervisor and
+/// bound immutably to the listening socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerConfig {
+    /// Listening Unix domain socket path exposed into the guest sandbox.
+    pub socket_path: PathBuf,
+    /// Protocol surface mode (`nix`, `reapi`, or `both`).
+    pub mode: BrokerMode,
+    /// Terrane disclosure domain (`"public"` or `"private/<name>"`).
+    pub domain: String,
+    /// Optional numeric ID of the parent sandbox owning this broker socket.
+    pub parent_sandbox_id: Option<u64>,
+    /// Read-only base rootfs store path or Terrane ref for ephemeral children.
+    pub base_image: String,
+    /// Terrane provenance selector tier (for example `"ci-main"` or `"dev"`).
+    pub selector_tier: String,
+    /// Whether fixed-output derivations may request mediated network access.
+    pub allow_fod_network: bool,
+    /// Whether out-of-closure store paths may be substituted on demand.
+    pub allow_on_demand_substitute: bool,
+    /// Maximum concurrent ephemeral child builds permitted on this socket.
+    pub max_active_builds: u32,
+    /// Maximum byte size accepted by a single store upload RPC.
+    pub max_add_to_store_bytes: u64,
+    /// Optional host path to a JSON closure manifest seeding the initial scope.
+    pub closure_manifest: Option<PathBuf>,
+    /// Optional Unix domain socket path for the local Terrane REAPI v2 sidecar.
+    pub reapi_socket: Option<PathBuf>,
+}
+
+impl Default for BrokerConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from("/run/aos-build-broker/broker.sock"),
+            mode: BrokerMode::Both,
+            domain: "public".to_string(),
+            parent_sandbox_id: None,
+            base_image: DEFAULT_EPHEMERAL_BASE.to_string(),
+            selector_tier: "dev".to_string(),
+            allow_fod_network: false,
+            allow_on_demand_substitute: false,
+            max_active_builds: DEFAULT_MAX_ACTIVE_BUILDS,
+            max_add_to_store_bytes: DEFAULT_MAX_ADD_TO_STORE_BYTES,
+            closure_manifest: None,
+            reapi_socket: None,
+        }
+    }
+}
+
+/// Top-level error returned by `aos-build-broker` operations.
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    /// Capability scope or disclosure lattice violation.
+    #[error("build scope error: {0}")]
+    Scope(#[from] scope::ScopeError),
+
+    /// ATerm derivation parsing or planning error.
+    #[error("derivation error: {0}")]
+    Drv(#[from] drv::DrvError),
+
+    /// Nix worker wire protocol error.
+    #[error("nix wire error: {0}")]
+    NixWire(#[from] nix_wire::NixWireError),
+
+    /// Host-side output promotion error.
+    #[error("output promotion error: {0}")]
+    Promote(#[from] promote::PromoteError),
+
+    /// Fixed-output derivation fetch error.
+    #[error("FOD fetch error: {0}")]
+    Fod(#[from] fod::FodError),
+
+    /// REAPI v2 execution or `closure.json` validation error.
+    #[error("REAPI execution error: {0}")]
+    Reapi(#[from] reapi_exec::ReapiExecError),
+
+    /// Underlying I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Invalid broker configuration or manifest.
+    #[error("configuration error: {0}")]
+    Config(String),
+}

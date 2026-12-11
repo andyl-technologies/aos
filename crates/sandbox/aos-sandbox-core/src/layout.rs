@@ -126,6 +126,9 @@ pub enum Runtime<'a> {
     /// Per-sandbox attenuated daemon socket bind-mounted at `/run/host/sandbox.sock`
     /// when `spec.nesting.max_depth > 0`.
     ChildSocket,
+    /// Per-sandbox `aos-build-broker` Nix worker socket bind-mounted at
+    /// `/run/host/build.sock` when `spec.nesting.build_broker` is enabled.
+    BuildSocket,
 }
 
 impl Runtime<'_> {
@@ -145,6 +148,7 @@ impl Runtime<'_> {
             Self::Socket(name) => format!("sockets/{name}"),
             Self::ResolvConf => "resolv.conf".to_string(),
             Self::ChildSocket => "child.sock".to_string(),
+            Self::BuildSocket => "build.sock".to_string(),
         }
     }
 
@@ -171,6 +175,12 @@ pub fn run_dir(id: u64) -> String {
 #[must_use]
 pub fn daemon_socket() -> String {
     format!("{RUN_ROOT}/daemon.sock")
+}
+
+/// Path to the host-level `aos-build-broker` Nix worker Unix domain socket.
+#[must_use]
+pub fn host_build_socket() -> String {
+    format!("{RUN_ROOT}/host-build.sock")
 }
 
 /// Path to the monotonically increasing `next-id` counter file.

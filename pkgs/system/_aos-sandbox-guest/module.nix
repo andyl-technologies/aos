@@ -1,11 +1,12 @@
 ##! Native AOS guest integration module for local sandboxes.
 ##!
-##! Declares sandbox guest identities (`sandbox`, `nobody`, `nixbld1..32`),
-##! configuration files (`/etc/nix/nix.conf`, `/etc/systemd/system.conf`,
-##! `/etc/profile`, `/etc/bash.bashrc`, `/etc/nsswitch.conf`, `/etc/hosts`),
-##! container-native systemd target/journald overrides, and bootstrap services
-##! (`sandbox-setup`, `nix-daemon`, `aos-sandbox-config`) through the standard
-##! AOS abilities/effects layer.
+##! Declares sandbox guest identities (`sandbox`, `nobody`), configuration files
+##! (`/etc/nix/nix.conf`, `/etc/systemd/system.conf`, `/etc/profile`,
+##! `/etc/bash.bashrc`, `/etc/nsswitch.conf`, `/etc/hosts`), container-native
+##! systemd target/journald overrides, and bootstrap services (`sandbox-setup`,
+##! `aos-sandbox-config`) through the standard AOS abilities/effects layer.
+##! Guest builds route through the host `aos-build-broker` at
+##! `/run/host/build.sock` (zero guest `nix-daemon` and zero `nixbld` pool).
 {
   config,
   lib,
@@ -15,9 +16,6 @@
 }: let
   cfg = config.aos.sandboxGuest;
   enabled = cfg.enable;
-
-  identityOps = config.aos.abilities.identity.operations;
-  nixbldNames = builtins.genList (index: "nixbld${toString (index + 1)}") cfg.nixBuildUsers;
 
   permissiveHardening = {
     allow_privilege_escalation = true;
@@ -84,10 +82,10 @@ in {
       description = "Enable native AOS sandbox guest identities, configuration files, and services.";
     };
 
-    nixBuildUsers = lib.mkOption {
-      type = lib.types.ints.between 1 64;
-      default = 32;
-      description = "Number of nixbld build accounts provisioned inside the sandbox guest.";
+    buildBrokerSocket = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/host/build.sock";
+      description = "Guest path of the host `aos-build-broker` Unix socket used for Nix store queries and realizations.";
     };
   };
 
@@ -124,42 +122,6 @@ in {
       };
     };
 
-    # Provision the reserved `nixbld` pool directly through identity abilities
-    # (matching `nix-daemon-config`), since `aos.users` reserves 30000..30064.
-    aos.abilities.identity.operations = {
-      group.effects.sandbox-nixbld = {
-        lifetime = "persistent";
-        input = {
-          name = "nixbld";
-          requested_id = 30000;
-        };
-      };
-      principal.effects = builtins.listToAttrs (builtins.genList (index: let
-          name = builtins.elemAt nixbldNames index;
-        in {
-          inherit name;
-          value = {
-            lifetime = "persistent";
-            input = {
-              inherit name;
-              requested_id = 30001 + index;
-              primary_group = identityOps.group.effects.sandbox-nixbld.outputs.name;
-              home_directory = "/var/empty";
-              description = "Nix build user ${toString (index + 1)}";
-            };
-          };
-        })
-        cfg.nixBuildUsers);
-      membership.effects.sandbox-nixbld = {
-        lifetime = "persistent";
-        input = {
-          mode = "replace";
-          group = identityOps.group.effects.sandbox-nixbld.outputs.name;
-          members = map (name: identityOps.principal.effects.${name}.outputs.name) nixbldNames;
-        };
-      };
-    };
-
     # Guest configuration files and minimal container-native systemd target/journald
     # definitions, all reconciled in `phase = "installation"` before PID 1 execs.
     aos.abilities.configuration.operations.file.effects =
@@ -186,17 +148,13 @@ in {
         '';
 
         sandbox-nix-conf = cfgFile "/etc/nix/nix.conf" "0644" ''
-          build-users-group = nixbld
-          sandbox = true
-          sandbox-fallback = false
           experimental-features = nix-command flakes
-          trusted-users = root
-          allowed-users = *
+          store = unix://${cfg.buildBrokerSocket}
         '';
 
         sandbox-systemd-conf = cfgFile "/etc/systemd/system.conf" "0644" ''
           [Manager]
-          DefaultEnvironment="AOS_RUNTIME=container" "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          DefaultEnvironment="AOS_RUNTIME=container" "NIX_REMOTE=unix://${cfg.buildBrokerSocket}" "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           DefaultTimeoutStartSec=30s
           DefaultTimeoutStopSec=15s
         '';
@@ -344,6 +302,9 @@ in {
       // lib.optionalAttrs (!(config.aos.login.profile.enable or false)) {
         sandbox-profile = cfgFile "/etc/profile" "0644" ''
           export AOS_RUNTIME="container"
+          if [ -S "${cfg.buildBrokerSocket}" ]; then
+            export NIX_REMOTE="unix://${cfg.buildBrokerSocket}"
+          fi
           export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
           export NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
           export PATH="/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -401,73 +362,6 @@ in {
         };
         isolation = hostIsolation;
         policy.hardening = permissiveHardening;
-      };
-
-      nix-daemon = {
-        enable = true;
-        bootstrap = true;
-        autoStart = false;
-        lifecycle = {
-          description = "Nix Daemon (in-sandbox)";
-          execution_model = "foreground";
-          environment_files = [];
-          condition = [];
-          pre_start = [];
-          start = [(command "${package}/bin/aos-sandbox-nix-daemon" [])];
-          post_start = [];
-          stop = [];
-          post_stop = [];
-          restart = "on-failure";
-          restart_delay_millis = 1000;
-          remain_after_exit = false;
-          start_timeout_millis = 90000;
-          stop_timeout_millis = 30000;
-        };
-        environment = {
-          variables = {
-            NIX_REMOTE = "";
-            PATH = "${dependencies.nix}/bin:/usr/bin:/bin";
-          };
-          search_path = [];
-        };
-        resources = {
-          open_files = {
-            kind = "maximum";
-            value = 1048576;
-          };
-          tasks = {
-            kind = "unbounded";
-          };
-        };
-        socket_activation = {
-          sockets = [
-            {
-              name = "daemon";
-              manager_name = "nix-daemon";
-              enabled = true;
-              endpoints = [
-                {
-                  kind = "unix";
-                  path = "/nix/var/nix/daemon-socket/socket";
-                }
-              ];
-              mode = "0666";
-              directory_mode = "0755";
-              remove_on_stop = false;
-              prerequisites = [];
-            }
-          ];
-          service_dependencies = {
-            after = ["daemon"];
-            requires = ["daemon"];
-          };
-        };
-        isolation = hostIsolation;
-        policy.hardening =
-          permissiveHardening
-          // {
-            isolation_domains = ["filesystem"];
-          };
       };
 
       aos-sandbox-config = {
