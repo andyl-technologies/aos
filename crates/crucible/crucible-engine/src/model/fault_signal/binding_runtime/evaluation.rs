@@ -81,6 +81,7 @@ impl<'a> FaultBindingRuntime<'a> {
         {
             evaluation.state_machine_events = self.evaluator.take_emitted_events();
         }
+        let mut staged_action_counts: Vec<(String, usize)> = Vec::new();
         let outcome = match model_evaluation {
             Ok(mut evaluation) => (|| {
                 let derivation_fingerprint = self.derivation_fingerprint(&evaluation)?;
@@ -163,8 +164,17 @@ impl<'a> FaultBindingRuntime<'a> {
                 // The logical tick is the command target and remains exact.
                 // A backend adds a raw retirement sample only if it actually
                 // observed one; preview and commit share this contract.
+                if !evaluation.actions.is_empty() {
+                    staged_action_counts = self.collect_binding_action_counts(&evaluation.actions);
+                }
                 let transaction = prepare_actions(sink, &evaluation.actions)?;
+                if !staged_action_counts.is_empty() {
+                    self.emit_batch_2pc_transition(&staged_action_counts, "prepare", false);
+                }
                 let results = commit_prepared_actions(sink, &evaluation.actions, transaction)?;
+                if !staged_action_counts.is_empty() {
+                    self.emit_batch_2pc_transition(&staged_action_counts, "commit", false);
+                }
                 if let (Some(trace), Some(verification)) =
                     (replay.as_deref_mut(), replay_verification)
                 {
@@ -203,6 +213,11 @@ impl<'a> FaultBindingRuntime<'a> {
                     BindingRuntimeError::AdapterAbort(_) | BindingRuntimeError::AdapterCommit(_)
                 ) {
                     self.poisoned = true;
+                    if staged_action_counts.is_empty() {
+                        self.emit_binding_2pc_transition("runtime", "poison", 0, true);
+                    } else {
+                        self.emit_batch_2pc_transition(&staged_action_counts, "poison", true);
+                    }
                     return Err(error);
                 }
                 self.states = states;
@@ -224,9 +239,17 @@ impl<'a> FaultBindingRuntime<'a> {
                     Ok(evaluator) => evaluator,
                     Err(rollback_error) => {
                         self.poisoned = true;
+                        if staged_action_counts.is_empty() {
+                            self.emit_binding_2pc_transition("runtime", "poison", 0, true);
+                        } else {
+                            self.emit_batch_2pc_transition(&staged_action_counts, "poison", true);
+                        }
                         return Err(BindingRuntimeError::Rollback(rollback_error));
                     }
                 };
+                if !staged_action_counts.is_empty() {
+                    self.emit_batch_2pc_transition(&staged_action_counts, "rollback", false);
+                }
                 Err(error)
             }
         }

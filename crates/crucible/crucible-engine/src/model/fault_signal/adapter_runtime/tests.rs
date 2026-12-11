@@ -334,3 +334,117 @@ fn host_state_evidence_excludes_locked_replay_authorization() {
     );
     assert_eq!(replay_sink.state().digest(), recorded_sink.state().digest());
 }
+
+struct PanickingMirrorFormalSink;
+
+impl crate::formal_trace::FormalEventSink for PanickingMirrorFormalSink {
+    fn channel_mask(&self) -> crate::formal_trace::TraceChannelMask {
+        crate::formal_trace::TraceChannel::FAULT_SIGNAL.mask()
+    }
+
+    fn record(&self, _event: crate::formal_trace::FormalTraceEvent) {
+        panic!("observer panic must never perturb mirrored fault action sync");
+    }
+}
+
+#[test]
+fn mirrored_sink_formal_trace_is_zero_perturbation_and_records_commit_and_rollback() {
+    use std::sync::Arc;
+
+    use crate::formal_trace::{
+        FormalEventSink, FormalTraceEvent, NoopFormalEventSink, TraceChannel, VecFormalEventSink,
+    };
+
+    let run_mirrored_sequence = |formal_sink: Arc<dyn FormalEventSink>| {
+        let mut state =
+            TransactionalFaultAdapters::new(manifests(), FaultResourceLimits::default())
+                .unwrap_or_else(|error| panic!("adapter state: {error}"));
+        let mut backend = TransactionProbe::new(false);
+        let action = network_action();
+        let mut sink = MirroredFaultActionSink::new(&mut state, &mut backend)
+            .with_sink_id("adapter-mirror-0")
+            .with_formal_sink(formal_sink);
+
+        // 1. Successful mirrored commit -> action_seq 0, mirrored = true.
+        let prepared = sink
+            .prepare_batch(std::slice::from_ref(&action))
+            .unwrap_or_else(|error| panic!("prepare commit: {}", error.error));
+        let committed = sink
+            .commit_batch(prepared.transaction)
+            .unwrap_or_else(|error| panic!("commit: {error}"));
+
+        // 2. Explicit abort -> action_seq 1, mirrored = false.
+        let prepared_abort = sink
+            .prepare_batch(std::slice::from_ref(&action))
+            .unwrap_or_else(|error| panic!("prepare abort: {}", error.error));
+        sink.abort_batch(prepared_abort.transaction)
+            .unwrap_or_else(|error| panic!("abort: {error}"));
+
+        (
+            committed,
+            state.adapter(FaultAdapter::Network).state_digest(),
+            backend.ledger.adapter(FaultAdapter::Network).state_digest(),
+        )
+    };
+
+    let sink = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let base = run_mirrored_sequence(Arc::new(NoopFormalEventSink));
+    let obs = run_mirrored_sequence(Arc::clone(&sink) as Arc<dyn FormalEventSink>);
+    let panicking = run_mirrored_sequence(Arc::new(PanickingMirrorFormalSink));
+
+    assert_eq!(base, obs);
+    assert_eq!(base, panicking);
+    assert_eq!(
+        sink.snapshot(),
+        vec![
+            FormalTraceEvent::FaultMirrorActionSynced {
+                sink_id: String::from("adapter-mirror-0"),
+                action_seq: 0,
+                mirrored: true,
+            },
+            FormalTraceEvent::FaultMirrorActionSynced {
+                sink_id: String::from("adapter-mirror-0"),
+                action_seq: 1,
+                mirrored: false,
+            },
+        ]
+    );
+
+    // 3. Backend commit rejection restores state and records mirrored = false.
+    let reject_sink = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let mut state = TransactionalFaultAdapters::new(manifests(), FaultResourceLimits::default())
+        .unwrap_or_else(|error| panic!("adapter state: {error}"));
+    let before = state.clone();
+    let mut backend = TransactionProbe::new(true);
+    let action = network_action();
+    let mut mirror = MirroredFaultActionSink::new(&mut state, &mut backend)
+        .with_formal_sink(Arc::clone(&reject_sink) as Arc<dyn FormalEventSink>);
+    let prepared = mirror
+        .prepare_batch(&[action])
+        .unwrap_or_else(|error| panic!("prepare reject: {}", error.error));
+    assert!(matches!(
+        mirror.commit_batch(prepared.transaction),
+        Err(FaultActionCommitError::Rejected(_))
+    ));
+    assert_eq!(state, before);
+    assert_eq!(
+        reject_sink.snapshot(),
+        vec![FormalTraceEvent::FaultMirrorActionSynced {
+            sink_id: String::from("mirrored_fault_action_sink"),
+            action_seq: 0,
+            mirrored: false,
+        }]
+    );
+
+    let ndjson = sink
+        .to_ndjson()
+        .unwrap_or_else(|error| panic!("mirror formal trace should encode as ndjson: {error}"));
+    for line in ndjson.lines() {
+        let value: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("ndjson line should parse as json: {error}"));
+        assert_eq!(value["kind"], "fault_mirror_action_synced");
+        let decoded: FormalTraceEvent = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("ndjson line should deserialize: {error}"));
+        assert_eq!(decoded.channel(), TraceChannel::FAULT_SIGNAL);
+    }
+}

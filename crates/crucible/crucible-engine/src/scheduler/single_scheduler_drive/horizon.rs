@@ -359,13 +359,29 @@ impl SingleScheduler {
                     message: String::from("scheduler topology epoch overflow"),
                 }
             })?;
+            let epoch = self.topology_epoch;
             self.topology_change_applications
                 .push(SchedulerTopologyChangeApplication {
-                    topology_epoch: self.topology_epoch,
+                    topology_epoch: epoch,
                     sequence,
                     trigger,
                     activation_time,
                     updates,
+                });
+            self.formal_sink
+                .emit(crate::formal_trace::TraceChannel::NET_FRAMES, || {
+                    let edges = self.effective_topology.edges();
+                    let active_routes = edges
+                        .iter()
+                        .filter(|edge| edge.from != edge.to)
+                        .map(SchedulerLookaheadEdge::endpoint)
+                        .collect::<BTreeSet<_>>()
+                        .len();
+                    crate::formal_trace::FormalTraceEvent::TopologyEpochChanged {
+                        epoch,
+                        link_count: edges.len(),
+                        active_routes,
+                    }
                 });
             applied = true;
         }

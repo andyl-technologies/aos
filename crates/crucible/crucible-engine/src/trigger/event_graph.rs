@@ -675,19 +675,51 @@ impl EventFiring {
 }
 
 /// Stateful event-graph evaluator.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct EventGraphState {
     consumed_once: BTreeSet<EventId>,
     previous_truth: BTreeMap<EventId, bool>,
     last_firing: BTreeMap<EventId, VirtualTime>,
     once_latches: Vec<Condition>,
+    formal_sink: crate::formal_trace::FormalSinkSlot,
 }
+
+impl PartialEq for EventGraphState {
+    fn eq(&self, other: &Self) -> bool {
+        self.consumed_once == other.consumed_once
+            && self.previous_truth == other.previous_truth
+            && self.last_firing == other.last_firing
+            && self.once_latches == other.once_latches
+    }
+}
+
+impl Eq for EventGraphState {}
 
 impl EventGraphState {
     /// Builds a fresh event-graph state with no prior firings.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// for zero-perturbation `TRIGGERS` event-firing trace emission.
+    #[must_use]
+    pub fn with_formal_sink(
+        mut self,
+        sink: std::sync::Arc<dyn crate::formal_trace::FormalEventSink>,
+    ) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this event-graph state.
+    pub fn set_formal_sink(
+        &mut self,
+        sink: Option<std::sync::Arc<dyn crate::formal_trace::FormalEventSink>>,
+    ) {
+        self.formal_sink.set(sink);
     }
 
     /// Returns the last firing time for an event, when that event has fired.
@@ -858,6 +890,7 @@ impl EventGraphState {
             previous_truth,
             last_firing,
             once_latches,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         })
     }
 
@@ -916,6 +949,7 @@ impl EventGraphState {
                 FirePolicy::Repeatable => truth && !previously_true,
             };
             if should_fire {
+                let had_prior_firing = self.last_firing.contains_key(&event.id);
                 if event.policy == FirePolicy::Once {
                     self.consumed_once.insert(event.id.clone());
                 }
@@ -929,6 +963,23 @@ impl EventGraphState {
                     action: event.action.clone(),
                 });
                 self.last_firing.insert(event.id.clone(), point.at());
+                self.formal_sink
+                    .emit(crate::formal_trace::TraceChannel::TRIGGERS, || {
+                        crate::formal_trace::FormalTraceEvent::TriggerAssertionTransition {
+                            assertion_id: event.id.name.clone(),
+                            quantifier: match event.policy {
+                                FirePolicy::Once => String::from("trigger_once"),
+                                FirePolicy::Repeatable => String::from("trigger_repeatable"),
+                            },
+                            from_state: if had_prior_firing {
+                                String::from("passing")
+                            } else {
+                                String::from("declared")
+                            },
+                            to_state: String::from("satisfied"),
+                            evaluation_boundary: point.at().ticks,
+                        }
+                    });
             }
         }
         EventFirings::new(point, event_log_offset, timer_fires, firings)
@@ -978,6 +1029,7 @@ mod event_graph_state_codec_tests {
             previous_truth: BTreeMap::from([(repeatable.clone(), true)]),
             last_firing: BTreeMap::from([(repeatable, VirtualTime { ticks: 91 })]),
             once_latches: vec![condition],
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         };
         let bytes = state.to_compact_binary();
         let restored = EventGraphState::from_compact_binary(&bytes)

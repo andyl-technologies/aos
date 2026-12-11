@@ -1,5 +1,6 @@
 import Reference.Core
 import Reference.Devices
+import Reference.FaultSignal
 import Reference.NodeContract
 import Reference.Programs
 import Reference.Protocol
@@ -9,6 +10,9 @@ import Reference.RrBoundary
 import Reference.Run
 import Reference.Scheduler
 import Reference.Shmem
+import Reference.TemporalGraph
+import Reference.Topology
+import Reference.Triggers
 import Reference.VmLifecycle
 import Reference.Workload
 
@@ -30,6 +34,10 @@ Lean theorems are proved about.
 | `Reference.Devices` | Deterministic `IoCore`, `Block`, `Ninep`, `NetLink` | `Crucible.Device.*` |
 | `Reference.ProtocolRam` | `FaultArena`, CNP/1 & `PeerCredPolicy`, RAM `DirtyTracker`/Merkle, `"cnp-session"` oracle | `Crucible.Protocol.*`, `Crucible.Ram` |
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
+| `Reference.Topology` | Dynamic `TopologyEpoch` transitions, route validity, frame queueing | `Crucible.Engine.Topology` |
+| `Reference.FaultSignal` | Signal DAG evaluator, 2PC binding, mirrored sink, replay mode, `"fault-signal"` oracle | `Crucible.Engine.FaultSignal.*` |
+| `Reference.Triggers` | 5 quantifiers, deadlines, online/offline bisim, caches, `"triggers"` oracle | `Crucible.Engine.Trigger.*` |
+| `Reference.TemporalGraph` | Acyclic DAG, replay oracle, POR, symmetry, minimization, bisection, `"temporal-graph"` oracle | `Crucible.Engine.TemporalGraph.*` |
 | `Reference.Programs` | Nine-program boundary table | `Crucible.Programs` |
 | `Reference.Workload` | Workload User SDK, `DurableLog`, and `"spatial-pacing"` oracle | `Crucible.Workload.*` |
 | `Reference.Protocol` | `crucible.formal-oracle.v1` `serve` / `check-trace` | `Crucible.Core.Machine` |
@@ -41,13 +49,16 @@ open Reference
 def commands : List Command :=
   Core.commands ++ NodeContract.commands ++ Shmem.commands ++ RrBoundary.commands ++
     VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
-    ProtocolRam.commands ++ Scheduler.commands ++ Workload.commands ++ Programs.commands
+    ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
+    FaultSignal.commands ++ Triggers.commands ++ TemporalGraph.commands ++
+    Workload.commands ++ Programs.commands
 
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=
   [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel,
    RamPaging.oracleModel, VmLifecycle.hotForkOracleModel, ProtocolRam.cnpOracleModel,
-   Scheduler.oracleModel, Workload.oracleModel]
+   Scheduler.oracleModel, FaultSignal.oracleModel, Triggers.oracleModel,
+   TemporalGraph.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
   runMain "crucible-model" commands oracles args

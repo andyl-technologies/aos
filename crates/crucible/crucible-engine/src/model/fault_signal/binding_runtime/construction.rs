@@ -113,6 +113,7 @@ impl<'a> FaultBindingRuntime<'a> {
             scheduler_cursor: None,
             boundary_completed_cursor: None,
             poisoned: false,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         })
     }
 
@@ -291,16 +292,47 @@ impl<'a> FaultBindingRuntime<'a> {
                 return Err(error);
             }
         }
-        match prepare_and_commit(sink, &evaluation.actions) {
-            Ok(results) => evaluation
-                .observations
-                .extend(results.into_iter().map(|result| result.observation)),
+        let effect_count = evaluation.actions.len();
+        let commit_result = (|| {
+            let transaction = prepare_actions(sink, &evaluation.actions)?;
+            if effect_count > 0 {
+                self.emit_binding_2pc_transition(binding.as_str(), "prepare", effect_count, false);
+            }
+            commit_prepared_actions(sink, &evaluation.actions, transaction)
+        })();
+        match commit_result {
+            Ok(results) => {
+                if effect_count > 0 {
+                    self.emit_binding_2pc_transition(
+                        binding.as_str(),
+                        "commit",
+                        effect_count,
+                        false,
+                    );
+                }
+                evaluation
+                    .observations
+                    .extend(results.into_iter().map(|result| result.observation));
+            }
             Err(error) => {
                 if matches!(
                     error,
                     BindingRuntimeError::AdapterAbort(_) | BindingRuntimeError::AdapterCommit(_)
                 ) {
                     self.poisoned = true;
+                    self.emit_binding_2pc_transition(
+                        binding.as_str(),
+                        "poison",
+                        effect_count,
+                        true,
+                    );
+                } else if effect_count > 0 {
+                    self.emit_binding_2pc_transition(
+                        binding.as_str(),
+                        "rollback",
+                        effect_count,
+                        false,
+                    );
                 }
                 self.active = active;
                 return Err(error);

@@ -9,11 +9,26 @@ import Crucible.Device.Block
 import Crucible.Device.IoCore
 import Crucible.Device.NetLink
 import Crucible.Device.Ninep
+import Crucible.Engine.FaultSignal.Binding2PC
+import Crucible.Engine.FaultSignal.Evaluator
+import Crucible.Engine.FaultSignal.MirroredSink
+import Crucible.Engine.FaultSignal.ReplayMode
 import Crucible.Engine.Scheduler.Admission
 import Crucible.Engine.Scheduler.Concurrent
 import Crucible.Engine.Scheduler.HeldStop
 import Crucible.Engine.Scheduler.Horizon
 import Crucible.Engine.Scheduler.RunJournal
+import Crucible.Engine.TemporalGraph.Bisection
+import Crucible.Engine.TemporalGraph.Dag
+import Crucible.Engine.TemporalGraph.Minimization
+import Crucible.Engine.TemporalGraph.Por
+import Crucible.Engine.TemporalGraph.ReplayOracle
+import Crucible.Engine.TemporalGraph.Symmetry
+import Crucible.Engine.Topology
+import Crucible.Engine.Trigger.Caches
+import Crucible.Engine.Trigger.Deadlines
+import Crucible.Engine.Trigger.OfflineBisim
+import Crucible.Engine.Trigger.Quantifiers
 import Crucible.NodeContract
 import Crucible.Programs
 import Crucible.Protocol.Cnp
@@ -51,8 +66,13 @@ checkpoint epoch invalidation, 8-phase hot-fork template setup & reverse
 unwind, paused-only `PagedRamRegion` + `MemoryBudgetPermit` conservation, and
 guest doorbell ABI), deterministic devices (`IoCore`, `Block`, `Ninep`
 compaction bisimulation, `NetLink`), RAM `DirtyTracker` & opaque Merkle
-hydration, authoritative scheduler spine, trace coverage policy, and
-nine-program privilege and license boundaries.
+hydration, authoritative scheduler spine, dynamic topology, fault-signal DAG
+evaluation / 2PC / mirrored sink / replay verification, 5-quantifier triggers
+with deadlines, online-vs-offline bisimulation, and evaluation caches,
+temporal search graph (acyclic DAG, fat-vs-thin replay oracle, POR
+canonicalization, fail-closed symmetry reduction, controllable-only
+minimization, divergence bisection), trace coverage policy, and nine-program
+privilege and license boundaries.
 
 ## Module map
 
@@ -117,6 +137,47 @@ nine-program privilege and license boundaries.
   fork incarnation isolation (`fork_incarnation_isolates_receipts`), opaque
   Merkle hydration (`hydration_preserves_updated_leaf`), and
   `skipIncarnationFence_accepts_stale_receipt` counterexample.
+* `Crucible.Engine.Topology` — monotonic `TopologyEpoch` transitions, route
+  validity, frame queueing, `can_reach_epoch`, and weakened counterexamples.
+* `Crucible.Engine.FaultSignal.Evaluator` — exact-rational acyclic signal DAG
+  evaluation, determinism, `inert_fast_path_bisimulation`, and
+  `skipActiveRoute_diverges`.
+* `Crucible.Engine.FaultSignal.Binding2PC` — 2PC prepare/commit/rollback/poison
+  state machine, `failed_prepare_zero_committed`, `poisoned_rejects_commit`,
+  and `commitWithoutPrepare_leaks_partial_effect`.
+* `Crucible.Engine.FaultSignal.MirroredSink` — `MirroredFaultActionSink` mirror
+  invariant (`live_equals_shadow_after_commit`) and `skipShadowMirror_diverges`.
+* `Crucible.Engine.FaultSignal.ReplayMode` — `LockedEffect` vs `RecomputedCause`
+  replay verification soundness (`locked_effect_matches_recomputed_cause`),
+  fail-closed mismatch rejection, and `ignoreMismatch_accepts_divergent_replay`.
+* `Crucible.Engine.Trigger.Quantifiers` — all 5 quantifiers (`always`, `never`,
+  `eventually`, `alwaysBefore`, `leadsTo`), `terminal_verdict_stable`, and
+  `overwriteTerminalVerdict_flips_outcome`.
+* `Crucible.Engine.Trigger.Deadlines` — 3-valued `TriggerDeadlineProjection`
+  and `EventuallyObligation` fail-closed expiry (`expired_obligation_fails_closed`)
+  and `ignoreDeadlineExpiry_leaves_obligation_pending`.
+* `Crucible.Engine.Trigger.OfflineBisim` — online-vs-offline 5-quantifier
+  bisimulation (`online_equals_offline_verdict`) and
+  `dropLastSample_diverges_offline_vs_online`.
+* `Crucible.Engine.Trigger.Caches` — trigger leaf cache refinement
+  (`cached_eval_equals_uncached_eval`), epoch-change invalidation, and
+  `staleCache_returns_wrong_verdict`.
+* `Crucible.Engine.TemporalGraph.Dag` — acyclic temporal graph DAG
+  (`parent_strictly_older`, `no_self_parent`) and `allowSelfParent_creates_cycle`.
+* `Crucible.Engine.TemporalGraph.ReplayOracle` — fat-vs-thin replay-oracle
+  equivalence (`fat_equals_thin_replay`) and
+  `skipDigestVerify_accepts_divergent_fat_checkpoint`.
+* `Crucible.Engine.TemporalGraph.Por` — POR canonicalization idempotence
+  (`canonicalize_idempotent`), `Selection → Preemption` ordering preservation,
+  and `swapSelectionPreemption_breaks_order`.
+* `Crucible.Engine.TemporalGraph.Symmetry` — fail-closed symmetry orbit
+  equivalence (`orbit_canonical_invariant`, `non_automorphism_rejected`) and
+  `admitNonAutomorphism_merges_distinct_worlds`.
+* `Crucible.Engine.TemporalGraph.Minimization` — controllable-only schedule
+  minimization (`minimized_preserves_failure`, `uncontrollable_events_preserved`,
+  `minimized_length_le`) and `dropUncontrollable_invalidates_schedule`.
+* `Crucible.Engine.TemporalGraph.Bisection` — divergence bisection completeness
+  (`bisect_finds_first_divergent_index`) and `wrongMidpoint_misses_boundary`.
 * `Crucible.Engine.Scheduler.Horizon` — `ConservativeFloor` ceiling safety and
   `SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA = 1`.
 * `Crucible.Engine.Scheduler.Concurrent` — `SchedulerConcurrentRunSet` parallel

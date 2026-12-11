@@ -3,6 +3,75 @@
 use super::*;
 
 impl<'a> FaultBindingRuntime<'a> {
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// to this binding runtime for zero-perturbation `FAULT_SIGNAL` 2PC tracing.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn crate::formal_trace::FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this binding runtime.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.formal_sink.set(sink);
+    }
+
+    pub(super) fn collect_binding_action_counts(
+        &self,
+        actions: &[ResolvedBindingAction],
+    ) -> Vec<(String, usize)> {
+        if !self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::FAULT_SIGNAL)
+        {
+            return Vec::new();
+        }
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for action in actions {
+            *counts.entry(action.binding.as_str()).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(binding, count)| (binding.to_owned(), count))
+            .collect()
+    }
+
+    pub(super) fn emit_binding_2pc_transition(
+        &self,
+        binding_id: &str,
+        phase: &'static str,
+        effect_count: usize,
+        poisoned: bool,
+    ) {
+        self.formal_sink
+            .emit(crate::formal_trace::TraceChannel::FAULT_SIGNAL, || {
+                crate::formal_trace::FormalTraceEvent::FaultBinding2pcTransition {
+                    binding_id: binding_id.to_owned(),
+                    phase: phase.to_owned(),
+                    effect_count,
+                    poisoned,
+                }
+            });
+    }
+
+    pub(super) fn emit_batch_2pc_transition(
+        &self,
+        counts: &[(String, usize)],
+        phase: &'static str,
+        poisoned: bool,
+    ) {
+        if !self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::FAULT_SIGNAL)
+        {
+            return;
+        }
+        for (binding_id, effect_count) in counts {
+            self.emit_binding_2pc_transition(binding_id, phase, *effect_count, poisoned);
+        }
+    }
+
     pub(crate) fn next_wakeup_after(&self, now: u64) -> Result<Option<u64>, BindingRuntimeError> {
         let mut next: Option<u64> = None;
         for binding in &self.bindings {
@@ -331,6 +400,7 @@ impl<'a> FaultBindingRuntime<'a> {
             scheduler_cursor: checkpoint.scheduler_cursor,
             boundary_completed_cursor: checkpoint.boundary_completed_cursor,
             poisoned: false,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         })
     }
 }

@@ -806,6 +806,77 @@ pub enum FormalTraceEvent {
         /// `true` when the envelope succeeded without returning a CNP/1 `ErrorFrame`.
         accepted: bool,
     },
+
+    /// Effective scheduler network topology advanced to a new monotonic epoch.
+    TopologyEpochChanged {
+        /// Monotonic topology epoch installed at the scheduler boundary.
+        epoch: u64,
+        /// Total number of effective directed lookahead links in the new topology.
+        link_count: usize,
+        /// Number of distinct active directed routes between distinct nodes.
+        active_routes: usize,
+    },
+
+    /// One fault-signal binding batch crossed a two-phase commit boundary.
+    #[serde(rename = "fault_binding_2pc_transition")]
+    FaultBinding2pcTransition {
+        /// Stable identifier of the fault binding participating in the transaction.
+        binding_id: String,
+        /// Canonical 2PC phase label (`"prepare"`, `"commit"`, `"rollback"`, or `"poison"`).
+        phase: String,
+        /// Number of resolved adapter effects in this binding's batch slice.
+        effect_count: usize,
+        /// `true` when the binding runtime is terminally poisoned after this transition.
+        poisoned: bool,
+    },
+
+    /// One mirrored fault action sink synchronized or rolled back an adapter batch.
+    FaultMirrorActionSynced {
+        /// Stable identifier of the mirrored fault action sink.
+        sink_id: String,
+        /// Monotonic mirrored action batch sequence number for this sink.
+        action_seq: u64,
+        /// `true` when canonical adapter state and live backend committed in lockstep.
+        mirrored: bool,
+    },
+
+    /// One trigger or host assertion transitioned between deterministic lifecycle states.
+    TriggerAssertionTransition {
+        /// Stable identifier of the assertion or trigger event.
+        assertion_id: String,
+        /// Canonical quantifier or trigger policy label (`"always"`, `"eventually"`, `"trigger_once"`, etc.).
+        quantifier: String,
+        /// Prior lifecycle state label before this evaluation step.
+        from_state: String,
+        /// Resulting lifecycle state label after this evaluation step.
+        to_state: String,
+        /// Deterministic virtual-time evaluation boundary in ticks.
+        evaluation_boundary: u64,
+    },
+
+    /// One deadline-bounded `Eventually` obligation was armed, satisfied, or expired.
+    EventuallyObligationTransition {
+        /// Deterministic identifier for the armed obligation (`"<assertion_id>@<triggered_ticks>"`).
+        obligation_id: String,
+        /// Canonical obligation action label (`"armed"`, `"satisfied"`, or `"expired"`).
+        action: String,
+        /// Absolute virtual-time deadline in ticks for discharging the obligation.
+        deadline_ticks: u64,
+        /// Current virtual-time evaluation boundary in ticks.
+        current_ticks: u64,
+    },
+
+    /// One temporal search graph frontier node was admitted, expanded, or pruned.
+    SearchGraphFrontierEvent {
+        /// Deterministic 64-bit node identifier derived from the configuration content hash.
+        node_id: u64,
+        /// Deterministic 64-bit parent node identifier, or `None` for the search root.
+        parent_id: Option<u64>,
+        /// Canonical reduction mechanism label (`"none"`, `"partial_order"`, or `"symmetry"`).
+        reduction_kind: String,
+        /// `true` when the candidate was pruned/covered rather than expanded.
+        pruned: bool,
+    },
 }
 
 impl FormalTraceEvent {
@@ -833,12 +904,17 @@ impl FormalTraceEvent {
             | Self::SchedulerAdmissionReplan { .. }
             | Self::SchedulerHeldStop { .. }
             | Self::SchedulerRunJournalSealed { .. } => TraceChannel::SCHEDULER,
-            Self::NetFrameObserved { .. } | Self::LinkStateChanged { .. } => {
-                TraceChannel::NET_FRAMES
-            }
+            Self::NetFrameObserved { .. }
+            | Self::LinkStateChanged { .. }
+            | Self::TopologyEpochChanged { .. } => TraceChannel::NET_FRAMES,
             Self::DiskOpObserved { .. } => TraceChannel::DISK_IO,
             Self::NodeLifecycleObserved { .. } => TraceChannel::LIFECYCLE,
-            Self::AppliedFaultObserved { .. } => TraceChannel::FAULT_SIGNAL,
+            Self::AppliedFaultObserved { .. }
+            | Self::FaultBinding2pcTransition { .. }
+            | Self::FaultMirrorActionSynced { .. } => TraceChannel::FAULT_SIGNAL,
+            Self::TriggerAssertionTransition { .. }
+            | Self::EventuallyObligationTransition { .. } => TraceChannel::TRIGGERS,
+            Self::SearchGraphFrontierEvent { .. } => TraceChannel::SEARCH_GRAPH,
             Self::GuestMarkerObserved { .. } => TraceChannel::GUEST_MARKERS,
             Self::RamPagingPass { .. } | Self::MemoryBudgetDelta { .. } => TraceChannel::RAM_PAGING,
             Self::HotForkPhaseTransition { .. } | Self::CheckpointEpochTransition { .. } => {
@@ -881,6 +957,12 @@ impl FormalTraceEvent {
             Self::HotForkPhaseTransition { .. } => "hot_fork_phase_transition",
             Self::CheckpointEpochTransition { .. } => "checkpoint_epoch_transition",
             Self::CnpEnvelopeDispatched { .. } => "cnp_envelope_dispatched",
+            Self::TopologyEpochChanged { .. } => "topology_epoch_changed",
+            Self::FaultBinding2pcTransition { .. } => "fault_binding_2pc_transition",
+            Self::FaultMirrorActionSynced { .. } => "fault_mirror_action_synced",
+            Self::TriggerAssertionTransition { .. } => "trigger_assertion_transition",
+            Self::EventuallyObligationTransition { .. } => "eventually_obligation_transition",
+            Self::SearchGraphFrontierEvent { .. } => "search_graph_frontier_event",
         }
     }
 }
@@ -921,6 +1003,14 @@ impl FormalSinkSlot {
     /// Returns a cloned handle to the currently attached sink, if any.
     pub(crate) fn cloned_sink(&self) -> Option<Arc<dyn FormalEventSink>> {
         self.sink.as_ref().map(Arc::clone)
+    }
+
+    /// Reports whether a sink is attached and enables `channel`.
+    #[inline]
+    pub(crate) fn is_enabled(&self, channel: TraceChannel) -> bool {
+        self.sink
+            .as_ref()
+            .is_some_and(|sink| sink.channel_mask().contains(channel))
     }
 
     /// Emits a lazily constructed [`FormalTraceEvent`] if a sink is attached
@@ -1838,6 +1928,117 @@ mod tests {
         assert_eq!(lifecycle_sink.len(), 5);
 
         let ndjson = lifecycle_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, (expected, _, _)) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn m5_topology_fault_signal_triggers_and_search_graph_events_roundtrip_and_respect_masks()
+    -> TestResult {
+        let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
+            (
+                FormalTraceEvent::TopologyEpochChanged {
+                    epoch: 2,
+                    link_count: 4,
+                    active_routes: 4,
+                },
+                TraceChannel::NET_FRAMES,
+                "topology_epoch_changed",
+            ),
+            (
+                FormalTraceEvent::FaultBinding2pcTransition {
+                    binding_id: "net-drop-binding".to_owned(),
+                    phase: "prepare".to_owned(),
+                    effect_count: 2,
+                    poisoned: false,
+                },
+                TraceChannel::FAULT_SIGNAL,
+                "fault_binding_2pc_transition",
+            ),
+            (
+                FormalTraceEvent::FaultMirrorActionSynced {
+                    sink_id: "mirrored_fault_action_sink".to_owned(),
+                    action_seq: 1,
+                    mirrored: true,
+                },
+                TraceChannel::FAULT_SIGNAL,
+                "fault_mirror_action_synced",
+            ),
+            (
+                FormalTraceEvent::TriggerAssertionTransition {
+                    assertion_id: "quorum_converges".to_owned(),
+                    quantifier: "eventually".to_owned(),
+                    from_state: "passing".to_owned(),
+                    to_state: "failing".to_owned(),
+                    evaluation_boundary: 500,
+                },
+                TraceChannel::TRIGGERS,
+                "trigger_assertion_transition",
+            ),
+            (
+                FormalTraceEvent::EventuallyObligationTransition {
+                    obligation_id: "quorum_converges@500".to_owned(),
+                    action: "armed".to_owned(),
+                    deadline_ticks: 1_500,
+                    current_ticks: 500,
+                },
+                TraceChannel::TRIGGERS,
+                "eventually_obligation_transition",
+            ),
+            (
+                FormalTraceEvent::SearchGraphFrontierEvent {
+                    node_id: 42,
+                    parent_id: Some(7),
+                    reduction_kind: "partial_order".to_owned(),
+                    pruned: true,
+                },
+                TraceChannel::SEARCH_GRAPH,
+                "search_graph_frontier_event",
+            ),
+        ];
+
+        let net_sink = VecFormalEventSink::new(TraceChannel::NET_FRAMES.mask());
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let trigger_sink = VecFormalEventSink::new(TraceChannel::TRIGGERS.mask());
+        let search_sink = VecFormalEventSink::new(TraceChannel::SEARCH_GRAPH.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+        let full_debug_sink = VecFormalEventSink::from_profile(TraceProfile::FullDebug);
+
+        for (event, expected_channel, expected_kind) in &cases {
+            assert_eq!(event.channel(), *expected_channel);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            net_sink.record(event.clone());
+            fault_sink.record(event.clone());
+            trigger_sink.record(event.clone());
+            search_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+            full_debug_sink.record(event.clone());
+        }
+
+        assert_eq!(net_sink.len(), 1);
+        assert_eq!(fault_sink.len(), 2);
+        assert_eq!(trigger_sink.len(), 2);
+        assert_eq!(search_sink.len(), 1);
+        // EngineVerify includes NET_FRAMES, FAULT_SIGNAL, TRIGGERS, and excludes SEARCH_GRAPH.
+        assert_eq!(engine_verify_sink.len(), 5);
+        assert_eq!(full_debug_sink.len(), 6);
+
+        let ndjson = full_debug_sink.to_ndjson()?;
         let lines: Vec<&str> = ndjson.lines().collect();
         assert_eq!(lines.len(), cases.len());
         for (line, (expected, _, _)) in lines.iter().zip(&cases) {
