@@ -33,6 +33,7 @@ mod types;
 mod write_tickets;
 
 pub use deletion_jobs::CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
+pub use retention::CACHE_RETENTION_REFRESH_LEASE_TIMEOUT_SECS;
 #[cfg(any(test, feature = "test-fixtures", feature = "do-e2e-test-support"))]
 pub use test_fixtures::TestWriteTicketSettlement;
 pub use types::{
@@ -43,10 +44,13 @@ pub use types::{
     CacheInventoryListedObject, CacheInventoryNarinfoCandidate, CacheMetrics,
     CacheObjectPresenceObservation, CacheObjectRecord, CacheRetentionSubscriptionRecord,
     CacheRootReasonRecord, CacheUsage, CacheWriteTicketRecord, CreateCacheGcPlan,
-    CreateManualRetentionRoot, DeletionAttempt, ManualRetentionRootRecord,
-    ObjectDeletionJobRecord, ReapableCacheObjectTombstone, RecordObjectDeletionAttemptResponse,
-    RenewRetentionLease, RetentionLeaseRecord, RetentionRefreshReason,
-    SetCacheRetentionSubscriptionTopology, WriteObjectIdentity, WriteTicketPartRecord,
-    MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH,
+    CreateManualRetentionRoot, DeletionAttempt, MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH,
+    ManualRetentionRootRecord, ObjectDeletionJobRecord, ReapableCacheObjectTombstone,
+    RecordObjectDeletionAttemptResponse, RenewRetentionLease, RetentionLeaseRecord,
+    RetentionRefreshReason, SetCacheRetentionSubscriptionTopology, WriteObjectIdentity,
+    WriteTicketPartRecord,
 };
 pub(in crate::db) use write_tickets::row_to_cache_write_ticket;
+pub use write_tickets::{
+    CACHE_REPLICATION_WRITE_TICKET_PREFIX, is_replication_cache_write_ticket_id,
+};

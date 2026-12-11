@@ -45,6 +45,11 @@ impl RpcService {
         path: &str,
         upload_ticket_id: &str,
     ) -> Result<pb::CacheUploadObservationResponse, RpcError> {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(upload_ticket_id) {
+            return Err(RpcError::FailedPrecondition(
+                "replication write tickets cannot be used by client uploads".into(),
+            ));
+        }
         let now = clock::now_unix_secs();
         let ticket = self
             .db
@@ -597,6 +602,11 @@ impl RpcService {
         )>,
         SurfaceWriteOutcome,
     > {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(ticket_id) {
+            return Err(SurfaceWriteOutcome::NotWritable(
+                "replication write tickets cannot accept client uploads",
+            ));
+        }
         let Some(raw) = self
             .db
             .cache_write_ticket(ticket_id)
@@ -789,6 +799,11 @@ impl RpcService {
         &self,
         upload_id: &str,
     ) -> Result<(aos_hub_db::db::BinaryCache, String), RpcError> {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(upload_id) {
+            return Err(RpcError::FailedPrecondition(
+                "replication write tickets cannot be used by client uploads".into(),
+            ));
+        }
         let ticket = self
             .db
             .cache_write_ticket(upload_id)

@@ -765,6 +765,8 @@ async fn exercise_topology_multipart(
             100,
             None,
             None,
+            None,
+            &[],
         )
         .await
         .unwrap();

@@ -402,6 +402,8 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                             now,
                             None,
                             None,
+                            None,
+                            &[],
                         )
                         .await?
                 };
