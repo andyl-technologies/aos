@@ -1,0 +1,9 @@
+{
+  "args": [
+    "recall",
+    "content",
+    "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "--reason",
+    "missing-key-must-fail"
+  ]
+}

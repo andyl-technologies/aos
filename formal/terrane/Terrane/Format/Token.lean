@@ -855,6 +855,11 @@ structure Envelope where
   timestamp : Nat
   /-- Sixteen bytes the signer never uses twice. -/
   nonce : Bytes
+  /-- Optional BLAKE3-256 digest of the canonical CBOR `Provenance.Selector`
+  bytes (`[]` when the request uses the default selector, preserving the
+  7-element CBOR array; 32 bytes when an explicit selector is supplied,
+  encoded as an 8th array element). -/
+  selectorHash : Bytes := []
   deriving DecidableEq, Repr
 
 /-- Whether an envelope's CBOR text fields (`method` and `target`) are valid
@@ -884,8 +889,10 @@ def Message.value : Message → Value
   | .root signed => rootValue signed
   | .block previous signed => .array [.bytes previous, blockValue signed]
   | .request previous asked envelope =>
-    .array [.bytes previous, requestValue asked, .text envelope.method, .text envelope.target,
-      .bytes envelope.bodyHash, .uint envelope.timestamp, .bytes envelope.nonce]
+    let base : List Value :=
+      [.bytes previous, requestValue asked, .text envelope.method, .text envelope.target,
+       .bytes envelope.bodyHash, .uint envelope.timestamp, .bytes envelope.nonce]
+    .array (if envelope.selectorHash.isEmpty then base else base ++ [.bytes envelope.selectorHash])
 
 /-- The bytes a signature is made over: the domain string, a zero byte, and
 the canonical encoding of the signed fields. -/
@@ -928,15 +935,29 @@ theorem Message.bytes_injective {a b : Message} (wa : a.wellFormed = true)
     simp only [block_roundtrip wa.2, block_roundtrip wb.2, Option.some.injEq] at read
     rw [value.1, read]
   · simp only [Message.valid, Bool.and_eq_true] at wa wb
-    simp only [Message.value, Value.array.injEq, List.cons.injEq, Value.bytes.injEq,
-      Value.text.injEq, Value.uint.injEq] at value
-    obtain ⟨previous, asked, method, target, hash, time, nonce, -⟩ := value
-    have read := congrArg requestOf asked
-    simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
-    obtain ⟨_, _, _, _, _⟩ := e
-    obtain ⟨_, _, _, _, _⟩ := f
-    simp only at method target hash time nonce
-    rw [previous, read, method, target, hash, time, nonce]
+    simp only [Message.value] at value
+    cases he : e.selectorHash.isEmpty <;> cases hf : f.selectorHash.isEmpty <;>
+      simp only [he, hf, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, Value.array.injEq, List.cons.injEq,
+        Value.bytes.injEq, Value.text.injEq, Value.uint.injEq] at value
+    · obtain ⟨previous, asked, method, target, hash, time, nonce, selH, -⟩ := value
+      have read := congrArg requestOf asked
+      simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
+      obtain ⟨_, _, _, _, _, _⟩ := e
+      obtain ⟨_, _, _, _, _, _⟩ := f
+      simp only at method target hash time nonce selH
+      rw [previous, read, method, target, hash, time, nonce, selH]
+    · simp at value
+    · simp at value
+    · obtain ⟨previous, asked, method, target, hash, time, nonce, -⟩ := value
+      have read := congrArg requestOf asked
+      simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
+      have heNil : e.selectorHash = [] := List.isEmpty_iff.mp he
+      have hfNil : f.selectorHash = [] := List.isEmpty_iff.mp hf
+      obtain ⟨_, _, _, _, _, _⟩ := e
+      obtain ⟨_, _, _, _, _, _⟩ := f
+      simp only at method target hash time nonce heNil hfNil
+      rw [previous, read, method, target, hash, time, nonce, heNil, hfNil]
 
 /-- The message a preimage of `Authz` stands for, for a request received in
 `envelope`. -/
@@ -1189,13 +1210,48 @@ theorem Proof.parse_header {proof : Proof} (wf : proof.wellFormed = true) :
   simp [wf]
 
 /-- The envelope of a received request: its method, its target, the hash of
-its body, and the timestamp and nonce of its proof. -/
-def Envelope.of (method target body : Bytes) (proof : Proof) : Envelope where
+its body, the timestamp and nonce of its proof, and the optional BLAKE3 digest
+of any explicit canonical CBOR `Provenance.Selector` bytes. -/
+def Envelope.of (method target body : Bytes) (proof : Proof) (selectorBytes : Bytes := []) :
+    Envelope where
   method := method
   target := target
   bodyHash := Sha256.hash body
   timestamp := proof.timestamp
   nonce := proof.nonce
+  selectorHash := if selectorBytes.isEmpty then [] else Blake3.hash256 selectorBytes
+
+/-- **Selector Signature Binding (`envelope_binds_selector`):**
+Two well-formed request signatures with identical preimage bytes MUST carry the
+same `selectorBytes` (unless they exhibit a concrete BLAKE3-256 collision
+`s₁ ≠ s₂ ∧ Blake3.hash256 s₁ = Blake3.hash256 s₂`). A MitM therefore cannot
+strip, inject, or modify `selectorBytes` without invalidating
+`Terrane-Proof`. -/
+theorem envelope_binds_selector {verify verify' : Key → Bytes → Signature → Bool}
+    {m₁ t₁ b₁ s₁ m₂ t₂ b₂ s₂ : Bytes} {pr₁ pr₂ : Proof}
+    {p q : Signature} {x y : Request}
+    (wa : preimageWellFormed (Envelope.of m₁ t₁ b₁ pr₁ s₁) (.request p x) = true)
+    (wb : preimageWellFormed (Envelope.of m₂ t₂ b₂ pr₂ s₂) (.request q y) = true)
+    (same : (scheme verify (Envelope.of m₁ t₁ b₁ pr₁ s₁)).encode (.request p x) =
+      (scheme verify' (Envelope.of m₂ t₂ b₂ pr₂ s₂)).encode (.request q y)) :
+    s₁ = s₂ ∨ (s₁ ≠ s₂ ∧ Blake3.hash256 s₁ = Blake3.hash256 s₂) := by
+  have hEnv := (request_bound wa wb same).1
+  have hSel : (Envelope.of m₁ t₁ b₁ pr₁ s₁).selectorHash =
+      (Envelope.of m₂ t₂ b₂ pr₂ s₂).selectorHash :=
+    congrArg Envelope.selectorHash hEnv
+  simp only [Envelope.of] at hSel
+  cases hs₁ : s₁.isEmpty <;> cases hs₂ : s₂.isEmpty <;>
+    simp only [hs₁, hs₂, Bool.false_eq_true, ↓reduceIte] at hSel
+  · by_cases hEq : s₁ = s₂
+    · exact .inl hEq
+    · exact .inr ⟨hEq, hSel⟩
+  · have hLen : (Blake3.hash256 s₁).length = 0 := congrArg List.length hSel
+    have h32 := Blake3.hash256_length s₁
+    omega
+  · have hLen : (Blake3.hash256 s₂).length = 0 := (congrArg List.length hSel).symm
+    have h32 := Blake3.hash256_length s₂
+    omega
+  · exact .inl ((List.isEmpty_iff.mp hs₁).trans (List.isEmpty_iff.mp hs₂).symm)
 
 /-! ## Freshness -/
 

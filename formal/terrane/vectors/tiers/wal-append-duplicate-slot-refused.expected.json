@@ -1,0 +1,12 @@
+{
+  "wal": "seg-1-original",
+  "home": [],
+  "catalog": [],
+  "caches": [
+    {
+      "writable": true,
+      "blobs": []
+    }
+  ],
+  "acknowledged": false
+}

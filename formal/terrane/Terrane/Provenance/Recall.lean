@@ -465,6 +465,38 @@ theorem RecallSet.root_mem_iff_or_collides {a b : RecallSet}
 def isRecalled (rs : RecallSet) (v : Variant) : Bool :=
   rs.entries.any fun r => r.matches v
 
+/-- Whether `rs` contains an active `.tokenId` recall revoking caller token
+identity `tokId`. -/
+def RecallSet.isTokenRevoked (rs : RecallSet) (tokId : Digest) : Bool :=
+  rs.entries.any fun r =>
+    match r.target with
+    | .tokenId id _ => id == tokId
+    | _ => false
+
+/-- Characterization of `RecallSet.isTokenRevoked`. -/
+theorem RecallSet.isTokenRevoked_iff (rs : RecallSet) (tokId : Digest) :
+    rs.isTokenRevoked tokId = true ↔
+      ∃ r ∈ rs.entries, ∃ exp, r.target = .tokenId tokId exp := by
+  simp only [RecallSet.isTokenRevoked, List.any_eq_true]
+  constructor
+  · rintro ⟨r, hr, hMatch⟩
+    cases hT : r.target with
+    | contentDigest _ => rw [hT] at hMatch; cases hMatch
+    | unsignedPayload _ => rw [hT] at hMatch; cases hMatch
+    | tokenId id exp =>
+      rw [hT] at hMatch
+      have hEq : id = tokId := beq_iff_eq.mp hMatch
+      subst hEq
+      exact ⟨r, hr, exp, hT⟩
+  · rintro ⟨r, hr, exp, hT⟩
+    exact ⟨r, hr, by simp [hT]⟩
+
+/-- Combining recall sets preserves `.tokenId` revocation membership. -/
+theorem RecallSet.isTokenRevoked_append (a b : RecallSet) (tokId : Digest) :
+    (RecallSet.mk (a.entries ++ b.entries)).isTokenRevoked tokId =
+      (a.isTokenRevoked tokId || b.isTokenRevoked tokId) := by
+  simp [RecallSet.isTokenRevoked, List.any_append]
+
 /-- **Signature-Malleability Immunity:** Changing raw signature bytes on a
 variant while preserving its canonical `(contentId, unsignedPayloadHash,
 writerTokenId)` NEVER evades a recall or revocation. -/
@@ -486,8 +518,9 @@ theorem timestampDomain_no_zero : (0 : UInt8) ∉ timestampDomain := by decide
 
 /-- Authenticated atomic L1 snapshot committing to `(catalogId, domain, manifestSeq,
 catalogRoot, recallRoot, manifestHash)` and signed under a trusted snapshot
-authority key. Binding `catalogId` blocks cross-store replay after bucket copy +
-`restore`; binding `manifestHash` prevents pairing a signed `Snapshot` with a
+authority key. Binding `catalogId` blocks cross-store replay between distinct
+stores (while DR `restore` preserves `catalogId` and rotates `uuid` to fence
+leases); binding `manifestHash` prevents pairing a signed `Snapshot` with a
 tampered `Manifest` (e.g., forged `watermarks` or `packDirRoot`). -/
 structure Snapshot where
   catalogId : Bytes
@@ -710,8 +743,8 @@ def checkFreshness (sigScheme : Format.Commit.Scheme)
     | .monotonic => true
 
 /-- **Cross-Store Snapshot Replay Rejected:** A `Snapshot` signed for a foreign
-store (`snap.catalogId ≠ expectedCatalogId`, e.g. from a copied bucket before
-`restore`) is ALWAYS rejected under BOTH `.strict` and `.monotonic` modes! -/
+store (`snap.catalogId ≠ expectedCatalogId`, e.g. from another store's bucket)
+is ALWAYS rejected under BOTH `.strict` and `.monotonic` modes! -/
 theorem cross_store_snapshot_rejected (sigScheme : Format.Commit.Scheme)
     (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (mode : FreshnessMode) (floor now : Nat) (snap : Snapshot) (ts : Option Timestamp)

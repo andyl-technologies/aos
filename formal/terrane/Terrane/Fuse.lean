@@ -558,9 +558,6 @@ def stepLive (index : Index) (config : Config) (env : Env) (state : State) : Req
         | none => (state, .error .absent)
         | some attr =>
           ((enter state (path ++ [name])).1, .entry (enter state (path ++ [name])).2 attr (timeout config.mode))
-  | .forget ino count =>
-    ({ state with counts := fun other => if other = ino then state.counts ino - count else state.counts other },
-      .silent)
   | .getattr ino =>
     match state.path ino with
     | none => (state, .error .stale)
@@ -659,10 +656,10 @@ def stepLive (index : Index) (config : Config) (env : Env) (state : State) : Req
     | _ => (state, .error .badHandle)
   | .statfs =>
     (state, .statfs { blockSize := 4096, blocks := 0, files := index.table.length, filesFree := 0, nameMax := 255 })
-  | .destroy =>
-    ({ state with handles := [], backings := [], destroyed := true }, .ok)
   | .write _ _ => (state, .error .readOnly)
   | .other => (state, .error .notImplemented)
+  -- Unreachable via `step`, which handles `.forget` and `.destroy` before calling `stepLive`.
+  | .forget _ _ | .destroy => (state, .error .io)
 
 /-- Handles one request. Once `FUSE_DESTROY` has drained the connection and
 released the mount's host-cache lease (`state.destroyed = true`), every request

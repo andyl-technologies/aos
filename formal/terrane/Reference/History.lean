@@ -237,7 +237,7 @@ def refs (j : Json) : Except String Json := do
   let recalledJson := (j.getObjValAs? (List String) "recalled").toOption.getD []
   let recalledDigests ← recalledJson.mapM parseDigest
   let recalls : Provenance.RecallSet :=
-    ⟨recalledDigests.map fun d => ⟨.contentDigest d, [], 0⟩⟩
+    ⟨Provenance.canonicalizeRecalls (recalledDigests.map fun d => ⟨.contentDigest d, [], 0⟩)⟩
   let parsedName := Refs.Name.parse (bytes nameStr)
   let dummyName : Refs.Name := parsedName.getD ⟨.heads, [bytes "invalid"]⟩
   let bindings ← opsJson.mapM fun item => do

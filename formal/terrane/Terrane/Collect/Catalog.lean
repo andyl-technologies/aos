@@ -185,6 +185,10 @@ structure StoredWal (ι α : Type) where
   deltaPacks : List (ι × Bytes)
   writerStartedAt : Nat
   createdAt : Nat
+  /-- Whether this WAL segment has been quarantined by the collector after
+  remaining uncompacted past `writerTtl + 2 * listLag`, allowing subsequent
+  reclamation via `deleteQuarantinedWal` once aged past `grace`. -/
+  quarantined : Bool := false
   deriving DecidableEq, Repr
 
 /-- An active writer session in `domain` deduplicating against domain-visible
@@ -401,6 +405,13 @@ inductive CatalogEvent (ι α : Type) where
   | tombstonePack (epoch : Nat) (pid : ι)
   | restorePack (epoch : Nat) (pid : ι)
   | deleteWal (epoch : Nat) (domain : Domains.Domain) (writer : Bytes) (seq : Nat)
+  /-- Quarantine a stuck/corrupt/gapped WAL segment that has remained
+  uncompacted past `writerTtl + 2 * listLag` at the latest mark. -/
+  | quarantineWal (epoch : Nat) (domain : Domains.Domain) (writer : Bytes) (seq : Nat)
+  /-- Reclaim a previously quarantined WAL segment once aged past `tm.grace`
+  before `mk.taken`, unpinning its `baseL1Epoch`, `contentIds`, and delta packs
+  so domain-wide manifest and pack GC cannot be starved indefinitely. -/
+  | deleteQuarantinedWal (epoch : Nat) (domain : Domains.Domain) (writer : Bytes) (seq : Nat)
   | deletePack (epoch : Nat) (pid : ι)
   | deleteManifest (epoch : Nat) (domain : Domains.Domain) (compactorEpoch : Nat) (seq : Nat)
   /-- Add a global (`domain? = none`) or per-domain (`domain? = some d`)
@@ -630,6 +641,18 @@ def CatalogAllowedWith (evictable : Domains.Domain → Provenance.Variant → Pr
         m.createdAt + tm.listLag < s.storeNow ∧
         m.createdAt + tm.grace ≤ s.storeNow ∧
         seq ≤ (m.manifest.watermarkOf writer).seq
+  | .quarantineWal epoch domain writer seq =>
+    epoch = s.lease ∧
+      ∃ mk, s.mark = some mk ∧
+        ∃ w ∈ s.wals, w.domain = domain ∧ w.writer = writer ∧ w.segment.header.seq = seq ∧
+          w.quarantined = false ∧
+          w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken
+  | .deleteQuarantinedWal epoch domain writer seq =>
+    epoch = s.lease ∧
+      ∃ mk, s.mark = some mk ∧
+        ∃ w ∈ s.wals, w.domain = domain ∧ w.writer = writer ∧ w.segment.header.seq = seq ∧
+          w.quarantined = true ∧
+          w.createdAt + tm.grace ≤ mk.taken
   | .deletePack epoch pid =>
     epoch = s.lease ∧
       ∃ mk, s.mark = some mk ∧
@@ -737,6 +760,16 @@ def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) 
       packs := s.packs.map fun p =>
         if p.id = pid then { p with tombstone := none } else p }
   | .deleteWal _ domain writer seq =>
+    { s with
+      wals := s.wals.filter fun w =>
+        !(w.domain == domain && w.writer == writer && w.segment.header.seq == seq) }
+  | .quarantineWal _ domain writer seq =>
+    { s with
+      wals := s.wals.map fun w =>
+        if w.domain == domain && w.writer == writer && w.segment.header.seq == seq then
+          { w with quarantined := true }
+        else w }
+  | .deleteQuarantinedWal _ domain writer seq =>
     { s with
       wals := s.wals.filter fun w =>
         !(w.domain == domain && w.writer == writer && w.segment.header.seq == seq) }
@@ -2292,6 +2325,108 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
           fun w hw hOld => hMarkW w (List.mem_filter.mp hw).1 hOld⟩
       probes_wf := inv.probes_wf
       markStarted_le := inv.markStarted_le }
+  | quarantineWal epoch domain writer seq =>
+    have hWalOrig : ∀ w ∈ (catalogApply tm s (.quarantineWal epoch domain writer seq)).wals,
+        ∃ w₀ ∈ s.wals,
+          w.domain = w₀.domain ∧ w.writer = w₀.writer ∧ w.segment = w₀.segment ∧
+          w.baseL1Epoch = w₀.baseL1Epoch ∧ w.contentIds = w₀.contentIds ∧
+          w.variants = w₀.variants ∧ w.deltaPacks = w₀.deltaPacks ∧
+          w.writerStartedAt = w₀.writerStartedAt ∧ w.createdAt = w₀.createdAt := by
+      intro w hw
+      simp only [catalogApply, List.mem_map] at hw
+      obtain ⟨w₀, hw₀, rfl⟩ := hw
+      refine ⟨w₀, hw₀, ?_⟩
+      split <;> simp
+    have hMLiveSub : ∀ m,
+        ManifestLive tm (catalogApply tm s (.quarantineWal epoch domain writer seq)) m →
+        ManifestLive tm s m := by
+      intro m hLive
+      refine ⟨hLive.1, ?_⟩
+      rcases hLive.2 with hAll | ⟨w, hw, hDomW, hEp⟩
+      · exact .inl hAll
+      · obtain ⟨w₀, hw₀, hD, _, _, hB, _, _, _, _, _⟩ := hWalOrig w hw
+        exact .inr ⟨w₀, hw₀, hD ▸ hDomW, hB ▸ hEp⟩
+    exact {
+      packs_time := inv.packs_time
+      latest_present := inv.latest_present
+      manifests_unique_key := inv.manifests_unique_key
+      manifests_wf := inv.manifests_wf
+      manifests_order := inv.manifests_order
+      manifest_protected := fun m hm hLive o hReach =>
+        inv.manifest_protected m hm (hMLiveSub m hLive) o hReach
+      manifest_variants_covered := fun m hm hLive =>
+        inv.manifest_variants_covered m hm (hMLiveSub m hLive)
+      wals_wf := fun w hw => by
+        obtain ⟨w₀, hw₀, hD, _, _, hB, _, _, _, hS, hC⟩ := hWalOrig w hw
+        have h := inv.wals_wf w₀ hw₀
+        rw [hD, hB, hS, hC]
+        exact h
+      wal_protected := fun w hw o hReach => by
+        obtain ⟨w₀, hw₀, hD, _, _, _, hIds, _, _, hS, _⟩ := hWalOrig w hw
+        rw [hIds] at hReach
+        dsimp only [catalogApply]
+        simpa only [hD, hS] using inv.wal_protected w₀ hw₀ o hReach
+      wal_variants_covered := fun w hw v hv o hReach => by
+        obtain ⟨w₀, hw₀, _, _, _, _, hIds, hVars, _, _, _⟩ := hWalOrig w hw
+        rw [hVars] at hv
+        rw [hIds]
+        exact inv.wal_variants_covered w₀ hw₀ v hv o hReach
+      wal_tokens_wf := fun w hw => by
+        obtain ⟨w₀, hw₀, _, _, hSeg, _, _, hVars, _, _, hC⟩ := hWalOrig w hw
+        simpa only [hSeg, hVars, hC] using inv.wal_tokens_wf w₀ hw₀
+      wal_packs_wf := fun w hw dn hdn => by
+        obtain ⟨w₀, hw₀, _, _, _, _, _, _, hDP, _, hC⟩ := hWalOrig w hw
+        rw [hDP] at hdn
+        dsimp only [catalogApply]
+        simpa only [hC] using inv.wal_packs_wf w₀ hw₀ dn hdn
+      writers_wf := inv.writers_wf
+      readers_wf := inv.readers_wf
+      recalls_wf := inv.recalls_wf
+      mark_wf := fun mk hmk => by
+        obtain ⟨hTaken, hMarkM, hMarkW⟩ := inv.mark_wf mk hmk
+        refine ⟨hTaken,
+          fun m hm hOld hLive => hMarkM m hm hOld (hMLiveSub m hLive),
+          fun w hw hOld => ?_⟩
+        obtain ⟨w₀, hw₀, hD, _, _, hB, hIds, _, hDP, _, hC⟩ := hWalOrig w hw
+        rw [hC] at hOld
+        simpa only [hD, hB, hIds, hDP] using hMarkW w₀ hw₀ hOld
+      probes_wf := inv.probes_wf
+      markStarted_le := inv.markStarted_le }
+  | deleteQuarantinedWal epoch domain writer seq =>
+    have hMLiveSub : ∀ m,
+        ManifestLive tm (catalogApply tm s (.deleteQuarantinedWal epoch domain writer seq)) m →
+        ManifestLive tm s m := by
+      intro m hLive
+      refine ⟨hLive.1, ?_⟩
+      rcases hLive.2 with hAll | ⟨w, hw, hDomW, hEp⟩
+      · exact .inl hAll
+      · exact .inr ⟨w, (List.mem_filter.mp hw).1, hDomW, hEp⟩
+    exact {
+      packs_time := inv.packs_time
+      latest_present := inv.latest_present
+      manifests_unique_key := inv.manifests_unique_key
+      manifests_wf := inv.manifests_wf
+      manifests_order := inv.manifests_order
+      manifest_protected := fun m hm hLive o hReach =>
+        inv.manifest_protected m hm (hMLiveSub m hLive) o hReach
+      manifest_variants_covered := fun m hm hLive =>
+        inv.manifest_variants_covered m hm (hMLiveSub m hLive)
+      wals_wf := fun w hw => inv.wals_wf w (List.mem_filter.mp hw).1
+      wal_protected := fun w hw o hReach =>
+        inv.wal_protected w (List.mem_filter.mp hw).1 o hReach
+      wal_variants_covered := fun w hw => inv.wal_variants_covered w (List.mem_filter.mp hw).1
+      wal_tokens_wf := fun w hw => inv.wal_tokens_wf w (List.mem_filter.mp hw).1
+      wal_packs_wf := fun w hw dn hdn => inv.wal_packs_wf w (List.mem_filter.mp hw).1 dn hdn
+      writers_wf := inv.writers_wf
+      readers_wf := inv.readers_wf
+      recalls_wf := inv.recalls_wf
+      mark_wf := fun mk hmk => by
+        obtain ⟨hTaken, hMarkM, hMarkW⟩ := inv.mark_wf mk hmk
+        exact ⟨hTaken,
+          fun m hm hOld hLive => hMarkM m hm hOld (hMLiveSub m hLive),
+          fun w hw hOld => hMarkW w (List.mem_filter.mp hw).1 hOld⟩
+      probes_wf := inv.probes_wf
+      markStarted_le := inv.markStarted_le }
   | deletePack epoch pid =>
     obtain ⟨_, mk, hmk, hNotLiveDelta, hPidCond⟩ := hAllow
     obtain ⟨hTaken, hMarkM, hMarkW⟩ := inv.mark_wf mk hmk
@@ -3050,6 +3185,75 @@ theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme :
   refine ⟨hAllow, ?_, inv.step valid ⟨_, hAllow, rfl⟩⟩
   simp [catalogApply]
 
+/-- **No Domain-Wide GC Starvation from Corrupt/Gapped WALs
+(`quarantined_wal_reclaimable_no_gc_starvation`):**
+A stuck/uncompacted WAL segment `w ∈ s.wals` whose writer cannot advance past
+a corrupt/gapped slot can ALWAYS be reclaimed without breaking `CatalogInv`:
+1. Once `w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken`, `quarantineWal`
+   is allowed and marks `w.quarantined := true`.
+2. Once `w.createdAt + tm.grace ≤ mk.taken`, `deleteQuarantinedWal` is allowed,
+   removes `(w.domain, w.writer, w.segment.header.seq)` from `s.wals`, and
+   preserves `CatalogInv`.
+3. Once no remaining WAL in `s₂.wals` pins `mOld.manifest.seq`, `mOld` is no
+   longer `ManifestLive`, so a fresh mark `mk₂` no longer pins
+   `(w.domain, mOld.manifest.seq)` and oldest-first `deleteManifest` resumes
+   cleanly! -/
+theorem quarantined_wal_reclaimable_no_gc_starvation [DecidableEq ι] {hash : Hash}
+    {authScheme : Authz.Scheme} {tm : CatalogTiming} (valid : tm.Valid)
+    {packDomain : ι → Domains.Domain} {g : Graph α}
+    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
+    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
+    {w : StoredWal ι α} {mk : CatalogMark ι α}
+    (hwMem : w ∈ s.wals) (hUnq : w.quarantined = false)
+    (hMarkEq : s.mark = some mk)
+    (hStuck : w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken)
+    (hGrace : w.createdAt + tm.grace ≤ mk.taken) :
+    let ev₁ := CatalogEvent.quarantineWal s.lease w.domain w.writer w.segment.header.seq
+    let s₁ := catalogApply tm s ev₁
+    let ev₂ := CatalogEvent.deleteQuarantinedWal s.lease w.domain w.writer w.segment.header.seq
+    let s₂ := catalogApply tm s₁ ev₂
+    CatalogAllowed hash authScheme tm packDomain g variantObjects s ev₁ ∧
+      CatalogAllowed hash authScheme tm packDomain g variantObjects s₁ ev₂ ∧
+      (∀ w' ∈ s₂.wals, ¬ (w'.domain = w.domain ∧ w'.writer = w.writer ∧
+        w'.segment.header.seq = w.segment.header.seq)) ∧
+      CatalogInv hash authScheme tm packDomain g variantObjects s₂ ∧
+      (∀ mOld mNew : StoredManifest ι α,
+        mOld ∈ acceptedManifestsIn s₂ w.domain →
+        mNew ∈ acceptedManifestsIn s₂ w.domain →
+        mOld.manifest.seq < mNew.manifest.seq →
+        mNew.createdAt + tm.grace ≤ s₂.storeNow →
+        (∀ w' ∈ s₂.wals, w'.domain = w.domain → w'.baseL1Epoch ≠ mOld.manifest.seq) →
+        ¬ ManifestLive tm s₂ mOld) := by
+  have hAllow₁ : CatalogAllowed hash authScheme tm packDomain g variantObjects s
+      (.quarantineWal s.lease w.domain w.writer w.segment.header.seq) :=
+    ⟨rfl, mk, hMarkEq, w, hwMem, rfl, rfl, rfl, hUnq, hStuck⟩
+  have inv₁ : CatalogInv hash authScheme tm packDomain g variantObjects
+      (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq)) :=
+    inv.step valid ⟨_, hAllow₁, rfl⟩
+  have hwQ : { w with quarantined := true } ∈
+      (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq)).wals := by
+    simp only [catalogApply, List.mem_map]
+    exact ⟨w, hwMem, by simp⟩
+  have hAllow₂ : CatalogAllowed hash authScheme tm packDomain g variantObjects
+      (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq))
+      (.deleteQuarantinedWal s.lease w.domain w.writer w.segment.header.seq) :=
+    ⟨rfl, mk, hMarkEq, { w with quarantined := true }, hwQ, rfl, rfl, rfl, rfl, hGrace⟩
+  have inv₂ := inv₁.step valid ⟨_, hAllow₂, rfl⟩
+  refine ⟨hAllow₁, hAllow₂, ?_, inv₂, ?_⟩
+  · intro w' hw' ⟨hD, hW, hS⟩
+    simp only [catalogApply, List.mem_filter, Bool.not_eq_true', Bool.and_eq_false_iff,
+      beq_eq_false_iff_ne] at hw'
+    rcases hw'.2 with (hNe | hNe) | hNe
+    · exact hNe hD
+    · exact hNe hW
+    · exact hNe hS
+  · intro mOld mNew hmOld hmNew hSeqLt hNewGrace hNoOtherPin hLive
+    have hDomOld : mOld.manifest.domain = w.domain := (inv₂.mem_acceptedIn_iff.mp hmOld).2.1
+    rcases hLive.2 with hAll | ⟨w', hw', hDomW', hBaseW'⟩
+    · have hLt := hAll mNew (hDomOld ▸ hmNew) hSeqLt
+      omega
+    · exact hNoOtherPin w' hw' (hDomW'.trans hDomOld) hBaseW'
+
 /-- **Quiescent-Domain Reclaim of Same-`seq` Stale Zombie (`stale_zombie_same_seq_as_latest_reclaimable_quiescent`):**
 Even when a domain is completely quiescent (no new compactions) and its current
 latest accepted manifest `live` is actively pinned in `mk.liveEpochs` as
@@ -3398,7 +3602,8 @@ theorem catalog_anti_resurrection_step [DecidableEq ι] {hash : Hash} {authSchem
   cases e with
   | writerStart _ _ _ _ | writerDedup _ _ _
   | writerFinish _ _ | readerLoad _ _ | compact _ _ | zombieCompact _ _
-  | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _
+  | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
+  | deleteWal _ _ _ _ | quarantineWal _ _ _ _ | deleteQuarantinedWal _ _ _ _
   | deletePack _ _ | deleteManifest _ _ _ | createProbe _
   | deleteProbe _ _ | takeover | tick _ =>
     exact hRecalled
@@ -3617,7 +3822,8 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
     cases e with
     | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _
     | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
-    | deleteWal _ _ _ _ | deletePack _ _ | createProbe _ | deleteProbe _ _ | takeover =>
+    | deleteWal _ _ _ _ | quarantineWal _ _ _ _ | deleteQuarantinedWal _ _ _ _
+    | deletePack _ _ | createProbe _ | deleteProbe _ _ | takeover =>
       exact .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le, hBump, hPre, hMono, hListAcc, hListRd⟩
     | writerAppendWal domain writerId _ _ _ _ =>
       dsimp only [catalogApply]
@@ -4060,9 +4266,18 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
         fun rd hrd hDomRd hTtl => hNoRd rd hrd hDomRd (by simp [catalogApply] at hTtl; omega), hNoWal⟩
     | addRecall domain? _ _ | pruneRecall _ domain? =>
       cases domain? <;> exact .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, hNoMan, hNoRd, hNoWal⟩
-    | deleteWal _ _ _ _ =>
+    | deleteWal _ _ _ _ | deleteQuarantinedWal _ _ _ _ =>
       exact .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, hNoMan, hNoRd,
         fun w hw => hNoWal w (List.mem_filter.mp hw).1⟩
+    | quarantineWal _ domain writer seq =>
+      refine .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, hNoMan, hNoRd, fun w hw hDomW => ?_⟩
+      simp only [catalogApply, List.mem_map] at hw
+      obtain ⟨w₀, hw₀, rfl⟩ := hw
+      by_cases hC : (w₀.domain == domain && w₀.writer == writer && w₀.segment.header.seq == seq) = true
+      · simp only [hC, ↓reduceIte] at hDomW ⊢
+        exact hNoWal w₀ hw₀ hDomW
+      · simp only [hC] at hDomW ⊢
+        exact hNoWal w₀ hw₀ hDomW
     | readerLoad domain manifestSeq =>
       obtain ⟨⟨m₀, hm₀Acc, hSeq₀⟩, _⟩ := hAllow
       obtain ⟨hm₀Mem, hDom₀, hEp₀⟩ := inv.mem_acceptedIn_iff.mp hm₀Acc
@@ -4376,7 +4591,8 @@ theorem global_recall_propagates_to_next_compact [DecidableEq ι] {hash : Hash}
       cases e with
       | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _ | readerLoad _ _
       | compact _ _ | zombieCompact _ _ | mark _ _ | markStart _ | markEnd _ _
-      | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _ | deletePack _ _
+      | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _
+      | quarantineWal _ _ _ _ | deleteQuarantinedWal _ _ _ _ | deletePack _ _
       | deleteManifest _ _ _ _ | createProbe _ | deleteProbe _ _ | takeover | tick _ =>
         exact ih
       | writerAppendWal domain writerId _ _ _ _ =>

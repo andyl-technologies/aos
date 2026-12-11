@@ -73,16 +73,19 @@ theorem credentials_wellFormed {reader : Reader} {state : State} {now : Nat} {re
     Format.Token.wellFormed token = true := by
   unfold credentials at passed
   split at passed
-  · split at passed
+  · dsimp only at passed
+    split at passed
     · next ok =>
       cases passed
-      exact passes_implies_wellFormed ok
+      simp only [Bool.and_eq_true] at ok
+      exact passes_implies_wellFormed ok.1
     · cases passed
   · cases passed
 
 /-- An accepted request carried a token and a proof, satisfied wire DoS limits,
 was fresh and new, was allowed by `Authz.authorize` for what its route requires,
-and (for every non-WAL route) targets a domain the token may read. -/
+was NOT actively revoked in the target domain's active recall set, and (for
+every non-WAL route) targets a domain the token may read. -/
 theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request : Request}
     {route : Route} {token : Authz.Token} {proof : Proof}
     (passed : credentials reader state now request route = some (token, proof)) :
@@ -92,20 +95,47 @@ theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request
       state.replay.accepts now proof.timestamp proof.nonce = true ∧
       Authz.authorize (Format.Token.scheme reader.verify (request.envelope proof)) reader.issuers
         now token needed proof.signature = true ∧
+      ((activeShelfFor state needed.domain).catalog.activeRecalls reader needed.domain).isTokenRevoked
+        (token.id reader.hash (Format.Token.scheme reader.verify (request.envelope proof))) = false ∧
       (route.isWalRoute = false → needed.domain ∈ token.readable) := by
   unfold credentials at passed
   split at passed
   · next needed held shown isRequired hasToken hasProof =>
+    dsimp only at passed
     split at passed
     · next ok =>
       cases passed
-      simp only [passes, Bool.and_eq_true] at ok
-      exact ⟨needed, isRequired, hasToken, hasProof, ok.1.1.2, ok.1.2, ok.2,
+      simp only [Bool.and_eq_true, Bool.not_eq_true'] at ok
+      obtain ⟨hPass, hNotRev⟩ := ok
+      simp only [passes, Bool.and_eq_true] at hPass
+      exact ⟨needed, isRequired, hasToken, hasProof, hPass.1.1.2, hPass.1.2, hPass.2, hNotRev,
         fun hNonWal =>
           Authz.authorized_readable (domain := needed.domain) (ref := needed.ref)
-            (verb := needed.verb) (required_nonWal_of_not_walRoute isRequired hNonWal) ok.2⟩
+            (verb := needed.verb) (required_nonWal_of_not_walRoute isRequired hNonWal) hPass.2⟩
     · cases passed
   · cases passed
+
+/-- **Active Caller Token Revocation (`revoked_caller_token_refused`):**
+If the presenting caller's token ID is actively revoked in the target domain's
+effective `RecallSet` (combining `config.globalRecalls`, `catalog.recalls`, and
+authenticated `snap.recalls`), the gateway refuses the request BEFORE executing
+any route (reads, `packPut`, `walPackPut`, `walAppend`, `endorse`, `recall`),
+with zero side effects and unchanged replay state. -/
+theorem revoked_caller_token_refused (config : Config) (state : State) (now : Nat)
+    (request : Request) {route : Route} {needed : Authz.Request}
+    {token : Authz.Token} {proof : Proof}
+    (hParse : parse request.method request.path request.query = some route)
+    (hNotStore : route ≠ .store)
+    (hReq : route.required = some needed)
+    (hTok : request.token = some token)
+    (hProof : request.proof = some proof)
+    (hRev : ((activeShelfFor state needed.domain).catalog.activeRecalls config.toReader
+      needed.domain).isTokenRevoked
+        (token.id config.hash (Format.Token.scheme config.verify (request.envelope proof))) = true) :
+    handle config state now request = refusal state.replay := by
+  have hCred : credentials config.toReader state now request route = none := by
+    simp [credentials, hReq, hTok, hProof, hRev]
+  simp [handle, hParse, hNotStore, hCred]
 
 /-- `handle` has three shapes: a refusal; the store descriptor; or, for an
 accepted request, the handler's response and effects with the nonce
@@ -213,31 +243,33 @@ theorem walWriterProjection_preserves_slot_occupied (shelf : Shelf) (writer : By
     (shelf.walWriterProjection writer).catalog.walSlotOccupied writer seq =
       shelf.catalog.walSlotOccupied writer seq := by
   unfold Shelf.walWriterProjection DomainCatalog.walSlotOccupied
-    DomainCatalog.hasWalSlot DomainCatalog.writerWatermark DomainCatalog.walWriterProjection
+    DomainCatalog.hasWalSlot DomainCatalog.writerWatermark DomainCatalog.writerWatermarkEntry
+    DomainCatalog.walWriterProjection
   dsimp only
   rw [lookup_filter_eq_key]
   change (shelf.catalog.hasWalSlot writer seq ||
-      decide (seq ≤ match (if shelf.catalog.writerWatermark writer == 0 then none
+      decide (seq ≤ (match (if (shelf.catalog.writerWatermarkEntry writer).seq == 0 then none
         else some (DomainCatalog.writerWatermarkManifest writer
-          (shelf.catalog.writerWatermark writer))) with
-        | none => 0
-        | some m => (m.watermarkOf writer).seq)) =
-    (shelf.catalog.hasWalSlot writer seq || decide (seq ≤ shelf.catalog.writerWatermark writer))
-  cases hWm : (shelf.catalog.writerWatermark writer == 0) with
+          (shelf.catalog.writerWatermarkEntry writer))) with
+        | none => Wal.Watermark.empty
+        | some m => m.watermarkOf writer).seq)) =
+    (shelf.catalog.hasWalSlot writer seq ||
+      decide (seq ≤ (shelf.catalog.writerWatermarkEntry writer).seq))
+  cases hWm : ((shelf.catalog.writerWatermarkEntry writer).seq == 0) with
   | true =>
-    have hZero : shelf.catalog.writerWatermark writer = 0 := beq_iff_eq.mp hWm
-    simp [hZero]
+    have hZero : (shelf.catalog.writerWatermarkEntry writer).seq = 0 := beq_iff_eq.mp hWm
+    simp [hZero, Wal.Watermark.empty]
   | false =>
     simp [DomainCatalog.writerWatermarkManifest, Multimap.Manifest.watermarkOf]
 
 /-- **Zero Global Manifest Metadata Leak (`walWriterProjection_no_global_manifest_leak`):**
-Two domain catalogs that agree ONLY on `writer`'s own compacted watermark sequence
-and `writer`'s own L0 WAL inbox have identical `walWriterProjection writer`,
-regardless of global manifest `seq`, `treeRoot`, `packDirRoot`, `recallRoot`,
-`hotcacheHash`, `compactorEpoch`, `createdAt`, other writers, L1 records,
-snapshots, endorsements, or recalls. -/
+Two domain catalogs that agree ONLY on `writer`'s own compacted watermark
+`(seq, walHash)` and `writer`'s own L0 WAL inbox have identical
+`walWriterProjection writer`, regardless of global manifest `seq`, `treeRoot`,
+`packDirRoot`, `recallRoot`, `hotcacheHash`, `compactorEpoch`, `createdAt`,
+other writers, L1 records, snapshots, endorsements, or recalls. -/
 theorem walWriterProjection_no_global_manifest_leak (writer : Bytes) (c₁ c₂ : DomainCatalog)
-    (hWm : c₁.writerWatermark writer = c₂.writerWatermark writer)
+    (hWm : c₁.writerWatermarkEntry writer = c₂.writerWatermarkEntry writer)
     (hWals : (c₁.wals.filter fun p => p.1 == writer) = (c₂.wals.filter fun p => p.1 == writer)) :
     c₁.walWriterProjection writer = c₂.walWriterProjection writer := by
   simp [DomainCatalog.walWriterProjection, hWm, hWals]
@@ -245,8 +277,9 @@ theorem walWriterProjection_no_global_manifest_leak (writer : Bytes) (c₁ c₂ 
 /-- Non-interference on the wire across ALL 13 routes. Two gateways with the
 same replay state whose stores (and optional backing stores) agree on:
 1. every domain the request's token may read (for all non-WAL routes), AND
-2. the caller's own `(domain, writer)` WAL projection (for `.walAppend` and
-   `.walPackPut` routes, disclosing zero cross-domain or cross-writer data)
+2. the caller's own `(domain, writer)` WAL projection and active token
+   revocation list on `domain` (for `.walAppend` and `.walPackPut` routes,
+   disclosing zero cross-domain or cross-writer data)
 return the exact same response and effects. -/
 theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Request)
     (sameReplay : s.replay = t.replay)
@@ -256,6 +289,11 @@ theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Requ
       (parse request.method request.path request.query = some (.walAppend d w) ∨
         ∃ p, parse request.method request.path request.query = some (.walPackPut d w p)) →
       (s.shelves d).walWriterProjection w = (t.shelves d).walWriterProjection w)
+    (agreeWalRecalls : ∀ d w,
+      (parse request.method request.path request.query = some (.walAppend d w) ∨
+        ∃ p, parse request.method request.path request.query = some (.walPackPut d w p)) →
+      (activeShelfFor s d).catalog.activeRecalls config.toReader d =
+        (activeShelfFor t d).catalog.activeRecalls config.toReader d)
     (agreeBacking :
       (s.backing = none ∧ t.backing = none) ∨
       (∃ bs bt, s.backing = some bs ∧ t.backing = some bt ∧
@@ -278,15 +316,21 @@ theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Requ
     | walAppend d w =>
       funext dom
       simp only [maskedForRoute]
-      split
-      · rename_i hEq; rw [hEq]; exact hWal d w (.inl rfl)
-      · rfl
+      by_cases hR : dom ∈ token.readable
+      · simp [hR, hDom dom hR]
+      · simp only [hR, ↓reduceIte]
+        split
+        · rename_i hEq; rw [hEq]; exact hWal d w (.inl rfl)
+        · rfl
     | walPackPut d w p =>
       funext dom
       simp only [maskedForRoute]
-      split
-      · rename_i hEq; rw [hEq]; exact hWal d w (.inr ⟨p, rfl⟩)
-      · rfl
+      by_cases hR : dom ∈ token.readable
+      · simp [hR, hDom dom hR]
+      · simp only [hR, ↓reduceIte]
+        split
+        · rename_i hEq; rw [hEq]; exact hWal d w (.inr ⟨p, rfl⟩)
+        · rfl
     | store | has _ | packGet _ _ | packPut _ _ | index _ _ | presign _
     | catalogGet _ _ _ | catalogScan _ _ _ _ _ | catalogManifest _ | endorse _ | «recall» _ =>
       funext dom
@@ -300,7 +344,53 @@ theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Requ
     · have sameCredentials : credentials config.toReader s now request route =
           credentials config.toReader t now request route := by
         unfold credentials
-        simp [sameReplay]
+        cases hReq : route.required with
+        | none => rfl
+        | some needed =>
+          cases hTok : request.token with
+          | none => rfl
+          | some token =>
+            cases hPrf : request.proof with
+            | none => rfl
+            | some proof =>
+              dsimp only
+              rw [sameReplay]
+              by_cases hPass : passes config.toReader t.replay now request needed token proof = true
+              · have hSameRec :
+                    (activeShelfFor s needed.domain).catalog.activeRecalls config.toReader needed.domain =
+                    (activeShelfFor t needed.domain).catalog.activeRecalls config.toReader needed.domain := by
+                  by_cases hWal : route.isWalRoute = true
+                  · cases route with
+                    | walAppend d w =>
+                      simp only [Route.required, Option.some.injEq] at hReq
+                      subst hReq
+                      exact agreeWalRecalls d w (.inl hParse)
+                    | walPackPut d w p =>
+                      simp only [Route.required, Option.some.injEq] at hReq
+                      subst hReq
+                      exact agreeWalRecalls d w (.inr ⟨p, hParse⟩)
+                    | _ => simp [Route.isWalRoute] at hWal
+                  · have hNonWal : route.isWalRoute = false := by
+                      cases hW : route.isWalRoute with
+                      | false => rfl
+                      | true => exact absurd hW hWal
+                    have hAuth : Authz.authorize
+                        (Format.Token.scheme config.verify (request.envelope proof))
+                        config.issuers now token needed proof.signature = true := by
+                      simp only [passes, Bool.and_eq_true] at hPass
+                      exact hPass.2
+                    have hDomRead : needed.domain ∈ token.readable :=
+                      Authz.authorized_readable (domain := needed.domain) (ref := needed.ref)
+                        (verb := needed.verb) (required_nonWal_of_not_walRoute hReq hNonWal) hAuth
+                    have hShEq : s.shelves needed.domain = t.shelves needed.domain :=
+                      agree token hTok needed.domain hDomRead
+                    rcases agreeBacking with ⟨hsN, htN⟩ | ⟨bs, bt, hsS, htS, hBDom, _⟩
+                    · simp [activeShelfFor, hsN, htN, hShEq]
+                    · simp [activeShelfFor, hsS, htS, hShEq, hBDom token hTok needed.domain hDomRead]
+                simp [hPass, hSameRec]
+              · have hF : passes config.toReader t.replay now request needed token proof = false :=
+                  Bool.eq_false_iff.mpr hPass
+                simp [hF]
       simp only [isStore, ↓reduceIte, sameCredentials, sameReplay]
       cases passed : credentials config.toReader t now request route with
       | none => rfl
@@ -353,74 +443,76 @@ theorem index_observe {domain : Domain} {pack : Digest}
       (.index domain pack) = .members (some members) := by
   simp only [serveRead, Reader.ask, Domains.observe, Domains.answer, membersOf] at answered ⊢
   split at answered
-  · next members _ _ found _ => exact ⟨members, by rw [found]⟩
+  · next _ _ members _ found _ => exact ⟨members, by rw [found]⟩
   · simp [absent] at answered
 
-/-- The index served is the one stored under the pack's identifier and upload nonce. -/
+/-- The index served is the one stored under the pack's identifier (either as a
+main-store pack or a live L0 WAL delta pack). -/
 theorem index_stored {domain : Domain} {pack : Digest} {outcome : Outcome} {stored : Pack.Index}
     (answered : serveRead reader readable' shelves backing now token proof request (.index domain pack) =
       ⟨outcome, .index stored⟩) :
-    ∃ nonce, (shelves domain).findPack pack = some (nonce, stored) := by
+    ∃ found, (shelves domain).findReadablePack pack = some found ∧ found.index = stored := by
   simp only [serveRead] at answered
   split at answered
-  · next _ nonce _ _ found =>
+  · next _ found _ hFind =>
     cases answered
-    exact ⟨nonce, found⟩
+    exact ⟨found, hFind, rfl⟩
   · simp [absent] at answered
 
 /-- A pack is served exactly when `Domains.observe` reports it for the caller's
-readable domains, the pack upload exists in `shelves domain`, and any requested
-byte range is valid. -/
+readable domains, a readable pack upload (main or live L0 WAL) exists in
+`shelves domain`, and any requested byte range is valid. -/
 theorem pack_observe (domain : Domain) (pack : Digest) :
     (serveRead reader readable' shelves backing now token proof request (.packGet domain pack)).outcome.success =
         true ↔
-      (∃ nonce stored, (shelves domain).findPack pack = some (nonce, stored) ∧
-        ∀ off len, request.range = some (off, len) → validByteRange (packSizeOf stored) off len = true) ∧
+      (∃ found, (shelves domain).findReadablePack pack = some found ∧
+        ∀ off len, request.range = some (off, len) →
+          validByteRange (packSizeOf found.index) off len = true) ∧
       ∃ members, Domains.observe reader.children reader.fuel readable' (view false shelves)
         (.index domain pack) = .members (some members) := by
   simp only [serveRead, Reader.ask, Domains.observe, Domains.answer, membersOf]
   split
-  · next members nonce stored hObs hFind =>
+  · next members found hObs hFind =>
     cases hR : request.range with
     | none =>
       simp only [Outcome.success, true_iff]
-      exact ⟨⟨nonce, stored, hFind, fun _ _ h => by cases h⟩, members, by rw [hObs]⟩
+      exact ⟨⟨found, hFind, fun _ _ h => by cases h⟩, members, by rw [hObs]⟩
     | some pair =>
       rcases pair with ⟨off, len⟩
-      cases hValid : validByteRange (packSizeOf stored) off len with
+      cases hValid : validByteRange (packSizeOf found.index) off len with
       | true =>
         simp only [hValid, ite_true, Outcome.success, true_iff]
-        refine ⟨⟨nonce, stored, hFind, fun o l h => ?_⟩, members, by rw [hObs]⟩
+        refine ⟨⟨found, hFind, fun o l h => ?_⟩, members, by rw [hObs]⟩
         cases h; exact hValid
       | false =>
         simp only [hValid, Bool.false_eq_true, ite_false, Outcome.success, false_iff]
-        rintro ⟨⟨n', s', hFind', hOk⟩, _⟩
+        rintro ⟨⟨f', hFind', hOk⟩, _⟩
         rw [hFind] at hFind'
         cases hFind'
         rw [hOk off len rfl] at hValid
         cases hValid
   · next hNo =>
     simp only [absent, Outcome.success, Bool.false_eq_true, false_iff]
-    rintro ⟨⟨nonce, stored, hFind, _⟩, members, hObs⟩
-    exact hNo members nonce stored (Domains.Answer.members.inj hObs) hFind
+    rintro ⟨⟨found, hFind, _⟩, members, hObs⟩
+    exact hNo members found (Domains.Answer.members.inj hObs) hFind
 
 /-- Any empty, `u64`-overflowing, or past-EOF byte range on `packGet` is refused. -/
 theorem packGet_rejects_invalid_range (domain : Domain) (pack : Digest) {off len : Nat}
     (hRange : request.range = some (off, len))
     (hBad : len = 0 ∨ Cbor.limit ≤ off + len ∨
-      ∀ nonce stored, (shelves domain).findPack pack = some (nonce, stored) →
-        packSizeOf stored < off + len) :
+      ∀ found, (shelves domain).findReadablePack pack = some found →
+        packSizeOf found.index < off + len) :
     (serveRead reader readable' shelves backing now token proof request (.packGet domain pack)).outcome.success =
       false := by
   simp only [serveRead, hRange]
   split
-  · next _ nonce stored _ hFind =>
-    have hInv : validByteRange (packSizeOf stored) off len = false := by
+  · next _ found _ hFind =>
+    have hInv : validByteRange (packSizeOf found.index) off len = false := by
       simp only [validByteRange, Bool.and_eq_false_iff, decide_eq_false_iff_not]
       rcases hBad with rfl | hOv | hEof
       · exact .inl (.inl (by omega))
       · exact .inl (.inr (by omega))
-      · have hGt := hEof nonce stored hFind
+      · have hGt := hEof found hFind
         exact .inr (by omega)
     simp [hInv, Outcome.success]
   · rfl
@@ -432,17 +524,17 @@ theorem packGet_rejects_empty_range (domain : Domain) (pack : Digest) {off : Nat
       false :=
   packGet_rejects_invalid_range domain pack hZero (.inl rfl)
 
-/-- A presigned URL is issued only for an existing pack in a readable domain
-with a satisfiable range and 15-minute expiry. -/
+/-- A presigned URL is issued only for an existing main or live L0 WAL pack in
+a readable domain with a satisfiable range and 15-minute expiry. -/
 theorem presign_issued {domain : Domain} {outcome : Outcome} {links : List (Option Link)}
     (answered : serveRead reader readable' shelves backing now token proof request (.presign domain) =
       ⟨outcome, .links links⟩)
     {link : Link} (issued : some link ∈ links) :
     domain ∈ readable' ∧ link.expires = now + 900 ∧
-      ∃ (range : Range) (nonce : Bytes) (stored : Pack.Index),
-        (shelves domain).findPack range.pack = some (nonce, stored) ∧
-        validPresignRange (packSizeOf stored) range.offset range.length = true ∧
-        link.url = reader.sign (.pack domain range.pack nonce) link.expires := by
+      ∃ (range : Range) (found : FoundPack),
+        (shelves domain).findReadablePack range.pack = some found ∧
+        validPresignRange (packSizeOf found.index) range.offset range.length = true ∧
+        link.url = reader.signFoundPack domain range.pack found link.expires := by
   simp only [serveRead] at answered
   split at answered
   · cases answered
@@ -451,19 +543,90 @@ theorem presign_issued {domain : Domain} {outcome : Outcome} {links : List (Opti
     · simp only [Response.mk.injEq, Body.links.injEq] at answered
       rw [← answered.2] at issued
       obtain ⟨range, -, made⟩ := List.mem_map.mp issued
-      obtain ⟨key, found, bound⟩ := Option.bind_eq_some_iff.mp made
-      obtain ⟨pair, hPack, hValid⟩ := Option.bind_eq_some_iff.mp bound
+      obtain ⟨key, foundKey, bound⟩ := Option.bind_eq_some_iff.mp made
+      obtain ⟨found, hPack, hValid⟩ := Option.bind_eq_some_iff.mp bound
       split at hValid
       · next hRng =>
         cases hValid
-        simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, keyOf] at found
+        simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, keyOf] at foundKey
         by_cases known : domain ∈ readable'
-        · simp only [known, ↓reduceIte, Domains.Store.masked, Option.map_eq_some_iff] at found
-          obtain ⟨_, _, rfl⟩ := found
-          exact ⟨known, rfl, range, pair.1, pair.2, hPack, hRng, rfl⟩
-        · simp [known, Domains.Store.empty, Domains.Shelf.empty, Domains.Shelf.index] at found
+        · simp only [known, ↓reduceIte, Domains.Store.masked, Option.map_eq_some_iff] at foundKey
+          obtain ⟨_, _, rfl⟩ := foundKey
+          exact ⟨known, rfl, range, found, hPack, hRng, rfl⟩
+        · simp [known, Domains.Store.empty, Domains.Shelf.empty, Domains.Shelf.index] at foundKey
       · cases hValid
     · cases answered
+
+/-- **Immediate Readability of Uncompacted L0 WAL Delta Packs
+(`l0_wal_pack_immediately_readable`):**
+Immediately after applying `Effect.putWalPack domain writer pack nonce bytes index`
+(before any `terrane-compact` run), provided `(writer, pack, nonce)` is not
+tombstoned and `domain ∈ readable'`:
+1. `Shelf.view` exposes `(pack, index.rows.map (·.id))` in BOTH `live = true`
+   and `live = false` views;
+2. `serveRead` on `.packGet domain pack` (with `range = none`) succeeds
+   immediately (`⟨.ok, .pack domain pack none⟩`); AND
+3. `serveRead` on `.index domain pack` returns `⟨.ok, .index index⟩` when no
+   main pack already shadows `pack`. -/
+theorem l0_wal_pack_immediately_readable {domain : Domain} {writer : Bytes}
+    {pack : Digest} {nonce bytes : Bytes} {index : Pack.Index}
+    (hRead : domain ∈ readable')
+    (hNoTomb : (shelves domain).walPackTombstoned writer pack nonce = false)
+    (hNoMain : (shelves domain).findPack pack = none)
+    (hNoRange : request.range = none) :
+    let shelves' := apply now shelves (.putWalPack domain writer pack nonce bytes index)
+    (pack, index.rows.map (·.id)) ∈ ((shelves' domain).view true).packs ∧
+    serveRead reader readable' shelves' backing now token proof request (.packGet domain pack) =
+      ⟨.ok, .pack domain pack none⟩ ∧
+    serveRead reader readable' shelves' backing now token proof request (.index domain pack) =
+      ⟨.ok, .index index⟩ := by
+  intro shelves'
+  have hDomEq : shelves' domain =
+      { shelves domain with walPacks := ((writer, pack, nonce), index) :: (shelves domain).walPacks } := by
+    simp [shelves', apply, update]
+  have hTombEq : (shelves' domain).walPackTombstoned writer pack nonce = false := by
+    rw [hDomEq]; exact hNoTomb
+  have hLiveMem : (pack, index.rows.map (·.id)) ∈ (shelves' domain).liveWalMembers := by
+    unfold Shelf.liveWalMembers
+    rw [List.mem_map]
+    refine ⟨((writer, pack, nonce), index), List.mem_filter.mpr ⟨?_, ?_⟩, rfl⟩
+    · rw [hDomEq]; exact List.mem_cons_self
+    · simp [hTombEq]
+  have hViewTrue : (pack, index.rows.map (·.id)) ∈ ((shelves' domain).view true).packs :=
+    List.mem_append_right _ hLiveMem
+  have hViewFalse : (pack, index.rows.map (·.id)) ∈ ((shelves' domain).view false).packs :=
+    List.mem_append_right _ hLiveMem
+  have hFindMain : (shelves' domain).findPack pack = none := by
+    have hEq : (shelves' domain).findPack pack = (shelves domain).findPack pack := by
+      rw [hDomEq]; rfl
+    rw [hEq, hNoMain]
+  have hFind : (shelves' domain).findReadablePack pack = some (.wal writer nonce index) := by
+    unfold Shelf.findReadablePack
+    rw [hFindMain]
+    have hHead : ((shelves' domain).walPacks.find? fun row =>
+        row.1.2.1 == pack && !(shelves' domain).walPackTombstoned row.1.1 row.1.2.1 row.1.2.2) =
+        some ((writer, pack, nonce), index) := by
+      have hWalHead : (shelves' domain).walPacks =
+          ((writer, pack, nonce), index) :: (shelves domain).walPacks := by
+        rw [hDomEq]
+      rw [hWalHead]
+      simp [List.find?, hTombEq]
+    simp [hHead]
+  have hLookup : (((shelves' domain).view false).packs.lookup pack).isSome = true := by
+    cases hLk : ((shelves' domain).view false).packs.lookup pack with
+    | some _ => rfl
+    | none =>
+      exfalso
+      have hNe := List.lookup_eq_none_iff.mp hLk (pack, index.rows.map (·.id)) hViewFalse
+      simp at hNe
+  obtain ⟨mems, hMems⟩ := Option.isSome_iff_exists.mp hLookup
+  have hObs : membersOf (reader.ask readable' (view false shelves') (.index domain pack)) =
+      some mems := by
+    simp [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain,
+      Domains.Store.masked, hRead, view, Domains.Shelf.index, hMems, membersOf]
+  refine ⟨hViewTrue, ?_, ?_⟩
+  · simp [serveRead, hObs, hFind, hNoRange]
+  · simp [serveRead, hObs, hFind, FoundPack.index]
 
 /-- `presign` rejects invalid ranges with `invalid` and never signs past-EOF offsets. -/
 theorem presign_rejects_invalid_range (domain : Domain) {ranges : List Range}
@@ -537,9 +700,9 @@ theorem packSizeOf_indexFor (hash : Hash) {pack : Bytes} {bodies : List Pack.Bod
 
 /-! ## Catalog Read & Prefix Scan Soundness -/
 
-private theorem selectOnShelf_sound {shelf : Shelf} {domain : Domain} {ns key : Bytes}
+private theorem selectOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : Domain} {ns key : Bytes}
     {reloaded : Bool} {v : Variant}
-    (hSel : selectOnShelf reader shelf now token proof request domain ns key reloaded = some v) :
+    (hSel : selectOnShelf reader shelf now token proof request sel domain ns key reloaded = some v) :
     ∃ manifest snap,
       shelf.catalog.manifest = some manifest ∧
       shelf.catalog.snapshot = some snap ∧
@@ -547,7 +710,7 @@ private theorem selectOnShelf_sound {shelf : Shelf} {domain : Domain} {ns key : 
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf (request.effectiveSelector reader) ns key reloaded = some v ∧
+        reader.closureOf sel ns key reloaded = some v ∧
       isRecalled snap.recalls v = false := by
   unfold selectOnShelf at hSel
   cases hM : shelf.catalog.manifest with
@@ -568,75 +731,84 @@ never recalled. -/
 theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
     (answered : serveRead reader readable' shelves backing now token proof request
       (.catalogGet domain ns key) = ⟨.ok, .catalogRow row⟩) :
-    ∃ (shelf : Shelf) (reloaded : Bool) (manifest : Multimap.Manifest) (snap : Snapshot) (v : Variant),
+    ∃ (sel : Selector) (shelf : Shelf) (reloaded : Bool) (manifest : Multimap.Manifest)
+      (snap : Snapshot) (v : Variant),
+      request.parsedSelector reader = some sel ∧
       shelf.catalog.manifest = some manifest ∧
       shelf.catalog.snapshot = some snap ∧
       authorizedSelect reader.hash (reader.routerEnv domain now request proof)
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf (request.effectiveSelector reader) ns key reloaded = some v ∧
+        reader.closureOf sel ns key reloaded = some v ∧
       row = variantToRow key v ∧
       isRecalled snap.recalls v = false := by
   simp only [serveRead, serveCatalogGet] at answered
-  let shelf₁ := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
-  cases h1 : selectOnShelf reader shelf₁ now token proof request domain ns key false with
-  | some v =>
-    change (match selectOnShelf reader shelf₁ now token proof request domain ns key false with | some v => _ | none => _) = _ at answered
-    simp only [h1, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
-    obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h1
-    exact ⟨shelf₁, false, m, s, v, hM, hS, hA, answered.symm, hRec⟩
-  | none =>
-    change (match selectOnShelf reader shelf₁ now token proof request domain ns key false with | some v => _ | none => _) = _ at answered
-    simp only [h1] at answered
-    split at answered
-    · cases hBack : backing with
-      | none => simp [hBack, absent] at answered
-      | some b =>
-        simp only [hBack] at answered
-        let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-        cases h2 : selectOnShelf reader ref now token proof request domain ns key true with
-        | none =>
-          change (match selectOnShelf reader ref now token proof request domain ns key true with | some v => _ | none => _) = _ at answered
-          simp [h2, absent] at answered
-        | some v =>
-          change (match selectOnShelf reader ref now token proof request domain ns key true with | some v => _ | none => _) = _ at answered
-          simp only [h2, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
-          obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h2
-          exact ⟨ref, true, m, s, v, hM, hS, hA, answered.symm, hRec⟩
-    · simp [absent] at answered
+  cases hPSel : request.parsedSelector reader with
+  | none => simp [hPSel] at answered
+  | some sel =>
+    simp only [hPSel] at answered
+    let shelf₁ := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
+    cases h1 : selectOnShelf reader shelf₁ now token proof request sel domain ns key false with
+    | some v =>
+      change (match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with | some v => _ | none => _) = _ at answered
+      simp only [h1, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
+      obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h1
+      exact ⟨sel, shelf₁, false, m, s, v, rfl, hM, hS, hA, answered.symm, hRec⟩
+    | none =>
+      change (match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with | some v => _ | none => _) = _ at answered
+      simp only [h1] at answered
+      split at answered
+      · cases hBack : backing with
+        | none => simp [hBack, absent] at answered
+        | some b =>
+          simp only [hBack] at answered
+          let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+          cases h2 : selectOnShelf reader ref now token proof request sel domain ns key true with
+          | none =>
+            change (match selectOnShelf reader ref now token proof request sel domain ns key true with | some v => _ | none => _) = _ at answered
+            simp [h2, absent] at answered
+          | some v =>
+            change (match selectOnShelf reader ref now token proof request sel domain ns key true with | some v => _ | none => _) = _ at answered
+            simp only [h2, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
+            obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h2
+            exact ⟨sel, ref, true, m, s, v, rfl, hM, hS, hA, answered.symm, hRec⟩
+      · simp [absent] at answered
 
 /-- **Read-Through & Gap Retry (`catalogGet_readThrough_on_gap`):**
 When the cached shelf (`cacheFresh = true`) misses due to a genuine WAL
 `.gapDetected` (`shelfHasWalGap = true`) and `backing = some b` serves the key
 with `reloadedAfterGap := true`, `serveCatalogGet` transparently returns
 `200 OK` instead of a false `404`! -/
-theorem catalogGet_readThrough_on_gap {b : Domain → Shelf} {domain : Domain}
+theorem catalogGet_readThrough_on_gap {b : Domain → Shelf} {sel : Selector} {domain : Domain}
     {ns key : Bytes} {v : Variant}
+    (hPSel : request.parsedSelector reader = some sel)
     (hFresh : (shelves domain).catalog.cacheFresh = true)
     (hGap : shelfHasWalGap reader (shelves domain) now proof request domain = true)
     (hMiss₁ : selectOnShelf reader (shelves domain) now token proof
-      request domain ns key false = none)
+      request sel domain ns key false = none)
     (hHit₂ : selectOnShelf reader
       { b domain with catalog := { (b domain).catalog with cacheFresh := true } } now token proof
-      request domain ns key true = some v) :
+      request sel domain ns key true = some v) :
     serveCatalogGet reader shelves (some b) now token proof request domain ns key =
       ⟨.ok, .catalogRow (variantToRow key v)⟩ := by
-  simp [serveCatalogGet, readThroughOnMiss, hFresh, hGap, hMiss₁, hHit₂]
+  simp [serveCatalogGet, hPSel, readThroughOnMiss, hFresh, hGap, hMiss₁, hHit₂]
 
 /-- **No Premature WAL Quarantine on Backing (`catalogGet_no_premature_quarantine`):**
 If `shelf₁` already came from `backing` (`(shelves domain).catalog.cacheFresh = false`)
 OR no WAL gap occurred on the cached shelf (`shelfHasWalGap = false`), then a
 `none` from `selectOnShelf ... false` returns `absent` immediately without
 ever invoking `reloadedAfterGap := true` on `backing`! -/
-theorem catalogGet_no_premature_quarantine {b : Domain → Shelf} {domain : Domain}
+theorem catalogGet_no_premature_quarantine {b : Domain → Shelf} {sel : Selector} {domain : Domain}
     {ns key : Bytes}
+    (hPSel : request.parsedSelector reader = some sel)
     (hNoGapRetry : (shelves domain).catalog.cacheFresh = false ∨
       shelfHasWalGap reader (shelves domain) now proof request domain = false)
     (hMiss₁ : selectOnShelf reader (readThroughOnMiss (shelves domain) (b domain)) now token proof
-      request domain ns key false = none) :
+      request sel domain ns key false = none) :
     serveCatalogGet reader shelves (some b) now token proof request domain ns key = absent := by
   unfold serveCatalogGet
+  rw [hPSel]
   dsimp only
   rw [hMiss₁]
   rcases hNoGapRetry with hStale | hNoGap
@@ -673,9 +845,9 @@ private theorem paginateScan_sound {pairs : List (Bytes × Variant)} {limit : Na
     subst hAft
     exact of_decide_eq_true (List.mem_filter.mp hFilt).2
 
-private theorem scanOnShelf_sound {shelf : Shelf} {domain : Domain} {ns pre : Bytes}
+private theorem scanOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : Domain} {ns pre : Bytes}
     {reloaded : Bool} {pairs : List (Bytes × Variant)}
-    (hScan : scanOnShelf reader shelf now token proof request domain ns pre reloaded = some pairs) :
+    (hScan : scanOnShelf reader shelf now token proof request sel domain ns pre reloaded = some pairs) :
     ∃ manifest snap,
       shelf.catalog.manifest = some manifest ∧
       shelf.catalog.snapshot = some snap ∧
@@ -683,7 +855,7 @@ private theorem scanOnShelf_sound {shelf : Shelf} {domain : Domain} {ns pre : By
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf (request.effectiveSelector reader) ns pre reloaded = some pairs ∧
+        reader.closureOf sel ns pre reloaded = some pairs ∧
       ∀ p ∈ pairs, isRecalled snap.recalls p.2 = false ∧ Store.bytesPrefix pre p.1 = true := by
   unfold scanOnShelf at hScan
   cases hM : shelf.catalog.manifest with
@@ -704,49 +876,54 @@ theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
     {after : Option Bytes} {rows : List CatalogRow} {nextAfter : Option Bytes}
     (answered : serveRead reader readable' shelves backing now token proof request
       (.catalogScan domain ns pre limit after) = ⟨.ok, .catalogScan rows nextAfter⟩) :
-    ∃ (shelf : Shelf) (reloaded : Bool) (manifest : Multimap.Manifest) (snap : Snapshot)
-      (pairs : List (Bytes × Variant)),
+    ∃ (sel : Selector) (shelf : Shelf) (reloaded : Bool) (manifest : Multimap.Manifest)
+      (snap : Snapshot) (pairs : List (Bytes × Variant)),
+      request.parsedSelector reader = some sel ∧
       shelf.catalog.manifest = some manifest ∧
       shelf.catalog.snapshot = some snap ∧
       authorizedPrefixScan reader.hash (reader.routerEnv domain now request proof)
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf (request.effectiveSelector reader) ns pre reloaded = some pairs ∧
+        reader.closureOf sel ns pre reloaded = some pairs ∧
       rows.length ≤ limit ∧
       ∀ row ∈ rows,
         (∀ cursor, after = some cursor → cursor < row.key) ∧
         ∃ v, (row.key, v) ∈ pairs ∧ row = variantToRow row.key v ∧
           isRecalled snap.recalls v = false ∧ Store.bytesPrefix pre row.key = true := by
   simp only [serveRead, serveCatalogScan] at answered
-  let shelf₁ := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
-  cases h1 : scanOnShelf reader shelf₁ now token proof request domain ns pre false with
-  | some pairs =>
-    change (match scanOnShelf reader shelf₁ now token proof request domain ns pre false with | some pairs => _ | none => _) = _ at answered
-    simp only [h1] at answered
-    obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h1
-    obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
-    exact ⟨shelf₁, false, m, s, pairs, hM, hS, hA, hLen, hAll⟩
-  | none =>
-    change (match scanOnShelf reader shelf₁ now token proof request domain ns pre false with | some pairs => _ | none => _) = _ at answered
-    simp only [h1] at answered
-    split at answered
-    · cases hBack : backing with
-      | none => simp [hBack, absent] at answered
-      | some b =>
-        simp only [hBack] at answered
-        let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-        cases h2 : scanOnShelf reader ref now token proof request domain ns pre true with
-        | none =>
-          change (match scanOnShelf reader ref now token proof request domain ns pre true with | some pairs => _ | none => _) = _ at answered
-          simp [h2, absent] at answered
-        | some pairs =>
-          change (match scanOnShelf reader ref now token proof request domain ns pre true with | some pairs => _ | none => _) = _ at answered
-          simp only [h2] at answered
-          obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h2
-          obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
-          exact ⟨ref, true, m, s, pairs, hM, hS, hA, hLen, hAll⟩
-    · simp [absent] at answered
+  cases hPSel : request.parsedSelector reader with
+  | none => simp [hPSel] at answered
+  | some sel =>
+    simp only [hPSel] at answered
+    let shelf₁ := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
+    cases h1 : scanOnShelf reader shelf₁ now token proof request sel domain ns pre false with
+    | some pairs =>
+      change (match scanOnShelf reader shelf₁ now token proof request sel domain ns pre false with | some pairs => _ | none => _) = _ at answered
+      simp only [h1] at answered
+      obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h1
+      obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
+      exact ⟨sel, shelf₁, false, m, s, pairs, rfl, hM, hS, hA, hLen, hAll⟩
+    | none =>
+      change (match scanOnShelf reader shelf₁ now token proof request sel domain ns pre false with | some pairs => _ | none => _) = _ at answered
+      simp only [h1] at answered
+      split at answered
+      · cases hBack : backing with
+        | none => simp [hBack, absent] at answered
+        | some b =>
+          simp only [hBack] at answered
+          let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+          cases h2 : scanOnShelf reader ref now token proof request sel domain ns pre true with
+          | none =>
+            change (match scanOnShelf reader ref now token proof request sel domain ns pre true with | some pairs => _ | none => _) = _ at answered
+            simp [h2, absent] at answered
+          | some pairs =>
+            change (match scanOnShelf reader ref now token proof request sel domain ns pre true with | some pairs => _ | none => _) = _ at answered
+            simp only [h2] at answered
+            obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h2
+            obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
+            exact ⟨sel, ref, true, m, s, pairs, rfl, hM, hS, hA, hLen, hAll⟩
+      · simp [absent] at answered
 
 /-- `catalogManifest` only answers `ok` when freshness policy, `checkFreshness`,
 and full manifest-snapshot binding hold on the resolved shelf (`readThroughOnMiss`
@@ -756,62 +933,65 @@ theorem manifest_freshness_verified {domain : Domain} {summary : ManifestSummary
     (answered : serveRead reader readable' shelves backing now token proof request
       (.catalogManifest domain) = ⟨.ok, .manifest summary⟩) :
     let shelf := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
-    ∃ m snap,
+    ∃ sel m snap,
+      request.parsedSelector reader = some sel ∧
       shelf.catalog.manifest = some m ∧
       shelf.catalog.snapshot = some snap ∧
-      freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness = true ∧
+      freshnessPolicyAllowed reader.minFreshness sel.freshness = true ∧
       checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
-        reader.catalogId domain (request.effectiveSelector reader).freshness
-        (request.effectiveSelector reader).localFloorSeq now snap
+        reader.catalogId domain sel.freshness sel.localFloorSeq now snap
         shelf.catalog.timestamp = true ∧
       summary = ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
         verifiedTimestampNow reader domain now snap shelf.catalog.timestamp⟩ := by
   simp only [serveRead, serveCatalogManifest] at answered
-  let shelf := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
-  change (match shelf.catalog.manifest, shelf.catalog.snapshot with
-    | some m, some snap =>
-      if freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness &&
-         checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
-           reader.catalogId domain (request.effectiveSelector reader).freshness
-           (request.effectiveSelector reader).localFloorSeq now snap shelf.catalog.timestamp &&
-         m.wellFormed &&
-         m.catalogId == reader.catalogId &&
-         m.domain == domain &&
-         snap.catalogId == reader.catalogId &&
-         snap.domain == domain &&
-         snap.manifestSeq == m.seq &&
-         snap.catalogRoot == m.treeRoot &&
-         snap.recallRoot == m.recallRoot &&
-         snap.manifestHash == Multimap.manifestHash m then
-        Response.mk .ok (.manifest ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
-          verifiedTimestampNow reader domain now snap shelf.catalog.timestamp⟩)
-      else absent
-    | _, _ => absent) = ⟨.ok, .manifest summary⟩ at answered
-  cases hM : shelf.catalog.manifest with
-  | none => simp [hM, absent] at answered
-  | some m =>
-    cases hS : shelf.catalog.snapshot with
-    | none => simp [hM, hS, absent] at answered
-    | some snap =>
-      rw [hM, hS] at answered
-      dsimp only at answered
-      by_cases hCond : (freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness &&
-         checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
-           reader.catalogId domain (request.effectiveSelector reader).freshness
-           (request.effectiveSelector reader).localFloorSeq now snap shelf.catalog.timestamp &&
-         m.wellFormed &&
-         m.catalogId == reader.catalogId &&
-         m.domain == domain &&
-         snap.catalogId == reader.catalogId &&
-         snap.domain == domain &&
-         snap.manifestSeq == m.seq &&
-         snap.catalogRoot == m.treeRoot &&
-         snap.recallRoot == m.recallRoot &&
-         snap.manifestHash == Multimap.manifestHash m) = true
-      · simp only [hCond, ↓reduceIte, Response.mk.injEq, Body.manifest.injEq, true_and] at answered
-        simp only [Bool.and_eq_true] at hCond
-        exact ⟨m, snap, hM, hS, hCond.1.1.1.1.1.1.1.1.1.1, hCond.1.1.1.1.1.1.1.1.1.2, answered.symm⟩
-      · simp [hCond, absent] at answered
+  cases hPSel : request.parsedSelector reader with
+  | none => simp [hPSel] at answered
+  | some sel =>
+    simp only [hPSel] at answered
+    let shelf := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
+    change (match shelf.catalog.manifest, shelf.catalog.snapshot with
+      | some m, some snap =>
+        if freshnessPolicyAllowed reader.minFreshness sel.freshness &&
+           checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+             reader.catalogId domain sel.freshness sel.localFloorSeq now snap shelf.catalog.timestamp &&
+           m.wellFormed &&
+           m.catalogId == reader.catalogId &&
+           m.domain == domain &&
+           snap.catalogId == reader.catalogId &&
+           snap.domain == domain &&
+           snap.manifestSeq == m.seq &&
+           snap.catalogRoot == m.treeRoot &&
+           snap.recallRoot == m.recallRoot &&
+           snap.manifestHash == Multimap.manifestHash m then
+          Response.mk .ok (.manifest ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
+            verifiedTimestampNow reader domain now snap shelf.catalog.timestamp⟩)
+        else absent
+      | _, _ => absent) = ⟨.ok, .manifest summary⟩ at answered
+    cases hM : shelf.catalog.manifest with
+    | none => simp [hM, absent] at answered
+    | some m =>
+      cases hS : shelf.catalog.snapshot with
+      | none => simp [hM, hS, absent] at answered
+      | some snap =>
+        rw [hM, hS] at answered
+        dsimp only at answered
+        by_cases hCond : (freshnessPolicyAllowed reader.minFreshness sel.freshness &&
+           checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+             reader.catalogId domain sel.freshness sel.localFloorSeq now snap shelf.catalog.timestamp &&
+           m.wellFormed &&
+           m.catalogId == reader.catalogId &&
+           m.domain == domain &&
+           snap.catalogId == reader.catalogId &&
+           snap.domain == domain &&
+           snap.manifestSeq == m.seq &&
+           snap.catalogRoot == m.treeRoot &&
+           snap.recallRoot == m.recallRoot &&
+           snap.manifestHash == Multimap.manifestHash m) = true
+        · simp only [hCond, ↓reduceIte, Response.mk.injEq, Body.manifest.injEq, true_and] at answered
+          simp only [Bool.and_eq_true] at hCond
+          exact ⟨sel, m, snap, rfl, hM, hS, hCond.1.1.1.1.1.1.1.1.1.1,
+            hCond.1.1.1.1.1.1.1.1.1.2, answered.symm⟩
+        · simp [hCond, absent] at answered
 
 /-! ## Read-Through Monotonicity -/
 
@@ -958,15 +1138,17 @@ theorem wal_append_verified {config : Config} {domain : Domain} {writer : Bytes}
           split at mem
           · simp at mem
           · next hNoSlot =>
+            have hSlotFalse : (shelves domain).catalog.walSlotOccupied writer seg.header.seq = false := by
+              cases hS : (shelves domain).catalog.walSlotOccupied writer seg.header.seq with
+              | false => rfl
+              | true => exact absurd hS hNoSlot
             split at mem
             · simp at mem
-            · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-              have hSlotFalse : (shelves domain).catalog.walSlotOccupied writer seg.header.seq = false := by
-                cases hS : (shelves domain).catalog.walSlotOccupied writer seg.header.seq with
-                | false => rfl
-                | true => exact absurd hS hNoSlot
-              exact ⟨hCreate, seg, mem, rfl, hVal.1.1.1.1, hVal.1.1.1.2, hVal.1.1.2, hVal.1.2,
-                hVal.2, hSlotFalse⟩
+            · split at mem
+              · simp at mem
+              · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+                exact ⟨hCreate, seg, mem, rfl, hVal.1.1.1.1, hVal.1.1.1.2, hVal.1.1.2, hVal.1.2,
+                  hVal.2, hSlotFalse⟩
         · simp at mem
 
 /-- A WAL append without `If-None-Match: *` writes nothing and returns
@@ -1009,8 +1191,10 @@ theorem walPackPut_effects {config : Config} {domain : Domain} {writer : Bytes} 
           · next noLive =>
             split at mem
             · simp at mem
-            · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-              exact ⟨hMemClaim, index, mem, passed, noLive⟩
+            · split at mem
+              · simp at mem
+              · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+                exact ⟨hMemClaim, index, mem, passed, noLive⟩
 
 /-- A writer-scoped WAL delta pack is stored only when `token` binds
 `(Authz.writerIdClaimKey, writer)` and `Format.Pack.verify` accepted it. -/
@@ -1078,19 +1262,21 @@ theorem endorse_verified {config : Config} {domain : Domain} {effect : Effect}
             ⟨p, hpMem, hK, hV, hEnd⟩, hOk.2⟩
         · simp at mem
 
-/-- Every effect of `serveRecall` carries a well-formed `RecallEntry` bounded
-symmetrically by `Wal.maxAttestSkew` (`now ≤ r.recalledAt + Wal.maxAttestSkew`
-and `r.recalledAt ≤ now + Wal.maxAttestSkew`), and for any `.tokenId` recall
+/-- Every effect of `serveRecall` decodes canonical CBOR `recallRequestLayout`
+(`request.body`, covered by `Envelope.bodyHash`), carries a well-formed
+`RecallEntry` bounded symmetrically by `Wal.maxAttestSkew`
+(`now ≤ r.recalledAt + Wal.maxAttestSkew` and
+`r.recalledAt ≤ now + Wal.maxAttestSkew`), and for any `.tokenId` recall
 verifies cryptographic root-block expiry coverage
 (`Provenance.tokenRecallCoversRoot`). -/
 theorem recall_wellFormed {config : Config} {domain : Domain} {effect : Effect}
     (mem : effect ∈ (serveRecall config now proof request domain).2) :
-    ∃ r, effect = .putRecall domain r ∧
-      decodeRecallEntry request.body = some r ∧ r.wellFormed = true ∧
+    ∃ r root?, effect = .putRecall domain r ∧
+      decodeRecallRequest request.body = some (r, root?) ∧ r.wellFormed = true ∧
       now ≤ r.recalledAt + Wal.maxAttestSkew ∧
       r.recalledAt ≤ now + Wal.maxAttestSkew ∧
       (∀ id exp, r.target = .tokenId id exp →
-        ∃ root, request.recallRoot? = some root ∧
+        ∃ root, root? = some root ∧
           tokenRecallCoversRoot config.hash
             (Format.Token.scheme config.verify (request.envelope proof)) root r) := by
   unfold serveRecall at mem
@@ -1098,43 +1284,36 @@ theorem recall_wellFormed {config : Config} {domain : Domain} {effect : Effect}
   · simp at mem
   · split at mem
     · simp at mem
-    · cases hDec : decodeRecallEntry request.body with
+    · cases hDec : decodeRecallRequest request.body with
       | none => simp [hDec] at mem
-      | some r =>
+      | some pair =>
+        obtain ⟨r, root?⟩ := pair
         simp only [hDec] at mem
-        let rootOk : Bool := match r.target with
-          | .tokenId _ _ =>
-            match request.recallRoot? with
-            | none => false
-            | some root =>
-              tokenRecallCoversRootBool config.hash
-                (Format.Token.scheme config.verify (request.envelope proof)) root r
-          | _ => true
-        change effect ∈ (if (r.wellFormed &&
-            decide (now ≤ r.recalledAt + Wal.maxAttestSkew) &&
-            decide (r.recalledAt ≤ now + Wal.maxAttestSkew) &&
-            rootOk) = true then
-          (Response.mk .created .none, [Effect.putRecall domain r])
-          else (Response.mk .invalid .none, [])).2 at mem
-        by_cases hOk : (r.wellFormed &&
-            decide (now ≤ r.recalledAt + Wal.maxAttestSkew) &&
-            decide (r.recalledAt ≤ now + Wal.maxAttestSkew) &&
-            rootOk) = true
-        · simp only [hOk, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at mem
-          simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
-          refine ⟨r, mem, rfl, hOk.1.1.1, hOk.1.1.2, hOk.1.2, fun id exp hTgt => ?_⟩
-          have hRoot : rootOk = true := hOk.2
-          dsimp only [rootOk] at hRoot
-          rw [hTgt] at hRoot
-          cases hReq : request.recallRoot? with
-          | none => rw [hReq] at hRoot; cases hRoot
+        cases hTgt : r.target with
+        | contentDigest _ | unsignedPayload _ =>
+          simp only [hTgt] at mem
+          split at mem
+          · next hOk =>
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+            exact ⟨r, root?, mem, rfl, hOk.1.1.1, hOk.1.1.2, hOk.1.2,
+              fun _ _ hEq => by rw [hTgt] at hEq; cases hEq⟩
+          · simp at mem
+        | tokenId id exp =>
+          simp only [hTgt] at mem
+          cases hReq : root? with
+          | none => simp [hReq] at mem
           | some root =>
-            rw [hReq] at hRoot
-            refine ⟨root, rfl, ?_⟩
-            exact (tokenRecallCoversRootBool_iff config.hash
-              (Format.Token.scheme config.verify (request.envelope proof)) root r).mp
-              (by simpa [hTgt] using hRoot)
-        · simp [hOk] at mem
+            simp only [hReq] at mem
+            split at mem
+            · next hOk =>
+              simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+              simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+              refine ⟨r, some root, mem, rfl, hOk.1.1.1, hOk.1.1.2, hOk.1.2, fun id' exp' hEq => ?_⟩
+              refine ⟨root, rfl, ?_⟩
+              exact (tokenRecallCoversRootBool_iff config.hash
+                (Format.Token.scheme config.verify (request.envelope proof)) root r).mp hOk.2
+            · simp at mem
 
 /-! ## Operation Class & Domain Alignment -/
 
@@ -1157,7 +1336,7 @@ theorem serve_effects_domain {config : Config} {readable : List Domain} {route :
     obtain ⟨_, rfl, -⟩ := endorse_verified mem
     rfl
   | «recall» domain =>
-    obtain ⟨_, rfl, -⟩ := recall_wellFormed mem
+    obtain ⟨_, _, rfl, -⟩ := recall_wellFormed mem
     rfl
   | store | has _ | packGet _ _ | index _ _ | presign _
   | catalogGet _ _ _ | catalogScan _ _ _ _ _ | catalogManifest _ =>
@@ -1197,8 +1376,8 @@ theorem walAppend_operations_immutable {config : Config} {domain : Domain} {writ
   subst hOp
   simp only [Route.wellFormed, Bool.and_eq_true] at hWf
   simp only [Wal.validateSegment, Bool.and_eq_true] at hVal
-  have hPos : 0 < seg.header.seq := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.1.2
-  have hLim : seg.header.seq < Format.Keys.seqLimit := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.2
+  have hPos : 0 < seg.header.seq := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.1.1.2
+  have hLim : seg.header.seq < Format.Keys.seqLimit := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.1.2
   simp [Operation.allowed, Wal.WalKey.keyClass, Wal.WalKey.valid, hWf.1, hWf.2, hPos, hLim]
 
 /-- Every object-store operation generated by a validated `serveEndorse` effect is
@@ -1224,7 +1403,7 @@ theorem recall_operations_immutable {config : Config} {domain : Domain}
     (hEff : effect ∈ (serveRecall config now proof request domain).2)
     (hOp : op ∈ effect.operations) :
     op.allowed = true := by
-  obtain ⟨r, rfl, -, -, -, -, -⟩ := recall_wellFormed hEff
+  obtain ⟨r, -, rfl, -, -, -, -, -⟩ := recall_wellFormed hEff
   simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at hOp
   subst hOp
   simp [Operation.allowed, Keys.CatalogKey.keyClass, Keys.CatalogKey.valid, hDom,

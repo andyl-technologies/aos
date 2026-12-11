@@ -64,8 +64,9 @@ def watermarksSorted : List (Bytes × Wal.Watermark) → Bool
 
 /-- One immutable numbered L1 manifest (`manifests/<epoch20>-<seq20>.manifest`). -/
 structure Manifest where
-  /-- 16-byte store identity from `STORE`, preventing cross-store manifest
-  replay after bucket copy + `restore`. -/
+  /-- 16-byte catalog identity from `STORE`, preventing cross-store manifest
+  replay between distinct stores (DR `restore` preserves `catalogId` and
+  rotates `uuid` to fence leases). -/
   catalogId : Bytes
   /-- Disclosure domain owning this manifest. -/
   domain : Domain

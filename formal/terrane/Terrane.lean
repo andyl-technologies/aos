@@ -349,7 +349,7 @@ def allDomainTags : List Bytes :=
   , Format.Gear.seed.dropLast
   , Format.Token.Message.domain (.root ⟨[], [], 0, [], []⟩)
   , Format.Token.Message.domain (.block [] ⟨[], [], []⟩)
-  , Format.Token.Message.domain (.request [] ⟨.public, none, .read⟩ ⟨[], [], [], 0, []⟩)
+  , Format.Token.Message.domain (.request [] ⟨.public, none, .read⟩ ⟨[], [], [], 0, [], []⟩)
   , Wal.segmentSigDomain
   , Wal.segmentIdDomain
   , Wal.merkleLeafDomain

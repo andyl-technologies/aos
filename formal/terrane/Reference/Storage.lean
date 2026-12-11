@@ -260,6 +260,7 @@ def parseWal (j : Json) : Except String (StoredWal String String) := do
     deltaPacks := deltas
     writerStartedAt := (optional Nat j "writerStartedAt").getD 0
     createdAt := (optional Nat j "createdAt").getD 0
+    quarantined := (optional Bool j "quarantined").getD false
   }
 
 def parseMark (j : Json) : Except String (CatalogMark String String) := do
@@ -379,6 +380,12 @@ def parseStep (j : Json) : Except String (Input String String) := do
   | "deleteWal" =>
     return .event (.deleteWal (← j.getObjValAs? Nat "epoch") dom
       (utf8 (← j.getObjValAs? String "writer")) (← j.getObjValAs? Nat "seq"))
+  | "quarantineWal" =>
+    return .event (.quarantineWal (← j.getObjValAs? Nat "epoch") dom
+      (utf8 (← j.getObjValAs? String "writer")) (← j.getObjValAs? Nat "seq"))
+  | "deleteQuarantinedWal" =>
+    return .event (.deleteQuarantinedWal (← j.getObjValAs? Nat "epoch") dom
+      (utf8 (← j.getObjValAs? String "writer")) (← j.getObjValAs? Nat "seq"))
   | "deletePack" =>
     return .event (.deletePack (← j.getObjValAs? Nat "epoch") (← j.getObjValAs? String "pack"))
   | "deleteManifest" =>
@@ -426,6 +433,8 @@ def refusalName : Refusal → String
   | .deltaPackLive => "deltaPackLive"
   | .memberNeeded => "memberNeeded"
   | .walNotCovered => "walNotCovered"
+  | .walNotQuarantinable => "walNotQuarantinable"
+  | .walNotQuarantined => "walNotQuarantined"
   | .notTombstoned => "notTombstoned"
   | .waitNotOver => "waitNotOver"
   | .manifestPinned => "manifestPinned"

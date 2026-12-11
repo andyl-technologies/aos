@@ -1799,6 +1799,58 @@ private theorem fixpointSurviving_sublist (pol : RetentionPolicy) (recalls : Rec
     · exact planCompactionRetention_sublist pol recalls touches now cur
     · exact (ih _).trans (planCompactionRetention_sublist pol recalls touches now cur)
 
+private theorem fixpointSurviving_trusted_tombstone_blocks_cross_tier_resurrection
+    (pol : RetentionPolicy) (recalls : RecallSet) (touches : List AccessTouch) (now : Nat)
+    (hMono : ProtectedMonotone pol) :
+    ∀ (fuel : Nat) (cur : List Variant) {t v : Variant},
+      t ∈ cur → isRecalled recalls t = false → t.kind = .tombstone →
+      (∀ u ∈ cur, isRecalled recalls u = false → tombstoneSubsumesTombstone pol u t = false) →
+      v ∈ fixpointSurviving pol recalls touches now fuel cur →
+      v.kind = .live → v.ns = t.ns → v.key = t.key →
+      pol.evictionPriority v < pol.evictionPriority t →
+      t ∈ fixpointSurviving pol recalls touches now fuel cur
+  | 0, _, _, _, ht, _, _, _, _, _, _, _, _ => ht
+  | fuel + 1, cur, t, v, ht, hNotRecT, htKind, hNotSub, hvSurv, hvKind, hSameNs, hSameKey, hLowerPrio => by
+    unfold fixpointSurviving at hvSurv ⊢
+    dsimp only at hvSurv ⊢
+    split at hvSurv
+    · rename_i hEq
+      simp only [hEq, ↓reduceIte]
+      exact trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches now cur hMono
+        ht hNotRecT htKind hNotSub hvSurv hvKind hSameNs hSameKey hLowerPrio
+    · rename_i hNe
+      simp only [hNe]
+      have hvNext : v ∈ (planCompactionRetention pol recalls touches now cur).survivingVariants :=
+        (fixpointSurviving_sublist pol recalls touches now fuel _).subset hvSurv
+      have htNext : t ∈ (planCompactionRetention pol recalls touches now cur).survivingVariants :=
+        trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches now cur hMono
+          ht hNotRecT htKind hNotSub hvNext hvKind hSameNs hSameKey hLowerPrio
+      have hNotSubNext :
+          ∀ u ∈ (planCompactionRetention pol recalls touches now cur).survivingVariants,
+            isRecalled recalls u = false → tombstoneSubsumesTombstone pol u t = false :=
+        fun u hu => hNotSub u ((planCompactionRetention_sublist pol recalls touches now cur).subset hu)
+      exact fixpointSurviving_trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches
+        now hMono fuel _ htNext hNotRecT htKind hNotSubNext hvSurv hvKind hSameNs hSameKey hLowerPrio
+
+/-- **Fixed-Point Cross-Tier Tombstone Anti-Resurrection
+(`fixpoint_trusted_tombstone_blocks_cross_tier_resurrection`):**
+Across ALL iterations of `planCompactionRetentionFixpoint`, any non-recalled,
+non-subsumed higher-priority `.tombstone` `t ∈ variants` ALWAYS outlives every
+surviving lower-priority `.live` variant `v` for `(t.ns, t.key)`, even when
+`v.attestedAt > t.attestedAt`! -/
+theorem fixpoint_trusted_tombstone_blocks_cross_tier_resurrection (pol : RetentionPolicy)
+    (recalls : RecallSet) (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    (hMono : ProtectedMonotone pol)
+    {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
+    (htKind : t.kind = .tombstone)
+    (hNotSub : ∀ u ∈ variants, isRecalled recalls u = false → tombstoneSubsumesTombstone pol u t = false)
+    (hvSurv : v ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants)
+    (hvKind : v.kind = .live) (hSameNs : v.ns = t.ns) (hSameKey : v.key = t.key)
+    (hLowerPrio : pol.evictionPriority v < pol.evictionPriority t) :
+    t ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants :=
+  fixpointSurviving_trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches now hMono
+    (variants.length + 1) variants ht hNotRecT htKind hNotSub hvSurv hvKind hSameNs hSameKey hLowerPrio
+
 private theorem fixpointSurviving_is_fixed_point (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (fuel : Nat) :
     ∀ (cur : List Variant), cur.length < fuel →
