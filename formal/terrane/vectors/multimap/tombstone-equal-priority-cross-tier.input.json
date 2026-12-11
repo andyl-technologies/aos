@@ -1,0 +1,59 @@
+{
+  "op": "tombstoneRetention",
+  "now": 25,
+  "ttl": 10,
+  "variants": [
+    {
+      "ns": "nix",
+      "key": "k-cross-tier-equal-prio",
+      "variant": "v-main-tomb",
+      "content": "c-main-tomb",
+      "labels": [
+        { "scope": "origin", "key": "branch", "value": "main" }
+      ],
+      "attestedAt": 10,
+      "metadata": "main-expired-tomb-guards-newer-pr-live",
+      "kind": "tombstone",
+      "priority": 0
+    },
+    {
+      "ns": "nix",
+      "key": "k-cross-tier-equal-prio",
+      "variant": "v-pr-newer-live",
+      "content": "c-pr-newer-live",
+      "labels": [
+        { "scope": "origin", "key": "branch", "value": "pr-99" }
+      ],
+      "attestedAt": 20,
+      "metadata": "pr-newer-live-kept",
+      "kind": "live",
+      "priority": 0
+    },
+    {
+      "ns": "nix",
+      "key": "k-same-tier-recreate",
+      "variant": "v-same-old-tomb",
+      "content": "c-same-old-tomb",
+      "labels": [
+        { "scope": "origin", "key": "branch", "value": "main" }
+      ],
+      "attestedAt": 10,
+      "metadata": "same-tier-expired-tomb-evicted",
+      "kind": "tombstone",
+      "priority": 0
+    },
+    {
+      "ns": "nix",
+      "key": "k-same-tier-recreate",
+      "variant": "v-same-newer-live",
+      "content": "c-same-newer-live",
+      "labels": [
+        { "scope": "origin", "key": "branch", "value": "main" }
+      ],
+      "attestedAt": 20,
+      "metadata": "same-tier-newer-live-kept",
+      "kind": "live",
+      "priority": 0
+    }
+  ]
+}

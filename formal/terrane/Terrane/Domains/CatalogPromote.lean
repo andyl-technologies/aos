@@ -117,9 +117,11 @@ def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.S
     (computeClosureDigest : List α → Option Digest)
     (s : CatalogState ι α) (req : PromotionRequest ι α) : Prop :=
   let dstVar := promotedVariant hash authScheme req s.storeNow
-  -- 1. Source variant is actually live in `s` under `req.srcDomain`
-  ((∃ m ∈ acceptedManifestsIn s req.srcDomain, ManifestLive tm s m ∧ req.srcVariant ∈ m.variants) ∨
-   (∃ w ∈ s.wals, w.domain = req.srcDomain ∧ req.srcVariant ∈ w.variants)) ∧
+  -- 1. Source variant is in the authoritative live view of `req.srcDomain`
+  ((∃ m ∈ acceptedManifestsIn s req.srcDomain,
+      m.manifest.seq = s.latestSeq req.srcDomain ∧ req.srcVariant ∈ m.variants) ∨
+   (∃ w ∈ s.wals,
+      Collect.Catalog.uncompactedValidWal s req.srcDomain w = true ∧ req.srcVariant ∈ w.variants)) ∧
   -- 2. Source variant and entry agree on payload identity AND cryptographic hashes under `srcDomain`
     req.srcVariant.ns = req.srcEntry.ns ∧
     req.srcVariant.key = req.srcEntry.key ∧
@@ -172,13 +174,13 @@ def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.S
       packDomain pn.1.id = req.dstDomain ∧
       pn.2.length = Format.Keys.nonceBytes ∧
       ∀ old ∈ s.packs, old.id ≠ pn.1.id) ∧
-  -- 7. Live-only promotion: never promote a `.tombstone` or a variant superseded by a live tombstone in `srcDomain`
+  -- 7. Live-only promotion: never promote a `.tombstone` or a variant superseded by a live tombstone in the authoritative live view of `srcDomain`
     (req.srcVariant.kind = .live ∧
       req.srcEntry.kind = .live ∧
-      (∀ m ∈ acceptedManifestsIn s req.srcDomain, ManifestLive tm s m →
+      (∀ m ∈ acceptedManifestsIn s req.srcDomain, m.manifest.seq = s.latestSeq req.srcDomain →
         ∀ t ∈ m.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false →
           Multimap.Retention.tombstoneSupersedes t req.srcVariant = false) ∧
-      (∀ w ∈ s.wals, w.domain = req.srcDomain →
+      (∀ w ∈ s.wals, Collect.Catalog.uncompactedValidWal s req.srcDomain w = true →
         ∀ t ∈ w.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false →
           Multimap.Retention.tombstoneSupersedes t req.srcVariant = false))
 
@@ -537,8 +539,10 @@ private theorem cbor_array_bytes_wellFormed {ms : List Bytes}
       simp only [List.map_cons, Cbor.wellFormedItems, Cbor.Value.wellFormed, Bool.and_eq_true,
         decide_eq_true_eq]
       exact ⟨hB b List.mem_cons_self, ih fun x hx => hB x (List.mem_cons_of_mem _ hx)⟩
+  have hDepth : Cbor.depthItems (ms.map .bytes) ≤ 1 :=
+    Cbor.depthItems_map_le .bytes ms 1 fun _ _ => by simp [Cbor.Value.depth]
   simp only [Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨hLen, hItems ms hElemLen⟩
+  exact ⟨⟨hLen, by simp [Cbor.maxCborDepth]; omega⟩, hItems ms hElemLen⟩
 
 /-- **Non-Vacuous Closure-Digest Soundness (`closureDigestOfWith_sound`):**
 Under any injective byte-string hash `h` (`Blake3.HashInjective h`, inhabited
@@ -936,8 +940,8 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
 /-- **Tombstone Promotion Blocked (`promote_blocks_tombstone`):**
 Promotion is unconditionally refused if `req.srcVariant` is a `.tombstone`, if
 `req.srcEntry` is a `.tombstone`, OR if ANY non-recalled superseding `.tombstone`
-exists for `req.srcVariant` in a live accepted manifest or stored WAL of
-`req.srcDomain`! -/
+exists for `req.srcVariant` in the authoritative live view (latest accepted
+manifest or uncompacted valid WAL) of `req.srcDomain`! -/
 theorem promote_blocks_tombstone [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
     {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
@@ -947,10 +951,10 @@ theorem promote_blocks_tombstone [DecidableEq ι] {hash : Hash}
     (hTomb :
       req.srcVariant.kind = .tombstone ∨
       req.srcEntry.kind = .tombstone ∨
-      (∃ m ∈ acceptedManifestsIn s req.srcDomain, ManifestLive tm s m ∧
+      (∃ m ∈ acceptedManifestsIn s req.srcDomain, m.manifest.seq = s.latestSeq req.srcDomain ∧
         ∃ t ∈ m.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false ∧
           Multimap.Retention.tombstoneSupersedes t req.srcVariant = true) ∨
-      (∃ w ∈ s.wals, w.domain = req.srcDomain ∧
+      (∃ w ∈ s.wals, Collect.Catalog.uncompactedValidWal s req.srcDomain w = true ∧
         ∃ t ∈ w.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false ∧
           Multimap.Retention.tombstoneSupersedes t req.srcVariant = true)) :
     ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
@@ -958,11 +962,73 @@ theorem promote_blocks_tombstone [DecidableEq ι] {hash : Hash}
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
     hVarLive, hEntryLive, hNoManTomb, hNoWalTomb⟩ := hAllow
-  rcases hTomb with hV | hE | ⟨m, hm, hmLive, t, ht, hNotRec, hSup⟩ | ⟨w, hw, hDom, t, ht, hNotRec, hSup⟩
+  rcases hTomb with hV | hE | ⟨m, hm, hmSeq, t, ht, hNotRec, hSup⟩ | ⟨w, hw, hValid, t, ht, hNotRec, hSup⟩
   · rw [hVarLive] at hV; cases hV
   · rw [hEntryLive] at hE; cases hE
-  · rw [hNoManTomb m hm hmLive t ht hNotRec] at hSup; cases hSup
-  · rw [hNoWalTomb w hw hDom t ht hNotRec] at hSup; cases hSup
+  · rw [hNoManTomb m hm hmSeq t ht hNotRec] at hSup; cases hSup
+  · rw [hNoWalTomb w hw hValid t ht hNotRec] at hSup; cases hSup
+
+/-- **Superseded Manifest Resurrection Blocked (`promote_blocks_superseded_manifest_resurrection`):**
+If `req.srcVariant` appears ONLY in superseded manifests (`m.manifest.seq < s.latestSeq req.srcDomain`,
+even if still `ManifestLive` because of a slow writer's `baseL1Epoch` pin!) and
+not in the latest accepted manifest or any uncompacted valid WAL of
+`req.srcDomain`, promotion is unconditionally refused! -/
+theorem promote_blocks_superseded_manifest_resurrection [DecidableEq ι] {hash : Hash}
+    {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
+    {packDomain : ι → Domain} {packDigest : ι → Digest}
+    {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
+    {s : CatalogState ι α} {req : PromotionRequest ι α}
+    (hOnlySuperseded : ∀ m ∈ acceptedManifestsIn s req.srcDomain,
+      req.srcVariant ∈ m.variants → m.manifest.seq < s.latestSeq req.srcDomain)
+    (hNoValidWal : ∀ w ∈ s.wals,
+      Collect.Catalog.uncompactedValidWal s req.srcDomain w = true →
+      req.srcVariant ∉ w.variants) :
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
+      packDomain packDigest g variantObjects computeClosureDigest s req := by
+  intro hAllow
+  rcases hAllow.1 with ⟨m, hm, hSeq, hIn⟩ | ⟨w, hw, hValid, hIn⟩
+  · have hLt := hOnlySuperseded m hm hIn
+    omega
+  · exact hNoValidWal w hw hValid hIn
+
+/-- **Corrupt, Quarantined, or Compacted WAL Promotion Blocked
+(`promote_blocks_corrupt_or_quarantined_wal`):**
+If `req.srcVariant` is absent from the latest accepted manifest of
+`req.srcDomain` AND every WAL `w ∈ s.wals` in `req.srcDomain` containing
+`req.srcVariant` is corrupt (`w.corrupt = true`), quarantined
+(`w.quarantinedAt.isSome = true`), or already compacted
+(`w.segment.header.seq ≤ (prev.manifest.watermarkOf w.writer).seq`), promotion
+is unconditionally refused! -/
+theorem promote_blocks_corrupt_or_quarantined_wal [DecidableEq ι] {hash : Hash}
+    {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
+    {packDomain : ι → Domain} {packDigest : ι → Digest}
+    {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
+    {s : CatalogState ι α} {req : PromotionRequest ι α}
+    (hNotInLatest : ∀ m ∈ acceptedManifestsIn s req.srcDomain,
+      m.manifest.seq = s.latestSeq req.srcDomain → req.srcVariant ∉ m.variants)
+    (hOnlyBadWal : ∀ w ∈ s.wals, w.domain = req.srcDomain → req.srcVariant ∈ w.variants →
+      w.corrupt = true ∨
+      w.quarantinedAt.isSome = true ∨
+      (∃ prev, Collect.Catalog.latestAcceptedManifestIn s req.srcDomain = some prev ∧
+        w.segment.header.seq ≤ (prev.manifest.watermarkOf w.writer).seq)) :
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
+      packDomain packDigest g variantObjects computeClosureDigest s req := by
+  intro hAllow
+  rcases hAllow.1 with ⟨m, hm, hSeq, hIn⟩ | ⟨w, hw, hValid, hIn⟩
+  · exact hNotInLatest m hm hSeq hIn
+  · unfold Collect.Catalog.uncompactedValidWal at hValid
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hValid
+    obtain ⟨⟨⟨hDom, hNotCorrupt⟩, hNotQuar⟩, hUncomp⟩ := hValid
+    rcases hOnlyBadWal w hw hDom hIn with hCorr | hQuar | ⟨prev, hLatest, hComp⟩
+    · rw [hCorr] at hNotCorrupt; cases hNotCorrupt
+    · cases hQ : w.quarantinedAt with
+      | none => simp [hQ] at hQuar
+      | some _ => simp [hQ] at hNotQuar
+    · rw [hLatest] at hUncomp
+      simp only [decide_eq_true_eq] at hUncomp
+      omega
 
 /-- **Content & Closure Equivalence Across Promotion:**
 Promoting `req` preserves the exact `(ns, key, contentId, metadata)` of

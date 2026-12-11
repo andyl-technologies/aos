@@ -302,14 +302,32 @@ highest observed compactor epoch for its own `m.manifest.domain`). -/
 def acceptedManifests (s : CatalogState ι α) : List (StoredManifest ι α) :=
   s.manifests.filter fun m => m.manifest.compactorEpoch == maxEpochIn s m.manifest.domain
 
-/-- All candidate variants currently visible in domain `d`: the latest accepted
-manifest's variants plus all uncompacted WAL variants in `d`. -/
+/-- The authoritative latest accepted manifest for domain `d`, selected as the
+accepted manifest whose sequence number equals `s.latestSeq d`. -/
+def latestAcceptedManifestIn (s : CatalogState ι α) (d : Domains.Domain) :
+    Option (StoredManifest ι α) :=
+  (acceptedManifestsIn s d).find? fun m => m.manifest.seq == s.latestSeq d
+
+/-- Whether a stored WAL segment `w` belongs to the authoritative live view of
+domain `d`: it is in `d`, neither corrupt nor quarantined, and strictly
+uncompacted relative to `latestAcceptedManifestIn s d` (when present, its
+sequence number strictly exceeds `(prev.manifest.watermarkOf w.writer).seq`). -/
+def uncompactedValidWal (s : CatalogState ι α) (d : Domains.Domain)
+    (w : StoredWal ι α) : Bool :=
+  w.domain == d && !w.corrupt && w.quarantinedAt.isNone &&
+    match latestAcceptedManifestIn s d with
+    | none => true
+    | some prev => decide ((prev.manifest.watermarkOf w.writer).seq < w.segment.header.seq)
+
+/-- Authoritative live candidate variants currently visible in domain `d`: the
+latest accepted manifest's variants plus all uncompacted, non-corrupt,
+non-quarantined WAL variants in `d`. -/
 def domainVariants (s : CatalogState ι α) (d : Domains.Domain) : List Provenance.Variant :=
   let prevVars :=
-    match (acceptedManifestsIn s d).find? fun m => m.manifest.seq == s.latestSeq d with
+    match latestAcceptedManifestIn s d with
     | none => []
     | some prev => prev.variants
-  let walVars := (s.wals.filter fun w => w.domain == d).flatMap (·.variants)
+  let walVars := (s.wals.filter (uncompactedValidWal s d)).flatMap (·.variants)
   prevVars ++ walVars
 
 /-- Generalized compaction-driven eviction predicate under retention policy `pol`,

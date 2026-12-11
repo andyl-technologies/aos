@@ -1106,6 +1106,10 @@ private def runMultimap (j : Json) : Except String Json := do
     let extraWalEntry ← optFieldAs? (α := Bool) j "extraWalEntry" false
     let omitDeltaPackHeader ← optFieldAs? (α := Bool) j "omitDeltaPackHeader" false
     let forgedSrcVariant ← optFieldAs? (α := Bool) j "forgedSrcVariant" false
+    let supersededManifestOnly ← optFieldAs? (α := Bool) j "supersededManifestOnly" false
+    let compactedWalOnly ← optFieldAs? (α := Bool) j "compactedWalOnly" false
+    let corruptSrcWal ← optFieldAs? (α := Bool) j "corruptSrcWal" false
+    let quarantinedSrcWal ← optFieldAs? (α := Bool) j "quarantinedSrcWal" false
     let srcIsTombstone ← optFieldAs? (α := Bool) j "srcIsTombstone" false
     let supersedingSrcTombstone ← optFieldAs? (α := Bool) j "supersedingSrcTombstone" false
     let untrustedSrcTombstone ← optFieldAs? (α := Bool) j "untrustedSrcTombstone" false
@@ -1182,13 +1186,61 @@ private def runMultimap (j : Json) : Except String Json := do
         (if supersedingSrcTombstone then [supTombVar] else []) ++
         (if untrustedSrcTombstone then [untrustedTombVar] else [])
     let srcWal : Collect.Catalog.StoredWal String String :=
-      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50, none, false⟩
+      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50,
+        if quarantinedSrcWal then some (now - 10) else none, corruptSrcWal⟩
+    let srcManOld : Collect.Catalog.StoredManifest String String := {
+      manifest := {
+        catalogId := defaultCatalogId, domain := srcDom, seq := 1, prevSeq := 0,
+        prevManifestHash := Wal.genesisHash, treeRoot := mkDigest "old-root",
+        packDirRoot := mkDigest "old-pd", watermarks := [],
+        recallRoot := (Provenance.RecallSet.mk srcRecEntries).root,
+        compactorEpoch := 1, createdAt := now - 40
+      }
+      objects := ["obj-1"], variants := srcWalVars, metaArtifacts := [], packs := ["p-src"], createdAt := now - 40
+    }
+    let srcManNew : Collect.Catalog.StoredManifest String String := {
+      manifest := {
+        catalogId := defaultCatalogId, domain := srcDom, seq := 2, prevSeq := 1,
+        prevManifestHash := mkDigest "old-man", treeRoot := mkDigest "new-root",
+        packDirRoot := mkDigest "new-pd", watermarks := [],
+        recallRoot := (Provenance.RecallSet.mk srcRecEntries).root,
+        compactorEpoch := 1, createdAt := now - 5
+      }
+      objects := [], variants := [], metaArtifacts := [], packs := [], createdAt := now - 5
+    }
+    let srcManCompacted : Collect.Catalog.StoredManifest String String := {
+      manifest := {
+        catalogId := defaultCatalogId, domain := srcDom, seq := 1, prevSeq := 0,
+        prevManifestHash := Wal.genesisHash, treeRoot := mkDigest "comp-root",
+        packDirRoot := mkDigest "comp-pd",
+        watermarks := [⟨utf8 "src-w1", 1, Wal.segmentHash srcSeg⟩],
+        recallRoot := (Provenance.RecallSet.mk srcRecEntries).root,
+        compactorEpoch := 1, createdAt := now - 5
+      }
+      objects := [], variants := [], metaArtifacts := [], packs := [], createdAt := now - 5
+    }
     let st0 : Collect.Catalog.CatalogState String String := {
       Collect.Catalog.CatalogState.empty with
       packs := [srcPack]
-      wals := if forgedSrcVariant then [] else [srcWal]
-      writers := [⟨dstDom, promoterWriter, promoterTok.id symbolicHash symbolicAuthScheme, 0, now, []⟩]
+      manifests :=
+        if supersededManifestOnly then [srcManOld, srcManNew]
+        else if compactedWalOnly then [srcManCompacted]
+        else []
+      wals := if forgedSrcVariant || supersededManifestOnly then [] else [srcWal]
+      writers :=
+        [⟨dstDom, promoterWriter, promoterTok.id symbolicHash symbolicAuthScheme, 0, now, []⟩] ++
+        (if supersededManifestOnly then
+          [⟨srcDom, utf8 "slow-src-writer", mkDigest "slow-tok", 1, now - 30, []⟩]
+        else [])
       domainRecalls := fun d => if d == srcDom then ⟨srcRecEntries⟩ else ⟨[]⟩
+      latestSeq := fun d =>
+        if d == srcDom then
+          if supersededManifestOnly then 2
+          else if compactedWalOnly then 1
+          else 0
+        else 0
+      compactorEpoch := fun d =>
+        if d == srcDom && (supersededManifestOnly || compactedWalOnly) then 1 else 0
       storeNow := now
     }
     let tm := Collect.Catalog.CatalogTiming.standard
@@ -1256,8 +1308,9 @@ private def runMultimap (j : Json) : Except String Json := do
     let effDst := Collect.Catalog.effectiveRecalls st0 dstDom
     let srcLive :=
       ((Collect.Catalog.acceptedManifestsIn st0 srcDom).any fun m =>
-        manifestLiveBool tm st0 m && m.variants.contains srcVar) ||
-      (st0.wals.any fun w => w.domain == srcDom && w.variants.contains srcVar)
+        m.manifest.seq == st0.latestSeq srcDom && m.variants.contains srcVar) ||
+      (st0.wals.any fun w =>
+        Collect.Catalog.uncompactedValidWal st0 srcDom w && w.variants.contains srcVar)
     let srcBound :=
       srcVar.ns == srcEntry.ns && srcVar.key == srcEntry.key &&
       srcVar.contentId == srcEntry.contentId && srcVar.metadata == srcEntry.metadata &&
@@ -1314,13 +1367,13 @@ private def runMultimap (j : Json) : Except String Json := do
     let srcNotTombstoned :=
       srcVar.kind == .live && srcEntry.kind == .live &&
       ((Collect.Catalog.acceptedManifestsIn st0 srcDom).all fun m =>
-        if manifestLiveBool tm st0 m then
+        if m.manifest.seq == st0.latestSeq srcDom then
           m.variants.all fun t =>
             if Provenance.isRecalled effSrc t then true
             else !Multimap.Retention.tombstoneSupersedes t srcVar
         else true) &&
       (st0.wals.all fun w =>
-        if w.domain == srcDom then
+        if Collect.Catalog.uncompactedValidWal st0 srcDom w then
           w.variants.all fun t =>
             if Provenance.isRecalled effSrc t then true
             else !Multimap.Retention.tombstoneSupersedes t srcVar

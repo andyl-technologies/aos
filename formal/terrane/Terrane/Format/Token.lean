@@ -1216,8 +1216,8 @@ theorem Proof.parse_header {proof : Proof} (wf : proof.wellFormed = true) :
     have three : 3 < Cbor.limit := by decide
     have nonce : 16 < Cbor.limit := by decide
     have signature : 64 < Cbor.limit := by decide
-    simp [Proof.value, Cbor.Value.wellFormed, Cbor.wellFormedItems, wf.1.1, wf.1.2, wf.2, three,
-      nonce, signature]
+    simp [Proof.value, Cbor.Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+      Cbor.Value.depth, Cbor.maxCborDepth, wf.1.1, wf.1.2, wf.2, three, nonce, signature]
   simp only [Proof.parse, Proof.header, Base64.decode_encode, Option.bind_some,
     Cbor.decode_encode _ valueWf]
   simp only [Proof.value]
@@ -1371,8 +1371,8 @@ theorem tokenBundleLayout_valid_iff (b : TokenBundle) :
         have hMax : maxTokenBytes < Cbor.limit := by decide
         omega
       refine ⟨?_, ?_⟩
-      · simp [tokenBundleLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems,
-          hTwo, hEncLen, hSk, hKeyLim]
+      · simp [tokenBundleLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+          Cbor.Value.depth, Cbor.maxCborDepth, hTwo, hEncLen, hSk, hKeyLim]
       · simp only [tokenBundleLayout, hSk, ↓reduceIte, Option.map_eq_some_iff]
         exact ⟨tok, decode_encode hTokWf hTokLim, rfl⟩
 

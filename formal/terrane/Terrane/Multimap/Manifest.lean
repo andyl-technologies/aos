@@ -1096,7 +1096,7 @@ theorem hotcacheLayout_valid_shardsValid {hc : Hotcache} (hVal : hotcacheLayout.
       rcases List.mem_cons.mp hz with rfl | hTl
       · exact ⟨hItems.1.2.1, hItems.1.2.2.1, hItems.1.2.2.2.1⟩
       · exact ih hItems.2 z hTl
-  exact shardsValid_iff.mpr ⟨hShardsWf.1, hAllZ hc.shards hShardsWf.2⟩
+  exact shardsValid_iff.mpr ⟨hShardsWf.1.1, hAllZ hc.shards hShardsWf.2⟩
 
 /-- Builds BOTH the compact `Hotcache` metadata AND the external content-addressed
 shard list `List (Digest × List Record)` from a `Multimap` `m` using canonical
@@ -2414,16 +2414,24 @@ theorem recordOfAttributedWith_compatible {h : Bytes → Bytes} (hinj : Blake3.H
   have hPre := hinj (Digest.mk.inj hVid)
   have hTagNoZero : (0 : UInt8) ∉ Wal.variantIdDomain := by decide
   obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective hTagNoZero hTagNoZero hPre
+  have hDomDepth : ∀ d : Domains.Domain, (Format.Token.domainValue d).depth = 1 := fun d => by
+    cases d <;> rfl
+  have hEntryDepth : ∀ e : Wal.WalEntry, (Wal.entryValue e).depth = 2 := fun e => by
+    simp [Wal.entryValue, Cbor.Value.depth, Cbor.depthItems]
   have hWfA : (Cbor.Value.array [Format.Token.domainValue a.domain,
       .bytes (a.token.id hash authScheme).bytes, Wal.entryValue a.entry]).wellFormed = true := by
     simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, domainValue_wellFormed da, ea,
       Bool.and_eq_true, decide_eq_true_eq, List.length_cons, List.length_nil]
-    refine ⟨by unfold Cbor.limit; omega, trivial, ta, trivial, trivial⟩
+    refine ⟨⟨by unfold Cbor.limit; omega, ?_⟩, trivial, ta, trivial, trivial⟩
+    simp only [Cbor.depthItems, Cbor.Value.depth, hDomDepth, hEntryDepth, Cbor.maxCborDepth]
+    omega
   have hWfB : (Cbor.Value.array [Format.Token.domainValue b.domain,
       .bytes (b.token.id hash authScheme).bytes, Wal.entryValue b.entry]).wellFormed = true := by
     simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, domainValue_wellFormed db, eb,
       Bool.and_eq_true, decide_eq_true_eq, List.length_cons, List.length_nil]
-    refine ⟨by unfold Cbor.limit; omega, trivial, tb, trivial, trivial⟩
+    refine ⟨⟨by unfold Cbor.limit; omega, ?_⟩, trivial, tb, trivial, trivial⟩
+    simp only [Cbor.depthItems, Cbor.Value.depth, hDomDepth, hEntryDepth, Cbor.maxCborDepth]
+    omega
   have hVal := Cbor.encode_injective hWfA hWfB hEnc
   simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
   obtain ⟨hDomVal, hTokBytes, hEntVal, _⟩ := hVal

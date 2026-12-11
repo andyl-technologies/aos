@@ -427,13 +427,21 @@ theorem RecallSet.rootWith_mem_iff {h : Bytes → Bytes} (inj : Blake3.HashInjec
   obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective recallDomain_no_zero recallDomain_no_zero hPre
   obtain ⟨wCa, _, mCa⟩ := foldl_insertRecall_inv wa (fun _ h => by cases h) List.Pairwise.nil
   obtain ⟨wCb, _, mCb⟩ := foldl_insertRecall_inv wb (fun _ h => by cases h) List.Pairwise.nil
+  have hRecDepth : ∀ r : RecallEntry, (recallEntryValue r).depth ≤ 3 := fun r => by
+    cases r with | mk t _ _ => cases t <;> simp [recallEntryValue, Cbor.Value.depth, Cbor.depthItems]
   have hWfA : (Cbor.Value.array ((canonicalizeRecalls a.entries).map recallEntryValue)).wellFormed = true := by
+    have hD : Cbor.depthItems ((canonicalizeRecalls a.entries).map recallEntryValue) ≤ 3 :=
+      Cbor.depthItems_map_le recallEntryValue _ 3 fun r _ => hRecDepth r
     simp only [Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq, List.length_map]
-    exact ⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le a.entries) la,
+    exact ⟨⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le a.entries) la,
+        by simp [Cbor.maxCborDepth]; omega⟩,
       wellFormedItems_map_recallEntryValue wCa⟩
   have hWfB : (Cbor.Value.array ((canonicalizeRecalls b.entries).map recallEntryValue)).wellFormed = true := by
+    have hD : Cbor.depthItems ((canonicalizeRecalls b.entries).map recallEntryValue) ≤ 3 :=
+      Cbor.depthItems_map_le recallEntryValue _ 3 fun r _ => hRecDepth r
     simp only [Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq, List.length_map]
-    exact ⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le b.entries) lb,
+    exact ⟨⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le b.entries) lb,
+        by simp [Cbor.maxCborDepth]; omega⟩,
       wellFormedItems_map_recallEntryValue wCb⟩
   have hVal := Cbor.encode_injective hWfA hWfB hEnc
   simp only [Cbor.Value.array.injEq] at hVal

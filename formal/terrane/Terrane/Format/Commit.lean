@@ -273,12 +273,23 @@ theorem valid_of {c : Commit} (ok : Representable c) : layout.Valid c := by
   have parentsRead : traverse readDigest (c.parents.map digestValue) = some c.parents :=
     traverse_self_iff.mpr fun p member => (readDigest_digestValue_iff p).mpr (ok.parents p member)
   constructor
-  · simp only [layout, fields, textValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+  · have hParentsDepth : Cbor.depthItems (c.parents.map digestValue) ≤ 1 :=
+      Cbor.depthItems_map_le digestValue c.parents 1 fun p _ => by
+        simp [digestValue, Cbor.Value.depth]
+    simp only [layout, fields, textValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
       Cbor.wellFormedItems_iff, List.cons_append, List.nil_append, List.length_cons,
       List.length_nil, List.length_map, List.mem_map, Bool.and_true, Bool.and_eq_true,
       decide_eq_true_eq, ok.tree, ok.token, validUtf8_string]
-    refine ⟨eight, digest, ⟨ok.parentCount, ?_⟩, ok.author, ok.time, ok.message, digest,
-      ok.signer, ok.signature⟩
+    have hOuterDepth : 1 + Cbor.depthItems [Cbor.Value.bytes c.tree.bytes,
+        Cbor.Value.array (c.parents.map fun d => Cbor.Value.bytes d.bytes),
+        Cbor.Value.text c.author.toUTF8.data.toList, Cbor.Value.uint c.time,
+        Cbor.Value.text c.message.toUTF8.data.toList, Cbor.Value.bytes c.token.bytes,
+        Cbor.Value.bytes c.signer, Cbor.Value.bytes c.signature] ≤ Cbor.maxCborDepth := by
+      simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
+      have hPD : Cbor.depthItems (c.parents.map fun d => Cbor.Value.bytes d.bytes) ≤ 1 := hParentsDepth
+      omega
+    refine ⟨⟨eight, hOuterDepth⟩, digest, ⟨⟨ok.parentCount, by simp [Cbor.maxCborDepth]; omega⟩, ?_⟩,
+      ok.author, ok.time, ok.message, digest, ok.signer, ok.signature⟩
     rintro v ⟨p, member, rfl⟩
     simp only [Cbor.Value.wellFormed, decide_eq_true_eq, ok.parents p member]
     exact digest
@@ -317,7 +328,7 @@ theorem representable_of {c : Commit} (valid : layout.Valid c) : Representable c
       simp only [layout, fields, textValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
         List.cons_append, List.nil_append, List.length_map, Bool.and_true, Bool.and_eq_true,
         decide_eq_true_eq] at wellFormed
-      obtain ⟨_, _, ⟨count, _⟩, ⟨authorSmall, _⟩, timeSmall, ⟨messageSmall, _⟩, _, signerSmall,
+      obtain ⟨⟨_, _⟩, _, ⟨⟨count, _⟩, _⟩, ⟨authorSmall, _⟩, timeSmall, ⟨messageSmall, _⟩, _, signerSmall,
         signatureSmall⟩ := wellFormed
       exact ⟨treeWhole, fun p member => (readDigest_digestValue_iff p).mp (parentsWhole p member),
         hNodup, count, authorSmall, timeSmall, messageSmall, tokenWhole, signerSmall,
@@ -593,7 +604,10 @@ theorem preimage_injective {a b : Commit} (okA : Representable a) (okB : Represe
     have whole := (valid_of ok).1
     simp only [layout, unsigned, Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq,
       Cbor.wellFormedItems_iff, List.length_append, List.mem_append] at whole ⊢
-    exact ⟨by omega, fun v member => whole.2 v (Or.inl member)⟩
+    have hDepthLe : Cbor.depthItems (fields c) ≤ Cbor.depthItems (fields c ++ [Cbor.Value.bytes c.signature]) := by
+      refine (Cbor.depthItems_le_iff _ _).mpr fun v hv => ?_
+      exact (Cbor.depthItems_le_iff _ _).mp (Nat.le_refl _) v (List.mem_append_left _ hv)
+    exact ⟨⟨by omega, by omega⟩, fun v member => whole.2 v (Or.inl member)⟩
   have items : fields a = fields b := by
     have values := Cbor.encode_injective (covered a okA) (covered b okB) (Ident.preimage_injective same).2
     simpa [unsigned] using values
