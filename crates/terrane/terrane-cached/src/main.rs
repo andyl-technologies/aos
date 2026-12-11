@@ -1085,6 +1085,7 @@ mod tests {
             }],
             expiry: 2_000_000_000,
             holder: holder.verifying_key().to_bytes().to_vec(),
+            claims: Vec::new(),
         };
         let Ok(token) = issue_token_ed25519(&issuer, root) else {
             panic!("issue_token_ed25519 should succeed");

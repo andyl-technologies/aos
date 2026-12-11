@@ -23,6 +23,7 @@ PACKAGE = aos_rust_package(
 CONFORMANCE_DEPS = [
     "//crates/terrane/terrane-authz:terrane_authz",
     "//crates/terrane/terrane-cache-core:terrane_cache_core",
+    "//crates/terrane/terrane-catalog:terrane_catalog",
     "//crates/terrane/terrane-cbor:terrane_cbor",
     "//crates/terrane/terrane-checkout:terrane_checkout",
     "//crates/terrane/terrane-cli:terrane_cli",
@@ -46,6 +47,8 @@ CONFORMANCE_DEPS = [
     "//crates/terrane/terrane-trust:terrane_trust",
     "//crates/terrane/terrane-wire:terrane_wire",
 ] + aos_crates_deps([
+    "blake3",
+    "bytes",
     "serde",
     "serde_json",
     "thiserror",
@@ -83,6 +86,7 @@ rust_test(
         "pr8_vectors",
         "pr9_vectors",
         "pr10_vectors",
+        "catalog_vectors",
         "completeness_gate",
     ]
 ]

@@ -5,7 +5,7 @@
 //! [`crate::edge`]) and the write handlers `serve_pack_put` and `serve_ref_put`
 //! used by [`super::handle`] and [`super::handle_mut`].
 
-use terrane_authz::{AuthzRequest, Caveat, Token, Verb};
+use terrane_authz::{AuthzRequest, Token, Verb, join_components, split_components};
 use terrane_core::base::Digest;
 use terrane_core::refs::{
     RefName, RefOutcome, RefRecord, RefTarget, RefWrite, check as check_ref_write, epoch_of,
@@ -195,27 +195,30 @@ pub fn serve_read<R: GatewayReader>(
         Route::RefList(domain, prefix) => {
             let all_store = masked_store.to_domain_store(false);
             let scope = token.scope();
+            let byte_prefix = join_components(prefix);
             let rows = match observe(
                 |id| reader.children(id),
                 readable,
                 &all_store,
-                &Query::Refs {
+                &Query::CatalogPrefix {
                     domain: domain.clone(),
-                    prefix: prefix.clone(),
+                    ns: b"refs".to_vec(),
+                    prefix: byte_prefix,
                 },
             ) {
-                Answer::Names(all_rows) => all_rows
+                Answer::Entries(all_rows) => all_rows
                     .into_iter()
+                    .map(|(key, target)| (split_components(&key), target))
                     .filter(|(path, _)| {
-                        scope.permits(
-                            now,
-                            |d, p| masked_store.epoch_of_path(d, p),
-                            &AuthzRequest {
-                                domain: domain.clone(),
-                                ref_name: Some(path.clone()),
-                                verb: Verb::Read,
-                            },
-                        )
+                        path.starts_with(prefix.as_slice())
+                            && scope.permits(
+                                now,
+                                &AuthzRequest {
+                                    domain: domain.clone(),
+                                    ref_name: Some(path.clone()),
+                                    verb: Verb::Read,
+                                },
+                            )
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -375,16 +378,7 @@ fn condition_expected(
     }
 }
 
-fn token_fence(token: &Token, path: &[Vec<u8>]) -> Option<u64> {
-    for link in &token.links {
-        for caveat in &link.block.caveats {
-            if let Caveat::Epoch { name, value } = caveat
-                && name.as_slice() == path
-            {
-                return Some(*value);
-            }
-        }
-    }
+fn token_fence(_token: &Token, _path: &[Vec<u8>]) -> Option<u64> {
     None
 }
 
@@ -420,7 +414,7 @@ fn target_closed<R: GatewayReader>(
                     &live_store,
                     &Query::Publish {
                         domain: domain.clone(),
-                        commit: *id,
+                        target: *id,
                     },
                 ),
                 Answer::Accepted(true)
@@ -430,7 +424,6 @@ fn target_closed<R: GatewayReader>(
 }
 
 fn conflicted_response(
-    masked_store: &GatewayStore,
     now: u64,
     token: &Token,
     domain: &Domain,
@@ -439,7 +432,6 @@ fn conflicted_response(
 ) -> GatewayResponse {
     if token.scope().permits(
         now,
-        |d, p| masked_store.epoch_of_path(d, p),
         &AuthzRequest {
             domain: domain.clone(),
             ref_name: Some(ref_path(name)),
@@ -503,7 +495,7 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
 
     let Some(expected) = condition_expected(current, condition) else {
         return (
-            conflicted_response(masked_store, now, token, domain, name, current),
+            conflicted_response(now, token, domain, name, current),
             Vec::new(),
         );
     };
@@ -511,7 +503,6 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
     if epoch_of(current) < new_record.epoch
         && !token.scope().permits(
             now,
-            |d, p| masked_store.epoch_of_path(d, p),
             &AuthzRequest {
                 domain: domain.clone(),
                 ref_name: Some(path.clone()),
@@ -585,7 +576,7 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
             )
         }
         RefOutcome::Conflict => (
-            conflicted_response(masked_store, now, token, domain, name, current),
+            conflicted_response(now, token, domain, name, current),
             Vec::new(),
         ),
         RefOutcome::Fenced => (GatewayResponse::absent(), Vec::new()),

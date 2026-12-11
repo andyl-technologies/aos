@@ -18,7 +18,7 @@ use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::records::Tombstone;
 use terrane_pack::{PackIndex, ZstdCodec};
-use terrane_trust::domains::{DomainStore, Shelf as DomainShelf};
+use terrane_trust::domains::{CatalogRoot, DomainStore, Shelf as DomainShelf};
 
 pub use self::codec::{Effect, GatewayBody, GatewayResponse, StoreOperation};
 pub use self::serve::serve_read;
@@ -143,15 +143,23 @@ impl GatewayShelf {
             .filter(|(id, _)| !live_only || self.is_live(id))
             .map(|(id, idx)| (*id, idx.rows.iter().map(|row| row.id).collect()))
             .collect();
-        let refs = self
+        let manifests = self
             .refs
             .iter()
             .filter_map(|(name, rec)| match rec.target {
-                RefTarget::Commit(commit) => Some((ref_path(name), commit)),
+                RefTarget::Commit(commit) => Some(CatalogRoot {
+                    ns: b"refs".to_vec(),
+                    key: terrane_authz::join_components(&ref_path(name)),
+                    target: commit,
+                }),
                 RefTarget::Deleted => None,
             })
             .collect();
-        DomainShelf { packs, refs }
+        DomainShelf {
+            packs,
+            manifests,
+            wals: Vec::new(),
+        }
     }
 }
 
@@ -428,7 +436,6 @@ pub fn verify_credentials<R: GatewayReader>(
         &scheme,
         reader.issuers(),
         now,
-        |domain, path| masked_store.epoch_of_path(domain, path),
         token,
         &needed,
         &proof.signature,

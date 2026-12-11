@@ -11,7 +11,7 @@ use terrane_authz::{
 };
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_encode;
-use terrane_core::refs::{RefName, epoch_of};
+use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::ref_record::decode_ref_record;
@@ -31,12 +31,6 @@ use crate::sigv4::{SigV4Config, presign_get_url};
 /// Maximum number of ranges accepted in a single `POST /v1/<domain>/presign`
 /// request before returning `400 invalid`.
 pub const MAX_PRESIGN_RANGES: usize = 256;
-
-/// Maximum number of distinct [`Caveat::Epoch`] caveats permitted in a single
-/// token before failing closed with `404 absent`.
-///
-/// Caps per-request bucket GET amplification during epoch verification.
-pub const MAX_EPOCH_CAVEATS_PER_TOKEN: usize = 16;
 
 /// Strictly read-only async object-store port for the edge worker.
 ///
@@ -244,49 +238,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&GatewayResponse::absent(), cache_control);
         }
 
-        // Step 1: Collect and cap distinct `Caveat::Epoch` caveats, load only
-        // those epoch refs, and evaluate ALL epoch caveats BEFORE enforcing
-        // `MAX_PRESIGN_RANGES` or performing any step-2 bucket lookups.
-        let mut distinct_epoch_caveats: BTreeSet<(&[Vec<u8>], u64)> = BTreeSet::new();
-        let mut epoch_refs_to_load: BTreeSet<RefName> = BTreeSet::new();
-        for link in &token.links {
-            for caveat in &link.block.caveats {
-                if let Caveat::Epoch { name, value } = caveat {
-                    distinct_epoch_caveats.insert((name.as_slice(), *value));
-                    if distinct_epoch_caveats.len() > MAX_EPOCH_CAVEATS_PER_TOKEN {
-                        return render_response(&GatewayResponse::absent(), cache_control);
-                    }
-                    if let Ok(parsed) = RefName::parse_bytes(&join_slash(name)) {
-                        epoch_refs_to_load.insert(parsed);
-                    }
-                }
-            }
-        }
-
         let mut shelf = GatewayShelf::empty();
-        for ref_name in &epoch_refs_to_load {
-            let key = StoreKey::Ref {
-                domain: domain.clone(),
-                name: ref_name.clone(),
-            }
-            .render()?;
-            if let Some(raw) = self.bucket.get_object(&key).await? {
-                let Ok(record) = decode_ref_record(&raw) else {
-                    return render_response(&GatewayResponse::absent(), cache_control);
-                };
-                shelf.refs.push((ref_name.clone(), record));
-            }
-        }
-
-        for (name, expected_epoch) in distinct_epoch_caveats {
-            let actual_epoch = match RefName::parse_bytes(&join_slash(name)) {
-                Ok(parsed) => epoch_of(shelf.record(&parsed)),
-                Err(_) => 0,
-            };
-            if actual_epoch != expected_epoch {
-                return render_response(&GatewayResponse::absent(), cache_control);
-            }
-        }
 
         // Decode `/presign` once and reject malformed or oversized batches
         // before listing any bucket prefixes.
@@ -318,7 +270,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         self.load_route_objects(
             domain,
             &route,
-            &epoch_refs_to_load,
+            &BTreeSet::new(),
             presign_ranges.as_deref(),
             &mut shelf,
         )
@@ -552,7 +504,7 @@ fn preverify_credentials(
     let static_caveats_ok = scope.caveats.iter().all(|caveat| match caveat {
         Caveat::Before(time) => now < *time,
         Caveat::Ref(pattern) => ref_covered(pattern, needed.ref_name.as_deref()),
-        Caveat::Epoch { .. } => true,
+        Caveat::Provenance(_) => true,
     });
     if !static_caveats_ok {
         return false;
@@ -744,6 +696,7 @@ mod tests {
             ],
             expiry: 2_000_000_000,
             holder: holder.verifying_key().to_bytes().to_vec(),
+            claims: Vec::new(),
         };
         let Ok(token) = issue_token_ed25519(&issuer, root) else {
             panic!("issue token");
@@ -1035,6 +988,7 @@ mod tests {
             ],
             expiry: 2_000_000_000,
             holder: holder.verifying_key().to_bytes().to_vec(),
+            claims: Vec::new(),
         };
         let Ok(valid_token) = issue_token_ed25519(&issuer, root.clone()) else {
             panic!("valid token");
@@ -1201,6 +1155,7 @@ mod tests {
                 }],
                 expiry: 2_000_000_000,
                 holder: holder.verifying_key().to_bytes().to_vec(),
+                claims: Vec::new(),
             },
         ) else {
             panic!("token");
@@ -1424,6 +1379,7 @@ mod tests {
                 ],
                 expiry: 2_000_000_000,
                 holder: alpha_holder.verifying_key().to_bytes().to_vec(),
+                claims: Vec::new(),
             },
         ) else {
             panic!("issue alpha token");
@@ -2010,315 +1966,6 @@ mod tests {
     }
 
     #[test]
-    fn epoch_revoked_token_returns_404_before_presign_cap_and_step2_bucket_io() {
-        use terrane_authz::{Block, attenuate_token_ed25519};
-
-        let issuer = SigningKey::from_bytes(&[0x41; 32]);
-        let root_holder = SigningKey::from_bytes(&[0x42; 32]);
-        let sub_holder = SigningKey::from_bytes(&[0x43; 32]);
-        let private_domain = Domain::Private(b"revoked-team".to_vec());
-        let Some(all_pat) = Pattern::parse_utf8("**") else {
-            panic!("pattern");
-        };
-
-        let Ok(root_token) = issue_token_ed25519(
-            &issuer,
-            RootBlock {
-                subject: b"root".to_vec(),
-                grants: vec![Grant {
-                    domain: private_domain.clone(),
-                    pattern: all_pat.clone(),
-                    verbs: vec![Verb::Read],
-                }],
-                expiry: 2_000_000_000,
-                holder: root_holder.verifying_key().to_bytes().to_vec(),
-            },
-        ) else {
-            panic!("issue root token");
-        };
-
-        // Token requires `heads/fence` to be at epoch 1, while bucket holds epoch 2.
-        let Ok(revoked_token) = attenuate_token_ed25519(
-            &root_token,
-            &root_holder,
-            Block {
-                grants: vec![Grant {
-                    domain: private_domain.clone(),
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read],
-                }],
-                caveats: vec![Caveat::Epoch {
-                    name: vec![b"heads".to_vec(), b"fence".to_vec()],
-                    value: 1,
-                }],
-                holder: sub_holder.verifying_key().to_bytes().to_vec(),
-            },
-        ) else {
-            panic!("attenuate revoked token");
-        };
-
-        let mut bucket = R2MockBucket::default();
-        let Ok(fence_name) = RefName::parse("heads/fence") else {
-            panic!("fence ref name");
-        };
-        let fence_record = RefRecord {
-            target: RefTarget::Commit(Digest::new([0x11; 32])),
-            seq: 5,
-            epoch: 2,
-            retired: Vec::new(),
-        };
-        let Ok(fence_key) = (StoreKey::Ref {
-            domain: private_domain.clone(),
-            name: fence_name,
-        })
-        .render() else {
-            panic!("fence key");
-        };
-        let Ok(fence_bytes) = encode_ref_record(&fence_record) else {
-            panic!("encode fence");
-        };
-        bucket.objects.insert(fence_key.clone(), fence_bytes);
-        let (pack_id, _, _) =
-            insert_domain_pack(&mut bucket, &private_domain, b"secret-pack", [0x55; 16]);
-        let _ = insert_domain_ref(&mut bucket, &private_domain, "heads/other", 0x22, 1);
-
-        let runtime = EdgeRuntime::new(
-            EdgeRuntimeConfig::new(
-                "https://home.example".to_owned(),
-                vec![issuer.verifying_key().to_bytes().to_vec()],
-                SigV4Config {
-                    endpoint: "https://acct.r2.cloudflarestorage.com".to_owned(),
-                    bucket: "terrane-bucket".to_owned(),
-                    region: "auto".to_owned(),
-                    access_key_id: "AKID".to_owned(),
-                    secret_access_key: "SECRET".to_owned(),
-                    session_token: None,
-                    path_style: true,
-                },
-            ),
-            bucket,
-        );
-        let now = 1_700_000_000;
-
-        // 1. Oversized `/presign` (> MAX_PRESIGN_RANGES) with epoch-revoked token MUST
-        //    return 404 Absent (NOT 400 Invalid), carry private Cache-Control, and do
-        //    only the single epoch-ref GET with ZERO list_prefix / step-2 calls.
-        let oversized_ranges: Vec<PresignRange> = (0..=MAX_PRESIGN_RANGES)
-            .map(|i| PresignRange::for_digest(Digest::new([i as u8; 32]), 0, 8))
-            .collect();
-        let Ok(oversized_body) = encode_presign_request(&oversized_ranges) else {
-            panic!("encode oversized presign");
-        };
-        let presign_req = make_signed_request(
-            &revoked_token,
-            &sub_holder,
-            b"POST",
-            b"/v1/private/revoked-team/presign",
-            &oversized_body,
-            &AuthzRequest {
-                domain: private_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        runtime.bucket.clear_logs();
-        let Ok(res) = block_on_ready(runtime.handle(now, &presign_req)) else {
-            panic!("oversized revoked presign");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(res.outcome, Outcome::Absent);
-        assert_eq!(
-            res.headers.get("Cache-Control").map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-        assert_eq!(
-            runtime.bucket.get_log.borrow().as_slice(),
-            std::slice::from_ref(&fence_key)
-        );
-        assert!(runtime.bucket.list_log.borrow().is_empty());
-
-        // 2. Pack GET with epoch-revoked token does ZERO list_prefix calls.
-        let pack_target = format!("/v1/private/revoked-team/packs/{}", format_digest(&pack_id));
-        let pack_req = make_signed_request(
-            &revoked_token,
-            &sub_holder,
-            b"GET",
-            pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: private_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        runtime.bucket.clear_logs();
-        let Ok(res) = block_on_ready(runtime.handle(now, &pack_req)) else {
-            panic!("pack revoked");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(
-            runtime.bucket.get_log.borrow().as_slice(),
-            std::slice::from_ref(&fence_key)
-        );
-        assert!(runtime.bucket.list_log.borrow().is_empty());
-
-        // 3. Ref GET for a different ref does NOT fetch the target ref once epoch fails.
-        let other_ref_req = make_signed_request(
-            &revoked_token,
-            &sub_holder,
-            b"GET",
-            b"/v1/private/revoked-team/refs/heads/other",
-            b"",
-            &AuthzRequest {
-                domain: private_domain,
-                ref_name: Some(vec![b"heads".to_vec(), b"other".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        runtime.bucket.clear_logs();
-        let Ok(res) = block_on_ready(runtime.handle(now, &other_ref_req)) else {
-            panic!("other ref revoked");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(runtime.bucket.get_log.borrow().as_slice(), &[fence_key]);
-        assert!(runtime.bucket.list_log.borrow().is_empty());
-    }
-
-    #[test]
-    fn excessive_epoch_caveats_rejected_without_bucket_io() {
-        use terrane_authz::{Block, attenuate_token_ed25519};
-
-        let issuer = SigningKey::from_bytes(&[0x51; 32]);
-        let root_holder = SigningKey::from_bytes(&[0x52; 32]);
-        let sub_holder = SigningKey::from_bytes(&[0x53; 32]);
-        let Some(all_pat) = Pattern::parse_utf8("**") else {
-            panic!("pattern");
-        };
-
-        let Ok(root_token) = issue_token_ed25519(
-            &issuer,
-            RootBlock {
-                subject: b"root".to_vec(),
-                grants: vec![Grant {
-                    domain: Domain::Public,
-                    pattern: all_pat.clone(),
-                    verbs: vec![Verb::Read],
-                }],
-                expiry: 2_000_000_000,
-                holder: root_holder.verifying_key().to_bytes().to_vec(),
-            },
-        ) else {
-            panic!("root token");
-        };
-
-        let too_many_caveats: Vec<Caveat> = (0..=MAX_EPOCH_CAVEATS_PER_TOKEN)
-            .map(|i| Caveat::Epoch {
-                name: vec![b"heads".to_vec(), format!("r{i}").into_bytes()],
-                value: 0,
-            })
-            .collect();
-        let Ok(over_cap_token) = attenuate_token_ed25519(
-            &root_token,
-            &root_holder,
-            Block {
-                grants: vec![Grant {
-                    domain: Domain::Public,
-                    pattern: all_pat.clone(),
-                    verbs: vec![Verb::Read],
-                }],
-                caveats: too_many_caveats,
-                holder: sub_holder.verifying_key().to_bytes().to_vec(),
-            },
-        ) else {
-            panic!("over cap token");
-        };
-
-        let at_cap_caveats: Vec<Caveat> = (0..MAX_EPOCH_CAVEATS_PER_TOKEN)
-            .map(|i| Caveat::Epoch {
-                name: vec![b"heads".to_vec(), format!("r{i}").into_bytes()],
-                value: 0,
-            })
-            .collect();
-        let Ok(at_cap_token) = attenuate_token_ed25519(
-            &root_token,
-            &root_holder,
-            Block {
-                grants: vec![Grant {
-                    domain: Domain::Public,
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read],
-                }],
-                caveats: at_cap_caveats,
-                holder: sub_holder.verifying_key().to_bytes().to_vec(),
-            },
-        ) else {
-            panic!("at cap token");
-        };
-
-        let mut bucket = R2MockBucket::default();
-        let main_bytes = insert_domain_ref(&mut bucket, &Domain::Public, "heads/main", 0xAA, 1);
-
-        let runtime = EdgeRuntime::new(
-            EdgeRuntimeConfig::new(
-                "https://home.example".to_owned(),
-                vec![issuer.verifying_key().to_bytes().to_vec()],
-                SigV4Config {
-                    endpoint: "https://acct.r2.cloudflarestorage.com".to_owned(),
-                    bucket: "terrane-bucket".to_owned(),
-                    region: "auto".to_owned(),
-                    access_key_id: "AKID".to_owned(),
-                    secret_access_key: "SECRET".to_owned(),
-                    session_token: None,
-                    path_style: true,
-                },
-            ),
-            bucket,
-        );
-        let now = 1_700_000_000;
-        let authz = AuthzRequest {
-            domain: Domain::Public,
-            ref_name: Some(vec![b"heads".to_vec(), b"main".to_vec()]),
-            verb: Verb::Read,
-        };
-
-        // 17 distinct epoch caveats -> 404 Absent with ZERO bucket I/O.
-        let req = make_signed_request(
-            &over_cap_token,
-            &sub_holder,
-            b"GET",
-            b"/v1/public/refs/heads/main",
-            b"",
-            &authz,
-            now,
-        );
-        runtime.bucket.clear_logs();
-        let Ok(res) = block_on_ready(runtime.handle(now, &req)) else {
-            panic!("over cap handle");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(runtime.bucket.io_count(), 0);
-
-        // 16 distinct matching epoch caveats -> 200 OK.
-        let ok_req = make_signed_request(
-            &at_cap_token,
-            &sub_holder,
-            b"GET",
-            b"/v1/public/refs/heads/main",
-            b"",
-            &authz,
-            now,
-        );
-        let Ok(ok_res) = block_on_ready(runtime.handle(now, &ok_req)) else {
-            panic!("at cap handle");
-        };
-        assert_eq!(ok_res.status, 200);
-        assert_eq!(ok_res.body, main_bytes);
-    }
-
-    #[test]
     fn custom_presign_lifetime_and_bare_trailing_question_mark_target() {
         let issuer = SigningKey::from_bytes(&[0x61; 32]);
         let holder = SigningKey::from_bytes(&[0x62; 32]);
@@ -2336,6 +1983,7 @@ mod tests {
                 }],
                 expiry: u64::MAX,
                 holder: holder.verifying_key().to_bytes().to_vec(),
+                claims: Vec::new(),
             },
         ) else {
             panic!("token");

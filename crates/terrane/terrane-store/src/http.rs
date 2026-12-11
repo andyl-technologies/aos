@@ -349,6 +349,7 @@ impl HttpGatewayClient {
             body_hash: sha256_hash(body).to_vec(),
             timestamp,
             nonce,
+            selector_hash: Vec::new(),
         };
         let proof = sign_proof_ed25519(&self.token, &self.holder_key, &authz_req, &envelope)?;
         let auth_hdr =
@@ -1396,6 +1397,7 @@ mod tests {
             }],
             expiry: 1_800_000_000,
             holder: holder.verifying_key().to_bytes().to_vec(),
+            claims: Vec::new(),
         };
         let Ok(token) = issue_token_ed25519(&issuer, root) else {
             panic!("issue token");
@@ -1461,7 +1463,6 @@ mod tests {
             &scheme,
             &issuers,
             p2.timestamp,
-            |_, _| 0,
             &gw.token,
             &authz_req,
             &p2.signature,

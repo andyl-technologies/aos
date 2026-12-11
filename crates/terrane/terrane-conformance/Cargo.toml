@@ -7,10 +7,13 @@ publish = false
 description = "Terrane formal specification vector loader, JSON translators, and conformance suites"
 
 [dependencies]
+blake3.workspace = true
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 terrane-authz.workspace = true
 terrane-cache-core.workspace = true
+terrane-catalog.workspace = true
 terrane-cbor.workspace = true
 terrane-checkout.workspace = true
 terrane-cli.workspace = true

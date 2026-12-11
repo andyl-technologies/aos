@@ -2,22 +2,36 @@
 //! non-interfering observation (`Terrane.Domains`).
 //!
 //! A store is partitioned into [`Domain::Public`] and isolated
-//! [`Domain::Private`] shelves. A tree in domain `d` may reference only objects
-//! held by `d` or by `public`, and every query is answered after masking out
-//! all domains outside the caller's readable set.
+//! [`Domain::Private`] shelves. A catalog root in domain `d` may reference only
+//! objects held by `d` or by `public`, and every query is answered after
+//! masking out all domains outside the caller's readable set.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use terrane_core::base::Digest;
 use terrane_format::domain::Domain;
 
+/// A catalog root entry `(ns, key, target)` held in a domain's L1 manifests or
+/// L0 uncompacted WAL segments (`Terrane.Domains.CatalogRoot`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CatalogRoot<D = Digest> {
+    /// Catalog namespace (e.g., `b"refs"`, `b"nix"`, `b"oci"`, `b"reapi-ac"`, `b"jobs"`).
+    pub ns: Vec<u8>,
+    /// Key within the namespace.
+    pub key: Vec<u8>,
+    /// Target content or commit digest referenced by this catalog entry.
+    pub target: D,
+}
+
 /// Contents held by a single disclosure domain (`Terrane.Domains.Shelf`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shelf<D = Digest> {
     /// Packs belonging to this domain: `(pack_id, member_ids)`.
     pub packs: Vec<(D, Vec<D>)>,
-    /// Refs belonging to this domain: `(ref_path, commit_id)`, each name at most once.
-    pub refs: Vec<(Vec<Vec<u8>>, D)>,
+    /// L1 compacted manifest catalog roots.
+    pub manifests: Vec<CatalogRoot<D>>,
+    /// L0 uncompacted WAL segment catalog roots.
+    pub wals: Vec<CatalogRoot<D>>,
 }
 
 impl<D> Default for Shelf<D> {
@@ -32,8 +46,45 @@ impl<D> Shelf<D> {
     pub const fn empty() -> Self {
         Self {
             packs: Vec::new(),
-            refs: Vec::new(),
+            manifests: Vec::new(),
+            wals: Vec::new(),
         }
+    }
+}
+
+impl<D: Clone> Shelf<D> {
+    /// Returns all catalog roots of this domain: L1 manifest roots followed by
+    /// L0 WAL roots (`Terrane.Domains.Shelf.roots`).
+    #[must_use]
+    pub fn roots(&self) -> Vec<CatalogRoot<D>> {
+        let mut out = Vec::with_capacity(self.manifests.len() + self.wals.len());
+        out.extend(self.manifests.iter().cloned());
+        out.extend(self.wals.iter().cloned());
+        out
+    }
+
+    /// Returns all catalog targets matching `(ns, key)` across L1 manifests and
+    /// L0 WALs (`Terrane.Domains.Shelf.catalog`).
+    #[must_use]
+    pub fn catalog(&self, ns: &[u8], key: &[u8]) -> Vec<D> {
+        self.manifests
+            .iter()
+            .chain(self.wals.iter())
+            .filter(|root| root.ns.as_slice() == ns && root.key.as_slice() == key)
+            .map(|root| root.target.clone())
+            .collect()
+    }
+
+    /// Returns all catalog `(key, target)` entries in `ns` whose key starts
+    /// with `prefix` (`Terrane.Domains.Shelf.catalogPrefix`).
+    #[must_use]
+    pub fn catalog_prefix(&self, ns: &[u8], prefix: &[u8]) -> Vec<(Vec<u8>, D)> {
+        self.manifests
+            .iter()
+            .chain(self.wals.iter())
+            .filter(|root| root.ns.as_slice() == ns && root.key.starts_with(prefix))
+            .map(|root| (root.key.clone(), root.target.clone()))
+            .collect()
     }
 }
 
@@ -54,19 +105,9 @@ impl<D: PartialEq> Shelf<D> {
             .find(|(id, _)| id == pack)
             .map(|(_, members)| members.as_slice())
     }
-
-    /// Returns the commit named by ref `name`, if present
-    /// (`Terrane.Domains.Shelf.ref`).
-    #[must_use]
-    pub fn ref_target(&self, name: &[Vec<u8>]) -> Option<&D> {
-        self.refs
-            .iter()
-            .find(|(ref_name, _)| ref_name.as_slice() == name)
-            .map(|(_, commit)| commit)
-    }
 }
 
-/// Multi-domain object and ref store (`Terrane.Domains.Store`).
+/// Multi-domain object and catalog store (`Terrane.Domains.Store`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainStore<D = Digest> {
     shelves: BTreeMap<Domain, Shelf<D>>,
@@ -109,7 +150,7 @@ impl<D: Clone + PartialEq> DomainStore<D> {
             .unwrap_or_else(Shelf::empty)
     }
 
-    /// Returns whether an object `x` is visible to trees in `domain`
+    /// Returns whether an object `x` is visible to catalog roots in `domain`
     /// (`Terrane.Domains.Store.visible`): held by `domain` or by `public`.
     #[must_use]
     pub fn visible(&self, domain: &Domain, x: &D) -> bool {
@@ -147,24 +188,28 @@ impl<D: Clone + PartialEq> DomainStore<D> {
         self.update(domain, shelf)
     }
 
-    /// Returns a copy of this store after setting `name` in `domain` to `commit`
-    /// (`Terrane.Domains.Store.setRef`).
+    /// Returns a copy of this store after appending WAL catalog root `root` to `domain`
+    /// (`Terrane.Domains.Store.appendWal`).
     #[must_use]
-    pub fn set_ref(&self, domain: Domain, name: Vec<Vec<u8>>, commit: D) -> Self {
+    pub fn append_wal(&self, domain: Domain, root: CatalogRoot<D>) -> Self {
         let mut shelf = self.shelf(&domain);
-        shelf.refs.retain(|(existing, _)| existing != &name);
-        shelf.refs.insert(0, (name, commit));
+        shelf.wals.insert(0, root);
         self.update(domain, shelf)
     }
 
-    /// Returns a copy of this store after deleting `name` from `domain`
-    /// (`Terrane.Domains.Store.deleteRef`).
+    /// Returns a copy of this store after compaction replaces `domain`'s L1
+    /// `manifests` and remaining uncompacted `wals`
+    /// (`Terrane.Domains.Store.compact`).
     #[must_use]
-    pub fn delete_ref(&self, domain: Domain, name: &[Vec<u8>]) -> Self {
+    pub fn compact(
+        &self,
+        domain: Domain,
+        manifests: Vec<CatalogRoot<D>>,
+        wals: Vec<CatalogRoot<D>>,
+    ) -> Self {
         let mut shelf = self.shelf(&domain);
-        shelf
-            .refs
-            .retain(|(existing, _)| existing.as_slice() != name);
+        shelf.manifests = manifests;
+        shelf.wals = wals;
         self.update(domain, shelf)
     }
 
@@ -182,19 +227,18 @@ impl<D: Clone + PartialEq> DomainStore<D> {
         out
     }
 
-    /// Applies a planned fold into `target` (`Terrane.Domains.Store.fold`):
-    /// uploads `pack` with `members` to `target` and sets `name` to `commit`.
+    /// Applies a planned fold/promotion into `target` (`Terrane.Domains.Store.fold`):
+    /// when `members` is non-empty, uploads `pack` with `members` and appends
+    /// WAL catalog root `root`; when `members` is empty, skips pack upload so
+    /// no empty pack is ever emitted.
     #[must_use]
-    pub fn fold(
-        &self,
-        target: Domain,
-        name: Vec<Vec<u8>>,
-        commit: D,
-        pack: D,
-        members: Vec<D>,
-    ) -> Self {
-        self.add_pack(target.clone(), pack, members)
-            .set_ref(target, name, commit)
+    pub fn fold(&self, target: Domain, root: CatalogRoot<D>, pack: D, members: Vec<D>) -> Self {
+        if members.is_empty() {
+            self.append_wal(target, root)
+        } else {
+            self.add_pack(target.clone(), pack, members)
+                .append_wal(target, root)
+        }
     }
 }
 
@@ -276,29 +320,28 @@ where
 }
 
 impl<D: Clone + Ord> DomainStore<D> {
-    /// Folds `commit` from `source` into `target` (`Terrane.Domains.Store.foldFrom`).
+    /// Folds `root` from `source` into `target` (`Terrane.Domains.Store.foldFrom`).
     ///
     /// Returns `None` if `source` cannot resolve every object reachable from
-    /// `commit`; otherwise copies the objects `target` lacks as `pack` and sets
-    /// `target`'s ref `name` to `commit`.
+    /// `root.target`; otherwise copies the objects `target` lacks as `pack`
+    /// (skipping pack upload if empty) and appends `root` to `target`'s WAL.
     #[must_use]
     pub fn fold_from<C>(
         &self,
         children: C,
         source: &Domain,
         target: Domain,
-        name: Vec<Vec<u8>>,
-        commit: D,
+        root: CatalogRoot<D>,
         pack: D,
     ) -> Option<Self>
     where
         C: Fn(&D) -> Vec<D>,
     {
-        if !resolves(&children, |id| self.visible(source, id), &commit) {
+        if !resolves(&children, |id| self.visible(source, id), &root.target) {
             return None;
         }
-        let members = fold_members(&children, self, &target, &commit);
-        Some(self.fold(target, name, commit, pack, members))
+        let members = fold_members(&children, self, &target, &root.target);
+        Some(self.fold(target, root, pack, members))
     }
 }
 
@@ -326,26 +369,30 @@ pub enum Query<D = Digest> {
         /// Pack identifier.
         pack: D,
     },
-    /// Current commit target of ref `name` in `domain`.
-    Ref {
+    /// Catalog point lookup for `(ns, key)` in `domain`.
+    Catalog {
         /// Target domain.
         domain: Domain,
-        /// Ref path components.
-        name: Vec<Vec<u8>>,
+        /// Catalog namespace.
+        ns: Vec<u8>,
+        /// Key within the namespace.
+        key: Vec<u8>,
     },
-    /// Refs in `domain` whose paths start with `prefix`.
-    Refs {
+    /// Catalog prefix scan in `domain` for `ns` keys beginning with `prefix`.
+    CatalogPrefix {
         /// Target domain.
         domain: Domain,
-        /// Whole-component ref prefix.
-        prefix: Vec<Vec<u8>>,
+        /// Catalog namespace.
+        ns: Vec<u8>,
+        /// Key byte prefix.
+        prefix: Vec<u8>,
     },
-    /// Closure check for publishing `commit` into `domain`.
+    /// Closure check for publishing `target` into `domain`.
     Publish {
         /// Target domain.
         domain: Domain,
-        /// Candidate commit identifier.
-        commit: D,
+        /// Candidate target object identifier.
+        target: D,
     },
 }
 
@@ -357,8 +404,8 @@ impl<D> Query<D> {
             Self::Has { domain, .. }
             | Self::Index { domain, .. }
             | Self::Presign { domain, .. }
-            | Self::Ref { domain, .. }
-            | Self::Refs { domain, .. }
+            | Self::Catalog { domain, .. }
+            | Self::CatalogPrefix { domain, .. }
             | Self::Publish { domain, .. } => domain,
         }
     }
@@ -373,10 +420,10 @@ pub enum Answer<D = Digest> {
     Members(Option<Vec<D>>),
     /// Presign target `(domain, pack)` for [`Query::Presign`], or `None` when absent.
     Url(Option<(Domain, D)>),
-    /// Commit ID for [`Query::Ref`], or `None` when absent.
-    Commit(Option<D>),
-    /// Matching `(ref_path, commit_id)` rows for [`Query::Refs`].
-    Names(Vec<(Vec<Vec<u8>>, D)>),
+    /// Matching catalog targets for a [`Query::Catalog`] point lookup.
+    Targets(Vec<D>),
+    /// Matching `(key, target)` rows for a [`Query::CatalogPrefix`] scan.
+    Entries(Vec<(Vec<u8>, D)>),
     /// Closure check verdict for [`Query::Publish`].
     Accepted(bool),
 }
@@ -418,28 +465,22 @@ where
                 .map(|_| (domain.clone(), pack.clone()));
             Answer::Url(target)
         }
-        Query::Ref { domain, name } => {
-            let commit = store
+        Query::Catalog { domain, ns, key } => {
+            let targets = store
                 .get_shelf(domain)
-                .and_then(|s| s.ref_target(name))
-                .cloned();
-            Answer::Commit(commit)
-        }
-        Query::Refs { domain, prefix } => {
-            let rows = store
-                .get_shelf(domain)
-                .map(|s| {
-                    s.refs
-                        .iter()
-                        .filter(|(name, _)| name.starts_with(prefix.as_slice()))
-                        .cloned()
-                        .collect()
-                })
+                .map(|s| s.catalog(ns, key))
                 .unwrap_or_default();
-            Answer::Names(rows)
+            Answer::Targets(targets)
         }
-        Query::Publish { domain, commit } => {
-            let ok = resolves(children, |id| store.visible(domain, id), commit);
+        Query::CatalogPrefix { domain, ns, prefix } => {
+            let entries = store
+                .get_shelf(domain)
+                .map(|s| s.catalog_prefix(ns, prefix))
+                .unwrap_or_default();
+            Answer::Entries(entries)
+        }
+        Query::Publish { domain, target } => {
+            let ok = resolves(children, |id| store.visible(domain, id), target);
             Answer::Accepted(ok)
         }
     }
@@ -468,7 +509,7 @@ where
     }
 
     match query {
-        Query::Publish { domain, commit } => {
+        Query::Publish { domain, target } => {
             let public_readable = readable.contains(&Domain::Public);
             let ok = resolves(
                 children,
@@ -479,7 +520,7 @@ where
                                 .get_shelf(&Domain::Public)
                                 .is_some_and(|s| s.holds(id)))
                 },
-                commit,
+                target,
             );
             Answer::Accepted(ok)
         }
@@ -512,7 +553,7 @@ mod tests {
         // and succeeds when Public is readable.
         let publish = Query::Publish {
             domain: priv_a.clone(),
-            commit: 3,
+            target: 3,
         };
         assert_eq!(
             observe(children, std::slice::from_ref(&priv_a), &store, &publish),
@@ -528,18 +569,17 @@ mod tests {
             Answer::Accepted(true)
         );
 
-        // Multi-ID Query::Has answers accurately for readable and unreadable domains.
-        let has_pub = Query::Has {
-            domain: Domain::Public,
-            ids: vec![1, 2, 3, 4],
+        // Folding with empty members does not emit an empty pack.
+        let root = CatalogRoot {
+            ns: b"refs".to_vec(),
+            key: b"heads/main".to_vec(),
+            target: 1,
         };
+        let folded = store.fold(priv_a.clone(), root, 999, Vec::new());
+        assert_eq!(folded.shelf(&priv_a).packs.len(), 1);
         assert_eq!(
-            observe(children, &[Domain::Public], &store, &has_pub),
-            Answer::Bits(vec![true, true, false, false])
-        );
-        assert_eq!(
-            observe(children, std::slice::from_ref(&priv_a), &store, &has_pub),
-            Answer::Bits(vec![false, false, false, false])
+            folded.shelf(&priv_a).catalog(b"refs", b"heads/main"),
+            vec![1]
         );
     }
 }

@@ -136,7 +136,7 @@ where
         return Err(AuthCheckError::Forbidden);
     }
 
-    if !token.scope().permits(auth.now, &auth.epochs, &authz_req) {
+    if !token.scope().permits(auth.now, &authz_req) {
         return Err(AuthCheckError::Forbidden);
     }
 
@@ -144,7 +144,6 @@ where
         &scheme,
         auth.issuers,
         auth.now,
-        &auth.epochs,
         &token,
         &authz_req,
         &proof.signature,

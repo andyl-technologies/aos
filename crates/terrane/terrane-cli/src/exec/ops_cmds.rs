@@ -32,13 +32,8 @@ use super::store::{
     AuthCreds, DynObjectStore, StoreHandle, build_signed_commit, load_commit_obj,
     load_tree_for_commit, next_ref_record, resolve_rev_commit,
 };
-use super::{
-    CliError, DEFAULT_RETAIN_AGE, render_path_bytes, require_store_raw, selected_domain,
-    selected_ref,
-};
-use crate::parser::{
-    Failure, Invocation, parse_epoch, parse_grant, parse_number, parse_ref, parse_rev,
-};
+use super::{CliError, DEFAULT_RETAIN_AGE, require_store_raw, selected_domain, selected_ref};
+use crate::parser::{Failure, Invocation, parse_grant, parse_number, parse_ref, parse_rev};
 use crate::token_bundle::{TokenBundle, read_token_bundle, write_token_bundle};
 
 fn commit_descends_in_map(
@@ -315,6 +310,7 @@ pub(super) fn cmd_token_issue(inv: &Invocation) -> Result<String, CliError> {
         grants,
         expiry: expires,
         holder: holder_input.public_bytes(),
+        claims: Vec::new(),
     };
     let token = issue_token_ed25519(&issuer_key, root)
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
@@ -389,12 +385,11 @@ pub(super) fn cmd_token_attenuate(inv: &Invocation) -> Result<String, CliError> 
     {
         caveats.push(Caveat::Ref(pattern));
     }
-    if let Some(epoch_str) = inv.flag_value("epoch")
-        && let Some((ref_name, epoch)) = parse_epoch(epoch_str)
-    {
-        let mut name = vec![ref_name.space().as_str().as_bytes().to_vec()];
-        name.extend(ref_name.path().iter().map(|c| c.as_bytes().to_vec()));
-        caveats.push(Caveat::Epoch { name, value: epoch });
+    if inv.flag_value("epoch").is_some() {
+        return Err(CliError::new(
+            Failure::Usage,
+            "epoch caveats are retired; revoke tokens via provenance recalls instead",
+        ));
     }
 
     let block = Block {
@@ -454,10 +449,12 @@ fn render_caveat_json(c: &Caveat) -> Value {
             "kind": "within",
             "pattern": String::from_utf8_lossy(&pat.render()),
         }),
-        Caveat::Epoch { name, value } => json!({
-            "kind": "epoch",
-            "ref": render_path_bytes(name),
-            "value": value,
+        Caveat::Provenance(labels) => json!({
+            "kind": "provenance",
+            "labels": labels
+                .iter()
+                .map(|(k, v)| json!([String::from_utf8_lossy(k), String::from_utf8_lossy(v)]))
+                .collect::<Vec<_>>(),
         }),
     }
 }
