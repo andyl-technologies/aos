@@ -73,6 +73,8 @@ Foundations:
 - [Scenario model](scenario-model.md): the immutable scenario definition.
 - [Execution graph](execution-graph.md): the content-addressed checkpoint DAG.
 - [Scheduling](scheduling.md): the single authoritative scheduler.
+- [Formal model](formal-model.md): the Lean 4 specification, axiom audit,
+  program boundaries, conformance vectors, and `crucible.formal-oracle.v1`.
 
 QEMU integration and transport:
 

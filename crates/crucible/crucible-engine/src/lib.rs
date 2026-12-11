@@ -13,6 +13,8 @@
 //! of `MaterializedState`, [`device_subnode`] holds the L1 I/O devices as
 //! scheduling sub-nodes that drive the scheduler horizon and RESOLVE delivery,
 //! [`example_corpus`] owns the built-in worked-example scenario corpus,
+//! [`formal_trace`] owns pure formal-trace channels, capability negotiation,
+//! and zero-perturbation observer sinks,
 //! [`node_time`] owns backend-counter to scheduler-time rebasing,
 //! [`backend`] owns the VM backend boundary, [`event_catalog`] owns the versioned
 //! event-kind catalog, [`scheduler`] owns the quantum-loop boundary, [`trigger`]
@@ -33,6 +35,7 @@ pub mod device_subnode;
 pub mod event_catalog;
 pub mod exact_checkpoint;
 pub mod example_corpus;
+pub mod formal_trace;
 mod local_backend;
 pub mod model;
 pub mod node_contract;
@@ -95,6 +98,13 @@ pub use example_corpus::{
     run_fault_campaign_example_default, verify_crash_restart_default_runs,
     verify_example_scenario_runs, verify_happy_path_default_runs,
     verify_partition_recovery_default_runs,
+};
+pub use formal_trace::{
+    ChannelRequirement, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES, DEFAULT_NET_PAYLOAD_PREFIX_BYTES,
+    FORMAL_ORACLE_SCHEMA_VERSION, FULL_DEBUG_PAYLOAD_PREFIX_BYTES, FormalEventSink,
+    FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink, OracleEncoding,
+    OracleHelloCapabilities, ParseTraceNameError, TraceChannel, TraceChannelMask, TraceConfig,
+    TraceProfile, VecFormalEventSink,
 };
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;

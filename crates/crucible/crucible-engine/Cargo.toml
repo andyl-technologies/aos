@@ -65,3 +65,7 @@ required-features = ["test-double"]
 [[test]]
 name = "gate_signal_fault_system"
 path = "tests/gate_signal_fault_system.rs"
+
+[[test]]
+name = "formal_conformance_vectors"
+path = "tests/formal_conformance_vectors.rs"
