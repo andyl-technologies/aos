@@ -544,6 +544,10 @@ private theorem mem_sortLabels {l : Label} {ls : List Label} :
   | nil => simp [sortLabels]
   | cons hd tl ih => simp [sortLabels, mem_mergeLabels, ih]
 
+/-- `sortLabels` is idempotent on any label list. -/
+theorem sortLabels_idem (ls : List Label) : sortLabels (sortLabels ls) = sortLabels ls :=
+  labels_pairwise_ext (sortLabels_pairwise _) (sortLabels_pairwise _) (fun _ => mem_sortLabels)
+
 /-- Inserts one record into a canonical multimap (canonicalizing its labels and
 merging duplicate `RecordKey`s via `mergeValue`). -/
 def insert (r : Record) : Multimap → Multimap

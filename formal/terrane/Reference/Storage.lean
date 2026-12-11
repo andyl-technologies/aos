@@ -263,6 +263,7 @@ def parseWal (j : Json) : Except String (StoredWal String String) := do
     writerStartedAt := (optional Nat j "writerStartedAt").getD 0
     createdAt := (optional Nat j "createdAt").getD 0
     quarantinedAt := optional Nat j "quarantinedAt"
+    corrupt := (optional Bool j "corrupt").getD false
   }
 
 def parseMark (j : Json) : Except String (CatalogMark String String) := do
@@ -308,7 +309,14 @@ def parseState (j : Json) : Except String St := do
   let probes ← (listed Json j "probes").mapM fun pr => do
     return (utf8 (← pr.getObjValAs? String "key"), ← pr.getObjValAs? Nat "createdAt")
   let metaObjects ← (listed Json j "metaObjects").mapM fun mo => do
-    return (utf8 (← mo.getObjValAs? String "key"), ← mo.getObjValAs? Nat "createdAt")
+    let born ← match optional Nat mo "born" with
+      | some b => pure b
+      | none => mo.getObjValAs? Nat "createdAt"
+    return ({
+      id := utf8 (← mo.getObjValAs? String "key")
+      born := born
+      tombstone := optional Nat mo "tombstone"
+    } : StoredMeta Bytes)
   let latestPairs ← (listed Json j "latestSeq").mapM fun e => do
     return (parseDomain (← e.getObjValAs? String "domain"), ← e.getObjValAs? Nat "seq")
   let epochPairs ← (listed Json j "compactorEpoch").mapM fun e => do
@@ -397,6 +405,8 @@ def parseStep (j : Json) : Except String (Input String String) := do
   | "deleteManifest" =>
     return .event (.deleteManifest (← j.getObjValAs? Nat "epoch") dom
       (← j.getObjValAs? Nat "compactorEpoch") (← j.getObjValAs? Nat "seq"))
+  | "tombstoneMeta" =>
+    return .event (.tombstoneMeta (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
   | "deleteMeta" =>
     return .event (.deleteMeta (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
   | "createProbe" =>
@@ -448,7 +458,11 @@ def refusalName : Refusal → String
   | .manifestPinned => "manifestPinned"
   | .manifestNotDeleteable => "manifestNotDeleteable"
   | .metaPinned => "metaPinned"
+  | .noSuchMeta => "noSuchMeta"
+  | .metaAlreadyTombstoned => "metaAlreadyTombstoned"
   | .metaTooYoung => "metaTooYoung"
+  | .metaNotTombstoned => "metaNotTombstoned"
+  | .metaTombstoned => "metaTombstoned"
   | .badRecall => "badRecall"
   | .probeTooYoung => "probeTooYoung"
   | .outOfFuel => "outOfFuel"

@@ -748,12 +748,17 @@ theorem nodup_keys_eraseAssoc {α β : Type} [DecidableEq α] (k : α) {xs : Lis
             · exact .inr (ih2 hTl)
       exact hNd.1 (hSub hIn)
 
-/-- Deterministic synthetic `variantId` for an OCI multimap key in `ns = "oci"`. -/
-def ociVariantId (key : Bytes) : Digest :=
-  ⟨Blake3.hash256 (ociNamespace ++ 0x00 :: key)⟩
+/-- Per-entry provenance attribution for an OCI multimap record in `ns = "oci"`. -/
+structure OciAttribution where
+  attestedAt : Nat := 0
+  writerTokenId : Digest := Wal.genesisHash
+  originClaims : List Multimap.Label := []
+  deriving DecidableEq, Repr
 
 /-- Unified OCI Distribution Spec v1.1 state over `ns = "oci"` + `Wal.MicroBatch`. -/
 structure CatalogState where
+  /-- Disclosure domain governing canonical WAL hashing and `variantId` derivation. -/
+  domain : Domains.Domain := .public
   /-- Live blobs keyed by 64-hex SHA-256 hash (`b/<hash>`). -/
   blobs : List (Bytes × Bytes) := []
   /-- Live manifests and image indexes keyed by `(repo, digest)` (`m/<repo>:<digest>`). -/
@@ -762,6 +767,11 @@ structure CatalogState where
   tags : List ((Bytes × Bytes) × Bytes) := []
   /-- Live OCI v1.1 referrer index records keyed by `(repo, subject, referrer)` (`r/<repo>:<subj>:<ref>`). -/
   referrers : List ((Bytes × Bytes × Bytes) × ReferrerMeta) := []
+  /-- Per-key provenance attribution (`attestedAt`, `writerTokenId`, `originClaims`)
+  recorded when each OCI key (`b/...`, `m/...`, `t/...`, `r/...`) is written. -/
+  attributions : List (Bytes × OciAttribution) := []
+  /-- Active recall/quarantine set enforced fail-closed across all OCI read endpoints. -/
+  recalls : Provenance.RecallSet := ⟨[]⟩
   /-- Pending WAL micro-batch staging `ns = "oci"` entries before segment flush. -/
   batch : Wal.MicroBatch := Wal.MicroBatch.empty 256 65536
   /-- Monotonic gateway timestamp for WAL entry attestation. -/
@@ -771,18 +781,9 @@ structure CatalogState where
 /-- Empty OCI registry state. -/
 def CatalogState.empty : CatalogState := {}
 
-/-- Builds one live `Multimap.Record` in `ns = "oci"`. -/
-def mkOciRecord (key : Bytes) (cid : Digest) (mmeta : Bytes) (attestedAt : Nat) : Multimap.Record where
-  rkey := ⟨ociNamespace, key, ociVariantId key⟩
-  val := {
-    contentId := cid
-    unsignedPayloadHash := cid
-    writerTokenId := ⟨Blake3.hash256 ociNamespace⟩
-    metadata := mmeta
-    originClaims := []
-    attestedAt := attestedAt
-    kind := .live
-  }
+/-- Looks up the per-key provenance attribution for an OCI multimap key. -/
+def CatalogState.attrOf (st : CatalogState) (key : Bytes) : OciAttribution :=
+  (st.attributions.lookup key).getD {}
 
 /-- Builds one live `Wal.WalEntry` in `ns = "oci"`. -/
 def mkOciWalEntry (key : Bytes) (cid : Digest) (mmeta : Bytes) (now : Nat) : Wal.WalEntry where
@@ -793,6 +794,44 @@ def mkOciWalEntry (key : Bytes) (cid : Digest) (mmeta : Bytes) (now : Nat) : Wal
   attestedAt := now
   kind := .live
 
+/-- Builds one canonical live `Multimap.Record` in `ns = "oci"` matching
+`Multimap.recordOfAttributed` (`Wal.computeVariantId`, `Wal.computeUnsignedPayloadHash`,
+real `writerTokenId`, canonicalized `originClaims`, and per-entry `attestedAt`). -/
+def mkOciRecord (domain : Domains.Domain) (key : Bytes) (cid : Digest) (mmeta : Bytes)
+    (attr : OciAttribution := {}) : Multimap.Record :=
+  let e := mkOciWalEntry key cid mmeta attr.attestedAt
+  let vid := Wal.computeVariantId domain attr.writerTokenId e
+  let uph := Wal.computeUnsignedPayloadHash domain e
+  { rkey := ⟨ociNamespace, key, vid⟩
+    val := {
+      contentId := cid
+      unsignedPayloadHash := uph
+      writerTokenId := attr.writerTokenId
+      metadata := mmeta
+      originClaims := Multimap.sortLabels attr.originClaims
+      attestedAt := attr.attestedAt
+      kind := .live
+    } }
+
+/-- Projects a canonical `ns = "oci"` `Multimap.Record` to its
+`Provenance.Variant` for `Provenance.isRecalled` filtering. -/
+def ociRecordToVariant (rec : Multimap.Record) : Provenance.Variant where
+  ns := rec.rkey.ns
+  key := rec.rkey.key
+  variantId := rec.rkey.variantId
+  contentId := rec.val.contentId
+  unsignedPayloadHash := rec.val.unsignedPayloadHash
+  writerTokenId := rec.val.writerTokenId
+  rawSignature := []
+  labels := rec.val.originClaims.map fun l => ⟨.origin, l.1, l.2⟩
+  attestedAt := rec.val.attestedAt
+  metadata := rec.val.metadata
+  kind := rec.val.kind
+
+/-- Whether an OCI multimap record is recalled under `st.recalls`. -/
+def isOciRecordRecalled (st : CatalogState) (rec : Multimap.Record) : Bool :=
+  Provenance.isRecalled st.recalls (ociRecordToVariant rec)
+
 /-- Builds one first-class `EntryKind.tombstone` `Wal.WalEntry` in `ns = "oci"`. -/
 def mkOciTombstoneEntry (key : Bytes) (now : Nat) : Wal.WalEntry where
   ns := ociNamespace
@@ -802,18 +841,24 @@ def mkOciTombstoneEntry (key : Bytes) (now : Nat) : Wal.WalEntry where
   attestedAt := now
   kind := .tombstone
 
-/-- Projects a `CatalogState` to its canonical L1+L0 `Multimap.Multimap` in `ns = "oci"`. -/
+/-- Projects a `CatalogState` to its canonical L1+L0 `Multimap.Multimap` in
+`ns = "oci"`, preserving each entry's individual `attestedAt`, `writerTokenId`,
+and `originClaims` without overwriting timestamps with `st.now`. -/
 def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
   let blobRecs := st.blobs.map fun (h, bs) =>
-    mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now
+    let k := blobKey h
+    mkOciRecord st.domain k (ociBlobContentId bs) (blobMetaLayout.encode bs.length) (st.attrOf k)
   let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
-    mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now
+    let k := manifestKey repo d
+    mkOciRecord st.domain k (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) (st.attrOf k)
   let tagRecs := st.tags.map fun ((repo, t), d) =>
+    let k := tagKey repo t
     let payload := encodeTagMeta d
-    mkOciRecord (tagKey repo t) (ociTagContentId payload) payload st.now
+    mkOciRecord st.domain k (ociTagContentId payload) payload (st.attrOf k)
   let refRecs := st.referrers.map fun ((repo, subj, ref), rm) =>
+    let k := referrerKey repo subj ref
     let payload := encodeReferrerMeta rm
-    mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId payload) payload st.now
+    mkOciRecord st.domain k (ociReferrerContentId payload) payload (st.attrOf k)
   Multimap.normalize (blobRecs ++ manRecs ++ tagRecs ++ refRecs)
 
 /-- `toMultimap` ALWAYS produces a `Multimap.Canonical` multimap. -/
@@ -887,58 +932,77 @@ theorem index_children_present {st : CatalogState} (hs : Sound st)
 
 /-! ## Reads and Native `Multimap.prefixScan` Queries -/
 
-/-- Reads a blob by its 64-hex hash. -/
+/-- Reads a non-recalled blob by its 64-hex hash, enforcing `st.recalls` fail-closed. -/
 def getBlob (st : CatalogState) (hash : Bytes) : Option Bytes :=
-  st.blobs.lookup hash
+  (st.blobs.lookup hash).bind fun bytes =>
+    let k := blobKey hash
+    let record := mkOciRecord st.domain k (ociBlobContentId bytes)
+      (blobMetaLayout.encode bytes.length) (st.attrOf k)
+    if isOciRecordRecalled st record then none else some bytes
 
-/-- Reads a live tag target in `repo`. -/
+/-- Resolves a non-recalled live tag target in `repo`, enforcing `st.recalls` fail-closed. -/
 def getTag (st : CatalogState) (repo name : Bytes) : Option Bytes :=
-  st.tags.lookup (repo, name)
+  (st.tags.lookup (repo, name)).bind fun digest =>
+    let k := tagKey repo name
+    let payload := encodeTagMeta digest
+    let record := mkOciRecord st.domain k (ociTagContentId payload) payload (st.attrOf k)
+    if isOciRecordRecalled st record then none else some digest
 
-/-- Reads a manifest by tag or digest, returning `(digest, bytes, mediaType)`. -/
+/-- Alias for `getTag` matching OCI tag-resolution terminology. -/
+abbrev resolveTag (st : CatalogState) (repo name : Bytes) : Option Bytes :=
+  getTag st repo name
+
+/-- Reads a non-recalled manifest by digest, returning `(digest, bytes, mediaType)`. -/
+def getManifestByDigest (st : CatalogState) (repo digest : Bytes) :
+    Option (Bytes × Bytes × Bytes) :=
+  (st.manifests.lookup (repo, digest)).bind fun (bytes, mmeta) =>
+    let k := manifestKey repo digest
+    let record := mkOciRecord st.domain k (ociManifestContentId bytes)
+      (manifestMetaLayout.encode mmeta) (st.attrOf k)
+    if isOciRecordRecalled st record then none else some (digest, bytes, mmeta.mediaType)
+
+/-- Reads a non-recalled manifest by tag or digest, returning `(digest, bytes, mediaType)`. -/
 def getManifest (st : CatalogState) (repo : Bytes) : Reference → Option (Bytes × Bytes × Bytes)
   | .tag name =>
-    (getTag st repo name).bind fun digest =>
-      (st.manifests.lookup (repo, digest)).map fun (bytes, mmeta) =>
-        (digest, bytes, mmeta.mediaType)
+    (resolveTag st repo name).bind fun digest =>
+      getManifestByDigest st repo digest
   | .digest digest =>
-    (st.manifests.lookup (repo, digest)).map fun (bytes, mmeta) =>
-      (digest, bytes, mmeta.mediaType)
+    getManifestByDigest st repo digest
 
-/-- Lists all live tags of `repo` via native `Multimap.prefixScan` over
-`ns = "oci"` with prefix `"t/" ++ repo ++ ":"`, filtering out tombstones and
-tags whose target manifest is absent. -/
+/-- Lists all non-recalled live tags of `repo` via native `Multimap.prefixScan` over
+`ns = "oci"` with prefix `"t/" ++ repo ++ ":"`, filtering out tombstones, recalled
+tag or target-manifest records, and tags whose target manifest is absent. -/
 def tagsList (st : CatalogState) (repo : Bytes) : List Bytes :=
   if !validRepo repo then []
   else
     let scanned := Multimap.prefixScan st.toMultimap ociNamespace (tagPrefix repo)
     scanned.filterMap fun rec =>
-      if rec.val.kind != .live then none
+      if rec.val.kind != .live || isOciRecordRecalled st rec then none
       else
         match OciKey.decode rec.rkey.key, decodeTagMeta rec.val.metadata with
         | some (.tag r name), some digest =>
-          if r == repo && (st.manifests.lookup (repo, digest)).isSome then some name else none
+          if r == repo && (getManifestByDigest st repo digest).isSome then some name else none
         | _, _ => none
 
-/-- Lists all OCI v1.1 referrer descriptors for `subject` in `repo` via native
-`Multimap.prefixScan` over `ns = "oci"` with prefix `"r/" ++ repo ++ ":" ++ subject ++ ":"`,
-filtering out tombstones and absent manifests. -/
+/-- Lists all non-recalled OCI v1.1 referrer descriptors for `subject` in `repo` via
+native `Multimap.prefixScan` over `ns = "oci"` with prefix `"r/" ++ repo ++ ":" ++ subject ++ ":"`,
+filtering out tombstones, recalled referrer or manifest records, and absent manifests. -/
 def referrersList (st : CatalogState) (repo subject : Bytes) : List Referrer :=
   if !validRepo repo || !(parseDigest subject).isSome then []
   else
     let scanned := Multimap.prefixScan st.toMultimap ociNamespace (referrerPrefix repo subject)
     scanned.filterMap fun rec =>
-      if rec.val.kind != .live then none
+      if rec.val.kind != .live || isOciRecordRecalled st rec then none
       else
         match OciKey.decode rec.rkey.key, decodeReferrerMeta rec.val.metadata with
         | some (.referrer r subj refDigest), some rm =>
-          if r == repo && subj == subject && (st.manifests.lookup (repo, refDigest)).isSome then
+          if r == repo && subj == subject && (getManifestByDigest st repo refDigest).isSome then
             some ⟨refDigest, rm.size, rm.mediaType⟩
           else none
         | _, _ => none
 
 private theorem mem_insert_fresh {x : Multimap.Record} {m : Multimap.Multimap}
-    (hClaims : x.val.originClaims = [])
+    (hClaims : Multimap.sortLabels x.val.originClaims = x.val.originClaims)
     (hFresh : ∀ y ∈ m, y.rkey ≠ x.rkey) :
     ∀ r, r ∈ Multimap.insert x m ↔ r = x ∨ r ∈ m := by
   have hEqX : Multimap.Record.mk x.rkey
@@ -946,10 +1010,9 @@ private theorem mem_insert_fresh {x : Multimap.Record} {m : Multimap.Multimap}
     cases x with
     | mk rk v =>
       cases v with
-      | mk cid uph wtid md oc att =>
-        dsimp only at hClaims
-        subst hClaims
-        rfl
+      | mk cid uph wtid md oc att kind =>
+        dsimp only at hClaims ⊢
+        rw [hClaims]
   induction m with
   | nil =>
     intro r
@@ -981,11 +1044,11 @@ private theorem mem_insert_fresh {x : Multimap.Record} {m : Multimap.Multimap}
         · exact hNotGt h3
 
 private theorem mem_normalize_fresh {xs : List Multimap.Record}
-    (hClaims : ∀ x ∈ xs, x.val.originClaims = [])
+    (hClaims : ∀ x ∈ xs, Multimap.sortLabels x.val.originClaims = x.val.originClaims)
     (hUniq : (xs.map (fun r => r.rkey)).Nodup) :
     ∀ r, r ∈ Multimap.normalize xs ↔ r ∈ xs := by
   have step : ∀ (ys : List Multimap.Record) (acc : Multimap.Multimap),
-      (∀ x ∈ ys, x.val.originClaims = []) →
+      (∀ x ∈ ys, Multimap.sortLabels x.val.originClaims = x.val.originClaims) →
       (ys.map (fun r => r.rkey)).Nodup →
       (∀ x ∈ ys, ∀ y ∈ acc, y.rkey ≠ x.rkey) →
       ∀ r, r ∈ ys.foldl (fun m x => Multimap.insert x m) acc ↔ r ∈ ys ∨ r ∈ acc := by
@@ -1071,35 +1134,47 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
     (hs : Sound st) :
     rec ∈ st.toMultimap ↔
       (∃ h bs, st.blobs.lookup h = some bs ∧
-        rec = mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now) ∨
+        rec = mkOciRecord st.domain (blobKey h) (ociBlobContentId bs)
+          (blobMetaLayout.encode bs.length) (st.attrOf (blobKey h))) ∨
       (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
-        rec = mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now) ∨
+        rec = mkOciRecord st.domain (manifestKey repo d) (ociManifestContentId bs)
+          (manifestMetaLayout.encode mmeta) (st.attrOf (manifestKey repo d))) ∨
       (∃ repo t d, st.tags.lookup (repo, t) = some d ∧
-        rec = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagMeta d)) (encodeTagMeta d) st.now) ∨
+        rec = mkOciRecord st.domain (tagKey repo t) (ociTagContentId (encodeTagMeta d))
+          (encodeTagMeta d) (st.attrOf (tagKey repo t))) ∨
       (∃ repo subj ref rm, st.referrers.lookup (repo, subj, ref) = some rm ∧
-        rec = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerMeta rm))
-          (encodeReferrerMeta rm) st.now) := by
+        rec = mkOciRecord st.domain (referrerKey repo subj ref)
+          (ociReferrerContentId (encodeReferrerMeta rm))
+          (encodeReferrerMeta rm) (st.attrOf (referrerKey repo subj ref))) := by
   let blobRecs := st.blobs.map fun (h, bs) =>
-    mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now
+    let k := blobKey h
+    mkOciRecord st.domain k (ociBlobContentId bs) (blobMetaLayout.encode bs.length) (st.attrOf k)
   let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
-    mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now
+    let k := manifestKey repo d
+    mkOciRecord st.domain k (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) (st.attrOf k)
   let tagRecs := st.tags.map fun ((repo, t), d) =>
+    let k := tagKey repo t
     let payload := encodeTagMeta d
-    mkOciRecord (tagKey repo t) (ociTagContentId payload) payload st.now
+    mkOciRecord st.domain k (ociTagContentId payload) payload (st.attrOf k)
   let refRecs := st.referrers.map fun ((repo, subj, ref), rm) =>
+    let k := referrerKey repo subj ref
     let payload := encodeReferrerMeta rm
-    mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId payload) payload st.now
+    mkOciRecord st.domain k (ociReferrerContentId payload) payload (st.attrOf k)
   let raw := blobRecs ++ manRecs ++ tagRecs ++ refRecs
   have raw_mem_iff : ∀ r, r ∈ raw ↔
       (∃ h bs, st.blobs.lookup h = some bs ∧
-        r = mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now) ∨
+        r = mkOciRecord st.domain (blobKey h) (ociBlobContentId bs)
+          (blobMetaLayout.encode bs.length) (st.attrOf (blobKey h))) ∨
       (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
-        r = mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now) ∨
+        r = mkOciRecord st.domain (manifestKey repo d) (ociManifestContentId bs)
+          (manifestMetaLayout.encode mmeta) (st.attrOf (manifestKey repo d))) ∨
       (∃ repo t d, st.tags.lookup (repo, t) = some d ∧
-        r = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagMeta d)) (encodeTagMeta d) st.now) ∨
+        r = mkOciRecord st.domain (tagKey repo t) (ociTagContentId (encodeTagMeta d))
+          (encodeTagMeta d) (st.attrOf (tagKey repo t))) ∨
       (∃ repo subj ref rm, st.referrers.lookup (repo, subj, ref) = some rm ∧
-        r = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerMeta rm))
-          (encodeReferrerMeta rm) st.now) := by
+        r = mkOciRecord st.domain (referrerKey repo subj ref)
+          (ociReferrerContentId (encodeReferrerMeta rm))
+          (encodeReferrerMeta rm) (st.attrOf (referrerKey repo subj ref))) := by
     intro r
     simp only [raw, blobRecs, manRecs, tagRecs, refRecs, List.mem_append, List.mem_map, Prod.exists]
     constructor
@@ -1119,10 +1194,10 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
       · exact .inl (.inr ⟨repo, t, tv, (lookup_mem_iff_nodup hs.tagsNodup (repo, t) tv).mp hLk, rfl⟩)
       · exact .inr ⟨repo, subj, ref, rv,
           (lookup_mem_iff_nodup hs.referrersNodup (repo, subj, ref) rv).mp hLk, rfl⟩
-  have hClaims : ∀ x ∈ raw, x.val.originClaims = [] := by
+  have hClaims : ∀ x ∈ raw, Multimap.sortLabels x.val.originClaims = x.val.originClaims := by
     intro x hx
     rcases (raw_mem_iff x).mp hx with ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ |
-      ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ <;> rfl
+      ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ <;> exact Multimap.sortLabels_idem _
   have hDisjApp : ∀ {α : Type} {a b : List α}, a.Nodup → b.Nodup →
       (∀ x ∈ a, x ∉ b) → (a ++ b).Nodup := fun ha hb hd =>
     List.nodup_append.mpr ⟨ha, hb, fun x hx y hy hEq => hd x hx (hEq ▸ hy)⟩
@@ -1222,13 +1297,13 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
 
 /-- **Exactness of Native `Multimap.prefixScan` Tag Listing (`tags_list_exact`):**
 For any sound OCI catalog state and valid `repo`, `name ∈ tagsList st repo` iff
-`st` holds a live tag `(repo, name) ↦ digest` targeting a present manifest
-`digest` in `repo`. -/
+`st` holds a non-recalled live tag `(repo, name) ↦ digest` targeting a
+non-recalled present manifest `digest` in `repo`. -/
 theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
     (hRepo : validRepo repo = true) :
     name ∈ tagsList st repo ↔
-      ∃ digest, st.tags.lookup (repo, name) = some digest ∧
-        (st.manifests.lookup (repo, digest)).isSome = true := by
+      ∃ digest, resolveTag st repo name = some digest ∧
+        (getManifestByDigest st repo digest).isSome = true := by
   unfold tagsList
   simp only [hRepo, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_filterMap]
   constructor
@@ -1236,7 +1311,12 @@ theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
     have hInMm : rec ∈ st.toMultimap := (List.mem_filter.mp hScan).1
     split at hRes
     · cases hRes
-    · cases hDec : OciKey.decode rec.rkey.key with
+    · rename_i hLiveNotRec
+      have hNotRec : isOciRecordRecalled st rec = false := by
+        cases hR : isOciRecordRecalled st rec with
+        | false => rfl
+        | true => exfalso; exact hLiveNotRec (by simp [hR])
+      cases hDec : OciKey.decode rec.rkey.key with
       | none => simp [hDec] at hRes
       | some ok =>
         cases ok with
@@ -1278,7 +1358,7 @@ theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
                 | true =>
                   simp [mkOciRecord, encodeTagMeta, decodeTagMeta, hPd] at hTv
                   subst hTv
-                  exact ⟨d', hLk, hMan⟩
+                  exact ⟨d', by simp [resolveTag, getTag, hLk, hNotRec], hMan⟩
               · have hR := hs.referrers r' s' f' rm' hLk
                 have hv : (OciKey.referrer r' s' f').Valid = true := by
                   simp [OciKey.Valid, hR.1, hR.2.1, hR.2.2.1]
@@ -1287,34 +1367,55 @@ theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
                 simp only [mkOciRecord] at hDec
                 rw [hDE] at hDec; cases hDec
             · cases hRes
-  · rintro ⟨digest, hTag, hMan⟩
-    have hT := hs.tags repo name digest hTag
-    cases hMLk : st.manifests.lookup (repo, digest) with
-    | none => rw [hMLk] at hMan; simp at hMan
-    | some pair =>
-      have hMDig : digest = digestOf pair.1 := (hs.manifests repo digest pair.1 pair.2 hMLk).2.1
-      have hDigValid : (parseDigest digest).isSome = true := by
-        rw [hMDig, parseDigest_digestOf]; rfl
-      let r := mkOciRecord (tagKey repo name) (ociTagContentId (encodeTagMeta digest))
-        (encodeTagMeta digest) st.now
-      refine ⟨r, ?_, ?_⟩
-      · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr (.inr (.inr (.inl ⟨repo, name, digest, hTag, rfl⟩))), ?_⟩
-        simp only [r, mkOciRecord, tagKey, beq_self_eq_true, Bool.true_and]
-        exact (Store.bytesPrefix_iff _ _).mpr ⟨name, rfl⟩
-      · have hv : (OciKey.tag repo name).Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
-        have hDec : OciKey.decode (tagKey repo name) = some (.tag repo name) := ociKey_decode_encode hv
-        simp [r, mkOciRecord, hDec, decodeTagMeta_encode hDigValid, hMan]
+  · rintro ⟨digest, hTagRes, hMan⟩
+    unfold resolveTag getTag at hTagRes
+    cases hTag : st.tags.lookup (repo, name) with
+    | none => simp [hTag] at hTagRes
+    | some d0 =>
+      simp only [hTag, Option.bind_some] at hTagRes
+      split at hTagRes
+      · cases hTagRes
+      · rename_i hNotRecTag
+        simp only [Option.some.injEq] at hTagRes
+        subst hTagRes
+        have hNotRecTagF : isOciRecordRecalled st (mkOciRecord st.domain (tagKey repo name)
+            (ociTagContentId (encodeTagMeta d0)) (encodeTagMeta d0) (st.attrOf (tagKey repo name))) = false :=
+          Bool.eq_false_iff.mpr hNotRecTag
+        have hT := hs.tags repo name d0 hTag
+        cases hMLk : st.manifests.lookup (repo, d0) with
+        | none => simp [getManifestByDigest, hMLk] at hMan
+        | some pair =>
+          have hMDig : d0 = digestOf pair.1 := (hs.manifests repo d0 pair.1 pair.2 hMLk).2.1
+          have hDigValid : (parseDigest d0).isSome = true := by
+            rw [hMDig, parseDigest_digestOf]; rfl
+          let r := mkOciRecord st.domain (tagKey repo name) (ociTagContentId (encodeTagMeta d0))
+            (encodeTagMeta d0) (st.attrOf (tagKey repo name))
+          refine ⟨r, ?_, ?_⟩
+          · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr (.inr (.inr (.inl ⟨repo, name, d0, hTag, rfl⟩))), ?_⟩
+            simp only [r, mkOciRecord, tagKey, beq_self_eq_true, Bool.true_and]
+            exact (Store.bytesPrefix_iff _ _).mpr ⟨name, rfl⟩
+          · have hv : (OciKey.tag repo name).Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
+            have hDec : OciKey.decode (tagKey repo name) = some (.tag repo name) := ociKey_decode_encode hv
+            have hLiveR : (r.val.kind != .live || isOciRecordRecalled st r) = false := by
+              rw [hNotRecTagF]; rfl
+            simp only [hLiveR, Bool.false_eq_true, ↓reduceIte]
+            simp [r, mkOciRecord, hDec, decodeTagMeta_encode hDigValid, hMan]
 
 /-- **Exactness of Native `Multimap.prefixScan` Referrers API (`referrers_exact`):**
 For any sound OCI catalog state, valid `repo`, and valid `subject` digest,
-`ref ∈ referrersList st repo subject` iff `st` holds a live manifest in `repo`
-with digest `ref.digest`, size `ref.size`, `mediaType = ref.mediaType`, and
-`subject = some subject`. -/
+`ref ∈ referrersList st repo subject` iff `st` holds a non-recalled referrer
+record and non-recalled live manifest in `repo` with digest `ref.digest`, size
+`ref.size`, `mediaType = ref.mediaType`, and `subject = some subject`. -/
 theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Bytes}
     {ref : Referrer} (hRepo : validRepo repo = true) (hSubj : (parseDigest subject).isSome = true)
     (hSizeLt : ref.size < Format.Keys.seqLimit) :
     ref ∈ referrersList st repo subject ↔
       ∃ bytes mmeta, st.manifests.lookup (repo, ref.digest) = some (bytes, mmeta) ∧
+        (getManifestByDigest st repo ref.digest).isSome = true ∧
+        isOciRecordRecalled st (mkOciRecord st.domain (referrerKey repo subject ref.digest)
+          (ociReferrerContentId (encodeReferrerMeta ⟨ref.size, ref.mediaType⟩))
+          (encodeReferrerMeta ⟨ref.size, ref.mediaType⟩)
+          (st.attrOf (referrerKey repo subject ref.digest))) = false ∧
         mmeta.subject = some subject ∧ bytes.length = ref.size ∧ mmeta.mediaType = ref.mediaType := by
   unfold referrersList
   simp only [hRepo, hSubj, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
@@ -1324,7 +1425,12 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
     have hInMm : rec ∈ st.toMultimap := (List.mem_filter.mp hScan).1
     split at hRes
     · cases hRes
-    · cases hDec : OciKey.decode rec.rkey.key with
+    · rename_i hLiveNotRec
+      have hNotRec : isOciRecordRecalled st rec = false := by
+        cases hR : isOciRecordRecalled st rec with
+        | false => rfl
+        | true => exfalso; exact hLiveNotRec (by simp [hR])
+      cases hDec : OciKey.decode rec.rkey.key with
       | none => simp [hDec] at hRes
       | some ok =>
         cases ok with
@@ -1340,7 +1446,7 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
               simp only [Option.some.injEq] at hRes
               subst hRes
               simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-              obtain ⟨⟨rfl, rfl⟩, _⟩ := hCond
+              obtain ⟨⟨rfl, rfl⟩, hManLive⟩ := hCond
               rcases (mem_toMultimap_iff st rec hs).mp hInMm with
                 ⟨h, bs, hLk, rfl⟩ | ⟨r', d', bs, mmeta, hLk, rfl⟩ |
                 ⟨r', t', d', hLk, rfl⟩ | ⟨r', s', f', rm', hLk, rfl⟩
@@ -1370,9 +1476,10 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
                 cases hDec
                 simp only [mkOciRecord, decodeReferrerMeta_encode hR.2.2.2.1] at hRv
                 cases hRv
-                exact hR.2.2.2.2
+                obtain ⟨bytes, mmeta, hMan, hSubjEq, hLenEq, hMtEq⟩ := hR.2.2.2.2
+                exact ⟨bytes, mmeta, hMan, hManLive, hNotRec, hSubjEq, hLenEq, hMtEq⟩
             · cases hRes
-  · rintro ⟨bytes, mmeta, hMan, hSubjEq, hLenEq, hMtEq⟩
+  · rintro ⟨bytes, mmeta, hMan, hManLive, hNotRecRef, hSubjEq, hLenEq, hMtEq⟩
     have hM := hs.manifests repo ref.digest bytes mmeta hMan
     let rm : ReferrerMeta := ⟨ref.size, ref.mediaType⟩
     have hRefLk : st.referrers.lookup (repo, subject, ref.digest) = some rm := by
@@ -1381,8 +1488,8 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
     have hRefDigValid : (parseDigest ref.digest).isSome = true := by
       rw [hM.2.1, parseDigest_digestOf]; rfl
     let payload := encodeReferrerMeta rm
-    let r := mkOciRecord (referrerKey repo subject ref.digest) (ociReferrerContentId payload)
-      payload st.now
+    let r := mkOciRecord st.domain (referrerKey repo subject ref.digest) (ociReferrerContentId payload)
+      payload (st.attrOf (referrerKey repo subject ref.digest))
     refine ⟨r, ?_, ?_⟩
     · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr
         (.inr (.inr (.inr ⟨repo, subject, ref.digest, rm, hRefLk, rfl⟩))), ?_⟩
@@ -1393,7 +1500,77 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
       have hDec : OciKey.decode (referrerKey repo subject ref.digest) =
           some (.referrer repo subject ref.digest) := ociKey_decode_encode hv
       have hDecRv : decodeReferrerMeta payload = some rm := decodeReferrerMeta_encode hSizeLt
-      simp [r, mkOciRecord, hDec, hDecRv, rm, hMan]
+      have hLiveR : (r.val.kind != .live || isOciRecordRecalled st r) = false := by
+        rw [hNotRecRef]; rfl
+      simp only [hLiveR, Bool.false_eq_true, ↓reduceIte]
+      simp [r, mkOciRecord, hDec, hDecRv, rm, hManLive]
+
+/-- **OCI Recall Fail-Closed Safety (`oci_recalled_entry_never_served`):**
+Any blob, tag, manifest, or referrer whose canonical `Provenance.Variant`
+matches `st.recalls` is NEVER served by `getBlob`, `resolveTag`, `getManifest`,
+`tagsList`, or `referrersList`. -/
+theorem oci_recalled_entry_never_served {st : CatalogState} (hs : Sound st) :
+    (∀ hash bytes, st.blobs.lookup hash = some bytes →
+      isOciRecordRecalled st (mkOciRecord st.domain (blobKey hash) (ociBlobContentId bytes)
+        (blobMetaLayout.encode bytes.length) (st.attrOf (blobKey hash))) = true →
+      getBlob st hash = none) ∧
+    (∀ repo name digest, st.tags.lookup (repo, name) = some digest →
+      isOciRecordRecalled st (mkOciRecord st.domain (tagKey repo name)
+        (ociTagContentId (encodeTagMeta digest)) (encodeTagMeta digest)
+        (st.attrOf (tagKey repo name))) = true →
+      resolveTag st repo name = none ∧
+      getManifest st repo (.tag name) = none ∧
+      name ∉ tagsList st repo) ∧
+    (∀ repo digest bytes mmeta, st.manifests.lookup (repo, digest) = some (bytes, mmeta) →
+      isOciRecordRecalled st (mkOciRecord st.domain (manifestKey repo digest)
+        (ociManifestContentId bytes) (manifestMetaLayout.encode mmeta)
+        (st.attrOf (manifestKey repo digest))) = true →
+      getManifest st repo (.digest digest) = none ∧
+      (∀ name, st.tags.lookup (repo, name) = some digest →
+        getManifest st repo (.tag name) = none ∧ name ∉ tagsList st repo) ∧
+      (∀ subject (ref : Referrer), ref.digest = digest →
+        ref.size < Format.Keys.seqLimit → ref ∉ referrersList st repo subject)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hash bytes hLk hRec
+    simp [getBlob, hLk, hRec]
+  · intro repo name digest hLk hRec
+    have hRes : resolveTag st repo name = none := by simp [resolveTag, getTag, hLk, hRec]
+    refine ⟨hRes, by simp [getManifest, hRes], ?_⟩
+    by_cases hRepo : validRepo repo = true
+    · intro hIn
+      obtain ⟨_, hSome, _⟩ := (tags_list_exact hs hRepo).mp hIn
+      rw [hRes] at hSome; cases hSome
+    · simp [tagsList, hRepo]
+  · intro repo digest bytes mmeta hLk hRec
+    have hManNone : getManifestByDigest st repo digest = none := by
+      simp [getManifestByDigest, hLk, hRec]
+    refine ⟨hManNone, ?_, ?_⟩
+    · intro name hTagLk
+      refine ⟨?_, ?_⟩
+      · unfold getManifest resolveTag getTag
+        simp only [hTagLk, Option.bind_some]
+        split <;> simp [hManNone]
+      · by_cases hRepo : validRepo repo = true
+        · intro hIn
+          obtain ⟨d', hRes, hManSome⟩ := (tags_list_exact hs hRepo).mp hIn
+          have hdEq : d' = digest := by
+            unfold resolveTag getTag at hRes
+            simp only [hTagLk, Option.bind_some] at hRes
+            split at hRes
+            · cases hRes
+            · exact (Option.some.inj hRes).symm
+          subst hdEq
+          simp [hManNone] at hManSome
+        · simp [tagsList, hRepo]
+    · intro subject ref hDigEq hSizeLt
+      by_cases hRepo : validRepo repo = true
+      · by_cases hSubj : (parseDigest subject).isSome = true
+        · intro hIn
+          obtain ⟨_, _, _, hManSome, _, _, _, _⟩ := (referrers_exact hs hRepo hSubj hSizeLt).mp hIn
+          rw [hDigEq, hManNone] at hManSome
+          simp at hManSome
+        · simp [referrersList, hRepo, hSubj]
+      · simp [referrersList, hRepo]
 
 /-! ## Unified Write Operations (WAL Micro-Batching & Atomic Referrer Indexing) -/
 
@@ -1443,13 +1620,19 @@ def manifestRefusal (st : CatalogState) (repo : Bytes) (reference : Reference)
       else none
   else some .nameInvalid
 
-/-- Stores a blob under `b/<hash>` and stages its `ns = "oci"` `WalEntry`. -/
-def putBlob (hash bytes : Bytes) (st : CatalogState) : Except Error CatalogState :=
+/-- Stores a blob under `b/<hash>`, recording its per-key provenance attribution
+and staging its `ns = "oci"` `WalEntry`. -/
+def putBlob (hash bytes : Bytes) (st : CatalogState)
+    (writerTokenId : Digest := Wal.genesisHash)
+    (originClaims : List Multimap.Label := []) : Except Error CatalogState :=
   if hash = sha256Hex bytes ∧ bytes.length < Cbor.limit then
-    let entry := mkOciWalEntry (blobKey hash) (ociBlobContentId bytes)
+    let k := blobKey hash
+    let entry := mkOciWalEntry k (ociBlobContentId bytes)
       (blobMetaLayout.encode bytes.length) st.now
+    let attr : OciAttribution := ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩
     .ok { st with
       blobs := upsertAssoc hash bytes st.blobs
+      attributions := upsertAssoc k attr st.attributions
       batch := st.batch.stageEntry entry
       now := st.now + 1 }
   else .error .digestInvalid
@@ -1462,45 +1645,55 @@ def putBlob (hash bytes : Bytes) (st : CatalogState) : Except Error CatalogState
   `Wal.MicroBatch` segment for atomic visibility! -/
 def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
     (refs manifestRefs : List Bytes) (subject : Option Bytes)
-    (st : CatalogState) : Except Error CatalogState :=
+    (st : CatalogState) (writerTokenId : Digest := Wal.genesisHash)
+    (originClaims : List Multimap.Label := []) : Except Error CatalogState :=
   match manifestRefusal st repo reference bytes refs manifestRefs subject with
   | some err => .error err
   | none =>
     let d := digestOf bytes
     let tagPayload := encodeTagMeta d
+    let attr : OciAttribution := ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩
     match st.manifests.lookup (repo, d) with
     | some _ =>
-      let (tags', batch') :=
+      let (tags', attrs', batch') :=
         match reference with
         | .tag name =>
-          let tEntry := mkOciWalEntry (tagKey repo name) (ociTagContentId tagPayload) tagPayload st.now
-          (upsertAssoc (repo, name) d st.tags, st.batch.stageEntry tEntry)
-        | .digest _ => (st.tags, st.batch)
-      .ok { st with tags := tags', batch := batch', now := st.now + 1 }
+          let tk := tagKey repo name
+          let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
+          (upsertAssoc (repo, name) d st.tags, upsertAssoc tk attr st.attributions,
+            st.batch.stageEntry tEntry)
+        | .digest _ => (st.tags, st.attributions, st.batch)
+      .ok { st with tags := tags', attributions := attrs', batch := batch', now := st.now + 1 }
     | none =>
       let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject⟩
-      let mEntry := mkOciWalEntry (manifestKey repo d) (ociManifestContentId bytes)
+      let mk := manifestKey repo d
+      let mEntry := mkOciWalEntry mk (ociManifestContentId bytes)
         (manifestMetaLayout.encode mmeta) st.now
+      let attrs1 := upsertAssoc mk attr st.attributions
       let batch1 := st.batch.stageEntry mEntry
-      let (refs', batch2) :=
+      let (refs', attrs2, batch2) :=
         match subject with
         | some subj =>
           let rm : ReferrerMeta := ⟨bytes.length, mediaType⟩
           let rPayload := encodeReferrerMeta rm
-          let rEntry := mkOciWalEntry (referrerKey repo subj d)
-            (ociReferrerContentId rPayload) rPayload st.now
-          (upsertAssoc (repo, subj, d) rm st.referrers, batch1.stageEntry rEntry)
-        | none => (st.referrers, batch1)
-      let (tags', batch3) :=
+          let rk := referrerKey repo subj d
+          let rEntry := mkOciWalEntry rk (ociReferrerContentId rPayload) rPayload st.now
+          (upsertAssoc (repo, subj, d) rm st.referrers, upsertAssoc rk attr attrs1,
+            batch1.stageEntry rEntry)
+        | none => (st.referrers, attrs1, batch1)
+      let (tags', attrs3, batch3) :=
         match reference with
         | .tag name =>
-          let tEntry := mkOciWalEntry (tagKey repo name) (ociTagContentId tagPayload) tagPayload st.now
-          (upsertAssoc (repo, name) d st.tags, batch2.stageEntry tEntry)
-        | .digest _ => (st.tags, batch2)
+          let tk := tagKey repo name
+          let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
+          (upsertAssoc (repo, name) d st.tags, upsertAssoc tk attr attrs2,
+            batch2.stageEntry tEntry)
+        | .digest _ => (st.tags, attrs2, batch2)
       .ok { st with
         manifests := upsertAssoc (repo, d) (bytes, mmeta) st.manifests
         referrers := refs'
         tags := tags'
+        attributions := attrs3
         batch := batch3
         now := st.now + 1 }
 

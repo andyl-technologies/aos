@@ -529,13 +529,17 @@ def newSignatures (cfg : Config) (state : State) (hash : Bytes) (uploaded : Nari
     else []
 
 /-- Appends new `Sig:` lines to an existing live binding by emitting a single
-new `Wal.WalEntry` reusing `held.contentId` (zero pack / NAR upload!). -/
-def commitAddSignatures (cfg : Config) (hash : Bytes) (sigs : List Bytes) (state : State) :
+new `Wal.WalEntry` reusing `held.contentId` (zero pack / NAR upload!), checking
+both the uploader's active `writerTokenId` and the updated entry against
+`state.recalls`. -/
+def commitAddSignatures (cfg : Config) (hash : Bytes) (sigs : List Bytes) (state : State)
+    (writerTokenId : Digest := Wal.genesisHash) :
     Except Error State :=
   match liveRecord cfg state hash with
   | none => .error .absent
   | some (held, info, _) =>
     if !sigs.all Narinfo.validSignature then .error .badSignature
+    else if (Provenance.RecallSet.mk state.recalls).isTokenRevoked writerTokenId then .error .recalled
     else
       let updatedInfo := sigs.foldl Narinfo.addSignature info
       let newText := updatedInfo.text
@@ -782,7 +786,7 @@ def handle (cfg : Config)
       else
         match newSignatures cfg state hash uploaded with
         | first :: more =>
-          match commitAddSignatures cfg hash (first :: more) state with
+          match commitAddSignatures cfg hash (first :: more) state writerTokenId with
           | .ok next => (.done, prune next)
           | .error refusal => (.refused refusal, state)
         | [] =>
@@ -897,7 +901,7 @@ theorem refused_unchanged (cfg : Config) (decompress : Compression → Bytes →
         · cases hSigs : newSignatures cfg state hash pair.1 with
           | cons first more =>
             rw [hSigs] at h; dsimp only at h
-            cases hAdd : commitAddSignatures cfg hash (first :: more) state with
+            cases hAdd : commitAddSignatures cfg hash (first :: more) state writerTokenId with
             | ok _ => rw [hAdd] at h; cases h
             | error _ => rw [hAdd] at h; cases h; rfl
           | nil =>
@@ -937,9 +941,9 @@ into `state.batch` reusing `held.contentId` and leaves `state.narsByContent`
 completely untouched (zero pack / NAR re-upload!). -/
 theorem putNarinfo_addSignature_reuses_contentId (cfg : Config) {hash : Bytes}
     {sigs : List Bytes} {state next : State} {held : CatalogEntry}
-    {info : Narinfo} {facts : Narinfo.Facts}
+    {info : Narinfo} {facts : Narinfo.Facts} {writerTokenId : Digest}
     (hLive : liveRecord cfg state hash = some (held, info, facts))
-    (hOk : commitAddSignatures cfg hash sigs state = .ok next) :
+    (hOk : commitAddSignatures cfg hash sigs state writerTokenId = .ok next) :
     next.narsByContent = state.narsByContent ∧
       ∃ e, next.batch.entries = state.batch.entries ++ [e] ∧
         e.ns = nixNamespace ∧ e.key = held.storePath.hash ∧ e.contentId = held.contentId := by
@@ -950,8 +954,10 @@ theorem putNarinfo_addSignature_reuses_contentId (cfg : Config) {hash : Bytes}
   · cases hOk
   · split at hOk
     · cases hOk
-    · cases hOk
-      exact ⟨rfl, _, rfl, rfl, rfl, rfl⟩
+    · split at hOk
+      · cases hOk
+      · cases hOk
+        exact ⟨rfl, _, rfl, rfl, rfl, rfl⟩
 
 /-- An accepted HTTP `DELETE /<hash>.narinfo` emits a first-class
 `EntryKind.tombstone` `WalEntry` (`kind = .tombstone`, `contentId = Wal.genesisHash`)
@@ -1093,10 +1099,11 @@ private theorem mem_upsertEntry (e : CatalogEntry) :
 
 private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
     {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} {state next : State}
+    {writerTokenId : Digest}
     (hAdmit : admit cfg text nar = .ok (info, facts, lit))
     (hFresh : holdsLive state facts.path.hash = false)
     (hMiss : missing cfg (holdsLive state) facts = none)
-    (hOk : commitPut cfg text nar state = .ok next) :
+    (hOk : commitPut cfg text nar state writerTokenId = .ok next) :
     (serveNar next facts.narHash).isSome = true := by
   obtain ⟨_, _, hSha, hLen⟩ := admit_ok hAdmit
   unfold commitPut at hOk
@@ -1123,6 +1130,7 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
       narSize := facts.narSize
       refs := refs
       payloadHashes := [bindingPayloadDigest state.domain walEntry]
+      writerTokenId := writerTokenId
       deleted := false
     }
     have hInLive : catEntry ∈ liveEntries { state with
@@ -1141,12 +1149,14 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
 /-- **Upload Order Independence (`upload_either_order`):**
 For a new (or previously tombstoned) store path starting from clean staging
 (`state.nars = []`, `state.infos = []`) whose archive is not yet served,
-whenever `commitPut cfg text nar state = .ok committed`, uploading the
-uncompressed NAR then the narinfo produces the EXACT same gateway state
-(identical `entries`, `narsByContent`, WAL `batch`, `recalls`, and empty
-staging) as uploading the narinfo then the NAR! -/
+whenever `commitPut cfg text nar state tokInfo = .ok committed`, uploading the
+uncompressed NAR under `tokNar` then the narinfo under `tokInfo` produces the
+EXACT same gateway state (attributed to `tokInfo`, with identical `entries`,
+`narsByContent`, WAL `batch`, `recalls`, and empty staging) as uploading the
+narinfo under `tokInfo` then the NAR under `tokNar`! -/
 theorem upload_either_order (cfg : Config) {text nar : Bytes}
     {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} {state committed : State}
+    (tokNar tokInfo : Digest)
     (hNarsEmpty : state.nars = [])
     (hInfosEmpty : state.infos = [])
     (hCapNar : 0 < cfg.maxStagedNars)
@@ -1156,13 +1166,13 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
     (hFresh : holdsLive state facts.path.hash = false)
     (hUnserved : serveNar state facts.narHash = none)
     (hMiss : missing cfg (holdsLive state) facts = none)
-    (hCommit : commitPut cfg text nar state = .ok committed) :
+    (hCommit : commitPut cfg text nar state tokInfo = .ok committed) :
     let stepNarFirst :=
-      let s1 := (handle cfg plainDecompress (.putNar facts.narHash .none nar) state).2
-      (handle cfg plainDecompress (.putNarinfo facts.path.hash text) s1).2
+      let s1 := (handle cfg plainDecompress (.putNar facts.narHash .none nar tokNar) state).2
+      (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo) s1).2
     let stepInfoFirst :=
-      let s1 := (handle cfg plainDecompress (.putNarinfo facts.path.hash text) state).2
-      (handle cfg plainDecompress (.putNar facts.narHash .none nar) s1).2
+      let s1 := (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo) state).2
+      (handle cfg plainDecompress (.putNar facts.narHash .none nar tokNar) s1).2
     stepNarFirst = committed ∧ stepInfoFirst = committed := by
   obtain ⟨hRead, hParse, hSha, hLen⟩ := admit_ok hAdmit
   have hSigsOk := admit_validSignatures hAdmit
@@ -1182,7 +1192,8 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
   let catEntry : CatalogEntry := {
     storePath := facts.path, narinfo := text, contentId := cid,
     narHash := facts.narHash, narSize := facts.narSize, refs := refs,
-    payloadHashes := [bindingPayloadDigest state.domain walEntry], deleted := false
+    payloadHashes := [bindingPayloadDigest state.domain walEntry],
+    writerTokenId := tokInfo, deleted := false
   }
   have hNotRec : isEntryRecalled state.recalls catEntry = false := by
     unfold commitPut at hCommit
@@ -1214,20 +1225,20 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
     | none => simp [hS] at hNarServed
     | some _ => rfl
   have hNarFirst :
-      (handle cfg plainDecompress (.putNarinfo facts.path.hash text)
-        (handle cfg plainDecompress (.putNar facts.narHash .none nar) state).2).2 = committed := by
-    have hS1 : (handle cfg plainDecompress (.putNar facts.narHash .none nar) state).2 =
-        { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } := by
+      (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo)
+        (handle cfg plainDecompress (.putNar facts.narHash .none nar tokNar) state).2).2 = committed := by
+    have hS1 : (handle cfg plainDecompress (.putNar facts.narHash .none nar tokNar) state).2 =
+        { state with nars := [(facts.narHash, nar, state.now, tokNar)] } := by
       simp [handle, hSha, plainDecompress, hParse, hInfosEmpty, hUnserved,
         canStageNar, hNarsEmpty, hCapNar, stageNar]
     rw [hS1]
     have hCommitOnS1 : commitPut cfg text nar
-        { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } =
-        .ok { committed with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } := by
+        { state with nars := [(facts.narHash, nar, state.now, tokNar)] } tokInfo =
+        .ok { committed with nars := [(facts.narHash, nar, state.now, tokNar)] } := by
       unfold commitPut
       rw [hAdmit]
       dsimp only
-      have hHoldsEq : holdsLive { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } =
+      have hHoldsEq : holdsLive { state with nars := [(facts.narHash, nar, state.now, tokNar)] } =
           holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1236,42 +1247,42 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
-    have hLookup : (([(facts.narHash, nar, state.now, Wal.genesisHash)] :
+    have hLookup : (([(facts.narHash, nar, state.now, tokNar)] :
         List (Bytes × Bytes × Nat × Digest)).lookup facts.narHash).map (·.1) = some nar := by
       simp [List.lookup]
-    have hSettleEmpty : settleStaged cfg [(facts.narHash, nar, state.now, Wal.genesisHash)] []
-        { committed with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)], infos := [] } =
-        ({ committed with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)], infos := [] }, []) := by
+    have hSettleEmpty : settleStaged cfg [(facts.narHash, nar, state.now, tokNar)] []
+        { committed with nars := [(facts.narHash, nar, state.now, tokNar)], infos := [] } =
+        ({ committed with nars := [(facts.narHash, nar, state.now, tokNar)], infos := [] }, []) := by
       simp [settleStaged, settleStagedLoop, settleStagedPass]
     simp only [handle, hRead, ne_eq, not_true_eq_false, ↓reduceIte, hSigsOk, Bool.not_true]
     change (match newSignatures cfg state facts.path.hash info with
       | first :: more =>
         (match commitAddSignatures cfg facts.path.hash (first :: more)
-            { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } with
+            { state with nars := [(facts.narHash, nar, state.now, tokNar)] } tokInfo with
           | .ok next => (Response.done, prune next)
           | .error refusal =>
-            (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] }))
+            (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now, tokNar)] }))
       | [] =>
         if holdsLive state facts.path.hash = true then
-          (Response.done, { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] })
-        else match (([(facts.narHash, nar, state.now, Wal.genesisHash)] :
+          (Response.done, { state with nars := [(facts.narHash, nar, state.now, tokNar)] })
+        else match (([(facts.narHash, nar, state.now, tokNar)] :
             List (Bytes × Bytes × Nat × Digest)).lookup facts.narHash).map (fun p : Bytes × Nat × Digest => p.1)
             |>.or (serveNar state facts.narHash) with
           | some body =>
             match commitPut cfg text body
-                { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } Wal.genesisHash with
+                { state with nars := [(facts.narHash, nar, state.now, tokNar)] } tokInfo with
             | .error refusal =>
-              (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] })
+              (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now, tokNar)] })
             | .ok state1 =>
               let (state2, infos2) := settleStaged cfg state1.nars state1.infos state1
               (Response.done, prune { state2 with infos := infos2 })
           | none =>
             if canStageInfo cfg state.infos text then
               (Response.done, { state with
-                nars := [(facts.narHash, nar, state.now, Wal.genesisHash)]
-                infos := stageInfo cfg state.infos text state.now Wal.genesisHash })
+                nars := [(facts.narHash, nar, state.now, tokNar)]
+                infos := stageInfo cfg state.infos text state.now tokInfo })
             else (Response.refused .stagingFull,
-              { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] })).2 = committed
+              { state with nars := [(facts.narHash, nar, state.now, tokNar)] })).2 = committed
     rw [hNewSigsNil, hFresh, hLookup, Option.some_or]
     dsimp only
     rw [hCommitOnS1]
@@ -1280,7 +1291,7 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
     simp only [Bool.false_eq_true, ↓reduceIte, prune]
     have hServeP : (serveNar
         { committed with
-          nars := [(facts.narHash, nar, state.now, Wal.genesisHash)]
+          nars := [(facts.narHash, nar, state.now, tokNar)]
           infos := [] } facts.narHash).isNone = false :=
       hServeNoneF
     simp only [List.filter_cons, hServeP, Bool.false_eq_true, ↓reduceIte, List.filter_nil]
@@ -1290,21 +1301,21 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       obtain ⟨rfl, rfl⟩ := hCommittedStaging
       rfl
   have hInfoFirst :
-      (handle cfg plainDecompress (.putNar facts.narHash .none nar)
-        (handle cfg plainDecompress (.putNarinfo facts.path.hash text) state).2).2 = committed := by
-    have hS1 : (handle cfg plainDecompress (.putNarinfo facts.path.hash text) state).2 =
-        { state with infos := [(text, state.now, Wal.genesisHash)] } := by
+      (handle cfg plainDecompress (.putNar facts.narHash .none nar tokNar)
+        (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo) state).2).2 = committed := by
+    have hS1 : (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo) state).2 =
+        { state with infos := [(text, state.now, tokInfo)] } := by
       simp [handle, hRead, hSigsOk, hNewSigsNil, hFresh, hNarsEmpty, hUnserved,
         stageInfo, infoKey, hInfosEmpty, canStageInfo, stagedCountFor, hCapKey, hCapInfo]
     rw [hS1]
     have hNames : names cfg facts.narHash text = true := by simp [names, hRead]
     have hCommitOnS1 : commitPut cfg text nar
-        { state with infos := [(text, state.now, Wal.genesisHash)] } Wal.genesisHash =
-        .ok { committed with infos := [(text, state.now, Wal.genesisHash)] } := by
+        { state with infos := [(text, state.now, tokInfo)] } tokInfo =
+        .ok { committed with infos := [(text, state.now, tokInfo)] } := by
       unfold commitPut
       rw [hAdmit]
       dsimp only
-      have hHoldsEq : holdsLive { state with infos := [(text, state.now, Wal.genesisHash)] } =
+      have hHoldsEq : holdsLive { state with infos := [(text, state.now, tokInfo)] } =
           holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1313,16 +1324,16 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
-    have hSettle : settleWaiting cfg nar [(text, state.now, Wal.genesisHash)]
-        { state with infos := [(text, state.now, Wal.genesisHash)] } =
-        ({ committed with infos := [(text, state.now, Wal.genesisHash)] }, []) := by
+    have hSettle : settleWaiting cfg nar [(text, state.now, tokInfo)]
+        { state with infos := [(text, state.now, tokInfo)] } =
+        ({ committed with infos := [(text, state.now, tokInfo)] }, []) := by
       simp [settleWaiting, settleWaitingLoop, settleWaitingPass, hCommitOnS1]
     simp only [handle, hSha, ne_eq, not_true_eq_false, ↓reduceIte, plainDecompress, hParse,
       Option.isNone_some, Bool.false_eq_true, List.filter_cons, hNames, List.filter_nil, hSettle]
-    have hServeN : (serveNar { committed with infos := [(text, state.now, Wal.genesisHash)] }
+    have hServeN : (serveNar { committed with infos := [(text, state.now, tokInfo)] }
         facts.narHash).isNone = false :=
       hServeNoneF
-    have hServeS : (serveNar { committed with infos := [(text, state.now, Wal.genesisHash)] }
+    have hServeS : (serveNar { committed with infos := [(text, state.now, tokInfo)] }
         facts.narHash).isSome = true :=
       hNarServed
     rw [hServeN, hServeS, hCommittedStaging.1]
