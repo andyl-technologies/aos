@@ -14,7 +14,6 @@ use aos_registry_format::consumer::RegistryRootConfig;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 
 /// Persists the deterministic transaction marker uploaded after image/catalog
@@ -71,14 +70,7 @@ pub(in crate::registry_ops) fn persist_image_publication_receipt(
         .parent()
         .context("publication receipt has no parent")?;
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".aos-image-receipt-")
-        .tempfile_in(parent)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist_noclobber(&destination)
-        .map_err(|error| error.error)
+    aos_fs::write_new(&destination, &bytes, 0o644)
         .with_context(|| format!("persisting image publication receipt for {commit_id}"))?;
     Ok(())
 }

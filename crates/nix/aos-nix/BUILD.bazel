@@ -21,6 +21,7 @@ rust_library(
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-proc:aos_proc",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",
         "@aos_crates//:serde",

@@ -91,6 +91,13 @@ pub fn parse_registry(
     Ok((packages, hash_index))
 }
 
+/// Parsed package selection: `(by_name, by_store_path, all_versions)`.
+pub type ParsedRegistryPackages = (
+    HashMap<String, PackageMeta>,
+    HashMap<String, PackageMeta>,
+    Vec<PackageMeta>,
+);
+
 /// Parse a registry directory, retaining only versions matched by `version_req`.
 ///
 /// A missing `packages/` directory yields empty maps; packages with no entry
@@ -100,13 +107,6 @@ pub fn parse_registry(
 ///
 /// Returns an error if a directory cannot be read or any package TOML file
 /// fails to parse.
-/// Parsed package selection: `(by_name, by_store_path, all_versions)`.
-pub type ParsedRegistryPackages = (
-    HashMap<String, PackageMeta>,
-    HashMap<String, PackageMeta>,
-    Vec<PackageMeta>,
-);
-
 pub fn parse_registry_matching(
     dir: &Path,
     platform: &str,

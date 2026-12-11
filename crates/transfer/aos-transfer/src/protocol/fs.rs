@@ -195,11 +195,12 @@ impl FsProtocol {
 
     /// Parse a `file://` URL into a local path.
     fn parse_url(url: &str) -> Result<PathBuf> {
-        let parsed = url::Url::parse(url).with_context(|| format!("invalid file URL: {url}"))?;
+        let parsed = url::Url::parse(url)
+            .with_context(|| format!("invalid file URL: {}", aos_http::url::redact_url(url)))?;
 
-        parsed
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("invalid file URL path: {url}"))
+        parsed.to_file_path().map_err(|_| {
+            anyhow::anyhow!("invalid file URL path: {}", aos_http::url::redact_url(url))
+        })
     }
 }
 
@@ -606,5 +607,21 @@ mod tests {
         assert!(format!("{error:#}").contains("conditional-write lock"));
         assert!(!path.exists());
         assert_eq!(std::fs::read(&lock).unwrap(), b"held elsewhere");
+    }
+
+    #[test]
+    fn parse_url_redacts_credentials_in_errors() {
+        let secret = "file-url-secret";
+        for bad_url in [
+            format!("https://alice:{secret}@example.com/file.txt"),
+            format!("file://alice:{secret}@:badport/tmp/a"),
+        ] {
+            let err = FsProtocol::parse_url(&bad_url).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(
+                !rendered.contains(secret),
+                "file protocol error leaked credential: {rendered}"
+            );
+        }
     }
 }

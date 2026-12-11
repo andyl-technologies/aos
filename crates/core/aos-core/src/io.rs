@@ -12,8 +12,9 @@
 //!   byte count as bytes are written.
 //! - [`CountingReader`] wraps any [`Read`] source and tracks the exact number
 //!   of bytes read.
-//! - [`read_bounded`], [`read_bounded_draining`], and [`copy_bounded`] bound
-//!   streaming reads and copies without relying on untrusted size hints.
+//! - [`read_bounded`], [`read_bounded_draining`], [`copy_bounded`],
+//!   [`hash_reader`], and [`hash_reader_bounded`] bound streaming reads,
+//!   copies, and SHA-256 hashing without relying on untrusted size hints.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -57,7 +58,7 @@ pub enum BoundedReadError {
     Io(#[from] io::Error),
 }
 
-/// Reports why [`copy_bounded`] failed.
+/// Reports why [`copy_bounded`] or [`hash_reader_bounded`] failed.
 #[derive(Debug, Error)]
 pub enum BoundedCopyError {
     /// The source stream yielded more than `limit` bytes.
@@ -413,6 +414,36 @@ pub fn copy_bounded<R: Read, W: Write>(
     Ok(total)
 }
 
+/// Streams all bytes from `reader` and returns `(digest, bytes_read)`.
+///
+/// # Errors
+///
+/// Returns any underlying [`io::Error`] reported while reading `reader` (or if
+/// the total byte count overflows `u64`).
+pub fn hash_reader<R: Read>(mut reader: R) -> io::Result<(Sha256Digest, u64)> {
+    let mut writer = Sha256Writer::sink();
+    io::copy(&mut reader, &mut writer)?;
+    let (_, digest, bytes) = writer.finalize();
+    Ok((digest, bytes))
+}
+
+/// Streams at most `max_bytes` from `reader`, returning `(digest, bytes_read)`
+/// or failing before hashing past the configured limit.
+///
+/// # Errors
+///
+/// Returns [`BoundedCopyError::ExceedsLimit`] when `reader` yields more than
+/// `max_bytes`, or [`BoundedCopyError::Read`] on underlying read errors.
+pub fn hash_reader_bounded<R: Read>(
+    mut reader: R,
+    max_bytes: u64,
+) -> Result<(Sha256Digest, u64), BoundedCopyError> {
+    let mut writer = Sha256Writer::sink();
+    let total = copy_bounded(&mut reader, &mut writer, max_bytes)?;
+    let (_, digest, _) = writer.finalize();
+    Ok((digest, total))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -551,5 +582,25 @@ mod tests {
         let err = copy_bounded(&mut oversized, &mut partial, 11).unwrap_err();
         assert!(matches!(err, BoundedCopyError::ExceedsLimit { limit: 11 }));
         assert!(partial.len() <= 11);
+    }
+
+    #[test]
+    fn hash_reader_and_hash_reader_bounded_compute_exact_digest_and_enforce_limit() {
+        let payload = b"streaming digest payload";
+        let (digest, count) = hash_reader(Cursor::new(payload.as_slice())).unwrap();
+        assert_eq!(count, payload.len() as u64);
+        assert_eq!(digest, Sha256Digest::of_bytes(payload));
+
+        let (bounded_digest, bounded_count) =
+            hash_reader_bounded(Cursor::new(payload.as_slice()), payload.len() as u64).unwrap();
+        assert_eq!(bounded_count, payload.len() as u64);
+        assert_eq!(bounded_digest, digest);
+
+        let err = hash_reader_bounded(Cursor::new(payload.as_slice()), (payload.len() - 1) as u64)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BoundedCopyError::ExceedsLimit { limit } if limit == (payload.len() - 1) as u64
+        ));
     }
 }

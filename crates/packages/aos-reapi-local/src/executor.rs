@@ -12,12 +12,10 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use thiserror::Error;
 use tokio::process::Command as TokioCommand;
-use tokio::time;
 
 use crate::proto::{
     Action, ActionResult, Command as ReapiCommand, Digest, Directory, DirectoryNode,
@@ -149,11 +147,7 @@ pub async fn execute_action(
     child_cmd
         .args(&command.arguments[1..])
         .current_dir(&work_dir)
-        .env_clear()
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_clear();
 
     for var in &command.environment_variables {
         child_cmd.env(&var.name, &var.value);
@@ -169,12 +163,19 @@ pub async fn execute_action(
         }
     });
 
-    let child = child_cmd.spawn()?;
-    let output = match timeout {
-        Some(limit) => time::timeout(limit, child.wait_with_output())
-            .await
-            .map_err(|_| ExecError::Timeout(limit))??,
-        None => child.wait_with_output().await?,
+    const MAX_ACTION_STREAM_BYTES: usize = 64 * 1024 * 1024;
+    let limits = aos_proc::CommandLimits::new()
+        .optional_timeout(timeout)
+        .max_stdout_bytes(MAX_ACTION_STREAM_BYTES)
+        .max_stderr_bytes(MAX_ACTION_STREAM_BYTES);
+
+    let output = match aos_proc::run_bounded_async(child_cmd, &limits).await {
+        Ok(output) => output,
+        Err(aos_proc::ProcError::Timeout { timeout }) => return Err(ExecError::Timeout(timeout)),
+        Err(aos_proc::ProcError::Spawn { source, .. }) | Err(aos_proc::ProcError::Io(source)) => {
+            return Err(ExecError::Io(source));
+        }
+        Err(error) => return Err(ExecError::Io(std::io::Error::other(error))),
     };
 
     let exit_code = output.status.code().unwrap_or(1);

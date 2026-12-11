@@ -392,7 +392,7 @@ pub async fn inspect_hybrid_direct_upload(
     let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
     let challenge = DirectWorkerDeploymentChallenge {
         version: 1,
-        nonce: crate::cloudflare::generate_hex_secret(32),
+        nonce: crate::cloudflare::generate_hex_secret(32)?,
         expires_at: WireInteger::new(
             now.checked_add(30)
                 .context("deployment discovery clock overflow")?,

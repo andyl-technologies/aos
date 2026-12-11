@@ -1,7 +1,7 @@
 //! Closed canonical lease wire format and externally pinned Ed25519 keys.
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::storage_authority::canonical_digest;
@@ -522,7 +522,7 @@ impl EpochLeaseVerifier {
         key(&key_id, 255)?;
         Ok(Self {
             key_id,
-            key: VerifyingKey::from_bytes(public)?,
+            key: aos_crypto::ed25519::parse_verifying_key_bytes(public)?,
         })
     }
 
@@ -534,17 +534,11 @@ impl EpochLeaseVerifier {
         signature: &str,
     ) -> Result<()> {
         ensure!(key_id == self.key_id, "untrusted issuer key");
-        ensure!(
-            signature.len() == 128
-                && signature
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid canonical signature"
-        );
+        let signature = aos_crypto::ed25519::parse_signature_hex(signature)
+            .map_err(|_| anyhow::anyhow!("invalid canonical signature"))?;
         let mut message = domain.to_vec();
         message.extend_from_slice(bytes);
-        self.key
-            .verify_strict(&message, &Signature::from_slice(&hex::decode(signature)?)?)?;
+        aos_crypto::ed25519::verify_strict(&self.key, &message, &signature)?;
         Ok(())
     }
 
@@ -563,17 +557,9 @@ impl EpochLeaseVerifier {
             envelope.payload.issuer_key_id == self.key_id,
             "untrusted issuer identity"
         );
-        ensure!(
-            envelope.signature.len() == 128
-                && envelope
-                    .signature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "invalid canonical signature"
-        );
-        let signature = Signature::from_slice(&hex::decode(envelope.signature)?)?;
-        self.key
-            .verify_strict(&message(&envelope.payload)?, &signature)?;
+        let signature = aos_crypto::ed25519::parse_signature_hex(&envelope.signature)
+            .map_err(|_| anyhow::anyhow!("invalid canonical signature"))?;
+        aos_crypto::ed25519::verify_strict(&self.key, &message(&envelope.payload)?, &signature)?;
         Ok(envelope.payload)
     }
 }

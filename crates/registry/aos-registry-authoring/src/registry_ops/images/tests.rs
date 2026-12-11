@@ -180,13 +180,17 @@ fn provider_document_is_not_accepted_as_a_delivery_envelope() {
 
     let result = super::inspect_published_image(
         "raw",
-        store,
-        disk,
-        info,
         "aos.test-boot-artifacts/v1",
-        "test",
-        "2026.08",
-        "x86_64-linux",
+        crate::registry_ops::PackageCoordinate {
+            name: "test",
+            version: "2026.08",
+            platform: "x86_64-linux",
+        },
+        super::PublishedImageStorePaths {
+            payload: store,
+            disk,
+            info,
+        },
     );
     assert!(result.is_err());
 }
@@ -201,13 +205,17 @@ fn explicit_provider_document_must_match_the_pinned_artifact_set() {
 
     let result = super::inspect_published_image(
         "raw",
-        store,
-        disk,
-        info,
         "aos.test-boot-artifacts/v1",
-        "test",
-        "2026.08",
-        "x86_64-linux",
+        crate::registry_ops::PackageCoordinate {
+            name: "test",
+            version: "2026.08",
+            platform: "x86_64-linux",
+        },
+        super::PublishedImageStorePaths {
+            payload: store,
+            disk,
+            info,
+        },
     );
     assert!(result.is_err());
 }
@@ -256,13 +264,17 @@ fn image_encodings_share_one_pinned_artifact_set_and_contract() {
     let inspect = |format, disk| {
         super::inspect_published_image(
             format,
-            copy_store_info(&raw),
-            disk,
-            copy_store_info(&info),
             "aos.test-boot-artifacts/v1",
-            "test",
-            "2026.08",
-            "x86_64-linux",
+            crate::registry_ops::PackageCoordinate {
+                name: "test",
+                version: "2026.08",
+                platform: "x86_64-linux",
+            },
+            super::PublishedImageStorePaths {
+                payload: copy_store_info(&raw),
+                disk,
+                info: copy_store_info(&info),
+            },
         )
     };
     let raw_image = inspect("raw", raw_disk).unwrap();
@@ -304,13 +316,17 @@ fn a_present_invalid_format_envelope_cannot_fall_back_to_legacy() {
     let inspect = |format| {
         super::inspect_published_image(
             format,
-            copy_store_info(&payload),
-            copy_store_info(&disk),
-            copy_store_info(&info),
             "aos.test-boot-artifacts/v1",
-            "test",
-            "2026.08",
-            "x86_64-linux",
+            crate::registry_ops::PackageCoordinate {
+                name: "test",
+                version: "2026.08",
+                platform: "x86_64-linux",
+            },
+            super::PublishedImageStorePaths {
+                payload: copy_store_info(&payload),
+                disk: copy_store_info(&disk),
+                info: copy_store_info(&info),
+            },
         )
     };
     assert!(inspect("raw").is_err());

@@ -216,12 +216,14 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             }
         },
         HubInstanceOciRouteCmd::Convert { command } => match command {
-            HubInstanceOciRouteConvertCmd::Plan(crate::cli::HubInstanceOciRouteConvertPlanArgs {
-                request,
-                route,
-                stable_id,
-                if_version,
-            }) => {
+            HubInstanceOciRouteConvertCmd::Plan(
+                crate::cli::HubInstanceOciRouteConvertPlanArgs {
+                    request,
+                    route,
+                    stable_id,
+                    if_version,
+                },
+            ) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "route conversion requires a non-empty --if-version"
@@ -419,55 +421,59 @@ fn set_generation_ref(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn plan_topology_defaults(
-    printer: &Printer,
-    client: &HubClient,
-    mut defaults: hub_types::TopologyDefaults,
-    binding: Option<&String>,
-    domain: Option<&String>,
-    endpoint: Option<&String>,
-    gateway: Option<&String>,
+#[derive(Default)]
+struct TopologyDefaultsPatch<'a> {
+    binding: Option<&'a String>,
+    domain: Option<&'a String>,
+    endpoint: Option<&'a String>,
+    gateway: Option<&'a String>,
     clear_binding: bool,
     clear_domain: bool,
     clear_endpoint: bool,
     clear_gateway: bool,
-    if_version: Option<&str>,
-    idempotency_key: &str,
+    if_version: Option<&'a str>,
+    idempotency_key: &'a str,
+}
+
+async fn plan_topology_defaults(
+    printer: &Printer,
+    client: &HubClient,
+    mut defaults: hub_types::TopologyDefaults,
+    patch: TopologyDefaultsPatch<'_>,
     plan_method: impl HubRpc<
         Request = hub_types::PlanSetTopologyDefaultsRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
 ) -> Result<()> {
-    if let Some(value) = binding {
+    if let Some(value) = patch.binding {
         defaults.binding_id = value.clone();
     }
-    if let Some(value) = domain {
+    if let Some(value) = patch.domain {
         defaults.domain_id = value.clone();
     }
     set_generation_ref(
-        endpoint,
+        patch.endpoint,
         &mut defaults.endpoint_id,
         &mut defaults.endpoint_generation,
         "endpoint",
     )?;
     set_generation_ref(
-        gateway,
+        patch.gateway,
         &mut defaults.gateway_id,
         &mut defaults.gateway_generation,
         "gateway",
     )?;
-    if clear_binding {
+    if patch.clear_binding {
         defaults.binding_id.clear();
     }
-    if clear_domain {
+    if patch.clear_domain {
         defaults.domain_id.clear();
     }
-    if clear_endpoint {
+    if patch.clear_endpoint {
         defaults.endpoint_id.clear();
         defaults.endpoint_generation = 0;
     }
-    if clear_gateway {
+    if patch.clear_gateway {
         defaults.gateway_id.clear();
         defaults.gateway_generation = 0;
     }
@@ -477,10 +483,10 @@ async fn plan_topology_defaults(
         plan_method,
         &hub_types::PlanSetTopologyDefaultsRequest {
             defaults: Some(defaults),
-            expected_resource_version: if_version.unwrap_or_default().into(),
-            idempotency_key: idempotency_key.into(),
+            expected_resource_version: patch.if_version.unwrap_or_default().into(),
+            idempotency_key: patch.idempotency_key.into(),
         },
-        idempotency_key,
+        patch.idempotency_key,
     )
     .await
 }
@@ -558,16 +564,15 @@ pub(super) async fn organization_topology_defaults(
                     printer,
                     &client,
                     current.defaults.unwrap_or_default(),
-                    binding.as_ref(),
-                    domain.as_ref(),
-                    endpoint.as_ref(),
-                    gateway.as_ref(),
-                    false,
-                    false,
-                    false,
-                    false,
-                    if_version.as_deref(),
-                    &request.idempotency_key,
+                    TopologyDefaultsPatch {
+                        binding: binding.as_ref(),
+                        domain: domain.as_ref(),
+                        endpoint: endpoint.as_ref(),
+                        gateway: gateway.as_ref(),
+                        if_version: if_version.as_deref(),
+                        idempotency_key: &request.idempotency_key,
+                        ..Default::default()
+                    },
                     HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
                 )
                 .await
@@ -582,15 +587,17 @@ pub(super) async fn organization_topology_defaults(
             }
         },
         HubOrgTopologyDefaultsCmd::Clear { command } => match command {
-            HubOrgTopologyDefaultsClearCmd::Plan(crate::cli::HubOrgTopologyDefaultsClearPlanArgs {
-                request,
-                org,
-                binding,
-                domain,
-                endpoint,
-                gateway,
-                if_version,
-            }) => {
+            HubOrgTopologyDefaultsClearCmd::Plan(
+                crate::cli::HubOrgTopologyDefaultsClearPlanArgs {
+                    request,
+                    org,
+                    binding,
+                    domain,
+                    endpoint,
+                    gateway,
+                    if_version,
+                },
+            ) => {
                 if !*binding && !*domain && !*endpoint && !*gateway {
                     anyhow::bail!("topology-defaults clear requires at least one default");
                 }
@@ -608,16 +615,15 @@ pub(super) async fn organization_topology_defaults(
                     printer,
                     &client,
                     current.defaults.unwrap_or_default(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    *binding,
-                    *domain,
-                    *endpoint,
-                    *gateway,
-                    if_version.as_deref(),
-                    &request.idempotency_key,
+                    TopologyDefaultsPatch {
+                        clear_binding: *binding,
+                        clear_domain: *domain,
+                        clear_endpoint: *endpoint,
+                        clear_gateway: *gateway,
+                        if_version: if_version.as_deref(),
+                        idempotency_key: &request.idempotency_key,
+                        ..Default::default()
+                    },
                     HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
                 )
                 .await
@@ -650,13 +656,15 @@ async fn instance_topology_defaults(
             .await
         }
         HubInstanceTopologyDefaultsCmd::Set { command } => match command {
-            HubInstanceTopologyDefaultsSetCmd::Plan(crate::cli::HubInstanceTopologyDefaultsSetPlanArgs {
-                request,
-                domain,
-                endpoint,
-                gateway,
-                if_version,
-            }) => {
+            HubInstanceTopologyDefaultsSetCmd::Plan(
+                crate::cli::HubInstanceTopologyDefaultsSetPlanArgs {
+                    request,
+                    domain,
+                    endpoint,
+                    gateway,
+                    if_version,
+                },
+            ) => {
                 if domain.is_none() && endpoint.is_none() && gateway.is_none() {
                     anyhow::bail!("topology-defaults set requires at least one default");
                 }
@@ -672,16 +680,14 @@ async fn instance_topology_defaults(
                     printer,
                     &client,
                     current.defaults.unwrap_or_default(),
-                    None,
-                    domain.as_ref(),
-                    endpoint.as_ref(),
-                    gateway.as_ref(),
-                    false,
-                    false,
-                    false,
-                    false,
-                    if_version.as_deref(),
-                    &request.idempotency_key,
+                    TopologyDefaultsPatch {
+                        domain: domain.as_ref(),
+                        endpoint: endpoint.as_ref(),
+                        gateway: gateway.as_ref(),
+                        if_version: if_version.as_deref(),
+                        idempotency_key: &request.idempotency_key,
+                        ..Default::default()
+                    },
                     HubTopologyMethod::PlanSetInstanceTopologyDefaults,
                 )
                 .await
@@ -696,13 +702,15 @@ async fn instance_topology_defaults(
             }
         },
         HubInstanceTopologyDefaultsCmd::Clear { command } => match command {
-            HubInstanceTopologyDefaultsClearCmd::Plan(crate::cli::HubInstanceTopologyDefaultsClearPlanArgs {
-                request,
-                domain,
-                endpoint,
-                gateway,
-                if_version,
-            }) => {
+            HubInstanceTopologyDefaultsClearCmd::Plan(
+                crate::cli::HubInstanceTopologyDefaultsClearPlanArgs {
+                    request,
+                    domain,
+                    endpoint,
+                    gateway,
+                    if_version,
+                },
+            ) => {
                 if !*domain && !*endpoint && !*gateway {
                     anyhow::bail!("topology-defaults clear requires at least one default");
                 }
@@ -718,16 +726,14 @@ async fn instance_topology_defaults(
                     printer,
                     &client,
                     current.defaults.unwrap_or_default(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    *domain,
-                    *endpoint,
-                    *gateway,
-                    if_version.as_deref(),
-                    &request.idempotency_key,
+                    TopologyDefaultsPatch {
+                        clear_domain: *domain,
+                        clear_endpoint: *endpoint,
+                        clear_gateway: *gateway,
+                        if_version: if_version.as_deref(),
+                        idempotency_key: &request.idempotency_key,
+                        ..Default::default()
+                    },
                     HubTopologyMethod::PlanSetInstanceTopologyDefaults,
                 )
                 .await

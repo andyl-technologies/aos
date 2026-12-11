@@ -9,6 +9,7 @@ use std::net::{Ipv6Addr, SocketAddrV6, TcpListener, UdpSocket};
 
 use anyhow::{Result, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::Observation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -115,17 +116,19 @@ pub(super) fn execute(invocation: &Invocation, action: &str) -> Result<Value> {
         );
     }
     if action == "observe" {
-        if prior.is_none() && invocation.action == Action::Remove {
-            return Ok(json!({"status":"absent"}));
-        }
-        return Ok(match prior {
-            Some(owned_state)
-                if owned_state.input == input && owned_state.revision == invocation.revision =>
-            {
-                json!({"status":"current", "outputs":{"resource":input.resource()}})
+        let observation = if prior.is_none() && invocation.action == Action::Remove {
+            Observation::Absent
+        } else {
+            match prior {
+                Some(owned_state)
+                    if owned_state.input == input && owned_state.revision == invocation.revision =>
+                {
+                    Observation::Current(json!({"resource": input.resource()}))
+                }
+                _ => Observation::RetrySafe,
             }
-            _ => json!({"status":"retry-safe"}),
-        });
+        };
+        return Ok(observation.into_wire_json());
     }
     if prior
         .as_ref()

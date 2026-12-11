@@ -132,7 +132,7 @@ pub async fn index_all(
 ///
 /// Returns an error only if the cache inventory cannot be read from HubDb.
 pub async fn rescan_all(
-    env: &worker::Env,
+    env: worker::Env,
     backend: Box<dyn aos_hub_db::backend::Backend>,
     bucket: Bucket,
     secrets: Arc<dyn SecretVersionResolver>,
@@ -146,7 +146,7 @@ pub async fn rescan_all(
         Arc::clone(&egress),
     );
     let writers = R2SurfaceWriteProvider::new(bucket, Arc::clone(&db), secrets, egress)
-        .with_guard_env(env.clone());
+        .with_guard_env(env);
     aos_hub_service::cache_scan::reap_due_cache_tombstones(
         &db,
         aos_hub_model::clock::now_unix_secs(),

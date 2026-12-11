@@ -20,6 +20,8 @@ mod e2e;
 mod jobs;
 mod router;
 
+// Durable Object classes are exported to the Workers JS runtime via
+// `#[durable_object]` rather than referenced from Rust outside `entry`.
 #[allow(unused_imports)]
 pub use durable_objects::{
     HubCacheShard, HubControlShard, HubDb, HubRegistryShard, HubTenantShard,

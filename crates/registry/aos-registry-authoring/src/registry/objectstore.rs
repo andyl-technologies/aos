@@ -176,11 +176,7 @@ pub fn write_index_bundles_for_surface(surface: &Path) -> Result<()> {
                     .file_name()
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("loose object filename is not UTF-8"))?;
-                if filename.len() != 62
-                    || !filename
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                {
+                if !aos_core::digest::is_lower_hex_len(&filename, 62) {
                     bail!("non-canonical loose object filename '{shard}/{filename}'");
                 }
                 let oid =
@@ -197,12 +193,13 @@ pub fn write_index_bundles_for_surface(surface: &Path) -> Result<()> {
         }
         entries.sort_by_key(|(oid, _)| *oid);
         let destination = bundle_dir.join(&shard);
-        let temporary = bundle_dir.join(format!(".{shard}.tmp"));
         if let Ok(encoded) = aos_registry_format::object_bundle::encode(&shard, &entries) {
-            fs::write(&temporary, encoded)
-                .with_context(|| format!("writing {}", temporary.display()))?;
-            fs::rename(&temporary, &destination)
-                .with_context(|| format!("installing {}", destination.display()))?;
+            aos_fs::write_atomic(
+                &destination,
+                &encoded,
+                aos_fs::AtomicWriteOptions::new().mode(0o644),
+            )
+            .with_context(|| format!("installing {}", destination.display()))?;
         } else if destination.exists() {
             // Large valid objects use the canonical loose path when their
             // optional shard exceeds its cap. Remove the previous accelerator.
@@ -213,12 +210,13 @@ pub fn write_index_bundles_for_surface(surface: &Path) -> Result<()> {
     }
 
     let aggregate_destination = bundle_dir.join("all");
-    let aggregate_temporary = bundle_dir.join(".all.tmp");
     if let Ok(encoded) = aos_registry_format::object_bundle::encode_aggregate(&aggregate_entries) {
-        fs::write(&aggregate_temporary, encoded)
-            .with_context(|| format!("writing {}", aggregate_temporary.display()))?;
-        fs::rename(&aggregate_temporary, &aggregate_destination)
-            .with_context(|| format!("installing {}", aggregate_destination.display()))?;
+        aos_fs::write_atomic(
+            &aggregate_destination,
+            &encoded,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("installing {}", aggregate_destination.display()))?;
     } else if aggregate_destination.exists() {
         // Shards remain the bounded compatibility path when a very large
         // surface exceeds the optional aggregate caps. Do not retain a stale
@@ -442,8 +440,13 @@ pub fn refresh_server_info(repo: &Path) -> Result<()> {
     if !info_refs.is_empty() {
         info_refs.push('\n');
     }
-    fs::write(info_dir.join("refs"), info_refs)
-        .with_context(|| format!("writing {}", info_dir.join("refs").display()))?;
+    let info_refs_path = info_dir.join("refs");
+    aos_fs::write_atomic(
+        &info_refs_path,
+        info_refs.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", info_refs_path.display()))?;
 
     // objects/info/packs
     let pack_dir = git_dir.join("objects").join("pack");
@@ -474,8 +477,13 @@ pub fn refresh_server_info(repo: &Path) -> Result<()> {
     let objects_info = git_dir.join("objects").join("info");
     fs::create_dir_all(&objects_info)
         .with_context(|| format!("creating {}", objects_info.display()))?;
-    fs::write(objects_info.join("packs"), packs_body)
-        .with_context(|| format!("writing {}", objects_info.join("packs").display()))?;
+    let objects_info_packs = objects_info.join("packs");
+    aos_fs::write_atomic(
+        &objects_info_packs,
+        packs_body.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", objects_info_packs.display()))?;
 
     Ok(())
 }

@@ -31,12 +31,14 @@ struct Pool {
 thread_local! {
     static BULK: Rc<RefCell<Pool>> = Rc::default();
     static METADATA: Rc<RefCell<Pool>> = Rc::default();
+    #[cfg(feature = "do-e2e")]
     static OBSERVERS: RefCell<Vec<std::rc::Weak<RefCell<Observation>>>> = RefCell::default();
 }
 
 pub(crate) struct Permit(Rc<RefCell<Pool>>);
 
 /// Records actual admission peaks during a controlled invocation interval.
+#[cfg(feature = "do-e2e")]
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Observation {
@@ -46,8 +48,10 @@ pub(crate) struct Observation {
     admissions: u64,
 }
 
+#[cfg(feature = "do-e2e")]
 pub(crate) struct Interval(Rc<RefCell<Observation>>);
 
+#[cfg(feature = "do-e2e")]
 impl Interval {
     pub(crate) fn finish(self) -> Observation {
         let observed = self.0.borrow();
@@ -60,6 +64,7 @@ impl Interval {
     }
 }
 
+#[cfg(feature = "do-e2e")]
 pub(crate) fn observe_interval() -> Interval {
     let observed = Rc::new(RefCell::new(Observation::default()));
     OBSERVERS.with(|observers| {
@@ -70,6 +75,7 @@ pub(crate) fn observe_interval() -> Interval {
     Interval(observed)
 }
 
+#[cfg(feature = "do-e2e")]
 fn observe_admission() {
     let bulk = BULK.with(|pool| pool.borrow().active);
     let metadata = METADATA.with(|pool| pool.borrow().active);
@@ -180,6 +186,7 @@ pub(crate) async fn acquire(metadata: bool, check: impl Fn() -> Result<()>) -> R
     let permit = Permit(pool);
     drop(waiting);
     check()?;
+    #[cfg(feature = "do-e2e")]
     observe_admission();
     Ok(permit)
 }

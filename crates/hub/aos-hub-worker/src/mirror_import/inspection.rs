@@ -244,7 +244,7 @@ pub(super) async fn build_inventory(
     let aos_hub_db::mirror_tree_inventory::MirrorTreeInventorySource::Pack { inspection } =
         &query.source
     else {
-        return build_loose_inventory(env, plan, authority, query, buffer, &capacity).await;
+        return build_loose_inventory(plan, authority, query, buffer, &capacity).await;
     };
     let index_path = &inspection.index_path;
     let pack_path = aos_registry_format::pack_index::companion_pack_path(index_path)
@@ -313,7 +313,6 @@ pub(super) async fn build_inventory(
 }
 
 async fn build_loose_inventory(
-    env: &Env,
     plan: &StorageWorkPlan,
     authority: &InventoryAuthority,
     query: &aos_hub_db::mirror_tree_inventory::MirrorTreeInventoryQuery,

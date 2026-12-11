@@ -38,9 +38,9 @@ struct Input {
     #[serde(default)]
     retirement: bool,
     platform_executable: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "aos_core::serde_helpers::default_true")]
     qualified: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "aos_core::serde_helpers::default_true")]
     restart: bool,
     #[serde(default)]
     drain: Option<Executable>,
@@ -142,10 +142,6 @@ pub fn run_from_process() -> Result<()> {
     };
     io::stdout().write_all(&serde_json::to_vec(&output)?)?;
     Ok(())
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn validate_operation(input: &Input, identity: &[String]) -> Result<()> {

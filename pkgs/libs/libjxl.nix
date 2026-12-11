@@ -1,7 +1,7 @@
 ##! JPEG XL image codecs and command-line tools.
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   callPackage,
   fetchurl,
   buildPackages,
@@ -19,12 +19,6 @@
   needsAssembler = stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64;
   assembler = import ./_highway-assembler.nix {inherit buildPackages fetchurl;};
   sources = callPackage ./_libjxl-sources.nix {};
-  # The cross compiler accepts the fuzzer flag but cannot link the target
-  # libFuzzer entry point. Fuzzers are not installed.
-  crossFuzzerFlag =
-    if stdenv.isCross
-    then "-DJPEGXL_ENABLE_FUZZERS=OFF"
-    else "";
   # GoogleTest discovery executes test binaries during the build, which a
   # Linux builder cannot do for a Darwin target.
   buildTesting =
@@ -36,7 +30,7 @@
   # Retain its runtime path as a direct dependency of the installed tools.
   dependencies = [highway brotli lcms2 libpng zlib mozjpeg openexr imath];
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libjxl";
     smokeTest = lib.qualification.commandProbe {
@@ -107,121 +101,93 @@ in
     inherit (sources) src;
     passthru.evidenceSources = [sources.src sources.skcms sources.sjpeg sources.googletest sources.testdata];
 
-    buildDeps = [buildPackages.cmake buildPackages.gnumake buildPackages.pkg-config buildPackages.python3 buildPackages.asciidoc buildPackages.doxygen buildPackages.graphviz buildPackages.git buildPackages.openjdk openjdk];
+    extraBuildDeps = [buildPackages.pkg-config buildPackages.python3 buildPackages.asciidoc buildPackages.doxygen buildPackages.graphviz buildPackages.git buildPackages.openjdk openjdk];
     runtimeDeps = dependencies;
     propagatedDeps = [highway brotli lcms2];
 
-    phases =
+    postUnpack = ''
+      # GitHub release archives omit gitlinks. Restore their exact source
+      # revisions, including the test fixtures paired with this release.
+      tar xf ${sources.skcms} --strip-components=1 -C third_party/skcms
+      tar xf ${sources.sjpeg} --strip-components=1 -C third_party/sjpeg
+      tar xf ${sources.googletest} --strip-components=1 -C third_party/googletest
+      tar xf ${sources.testdata} --strip-components=1 -C testdata
+    '';
+
+    preConfigure = lib.optionalString needsAssembler ''
+      # GCC pins its bootstrap assembler by absolute path. Intercept
+      # only that subprocess so its other wrapper flags stay intact.
+      mkdir compiler
+      cat > compiler/assembler-wrapper <<EOF
+      #!${buildPackages.bash}/bin/bash
+      case "\$1" in
+        */as|*/x86_64-unknown-linux-gnu-as)
+          shift
+          exec ${assembler}/bin/as "\$@"
+          ;;
+        *) exec "\$@" ;;
+      esac
+      EOF
+      chmod +x compiler/assembler-wrapper
+      for language in CC CXX; do
+        eval "compiler=\$$language"
+        sed "/^exec /s| -B| -wrapper $PWD/compiler/assembler-wrapper -B|" "$compiler" > "compiler/$language"
+        chmod +x "compiler/$language"
+      done
+      export CC="$PWD/compiler/CC" CXX="$PWD/compiler/CXX"
+    '';
+
+    # The cross compiler accepts the fuzzer flag but cannot link the target
+    # libFuzzer entry point. Fuzzers are not installed.
+    cmakeFlags =
       [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libjxl-${sources.version}
-            # GitHub release archives omit gitlinks. Restore their exact source
-            # revisions, including the test fixtures paired with this release.
-            tar xf ${sources.skcms} --strip-components=1 -C third_party/skcms
-            tar xf ${sources.sjpeg} --strip-components=1 -C third_party/sjpeg
-            tar xf ${sources.googletest} --strip-components=1 -C third_party/googletest
-            tar xf ${sources.testdata} --strip-components=1 -C testdata
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            ${
-              if needsAssembler
-              then ''
-                # GCC pins its bootstrap assembler by absolute path. Intercept
-                # only that subprocess so its other wrapper flags stay intact.
-                mkdir compiler
-                cat > compiler/assembler-wrapper <<EOF
-                #!${buildPackages.bash}/bin/bash
-                case "\$1" in
-                  */as|*/x86_64-unknown-linux-gnu-as)
-                    shift
-                    exec ${assembler}/bin/as "\$@"
-                    ;;
-                  *) exec "\$@" ;;
-                esac
-                EOF
-                chmod +x compiler/assembler-wrapper
-                for language in CC CXX; do
-                  eval "compiler=\$$language"
-                  sed "/^exec /s| -B| -wrapper $PWD/compiler/assembler-wrapper -B|" "$compiler" > "compiler/$language"
-                  chmod +x "compiler/$language"
-                done
-                export CC="$PWD/compiler/CC" CXX="$PWD/compiler/CXX"
-              ''
-              else ""
-            }
-            cmake -S . -B build $cmakeFlags \
-              -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-              -DJAVA_HOME=${openjdk} \
-              -DJava_JAVA_EXECUTABLE=${buildPackages.openjdk}/bin/java \
-              -DJava_JAVAC_EXECUTABLE=${buildPackages.openjdk}/bin/javac \
-              -DJava_JAR_EXECUTABLE=${buildPackages.openjdk}/bin/jar \
-              -DCMAKE_INSTALL_PREFIX="$out" -DCMAKE_INSTALL_LIBDIR=lib \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_PREFIX_PATH="${builtins.concatStringsSep ";" (map toString dependencies)}" \
-              -DJPEGXL_FORCE_SYSTEM_BROTLI=ON -DJPEGXL_FORCE_SYSTEM_HWY=ON \
-              -DJPEGXL_FORCE_SYSTEM_LCMS2=ON -DBUILD_TESTING=${buildTesting} \
-              ${crossFuzzerFlag} \
-              -DFETCHCONTENT_FULLY_DISCONNECTED=ON
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            cmake --build build --parallel "$NIX_BUILD_CORES"
-            # Upstream defines API documentation as a separate, non-default target.
-            if ! cmake --build build --target doc --parallel "$NIX_BUILD_CORES" > documentation.log 2>&1; then
-              cat documentation.log
-              exit 1
-            fi
-            cat documentation.log
-            # Doxygen can exit successfully after a renderer fails. Do not
-            # install HTML with missing diagrams merely because its exit is zero.
-            if grep -Eq '(^|[[:space:]])error:' documentation.log; then
-              exit 1
-            fi
-            test -s build/doc/html/graph_legend.png
-          '';
-        }
+        "-DJAVA_HOME=${openjdk}"
+        "-DJava_JAVA_EXECUTABLE=${buildPackages.openjdk}/bin/java"
+        "-DJava_JAVAC_EXECUTABLE=${buildPackages.openjdk}/bin/javac"
+        "-DJava_JAR_EXECUTABLE=${buildPackages.openjdk}/bin/jar"
+        "-DCMAKE_PREFIX_PATH=${builtins.concatStringsSep ";" (map toString dependencies)}"
+        "-DJPEGXL_FORCE_SYSTEM_BROTLI=ON"
+        "-DJPEGXL_FORCE_SYSTEM_HWY=ON"
+        "-DJPEGXL_FORCE_SYSTEM_LCMS2=ON"
+        "-DBUILD_TESTING=${buildTesting}"
+        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
       ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              ctest --test-dir build --output-on-failure --parallel "$NIX_BUILD_CORES"
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script =
-            ''
-              cmake --install build
-              mkdir -p "$out/share/doc/libjxl"
-              cp -R build/doc/html build/doc/xml "$out/share/doc/libjxl/"
-              mkdir -p "$out/share/licenses/libjxl"
-              cp LICENSE PATENTS "$out/share/licenses/libjxl/"
-              cp third_party/skcms/LICENSE "$out/share/licenses/libjxl/LICENSE.skcms"
-              cp third_party/sjpeg/COPYING "$out/share/licenses/libjxl/LICENSE.sjpeg"
-            ''
-            + lib.optionalString stdenv.isCross ''
-              # The diagrams are already rendered. Installed Doxygen metadata
-              # uses PATH discovery instead of retaining the native renderer.
-              sed -i 's|${buildPackages.graphviz}/bin||g' \
-                "$out/share/doc/libjxl/xml/Doxyfile.xml"
-            '';
-        }
-      ];
+      ++ lib.optional stdenv.isCross "-DJPEGXL_ENABLE_FUZZERS=OFF";
+    cmakeConfigureFlags = ''-DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"'';
+
+    postBuild = ''
+      # Upstream defines API documentation as a separate, non-default target.
+      if ! cmake --build build --target doc --parallel "$NIX_BUILD_CORES" > documentation.log 2>&1; then
+        cat documentation.log
+        exit 1
+      fi
+      cat documentation.log
+      # Doxygen can exit successfully after a renderer fails. Do not
+      # install HTML with missing diagrams merely because its exit is zero.
+      if grep -Eq '(^|[[:space:]])error:' documentation.log; then
+        exit 1
+      fi
+      test -s build/doc/html/graph_legend.png
+    '';
+
+    doCheck = true;
+    ctestFlags = ["--parallel" ''"$NIX_BUILD_CORES"''];
+
+    postInstall =
+      ''
+        mkdir -p "$out/share/doc/libjxl"
+        cp -R build/doc/html build/doc/xml "$out/share/doc/libjxl/"
+        mkdir -p "$out/share/licenses/libjxl"
+        cp LICENSE PATENTS "$out/share/licenses/libjxl/"
+        cp third_party/skcms/LICENSE "$out/share/licenses/libjxl/LICENSE.skcms"
+        cp third_party/sjpeg/COPYING "$out/share/licenses/libjxl/LICENSE.sjpeg"
+      ''
+      + lib.optionalString stdenv.isCross ''
+        # The diagrams are already rendered. Installed Doxygen metadata
+        # uses PATH discovery instead of retaining the native renderer.
+        sed -i 's|${buildPackages.graphviz}/bin||g' \
+          "$out/share/doc/libjxl/xml/Doxyfile.xml"
+      '';
 
     meta = {
       description = "JPEG XL encoding, decoding, and image conversion tools";

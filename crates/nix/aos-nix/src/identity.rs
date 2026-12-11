@@ -5,15 +5,15 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_core::Sha256Digest;
-use sha2::{Digest as _, Sha256};
+use aos_proc::ProcessGroupGuard;
 
-const ERROR_LIMIT: u64 = 64 * 1024;
+const ERROR_LIMIT: usize = 64 * 1024;
 
 /// Selects the modern accessor from an immutable Nix tool suite.
 ///
@@ -90,40 +90,29 @@ pub fn hash_nar_command(mut command: Command, timeout: Duration) -> Result<(Sha2
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("NAR deadline overflow")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Place the command in its own process group so timeout termination can
-        // kill grandchildren holding stdout/stderr open.
-        command.process_group(0);
-    }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting the configured NAR stream")?;
-    let Some(stdout) = child.stdout.take() else {
-        terminate(&mut child);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut guard =
+        ProcessGroupGuard::spawn(&mut command).context("starting the configured NAR stream")?;
+    let Some(stdout) = guard.take_stdout() else {
         bail!("NAR stdout was not piped");
     };
-    let Some(stderr) = child.stderr.take() else {
-        terminate(&mut child);
+    let Some(stderr) = guard.take_stderr() else {
         bail!("NAR stderr was not piped");
     };
     let digest = thread::spawn(move || hash_stream(stdout));
     let errors = thread::spawn(move || error_stream(stderr));
 
     let status = loop {
-        match child.try_wait() {
+        match guard.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => break Err(anyhow::anyhow!("NAR verification exceeded its deadline")),
             Err(error) => break Err(error).context("polling NAR verification"),
         }
     };
-    if status.is_err() {
-        terminate(&mut child);
-    }
+    // Dropping guard terminates and reaps the process group on timeout/error;
+    // on normal exit `try_wait` has already disarmed it and cleaned up grandchildren.
+    drop(guard);
     let digest = digest
         .join()
         .map_err(|_| anyhow::anyhow!("NAR hash worker panicked"))?;
@@ -140,48 +129,13 @@ pub fn hash_nar_command(mut command: Command, timeout: Duration) -> Result<(Sha2
     digest
 }
 
-fn hash_stream(mut reader: impl Read) -> Result<(Sha256Digest, u64)> {
-    let mut hasher = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        size = size
-            .checked_add(count as u64)
-            .context("NAR size overflow")?;
-        hasher.update(&buffer[..count]);
-    }
-    Ok((Sha256Digest::from_bytes(hasher.finalize().into()), size))
+fn hash_stream(reader: impl Read) -> Result<(Sha256Digest, u64)> {
+    aos_core::io::hash_reader(reader).context("hashing NAR stream")
 }
 
 fn error_stream(mut reader: impl Read) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        let retain = count.min((ERROR_LIMIT as usize).saturating_sub(output.len()));
-        output.extend_from_slice(&buffer[..retain]);
-    }
+    let (output, _truncated) = aos_core::io::read_bounded_draining(&mut reader, ERROR_LIMIT)?;
     Ok(output)
-}
-
-fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(raw_pid) = i32::try_from(child.id())
-            && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
-        {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -202,7 +156,7 @@ mod tests {
         assert_eq!(size, bytes.len() as u64);
         assert_eq!(
             error_stream(bytes.as_slice()).unwrap().len(),
-            ERROR_LIMIT as usize
+            ERROR_LIMIT
         );
     }
 }

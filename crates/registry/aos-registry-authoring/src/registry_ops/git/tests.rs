@@ -6,6 +6,7 @@ use super::{
     push_branch, reset_worktree_to_tree, semver_versions_from_tag_names, set_head_symbolic,
     stage_paths, staged_changed_paths, switch_branch, update_ref,
 };
+use crate::registry_ops::PackageCoordinate;
 use crate::registry_ops::provenance::{
     PACKAGE_PROVENANCE_TRANSPARENCY_LOG, append_package_provenance_transparency_log,
 };
@@ -42,9 +43,11 @@ fn commit_registry_paths_rejects_prestaged_statement_change_without_log_change()
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -185,9 +188,11 @@ fn commit_registry_paths_rejects_package_toml_provenance_removal() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -236,9 +241,11 @@ fn commit_registry_paths_rejects_package_toml_provenance_type_change() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -287,9 +294,11 @@ fn commit_registry_paths_rejects_package_toml_source_nar_hash_mismatch() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -340,9 +349,11 @@ fn commit_registry_paths_rejects_unlogged_provenanced_store_bytes() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -388,9 +399,11 @@ fn commit_registry_paths_rejects_provenanced_store_nar_size_mismatch() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -442,9 +455,11 @@ fn commit_registry_paths_rejects_reachable_dependency_store_change() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -521,8 +536,13 @@ fn list_refs_shortens_origin_head_and_handles_trailing_slash_prefixes() {
     assert!(list_refs(tmp.path(), &["refs/tags"]).unwrap().is_empty());
 
     let repo = git2::Repository::open(tmp.path()).unwrap();
-    repo.reference("refs/hub/changes/change-001", oid.parse().unwrap(), true, "")
-        .unwrap();
+    repo.reference(
+        "refs/hub/changes/change-001",
+        oid.parse().unwrap(),
+        true,
+        "",
+    )
+    .unwrap();
     let changes = list_refs(tmp.path(), &["refs/hub/changes/"]).unwrap();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].refname, "refs/hub/changes/change-001");

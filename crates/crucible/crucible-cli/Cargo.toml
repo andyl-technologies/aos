@@ -29,6 +29,9 @@ required-features = ["test-double"]
 workspace = true
 
 [dependencies]
+aos-crypto = { workspace = true }
+aos-fs = { workspace = true }
+aos-http = { workspace = true }
 crucible-control-client = { path = "../crucible-control-client" }
 crucible-control-server = { path = "../crucible-control-server" }
 aws-credential-types = { workspace = true }
@@ -48,11 +51,9 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
-url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-crucible-control-api = { path = "../crucible-control-api" }
 crucible-control-server = { path = "../crucible-control-server", features = ["test-double"] }
 crucible-store = { path = "../crucible-store" }
 crucible-engine = { path = "../crucible-engine", features = ["test-support"] }

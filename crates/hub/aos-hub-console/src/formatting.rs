@@ -4,9 +4,9 @@
 //! unit tests share the exact same validation, UTC calendar conversion,
 //! Ed25519 fingerprint computation, and canonical JSON projections.
 
+use aos_core::Sha256Digest;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 /// Structured fields for an endpoint probe signing configuration.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,18 +98,23 @@ pub fn parse_ed25519_public_key(input: &str) -> Result<(Option<String>, String, 
         (None, trimmed)
     };
 
-    let unpadded = raw_key.trim_end_matches('=');
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(unpadded)
-        .map_err(|_| "Public key must be valid base64".to_string())?;
-    if bytes.len() != 32 {
-        return Err(format!(
-            "Ed25519 public key must decode to 32 bytes (got {})",
-            bytes.len()
-        ));
+    let verifying_key = if raw_key.ends_with('=') {
+        aos_crypto::ed25519::parse_verifying_key_base64(raw_key)
+    } else {
+        aos_crypto::ed25519::parse_verifying_key_base64_unpadded(raw_key)
     }
-    let canonical_key = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&bytes);
-    let fingerprint = hex::encode(Sha256::digest(&bytes));
+    .map_err(|error| match error {
+        aos_crypto::Ed25519Error::InvalidBase64 { .. } => {
+            "Public key must be valid canonical base64".to_string()
+        }
+        aos_crypto::Ed25519Error::InvalidLength { actual, .. } => {
+            format!("Ed25519 public key must decode to 32 bytes (got {actual})")
+        }
+        _ => "Public key is not a valid Ed25519 curve point".to_string(),
+    })?;
+    let canonical_key =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(verifying_key.as_bytes());
+    let fingerprint = Sha256Digest::digest_hex(verifying_key.as_bytes());
     Ok((parsed_name, canonical_key, fingerprint))
 }
 
@@ -225,12 +230,12 @@ pub fn parse_connect_error_detail(body: &str, retry_after: Option<&str>) -> Stri
         (None, None) => "request rejected".to_string(),
     };
 
-    if let Some(reason) = debug_reason {
-        if !base.contains(&reason) {
-            base.push_str(" (");
-            base.push_str(&reason);
-            base.push(')');
-        }
+    if let Some(reason) = debug_reason
+        && !base.contains(&reason)
+    {
+        base.push_str(" (");
+        base.push_str(&reason);
+        base.push(')');
     }
 
     append_retry_hint(base, retry_after, debug_retry_secs)
@@ -249,12 +254,12 @@ fn append_retry_hint(
         Some(raw) => Some(sanitize_error_detail(raw)),
         None => debug_retry_secs.map(|secs| format!("{secs}s")),
     };
-    if let Some(retry) = retry_label {
-        if !detail.to_ascii_lowercase().contains("retry") {
-            detail.push_str(" (retry after ");
-            detail.push_str(&retry);
-            detail.push(')');
-        }
+    if let Some(retry) = retry_label
+        && !detail.to_ascii_lowercase().contains("retry")
+    {
+        detail.push_str(" (retry after ");
+        detail.push_str(&retry);
+        detail.push(')');
     }
     detail
 }
@@ -578,10 +583,15 @@ mod tests {
 
     #[test]
     fn ed25519_fingerprint_normalizes_padding_and_accepts_named_format() {
-        let raw = [7_u8; 32];
+        // RFC 8032 test vector 1 Ed25519 public key (valid curve point).
+        let raw: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ];
         let padded = base64::engine::general_purpose::STANDARD.encode(raw);
         let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw);
-        let expected_fp = hex::encode(Sha256::digest(raw));
+        let expected_fp = Sha256Digest::digest_hex(raw);
 
         let (name, canonical, fp) = parse_ed25519_public_key(&padded).unwrap();
         assert_eq!(name, None);
@@ -597,6 +607,13 @@ mod tests {
         let (canonical_fp_key, fp2) = compute_ed25519_fingerprint(&named_input).unwrap();
         assert_eq!(canonical_fp_key, unpadded);
         assert_eq!(fp2, expected_fp);
+
+        // 32-byte value (y = 2) that does not decompress to a valid Ed25519 curve point.
+        let mut invalid_curve_point = [0_u8; 32];
+        invalid_curve_point[0] = 2;
+        let invalid_b64 =
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(invalid_curve_point);
+        assert!(parse_ed25519_public_key(&invalid_b64).is_err());
 
         assert!(parse_ed25519_public_key("not-valid").is_err());
         assert!(parse_ed25519_public_key(":Ed25519:AAAA").is_err());

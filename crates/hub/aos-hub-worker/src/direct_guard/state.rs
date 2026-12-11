@@ -276,6 +276,7 @@ impl Reservation {
     ///
     /// # Errors
     /// Returns an error for invalid records or a changed immutable original.
+    #[cfg(any(test, feature = "do-e2e"))]
     pub(crate) fn validate_original(&self, requested: &Self) -> Result<()> {
         self.validate()?;
         requested.validate()?;

@@ -3,12 +3,12 @@
 //!
 //! This crate centralizes durable host I/O invariants shared across AOS tools:
 //!
-//! - [`write_atomic`], [`write_atomic_at`], and [`StagedFile`] publish complete
-//!   files through a same-directory `O_CREAT | O_EXCL | O_NOFOLLOW` temporary
-//!   file, applying optional ownership before permissions (`fchown` before
-//!   `fchmod`), syncing file data, publishing via `renameat` or
-//!   `renameat_with(NOREPLACE)`, and syncing the parent directory while
-//!   cleaning up on any failure.
+//! - [`write_atomic`], [`write_atomic_at`], [`write_new`], [`write_new_at`],
+//!   and [`StagedFile`] publish complete files through a same-directory
+//!   `O_CREAT | O_EXCL | O_NOFOLLOW` temporary file, applying optional
+//!   ownership before permissions (`fchown` before `fchmod`), syncing file
+//!   data, publishing via `renameat` or `renameat_with(NOREPLACE)`, and
+//!   syncing the parent directory while cleaning up on any failure.
 //! - [`atomic_symlink`], [`atomic_symlink_at`], [`publish_dir_noreplace`], and
 //!   [`publish_dir_noreplace_at`] publish symlinks and staged directories
 //!   atomically with optional parent-directory `fsync`.
@@ -33,7 +33,7 @@
 //! - [`tree`] provides post-order DFS directory-tree syncing, bounded
 //!   symlink-aware recursive copying, sorted file walking, and atomic
 //!   directory-tree publication.
-//! - [`sqlite`] (behind the `sqlite` feature) opens and hardens SQLite
+//! - `sqlite` (behind the `sqlite` feature) opens and hardens SQLite
 //!   connections with `SQLITE_OPEN_NOFOLLOW`, `SQLITE_DBCONFIG_DEFENSIVE`,
 //!   named operational profiles enforcing `busy_timeout`, `foreign_keys = ON`,
 //!   and `trusted_schema = OFF`, and pragma readback verification.
@@ -52,7 +52,7 @@ pub use atomic::{
     AtomicWriteOptions, Durability, FsError, Ownership, OverwritePolicy, StagedFile,
     atomic_symlink, atomic_symlink_at, open_regular_nofollow, open_regular_nofollow_at,
     publish_dir_noreplace, publish_dir_noreplace_at, read_bounded, sync_directory, sync_parent,
-    write_atomic, write_atomic_at,
+    write_atomic, write_atomic_at, write_new, write_new_at,
 };
 pub use lock::{FileLock, LockMode};
 pub use private::{

@@ -1,6 +1,20 @@
 //! Filesystem-backed content-addressed DAG storage.
 
+use aos_fs::{
+    AtomicWriteOptions, FsError, OverwritePolicy, RegularReadOptions, read_regular, write_atomic,
+};
+
 use super::*;
+
+/// Maximum single DAG object size read into memory (256 MiB).
+const LOCAL_DAG_OBJECT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+fn fs_error_to_io(error: FsError) -> io::Error {
+    match error {
+        FsError::Io { source, .. } => source,
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
+    }
+}
 
 /// Filesystem-backed [`DagStore`] using the two-level layout.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,63 +49,51 @@ impl DagStore for LocalDagStore {
     fn put(&self, bytes: &[u8]) -> Result<ContentHash, DagStoreError> {
         let key = ContentHash::from_bytes(bytes);
         let path = self.object_path(&key);
-        let replace_existing = match fs::read(&path) {
+        let replace_existing = match read_regular(
+            &path,
+            RegularReadOptions::nofollow(LOCAL_DAG_OBJECT_MAX_BYTES),
+        ) {
             Ok(existing) => {
                 if ContentHash::from_bytes(&existing) == key && existing == bytes {
                     return Ok(key);
                 }
                 true
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(source) => {
+            Err(error) if error.is_not_found() => false,
+            Err(error) => {
                 return Err(DagStoreError::Io {
                     operation: "read",
                     path,
-                    source,
+                    source: fs_error_to_io(error),
                 });
             }
         };
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| DagStoreError::Io {
-                operation: "create-dir",
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let temp_path = local_store_temp_path(&path, &key);
-        fs::write(&temp_path, bytes).map_err(|source| DagStoreError::Io {
-            operation: "write",
-            path: temp_path.clone(),
-            source,
-        })?;
-        if replace_existing {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    let _ = fs::remove_file(&temp_path);
-                    return Err(DagStoreError::Io {
-                        operation: "remove",
-                        path,
-                        source,
-                    });
-                }
-            }
-        }
-        if let Err(source) = fs::rename(&temp_path, &path) {
-            if let Ok(existing) = fs::read(&path)
+        let overwrite = if replace_existing {
+            OverwritePolicy::Replace
+        } else {
+            OverwritePolicy::FailIfExists
+        };
+        let options = AtomicWriteOptions::new()
+            .mode(0o644)
+            .overwrite(overwrite)
+            .create_parents(true);
+
+        if let Err(error) = write_atomic(&path, bytes, options) {
+            if error.is_already_exists()
+                && let Ok(existing) = read_regular(
+                    &path,
+                    RegularReadOptions::nofollow(LOCAL_DAG_OBJECT_MAX_BYTES),
+                )
                 && ContentHash::from_bytes(&existing) == key
                 && existing == bytes
             {
-                let _ = fs::remove_file(&temp_path);
                 return Ok(key);
             }
-            let _ = fs::remove_file(&temp_path);
             return Err(DagStoreError::Io {
-                operation: "rename",
+                operation: "write-atomic",
                 path,
-                source,
+                source: fs_error_to_io(error),
             });
         }
         Ok(key)
@@ -99,14 +101,18 @@ impl DagStore for LocalDagStore {
 
     fn get(&self, key: &ContentHash) -> Result<Vec<u8>, DagStoreError> {
         let path = self.object_path(key);
-        let bytes = fs::read(&path).map_err(|source| {
-            if source.kind() == io::ErrorKind::NotFound {
+        let bytes = read_regular(
+            &path,
+            RegularReadOptions::nofollow(LOCAL_DAG_OBJECT_MAX_BYTES),
+        )
+        .map_err(|error| {
+            if error.is_not_found() {
                 DagStoreError::NotFound { key: *key }
             } else {
                 DagStoreError::Io {
                     operation: "read",
                     path: path.clone(),
-                    source,
+                    source: fs_error_to_io(error),
                 }
             }
         })?;

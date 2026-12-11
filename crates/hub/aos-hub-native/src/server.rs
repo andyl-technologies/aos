@@ -797,13 +797,6 @@ async fn router_with_ports(
     // Kept for the outermost client-IP injection layer below.
     let ip_state = Arc::clone(&state);
     let app = router
-        // Resolve the request's session once and put the user's email in a
-        // task-local, so every page's masthead reflects the login + shows
-        // navigation without threading the identity through each handler.
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&state),
-            resolve_session,
-        ))
         .with_state(Arc::clone(&state))
         // The shared Connect-JSON router carries its own `Arc<RpcService>`
         // state, so it is merged after `with_state`.
@@ -908,21 +901,6 @@ async fn dispatch_nested_console(
     }
     next.run(axum::http::Request::from_parts(parts, body.into()))
         .await
-}
-
-/// Resolve the current session and run the request with the user's email in
-/// a task-local (read by the page renderer's masthead).
-async fn resolve_session(
-    State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let email = match aos_hub_service::web::session::session_secret_from_headers(request.headers())
-    {
-        Some(secret) => state.db.session_email(&secret).await.ok().flatten(),
-        None => None,
-    };
-    crate::ui::render::with_session_email(email, next.run(request)).await
 }
 
 /// Stamp the first-party security headers onto every response.

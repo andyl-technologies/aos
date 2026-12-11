@@ -8,6 +8,7 @@ description = "Nix process integration, derivation parsing, and store-tool valid
 [dependencies]
 aos-core.workspace = true
 aos-nar.workspace = true
+aos-proc.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

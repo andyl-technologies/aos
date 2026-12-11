@@ -1,9 +1,6 @@
 //! Generation-fenced administration for one strongly consistent S3 blob namespace.
 
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -523,16 +520,10 @@ fn decode_inventory_state(bytes: &[u8]) -> Result<([u8; 32], u64), StoreError> {
 }
 
 fn new_inventory_instance() -> Result<[u8; 32], StoreError> {
-    let path = Path::new("/dev/urandom");
-    let mut instance = [0_u8; 32];
-    File::open(path)
-        .and_then(|mut source| source.read_exact(&mut instance))
-        .map_err(|source| StoreError::Io {
-            operation: "read-S3-object-inventory-instance-randomness",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok(instance)
+    aos_crypto::nonce::try_random_bytes::<32>().map_err(|error| StoreError::StreamIo {
+        operation: "read-S3-object-inventory-instance-randomness",
+        source: std::io::Error::other(error),
+    })
 }
 
 #[cfg(test)]

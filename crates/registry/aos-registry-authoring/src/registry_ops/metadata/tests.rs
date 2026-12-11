@@ -1,6 +1,7 @@
 //! Tests for package catalog TOML construction and platform metadata recording.
 
-use super::{build_package_toml, record_named_output};
+use super::{PackageTomlInput, build_package_toml, record_named_output};
+use crate::registry_ops::PackageCoordinate;
 use crate::registry_ops::store_paths::StorePathInfo;
 use crate::registry_ops::test_support::{
     inspect_test_image, rewrite_test_image_parent, write_direct_image_output,
@@ -21,18 +22,22 @@ fn sysroot_publication_emits_structural_native_rollout_gate() {
     };
     let content = build_package_toml(
         "",
-        "aos",
-        "1",
-        "x86_64-linux",
-        &info,
-        Some("AOS system"),
-        None,
-        Some("Apache-2.0"),
-        Some("Andyl, Inc."),
-        true,
-        None,
-        &[],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "aos",
+                version: "1",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("AOS system"),
+            homepage: None,
+            license: Some("Apache-2.0"),
+            maintainer: Some("Andyl, Inc."),
+            sysroot: true,
+            previous: None,
+            image_infos: &[],
+            source_info: None,
+        },
     )
     .expect("build sysroot metadata");
     let parsed = aos_registry_client::registry::parse::parse_package_file(&content)
@@ -61,18 +66,22 @@ fn build_package_toml_new() {
     };
     let content = build_package_toml(
         "",
-        "curl",
-        "8.5.0",
-        "x86_64-linux",
-        &info,
-        Some("URL transfer tool"),
-        Some("https://curl.se"),
-        Some("MIT"),
-        Some("aos-team"),
-        false,
-        None,
-        &[],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "curl",
+                version: "8.5.0",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("URL transfer tool"),
+            homepage: Some("https://curl.se"),
+            license: Some("MIT"),
+            maintainer: Some("aos-team"),
+            sysroot: false,
+            previous: None,
+            image_infos: &[],
+            source_info: None,
+        },
     )
     .unwrap();
     assert!(content.contains("name = \"curl\""));
@@ -167,18 +176,22 @@ source_nar_hash = ""
 
     let content = build_package_toml(
         existing,
-        "curl",
-        "8.5.0",
-        "x86_64-linux",
-        &info,
-        Some("Command line tool and library for transferring data with URLs"),
-        Some("https://curl.se"),
-        Some("curl"),
-        Some("Andyl, Inc."),
-        false,
-        None,
-        &[],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "curl",
+                version: "8.5.0",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("Command line tool and library for transferring data with URLs"),
+            homepage: Some("https://curl.se"),
+            license: Some("curl"),
+            maintainer: Some("Andyl, Inc."),
+            sysroot: false,
+            previous: None,
+            image_infos: &[],
+            source_info: None,
+        },
     )
     .unwrap();
 
@@ -210,18 +223,22 @@ fn build_package_toml_records_source_deriver() {
     };
     let content = build_package_toml(
         "",
-        "curl",
-        "8.5.0",
-        "x86_64-linux",
-        &info,
-        Some("URL transfer tool"),
-        None,
-        Some("MIT"),
-        Some("aos-team"),
-        false,
-        None,
-        &[],
-        Some(&source_info),
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "curl",
+                version: "8.5.0",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("URL transfer tool"),
+            homepage: None,
+            license: Some("MIT"),
+            maintainer: Some("aos-team"),
+            sysroot: false,
+            previous: None,
+            image_infos: &[],
+            source_info: Some(&source_info),
+        },
     )
     .unwrap();
     assert!(content.contains("source_drv = \"/nix/store/drv123-curl-8.5.0.drv\""));
@@ -256,18 +273,22 @@ references = []
     };
     let content = build_package_toml(
         existing,
-        "curl",
-        "8.5.0",
-        "aarch64-linux",
-        &info,
-        Some("URL transfer tool"),
-        None,
-        Some("MIT"),
-        Some("aos-team"),
-        false,
-        None,
-        &[],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "curl",
+                version: "8.5.0",
+                platform: "aarch64-linux",
+            },
+            info: &info,
+            description: Some("URL transfer tool"),
+            homepage: None,
+            license: Some("MIT"),
+            maintainer: Some("aos-team"),
+            sysroot: false,
+            previous: None,
+            image_infos: &[],
+            source_info: None,
+        },
     )
     .unwrap();
     // Should contain both platforms.
@@ -299,18 +320,22 @@ fn build_package_toml_with_sysroot() {
     let image = inspect_test_image("raw", img_info, "2026.04", "x86_64-linux").unwrap();
     let content = build_package_toml(
         "",
-        "server",
-        "2026.04",
-        "x86_64-linux",
-        &info,
-        Some("AOS server"),
-        None,
-        Some("MIT"),
-        Some("aos-team"),
-        true,
-        Some("2026.03"),
-        &[image],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "server",
+                version: "2026.04",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("AOS server"),
+            homepage: None,
+            license: Some("MIT"),
+            maintainer: Some("aos-team"),
+            sysroot: true,
+            previous: Some("2026.03"),
+            image_infos: &[image],
+            source_info: None,
+        },
     )
     .unwrap();
     assert!(content.contains("sysroot = true"));
@@ -346,18 +371,22 @@ fn build_package_toml_keeps_provider_contract_fields_out_of_catalog() {
 
     let content = build_package_toml(
         "",
-        "server",
-        "2026.04",
-        "x86_64-linux",
-        &info,
-        Some("AOS server"),
-        None,
-        Some("MIT"),
-        Some("aos-team"),
-        true,
-        None,
-        &[image],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "server",
+                version: "2026.04",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("AOS server"),
+            homepage: None,
+            license: Some("MIT"),
+            maintainer: Some("aos-team"),
+            sysroot: true,
+            previous: None,
+            image_infos: &[image],
+            source_info: None,
+        },
     )
     .unwrap();
 
@@ -393,18 +422,22 @@ fn build_package_toml_escapes_maintainer_metadata() {
 
     let content = build_package_toml(
         "",
-        "tool",
-        "1.0.0",
-        "x86_64-linux",
-        &info,
-        Some("Tool with \"quoted\" metadata\nand a second line"),
-        Some("https://example.invalid/tool?feature=\"quotes\""),
-        Some("MIT OR Apache-2.0"),
-        Some("AOS Team <aos@example.invalid>"),
-        false,
-        Some("0.9.0+build\"meta"),
-        &[image],
-        None,
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: "tool",
+                version: "1.0.0",
+                platform: "x86_64-linux",
+            },
+            info: &info,
+            description: Some("Tool with \"quoted\" metadata\nand a second line"),
+            homepage: Some("https://example.invalid/tool?feature=\"quotes\""),
+            license: Some("MIT OR Apache-2.0"),
+            maintainer: Some("AOS Team <aos@example.invalid>"),
+            sysroot: false,
+            previous: Some("0.9.0+build\"meta"),
+            image_infos: &[image],
+            source_info: None,
+        },
     )
     .unwrap();
 

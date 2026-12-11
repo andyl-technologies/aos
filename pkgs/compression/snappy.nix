@@ -1,10 +1,8 @@
 ##! Snappy — Fast compression and decompression library
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  gnumake,
   zlib,
   lz4,
   stdenv,
@@ -23,7 +21,7 @@
     hash = "sha256-JoHejAkwsGENxSomAvrUHQ2vo9f/EDDaZXXVb8H0ykY=";
   };
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "snappy";
     smokeTest = lib.qualification.cCompileProbe {
@@ -57,12 +55,24 @@ in
       hash = "sha256-kPdLwfv3imxWs8SggqBRA7Ola7F7yhon4FLqEXIyktw=";
     };
 
-    buildDeps = [cmake gnumake];
     runtimeDeps =
       if stdenv.hostPlatform.isDarwin
       then [zlib lz4]
       else [];
     propagatedDeps = [];
+
+    postUnpack = ''
+      mkdir -p third_party/benchmark third_party/googletest
+      tar xf ${benchmarkSrc} --strip-components=1 -C third_party/benchmark
+      tar xf ${googletestSrc} --strip-components=1 -C third_party/googletest
+    '';
+
+    postPatch = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      # Clang diagnoses the zlib test's uninitialized byte because it
+      # is passed through a const input pointer. Its value is not
+      # consumed, but initialize it to keep the test well-defined.
+      sed -i 's/Bytef dummyin, dummyout;/Bytef dummyin = 0, dummyout;/' snappy-test.cc
+    '';
 
     # Static-only CMake cross probes do not record Clang's implicit C++
     # libraries, so shared Google Benchmark targets need them stated below.
@@ -71,78 +81,22 @@ in
     # libSystem; zlib and lz4 remain enabled with explicit target inputs.
     # Map __FILE__ paths so the installed benchmark and test-support dylibs do
     # not retain their ephemeral sandbox location.
-    phases =
+    cmakeBuildType = null;
+    cmakeFlags =
       [
-        {
-          name = "unpack";
-          script = ''
-            tar xf $src
-            mkdir -p snappy-${version}/third_party/benchmark
-            tar xf ${benchmarkSrc} \
-              --strip-components=1 \
-              -C snappy-${version}/third_party/benchmark
-            mkdir -p snappy-${version}/third_party/googletest
-            tar xf ${googletestSrc} \
-              --strip-components=1 \
-              -C snappy-${version}/third_party/googletest
-            cd snappy-${version}
-          '';
-        }
+        "-DBUILD_SHARED_LIBS=ON"
+        "-DSNAPPY_BUILD_TESTS=ON"
+        "-DSNAPPY_BUILD_BENCHMARKS=ON"
+        "-DSNAPPY_FUZZING_BUILD=OFF"
       ]
-      ++ (
-        if stdenv.hostPlatform.isDarwin
-        then [
-          {
-            name = "postPatch";
-            script = ''
-              # Clang diagnoses the zlib test's uninitialized byte because it
-              # is passed through a const input pointer. Its value is not
-              # consumed, but initialize it to keep the test well-defined.
-              sed -i 's/Bytef dummyin, dummyout;/Bytef dummyin = 0, dummyout;/' snappy-test.cc
-            '';
-          }
-        ]
-        else []
-      )
-      ++ [
-        {
-          name = "configure";
-          script = ''
-            cmake -S . -B build \
-              $cmakeFlags \
-              -DCMAKE_INSTALL_PREFIX=$out \
-              -DCMAKE_INSTALL_LIBDIR=lib \
-              -DBUILD_SHARED_LIBS=ON \
-              -DSNAPPY_BUILD_TESTS=ON \
-              -DSNAPPY_BUILD_BENCHMARKS=ON \
-              ${
-              if stdenv.hostPlatform.isDarwin
-              then ''
-                "-DCMAKE_CXX_FLAGS=-Wno-c2y-extensions -ffile-prefix-map=$PWD=." \
-                "-DCMAKE_CXX_STANDARD_LIBRARIES=-lc++ -lc++abi" \
-                -DHAVE_LIBLZO2=OFF \
-                -DHAVE_LIB_RT=OFF \
-                -DSNAPPY_FUZZING_BUILD=OFF
-              ''
-              else ''
-                -DSNAPPY_FUZZING_BUILD=OFF
-              ''
-            }
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            cmake --build build -j$NIX_BUILD_CORES
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            cmake --install build
-          '';
-        }
+      ++ lib.optionals stdenv.hostPlatform.isDarwin [
+        "-DHAVE_LIBLZO2=OFF"
+        "-DHAVE_LIB_RT=OFF"
       ];
+    cmakeConfigureFlags = lib.optionals stdenv.hostPlatform.isDarwin [
+      ''"-DCMAKE_CXX_FLAGS=-Wno-c2y-extensions -ffile-prefix-map=$PWD=."''
+      ''"-DCMAKE_CXX_STANDARD_LIBRARIES=-lc++ -lc++abi"''
+    ];
 
     checks = {
       testing,

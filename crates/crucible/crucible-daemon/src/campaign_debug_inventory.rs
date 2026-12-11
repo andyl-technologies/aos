@@ -5,12 +5,13 @@
 //! restart. It is a current-only owner file under the campaign state lock; live
 //! actor and session identifiers remain in the shared lifecycle registry.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use aos_fs::{AtomicWriteOptions, FsError, write_atomic};
 use crucible_campaign::GetCampaignFindingObjectResponse;
 use thiserror::Error;
 
@@ -210,23 +211,10 @@ fn persist_inventory(
     records: &[CampaignDebugSessionInventoryRecord],
 ) -> Result<(), CampaignDebugSessionInventoryError> {
     let bytes = encode_inventory(records)?;
-    let temporary = path.with_extension("v1.new");
-    if temporary.exists() {
-        fs::remove_file(&temporary)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    crate::anchored_fs::sync_directory(
-        path.parent()
-            .ok_or(CampaignDebugSessionInventoryError::Invalid)?,
-    )?;
-    Ok(())
+    write_atomic(path, &bytes, AtomicWriteOptions::new().mode(0o600)).map_err(|error| match error {
+        FsError::Io { source, .. } => CampaignDebugSessionInventoryError::Io(source),
+        other => CampaignDebugSessionInventoryError::Io(io::Error::other(other)),
+    })
 }
 
 fn encode_inventory(

@@ -349,6 +349,26 @@ pub(super) fn verify_admission(check: AdmissionCheck<'_>) -> Result<Option<Sha25
     Ok(Some(Sha256Digest::of_bytes(&signed)))
 }
 
+/// Inputs for verifying one staging-phase qualification evidence directory.
+pub(super) struct StagingEvidenceCheck<'a> {
+    /// Frozen release plan.
+    pub(super) plan: &'a ReleasePlan,
+    /// Verified release manifest payload.
+    pub(super) manifest: &'a ReleaseManifestV1,
+    /// Target production destination name.
+    pub(super) destination: &'a str,
+    /// Evidence directory containing report, signed receipt, and reviews.
+    pub(super) directory: &'a Path,
+    /// Canonical digest of the staging publication receipt.
+    pub(super) staging_digest: Sha256Digest,
+    /// Canonical digest of the finalized release manifest.
+    pub(super) manifest_digest: Sha256Digest,
+    /// Trusted qualification authority key specs.
+    pub(super) qualification_keys: &'a [String],
+    /// Trusted reviewer Ed25519 keys.
+    pub(super) review_keys: &'a [TrustedEd25519Key],
+}
+
 /// Verifies one staging-phase evidence directory for a production destination.
 ///
 /// The directory holds `qualification-report.json`, `signed-qualification.json`,
@@ -356,17 +376,19 @@ pub(super) fn verify_admission(check: AdmissionCheck<'_>) -> Result<Option<Sha25
 /// the exact staging receipt, remain fresh now, and carry the destination's
 /// review threshold; the receipt must be signed by the plan's single
 /// qualification authority.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_staging_evidence(
-    plan: &ReleasePlan,
-    manifest: &ReleaseManifestV1,
-    destination: &str,
-    directory: &Path,
-    staging_digest: Sha256Digest,
-    manifest_digest: Sha256Digest,
-    qualification_keys: &[String],
-    review_keys: &[TrustedEd25519Key],
+    check: &StagingEvidenceCheck<'_>,
 ) -> Result<AdmittedQualification> {
+    let StagingEvidenceCheck {
+        plan,
+        manifest,
+        destination,
+        directory,
+        staging_digest,
+        manifest_digest,
+        qualification_keys,
+        review_keys,
+    } = *check;
     let report_bytes = capture::control_file(
         &directory.join("qualification-report.json"),
         "qualification report",

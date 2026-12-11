@@ -1,7 +1,7 @@
 //! Read-only Git and Nix evaluation that freezes a canonical release plan.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
@@ -532,18 +532,13 @@ fn git_with_global(
     arguments: &[&str],
     global_config: Option<&Path>,
 ) -> Result<Output> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(arguments)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = aos_proc::git::noninteractive_git(root);
+    command.args(arguments);
     if let Some(path) = global_config {
         command.env("GIT_CONFIG_GLOBAL", path);
     }
-    command
-        .output()
+    aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
+        .map(aos_proc::CommandOutput::into_std_output)
         .with_context(|| format!("running git {}", arguments.join(" ")))
 }
 

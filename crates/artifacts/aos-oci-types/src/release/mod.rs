@@ -67,7 +67,9 @@ use crate::media_type::MediaType;
 use crate::model::Descriptor;
 
 pub use evidence::{ContainerReferrers, ContainerSignatureInputEvidence};
-pub use signature::{ContainerDsseEnvelope, ContainerDsseSignature, ContainerSignatureInput};
+pub use signature::{
+    ContainerDsseEnvelope, ContainerDsseSignature, ContainerSignatureInput, dsse_pae,
+};
 
 use evidence::validate_evidence_descriptor;
 use validate::{

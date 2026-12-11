@@ -16,7 +16,7 @@ rayon.workspace = true
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
 aos-http = { workspace = true }
-aos-registry-client = { workspace = true, features = ["signing"] }
+aos-registry-client = { workspace = true, features = ["signing", "cli"] }
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true
 aos-nar.workspace = true
@@ -45,7 +45,6 @@ url = { workspace = true }
 futures-util = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
-libc = { workspace = true }
 git2 = { workspace = true }
 flate2 = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }

@@ -20,8 +20,10 @@ COMMON_DEPS = [
     "//crates/boot/aos-platform-metadata:aos_platform_metadata",
     "//crates/boot/aos-storage-layout:aos_storage_layout",
     "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-archive:aos_archive_codecs",
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-fs:aos_fs",
+    "//crates/core/aos-proc:aos_proc",
     "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/modules/aos-module-format:aos_module_format",
     "//crates/nix/aos-nix:aos_nix",
@@ -46,8 +48,6 @@ COMMON_DEPS = [
     "@aos_crates//:tokio",
     "@aos_crates//:toml",
     "@aos_crates//:url",
-    "@aos_crates//:xz2",
-    "@aos_crates//:zstd",
 ]
 
 rust_library(
@@ -60,7 +60,7 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-client:aos_registry_client",
+        "//crates/registry/aos-registry-client:aos_registry_client_cli",
     ],
 )
 
@@ -130,6 +130,8 @@ rust_test(
         "//crates/registry/aos-registry-client:aos_registry_client_test_support",
         "@aos_crates//:ed25519-dalek",
         "@aos_crates//:ssh-key",
+        "@aos_crates//:xz2",
+        "@aos_crates//:zstd",
     ],
 )
 

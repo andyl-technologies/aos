@@ -26,7 +26,8 @@ fn exact_pin_owner_drop_releases_a_duplicated_writer_descriptor() {
     let store =
         DirectoryExactPinMaterializationStore::open(directory.path()).expect("first writer");
     let inherited = store
-        .writer_lock
+        ._writer_lock
+        .file()
         .try_clone()
         .expect("duplicate inherited writer descriptor");
 

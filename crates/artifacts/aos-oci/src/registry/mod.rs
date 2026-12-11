@@ -8,6 +8,7 @@
 
 #[cfg(unix)]
 mod direct;
+mod http;
 mod publication;
 mod pull;
 mod push;
@@ -15,12 +16,15 @@ mod token_request;
 
 #[cfg(test)]
 mod request_tests;
+#[cfg(test)]
+mod tests;
 
+use http::*;
 pub use push::verified_release_graph;
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -749,8 +753,3 @@ fn has_closed_connection_cause(error: &reqwest::Error) -> bool {
     }
     false
 }
-
-mod http;
-#[cfg(test)]
-mod tests;
-use http::*;

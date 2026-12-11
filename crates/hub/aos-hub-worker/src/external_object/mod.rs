@@ -104,9 +104,11 @@ pub(crate) use stage::{admit_stage_read, read_stage_metadata};
 pub(crate) use stage::{InlineWrite, PreparedInlineWrite};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use stage::{
-    execute_stage, execute_stage_observed, execute_stage_reserving_before_begin,
-    execute_stage_with_signal, fetch as fetch_stage, BeginCapacity,
+    execute_stage, execute_stage_reserving_before_begin, execute_stage_with_signal,
+    fetch as fetch_stage, BeginCapacity,
 };
+#[cfg(all(target_arch = "wasm32", not(feature = "do-e2e")))]
+pub(crate) use stage::execute_stage_observed;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use stage::{
     prepare_stage_identity_with_cutoff, prepare_stage_read_recovery, prepare_stage_request,

@@ -15,6 +15,7 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/core/aos-archive:aos_archive_zstd",
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-fs:aos_fs",
     "//crates/core/aos-sshsig:aos_sshsig",
@@ -31,7 +32,6 @@ COMMON_DEPS = [
     "@aos_crates//:libc",
     "@aos_crates//:rand",
     "@aos_crates//:reqwest",
-    "@aos_crates//:rustix",
     "@aos_crates//:semver",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
@@ -43,7 +43,11 @@ COMMON_DEPS = [
     "@aos_crates//:tokio",
     "@aos_crates//:toml",
     "@aos_crates//:url",
-    "@aos_crates//:zstd",
+]
+
+CLI_DEPS = [
+    "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "@aos_crates//:clap",
 ]
 
 rust_library(
@@ -53,6 +57,16 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS,
+)
+
+rust_library(
+    name = "aos_registry_client_cli",
+    crate_name = "aos_registry_client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["cli"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS + CLI_DEPS,
 )
 
 rust_library(
@@ -66,17 +80,30 @@ rust_library(
 )
 
 rust_library(
+    name = "aos_registry_client_signing_cli",
+    crate_name = "aos_registry_client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["signing", "cli"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS + CLI_DEPS,
+)
+
+rust_library(
     name = "aos_registry_client_test_support",
     crate_name = "aos_registry_client",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["test-support", "signing"],
+    crate_features = ["test-support", "signing", "cli"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    deps = COMMON_DEPS,
+    deps = COMMON_DEPS + CLI_DEPS,
 )
 
 rust_test(
     name = "aos_registry_client_test",
     crate = ":aos_registry_client",
     env = {"PATH": TEST_TOOLS_PATH},
+    deps = [
+        "@aos_crates//:zstd",
+    ],
 )

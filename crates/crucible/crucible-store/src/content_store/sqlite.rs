@@ -15,10 +15,17 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
+use aos_crypto::nonce::try_random_bytes;
+use aos_fs::sqlite::{
+    SqliteError, SqliteProfile, configure as configure_sqlite, open as open_sqlite,
+    open_unconfigured as open_sqlite_unconfigured,
+};
+use aos_fs::{FileLock, FsError, sync_directory};
 use rusqlite::blob::ZeroBlob;
-use rusqlite::{Connection, DatabaseName, OpenFlags, OptionalExtension, params};
-use rustix::fs::{FlockOperation, OFlags, flock};
+use rusqlite::{Connection, DatabaseName, OptionalExtension, params};
+use rustix::fs::OFlags;
 
 use super::admin::{
     InventoryCounter, PhysicalRepairAuthority, persistent_inventory_generation,
@@ -34,6 +41,7 @@ const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_BATCH_OBJECTS: usize = 64;
 const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 const READ_STATEMENT_CACHE_CAPACITY: usize = 3;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// SQLite-backed durable immutable object leaf.
 ///
@@ -90,14 +98,18 @@ impl SqliteBlobBackend {
         ] {
             reject_nonregular_existing(&root.join(name))?;
         }
-        let connection = Connection::open_with_flags(
-            &database_path,
-            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|source| database_error("open-sqlite-blob-database", source))?;
+        let connection = open_sqlite_unconfigured(&database_path, true)
+            .map_err(|source| sqlite_hardening_error("open-sqlite-blob-database", source))?;
         connection
             .execute_batch("PRAGMA auto_vacuum=FULL;")
             .map_err(|source| database_error("configure-sqlite-auto-vacuum", source))?;
+        configure_sqlite(
+            &connection,
+            SqliteProfile::DurableWal {
+                busy_timeout: SQLITE_BUSY_TIMEOUT,
+            },
+        )
+        .map_err(|source| sqlite_hardening_error("configure-sqlite-blob-database", source))?;
         heap_policy.configure_connection(&connection)?;
         let auto_vacuum: i64 = connection
             .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
@@ -110,10 +122,7 @@ impl SqliteBlobBackend {
 
         connection
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=FULL;
-                 PRAGMA foreign_keys=ON;
-                 CREATE TABLE IF NOT EXISTS objects (
+                "CREATE TABLE IF NOT EXISTS objects (
                      id TEXT PRIMARY KEY NOT NULL,
                      body BLOB NOT NULL
                  );
@@ -141,22 +150,22 @@ impl SqliteBlobBackend {
         // also persist the initial database and lock names before publication.
         let lock_path = root.join(LOCK_FILE);
         open_inventory_lock(&lock_path, true)?;
-        File::open(&root)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|source| StoreError::Io {
-                operation: "sync-sqlite-blob-root",
-                path: root.clone(),
-                source,
-            })?;
+        sync_directory(&root).map_err(|error| StoreError::Io {
+            operation: "sync-sqlite-blob-root",
+            path: root.clone(),
+            source: fs_error_to_io(error),
+        })?;
 
         // A source handle may be read while the writer holds its connection
         // through a conditional put or fenced repair. WAL readers need a
         // separate connection so that same-store publication cannot deadlock.
-        let read_connection = Connection::open_with_flags(
+        let read_connection = open_sqlite(
             &database_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            SqliteProfile::ReadOnly {
+                busy_timeout: SQLITE_BUSY_TIMEOUT,
+            },
         )
-        .map_err(|source| database_error("open-sqlite-blob-reader", source))?;
+        .map_err(|source| sqlite_hardening_error("open-sqlite-blob-reader", source))?;
         heap_policy.configure_connection(&read_connection)?;
         // Retain only the three read query plans (inline full read, length
         // lookup for ranged reads, and chunked streaming read). Every execution
@@ -205,15 +214,14 @@ impl SqliteBlobBackend {
         })
     }
 
-    fn acquire_inventory_lock(&self) -> Result<File, StoreError> {
+    fn acquire_inventory_lock(&self) -> Result<FileLock, StoreError> {
         let path = self.root.join(LOCK_FILE);
         let file = open_inventory_lock(&path, false)?;
-        flock(&file, FlockOperation::LockExclusive).map_err(|source| StoreError::Io {
+        FileLock::lock_exclusive(file).map_err(|error| StoreError::Io {
             operation: "lock-sqlite-inventory",
             path,
-            source: io::Error::from_raw_os_error(source.raw_os_error()),
-        })?;
-        Ok(file)
+            source: fs_error_to_io(error),
+        })
     }
 
     fn read_handle(
@@ -503,7 +511,7 @@ impl BlobStoreAdmin for SqliteBlobBackend {
 struct SqliteInventoryFence<'a> {
     backend: &'a SqliteBlobBackend,
     connection: MutexGuard<'a, Connection>,
-    _lock: File,
+    _lock: FileLock,
     instance: [u8; 32],
     generation: u64,
 }
@@ -813,16 +821,10 @@ fn metadata_checksum(instance: [u8; 32], generation: u64) -> [u8; 32] {
 }
 
 fn random_instance() -> Result<[u8; 32], StoreError> {
-    let path = PathBuf::from("/dev/urandom");
-    let mut random = [0_u8; 32];
-    File::open(&path)
-        .and_then(|mut file| file.read_exact(&mut random))
-        .map_err(|source| StoreError::Io {
-            operation: "read-sqlite-blob-instance-randomness",
-            path,
-            source,
-        })?;
-    Ok(random)
+    try_random_bytes::<32>().map_err(|error| StoreError::StreamIo {
+        operation: "read-sqlite-blob-instance-randomness",
+        source: io::Error::other(error),
+    })
 }
 
 fn sqlite_receipt(name: &str, id: ContentId, logical_length: u64) -> PutReceipt {
@@ -840,6 +842,20 @@ fn database_error(operation: &'static str, source: rusqlite::Error) -> StoreErro
     StoreError::StreamIo {
         operation,
         source: io::Error::other(source),
+    }
+}
+
+fn sqlite_hardening_error(operation: &'static str, source: SqliteError) -> StoreError {
+    StoreError::StreamIo {
+        operation,
+        source: io::Error::other(source),
+    }
+}
+
+fn fs_error_to_io(error: FsError) -> io::Error {
+    match error {
+        FsError::Io { source, .. } => source,
+        other => io::Error::other(other),
     }
 }
 

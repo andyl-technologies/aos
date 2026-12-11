@@ -11,7 +11,7 @@ use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::registry::{RegistryTier, registry_policy};
 use aos_release_format::sbom::SpdxDocument;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::scan::{
     LiveQueryConfig, evaluate_findings_with_exceptions, extract_packages_from_sbom_file,
@@ -22,26 +22,7 @@ use super::inventory::{load_native_inventory, verify_component_integrity};
 use super::snapshot::{atomic_write_file, load_exceptions, load_snapshot, parse_osv_report};
 use super::{ADVISORY_DISPOSITION_V1, CalendarDate, MAX_EXCEPTION_DAYS};
 
-/// Exact canonical advisory disposition consumed by `aos maintain release assemble`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdvisoryDispositionV1 {
-    pub schema_version: String,
-    pub plan_digest: Sha256Digest,
-    pub sbom_digest: Sha256Digest,
-    pub reviewed_at: String,
-    pub authority_id: String,
-    pub sources: Vec<AdvisorySource>,
-    pub unresolved_advisories: Vec<String>,
-}
-
-/// One named advisory source snapshot recorded in [`AdvisoryDispositionV1`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdvisorySource {
-    pub name: String,
-    pub snapshot: String,
-}
+pub use aos_release_format::advisory::{AdvisoryDispositionV1, AdvisorySource};
 
 
 /// Summary emitted after generating a release advisory disposition artifact.
@@ -462,9 +443,6 @@ fn load_canonical_sbom(path: &Path) -> Result<(SpdxDocument, Sha256Digest)> {
 }
 
 fn require_utc(value: &str, label: &str) -> Result<SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be an RFC 3339 UTC timestamp");
-    }
-    humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))
+    aos_release_format::validation::parse_utc_rfc3339(value, label)
 }
 

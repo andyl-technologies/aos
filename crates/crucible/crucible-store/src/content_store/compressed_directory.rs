@@ -565,7 +565,7 @@ fn read_at_retry(file: &File, output: &mut [u8], offset: u64) -> std::io::Result
 
 struct CompressedDirectoryInventoryFence<'a> {
     backend: &'a CompressedDirectoryBlobBackend,
-    _lock: File,
+    _lock: aos_fs::FileLock,
     state: DirectoryInventoryState,
 }
 

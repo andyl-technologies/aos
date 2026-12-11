@@ -3,7 +3,7 @@
   lib = import ../../lib {system = pkgs.stdenv.hostPlatform.system;};
   versions = import ../../lib/packages/version.nix;
   dependencies = import ../../lib/packages/module-dependencies.nix;
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  inherit (import ../../lib/testing/helpers.nix) rejects;
   normalize = authored: exact: requirement:
     versions.normalize authored
     == {

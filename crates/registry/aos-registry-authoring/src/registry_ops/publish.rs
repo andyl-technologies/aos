@@ -2,12 +2,15 @@
 
 use crate::provenance::ProvenanceSigner;
 use crate::registry::{objectstore, store};
+use crate::registry_ops::PackageCoordinate;
 use crate::registry_ops::config::{format_size, registry_content_addressed, resolve_registry_name};
 use crate::registry_ops::git::{
     commit_registry_paths, current_git_head, refresh_registry_object_store,
 };
-use crate::registry_ops::images::{PublishedImage, inspect_published_image};
-use crate::registry_ops::metadata::{build_package_toml, record_named_output};
+use crate::registry_ops::images::{
+    PublishedImage, PublishedImageStorePaths, inspect_published_image,
+};
+use crate::registry_ops::metadata::{PackageTomlInput, build_package_toml, record_named_output};
 use crate::registry_ops::provenance::validate_external_provenance_signer;
 use crate::registry_ops::signing::resolve_producer_signing_key;
 use crate::registry_ops::store_paths::{
@@ -282,13 +285,17 @@ pub(crate) async fn publish_to_registry_directory(
         let metadata_info = store.introspect(info_path)?;
         image_infos.push(inspect_published_image(
             img_fmt,
-            payload_info,
-            disk_info,
-            metadata_info,
             contract_schema,
-            pkg_name,
-            pkg_version,
-            &platform,
+            PackageCoordinate {
+                name: pkg_name,
+                version: pkg_version,
+                platform: &platform,
+            },
+            PublishedImageStorePaths {
+                payload: payload_info,
+                disk: disk_info,
+                info: metadata_info,
+            },
         )?);
     }
     let letter = first_letter(pkg_name);
@@ -331,27 +338,30 @@ pub(crate) async fn publish_to_registry_directory(
 
     let new_content = build_package_toml(
         &content,
-        pkg_name,
-        pkg_version,
-        &platform,
-        &info,
-        Some(description),
-        homepage,
-        Some(license),
-        Some(maintainer),
-        sysroot,
-        previous,
-        &image_infos,
-        source_info.as_ref(),
+        &PackageTomlInput {
+            coordinate: PackageCoordinate {
+                name: pkg_name,
+                version: pkg_version,
+                platform: &platform,
+            },
+            info: &info,
+            description: Some(description),
+            homepage,
+            license: Some(license),
+            maintainer: Some(maintainer),
+            sysroot,
+            previous,
+            image_infos: &image_infos,
+            source_info: source_info.as_ref(),
+        },
     )?;
 
     std::fs::write(&toml_path, &new_content)?;
 
     printer.step(3, 4, "Computing realisation graph...");
     let content_addressed = registry_content_addressed(dir) && !no_ca;
-    let store_report =
-        write_store_files(store, dir, &info.path, content_addressed, bless, printer)
-            .with_context(|| format!("writing store/ realisation graph for {}", info.path))?;
+    let store_report = write_store_files(store, dir, &info.path, content_addressed, bless, printer)
+        .with_context(|| format!("writing store/ realisation graph for {}", info.path))?;
     let mut image_store_reports = Vec::with_capacity(image_infos.len() * 3);
     for image in &image_infos {
         for artifact in [&image.payload, &image.store, &image.info_store] {

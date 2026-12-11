@@ -205,7 +205,7 @@ pub(crate) fn resolve_command_scenario(
             "scenario `{value}` is not a regular file"
         )));
     }
-    let bytes = fs::read(path).map_err(|error| {
+    let bytes = read_cli_regular_bytes(path, CLI_SCENARIO_MAX_BYTES).map_err(|error| {
         invalid_scenario(format!("scenario `{value}` could not be read: {error}"))
     })?;
     let form = parse_run_scenario_bytes(value, &bytes)?;
@@ -387,13 +387,7 @@ pub(crate) struct OsSeedEntropySource;
 
 impl SeedEntropySource for OsSeedEntropySource {
     fn generated_seed(&mut self) -> Result<u64, CliError> {
-        let mut bytes = [0u8; 8];
-        let mut device = fs::File::open(OS_ENTROPY_DEVICE).map_err(|error| {
-            CliError::Backend(format!(
-                "could not open OS entropy source before run identity creation: {error}"
-            ))
-        })?;
-        device.read_exact(&mut bytes).map_err(|error| {
+        let bytes = aos_crypto::nonce::try_random_bytes::<8>().map_err(|error| {
             CliError::Backend(format!(
                 "could not read OS entropy source before run identity creation: {error}"
             ))

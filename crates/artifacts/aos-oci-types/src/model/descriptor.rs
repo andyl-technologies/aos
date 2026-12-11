@@ -9,7 +9,6 @@
 //! }
 //! ```
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::{validate_canonical_size, validate_printable_ascii};
@@ -212,8 +211,7 @@ impl Descriptor {
                     actual: data.len(),
                 });
             }
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(data)
+            let decoded = aos_core::encoding::decode_base64_canonical(data)
                 .map_err(|error| Error::invalid("descriptor data", error.to_string()))?;
             self.verify(&decoded)?;
         }

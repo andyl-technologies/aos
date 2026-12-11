@@ -67,6 +67,8 @@ impl fmt::Debug for QemuHotForkWorldAssemblyToken {
 }
 
 mod sealed {
+    /// Internal sealing trait restricting [`super::QemuHotForkWorldChild`] implementations
+    /// to concrete reconciliation owners.
     pub trait QemuHotForkWorldChild {}
 }
 

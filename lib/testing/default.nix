@@ -25,7 +25,10 @@
     inherit (vm) mkVMTest;
   };
   checks = import ./checks.nix;
+  helpers = import ./helpers.nix;
 in {
+  inherit (helpers) verifyAll rejects;
+  mkPassCheck = helpers.mkPassCheck pkgs;
   mkQualificationAbilityScenario = import ./qualification-ability.nix {inherit pkgs lib;};
   mkImageMatrix = import ./image-matrix.nix {inherit pkgs lib;};
   mkQualificationContainerScenario = import ./qualification-container.nix {inherit pkgs lib;};

@@ -30,7 +30,7 @@ use aos_hub_native::db::{
     NewTopologyOperationTarget, NewTopologyOperationTargetRef, RouteSpec, SetSurfaceObject,
     SurfaceTarget,
 };
-use aos_hub_native::domain::{Permission, Principal, Scope};
+use aos_hub_native::domain::{Permission, Principal};
 use aos_hub_native::server::{AppState, router};
 use aos_oci::{
     PlatformSelector, PullOptions, PushOptions, RegistryClient, RegistryReference, TransferEvent,

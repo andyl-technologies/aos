@@ -22,6 +22,7 @@ rust_library(
     deps = [
         "//crates/activation/aos-activation:aos_activation",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
         "//crates/crucible/crucible-guest:crucible_guest",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",

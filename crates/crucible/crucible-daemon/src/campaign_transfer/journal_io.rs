@@ -1,9 +1,10 @@
 //! Durable transfer-journal filesystem operations.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 
+use aos_fs::{AtomicWriteOptions, Durability, FsError, OverwritePolicy, StagedFile};
 use crucible_store::content_store::ContentId;
 
 use crate::anchored_fs::{self, BoundedReadFileError, BoundedReadStage};
@@ -43,24 +44,24 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CampaignTran
         .parent()
         .and_then(Path::parent)
         .ok_or(CampaignTransferJournalError::Corrupt)?;
-    let stem = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .ok_or(CampaignTransferJournalError::Corrupt)?;
-    let temporary = root.join(STAGING_DIRECTORY).join(format!("{stem}.staging"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|source| io_error("create-transfer-staging", &temporary, source))?;
-    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temporary);
-        return Err(io_error("write-transfer-staging", &temporary, source));
-    }
-    fs::rename(&temporary, path)
-        .map_err(|source| io_error("rename-transfer-record", path, source))?;
+    let staging_dir = root.join(STAGING_DIRECTORY);
+    let mut staged = StagedFile::new_in(&staging_dir, path, AtomicWriteOptions::new().mode(0o644))
+        .map_err(|error| io_error("create-transfer-staging", path, fs_error_to_io(error)))?;
+    staged
+        .write_all(bytes)
+        .map_err(|error| io_error("write-transfer-staging", path, fs_error_to_io(error)))?;
+    staged
+        .persist(OverwritePolicy::Replace, Durability::Full)
+        .map_err(|error| io_error("rename-transfer-record", path, fs_error_to_io(error)))?;
     sync_directory(path.parent().ok_or(CampaignTransferJournalError::Corrupt)?)?;
-    sync_directory(&root.join(STAGING_DIRECTORY))
+    sync_directory(&staging_dir)
+}
+
+fn fs_error_to_io(error: FsError) -> io::Error {
+    match error {
+        FsError::Io { source, .. } => source,
+        other => io::Error::other(other),
+    }
 }
 
 pub(super) fn create_journal_directory(path: &Path) -> Result<(), CampaignTransferJournalError> {
@@ -118,7 +119,7 @@ pub(super) fn cleanup_staging(path: &Path) -> Result<(), CampaignTransferJournal
             .map_err(|_| CampaignTransferJournalError::UnexpectedEntry)?;
         let valid_name = name.strip_suffix(".staging").is_some_and(|stem| {
             stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
-        });
+        }) || (name.starts_with('.') && name.ends_with(".tmp"));
         if !valid_name
             || !entry
                 .file_type()

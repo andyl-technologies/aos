@@ -39,7 +39,7 @@
     };
   lock = import ../../lib/packages/resolution-lock.nix {packages = [consumer];};
   reference = consumer.documentation;
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  inherit (import ../../lib/testing/helpers.nix) rejects;
 in {
   envelopesUsePackageReleases = assert interface.deployment.package.version == "9.2.0";
   assert !(interface.deployment ? abilityExports);

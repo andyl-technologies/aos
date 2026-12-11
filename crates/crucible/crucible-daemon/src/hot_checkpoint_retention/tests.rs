@@ -188,7 +188,8 @@ fn final_directory_catalog_owner_releases_a_duplicated_writer_descriptor() {
         DirectoryHotCheckpointFallbackRetentionStore::open(directory.path()).expect("first writer");
     let inherited = store
         .inner
-        .writer_lock
+        ._writer_lock
+        .file()
         .try_clone()
         .expect("duplicate inherited writer descriptor");
     let remaining_owner = store.clone();

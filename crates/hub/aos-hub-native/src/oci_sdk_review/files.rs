@@ -103,7 +103,8 @@ pub(super) fn nar_hash(nix: &Path, store: &Path, expected: &str) -> Result<()> {
             && aos_hub_db::direct_upload::valid_direct_digest(expected),
         "OCI immutable NAR selection differs"
     );
-    let mut child = Command::new(nix)
+    let mut command = Command::new(nix);
+    command
         .args([
             "--extra-experimental-features",
             "nix-command",
@@ -113,62 +114,52 @@ pub(super) fn nar_hash(nix: &Path, store: &Path, expected: &str) -> Result<()> {
         .arg(store)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let mut guard = aos_proc::ProcessGroupGuard::spawn(&mut command)
         .map_err(|_| anyhow::anyhow!("OCI NAR observer cannot start"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let result = (|| {
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("OCI NAR observer has no output"))?;
-        rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK)?;
-        let mut hash = Sha256::new();
-        let mut size = 0_u64;
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "OCI NAR observer exceeded original deadline"
-            );
-            let count = match stdout.read(&mut buffer) {
-                Ok(count) => count,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
-                }
-                Err(_) => anyhow::bail!("OCI NAR observer output failed"),
-            };
-            if count == 0 {
-                break;
-            }
-            size = size
-                .checked_add(u64::try_from(count)?)
-                .ok_or_else(|| anyhow::anyhow!("OCI NAR byte count overflows"))?;
-            ensure!(size <= NAR_LIMIT, "OCI NAR exceeds its byte bound");
-            hash.update(&buffer[..count]);
-        }
-        let hash = hex::encode(hash.finalize());
+    let mut stdout = guard
+        .take_stdout()
+        .ok_or_else(|| anyhow::anyhow!("OCI NAR observer has no output"))?;
+    rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK)?;
+    let mut hash = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
         ensure!(
-            size > 0 && hash == expected,
-            "OCI immutable NAR bytes differ"
+            std::time::Instant::now() < deadline,
+            "OCI NAR observer exceeded original deadline"
         );
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return result;
+        let count = match stdout.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            Err(_) => anyhow::bail!("OCI NAR observer output failed"),
+        };
+        if count == 0 {
+            break;
+        }
+        size = size
+            .checked_add(u64::try_from(count)?)
+            .ok_or_else(|| anyhow::anyhow!("OCI NAR byte count overflows"))?;
+        ensure!(size <= NAR_LIMIT, "OCI NAR exceeds its byte bound");
+        hash.update(&buffer[..count]);
     }
+    let hash = hex::encode(hash.finalize());
+    ensure!(
+        size > 0 && hash == expected,
+        "OCI immutable NAR bytes differ"
+    );
     // EOF does not establish child completion. Keep the same deadline while
     // waiting for the selected observer to exit after its output has closed.
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = guard.try_wait()? {
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = guard.terminate(std::time::Duration::ZERO);
             anyhow::bail!("OCI NAR observer exceeded original deadline");
         }
         std::thread::sleep(std::time::Duration::from_millis(5));

@@ -19,7 +19,7 @@ mod spool;
 
 pub use spool::{CompressedSpool, streaming_compress_to_file};
 
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -201,40 +201,15 @@ pub fn decompress_nar(data: &[u8], compression: &str) -> Result<Vec<u8>> {
 }
 
 fn decompress_nar_bounded(data: &[u8], compression: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    match compression {
-        "zstd" => {
-            let decoder = zstd::Decoder::new(data).context("opening zstd NAR decoder")?;
-            read_to_end_bounded(decoder, max_bytes)
-        }
-        "xz" => {
-            // Enable CONCATENATED so multi-stream .nar.xz archives match
-            // `xz -d -c`, while bounding liblzma's dictionary memory.
-            let stream = xz2::stream::Stream::new_stream_decoder(
-                MAX_XZ_DECODER_MEMORY_BYTES,
-                xz2::stream::CONCATENATED,
-            )
-            .context("opening bounded xz NAR decoder")?;
-            let decoder = xz2::read::XzDecoder::new_stream(data, stream);
-            read_to_end_bounded(decoder, max_bytes)
-        }
-        "none" | "" => {
-            if data.len() > max_bytes {
-                anyhow::bail!("NAR exceeds the {max_bytes}-byte decompression limit");
-            }
-            Ok(data.to_vec())
-        }
-        other => anyhow::bail!("unsupported decompression: {other}"),
-    }
-}
-
-fn read_to_end_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>> {
-    aos_core::io::read_bounded(reader, max_bytes).map_err(|error| match error {
-        aos_core::io::BoundedReadError::ExceedsLimit { limit } => {
+    let codec = aos_archive::Codec::from_nar_compression(compression)
+        .map_err(|_| anyhow::anyhow!("unsupported decompression: {compression}"))?;
+    let limits = aos_archive::DecodeLimits::new(max_bytes as u64)
+        .with_max_memory(MAX_XZ_DECODER_MEMORY_BYTES);
+    aos_archive::decompress_to_vec(data, codec, limits).map_err(|error| match error {
+        aos_archive::ArchiveError::ExceedsOutputLimit { limit } => {
             anyhow::anyhow!("decompressed NAR exceeds the {limit}-byte decompression limit")
         }
-        aos_core::io::BoundedReadError::Io(source) => {
-            anyhow::Error::new(source).context("decompressing NAR")
-        }
+        other => anyhow::Error::new(other).context("decompressing NAR"),
     })
 }
 

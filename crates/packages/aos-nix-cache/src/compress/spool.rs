@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -19,6 +19,7 @@ use std::sync::{
 use anyhow::{Context as _, Result};
 use aos_core::store_path::StorePathRef;
 use aos_nix::{aos_nix_env, store_dir};
+use aos_proc::ProcessGroupGuard;
 use sha2::{Digest as _, Sha256};
 
 const COPY_BYTES: usize = 64 * 1024;
@@ -60,32 +61,12 @@ impl CompressedSpool {
     }
 }
 
-struct ChildCustody(Option<Child>);
-
-impl ChildCustody {
-    fn finish(&mut self) -> Result<()> {
-        let child = self
-            .0
-            .as_mut()
-            .context("cache compression process is unavailable")?;
-        let status = child
-            .wait()
-            .context("waiting for cache compression process")?;
-        self.0 = None;
-        anyhow::ensure!(status.success(), "cache compression source or codec failed");
-        Ok(())
-    }
-}
-
-impl Drop for ChildCustody {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            // A failed/cancelled pipeline must not leave children producing
-            // bytes or blocking on a pipe whose consumer disappeared.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
+fn finish_guarded_child(child: ProcessGroupGuard) -> Result<()> {
+    let status = child
+        .wait()
+        .context("waiting for cache compression process")?;
+    anyhow::ensure!(status.success(), "cache compression source or codec failed");
+    Ok(())
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -100,10 +81,7 @@ impl Drop for CancelOnDrop {
 /// `/var/lib/aos/store`, or `configured_store_dir`, with no `..` traversal or
 /// embedded NUL bytes.
 fn validate_store_path_with_dir(store_path: &str, configured_store_dir: &str) -> Result<()> {
-    anyhow::ensure!(
-        store_path.len() <= 4096,
-        "invalid cache compression source"
-    );
+    anyhow::ensure!(store_path.len() <= 4096, "invalid cache compression source");
 
     let configured = configured_store_dir.trim_end_matches('/');
     let valid = StorePathRef::parse_in_dir(store_path, CANONICAL_NIX_STORE_DIR).is_ok()
@@ -226,47 +204,36 @@ fn pipeline(
     maximum_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<CompressedSpool> {
-    let mut dump = ChildCustody(Some(
-        dump_command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("starting cache source dump")?,
-    ));
+    dump_command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut dump =
+        ProcessGroupGuard::spawn(&mut dump_command).context("starting cache source dump")?;
     let stdout = dump
-        .0
-        .as_mut()
-        .and_then(|child| child.stdout.take())
+        .take_stdout()
         .context("cache source pipe is unavailable")?;
-    let mut codec = ChildCustody(None);
-    let mut input: Box<dyn std::io::Read> = match codec_command {
-        None => Box::new(stdout),
-        Some(mut command) => {
-            codec.0 = Some(
+    let (codec, mut input): (Option<ProcessGroupGuard>, Box<dyn std::io::Read>) =
+        match codec_command {
+            None => (None, Box::new(stdout)),
+            Some(mut command) => {
                 command
                     .stdin(Stdio::from(stdout))
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("starting cache compression codec")?,
-            );
-            Box::new(
-                codec
-                    .0
-                    .as_mut()
-                    .and_then(|child| child.stdout.take())
-                    .context("cache codec pipe is unavailable")?,
-            )
-        }
-    };
+                    .stderr(Stdio::null());
+                let mut codec = ProcessGroupGuard::spawn(&mut command)
+                    .context("starting cache compression codec")?;
+                let codec_stdout = codec
+                    .take_stdout()
+                    .context("cache codec pipe is unavailable")?;
+                (Some(codec), Box::new(codec_stdout))
+            }
+        };
     let result = copy_spool(&mut input, maximum_bytes, cancelled);
     // Close the last pipe before waiting/killing either producer.
     drop(input);
     let spool = result?;
-    if codec.0.is_some() {
-        codec.finish()?;
+    if let Some(codec) = codec {
+        finish_guarded_child(codec)?;
     }
-    dump.finish()?;
+    finish_guarded_child(dump)?;
     Ok(spool)
 }
 

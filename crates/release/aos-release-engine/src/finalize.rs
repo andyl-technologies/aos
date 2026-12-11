@@ -1,8 +1,7 @@
 //! Atomic release-bundle closure and threshold manifest signing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File};
 use std::path::Path;
 use std::time::Duration;
 
@@ -415,16 +414,10 @@ fn encode_journal(entries: &[JournalEntry]) -> Result<Vec<u8>> {
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    aos_fs::write_new(path, bytes, 0o644)
+        .with_context(|| format!("writing new release file {}", path.display()))
 }
 
 fn require_utc(value: &str) -> Result<()> {
-    if !value.ends_with('Z') {
-        bail!("release finalization time must be RFC 3339 UTC");
-    }
-    humantime::parse_rfc3339(value).context("parsing release finalization time")?;
-    Ok(())
+    aos_release_format::validation::require_utc_rfc3339(value, "release finalization time")
 }

@@ -85,21 +85,23 @@ fn failed_codec_cancelled_copy_and_disk_limit_never_return_partial_spool() {
 fn store_path_validation_accepts_aos_and_nix_stores_and_rejects_traversal() {
     let hash = "0123456789abcdfghijklmnpqrsvwxyz";
 
-    assert!(validate_store_path_with_dir(
-        &format!("/nix/store/{hash}-hello-1.0"),
-        "/nix/store"
-    )
-    .is_ok());
-    assert!(validate_store_path_with_dir(
-        &format!("/var/lib/aos/store/{hash}-hello-1.0"),
-        "/nix/store"
-    )
-    .is_ok());
-    assert!(validate_store_path_with_dir(
-        &format!("/srv/custom/store/{hash}-hello-1.0"),
-        "/srv/custom/store/"
-    )
-    .is_ok());
+    assert!(
+        validate_store_path_with_dir(&format!("/nix/store/{hash}-hello-1.0"), "/nix/store").is_ok()
+    );
+    assert!(
+        validate_store_path_with_dir(
+            &format!("/var/lib/aos/store/{hash}-hello-1.0"),
+            "/nix/store"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_store_path_with_dir(
+            &format!("/srv/custom/store/{hash}-hello-1.0"),
+            "/srv/custom/store/"
+        )
+        .is_ok()
+    );
 
     for invalid in [
         format!("/tmp/store/{hash}-hello-1.0"),
@@ -122,7 +124,10 @@ fn store_path_validation_accepts_aos_and_nix_stores_and_rejects_traversal() {
 #[test]
 fn spool_dir_prefers_xdg_cache_then_home_then_var_tmp_and_creates_disk_spool() {
     assert_eq!(
-        resolve_spool_dir_from(Some(OsStr::new("/var/cache/custom")), Some(OsStr::new("/home/u"))),
+        resolve_spool_dir_from(
+            Some(OsStr::new("/var/cache/custom")),
+            Some(OsStr::new("/home/u"))
+        ),
         PathBuf::from("/var/cache/custom/aos/nix-cache-spool")
     );
     assert_eq!(
@@ -133,7 +138,10 @@ fn spool_dir_prefers_xdg_cache_then_home_then_var_tmp_and_creates_disk_spool() {
         resolve_spool_dir_from(Some(OsStr::new("relative/cache")), None),
         PathBuf::from("/var/tmp")
     );
-    assert_eq!(resolve_spool_dir_from(None, None), PathBuf::from("/var/tmp"));
+    assert_eq!(
+        resolve_spool_dir_from(None, None),
+        PathBuf::from("/var/tmp")
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let nested = dir.path().join("aos").join("nix-cache-spool");
@@ -147,7 +155,10 @@ fn spool_dir_prefers_xdg_cache_then_home_then_var_tmp_and_creates_disk_spool() {
     )
     .unwrap();
     assert_eq!(spool.byte_size(), 18);
-    assert_eq!(spool.sha256(), hex::encode(Sha256::digest(b"disk-spool-payload")));
+    assert_eq!(
+        spool.sha256(),
+        hex::encode(Sha256::digest(b"disk-spool-payload"))
+    );
 }
 
 #[tokio::test]
@@ -164,19 +175,17 @@ async fn actual_nix_dump_zstd_and_xz_spool_roundtrip_exact_nar_bytes() {
             .await
             .unwrap();
         let (file, _, _) = spool.into_parts();
-        let mut decoder = ChildCustody(Some(
-            Command::new(codec)
-                .args(["-d", "-c"])
-                .stdin(Stdio::from(file))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        ));
-        let mut input = decoder.0.as_mut().unwrap().stdout.take().unwrap();
+        let mut decoder_cmd = Command::new(codec);
+        decoder_cmd
+            .args(["-d", "-c"])
+            .stdin(Stdio::from(file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut decoder = ProcessGroupGuard::spawn(&mut decoder_cmd).unwrap();
+        let mut input = decoder.take_stdout().unwrap();
         let decoded = copy_spool(&mut input, 1024 * 1024, &AtomicBool::new(false)).unwrap();
         drop(input);
-        decoder.finish().unwrap();
+        finish_guarded_child(decoder).unwrap();
         assert_eq!(decoded.byte_size(), original_size);
         assert_eq!(decoded.sha256(), original_sha);
     }

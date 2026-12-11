@@ -35,8 +35,12 @@ pub(crate) fn registered_roots(uki: &Path) -> Result<BTreeSet<PathBuf>> {
     );
     file.seek(SeekFrom::Start(range.offset))?;
 
-    let decoder = zstd::stream::read::Decoder::new(file.take(range.length))
-        .context("opening candidate initrd zstd stream")?;
+    let decoder = aos_archive::open_decoder(
+        file.take(range.length),
+        aos_archive::Codec::Zstd,
+        aos_archive::DecodeLimits::new(MAX_ARCHIVE_BYTES),
+    )
+    .context("opening candidate initrd zstd stream")?;
     registration_from_archive(decoder)
 }
 
@@ -51,8 +55,12 @@ pub(crate) fn registered_roots(uki: &Path) -> Result<BTreeSet<PathBuf>> {
 /// document bounds, missing registration, or invalid registration records.
 pub(crate) fn registered_initrd_roots(initrd: &Path) -> Result<BTreeSet<PathBuf>> {
     let file = File::open(initrd).context("opening immutable running initrd")?;
-    let decoder =
-        zstd::stream::read::Decoder::new(file).context("opening running initrd zstd stream")?;
+    let decoder = aos_archive::open_decoder(
+        file,
+        aos_archive::Codec::Zstd,
+        aos_archive::DecodeLimits::new(MAX_ARCHIVE_BYTES),
+    )
+    .context("opening running initrd zstd stream")?;
     registration_from_archive(decoder)
 }
 

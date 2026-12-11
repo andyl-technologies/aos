@@ -1213,7 +1213,7 @@ impl Read for AuthenticatingEncryptedReader {
 
 struct EncryptedDirectoryInventoryFence<'a> {
     backend: &'a EncryptedDirectoryBlobBackend,
-    _lock: File,
+    _lock: aos_fs::FileLock,
     state: DirectoryInventoryState,
 }
 

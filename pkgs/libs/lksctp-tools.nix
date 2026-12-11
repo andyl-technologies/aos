@@ -1,17 +1,14 @@
 ##! lksctp-tools — Linux SCTP userspace library and tools
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  autoconf,
-  automake,
-  libtool,
+  buildPackages,
   m4,
 }: let
   version = "1.0.21";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "lksctp-tools";
     smokeTest = lib.qualification.commandProbe {
@@ -102,38 +99,18 @@ in
       hash = "sha256-hzi/F+z/u+JECm4v+vHLzrtjP8mdY9iHYa81wCpXGJM=";
     };
 
-    buildDeps = [gnumake autoconf automake libtool m4];
+    extraBuildDeps = [m4];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd lksctp-tools-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          export ACLOCAL_PATH="${libtool}/share/aclocal''${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
-          autoreconf -fi
-          ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --enable-shared \
-            --enable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    autoreconf = true;
+    dontDisableStatic = true;
+    preConfigure = ''
+      export ACLOCAL_PATH="${buildPackages.libtool}/share/aclocal''${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+    '';
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
     ];
 
     checks = {

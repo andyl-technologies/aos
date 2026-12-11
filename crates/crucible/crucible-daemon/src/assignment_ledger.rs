@@ -20,7 +20,6 @@
 //!   attempts/<two-hex>/<attempt-key-hash>
 //! ```
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 

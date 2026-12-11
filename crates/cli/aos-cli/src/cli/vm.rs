@@ -48,6 +48,7 @@ pub struct VmRmArgs {
     pub force: bool,
 }
 
+/// Selects the QEMU virtualization accelerator used by `aos vm run`.
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 pub enum VmAcceleration {
     /// Use KVM on Linux or HVF on macOS, otherwise use software emulation.

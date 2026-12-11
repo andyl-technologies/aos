@@ -248,7 +248,7 @@ fn marker_publication_only_refreshes_its_partition_after_a_durable_write() {
         &marker,
         "/dev/vda",
         OPERATOR_LABEL,
-        operation_deadline(2_000).expect("deadline"),
+        Deadline::from_timeout_ms(2_000).expect("deadline"),
         |executable, arguments, budget, _| {
             assert!(budget > 0 && budget <= 2_000);
             calls.push((
@@ -294,7 +294,7 @@ fn marker_publication_propagates_write_and_refresh_failures() {
             &marker,
             "/dev/vda",
             OPERATOR_LABEL,
-            operation_deadline(2_000).expect("deadline"),
+            Deadline::from_timeout_ms(2_000).expect("deadline"),
             |_, _, _, _| {
                 calls += 1;
                 if calls == failing_call {
@@ -313,7 +313,7 @@ fn marker_publication_propagates_write_and_refresh_failures() {
 fn repart_timeout_uses_only_bounded_read_only_verification() {
     let mut calls = Vec::new();
     apply_repart(
-        operation_deadline(60_000).expect("deadline"),
+        Deadline::from_timeout_ms(60_000).expect("deadline"),
         |dry_run, json, budget| {
             calls.push((dry_run, json, budget));
             if !dry_run {
@@ -330,10 +330,13 @@ fn repart_timeout_uses_only_bounded_read_only_verification() {
 #[test]
 fn repart_tool_failure_cannot_enter_timeout_recovery() {
     let mut calls = 0;
-    let error = apply_repart(operation_deadline(60_000).expect("deadline"), |_, _, _| {
-        calls += 1;
-        bail!("formatter failed");
-    })
+    let error = apply_repart(
+        Deadline::from_timeout_ms(60_000).expect("deadline"),
+        |_, _, _| {
+            calls += 1;
+            bail!("formatter failed");
+        },
+    )
     .expect_err("ordinary failure");
 
     assert_eq!(calls, 1);
@@ -350,7 +353,7 @@ fn repart_timeout_cannot_accept_empty_partial_or_unreadable_layout() {
     ] {
         let mut calls = 0;
         let result = apply_repart(
-            operation_deadline(10_000).expect("deadline"),
+            Deadline::from_timeout_ms(10_000).expect("deadline"),
             |dry_run, _, budget| {
                 assert!(budget > 0 && budget <= 10_000);
                 calls += 1;

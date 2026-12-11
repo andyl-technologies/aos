@@ -1,11 +1,10 @@
 ##! GNU Parted — Partition table editor and library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
   buildPackages,
-  gnumake,
   pkg-config,
   check,
   gettext,
@@ -20,7 +19,7 @@
 }: let
   version = "3.7";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "parted";
     smokeTest = lib.qualification.commandProbe {
@@ -113,8 +112,7 @@ in
       urls = ["https://ftpmirror.gnu.org/parted/parted-${version}.tar.xz"];
       hash = "sha256-AI3ldWGk88JaBkjmbtEeezC+STiJtkM0ptcPLBlR73s=";
     };
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
       check
       dosfstools
@@ -126,57 +124,36 @@ in
     # The interactive CLI links ncurses directly alongside readline.
     runtimeDeps = [gettext lvm2 ncurses readline util-linux];
     propagatedDeps = [util-linux];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd parted-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          find tests -type f | while read -r script; do
-            first=$(head -n 1 "$script" 2>/dev/null || true)
-            case "$first" in
-              '#!'*python*) sed -i "1s|.*|#!${python3}/bin/python3|" "$script" ;;
-              '#!'*perl*) sed -i "1s|.*|#!${perl}/bin/perl|" "$script" ;;
-              '#!'*sh*|'#!'*bash*) sed -i "1s|.*|#!$CONFIG_SHELL|" "$script" ;;
-            esac
-          done
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # The test executables run on the target, so their Check library
-            # must not come from the native build dependency splice.
-            export PKG_CONFIG_PATH=${check}/lib/pkgconfig:$PKG_CONFIG_PATH
-          ''
-          + ''./configure $configureFlags --prefix="$out"'';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        script = ''
-          export LOCPATH=${buildPackages.glibc-locales}/lib/locale
-          export LC_ALL=C.UTF-8
-          make check
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          "$out/sbin/parted" --version | grep -q '${version}'
-        '';
-      }
-    ];
+
+    dontDisableStatic = true;
+    postPatch = ''
+      find tests -type f | while read -r script; do
+        first=$(head -n 1 "$script" 2>/dev/null || true)
+        case "$first" in
+          '#!'*python*) sed -i "1s|.*|#!${python3}/bin/python3|" "$script" ;;
+          '#!'*perl*) sed -i "1s|.*|#!${perl}/bin/perl|" "$script" ;;
+          '#!'*sh*|'#!'*bash*) sed -i "1s|.*|#!$CONFIG_SHELL|" "$script" ;;
+        esac
+      done
+    '';
+
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+      # The test executables run on the target, so their Check library
+      # must not come from the native build dependency splice.
+      export PKG_CONFIG_PATH=${check}/lib/pkgconfig:$PKG_CONFIG_PATH
+    '';
+
+    doCheck = true;
+    doCrossCheck = true;
+    checkPhase = ''
+      export LOCPATH=${buildPackages.glibc-locales}/lib/locale
+      export LC_ALL=C.UTF-8
+      make check
+    '';
+
+    postInstall = ''
+      "$out/sbin/parted" --version | grep -q '${version}'
+    '';
     checks = {
       testing,
       self,

@@ -4,7 +4,7 @@ use crate::process::run_native;
 use crate::{PROVISIONING_MARKER_TYPE_GUID, resolve_root_disk};
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Observation, validate_purpose_action};
 use aos_storage_layout::{
     CanonicalProvisioningSource, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL,
     ProvisioningMarkerObservation, ProvisioningMarkerState, normalize_marker_uuid,
@@ -70,9 +70,12 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     );
     let result = match action {
         "remove" => json!({}),
-        "observe" => {
-            json!({"status":if invocation.action==Action::Remove {"absent"}else{"retry-safe"}})
+        "observe" => if invocation.action == Action::Remove {
+            Observation::Absent
+        } else {
+            Observation::RetrySafe
         }
+        .into_wire_json(),
         _ => {
             json!({"marker":observe_marker(&input.lsblk,&input.root_device,invocation.effect.timeout_ms)?})
         }

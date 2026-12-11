@@ -1,12 +1,17 @@
 //! Shared fixtures for registry operation tests.
 
+#[cfg(test)]
+use crate::provenance::sign_statement_dsse_jsonl;
 use crate::registry::{keys, store};
+use crate::registry_ops::PackageCoordinate;
 use crate::registry_ops::attestation::package_nar_root_digest;
 use crate::registry_ops::git::{config_set, init_repo};
 use crate::registry_ops::images::files::{
     open_stable_regular_file_with_links, sha256_open_file, verify_stable_regular_file,
 };
-use crate::registry_ops::images::{PublishedImage, inspect_published_image};
+use crate::registry_ops::images::{
+    PublishedImage, PublishedImageStorePaths, inspect_published_image,
+};
 use crate::registry_ops::provenance::{
     LocalPackageProvenanceSigner, PublishProvenanceArtifact, publish_provenance_ref,
     publish_provenance_statement,
@@ -24,8 +29,6 @@ use aos_oci_types::{
 };
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::provenance::TrustedProvenanceKey;
-#[cfg(test)]
-use crate::provenance::sign_statement_dsse_jsonl;
 use aos_registry_client::registry::keys::{KeysToml, RevokedKey, RosterKey};
 use aos_registry_client::registry::store::{DepEdge, NarBytes, Realisation};
 use aos_registry_client::types::{ApmSettings, ProfileScope};
@@ -150,13 +153,17 @@ pub(in crate::registry_ops) fn inspect_test_image(
     let (disk_store, info_store) = write_test_image_projections(&payload)?;
     inspect_published_image(
         format,
-        payload,
-        disk_store,
-        info_store,
         "aos.test-boot-artifacts/v1",
-        "test",
-        release,
-        platform,
+        PackageCoordinate {
+            name: "test",
+            version: release,
+            platform,
+        },
+        PublishedImageStorePaths {
+            payload,
+            disk: disk_store,
+            info: info_store,
+        },
     )
 }
 
@@ -508,9 +515,11 @@ pub(in crate::registry_ops) fn sample_transparency_provenance()
     let signer = test_provenance_signer();
     let statement = publish_provenance_statement(
         TEST_PROVENANCE_REGISTRY,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         binding_digest,

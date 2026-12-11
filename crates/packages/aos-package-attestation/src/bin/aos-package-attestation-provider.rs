@@ -10,7 +10,6 @@ const NONCE_PATH: &str = "/run/aos-attest/nonce";
 const EVENT_LOG_PATH: &str = "/run/log/aos-packages.cel";
 const OUTPUT_DIRECTORY: &str = "/var/lib/aos-attest/quote";
 const RESULT_PATH: &str = "/var/lib/aos-attest/quote.json";
-const TEMPORARY_RESULT_PATH: &str = "/var/lib/aos-attest/quote.json.tmp";
 
 fn main() {
     if let Err(error) = run() {
@@ -24,7 +23,6 @@ fn run() -> Result<()> {
     let event_log_path = Path::new(EVENT_LOG_PATH);
     let output_directory = Path::new(OUTPUT_DIRECTORY);
     let result_path = Path::new(RESULT_PATH);
-    let temporary_result_path = Path::new(TEMPORARY_RESULT_PATH);
 
     let result = (|| -> Result<()> {
         if !aos_package_attestation::tpm_available()? {
@@ -42,15 +40,17 @@ fn run() -> Result<()> {
 
         remove_directory_if_present(output_directory)?;
         remove_file_if_present(result_path)?;
-        remove_file_if_present(temporary_result_path)?;
 
         let quote = aos_package_attestation::produce_package_quote(nonce.trim(), output_directory)?;
         let mut encoded =
             serde_json::to_vec(&quote).context("serializing package-attestation result")?;
         encoded.push(b'\n');
-        fs::write(temporary_result_path, encoded)
-            .with_context(|| format!("writing {}", temporary_result_path.display()))?;
-        fs::rename(temporary_result_path, result_path).with_context(|| {
+        aos_fs::write_atomic(
+            result_path,
+            &encoded,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| {
             format!(
                 "publishing package-attestation result {}",
                 result_path.display()
@@ -59,8 +59,7 @@ fn run() -> Result<()> {
         Ok(())
     })();
 
-    let cleanup = remove_file_if_present(nonce_path)
-        .and_then(|()| remove_file_if_present(temporary_result_path));
+    let cleanup = remove_file_if_present(nonce_path);
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),

@@ -365,6 +365,9 @@ pub(super) fn diagnostic_tail(stderr: &[u8]) -> String {
 fn bounded_output(
     mut command: Command,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
+    use std::os::unix::process::CommandExt as _;
+
+    command.process_group(0);
     let mut child = command.spawn().context("spawning artifact materializer")?;
     let stdout = child
         .stdout

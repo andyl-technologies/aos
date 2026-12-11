@@ -5,7 +5,30 @@
 //! coordinator. Protected external bindings use their existing leased reader
 //! and permanent per-key write coordinator, including unknown-effect retention.
 
-use super::*;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result};
+use aos_hub_db::storage_work::{
+    StorageBindingPublication, StorageWorkOperation, StorageWorkOutcome, StorageWorkPlan,
+    StorageWorkResult,
+};
+use aos_hub_model::storage::PartTag;
+use aos_hub_service::fetch::SurfaceFetch;
+use aos_hub_service::s3surface::S3Surface;
+use aos_hub_service::surface_write::SurfaceWrite;
+use aos_registry_format::object_bundle;
+use sha2::{Digest as _, Sha256};
+use worker::Env;
+
+use crate::consoleports::WorkerEgressClient;
+use crate::r2_adapter::R2Contract;
+
+use super::r2::{
+    R2SurfaceFetch, WorkerR2BucketAdapter, hybrid_r2_abort_multipart, hybrid_r2_create_multipart,
+    hybrid_r2_upload_part,
+};
+use super::s3::{S3SurfaceFetch, S3Write};
+use super::storage_work::storage_work_result;
 
 pub(crate) async fn execute(
     env: &Env,

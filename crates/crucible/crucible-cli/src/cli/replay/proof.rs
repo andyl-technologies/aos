@@ -174,7 +174,7 @@ pub(super) fn replay_bisect_artifacts(
     artifact_bytes: &[u8],
     bounded_scheduler_preemption: bool,
 ) -> Result<ReplayBisectionReport, CliError> {
-    let other_bytes = fs::read(other_path)?;
+    let other_bytes = read_cli_regular_bytes(other_path, CLI_ARTIFACT_MAX_BYTES)?;
     let other_artifact = validate_replayable_reproduction_artifact(cli, &other_bytes)?;
     if replay_uses_live_qemu(cli)? {
         replay_embedded_model_artifact(&other_artifact)?.ok_or_else(|| {

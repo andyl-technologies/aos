@@ -10,6 +10,7 @@ anyhow.workspace = true
 aos-activation.workspace = true
 aos-boot-media.workspace = true
 aos-core.workspace = true
+aos-fs.workspace = true
 aos-module-format.workspace = true
 aos-storage-layout.workspace = true
 serde.workspace = true

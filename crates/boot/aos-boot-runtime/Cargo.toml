@@ -8,16 +8,18 @@ description = "Retained boot preparation, image staging, boot selection, and ini
 [features]
 default = ["boot-tools"]
 # The preparation handler also runs before the complete image tooling is present.
-boot-tools = ["dep:aos-boot-identity", "dep:aos-boot-media", "dep:aos-fs", "dep:aos-nix", "dep:aos-release-format", "dep:hex", "dep:sha2", "dep:rustix", "dep:tempfile", "dep:zstd"]
+boot-tools = ["dep:aos-archive", "dep:aos-boot-identity", "dep:aos-boot-media", "dep:aos-fs", "dep:aos-nix", "dep:aos-proc", "dep:aos-release-format", "dep:hex", "dep:sha2", "dep:rustix", "dep:tempfile", "dep:zstd"]
 
 [dependencies]
 anyhow.workspace = true
 aos-activation.workspace = true
+aos-archive = { workspace = true, features = ["zstd"], optional = true }
 aos-boot-identity = { workspace = true, optional = true }
 aos-boot-media = { workspace = true, optional = true }
 aos-core.workspace = true
 aos-fs = { workspace = true, optional = true }
 aos-nix = { workspace = true, optional = true }
+aos-proc = { workspace = true, optional = true }
 aos-release-format = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 serde.workspace = true

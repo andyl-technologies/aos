@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 aws-sdk-s3 = { workspace = true }
 crucible-store = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

@@ -15,6 +15,7 @@ PACKAGE = aos_rust_package(
 CLIENT_SRCS = glob(["src/**/*.rs"])
 
 COMMON_DEPS = [
+    "//crates/core/aos-http:aos_http",
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
     "@aos_crates//:bytes",
     "@aos_crates//:futures-util",

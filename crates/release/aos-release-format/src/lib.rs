@@ -10,8 +10,10 @@
 //! - [`canonical`] parses strict JSON and produces canonical bytes.
 //! - [`digest`] defines typed, domain-separated SHA-256 identities.
 //! - [`platform`] defines the closed package and image matrix.
+//! - [`advisory`] defines the canonical release advisory-disposition contract.
 //! - [`artifact`] defines immutable bundle members and relationships.
 //! - [`registry`] classifies registry identities, tiers, and channel kinds.
+//! - [`pcr_policy`] defines measured-boot TPM PCR policy and `.pcrsig` wire contracts.
 //! - [`plan`] freezes release intent, publication surfaces, and destinations
 //!   before build effects begin.
 //! - [`artifact_profile`] binds baked client settings to the release registry.
@@ -32,6 +34,7 @@
 //! - [`state`] defines the append-only, per-destination release journal.
 //! - [`receipt`] binds publication, qualification, and channel operations on
 //!   Hub and static surfaces.
+//! - [`validation`] provides shared RFC 3339 UTC and structural validators.
 //! - [`verify`] verifies complete release values, captured bundle bytes, and
 //!   journals.
 //!
@@ -61,6 +64,7 @@ mod assurance_tests;
 #[cfg(test)]
 mod native_adapter_matrix_tests;
 
+pub mod advisory;
 pub mod artifact;
 pub mod artifact_profile;
 pub mod build;
@@ -70,6 +74,7 @@ pub mod fitness;
 pub mod inventory;
 pub mod manifest;
 pub mod multiparty;
+pub mod pcr_policy;
 pub mod plan;
 pub mod platform;
 pub mod profile_override;
@@ -86,7 +91,7 @@ pub mod sbom;
 pub mod signing;
 pub mod state;
 pub mod tuf;
-mod validation;
+pub mod validation;
 pub mod verify;
 
 pub use digest::Sha256Digest;

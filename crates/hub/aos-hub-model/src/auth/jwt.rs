@@ -289,7 +289,7 @@ impl JwtKeys {
         ttl_secs: i64,
         provenance: BearerProvenance,
     ) -> Result<String> {
-        let now = unix_now()?;
+        let now = crate::clock::now_unix_secs();
         let requested_expiry = now
             .checked_add(ttl_secs)
             .context("access token lifetime overflow")?;
@@ -339,7 +339,7 @@ impl JwtKeys {
         if claims.authz_version != AUTHORIZATION_CLAIMS_VERSION {
             bail!("JWT was minted for an incompatible authorization model");
         }
-        let now = unix_now()?;
+        let now = crate::clock::now_unix_secs();
         if claims.exp <= now {
             bail!("JWT has expired");
         }
@@ -357,7 +357,7 @@ impl JwtKeys {
         if !(1..=900).contains(&ttl_secs) {
             bail!("OCI token lifetime must be between 1 and 900 seconds");
         }
-        let now = unix_now()?;
+        let now = crate::clock::now_unix_secs();
         let claims = OciClaims {
             oci_version: OCI_AUTHORIZATION_CLAIMS_VERSION.to_string(),
             sub: grant.subject.clone(),
@@ -419,7 +419,7 @@ impl JwtKeys {
         if claims.oci_version != OCI_AUTHORIZATION_CLAIMS_VERSION {
             bail!("OCI token was minted for an incompatible authorization model");
         }
-        let now = unix_now()?;
+        let now = crate::clock::now_unix_secs();
         if claims.exp <= now || claims.iat > now || claims.exp - claims.iat > 900 {
             bail!("OCI token lifetime is invalid or expired");
         }
@@ -556,12 +556,6 @@ fn validate_oci_grant(grant: &OciTokenGrant) -> Result<()> {
     Ok(())
 }
 
-/// Returns the current Unix time in seconds (native `SystemTime`, or the
-/// Worker's JS `Date.now()` clock on wasm32 — see [`crate::clock`]).
-fn unix_now() -> Result<i64> {
-    Ok(crate::clock::now_unix_secs())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,7 +672,7 @@ mod tests {
     fn bearer_expiry_is_capped_by_parent() {
         let keys = JwtKeys::random();
         let mut auth = sample_auth();
-        auth.expires_at = Some(unix_now().unwrap() + 30);
+        auth.expires_at = Some(crate::clock::now_unix_secs() + 30);
 
         let token = keys.mint(&auth, 900).unwrap();
         let claims = keys.verify(&token).unwrap();
@@ -689,7 +683,7 @@ mod tests {
     #[test]
     fn obsolete_authorization_epoch_is_rejected() {
         let keys = JwtKeys::random();
-        let now = unix_now().unwrap();
+        let now = crate::clock::now_unix_secs();
         let claims = Claims {
             sub: "tok-1".to_string(),
             owner_kind: "user".to_string(),

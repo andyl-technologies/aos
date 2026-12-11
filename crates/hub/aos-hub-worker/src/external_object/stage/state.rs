@@ -56,18 +56,18 @@ pub(in crate::external_object) struct Session {
     pub context: ExternalStageContext,
     pub configuration: String,
     pub destination: bool,
-    pub phase: Phase,
+    pub(super) phase: Phase,
     pub upload_id: Option<String>,
     pub manifest: Option<DirectManifestCommitment>,
     pub frozen_parts: u32,
     pub grant_horizon: WireInteger,
     pub grant_count: u32,
     pub upload_id_visibility_closed: bool,
-    pub pending: Option<Turn>,
+    pub(super) pending: Option<Turn>,
     pub pending_parts: Vec<PartTurnRef>,
-    pub closed: Option<ReceiptRef>,
-    pub verified: Option<ReceiptRef>,
-    pub source: Option<SourceProof>,
+    pub(super) closed: Option<ReceiptRef>,
+    pub(super) verified: Option<ReceiptRef>,
+    pub(super) source: Option<SourceProof>,
 }
 
 /// Compact head reference; the exact complete turn lives in its own KV record.

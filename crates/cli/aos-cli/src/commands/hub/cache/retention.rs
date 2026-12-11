@@ -12,58 +12,67 @@ use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
+/// Inputs used to construct a cache retention subscription policy.
+pub(super) struct RetentionSpecInput<'a> {
+    pub(super) current_catalog: bool,
+    pub(super) channels: &'a [String],
+    pub(super) all_channel_targets: bool,
+    pub(super) recent_releases: Option<u32>,
+    pub(super) recent_include_prereleases: bool,
+    pub(super) releases: &'a [String],
+    pub(super) semver: Option<&'a str>,
+    pub(super) semver_include_prereleases: bool,
+    pub(super) all_releases: bool,
+    pub(super) removal_grace: Option<&'a str>,
+}
+
 /// Builds a retention policy from the selected CLI roots and history limits.
 ///
 /// # Errors
 ///
 /// Returns an error if no selector is supplied or the removal-grace duration is invalid.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn retention_spec(
-    current_catalog: bool,
-    channels: &[String],
-    all_channel_targets: bool,
-    recent_releases: Option<u32>,
-    recent_include_prereleases: bool,
-    releases: &[String],
-    semver: Option<&str>,
-    semver_include_prereleases: bool,
-    all_releases: bool,
-    removal_grace: Option<&str>,
+    input: RetentionSpecInput<'_>,
 ) -> Result<hub_types::RetentionSubscriptionSpec> {
-    if !current_catalog
-        && channels.is_empty()
-        && !all_channel_targets
-        && recent_releases.is_none()
-        && releases.is_empty()
-        && semver.is_none()
-        && !all_releases
+    if !input.current_catalog
+        && input.channels.is_empty()
+        && !input.all_channel_targets
+        && input.recent_releases.is_none()
+        && input.releases.is_empty()
+        && input.semver.is_none()
+        && !input.all_releases
     {
         anyhow::bail!("retention set requires at least one retention selector");
     }
-    let channel_targets = if all_channel_targets || !channels.is_empty() {
+    let channel_targets = if input.all_channel_targets || !input.channels.is_empty() {
         Some(hub_types::ChannelTargetSelector {
-            all: all_channel_targets,
-            names: sorted_unique(channels.to_vec()),
+            all: input.all_channel_targets,
+            names: sorted_unique(input.channels.to_vec()),
         })
     } else {
         None
     };
     Ok(hub_types::RetentionSubscriptionSpec {
         selector: Some(hub_types::RetentionSelector {
-            current_catalog,
+            current_catalog: input.current_catalog,
             channel_targets,
-            recent_releases: recent_releases.map(|count| hub_types::RecentReleaseSelector {
-                count,
-                include_prereleases: recent_include_prereleases,
-            }),
-            release_tags: sorted_unique(releases.to_vec()),
-            semver: semver.map(|requirement| hub_types::SemverRetentionSelector {
-                requirement: requirement.into(),
-                include_prereleases: semver_include_prereleases,
-            }),
-            all_releases,
+            recent_releases: input
+                .recent_releases
+                .map(|count| hub_types::RecentReleaseSelector {
+                    count,
+                    include_prereleases: input.recent_include_prereleases,
+                }),
+            release_tags: sorted_unique(input.releases.to_vec()),
+            semver: input
+                .semver
+                .map(|requirement| hub_types::SemverRetentionSelector {
+                    requirement: requirement.into(),
+                    include_prereleases: input.semver_include_prereleases,
+                }),
+            all_releases: input.all_releases,
         }),
-        removal_grace_seconds: removal_grace
+        removal_grace_seconds: input
+            .removal_grace
             .map(|value| parse_duration_seconds(value, "--removal-grace"))
             .transpose()?
             .unwrap_or_default(),
@@ -115,18 +124,18 @@ pub(super) async fn cache_retention(
                 removal_grace,
                 if_version,
             }) => {
-                let desired = retention_spec(
-                    *current_catalog,
+                let desired = retention_spec(RetentionSpecInput {
+                    current_catalog: *current_catalog,
                     channels,
-                    *all_channel_targets,
-                    *recent_releases,
-                    *recent_include_prereleases,
+                    all_channel_targets: *all_channel_targets,
+                    recent_releases: *recent_releases,
+                    recent_include_prereleases: *recent_include_prereleases,
                     releases,
-                    semver.as_deref(),
-                    *semver_include_prereleases,
-                    *all_releases,
-                    removal_grace.as_deref(),
-                )?;
+                    semver: semver.as_deref(),
+                    semver_include_prereleases: *semver_include_prereleases,
+                    all_releases: *all_releases,
+                    removal_grace: removal_grace.as_deref(),
+                })?;
                 plan_cache_mutation(
                     printer,
                     request,
@@ -220,11 +229,13 @@ pub(super) async fn cache_retention(
             }
         },
         HubCacheRetentionCmd::RefreshAll { command } => match command {
-            HubCacheRetentionRefreshAllCmd::Plan(crate::cli::HubCacheRetentionRefreshAllPlanArgs {
-                request,
-                cache,
-                if_version,
-            }) => {
+            HubCacheRetentionRefreshAllCmd::Plan(
+                crate::cli::HubCacheRetentionRefreshAllPlanArgs {
+                    request,
+                    cache,
+                    if_version,
+                },
+            ) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "retention refresh-all requires a non-empty --if-version"

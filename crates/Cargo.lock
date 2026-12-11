@@ -157,6 +157,7 @@ dependencies = [
  "aos-core",
  "aos-fs",
  "aos-module-format",
+ "aos-proc",
  "rustix",
  "serde",
  "serde_json",
@@ -198,6 +199,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "crucible-engine",
  "crucible-guest",
  "rustix",
@@ -341,6 +343,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-archive"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "aos-fs",
+ "flate2",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.18",
+ "xz2",
+ "zstd",
+]
+
+[[package]]
 name = "aos-artifact-evidence"
 version = "0.1.0"
 dependencies = [
@@ -380,11 +396,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
+ "aos-archive",
  "aos-boot-identity",
  "aos-boot-media",
  "aos-core",
  "aos-fs",
  "aos-nix",
+ "aos-proc",
  "aos-release-format",
  "hex",
  "rustix",
@@ -438,6 +456,7 @@ dependencies = [
  "aos-fs",
  "aos-nar",
  "aos-nix",
+ "aos-proc",
  "axum",
  "base64 0.22.1",
  "buffa",
@@ -447,7 +466,6 @@ dependencies = [
  "humantime-serde",
  "jsonwebtoken",
  "libc",
- "rand 0.9.4",
  "rcgen",
  "rusqlite",
  "rustls",
@@ -629,6 +647,7 @@ dependencies = [
  "aos-module-format",
  "aos-nar",
  "aos-nix",
+ "aos-proc",
  "aos-registry-format",
  "aos-release-format",
  "base64 0.22.1",
@@ -732,6 +751,7 @@ name = "aos-hub-console"
 version = "0.1.0"
 dependencies = [
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-ui",
  "aos-registry-format",
@@ -833,6 +853,7 @@ name = "aos-hub-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-assessment",
  "aos-core",
  "aos-crypto",
@@ -846,6 +867,7 @@ dependencies = [
  "aos-nar",
  "aos-oci",
  "aos-oci-types",
+ "aos-proc",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",
@@ -1014,6 +1036,7 @@ dependencies = [
  "aos-core",
  "aos-deployment-format",
  "aos-fs",
+ "aos-proc",
  "aos-release-format",
  "async-trait",
  "base64 0.22.1",
@@ -1064,6 +1087,7 @@ dependencies = [
  "aos-activation",
  "aos-boot-media",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "aos-storage-layout",
  "serde",
@@ -1112,6 +1136,7 @@ dependencies = [
  "aos-http",
  "aos-nix",
  "aos-package-maintenance",
+ "aos-proc",
  "aos-sshsig",
  "base64 0.22.1",
  "clap",
@@ -1169,6 +1194,7 @@ name = "aos-nar"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1187,6 +1213,7 @@ dependencies = [
  "anyhow",
  "aos-core",
  "aos-nar",
+ "aos-proc",
  "rustix",
  "serde",
  "serde_json",
@@ -1200,12 +1227,14 @@ name = "aos-nix-cache"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
  "aos-nar",
  "aos-nix",
+ "aos-proc",
  "aos-transfer",
  "async-trait",
  "base64 0.22.1",
@@ -1241,6 +1270,7 @@ name = "aos-oci"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-fs",
  "aos-http",
@@ -1341,6 +1371,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
+ "aos-archive",
  "aos-cli-ui",
  "aos-core",
  "aos-deployment",
@@ -1353,6 +1384,7 @@ dependencies = [
  "aos-nix-cache",
  "aos-package-attestation",
  "aos-platform-metadata",
+ "aos-proc",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",
@@ -1406,10 +1438,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-proc"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "aos-reapi-local"
 version = "0.1.0"
 dependencies = [
  "aos-fs",
+ "aos-proc",
  "bytes",
  "clap",
  "h2",
@@ -1462,7 +1506,6 @@ dependencies = [
  "futures-util",
  "git2",
  "hex",
- "libc",
  "rayon",
  "reqwest",
  "rusqlite",
@@ -1485,6 +1528,8 @@ name = "aos-registry-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
+ "aos-cli-ui",
  "aos-core",
  "aos-fs",
  "aos-hub-client",
@@ -1493,6 +1538,7 @@ dependencies = [
  "aos-sshsig",
  "aos-transfer",
  "base64 0.22.1",
+ "clap",
  "ed25519-dalek",
  "flate2",
  "futures-util",
@@ -1501,7 +1547,6 @@ dependencies = [
  "libc",
  "rand 0.9.4",
  "reqwest",
- "rustix",
  "semver",
  "serde",
  "serde_json",
@@ -1521,6 +1566,7 @@ name = "aos-registry-format"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-oci-types",
  "aos-sshsig",
@@ -1564,6 +1610,7 @@ dependencies = [
  "aos-image-finalizer",
  "aos-nar",
  "aos-nix-cache",
+ "aos-proc",
  "aos-registry-client",
  "aos-registry-format",
  "aos-release-format",
@@ -1600,6 +1647,7 @@ dependencies = [
  "aos-nix",
  "aos-nix-cache",
  "aos-oci-types",
+ "aos-proc",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",
@@ -3243,7 +3291,6 @@ dependencies = [
  "crucible-sqlite-heap",
  "crucible-store",
  "crucible-test-support",
- "ed25519-dalek",
  "num-bigint",
  "num-integer",
  "num-traits",
@@ -3258,6 +3305,9 @@ dependencies = [
 name = "crucible-cli"
 version = "0.1.0"
 dependencies = [
+ "aos-crypto",
+ "aos-fs",
+ "aos-http",
  "aws-credential-types",
  "aws-sdk-s3",
  "clap",
@@ -3287,7 +3337,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
- "url",
  "zeroize",
 ]
 
@@ -3295,13 +3344,9 @@ dependencies = [
 name = "crucible-control-api"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "ciborium",
  "crucible-engine",
  "crucible-qemu-protocol",
  "crucible-session",
- "serde",
- "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -3309,6 +3354,7 @@ dependencies = [
 name = "crucible-control-client"
 version = "0.1.0"
 dependencies = [
+ "aos-http",
  "axum",
  "bytes",
  "crucible-control-api",
@@ -3329,6 +3375,8 @@ dependencies = [
 name = "crucible-control-server"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
+ "aos-fs",
  "axum",
  "bytes",
  "crucible-control-api",
@@ -3341,11 +3389,9 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "rcgen",
- "rustix",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3357,12 +3403,14 @@ dependencies = [
 name = "crucible-daemon"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
+ "aos-crypto",
+ "aos-fs",
  "aos-linux-project-quota",
  "blake3",
  "ciborium",
  "crucible-campaign",
  "crucible-control-api",
- "crucible-control-client",
  "crucible-control-server",
  "crucible-device",
  "crucible-engine",
@@ -3375,8 +3423,6 @@ dependencies = [
  "crucible-store",
  "crucible-store-s3",
  "crucible-test-support",
- "ed25519-dalek",
- "rand 0.9.4",
  "rustix",
  "serde",
  "serde_json",
@@ -3392,7 +3438,6 @@ name = "crucible-determinism"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -3411,6 +3456,7 @@ dependencies = [
 name = "crucible-engine"
 version = "0.1.0"
 dependencies = [
+ "aos-fs",
  "blake3",
  "ciborium",
  "crucible-campaign",
@@ -3458,7 +3504,6 @@ dependencies = [
  "crucible-node-format",
  "libc",
  "rustix",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -3572,6 +3617,8 @@ name = "crucible-store"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aos-crypto",
+ "aos-fs",
  "blake3",
  "crucible-ram",
  "crucible-sqlite-heap",
@@ -3590,7 +3637,6 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "crucible-store",
- "thiserror 2.0.18",
  "tokio",
 ]
 

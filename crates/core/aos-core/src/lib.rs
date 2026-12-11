@@ -9,8 +9,9 @@
 //! parsing in [`fmt`], text escaping and truncation in [`text`], pure IP
 //! routability, cloud-metadata/link-local, loopback, URL string, and HTTP
 //! header helpers in [`net`], Nix base32 encoding in [`nix_base32`], pure
-//! integer exponential backoff schedules in [`retry`], canonical Nix store
-//! paths in [`store_path`], and ISO 8601 / RFC 3339 UTC timestamp utilities in
+//! integer exponential backoff schedules in [`retry`], small `serde`
+//! predicates in [`serde_helpers`], canonical Nix store paths in
+//! [`store_path`], and ISO 8601 / RFC 3339 UTC timestamp utilities in
 //! [`time`]. It performs no filesystem, network, process, credential, or
 //! terminal I/O and compiles cleanly to both native and WebAssembly targets.
 
@@ -28,6 +29,7 @@ pub mod limits;
 pub mod net;
 pub mod nix_base32;
 pub mod retry;
+pub mod serde_helpers;
 pub mod store_path;
 pub mod text;
 pub mod time;

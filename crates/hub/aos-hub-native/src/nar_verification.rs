@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 // Decoder dictionaries need an independent bound because they are not part of
 // the archive's signed uncompressed size.
 const MAX_NAR_DECOMPRESSION_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+const ZSTD_MIN_WINDOW_LOG: u32 = 10;
+const ZSTD_MAX_WINDOW_LOG: u32 = 27;
 
 /// Verifies that a narinfo carries a valid Ed25519 signature by a trusted key.
 ///
@@ -170,20 +172,31 @@ fn decompress_nar_bounded(
     output_limit: usize,
     memory_limit: u64,
 ) -> Result<Vec<u8>> {
+    let limits = aos_archive::DecodeLimits::new(output_limit as u64).with_max_memory(memory_limit);
+
     match compression {
         NarCompression::None => {
-            if bytes.len() > output_limit {
-                anyhow::bail!("NAR exceeds the {output_limit}-byte size limit");
-            }
-            Ok(bytes.to_vec())
+            decompress_with_archive_codec(bytes, aos_archive::Codec::None, limits)
         }
         NarCompression::Zstd => {
-            let decoder = zstd::Decoder::new(bytes).context("opening zstd NAR decoder")?;
+            // Bound the zstd back-reference window independently of the signed
+            // output size so a frame header cannot request an oversized window
+            // allocation before producing output.
+            let mut decoder = zstd::Decoder::new(bytes).context("opening zstd NAR decoder")?;
+            let window_log = zstd_window_log_limit(memory_limit);
+            decoder
+                .window_log_max(window_log)
+                .context("configuring bounded zstd NAR decoder window")?;
             read_to_end_bounded(decoder, output_limit)
         }
         NarCompression::Xz => {
-            let stream = xz2::stream::Stream::new_stream_decoder(memory_limit, 0)
-                .context("opening bounded xz NAR decoder")?;
+            // Use `new_stream_decoder` rather than `aos_archive::Codec::Xz`
+            // (which uses `new_auto_decoder` + `TELL_NO_CHECK`) so declared
+            // `xz` archives never silently decode legacy `.lzma` and remain
+            // compatible with `CHECK_NONE` streams authenticated by `NarHash`.
+            let stream =
+                xz2::stream::Stream::new_stream_decoder(memory_limit, xz2::stream::CONCATENATED)
+                    .context("opening bounded xz NAR decoder")?;
             let decoder = xz2::read::XzDecoder::new_stream(bytes, stream);
             read_to_end_bounded(decoder, output_limit)
         }
@@ -197,9 +210,27 @@ fn decompress_nar_bounded(
             read_to_end_bounded(bzip2_rs::DecoderReader::new(bytes), output_limit)
         }
         NarCompression::Gzip => {
-            read_to_end_bounded(flate2::read::GzDecoder::new(bytes), output_limit)
+            decompress_with_archive_codec(bytes, aos_archive::Codec::Gzip, limits)
         }
     }
+}
+
+fn zstd_window_log_limit(memory_limit: u64) -> u32 {
+    let bounded = memory_limit.max(1_u64 << ZSTD_MIN_WINDOW_LOG);
+    (63 - bounded.leading_zeros()).clamp(ZSTD_MIN_WINDOW_LOG, ZSTD_MAX_WINDOW_LOG)
+}
+
+fn decompress_with_archive_codec(
+    bytes: &[u8],
+    codec: aos_archive::Codec,
+    limits: aos_archive::DecodeLimits,
+) -> Result<Vec<u8>> {
+    aos_archive::decompress_to_vec(bytes, codec, limits).map_err(|error| match error {
+        aos_archive::ArchiveError::ExceedsOutputLimit { limit } => {
+            anyhow::anyhow!("decompressed NAR exceeds the {limit}-byte size limit")
+        }
+        other => anyhow::Error::new(other).context("decompressing NAR"),
+    })
 }
 
 fn read_to_end_bounded<R: std::io::Read>(reader: R, size_limit: usize) -> Result<Vec<u8>> {
@@ -356,6 +387,52 @@ mod tests {
                 &digest
             ),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn zstd_enforces_output_and_window_memory_bounds() {
+        use std::io::Write as _;
+
+        // Build a zstd frame requesting a 4 MiB window (window_log = 22).
+        let payload = vec![b'z'; 64 * 1024];
+        let mut encoder = zstd::Encoder::new(Vec::new(), 1).expect("zstd encoder opens");
+        encoder.window_log(22).expect("window_log sets");
+        encoder.write_all(&payload).expect("payload writes");
+        let compressed = encoder.finish().expect("zstd frame finishes");
+
+        // A 1 MiB memory limit (window_log_max = 20) rejects the 4 MiB window.
+        assert!(
+            decompress_nar_bounded(
+                &compressed,
+                NarCompression::Zstd,
+                payload.len(),
+                1024 * 1024,
+            )
+            .is_err()
+        );
+
+        // An 8 MiB memory limit (window_log_max = 23) accepts the same frame.
+        assert_eq!(
+            decompress_nar_bounded(
+                &compressed,
+                NarCompression::Zstd,
+                payload.len(),
+                8 * 1024 * 1024,
+            )
+            .expect("frame within window bound decodes"),
+            payload
+        );
+
+        // Output limit is enforced before decoding past the cap.
+        assert!(
+            decompress_nar_bounded(
+                &compressed,
+                NarCompression::Zstd,
+                payload.len() - 1,
+                8 * 1024 * 1024,
+            )
+            .is_err()
         );
     }
 }

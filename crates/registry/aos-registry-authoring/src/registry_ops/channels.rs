@@ -74,13 +74,15 @@ pub async fn run_channel(
                 .with_context(|| format!("parsing release semver '{semver}'"))?;
             channel_advance(
                 config,
-                channel,
-                &version,
-                *count,
-                partitions.as_deref(),
-                key.as_deref(),
-                key_id.as_deref(),
-                registry.as_deref(),
+                &ChannelAdvanceRequest {
+                    channel_name: channel,
+                    version: &version,
+                    count: *count,
+                    partitions: partitions.as_deref(),
+                    key: key.as_deref(),
+                    key_id: key_id.as_deref(),
+                    registry: registry.as_deref(),
+                },
                 printer,
             )
             .await
@@ -154,20 +156,32 @@ async fn channel_init(
     Ok(())
 }
 
+struct ChannelAdvanceRequest<'a> {
+    channel_name: &'a str,
+    version: &'a semver::Version,
+    count: Option<usize>,
+    partitions: Option<&'a str>,
+    key: Option<&'a str>,
+    key_id: Option<&'a str>,
+    registry: Option<&'a str>,
+}
+
 /// `apr channel advance`: re-sign the selected partitions of an existing
 /// channel against a newer release and recompute the frontier.
-#[allow(clippy::too_many_arguments)]
 async fn channel_advance(
     config: &ApmConfig,
-    channel_name: &str,
-    version: &semver::Version,
-    count: Option<usize>,
-    partitions: Option<&str>,
-    key: Option<&str>,
-    key_id: Option<&str>,
-    registry: Option<&str>,
+    request: &ChannelAdvanceRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let ChannelAdvanceRequest {
+        channel_name,
+        version,
+        count,
+        partitions,
+        key,
+        key_id,
+        registry,
+    } = *request;
     validate_channel_name(channel_name)?;
     let registry_name = resolve_registry_name(config, registry)?;
     let dir = config.scope.registries_path().join(&registry_name);

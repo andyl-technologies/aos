@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
+use aos_release_format::pcr_policy::{PolicyDocument, SignedPolicyDocument};
 use aos_release_format::signing::{
     SignatureAlgorithm, SignatureResponse, SignerRole, SigningContext, SigningOperation,
     verify_response_binding,
 };
-use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::assembly::UnsignedImageAssemblyV1;
 use crate::input::digest_regular_file;
@@ -65,34 +65,6 @@ pub struct UkiMeasurementV1 {
     pub signature: PathBuf,
     /// Audited detached-signature provider response.
     pub signing_operation: SignatureResponse,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyDocument {
-    sha256: Vec<PolicyRecord>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyRecord {
-    pcrs: Vec<u8>,
-    pol: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignedPolicyDocument {
-    sha256: Vec<SignedPolicyRecord>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignedPolicyRecord {
-    pcrs: Vec<u8>,
-    pkfp: String,
-    pol: String,
-    sig: String,
 }
 
 #[derive(Deserialize)]
@@ -190,23 +162,43 @@ pub async fn sign_pcr_policy(
     })
 }
 
+/// Inputs for signing a finalized UKI's ready-phase PCR 11 measurement sidecar.
+pub struct UkiMeasurementSpec<'a> {
+    /// Unsigned image assembly metadata carrying signer role policy.
+    pub assembly: &'a UnsignedImageAssemblyV1,
+    /// Path to the finalized signed UKI binary.
+    pub finalized_uki: &'a Path,
+    /// Predicted SHA-256 PCR 11 value for the `ready` boot phase.
+    pub expected_ready_pcr11: Sha256Digest,
+    /// Path to the PEM-encoded PCR policy public key.
+    pub pcr_public_key: &'a Path,
+    /// Scratch directory for writing the measurement and detached signature files.
+    pub scratch: &'a Path,
+    /// Pinned OpenSSL binary used to verify the detached signature.
+    pub openssl: &'a PinnedTool,
+    /// External detached-signature signer implementation.
+    pub signer: &'a dyn ImageSigner,
+    /// Request authorizer for image signing intents.
+    pub authorizer: &'a dyn ImageRequestAuthorizer,
+}
+
 /// Signs a finalized UKI's exact digest and ready-phase PCR 11 prediction.
 ///
 /// # Errors
 ///
 /// Returns an error for an unauthorized request, malformed provider response,
 /// public-key mismatch, invalid signature, or an existing output.
-#[allow(clippy::too_many_arguments)]
-pub async fn sign_uki_measurement(
-    assembly: &UnsignedImageAssemblyV1,
-    finalized_uki: &Path,
-    expected_ready_pcr11: Sha256Digest,
-    pcr_public_key: &Path,
-    scratch: &Path,
-    openssl: &PinnedTool,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
-) -> Result<UkiMeasurementV1> {
+pub async fn sign_uki_measurement(spec: &UkiMeasurementSpec<'_>) -> Result<UkiMeasurementV1> {
+    let UkiMeasurementSpec {
+        assembly,
+        finalized_uki,
+        expected_ready_pcr11,
+        pcr_public_key,
+        scratch,
+        openssl,
+        signer,
+        authorizer,
+    } = *spec;
     let measurement = scratch.join("uki.measurement");
     let signature = scratch.join("uki.measurement.sig");
     let (_, uki_digest) = digest_regular_file(finalized_uki)?;
@@ -240,8 +232,7 @@ pub async fn sign_uki_measurement(
     {
         bail!("measurement signer response differs from the PCR public key");
     }
-    let signature_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&response.signature_base64)
+    let signature_bytes = aos_core::encoding::decode_base64_canonical(&response.signature_base64)
         .context("decoding UKI measurement signature")?;
     if signature_bytes.is_empty() || signature_bytes.len() > MAX_ONE_SIGNATURE_BYTES {
         bail!("UKI measurement signature is empty or oversized");
@@ -302,8 +293,7 @@ async fn verify_signed_policy(
             bail!("signed PCR policy changes policy identity or public-key fingerprint");
         }
         let policy_bytes = decode_hex_32(&actual.pol)?;
-        let signature = base64::engine::general_purpose::STANDARD
-            .decode(&actual.sig)
+        let signature = aos_core::encoding::decode_base64_canonical(&actual.sig)
             .context("decoding PCR policy signature")?;
         if signature.is_empty() || signature.len() > MAX_ONE_SIGNATURE_BYTES {
             bail!("PCR policy signature is empty or oversized");
@@ -398,6 +388,8 @@ fn path_text(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
+    use aos_release_format::pcr_policy::PolicyRecord;
+
     use super::*;
 
     #[test]

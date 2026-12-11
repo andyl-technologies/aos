@@ -19,11 +19,11 @@ mod tests;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Deadline, Observation, validate_purpose_action};
 use aos_storage_layout::{
     ArraySpec, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL,
 };
@@ -176,26 +176,24 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     };
     validate_desired(&desired)?;
     let _lock = native_state::Lock::acquire(Path::new(SCRATCH_ROOT))?;
-    let deadline = operation_deadline(invocation.effect.timeout_ms)?;
+    let deadline = Deadline::from_timeout_ms(invocation.effect.timeout_ms)
+        .context("storage-provisioning deadline")?;
     ensure!(
         action != "remove" && invocation.action != Action::Remove,
         "persistent provisioning transactions do not support removal; factory reset is required"
     );
     if action == "observe" {
-        let status = match inspect_state(&desired, &input.tools, &invocation.id, deadline)? {
-            DiskState::Completed(source) if source == desired.plan.source => "current",
-            DiskState::Absent => "retry-safe",
+        let observation = match inspect_state(&desired, &input.tools, &invocation.id, deadline)? {
+            DiskState::Completed(source) if source == desired.plan.source => {
+                Observation::Current(outputs(&desired, &invocation.id))
+            }
+            DiskState::Absent => Observation::RetrySafe,
             DiskState::Completed(_)
             | DiskState::Drifted(_)
             | DiskState::Pending
-            | DiskState::Unknown(_) => "indeterminate",
+            | DiskState::Unknown(_) => Observation::Indeterminate,
         };
-        let result = if status == "current" {
-            json!({"status":status,"outputs":outputs(&desired, &invocation.id)})
-        } else {
-            json!({"status":status})
-        };
-        return Ok(serde_json::to_vec(&result)?);
+        return Ok(serde_json::to_vec(&observation.into_wire_json())?);
     }
     ensure!(
         desired.request.enabled,
@@ -209,7 +207,7 @@ fn outputs(desired: &Desired, id: &str) -> Value {
     json!({"source":desired.plan.source.name(),"marker_uuid":desired.plan.marker_uuid,"resource":id})
 }
 
-fn converge(desired: &Desired, context: &Context, target: &str, deadline: Instant) -> Result<()> {
+fn converge(desired: &Desired, context: &Context, target: &str, deadline: Deadline) -> Result<()> {
     match inspect_state(desired, context, target, deadline)? {
         DiskState::Completed(source) if source == desired.plan.source => return Ok(()),
         DiskState::Absent => {}
@@ -232,7 +230,7 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Instan
             target,
             true,
             false,
-            remaining(deadline)?.min(15_000),
+            deadline.remaining_ms()?.min(15_000),
         )?;
     }
     for target in &targets {
@@ -241,7 +239,7 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Instan
         })?;
     }
 
-    let _ = settle(&context.udevadm, remaining(deadline)?);
+    let _ = settle(&context.udevadm, deadline.remaining_ms()?);
     prepare_topology(desired, context, deadline)?;
     let pending = wait_for_label(PENDING_LABEL, deadline)?;
     let marker = checked_marker(desired, context, &pending, &root_disk, deadline, true)?;
@@ -253,7 +251,7 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Instan
         deadline,
         run_success,
     )?;
-    let _ = settle(&context.udevadm, remaining(deadline)?);
+    let _ = settle(&context.udevadm, deadline.remaining_ms()?);
     let committed = wait_for_label(desired.plan.source.label(), deadline)?;
     ensure!(
         committed == marker.device,
@@ -269,7 +267,7 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Instan
 
 /// Creates the upper storage layers before publishing the durable GPT marker.
 /// A failure leaves the pending marker intact; replay requires explicit recovery.
-fn prepare_topology(desired: &Desired, context: &Context, deadline: Instant) -> Result<()> {
+fn prepare_topology(desired: &Desired, context: &Context, deadline: Deadline) -> Result<()> {
     use aos_storage_layout::topology::{
         Encryption, VolumeSource, render_topology, resolve_topology,
     };
@@ -290,7 +288,7 @@ fn prepare_topology(desired: &Desired, context: &Context, deadline: Instant) -> 
             let signature = run_native(
                 &context.blkid,
                 &["-p", "-s", "TYPE", "-o", "value", member],
-                remaining(deadline)?,
+                deadline.remaining_ms()?,
             )?;
             ensure!(
                 signature.status.success() || signature.status.code() == Some(2),
@@ -319,10 +317,10 @@ fn prepare_topology(desired: &Desired, context: &Context, deadline: Instant) -> 
         run_success(
             &context.mdadm,
             &arguments,
-            remaining(deadline)?,
+            deadline.remaining_ms()?,
             "creating declared MD array",
         )?;
-        settle(&context.udevadm, remaining(deadline)?)?;
+        settle(&context.udevadm, deadline.remaining_ms()?)?;
         wait_for_path(Path::new(&device), deadline)?;
     }
     for volume in &topology.volumes {
@@ -340,17 +338,17 @@ fn prepare_topology(desired: &Desired, context: &Context, deadline: Instant) -> 
         run_success(
             formatter,
             &["-q", "-L", &volume.label, &volume.device],
-            remaining(deadline)?,
+            deadline.remaining_ms()?,
             "formatting declared MD volume",
         )?;
     }
-    settle(&context.udevadm, remaining(deadline)?)?;
+    settle(&context.udevadm, deadline.remaining_ms()?)?;
     Ok(())
 }
 
-fn wait_for_path(path: &Path, deadline: Instant) -> Result<()> {
+fn wait_for_path(path: &Path, deadline: Deadline) -> Result<()> {
     while !path.exists() {
-        let _ = remaining(deadline)?;
+        let _ = deadline.remaining_ms()?;
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
@@ -360,7 +358,7 @@ fn inspect_state(
     desired: &Desired,
     context: &Context,
     target: &str,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<DiskState> {
     if label_path(PENDING_LABEL).exists() {
         return Ok(DiskState::Pending);
@@ -400,7 +398,7 @@ fn inspect_state(
             target,
             true,
             true,
-            remaining(deadline)?.min(15_000),
+            deadline.remaining_ms()?.min(15_000),
         ) {
             Ok(value) if all_unchanged(&value)? => {}
             Ok(_) => return Ok(DiskState::Drifted(source)),
@@ -423,7 +421,7 @@ fn inspect_state(
 
 /// Checks stored member superblocks without requiring arrays to be assembled.
 /// Missing members remain compatible with the degraded-boot assembly policy.
-fn topology_matches(desired: &Desired, context: &Context, deadline: Instant) -> Result<bool> {
+fn topology_matches(desired: &Desired, context: &Context, deadline: Deadline) -> Result<bool> {
     let topology = aos_storage_layout::topology::resolve_topology(
         &shared_plan(&desired.plan),
         desired.plan.measured_boot,
@@ -437,7 +435,7 @@ fn topology_matches(desired: &Desired, context: &Context, deadline: Instant) -> 
             let output = run_native(
                 &context.mdadm,
                 &["--examine", "--export", member],
-                remaining(deadline)?.min(15_000),
+                deadline.remaining_ms()?.min(15_000),
             )?;
             if !output.status.success() {
                 return Ok(false);
@@ -488,29 +486,5 @@ fn run_success(
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
-}
-
-fn operation_deadline(remaining_millis: u64) -> Result<Instant> {
-    ensure!(
-        remaining_millis > 0,
-        "storage-provisioning deadline expired"
-    );
-    monotonic_now()
-        .checked_add(Duration::from_millis(remaining_millis))
-        .context("storage-provisioning deadline overflow")
-}
-
-fn remaining(deadline: Instant) -> Result<u64> {
-    let duration = deadline
-        .checked_duration_since(monotonic_now())
-        .context("storage-provisioning deadline expired")?;
-    u64::try_from(duration.as_millis().max(1)).context("storage-provisioning deadline overflow")
-}
-
-// The monotonic clock only enforces the runtime-supplied operation budget. It
-// does not affect desired state, revisions, observations, or emitted evidence.
-#[allow(clippy::disallowed_methods)]
-fn monotonic_now() -> Instant {
-    Instant::now()
 }
 

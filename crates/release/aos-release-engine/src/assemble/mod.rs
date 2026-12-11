@@ -17,8 +17,7 @@ mod oci;
 mod registry;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -37,36 +36,17 @@ use aos_release_format::manifest::{
 };
 use aos_release_format::plan::{PlatformCell, ReleasePlan};
 use aos_release_format::platform::MatrixCell;
+use aos_release_format::advisory::{ADVISORY_DISPOSITION_V1, AdvisoryDispositionV1};
 use aos_release_format::registry::{RegistryTier, registry_policy};
 use aos_release_format::sbom::SpdxDocument;
 use aos_release_format::signing::{SignerRole, TrustedEd25519Key};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::options::ReleaseAssembleArgs;
 
 use super::capture;
 
-const ADVISORY_DISPOSITION_V1: &str = "aos.release.advisory-disposition/v1";
 const LICENSE_INVENTORY_V1: &str = "aos.release.license-inventory/v1";
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AdvisoryDispositionV1 {
-    schema_version: String,
-    plan_digest: Sha256Digest,
-    sbom_digest: Sha256Digest,
-    reviewed_at: String,
-    authority_id: String,
-    sources: Vec<AdvisorySource>,
-    unresolved_advisories: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AdvisorySource {
-    name: String,
-    snapshot: String,
-}
 
 #[derive(Serialize)]
 struct LicenseInventoryV1<'a> {
@@ -618,21 +598,17 @@ fn cache_key(specification: &str, plan: &ReleasePlan) -> Result<TrustedEd25519Ke
 use crate::read_canonical;
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    aos_fs::write_new(path, bytes, 0o644)
+        .with_context(|| format!("writing new assembled file {}", path.display()))
 }
 
 fn require_utc(value: &str, label: &str) -> Result<std::time::SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be an RFC 3339 UTC timestamp");
-    }
-    humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))
+    aos_release_format::validation::parse_utc_rfc3339(value, label)
 }
 
 #[cfg(test)]
 mod tests {
+    use aos_release_format::advisory::AdvisorySource;
     use aos_release_format::build::{BUILD_REPORT_V1, BuildOutputEvidence, ReproducibilityResult};
     use aos_release_format::platform::Platform;
     use aos_release_format::registry::{EXPERIMENTAL_REGISTRY, MAIN_REGISTRY};

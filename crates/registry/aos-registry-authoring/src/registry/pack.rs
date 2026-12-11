@@ -80,59 +80,7 @@ pub fn scheme_deltas(
     bases
 }
 
-/// Generate a self-contained full pack over `release_commit`.
-///
-/// # Errors
-///
-/// Returns an error if the commit cannot be resolved or the pack cannot be
-/// built or written.
-pub async fn full_pack(repo: &Path, release_commit: &str, out_dir: &Path) -> Result<PathBuf> {
-    tokio::fs::create_dir_all(out_dir)
-        .await
-        .with_context(|| format!("creating {}", out_dir.display()))?;
-    let repo = repo.to_path_buf();
-    let commit = release_commit.to_string();
-    let out_dir = out_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || full_pack_blocking(&repo, &commit, &out_dir))
-        .await
-        .context("full-pack task panicked")?
-}
-
-/// Build a self-contained pack of everything reachable from `release_commit`
-/// with libgit2's pack builder and indexer, named `pack-<hash>.pack` after its
-/// trailing checksum.
-fn full_pack_blocking(repo: &Path, release_commit: &str, out_dir: &Path) -> Result<PathBuf> {
-    let repository = git2::Repository::open(repo)
-        .with_context(|| format!("opening git repository at {}", repo.display()))?;
-    let oid = repository
-        .revparse_single(release_commit)
-        .with_context(|| format!("resolving {release_commit}"))?
-        .peel_to_commit()
-        .with_context(|| format!("{release_commit} is not a commit"))?
-        .id();
-
-    let mut builder = repository.packbuilder().context("creating pack builder")?;
-    let mut revwalk = repository.revwalk().context("creating revwalk")?;
-    revwalk.push(oid).context("seeding pack revwalk")?;
-    builder
-        .insert_walk(&mut revwalk)
-        .context("inserting objects into pack")?;
-    builder
-        .write(out_dir, 0)
-        .with_context(|| format!("writing full pack into {}", out_dir.display()))?;
-    let hash = builder
-        .name()
-        .context("reading full-pack name")?
-        .ok_or_else(|| anyhow::anyhow!("libgit2 did not report a full-pack name"))?;
-    let path = out_dir.join(format!("pack-{hash}.pack"));
-    if !path.exists() {
-        bail!(
-            "libgit2 indexed full pack but did not write {}",
-            path.display()
-        );
-    }
-    Ok(path)
-}
+pub use aos_registry_client::registry::pack::full_pack;
 
 /// Generate a thin delta pack from `from_commit` to `to_commit`.
 ///

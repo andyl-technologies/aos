@@ -1,0 +1,153 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-archive",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Bounded streaming decompression codecs, deterministic tar builders, and safe tar extraction",
+)
+
+rust_library(
+    name = "aos_archive",
+    crate_name = "aos_archive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+    ] + aos_crates_deps([
+        "thiserror",
+    ]),
+)
+
+rust_library(
+    name = "aos_archive_flate2",
+    crate_name = "aos_archive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["flate2"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+    ] + aos_crates_deps([
+        "flate2",
+        "thiserror",
+    ]),
+)
+
+rust_library(
+    name = "aos_archive_zstd",
+    crate_name = "aos_archive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["zstd"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:zstd",
+    ],
+)
+
+rust_library(
+    name = "aos_archive_codecs",
+    crate_name = "aos_archive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "all-codecs",
+        "flate2",
+        "xz",
+        "zstd",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:flate2",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:xz2",
+        "@aos_crates//:zstd",
+    ],
+)
+
+rust_library(
+    name = "aos_archive_tar",
+    crate_name = "aos_archive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["tar"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
+        "@aos_crates//:tar",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_library(
+    name = "aos_archive_full",
+    crate_name = "aos_archive",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "all-codecs",
+        "flate2",
+        "tar",
+        "xz",
+        "zstd",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
+        "@aos_crates//:flate2",
+        "@aos_crates//:tar",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:xz2",
+        "@aos_crates//:zstd",
+    ],
+)
+
+rust_test(
+    name = "aos_archive_test",
+    crate = ":aos_archive_full",
+    deps = [
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_rust_clippy(
+    name = "aos_archive_clippy",
+    deps = [
+        ":aos_archive",
+        ":aos_archive_codecs",
+        ":aos_archive_flate2",
+        ":aos_archive_full",
+        ":aos_archive_tar",
+        ":aos_archive_zstd",
+    ],
+)
+
+aos_rust_doc(
+    name = "aos_archive_doc",
+    crate = ":aos_archive_full",
+)
+
+aos_rust_doc_test(
+    name = "aos_archive_doc_test",
+    crate = ":aos_archive_full",
+)

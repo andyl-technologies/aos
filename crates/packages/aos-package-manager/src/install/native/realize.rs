@@ -404,7 +404,6 @@ fn cached_envelope(
     package: &PackageMeta,
     results: &[crate::download::DownloadResult],
 ) -> Result<aos_deployment_format::model::Envelope> {
-    use std::io::Read;
     let result = results
         .iter()
         .find(|result| result.store_path == artifact.store_path)
@@ -419,14 +418,23 @@ fn cached_envelope(
         artifact.nar_size,
         &result.compression,
     )?;
-    let file = std::fs::File::open(&result.local_path)?;
-    let reader: Box<dyn Read> = match result.compression.as_str() {
-        "none" => Box::new(file),
-        "zstd" => Box::new(zstd::stream::read::Decoder::new(file)?),
+    let codec = match result.compression.as_str() {
+        "none" => aos_archive::Codec::None,
+        "zstd" => aos_archive::Codec::Zstd,
         compression => anyhow::bail!("unsupported native envelope compression {compression}"),
     };
-    let mut nar = Vec::new();
-    reader.take(artifact.nar_size + 1).read_to_end(&mut nar)?;
+    let file = std::fs::File::open(&result.local_path)?;
+    let nar = aos_archive::decompress_to_vec(
+        file,
+        codec,
+        aos_archive::DecodeLimits::new(artifact.nar_size),
+    )
+    .map_err(|error| match error {
+        aos_archive::ArchiveError::ExceedsOutputLimit { .. } => {
+            anyhow::anyhow!("native envelope NAR size changed")
+        }
+        other => anyhow::Error::new(other),
+    })?;
     ensure!(
         nar.len() as u64 == artifact.nar_size,
         "native envelope NAR size changed"

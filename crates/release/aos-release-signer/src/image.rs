@@ -13,7 +13,6 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use hex::ToHex as _;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Trailer that Linux expects after an appended module signature.
@@ -126,33 +125,9 @@ pub(crate) fn append_module_signature(module: &[u8], pkcs7: &[u8]) -> Result<Vec
     Ok(signed)
 }
 
-/// Unsigned `systemd-measure policy-digest` document.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyDocument {
-    sha256: Vec<PolicyRecord>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyRecord {
-    pcrs: Vec<u8>,
-    pol: String,
-}
-
-/// Signed `.pcrsig` document consumed by systemd and the finalizer.
-#[derive(Serialize)]
-struct SignedPolicyDocument {
-    sha256: Vec<SignedPolicyRecord>,
-}
-
-#[derive(Serialize)]
-struct SignedPolicyRecord {
-    pcrs: Vec<u8>,
-    pkfp: String,
-    pol: String,
-    sig: String,
-}
+use aos_release_format::pcr_policy::{
+    PolicyDocument, SignedPolicyDocument, SignedPolicyRecord,
+};
 
 /// Signs every policy digest in a measured-boot policy document.
 ///

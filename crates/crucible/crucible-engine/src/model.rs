@@ -14,7 +14,6 @@ use std::num::NonZeroUsize;
 use std::ops;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crucible_determinism::{
     DECISION_RNG_ALGORITHM, DECISION_RNG_LINK_STREAM_DOMAIN, DECISION_RNG_NAME_HASH_DOMAIN,
@@ -43,8 +42,6 @@ use crate::trigger::{
 
 mod canonical;
 mod guest_assertion;
-
-static LOCAL_DAG_STORE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The stable domain used for device-scoped decision streams.
 ///

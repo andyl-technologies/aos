@@ -173,7 +173,7 @@ pub async fn sync_full_mirror(
         )
     })?;
     let fetch = fetch_mirror_upstream(&source.upstream_url).await?;
-    let now = unix_now();
+    let now = aos_hub_model::clock::now_unix_secs();
 
     // Verify the upstream surface up front. A failure records `failed` and is
     // returned without touching the local binding.
@@ -1121,11 +1121,6 @@ fn oid_from_loose_path(path: &str) -> Option<Oid> {
         return None;
     }
     Oid::from_hex(&format!("{xx}{tail}")).ok()
-}
-
-/// Current Unix time in seconds.
-fn unix_now() -> i64 {
-    aos_hub_model::clock::now_unix_secs()
 }
 
 #[cfg(test)]

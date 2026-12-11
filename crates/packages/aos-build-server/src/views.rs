@@ -24,7 +24,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
 #[cfg(test)]
 use std::os::unix;
 use std::path::{Path, PathBuf};
@@ -32,7 +31,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use aos_nix::{StoreHash, aos_nix_env};
-use tempfile::NamedTempFile;
 
 use crate::config::ViewConfig;
 
@@ -199,15 +197,17 @@ impl ViewManager {
         let path = meta_dir.join(format!("{hash}.json"));
 
         let data = serde_json::to_string_pretty(meta).context("serializing metadata")?;
-        let mut tmp = NamedTempFile::new_in(&meta_dir)
-            .with_context(|| format!("creating temporary metadata file in {}", meta_dir.display()))?;
-        tmp.write_all(data.as_bytes())
+        let mut staged = aos_fs::StagedFile::new_in(
+            &meta_dir,
+            &path,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("creating temporary metadata file in {}", meta_dir.display()))?;
+        staged
+            .write_all(data.as_bytes())
             .with_context(|| format!("writing temporary metadata for {}", path.display()))?;
-        tmp.as_file()
-            .sync_data()
-            .with_context(|| format!("syncing temporary metadata for {}", path.display()))?;
-        tmp.persist(&path)
-            .map_err(|err| err.error)
+        staged
+            .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
             .with_context(|| format!("persisting metadata {}", path.display()))?;
 
         Ok(())

@@ -17,6 +17,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_activation::activation::Invocation;
+use aos_activation::provider::Observation;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -74,7 +75,7 @@ pub async fn execute(
             "systemd-resources: observe failed for {} ({ability}.{operation}): {error:#}",
             invocation.id
         );
-        return Ok(serde_json::json!({"status":"indeterminate"}));
+        return Ok(Observation::Indeterminate.into_wire_json());
     }
     result
 }

@@ -1,7 +1,7 @@
 //! Private canonical choice execution from an authenticated executable finding bundle.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
@@ -521,8 +521,8 @@ fn transfer_archive_objects(
 }
 
 fn write_private_authority(path: &Path) -> Result<DebugSessionId, CliError> {
-    let mut material = [0_u8; 96];
-    File::open("/dev/urandom")?.read_exact(&mut material)?;
+    let material = aos_crypto::nonce::try_random_bytes::<96>()
+        .map_err(|error| backend_error(format!("reading OS entropy failed: {error}")))?;
     if material[..32].iter().all(|&b| b == 0)
         || material[32..64].iter().all(|&b| b == 0)
         || material[..32] == material[32..64]

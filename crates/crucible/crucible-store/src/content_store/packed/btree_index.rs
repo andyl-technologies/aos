@@ -26,15 +26,16 @@
 //! - Height 4: >113 million entries
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use aos_fs::{AtomicWriteOptions, write_atomic};
 
 use crate::decode_budget::DecodeBudget;
 
 use super::{
     ContentId, INDEX_CHECKSUM_DOMAIN, INDEX_DIGEST_DOMAIN, INDEX_FILE, IndexEntry, PackId,
-    PackedRepackPlanId, StoreError, io_error, open_regular_file, read_at_retry, remove_temporary,
+    PackedRepackPlanId, StoreError, fs_io_error, io_error, open_regular_file, read_at_retry,
     sync_directory,
 };
 
@@ -64,8 +65,6 @@ const MAX_TREE_HEIGHT: u8 = 8;
 const MAX_ROOT_SUPERBLOCK_BYTES: u64 = 4_096;
 pub(super) const MIN_COMPACT_PAGES: u64 = 64;
 const COMPACT_DEAD_PAGE_MULTIPLIER: u64 = 4;
-
-static COMPACT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const PAGE_KIND_LEAF: u8 = 1;
 const PAGE_KIND_INTERNAL: u8 = 2;
@@ -240,22 +239,11 @@ pub(super) fn publish_root_superblock(
     admin: &Path,
     configuration: [u8; 32],
     root: &BTreeRootState,
-    temporary: &Path,
-    mut output: File,
 ) -> Result<(), StoreError> {
     let bytes = encode_root_superblock(root, configuration);
-    let result = (|| {
-        output
-            .write_all(&bytes)
-            .and_then(|()| output.sync_all())
-            .map_err(|source| io_error("write packed btree root", temporary, source))?;
-        let target = admin.join(INDEX_FILE);
-        fs::rename(temporary, &target)
-            .map_err(|source| io_error("publish packed btree root", &target, source))?;
-        sync_directory(admin)
-    })();
-    remove_temporary(temporary, result.is_ok())?;
-    result
+    let target = admin.join(INDEX_FILE);
+    write_atomic(&target, &bytes, AtomicWriteOptions::new().mode(0o600))
+        .map_err(|error| fs_io_error("publish packed btree root", &target, error))
 }
 
 /// Performs an O(log N) lookup returning `(entry, pages_read)`.
@@ -477,7 +465,12 @@ fn insert_recursive(
     entry: IndexEntry,
 ) -> Result<InsertOutcome, StoreError> {
     let mut page_budget = DecodeBudget::for_packed_index();
-    let decoded = read_and_verify_page(&writer.file, node.page_id, node.digest, &mut page_budget)?;
+    let decoded = read_and_verify_page(
+        writer.as_file(),
+        node.page_id,
+        node.digest,
+        &mut page_budget,
+    )?;
     match decoded {
         DecodedPage::Leaf { mut entries } => {
             if expected_level != 0 {
@@ -597,7 +590,7 @@ pub(super) fn remove_cow(
         }
         RemoveOutcome::Updated { removed, new_ref } => {
             let (collapsed_ref, collapsed_height) =
-                collapse_single_child_root(&writer.file, new_ref, root.tree_height)?;
+                collapse_single_child_root(writer.as_file(), new_ref, root.tree_height)?;
             writer.sync_data(&page_path)?;
             let next_root = BTreeRootState {
                 instance: root.instance,
@@ -647,7 +640,12 @@ fn remove_recursive(
     id: ContentId,
 ) -> Result<RemoveOutcome, StoreError> {
     let mut page_budget = DecodeBudget::for_packed_index();
-    let decoded = read_and_verify_page(&writer.file, node.page_id, node.digest, &mut page_budget)?;
+    let decoded = read_and_verify_page(
+        writer.as_file(),
+        node.page_id,
+        node.digest,
+        &mut page_budget,
+    )?;
     match decoded {
         DecodedPage::Leaf { mut entries } => {
             if expected_level != 0 {
@@ -704,34 +702,9 @@ fn remove_recursive(
     }
 }
 
-/// RAII guard removing a compaction staging `.pages` file unless disarmed after
-/// atomic rename into place.
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    const fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// Streaming O(height)-RAM builder for a densely packed B-tree `.pages` file.
 struct CompactionBuilder {
-    temp_path: PathBuf,
-    guard: TempFileGuard,
+    target_path: PathBuf,
     writer: PageAppender,
     entry_count: u64,
     logical_bytes: u64,
@@ -742,16 +715,10 @@ struct CompactionBuilder {
 
 impl CompactionBuilder {
     fn create(admin: &Path, btree_file_generation: u64) -> Result<Self, StoreError> {
-        let sequence = COMPACT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp_path = admin.join(format!(
-            ".{PAGE_FILE_PREFIX}{btree_file_generation}.tmp-{}-{sequence}",
-            std::process::id()
-        ));
-        let writer = PageAppender::create_fresh(&temp_path)?;
-        let guard = TempFileGuard::new(temp_path.clone());
+        let target_path = page_file_path(admin, btree_file_generation);
+        let writer = PageAppender::create_staged(&target_path)?;
         Ok(Self {
-            temp_path,
-            guard,
+            target_path,
             writer,
             entry_count: 0,
             logical_bytes: 0,
@@ -784,7 +751,6 @@ impl CompactionBuilder {
 
     fn finish(
         mut self,
-        admin: &Path,
         instance: [u8; 32],
         generation: u64,
         last_repack_plan: Option<PackedRepackPlanId>,
@@ -829,14 +795,7 @@ impl CompactionBuilder {
             }
         };
 
-        self.writer.sync_all(&self.temp_path)?;
-        drop(self.writer);
-
-        let target_path = page_file_path(admin, btree_file_generation);
-        fs::rename(&self.temp_path, &target_path)
-            .map_err(|source| io_error("publish packed btree pages", &target_path, source))?;
-        self.guard.disarm();
-        sync_directory(admin)?;
+        self.writer.persist_staged(&self.target_path)?;
 
         let (root_page_id, root_page_digest, tree_height) = match root_info {
             None => (None, [0_u8; 32], 0),
@@ -875,7 +834,6 @@ where
         builder.push(id, entry)?;
     }
     builder.finish(
-        admin,
         instance,
         generation,
         last_repack_plan,
@@ -940,7 +898,6 @@ pub(super) fn maybe_compact(
     let mut builder = CompactionBuilder::create(admin, next_file_generation)?;
     for_each_entry(admin, &root, &mut |id, entry| builder.push(id, entry))?;
     let compacted = builder.finish(
-        admin,
         root.instance,
         root.generation,
         root.last_repack_plan,

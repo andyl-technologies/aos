@@ -199,7 +199,7 @@ async fn upload_range_inner(
         fresh()?;
         crate::direct_upload::provider_capacity::record_dispatch();
         let response = Fetch::Request(request)
-            .send_with_signal(&worker::AbortSignal::from(cancellation.0.signal()))
+            .send_with_signal(&worker::AbortSignal::from(cancellation.controller.signal()))
             .await?;
         fresh()?;
         ensure!(response.status_code() == 200, "copy part unacknowledged");
@@ -242,11 +242,11 @@ async fn source_reader(
             let request = Request::new_with_init(&signed.url, &init)?;
             crate::direct_upload::provider_capacity::record_dispatch();
             Fetch::Request(request)
-                .send_with_signal(&worker::AbortSignal::from(cancellation.0.signal()))
+                .send_with_signal(&worker::AbortSignal::from(cancellation.controller.signal()))
                 .await?
         }
         SourceRequest::Protected { env, request } => {
-            super::source::range(env, request, &cancellation.0.signal()).await?
+            super::source::range(env, request, &cancellation.controller.signal()).await?
         }
     };
     fresh()?;
@@ -304,22 +304,25 @@ fn provider_headers(signed: &DirectSignedProviderRequest) -> Result<Headers> {
     Ok(headers)
 }
 
-struct Cancellation(
-    worker::web_sys::AbortController,
-    super::lifetime::Registration,
-);
+struct Cancellation {
+    controller: worker::web_sys::AbortController,
+    _registration: super::lifetime::Registration,
+}
 
 impl Cancellation {
     fn new(lifetime: &super::lifetime::Lifetime) -> Result<Self> {
         let controller = worker::web_sys::AbortController::new().map_err(|_| refused())?;
         let registration = lifetime.register(controller.clone().into(), "abort")?;
-        Ok(Self(controller, registration))
+        Ok(Self {
+            controller,
+            _registration: registration,
+        })
     }
 }
 
 impl Drop for Cancellation {
     fn drop(&mut self) {
-        let _ = invoke(self.0.as_ref(), "abort", &[]);
+        let _ = invoke(self.controller.as_ref(), "abort", &[]);
     }
 }
 

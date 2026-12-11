@@ -260,12 +260,18 @@ impl LocalStageStore {
                 fs::create_dir_all(parent)?;
                 let source = self.object_path(&object.sha256)?;
                 if fs::hard_link(&source, &path).is_err() {
-                    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-                    std::io::copy(&mut File::open(&source)?, temporary.as_file_mut())?;
-                    temporary.as_file().sync_all()?;
-                    temporary.persist_noclobber(&path)?;
+                    let mut staged = aos_fs::StagedFile::new(
+                        &path,
+                        aos_fs::AtomicWriteOptions::new().mode(0o644),
+                    )?;
+                    std::io::copy(&mut File::open(&source)?, staged.as_file_mut())?;
+                    staged.persist(
+                        aos_fs::OverwritePolicy::FailIfExists,
+                        aos_fs::Durability::Full,
+                    )?;
+                } else {
+                    aos_fs::sync_directory(parent)?;
                 }
-                File::open(parent)?.sync_all()?;
             }
         }
         for pointer in &candidate.publication {

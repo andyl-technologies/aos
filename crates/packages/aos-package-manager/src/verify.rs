@@ -27,13 +27,13 @@
 //! hashing is streaming, so arbitrarily large NARs never reside in memory.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use aos_archive::{ArchiveError, Codec, DecodeLimits};
 #[cfg(test)]
 use base64::Engine as _;
-use sha2::{Digest, Sha256};
 
 use crate::error::PackageError;
 use aos_cli_ui::output::Printer;
@@ -109,8 +109,6 @@ fn package_verification_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-const HASH_BUF_SIZE: usize = 64 * 1024;
-
 // Layer 4c: blessed-content verification against the store/ graph
 
 /// Format a blessed NAR set for diagnostics.
@@ -139,40 +137,29 @@ pub fn verify_nar_blessed_with_compression(
             anyhow::anyhow!("no blessed NAR to verify {} against", path.display())
         })?;
 
-    let file = File::open(path)
-        .with_context(|| format!("opening {} for blessed NAR verification", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut decoder: Box<dyn Read> = match compression {
-        "none" => Box::new(reader),
-        "zstd" => Box::new(
-            zstd::stream::read::Decoder::new(reader)
-                .with_context(|| format!("creating zstd decoder for {}", path.display()))?,
-        ),
+    let codec = match compression {
+        "none" => Codec::None,
+        "zstd" => Codec::Zstd,
         other => bail!("unsupported NAR compression '{other}'"),
     };
+    let file = File::open(path)
+        .with_context(|| format!("opening {} for blessed NAR verification", path.display()))?;
+    let (digest, total) = aos_archive::hash_decompressed(
+        BufReader::new(file),
+        codec,
+        DecodeLimits::new(cap),
+    )
+    .map_err(|error| match error {
+        ArchiveError::ExceedsOutputLimit { limit } => anyhow::anyhow!(
+            "decompressed NAR from {} exceeds the largest blessed size ({limit} bytes); \
+             refusing to continue decompressing untrusted input",
+            path.display(),
+        ),
+        other => anyhow::Error::new(other)
+            .context(format!("decompressing {}", path.display())),
+    })?;
 
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUF_SIZE];
-    let mut total: u64 = 0;
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .with_context(|| format!("decompressing {}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        if total > cap {
-            bail!(
-                "decompressed NAR from {} exceeds the largest blessed size ({cap} bytes); \
-                 refusing to continue decompressing untrusted input",
-                path.display(),
-            );
-        }
-        hasher.update(&buf[..n]);
-    }
-
-    let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
+    let actual = digest.to_string();
     if blessed.iter().any(|nar| nar.matches(&actual, total)) {
         return Ok(actual);
     }

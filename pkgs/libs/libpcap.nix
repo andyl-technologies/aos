@@ -1,9 +1,8 @@
 ##! libpcap — Packet Capture Library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   flex,
   bison,
@@ -17,7 +16,7 @@
     then "bpf"
     else "linux";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libpcap";
     smokeTest = lib.qualification.cCompileProbe {
@@ -48,8 +47,7 @@ in
       hash = "sha256-CzlKyQ28Cpg4/5dGjgXJyaPoc97CUUzVjbZdhZ0pbjE=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
       flex
       bison
@@ -63,57 +61,18 @@ in
       then []
       else [libnl];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libpcap-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --with-pcap=${captureBackend} \
-              --disable-universal \
-              --disable-static \
-              --enable-shared
-          ''
-          else ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --with-pcap=${captureBackend} \
-              --disable-static \
-              --enable-shared
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/pcap-config"
-            rm -f $out/lib/libpcap.a
-          ''
-          else ''
-            make install
-            rm -f $out/lib/libpcap.a
-          '';
-      }
-    ];
+    configureFlags =
+      ["--with-pcap=${captureBackend}"]
+      ++ lib.optional stdenv.hostPlatform.isDarwin "--disable-universal"
+      ++ ["--enable-shared"];
+
+    postInstall =
+      lib.optionalString stdenv.hostPlatform.isDarwin ''
+        sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/pcap-config"
+      ''
+      + ''
+        rm -f "$out/lib/libpcap.a"
+      '';
 
     checks = {
       testing,

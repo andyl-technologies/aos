@@ -286,11 +286,16 @@ impl LocalStageStore {
         let (byte_size, sha256) = hash_file(source)?;
         let destination = self.object_path(&sha256)?;
         if !destination.exists() {
-            let mut temporary = tempfile::NamedTempFile::new_in(self.objects_path())?;
-            std::io::copy(&mut File::open(source)?, temporary.as_file_mut())?;
-            temporary.as_file().sync_all()?;
-            temporary.persist_noclobber(&destination)?;
-            aos_fs::sync_directory(&self.objects_path())?;
+            let mut staged = aos_fs::StagedFile::new_in(
+                &self.objects_path(),
+                &destination,
+                aos_fs::AtomicWriteOptions::new().mode(0o644),
+            )?;
+            std::io::copy(&mut File::open(source)?, staged.as_file_mut())?;
+            staged.persist(
+                aos_fs::OverwritePolicy::FailIfExists,
+                aos_fs::Durability::Full,
+            )?;
         }
         if hash_file(&destination)? != (byte_size, sha256.clone()) {
             bail!("candidate object changed during capture: {path}");

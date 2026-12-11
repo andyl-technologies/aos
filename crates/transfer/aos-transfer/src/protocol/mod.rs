@@ -115,11 +115,10 @@ pub trait Protocol: Send + Sync {
 /// Returns an error if the URL has no `://` scheme separator or the
 /// scheme is not one of the supported values above.
 pub fn for_url(url: &str) -> Result<Arc<dyn Protocol>> {
-    let scheme = url
-        .split("://")
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("invalid URL: no scheme found in '{url}'"))?
-        .to_lowercase();
+    let (scheme, _) = url
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("invalid URL: missing '://' scheme separator"))?;
+    let scheme = scheme.to_lowercase();
 
     match scheme.as_str() {
         "http" | "https" => Ok(http_protocol()),
@@ -193,5 +192,23 @@ mod tests {
     #[test]
     fn test_for_url_no_scheme() {
         assert!(for_url("no-scheme-here").is_err());
+    }
+
+    #[test]
+    fn test_for_url_unsupported_does_not_leak_credentials() {
+        let secret = "super-secret-token";
+        for bad_url in [
+            format!("gopher://alice:{secret}@example.com/path"),
+            format!("alice:{secret}@example.com/path"),
+        ] {
+            let err = for_url(&bad_url)
+                .err()
+                .expect("invalid or unsupported URL should fail");
+            let rendered = format!("{err:#}");
+            assert!(
+                !rendered.contains(secret),
+                "for_url error leaked credential: {rendered}"
+            );
+        }
     }
 }

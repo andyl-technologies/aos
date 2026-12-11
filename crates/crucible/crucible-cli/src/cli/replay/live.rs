@@ -10,7 +10,7 @@ pub(crate) fn replay_reproduction_artifact(
     cli: &Cli,
     args: &ReplayArgs,
 ) -> Result<ReplayArtifactReport, CliError> {
-    let bytes = fs::read(&args.artifact)?;
+    let bytes = read_cli_regular_bytes(&args.artifact, CLI_ARTIFACT_MAX_BYTES)?;
     let artifact = validate_replayable_reproduction_artifact(cli, &bytes)?;
     let seed = artifact.seed;
     let scenario_digest = artifact.scenario.digest.clone();
@@ -41,7 +41,7 @@ pub(crate) fn replay_reproduction_artifact(
         .transpose()?;
     let check = if let Some(path) = &args.check {
         let replayed = canonical_log_entry_bytes(&canonical_log_entries_from_artifact(&artifact)?);
-        let original = fs::read(path)?;
+        let original = read_cli_regular_bytes(path, CLI_ARTIFACT_MAX_BYTES)?;
         let mismatch = (original != replayed).then(|| ReplayCheckMismatchReport {
             original_digest: content_address_bytes(&original),
             replayed_digest: content_address_bytes(&replayed),

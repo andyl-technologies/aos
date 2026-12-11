@@ -21,17 +21,29 @@ pub(super) fn print_stage_record(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StageReleaseRequest<'a> {
+    pub dir: &'a Path,
+    pub registry: &'a str,
+    pub id: &'a str,
+    pub expected_revision: Option<u64>,
+    pub options: &'a ReleaseTreeOptions,
+    pub container_layout: Option<&'a Path>,
+    pub container_graph: Option<&'a aos_registry_format::staging::StageContainerGraph>,
+}
+
 pub(super) async fn stage_registry_release(
-    dir: &Path,
-    registry: &str,
-    id: &str,
-    expected_revision: Option<u64>,
-    options: &ReleaseTreeOptions,
-    container_layout: Option<&Path>,
-    container_graph: Option<&aos_registry_format::staging::StageContainerGraph>,
+    request: StageReleaseRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let StageReleaseRequest {
+        dir,
+        registry,
+        id,
+        expected_revision,
+        options,
+        container_layout,
+        container_graph,
+    } = request;
     if options.dry_run {
         print_release_plan(dir, registry, options, printer);
         return Ok(());
@@ -439,4 +451,3 @@ pub(super) async fn publish_release_store_path(
     };
     publish_to_registry_directory(&target, &request, None).await
 }
-

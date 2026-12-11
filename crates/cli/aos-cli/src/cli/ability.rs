@@ -47,6 +47,7 @@ pub struct AbilityJournalArgs {
     pub format: Option<JournalRenderFormat>,
 }
 
+/// Selects the output representation for `aos ability journal`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum JournalRenderFormat {
     /// Render a human-readable journal summary
@@ -146,6 +147,7 @@ pub struct AbilityDiagnosticArgs {
     pub format: Option<DiagnosticRenderFormat>,
 }
 
+/// Selects the output representation for `aos ability diagnostic`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum DiagnosticRenderFormat {
     /// Render a human-readable generation diagnostic summary
@@ -169,6 +171,7 @@ pub struct AbilityArtifactConsumptionArgs {
     pub format: Option<ArtifactConsumptionRenderFormat>,
 }
 
+/// Selects the output representation for `aos ability inspect` and `aos doc runtime`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum AbilityRenderFormat {
     /// Render a human reference or ordered desired effect path
@@ -179,6 +182,7 @@ pub enum AbilityRenderFormat {
     Html,
 }
 
+/// Selects the output representation for `aos ability artifact-consumption`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum ArtifactConsumptionRenderFormat {
     /// Render a human explanation
@@ -187,6 +191,7 @@ pub enum ArtifactConsumptionRenderFormat {
     Json,
 }
 
+/// Controls whether `aos ability diagnostic` redacts or discloses deployment inputs and outputs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum AbilityDiagnosticAudience {
     /// Withhold desired inputs, implementation paths, and output values

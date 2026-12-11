@@ -130,11 +130,12 @@ pub(super) fn persist_qemu_fuzz_corpus(
             "QEMU fuzz corpus index exceeds its size bound",
         ));
     }
-    let temporary = path.join(format!(".{INDEX_NAME}.{}", std::process::id()));
-    fs::write(&temporary, &bytes)
-        .map_err(|error| backend_error(format!("write QEMU fuzz corpus index: {error}")))?;
-    fs::rename(&temporary, path.join(INDEX_NAME))
-        .map_err(|error| backend_error(format!("publish QEMU fuzz corpus index: {error}")))?;
+    aos_fs::write_atomic(
+        &path.join(INDEX_NAME),
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .map_err(|error| backend_error(format!("publish QEMU fuzz corpus index: {error}")))?;
     Ok((index.entries.len(), puts))
 }
 

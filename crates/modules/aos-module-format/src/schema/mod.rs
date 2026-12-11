@@ -434,10 +434,10 @@ pub enum ValueSchema {
         /// Maximum number of elements.
         max_items: u64,
         /// Requires every element's canonical JSON encoding to be distinct.
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "aos_core::serde_helpers::is_false")]
         unique: bool,
         /// Requires strict ascending order by canonical JSON encoding.
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "aos_core::serde_helpers::is_false")]
         canonical_order: bool,
     },
     /// Accepts a bounded map with constrained string keys.
@@ -493,10 +493,6 @@ pub enum ValueSchema {
     ArtifactReference,
     /// Accepts a runtime-generated [`crate::TransactionBlobReference`].
     TransactionBlobReference,
-}
-
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl ValueSchema {

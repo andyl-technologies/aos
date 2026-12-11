@@ -573,16 +573,6 @@ pub(super) async fn abort_has_unknown_effect(
     false
 }
 
-pub(super) async fn abort_one(
-    env: &Env,
-    qualified: &QualifiedConfig,
-    admission: &DirectUploadAdmission,
-    abort: &DirectAbortRequest,
-    context: &DirectRequestContext,
-) -> Result<DirectAbortEvidence> {
-    abort_one_with_signal(env, qualified, admission, abort, context, None).await
-}
-
 /// Aborts the exact original stage while retaining caller cancellation ownership.
 ///
 /// Permits aborting expired admissions and deleting closed/frozen staging objects

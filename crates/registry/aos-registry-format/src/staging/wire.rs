@@ -11,7 +11,8 @@
 //! ```
 
 use anyhow::{Context as _, Result, ensure};
-use aos_core::io::{BoundedReadError, LimitedWriter, read_bounded};
+use aos_archive::{ArchiveError, Codec, DecodeLimits};
+use aos_core::io::LimitedWriter;
 
 use super::StageRevision;
 
@@ -70,22 +71,20 @@ pub fn decode_revision(revision_json: &str, revision_gzip: &[u8]) -> Result<Stag
             revision_gzip.len() <= MAX_COMPRESSED_REVISION_BYTES,
             "candidate revision gzip exceeds the wire limit"
         );
-        let mut decoder = flate2::bufread::GzDecoder::new(revision_gzip);
-        let bytes = read_bounded(&mut decoder, MAX_DECODED_REVISION_BYTES).map_err(|error| {
-            match error {
-                BoundedReadError::ExceedsLimit { .. } => {
-                    anyhow::anyhow!("candidate revision gzip exceeds the decoded limit")
-                }
-                BoundedReadError::Io(source) => {
-                    anyhow::Error::new(source).context("inflating candidate revision gzip")
-                }
+        aos_archive::decompress_to_vec(
+            revision_gzip,
+            Codec::Gzip,
+            DecodeLimits::new(MAX_DECODED_REVISION_BYTES as u64).reject_trailing(true),
+        )
+        .map_err(|error| match error {
+            ArchiveError::ExceedsOutputLimit { .. } => {
+                anyhow::anyhow!("candidate revision gzip exceeds the decoded limit")
             }
-        })?;
-        ensure!(
-            decoder.get_ref().is_empty(),
-            "candidate revision gzip contains trailing compressed data"
-        );
-        bytes
+            ArchiveError::TrailingData => {
+                anyhow::anyhow!("candidate revision gzip contains trailing compressed data")
+            }
+            other => anyhow::Error::new(other).context("inflating candidate revision gzip"),
+        })?
     };
 
     let revision: StageRevision =

@@ -486,11 +486,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn require_utc_time(value: &str, label: &str) -> Result<std::time::SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be an RFC 3339 UTC timestamp");
-    }
-    humantime::parse_rfc3339(value)
-        .with_context(|| format!("{label} must be an RFC 3339 UTC timestamp"))
+    aos_release_format::validation::parse_utc_rfc3339(value, label)
 }
 
 #[cfg(test)]

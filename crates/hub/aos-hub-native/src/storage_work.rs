@@ -1298,18 +1298,6 @@ async fn read_inventory_observed_response(
     result
 }
 
-async fn read_bounded_response(response: reqwest::Response, maximum: usize) -> Result<Vec<u8>> {
-    read_observed_response(response, maximum, |_| {}).await
-}
-
-async fn read_observed_response(
-    response: reqwest::Response,
-    maximum: usize,
-    mut observe_chunk: impl FnMut(usize),
-) -> Result<Vec<u8>> {
-    read_observed_response_chunks(response, maximum, |chunk| observe_chunk(chunk.len())).await
-}
-
 async fn read_observed_response_chunks(
     response: reqwest::Response,
     maximum: usize,

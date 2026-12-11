@@ -215,10 +215,7 @@ where
 }
 
 fn parse_utc(value: &str) -> Result<std::time::SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("surface verification time must be RFC 3339 UTC");
-    }
-    humantime::parse_rfc3339(value).context("parsing surface verification time")
+    aos_release_format::validation::parse_utc_rfc3339(value, "surface verification time")
 }
 
 fn install_immutable(path: &Path, bytes: &[u8]) -> Result<()> {

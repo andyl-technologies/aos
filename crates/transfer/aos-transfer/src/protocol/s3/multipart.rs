@@ -1,5 +1,8 @@
 //! S3 multipart upload backend and AWS SDK configuration/error helpers.
 
+use anyhow::Context;
+use tokio::io::AsyncReadExt;
+
 use super::*;
 
 /// Adapts the S3 multipart RPCs to the backend-neutral upload manager.
@@ -371,4 +374,3 @@ where
         anyhow::Error::new(err).context(format!("S3 {operation} for {location} against {target}"))
     }
 }
-

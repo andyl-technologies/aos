@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::Observation;
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,20 +78,20 @@ pub(super) fn invoke(
 
     if operation == "observe" {
         if current && !retired_present && invocation.action == Action::Apply {
-            return Ok(serde_json::json!({"status":"current", "outputs":outputs}));
+            return Ok(Observation::Current(outputs).into_wire_json());
         }
-        let status = if !path.try_exists()? && !configuration_marker(path).try_exists()? {
-            "absent"
+        let observation = if !path.try_exists()? && !configuration_marker(path).try_exists()? {
+            Observation::Absent
         } else if current
             || invocation.action == Action::Apply
             || (!path.try_exists()?
                 && configuration_intent_matches(path, &content, &invocation.revision)?)
         {
-            "retry-safe"
+            Observation::RetrySafe
         } else {
-            "indeterminate"
+            Observation::Indeterminate
         };
-        return Ok(serde_json::json!({"status":status}));
+        return Ok(observation.into_wire_json());
     }
     if operation == "apply" {
         if !current

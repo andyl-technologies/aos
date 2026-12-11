@@ -2,18 +2,8 @@
 {
   pkgs,
   lib,
-  system,
-  mkSystem,
-  mkDeployableSystem,
 }: let
-  verify = name: value:
-    if builtins.isAttrs value
-    then builtins.all (key: verify "${name}.${key}" value.${key}) (builtins.attrNames value)
-    else if builtins.isList value
-    then builtins.all (item: verify name item) value
-    else if value == true
-    then true
-    else throw "native evaluation check failed: ${name}";
+  helpers = import ./helpers.nix;
   fixture = path: let
     imported =
       if path == ../../tests/effects/packages.nix
@@ -24,20 +14,9 @@
     then imported (builtins.intersectAttrs (builtins.functionArgs imported) {inherit lib pkgs;})
     else imported;
   check = name: paths:
-    assert builtins.all (path: verify "${name}.${builtins.baseNameOf path}" (fixture path)) paths;
-      pkgs.mkDerivation {
+    assert builtins.all (path: helpers.verifyAll "native evaluation check failed" [name (builtins.baseNameOf path)] (fixture path)) paths;
+      helpers.mkPassCheck pkgs {
         pname = "aos-eval-${name}";
-        version = "0";
-        src = null;
-        phases = [
-          {
-            name = "check";
-            script = ''
-              mkdir -p "$out"
-              echo PASS > "$out/result"
-            '';
-          }
-        ];
       };
 in {
   # Image assembly, ELF and rendered unit validation have their own artifact

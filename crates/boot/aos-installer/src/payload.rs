@@ -33,13 +33,14 @@
 //! and the metadata must agree with the signed logical-disk identity.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_boot_media::Tools;
 use aos_boot_media::digest::{self, is_canonical};
 use aos_boot_media::trust::DbTrust;
+use aos_core::Sha256Digest;
+use aos_fs::{RegularReadOptions, read_regular};
 use serde::Deserialize;
 
 /// Manifest file name inside the payload directory.
@@ -119,13 +120,37 @@ pub fn verify(
 ) -> Result<VerifiedPayload> {
     let manifest_path = directory.join(MANIFEST);
     let signature_path = directory.join(SIGNATURE);
-    digest::bounded_regular(&manifest_path, MAX_MANIFEST_BYTES)?;
-    digest::bounded_regular(&signature_path, MAX_SIGNATURE_BYTES)?;
+    let manifest_limit =
+        usize::try_from(MAX_MANIFEST_BYTES).context("manifest size limit overflow")?;
+    let signature_limit =
+        usize::try_from(MAX_SIGNATURE_BYTES).context("signature size limit overflow")?;
+    let manifest_bytes = read_regular(
+        &manifest_path,
+        RegularReadOptions::nofollow(manifest_limit).require_unchanged(),
+    )
+    .context("reading installer payload manifest")?;
+    let _ = read_regular(
+        &signature_path,
+        RegularReadOptions::nofollow(signature_limit).require_unchanged(),
+    )
+    .context("reading installer payload signature")?;
     trust
         .verify_detached_signature(tools, &manifest_path, &signature_path)
         .context("installer payload manifest is not signed by an authorized db key")?;
 
-    let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)
+    // Re-read and confirm the manifest bytes match the signed file on disk so
+    // an offline/in-place mutation between verification and parsing fails closed.
+    let verified_manifest_bytes = read_regular(
+        &manifest_path,
+        RegularReadOptions::nofollow(manifest_limit).require_unchanged(),
+    )
+    .context("re-reading installer payload manifest")?;
+    ensure!(
+        verified_manifest_bytes == manifest_bytes,
+        "installer payload manifest changed during signature verification"
+    );
+
+    let manifest: Manifest = serde_json::from_slice(&verified_manifest_bytes)
         .context("installer payload manifest is malformed")?;
     let components = validate_manifest(&manifest, std::env::consts::ARCH, platform)?;
     verify_exact_directory(directory, &components)?;
@@ -137,8 +162,18 @@ pub fn verify(
             .with_context(|| format!("installer payload component {id}"))?;
     }
 
-    let info = read_json(&directory.join(&components["image-info"].path))?;
-    let delivery = read_json(&directory.join(&components["image-delivery"].path))?;
+    let info_entry = components["image-info"];
+    let delivery_entry = components["image-delivery"];
+    let info = read_verified_json(
+        &directory.join(&info_entry.path),
+        info_entry,
+        MAX_METADATA_BYTES,
+    )?;
+    let delivery = read_verified_json(
+        &directory.join(&delivery_entry.path),
+        delivery_entry,
+        MAX_METADATA_BYTES,
+    )?;
     check_metadata(&manifest, &info, &delivery)?;
 
     let disk_image = directory.join(&components["disk-image"].path);
@@ -212,33 +247,14 @@ fn verify_exact_directory(
 ) -> Result<()> {
     let mut expected = components
         .values()
-        .map(|entry| entry.path.clone())
+        .map(|entry| std::ffi::OsString::from(&entry.path))
         .collect::<BTreeSet<_>>();
-    expected.insert(MANIFEST.to_owned());
-    expected.insert(SIGNATURE.to_owned());
+    expected.insert(std::ffi::OsString::from(MANIFEST));
+    expected.insert(std::ffi::OsString::from(SIGNATURE));
 
-    let mut actual = BTreeSet::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .context("installer payload contains a non-UTF-8 file name")?;
-        // mkfs.ext4 creates lost+found; it is the only tolerated extra entry.
-        if name == "lost+found" && entry.file_type()?.is_dir() {
-            continue;
-        }
-        ensure!(
-            entry.file_type()?.is_file(),
-            "installer payload contains a symlink, directory, or special node: {name}"
-        );
-        actual.insert(name.to_owned());
-    }
-    ensure!(
-        actual == expected,
-        "installer payload has missing or unaccounted files"
-    );
-    Ok(())
+    // mkfs.ext4 creates lost+found; it is the only tolerated extra entry.
+    aos_boot_media::directory::verify_exact_directory(directory, &expected, true)
+        .context("installer payload directory verification failed")
 }
 
 fn check_metadata(
@@ -273,9 +289,21 @@ fn check_metadata(
     Ok(())
 }
 
-fn read_json(path: &Path) -> Result<serde_json::Value> {
-    serde_json::from_slice(&fs::read(path)?)
-        .with_context(|| format!("{} is not JSON", path.display()))
+fn read_verified_json(
+    path: &Path,
+    entry: &ComponentEntry,
+    max_bytes: u64,
+) -> Result<serde_json::Value> {
+    let limit = usize::try_from(max_bytes).context("metadata size limit overflow")?;
+    let bytes = read_regular(path, RegularReadOptions::nofollow(limit).require_unchanged())
+        .with_context(|| format!("reading {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 == entry.byte_size
+            && Sha256Digest::of_bytes(&bytes).hex() == entry.sha256,
+        "installer payload component {} changed after verification",
+        entry.id
+    );
+    serde_json::from_slice(&bytes).with_context(|| format!("{} is not JSON", path.display()))
 }
 
 fn portable(value: &str, maximum: usize) -> bool {
@@ -370,5 +398,40 @@ mod tests {
 
         fs::write(directory.path().join("extra"), b"x").expect("write extra");
         assert!(verify_exact_directory(directory.path(), &components).is_err());
+    }
+
+    #[test]
+    fn read_verified_json_enforces_bounds_nofollow_and_digest() {
+        use std::os::unix::fs::symlink;
+
+        use super::{ComponentEntry, read_verified_json};
+        use aos_core::Sha256Digest;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let payload = br#"{"format":"raw"}"#;
+        let file_path = directory.path().join("image-delivery.json");
+        fs::write(&file_path, payload).expect("write delivery json");
+
+        let entry = ComponentEntry {
+            id: "image-delivery".to_string(),
+            path: "image-delivery.json".to_string(),
+            byte_size: payload.len() as u64,
+            sha256: Sha256Digest::of_bytes(payload).hex(),
+        };
+
+        let parsed = read_verified_json(&file_path, &entry, 1024).expect("valid bounded json");
+        assert_eq!(parsed["format"], "raw");
+
+        // Tighter bound fails closed.
+        assert!(read_verified_json(&file_path, &entry, 4).is_err());
+
+        // Symlink is refused without following.
+        let link_path = directory.path().join("link.json");
+        symlink(&file_path, &link_path).expect("create symlink");
+        assert!(read_verified_json(&link_path, &entry, 1024).is_err());
+
+        // Post-verification tampering fails closed on digest mismatch.
+        fs::write(&file_path, br#"{"format":"raw" "#).expect("tamper delivery json");
+        assert!(read_verified_json(&file_path, &entry, 1024).is_err());
     }
 }

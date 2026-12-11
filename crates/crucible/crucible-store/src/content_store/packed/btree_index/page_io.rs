@@ -5,20 +5,35 @@ use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
+use aos_fs::{AtomicWriteOptions, Durability, OverwritePolicy, StagedFile};
+
 use crate::decode_budget::DecodeBudget;
 
 use super::{
     ChildRef, ContentId, DecodedPage, IndexEntry, KEY_LEN, MAX_INTERNAL_CHILDREN, MAX_LEAF_ENTRIES,
     MAX_TREE_HEIGHT, PAGE_CHECKSUM_DOMAIN, PAGE_CHECKSUM_LEN, PAGE_HEADER_LEN, PAGE_KIND_INTERNAL,
-    PAGE_KIND_LEAF, PAGE_MAGIC, PAGE_SIZE, PackId, StoreError, io_error, read_at_retry,
+    PAGE_KIND_LEAF, PAGE_MAGIC, PAGE_SIZE, PackId, StoreError, fs_io_error, io_error,
+    read_at_retry,
 };
 
+enum PageTarget {
+    File(File),
+    Staged(StagedFile),
+}
+
 pub(super) struct PageAppender {
-    pub(super) file: File,
+    target: PageTarget,
     next_page_id: u64,
 }
 
 impl PageAppender {
+    pub(super) fn as_file(&self) -> &File {
+        match &self.target {
+            PageTarget::File(file) => file,
+            PageTarget::Staged(staged) => staged.as_file(),
+        }
+    }
+
     pub(super) fn open(path: &Path) -> Result<Self, StoreError> {
         let file = OpenOptions::new()
             .read(true)
@@ -41,19 +56,17 @@ impl PageAppender {
             file.set_len(aligned_len)
                 .map_err(|source| io_error("truncate partial btree page", path, source))?;
         }
-        Ok(Self { file, next_page_id })
+        Ok(Self {
+            target: PageTarget::File(file),
+            next_page_id,
+        })
     }
 
-    pub(super) fn create_fresh(path: &Path) -> Result<Self, StoreError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|source| io_error("create packed btree pages", path, source))?;
+    pub(super) fn create_staged(target_path: &Path) -> Result<Self, StoreError> {
+        let staged = StagedFile::new(target_path, AtomicWriteOptions::new().mode(0o600))
+            .map_err(|error| fs_io_error("create packed btree pages", target_path, error))?;
         Ok(Self {
-            file,
+            target: PageTarget::Staged(staged),
             next_page_id: 0,
         })
     }
@@ -133,7 +146,7 @@ impl PageAppender {
         let mut written = 0_usize;
         while written < PAGE_SIZE {
             match self
-                .file
+                .as_file()
                 .write_at(&buf[written..], byte_offset + written as u64)
             {
                 Ok(0) => {
@@ -157,15 +170,18 @@ impl PageAppender {
     }
 
     pub(super) fn sync_data(&self, path: &Path) -> Result<(), StoreError> {
-        self.file
+        self.as_file()
             .sync_data()
             .map_err(|source| io_error("sync packed btree pages", path, source))
     }
 
-    pub(super) fn sync_all(&self, path: &Path) -> Result<(), StoreError> {
-        self.file
-            .sync_all()
-            .map_err(|source| io_error("sync packed btree pages", path, source))
+    pub(super) fn persist_staged(self, target_path: &Path) -> Result<(), StoreError> {
+        match self.target {
+            PageTarget::Staged(staged) => staged
+                .persist(OverwritePolicy::Replace, Durability::Full)
+                .map_err(|error| fs_io_error("publish packed btree pages", target_path, error)),
+            PageTarget::File(_) => unreachable!("persist_staged called on non-staged PageAppender"),
+        }
     }
 }
 

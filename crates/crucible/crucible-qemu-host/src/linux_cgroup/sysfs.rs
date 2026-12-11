@@ -89,19 +89,28 @@ pub(super) fn validate_cgroup_v2(
 }
 
 pub(super) fn lock_namespace(directory: &OwnedFd, path: &Path) -> Result<(), LinuxQemuCgroupError> {
-    flock(directory, FlockOperation::NonBlockingLockExclusive).map_err(|source| {
-        if source == rustix::io::Errno::WOULDBLOCK {
-            LinuxQemuCgroupError::NamespaceLocked {
-                path: path.to_owned(),
+    // Child cgroup owners duplicate `directory` so the kernel retains the
+    // advisory lock on the shared open-file description until the last child
+    // drops. `aos_fs::FileLock` explicitly calls `LOCK_UN` on drop, which would
+    // release the lock while duplicated child handles remain live.
+    loop {
+        match flock(directory, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(LinuxQemuCgroupError::NamespaceLocked {
+                    path: path.to_owned(),
+                });
             }
-        } else {
-            LinuxQemuCgroupError::Io {
-                operation: "lock delegated cgroup namespace",
-                path: path.to_owned(),
-                source: source.into(),
+            Err(source) => {
+                return Err(LinuxQemuCgroupError::Io {
+                    operation: "lock delegated cgroup namespace",
+                    path: path.to_owned(),
+                    source: source.into(),
+                });
             }
         }
-    })
+    }
 }
 
 pub(super) fn read_words(

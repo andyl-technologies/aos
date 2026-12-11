@@ -6,10 +6,12 @@ license.workspace = true
 description = "Multi-tenant AOS registry management WebUI and read index"
 
 [dependencies]
+aos-archive = { workspace = true, features = ["flate2", "zstd", "xz"] }
 aos-core.workspace = true
 aos-crypto.workspace = true
 aos-fs = { workspace = true, features = ["sqlite"] }
 aos-http = { workspace = true }
+aos-proc = { workspace = true, features = ["tokio"] }
 aos-registry-client = { workspace = true }
 aos-nar.workspace = true
 aos-hub-model = { workspace = true }

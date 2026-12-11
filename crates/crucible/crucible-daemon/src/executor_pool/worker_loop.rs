@@ -235,6 +235,7 @@ where
     let Some(config) = &shared.prepared_results else {
         return RecoveryDisposition::Runnable(Box::new(queued));
     };
+    let mut backoff = super::RetryBackoff::new();
     loop {
         if queued.cancellation().is_canceled()
             || shared.state.load(Ordering::Acquire) != POOL_RUNNING
@@ -243,8 +244,12 @@ where
             return RecoveryDisposition::Stopped;
         }
         match recover_or_remove_staged_journal(shared, config, &queued) {
-            Ok(true) => {}
-            Ok(false) => return RecoveryDisposition::Stopped,
+            Ok(StagedJournalRecovery::Ready) => {}
+            Ok(StagedJournalRecovery::Canceled) => {
+                reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Canceled(()));
+                return RecoveryDisposition::Stopped;
+            }
+            Ok(StagedJournalRecovery::Poisoned) => return RecoveryDisposition::Stopped,
             Err(source) => {
                 reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Terminal(source));
                 return RecoveryDisposition::Stopped;
@@ -265,7 +270,14 @@ where
             Err(error) if recovery_failure_is_retryable(&error.source) => {
                 queued = *error.queued;
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(queued.cancellation()) {
+                    reconcile_worker_failure(
+                        shared,
+                        queued,
+                        AttemptWorkerFailure::Terminal(error.source),
+                    );
+                    return RecoveryDisposition::Stopped;
+                }
             }
             Err(error) => {
                 reconcile_worker_failure(
@@ -279,24 +291,36 @@ where
     }
 }
 
+enum StagedJournalRecovery {
+    Ready,
+    Canceled,
+    Poisoned,
+}
+
 fn recover_or_remove_staged_journal<L, V>(
     shared: &SharedExecutor<L, V>,
     config: &PreparedResultJournalConfig,
     queued: &QueuedAttempt,
-) -> Result<bool, PreparedResultJournalError>
+) -> Result<StagedJournalRecovery, PreparedResultJournalError>
 where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
     let key = AttemptExecutionKey::for_request(queued.request());
+    let mut backoff = super::RetryBackoff::new();
     loop {
+        if queued.cancellation().is_canceled()
+            || shared.state.load(Ordering::Acquire) != POOL_RUNNING
+        {
+            return Ok(StagedJournalRecovery::Canceled);
+        }
         let state = {
             let executor = match shared.executor.lock() {
                 Ok(executor) => executor,
                 Err(poisoned) => {
                     drop(poisoned.into_inner());
                     shared.poison();
-                    return Ok(false);
+                    return Ok(StagedJournalRecovery::Poisoned);
                 }
             };
             match executor.supervisor().ledger().load_attempt(key) {
@@ -304,7 +328,10 @@ where
                 Err(_) => {
                     increment(&shared.counters.publication_retries);
                     drop(executor);
-                    thread::sleep(WORKER_RETRY_INTERVAL);
+                    if !backoff.sleep_or_exhaust_cancellable(queued.cancellation()) {
+                        shared.poison();
+                        return Ok(StagedJournalRecovery::Poisoned);
+                    }
                     continue;
                 }
             }
@@ -315,15 +342,17 @@ where
             config.maximum_payload_bytes,
         ) {
             Ok(staged) => staged,
-            Err(PreparedResultJournalError::Io { .. }) => {
+            Err(source @ PreparedResultJournalError::Io { .. }) => {
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(queued.cancellation()) {
+                    return Err(source);
+                }
                 continue;
             }
             Err(source) => return Err(source),
         };
         let Some(mut staged) = staged else {
-            return Ok(true);
+            return Ok(StagedJournalRecovery::Ready);
         };
 
         let Some(AttemptRuntimeState::Publishing {
@@ -337,10 +366,12 @@ where
                 &config.namespace,
                 key,
             ) {
-                Ok(_) => return Ok(true),
-                Err(PreparedResultJournalError::Io { .. }) => {
+                Ok(_) => return Ok(StagedJournalRecovery::Ready),
+                Err(source @ PreparedResultJournalError::Io { .. }) => {
                     increment(&shared.counters.publication_retries);
-                    thread::sleep(WORKER_RETRY_INTERVAL);
+                    if !backoff.sleep_or_exhaust_cancellable(queued.cancellation()) {
+                        return Err(source);
+                    }
                     continue;
                 }
                 Err(source) => return Err(source),
@@ -354,13 +385,15 @@ where
             .transpose();
         if journal_observation != Ok(observation) || journal_candidate != Ok(finding_candidate) {
             shared.poison();
-            return Ok(false);
+            return Ok(StagedJournalRecovery::Poisoned);
         }
         match staged.commit_staged() {
-            Ok(()) => return Ok(true),
-            Err(PreparedResultJournalError::Io { .. }) => {
+            Ok(()) => return Ok(StagedJournalRecovery::Ready),
+            Err(source @ PreparedResultJournalError::Io { .. }) => {
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(queued.cancellation()) {
+                    return Err(source);
+                }
             }
             Err(source) => return Err(source),
         }

@@ -605,6 +605,9 @@ impl ImageLayoutV1 {
 }
 
 fn require_guid(value: &str) -> Result<()> {
+    // UEFI and Discoverable Partitions Specification GUIDs commonly use
+    // uppercase ASCII hex (for example C12A7328-F81F-11D2-BA4B-00A0C93EC93B),
+    // so both cases are intentionally accepted here.
     if value.len() != 36
         || value.as_bytes().get(8) != Some(&b'-')
         || value.as_bytes().get(13) != Some(&b'-')

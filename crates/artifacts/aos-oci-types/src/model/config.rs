@@ -172,7 +172,7 @@ pub struct HistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     /// Whether this history entry created no filesystem layer.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "aos_core::serde_helpers::is_false")]
     pub empty_layer: bool,
 }
 
@@ -312,10 +312,6 @@ fn validate_environment(environment: &str) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 fn validate_argv(argv: &[String], field: &'static str) -> Result<()> {

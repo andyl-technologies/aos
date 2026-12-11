@@ -3,10 +3,10 @@
 use super::*;
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 
-use rustix::fs::{CWD, RenameFlags};
+use aos_fs::{Durability, publish_dir_noreplace, sync_directory, write_new};
 use serde::Serialize;
 
 const SCENARIO_BODY_NAME: &str = "scenario.bin";
@@ -119,52 +119,16 @@ pub(super) const fn import_manifest_name() -> &'static str {
 }
 
 pub(super) fn write_new_record(path: &Path, kind: &str, bytes: &[u8]) -> Result<(), CliError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+    write_new(path, bytes, 0o600).map_err(|error| {
+        let io_err = fs_error_to_io(error);
         CliError::Io(io::Error::new(
-            error.kind(),
+            io_err.kind(),
             format!(
-                "could not create temporary {kind} in {}: {error}",
-                parent.display()
+                "could not install new {kind} at {}: {io_err}",
+                path.display()
             ),
         ))
-    })?;
-    temporary.write_all(bytes).map_err(|error| {
-        CliError::Io(io::Error::new(
-            error.kind(),
-            format!("could not write {kind} at {}: {error}", path.display()),
-        ))
-    })?;
-    temporary.as_file().sync_all().map_err(|error| {
-        CliError::Io(io::Error::new(
-            error.kind(),
-            format!("could not sync {kind} at {}: {error}", path.display()),
-        ))
-    })?;
-    temporary.persist_noclobber(path).map_err(|error| {
-        CliError::Io(io::Error::new(
-            error.error.kind(),
-            format!(
-                "could not install new {kind} at {}: {}",
-                path.display(),
-                error.error
-            ),
-        ))
-    })?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| {
-            CliError::Io(io::Error::new(
-                error.kind(),
-                format!(
-                    "could not sync {kind} output directory {}: {error}",
-                    parent.display()
-                ),
-            ))
-        })
+    })
 }
 
 /// Builds and atomically installs one new multi-file authoring bundle.
@@ -209,40 +173,27 @@ pub(super) fn write_new_bundle<T>(
         })?;
 
     let value = populate(temporary.path(), &output)?;
-    File::open(temporary.path())
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| {
-            CliError::Io(io::Error::new(
-                error.kind(),
-                format!(
-                    "could not sync temporary {kind} at {}: {error}",
-                    temporary.path().display()
-                ),
-            ))
-        })?;
-    rustix::fs::renameat_with(CWD, temporary.path(), CWD, &output, RenameFlags::NOREPLACE)
-        .map_err(|error| {
-            let error = io::Error::from_raw_os_error(error.raw_os_error());
-            CliError::Io(io::Error::new(
-                error.kind(),
-                format!(
-                    "could not install new {kind} at {}: {error}",
-                    output.display()
-                ),
-            ))
-        })?;
+    sync_directory(temporary.path()).map_err(|error| {
+        let io_err = fs_error_to_io(error);
+        CliError::Io(io::Error::new(
+            io_err.kind(),
+            format!(
+                "could not sync temporary {kind} at {}: {io_err}",
+                temporary.path().display()
+            ),
+        ))
+    })?;
+    publish_dir_noreplace(temporary.path(), &output, Durability::Full).map_err(|error| {
+        let io_err = fs_error_to_io(error);
+        CliError::Io(io::Error::new(
+            io_err.kind(),
+            format!(
+                "could not install new {kind} at {}: {io_err}",
+                output.display()
+            ),
+        ))
+    })?;
     let _installed = temporary.keep();
-    File::open(&parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| {
-            CliError::Io(io::Error::new(
-                error.kind(),
-                format!(
-                    "could not sync {kind} output directory {}: {error}",
-                    parent.display()
-                ),
-            ))
-        })?;
 
     Ok((output, value))
 }

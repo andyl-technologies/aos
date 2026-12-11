@@ -266,17 +266,7 @@ pub enum ReleaseStrategy {
     VcsLineage,
 }
 
-/// Selects the parser and ordering semantics for comparison versions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum VersionScheme {
-    /// Uses Semantic Versioning precedence.
-    Semver,
-    /// Uses dotted numeric component ordering without SemVer metadata.
-    Numeric,
-    /// Uses an adapter-defined opaque channel order.
-    Provider,
-}
+pub use aos_assessment::model::VersionScheme;
 
 /// Defines lifecycle and minimum risk for one unit.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

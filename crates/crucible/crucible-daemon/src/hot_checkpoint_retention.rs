@@ -16,16 +16,16 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
+use aos_fs::{AtomicWriteOptions, FileLock, FsError, write_atomic};
 use crucible_campaign::{
     CampaignCodecError, CampaignHash, CampaignLineageId, ConfigurationArtifactId, ExactCheckpointId,
 };
 use crucible_engine::ContentHash;
 use crucible_store::content_store::ContentId;
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::fs::{Mode, OFlags, open};
 use thiserror::Error;
 
 use crate::{HotCheckpointFallback, HotCheckpointPoolKey};
@@ -305,18 +305,9 @@ pub struct DirectoryHotCheckpointFallbackRetentionStore {
 
 struct DirectoryHotCheckpointFallbackRetentionInner {
     root: PathBuf,
-    writer_lock: File,
+    _writer_lock: FileLock,
     lifecycle: RwLock<()>,
     records: Mutex<BTreeMap<HotCheckpointFallbackSlot, HotCheckpointFallbackRecord>>,
-}
-
-impl Drop for DirectoryHotCheckpointFallbackRetentionInner {
-    fn drop(&mut self) {
-        // A fork can retain this open-file description until exec closes it.
-        // Release ownership when the final store owner ends so an inherited or
-        // duplicated descriptor cannot extend the catalog's writer lease.
-        let _ = flock(&self.writer_lock, FlockOperation::Unlock);
-    }
 }
 
 impl DirectoryHotCheckpointFallbackRetentionStore {
@@ -331,26 +322,21 @@ impl DirectoryHotCheckpointFallbackRetentionStore {
         let root = root.into();
         create_directory_durable(&root)?;
         let lock_path = root.join("writer.lock");
-        let writer_lock = OpenOptions::new()
+        let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
             .map_err(|source| io_error("open-writer-lock", &lock_path, source))?;
-        flock(&writer_lock, FlockOperation::NonBlockingLockExclusive).map_err(|source| {
-            io_error(
-                "lock-writer",
-                &lock_path,
-                std::io::Error::from_raw_os_error(source.raw_os_error()),
-            )
-        })?;
+        let writer_lock = FileLock::try_lock_exclusive(lock_file)
+            .map_err(|error| io_error("lock-writer", &lock_path, fs_error_to_io(error)))?;
         recover_staging_records(&root)?;
         let records = load_directory_records(&root)?;
         Ok(Self {
             inner: Arc::new(DirectoryHotCheckpointFallbackRetentionInner {
                 root,
-                writer_lock,
+                _writer_lock: writer_lock,
                 lifecycle: RwLock::new(()),
                 records: Mutex::new(records),
             }),
@@ -374,19 +360,14 @@ impl DirectoryHotCheckpointFallbackRetentionStore {
         let root = root.into();
         require_existing_directory(&root)?;
         let lock_path = root.join("writer.lock");
-        let writer_lock = open_existing_writer_lock(&lock_path)?;
-        flock(&writer_lock, FlockOperation::NonBlockingLockExclusive).map_err(|source| {
-            io_error(
-                "lock-writer",
-                &lock_path,
-                std::io::Error::from_raw_os_error(source.raw_os_error()),
-            )
-        })?;
+        let lock_file = open_existing_writer_lock(&lock_path)?;
+        let writer_lock = FileLock::try_lock_exclusive(lock_file)
+            .map_err(|error| io_error("lock-writer", &lock_path, fs_error_to_io(error)))?;
         let records = load_directory_records(&root)?;
         Ok(Self {
             inner: Arc::new(DirectoryHotCheckpointFallbackRetentionInner {
                 root,
-                writer_lock,
+                _writer_lock: writer_lock,
                 lifecycle: RwLock::new(()),
                 records: Mutex::new(records),
             }),
@@ -717,27 +698,15 @@ fn read_record(
 fn replace_record(path: &Path, bytes: &[u8]) -> Result<(), HotCheckpointFallbackRetentionError> {
     let directory = path.parent().ok_or_else(|| corrupt("record-path-parent"))?;
     create_directory_durable(directory)?;
-    let record_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| corrupt("record-path-name"))?;
-    let staging_path = directory.join(format!(".staging-{record_name}"));
-    let mut staging = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staging_path)
-        .map_err(|source| io_error("create-record-staging", &staging_path, source))?;
-    if let Err(source) = staging.write_all(bytes).and_then(|()| staging.sync_all()) {
-        drop(staging);
-        remove_staging_record(&staging_path)?;
-        return Err(io_error("write-record-staging", &staging_path, source));
+    write_atomic(path, bytes, AtomicWriteOptions::new().mode(0o644))
+        .map_err(|error| io_error("replace-record", path, fs_error_to_io(error)))
+}
+
+fn fs_error_to_io(error: FsError) -> std::io::Error {
+    match error {
+        FsError::Io { source, .. } => source,
+        other => std::io::Error::other(other),
     }
-    drop(staging);
-    if let Err(source) = fs::rename(&staging_path, path) {
-        remove_staging_record(&staging_path)?;
-        return Err(io_error("replace-record", path, source));
-    }
-    sync_directory(directory)
 }
 
 fn recover_staging_records(root: &Path) -> Result<(), HotCheckpointFallbackRetentionError> {
@@ -754,7 +723,7 @@ fn recover_staging_records(root: &Path) -> Result<(), HotCheckpointFallbackReten
             .file_name()
             .into_string()
             .map_err(|_| corrupt("record-name-not-utf8"))?;
-        if !name.starts_with(".staging-") {
+        if !name.starts_with(".staging-") && !(name.starts_with('.') && name.ends_with(".tmp")) {
             continue;
         }
         if !entry
@@ -772,14 +741,6 @@ fn recover_staging_records(root: &Path) -> Result<(), HotCheckpointFallbackReten
         sync_directory(&records_root)?;
     }
     Ok(())
-}
-
-fn remove_staging_record(path: &Path) -> Result<(), HotCheckpointFallbackRetentionError> {
-    match fs::remove_file(path) {
-        Ok(()) => sync_parent_if_present(path),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(io_error("remove-staging-record", path, source)),
-    }
 }
 
 fn remove_record(path: &Path) -> Result<(), HotCheckpointFallbackRetentionError> {

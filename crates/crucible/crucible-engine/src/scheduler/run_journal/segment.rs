@@ -2,11 +2,15 @@
 //! seal receipts, and durable segment stores.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use aos_fs::{
+    AtomicWriteOptions, OverwritePolicy, RegularReadOptions, read_regular, sync_directory,
+    write_atomic,
+};
 use crucible_store::content_store::{ContentId, ObjectKind};
 use serde::{Deserialize, Serialize};
 
@@ -510,32 +514,36 @@ impl RunJournalSegmentStore for DirectoryRunJournalSegmentStore {
             sync_dir(&self.root)?;
             accounting.initialized = true;
         }
-        let staging = path.with_extension("seg.next");
-        let mut file = File::create(&staging).map_err(|error| RunJournalError::Store {
-            message: format!("create staging segment {}: {error}", staging.display()),
-        })?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| RunJournalError::Store {
-                message: format!("write staging segment {}: {error}", staging.display()),
-            })?;
-        drop(file);
-        fs::rename(&staging, &path).map_err(|error| RunJournalError::Store {
-            message: format!("commit segment {}: {error}", path.display()),
-        })?;
-        sync_dir(&self.root)?;
-        accounting.present.insert(id);
-        accounting.charged_bytes = next_total;
-        Ok(SealReceipt { id, encoded_bytes })
+        match write_atomic(
+            &path,
+            bytes,
+            AtomicWriteOptions::new()
+                .mode(0o644)
+                .overwrite(OverwritePolicy::FailIfExists),
+        ) {
+            Ok(()) => {
+                accounting.present.insert(id);
+                accounting.charged_bytes = next_total;
+                Ok(SealReceipt { id, encoded_bytes })
+            }
+            Err(error) if error.is_already_exists() => {
+                accounting.present.insert(id);
+                Ok(SealReceipt { id, encoded_bytes })
+            }
+            Err(error) => Err(RunJournalError::Store {
+                message: format!("commit segment {}: {error}", path.display()),
+            }),
+        }
     }
 
     fn get_segment(&self, id: ContentId) -> Result<Vec<u8>, RunJournalError> {
         let path = self.segment_path(id);
-        match fs::read(&path) {
+        match read_regular(
+            &path,
+            RegularReadOptions::nofollow(RUN_JOURNAL_SEGMENT_HARD_MAX_BYTES),
+        ) {
             Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(RunJournalError::SegmentNotFound { id })
-            }
+            Err(error) if error.is_not_found() => Err(RunJournalError::SegmentNotFound { id }),
             Err(error) => Err(RunJournalError::Store {
                 message: format!("read segment {}: {error}", path.display()),
             }),
@@ -555,10 +563,7 @@ impl RunJournalSegmentStore for DirectoryRunJournalSegmentStore {
 }
 
 fn sync_dir(path: &Path) -> Result<(), RunJournalError> {
-    let dir = File::open(path).map_err(|error| RunJournalError::Store {
-        message: format!("open directory {}: {error}", path.display()),
-    })?;
-    dir.sync_all().map_err(|error| RunJournalError::Store {
+    sync_directory(path).map_err(|error| RunJournalError::Store {
         message: format!("sync directory {}: {error}", path.display()),
     })
 }

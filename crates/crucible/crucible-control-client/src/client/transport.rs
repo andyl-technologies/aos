@@ -1,5 +1,7 @@
 //! HTTP/2 RPC transport client, endpoint configuration, and framed stream pump.
 
+use aos_http::client::{HttpClientConfig, RedirectPolicy, client_builder};
+use aos_http::{read_body_capped, read_error_body_capped};
 use bytes::Bytes;
 use crucible_control_api::lifecycle::{
     CreateSessionRequest, CreateSessionResponse, DestroySessionRequest, DestroySessionResponse,
@@ -50,6 +52,8 @@ const CONTROL_SEND_RPC_PATH: &str = "/crucible.rpc/control/send";
 const WATCH_ATTACH_RPC_PATH: &str = "/crucible.rpc/watch";
 const SEND_COMMAND_RPC_PATH: &str = "/crucible.rpc/send";
 const RPC_CONTENT_TYPE: &str = "application/vnd.crucible.rpc";
+const RPC_RESPONSE_BODY_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const RPC_ERROR_BODY_MAX_BYTES: u64 = 64 * 1024;
 const RPC_STREAM_EVENT_CHANNEL_CAPACITY: usize = 16;
 pub(super) const RPC_STREAM_PENDING_FRAME_CAPACITY: usize = SESSION_EVENT_LOG_BROADCAST_CAPACITY;
 
@@ -136,7 +140,8 @@ impl RpcControlClient {
     /// Returns [`ControlClientError::HttpClientBuild`] when the HTTP/2 client
     /// cannot be initialized.
     pub fn new(endpoint: RpcEndpoint) -> Result<Self, ControlClientError> {
-        let http = reqwest::Client::builder()
+        let config = HttpClientConfig::default().with_redirect_policy(RedirectPolicy::None);
+        let http = client_builder(&config)
             .http2_prior_knowledge()
             .build()
             .map_err(|error| ControlClientError::HttpClientBuild {
@@ -175,9 +180,12 @@ impl RpcControlClient {
                 message: format!("invalid daemon client identity: {error}"),
             }
         })?;
-        let http = reqwest::Client::builder()
+        let config = HttpClientConfig::default()
+            .with_redirect_policy(RedirectPolicy::None)
+            .with_https_only(true)
+            .with_additional_root(server_ca);
+        let http = client_builder(&config)
             .http2_prior_knowledge()
-            .add_root_certificate(server_ca)
             .identity(identity)
             .build()
             .map_err(|error| ControlClientError::HttpClientBuild {
@@ -202,10 +210,8 @@ impl RpcControlClient {
         body: Vec<u8>,
     ) -> Result<Vec<u8>, ControlClientError> {
         let response = self.post_rpc_stream(path, body).await?;
-        response
-            .bytes()
+        read_body_capped(response, RPC_RESPONSE_BODY_MAX_BYTES)
             .await
-            .map(|body| body.to_vec())
             .map_err(|error| ControlClientError::HttpRequest {
                 message: error.to_string(),
             })
@@ -228,14 +234,8 @@ impl RpcControlClient {
             })?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let body = response
-                .bytes()
-                .await
-                .map(|body| body.to_vec())
-                .map_err(|error| ControlClientError::HttpRequest {
-                    message: error.to_string(),
-                })?;
-            if let Ok(error) = decode_error_response(&body) {
+            let body = read_error_body_capped(response, RPC_ERROR_BODY_MAX_BYTES).await;
+            if let Ok(error) = decode_error_response(body.as_bytes()) {
                 return Err(error);
             }
             return Err(ControlClientError::HttpStatus { status });

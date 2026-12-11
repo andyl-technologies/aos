@@ -379,6 +379,7 @@ fn bounded_payload(total: &mut usize, size: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn current_classifier() -> Result<SnapshotClassifier> {
     SnapshotClassifier::for_supported_generation(crate::db::MIGRATIONS.len())
 }
