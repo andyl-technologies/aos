@@ -1,15 +1,14 @@
 ##! libtirpc — Transport Independent RPC library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   stdenv,
 }: let
   version = "1.3.7";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libtirpc";
     smokeTest = lib.qualification.cCompileProbe {
@@ -46,52 +45,20 @@ in
       hash = "sha256-tH06wZ01SeVKBdABmmxABnTacWEjhYz9ttO91wpmxwI=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    extraBuildDeps = [pkg-config];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libtirpc-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            CPPFLAGS="-D__APPLE_USE_RFC_3542" ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --disable-gssapi
-            sed -i 's/-Wl,--no-undefined//g' src/Makefile
-          ''
-          else ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --disable-gssapi
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+    dontDisableStatic = true;
+    preConfigure = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      export CPPFLAGS="-D__APPLE_USE_RFC_3542''${CPPFLAGS:+ $CPPFLAGS}"
+    '';
+
+    configureFlags = ["--disable-gssapi"];
+
+    postConfigure = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      sed -i 's/-Wl,--no-undefined//g' src/Makefile
+    '';
 
     meta = {
       description = "libtirpc — Transport Independent RPC library";
