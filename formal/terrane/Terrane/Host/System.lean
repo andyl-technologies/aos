@@ -185,6 +185,9 @@ inductive CacheVerb where
   /-- `AcquireLease`: durably record a lease pinning a set of keys until an
   expiry timestamp. -/
   | acquireLease
+  /-- `RenewLease`: extend an active lease's expiry so long-lived FUSE mounts
+  stay pinned without teardown. -/
+  | renewLease
   /-- `ReleaseLease`: release a live lease, transitioning its keys into the
   grace period. -/
   | releaseLease
@@ -455,7 +458,7 @@ def nonReclaimable (s : State ι) (name : ι) : Bool :=
 /-- The cache operations that touch neither an entry nor a sealed file and
 take no space. They run in the system unchanged. -/
 def quiet : Cache.Op ι → Bool
-  | .cancel _ | .lease _ _ _ | .release _ | .reap | .tick _ => true
+  | .cancel _ | .lease _ _ _ | .renewLease _ _ | .release _ | .reap | .tick _ => true
   | _ => false
 
 /-- Whether a sealer operation is the crash. A crash is not a step of the
@@ -783,7 +786,7 @@ theorem quiet_shape {measure : Bytes → ι} {c c' : Cache.State ι} {op : Cache
       rw [reservation_erase_ne hrne]
       exact hr
     · simp at h
-  | lease _ _ _ | release _ | reap | tick _ =>
+  | lease _ _ _ | renewLease _ _ | release _ | reap | tick _ =>
     cacheStep h
     all_goals exact ⟨rfl, rfl, rfl, Nat.le_refl _, fun _ _ hr _ => hr⟩
   | _ => simp [quiet] at isQuiet

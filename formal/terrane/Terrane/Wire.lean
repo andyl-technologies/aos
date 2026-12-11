@@ -519,7 +519,7 @@ segments (no leading `/`, trailing `/`, or `//`). -/
 def validCatalogKey (key : Bytes) : Bool :=
   !key.isEmpty && !key.contains 0x00 && (SlashPath.split key).all fun seg => !seg.isEmpty
 
-/-- The unified 13-route HTTP API of Terrane. -/
+/-- The unified 14-route HTTP API of Terrane. -/
 inductive Route where
   /-- 1. `GET /v1/store`: the store's identifier and format. -/
   | store
@@ -546,15 +546,19 @@ inductive Route where
   | catalogManifest (domain : Domain)
   /-- 12. `POST /v1/<domain>/provenance/endorse`: store a verified signed Endorsement. -/
   | endorse (domain : Domain)
-  /-- 13. `POST /v1/<domain>/provenance/recall`: add a permanent `RecallEntry`,
-  authorized via the admin HTTP `Terrane-Proof` token (requiring `.admin` on
-  `["provenance", "recall"]`) rather than a standalone `RecallEntry` signature. -/
+  /-- 13. `POST /v1/<domain>/provenance/recall`: add a domain-scoped permanent
+  `RecallEntry`, authorized via the admin HTTP `Terrane-Proof` token (requiring
+  `.admin` on `["provenance", "recall"]`). -/
   | recall (domain : Domain)
+  /-- 14. `POST /v1/provenance/recall`: add a store-wide global `RecallEntry`
+  under `provenance/recalls/<id64>.cbor` (requiring `.admin` on `.public`
+  `["provenance", "recall"]`). -/
+  | globalRecall
   deriving DecidableEq, Repr
 
 /-- Whether every name, digest, namespace, key, and bound in a route is valid. -/
 def Route.wellFormed : Route → Bool
-  | .store => true
+  | .store | .globalRecall => true
   | .has domain | .presign domain | .catalogManifest domain
   | .endorse domain | .recall domain => validDomain domain
   | .packGet domain pack | .packPut domain pack | .index domain pack =>
@@ -574,11 +578,12 @@ def Route.method : Route → Method
   | .store | .packGet _ _ | .index _ _ | .catalogGet _ _ _ | .catalogScan _ _ _ _ _
   | .catalogManifest _ => .get
   | .packPut _ _ | .walPackPut _ _ _ => .put
-  | .has _ | .presign _ | .walAppend _ _ | .endorse _ | .recall _ => .post
+  | .has _ | .presign _ | .walAppend _ _ | .endorse _ | .recall _ | .globalRecall => .post
 
 /-- Decoded path components of a route. -/
 def Route.components : Route → List Bytes
   | .store => [versionText, storeText]
+  | .globalRecall => [versionText, Collection.provenance.text, recallText]
   | .has domain => versionText :: (Keys.domainParts domain ++ [Collection.has.text])
   | .presign domain => versionText :: (Keys.domainParts domain ++ [Collection.presign.text])
   | .packGet domain pack | .packPut domain pack =>
@@ -758,6 +763,8 @@ def route (method : Method) (query : Bytes) : List Bytes → Option Route
     if version ≠ versionText then none
     else if rest = [storeText] then
       if method = .get ∧ query = [] then some .store else none
+    else if rest = [Collection.provenance.text, recallText] then
+      if method = .post ∧ query = [] then some .globalRecall else none
     else
       match Keys.domain? rest with
       | some (domain, collection :: tail) =>
@@ -821,6 +828,10 @@ theorem Route.components_clean {r : Route} (wf : r.wellFormed = true) :
     rcases List.mem_cons.mp mem with rfl | mem
     · decide
     · cases List.mem_singleton.mp mem; decide
+  | globalRecall =>
+    intro c mem
+    simp only [Route.components, List.mem_cons, List.not_mem_nil, or_false] at mem
+    rcases mem with rfl | rfl | rfl <;> decide
   | has d | presign d =>
     intro c mem
     simp only [Route.components, List.mem_cons, List.mem_append, List.not_mem_nil, or_false] at mem
@@ -894,6 +905,11 @@ private theorem domainParts_not_store (d : Domain) (rest : List Bytes) :
     Keys.domainParts d ++ rest ≠ [storeText] := by
   cases d <;> intro h <;> simp [Keys.domainParts, Keys.publicPart, Keys.privatePart, storeText, ascii] at h
 
+private theorem domainParts_not_globalRecall (d : Domain) (rest : List Bytes) :
+    Keys.domainParts d ++ rest ≠ [Collection.provenance.text, recallText] := by
+  cases d <;> intro h <;>
+    simp [Keys.domainParts, Keys.publicPart, Keys.privatePart, Collection.text, recallText, ascii] at h
+
 /-- Every well-formed route is read back from its method, path, and query. -/
 theorem parse_render {r : Route} (wf : r.wellFormed = true) :
     parse r.method r.path r.query = some r := by
@@ -901,44 +917,48 @@ theorem parse_render {r : Route} (wf : r.wellFormed = true) :
   rw [parsePath_renderPath (Route.components_ne_nil r) (Route.components_clean wf), Option.bind_some]
   cases r with
   | store => simp [Route.components, Route.method, Route.query, route]
+  | globalRecall =>
+    simp [Route.components, Route.method, Route.query, route,
+      (by decide : [Collection.provenance.text, recallText] ≠ [storeText])]
   | has d =>
     simp only [Route.wellFormed] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf, Collection.parse_text, resource]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf, Collection.parse_text, resource]
   | presign d =>
     simp only [Route.wellFormed] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf, Collection.parse_text, resource]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf, Collection.parse_text, resource]
   | packGet d p =>
     simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at wf
     have hLen := idText_length wf.2
     have hDrop : (Ident.text p).drop idTextLength ≠ indexSuffix := by
       rw [List.drop_eq_nil_of_le (Nat.le_of_eq hLen)]; decide
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf.1, Collection.parse_text, resource, packRoute, hDrop,
-      Ident.parse_text wf.2]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf.1, Collection.parse_text, resource,
+      packRoute, hDrop, Ident.parse_text wf.2]
   | packPut d p =>
     simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at wf
     have hLen := idText_length wf.2
     have hDrop : (Ident.text p).drop idTextLength ≠ indexSuffix := by
       rw [List.drop_eq_nil_of_le (Nat.le_of_eq hLen)]; decide
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf.1, Collection.parse_text, resource, packRoute, hDrop,
-      Ident.parse_text wf.2]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf.1, Collection.parse_text, resource,
+      packRoute, hDrop, Ident.parse_text wf.2]
   | index d p =>
     simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at wf
     have hLen := idText_length wf.2
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf.1, Collection.parse_text, resource, packRoute,
-      List.drop_left' hLen, List.take_left' hLen, Ident.parse_text wf.2]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf.1, Collection.parse_text, resource,
+      packRoute, List.drop_left' hLen, List.take_left' hLen, Ident.parse_text wf.2]
   | walAppend d w =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf.1, wf.2, Collection.parse_text, resource]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf.1, wf.2, Collection.parse_text, resource]
   | walPackPut d w p =>
     simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf.1.1, wf.1.2, Collection.parse_text, resource, Ident.parse_text wf.2]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf.1.1, wf.1.2, Collection.parse_text,
+      resource, Ident.parse_text wf.2]
   | catalogGet d ns key =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     have hSplitNe : SlashPath.split key ≠ [] := SlashPath.split_ne_nil key
@@ -948,7 +968,8 @@ theorem parse_render {r : Route} (wf : r.wellFormed = true) :
       have hJoin : SlashPath.join (k :: krest) = key := by
         rw [← hSp]; exact SlashPath.join_split key
       simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-        Keys.domain?_parts, wf.1.1, wf.1.2, wf.2, Collection.parse_text, resource, hSp, hJoin]
+        domainParts_not_globalRecall, Keys.domain?_parts, wf.1.1, wf.1.2, wf.2,
+        Collection.parse_text, resource, hSp, hJoin]
   | catalogScan d ns pre limit after =>
     simp only [Route.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
     have hQNe : Route.query (.catalogScan d ns pre limit after) ≠ [] := by
@@ -957,23 +978,24 @@ theorem parse_render {r : Route} (wf : r.wellFormed = true) :
     have hEqQ : Route.query (.catalogScan d ns pre limit after) =
         Route.query (.catalogScan Domain.public (ascii "x") pre limit after) := by
       cases after <;> rfl
-    simp only [Route.components, Route.method, route, domainParts_not_store, Keys.domain?_parts,
-      wf.1.1.1, wf.1.1.2, Collection.parse_text, Option.bind_some, resource, ne_eq, not_true_eq_false,
-      ↓reduceIte, hQNe]
+    simp only [Route.components, Route.method, route, domainParts_not_store,
+      domainParts_not_globalRecall, Keys.domain?_parts, wf.1.1.1, wf.1.1.2, Collection.parse_text,
+      Option.bind_some, resource, ne_eq, not_true_eq_false, ↓reduceIte, hQNe]
     rw [hEqQ, hScan]
     rfl
   | catalogManifest d =>
     simp only [Route.wellFormed] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf, Collection.parse_text, resource]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf, Collection.parse_text, resource]
   | endorse d =>
     simp only [Route.wellFormed] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf, Collection.parse_text, resource]
+      domainParts_not_globalRecall, Keys.domain?_parts, wf, Collection.parse_text, resource]
   | «recall» d =>
     simp only [Route.wellFormed] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
-      Keys.domain?_parts, wf, Collection.parse_text, resource, (by decide : recallText ≠ endorseText)]
+      Keys.domainParts_ne_nil, Keys.domain?_parts, wf, Collection.parse_text, resource,
+      (by decide : recallText ≠ endorseText)]
 
 /-- No two well-formed routes render to the same method, path, and query. -/
 theorem render_injective {a b : Route} (wa : a.wellFormed = true) (wb : b.wellFormed = true)
@@ -999,7 +1021,12 @@ theorem parse_wellFormed {method : Method} {path query : Bytes} {r : Route}
         · cases hRoute; rfl
         · cases hRoute
       · split at hRoute
-        · next d col tail _ =>
+        · split at hRoute
+          · cases hRoute; rfl
+          · cases hRoute
+        · split at hRoute
+          case h_2 => cases hRoute
+          next d col tail _ =>
           split at hRoute
           · next hDom =>
             simp only [Option.bind_eq_some_iff] at hRoute
@@ -1096,13 +1123,13 @@ theorem parse_wellFormed {method : Method} {path query : Bytes} {r : Route}
                     · cases hRes
                 · cases hRes
           · cases hRoute
-        · cases hRoute
 
 /-! ## Domain Alignment & Token Requirements -/
 
-/-- The domain a route acts on, or `none` for `GET /v1/store`. -/
+/-- The domain a route acts on, or `none` for `GET /v1/store` and store-wide
+`POST /v1/provenance/recall`. -/
 def Route.domain? : Route → Option Domain
-  | .store => none
+  | .store | .globalRecall => none
   | .has d | .packGet d _ | .packPut d _ | .index d _ | .presign d
   | .walAppend d _ | .walPackPut d _ _ | .catalogGet d _ _ | .catalogScan d _ _ _ _
   | .catalogManifest d | .endorse d | .recall d => some d
@@ -1131,15 +1158,19 @@ def Route.required : Route → Option Authz.Request
     some ⟨d, some [ascii "catalog", ns], .read⟩
   | .endorse d => some ⟨d, some [ascii "provenance", endorseText], .commit⟩
   | .recall d => some ⟨d, some [ascii "provenance", recallText], .admin⟩
+  | .globalRecall => some ⟨.public, some [ascii "provenance", recallText], .admin⟩
 
 /-- `GET /v1/store` is the only route without a token. -/
 theorem required_none_iff (r : Route) : r.required = none ↔ r = .store := by
   cases r <;> simp [Route.required]
 
-/-- What a route requires is always about the route's own domain. -/
+/-- What a route requires is always about the route's own domain (or `.public`
+for store-wide `POST /v1/provenance/recall`). -/
 theorem required_domain {r : Route} {req : Authz.Request} (h : r.required = some req) :
-    r.domain? = some req.domain := by
-  cases r <;> simp only [Route.required, Option.some.injEq, reduceCtorEq] at h <;> subst h <;> rfl
+    r.domain? = some req.domain ∨ (r = .globalRecall ∧ req.domain = .public) := by
+  cases r <;> simp only [Route.required, Option.some.injEq, reduceCtorEq] at h <;> subst h
+  case globalRecall => exact .inr ⟨rfl, rfl⟩
+  all_goals exact .inl rfl
 
 /-- Whether a route's required `Authz.Request` is non-WAL (`Authz.isWalRef = false`).
 Every route except `walAppend` and `walPackPut` (and unauthenticated `store`) is
@@ -1160,6 +1191,9 @@ theorem required_nonWal_of_not_walRoute {r : Route} {req : Authz.Request}
     cases h
     simp [Authz.isWalRef, Authz.isWalPath, Authz.walRefSpace, ascii]
   | «recall» _ =>
+    cases h
+    simp [Authz.isWalRef, Authz.isWalPath, Authz.walRefSpace, ascii]
+  | globalRecall =>
     cases h
     simp [Authz.isWalRef, Authz.isWalPath, Authz.walRefSpace, ascii]
 

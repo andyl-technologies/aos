@@ -438,7 +438,15 @@ theorem disjoint_from_catalog_key {wk : WalKey} {ck : Format.Keys.CatalogKey}
   have hParts : wk.parts = ck.parts := by rw [← hSplitW, same, hSplitC]
   unfold WalKey.parts Format.Keys.CatalogKey.parts at hParts
   rw [List.append_assoc] at hParts
-  have ⟨_, hTail⟩ := domainParts_append_inj hParts
-  cases ck <;> simp [Format.Keys.CatalogKey.relParts] at hTail <;> exact absurd hTail.1 (by decide)
+  cases ck with
+  | globalRecall _ =>
+    simp only [Format.Keys.CatalogKey.domain?, Format.Keys.CatalogKey.relParts] at hParts
+    cases hD : wk.domain <;> simp [hD, domainParts] at hParts <;> exact absurd hParts.1 (by decide)
+  | manifest _ _ _ | manifestLatest _ | hotcache _ _ | hotcacheShard _ _
+  | packDir _ _ | snapshot _ _ | timestamp _ | endorsement _ _ _
+  | «recall» _ _ | compactLease _ =>
+    simp only [Format.Keys.CatalogKey.domain?, Format.Keys.CatalogKey.relParts] at hParts
+    have ⟨_, hTail⟩ := domainParts_append_inj hParts
+    exact absurd (List.cons.inj hTail).1 (by decide)
 
 end Terrane.Wal

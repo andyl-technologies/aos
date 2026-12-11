@@ -87,6 +87,21 @@
       "seq": 2
     },
     {
+      "op": "tick",
+      "elapsed": 300
+    },
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "deleteQuarantinedWal",
+      "epoch": 1,
+      "domain": "public",
+      "writer": "stuck-w1",
+      "seq": 2
+    },
+    {
       "op": "mark",
       "epoch": 1
     },

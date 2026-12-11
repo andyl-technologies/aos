@@ -616,13 +616,15 @@ private def resolveBranchFromTiers (requiredLocal : List Provenance.ScopedLabel)
           else none
 
 /-- Authoritative tier-scoped primary-head branch resolution over `ns = "refs"`
-with unfiltered `allVariants` so raw `EntryKind.tombstone` WAL entries (with
-`metadata = []`, needing no dummy `RefOp`) and scrubbed recalled variants are
-honored natively per tier. -/
+(supporting mutable `.heads` and `.jobs` branches while `.tags` remain
+immutable first-wins under `resolveTagWithVariants`) with unfiltered
+`allVariants` so raw `EntryKind.tombstone` WAL entries (with `metadata = []`,
+needing no dummy `RefOp`) and scrubbed recalled variants are honored natively
+per tier. -/
 def resolveBranchWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (ancestorsOf : Digest → List Digest) (allVariants : List Variant)
     (bindings : List RefBinding) (sel : Selector) (name : Name) : Option Variant :=
-  if !name.valid || name.space != .heads then none
+  if !name.valid || !(name.space == .heads || name.space == .jobs) then none
   else if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
   else if !Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
       env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then none

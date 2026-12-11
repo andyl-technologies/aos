@@ -1,57 +1,23 @@
-{
-  "walCount": 0,
-  "steps": [
-    {
-      "accepted": true
-    },
-    {
-      "reason": "manifestPinned",
-      "accepted": false
-    },
-    {
-      "reason": "walNotQuarantined",
-      "accepted": false
-    },
-    {
-      "accepted": true
-    },
-    {
-      "accepted": true
-    },
-    {
-      "accepted": true
-    },
-    {
-      "accepted": true
-    }
-  ],
-  "resolvable": [
-    "a"
-  ],
-  "readable": [
-    "a"
-  ],
-  "packs": [
-    {
-      "tombstone": null,
-      "members": [
-        "a"
-      ],
-      "id": "p1",
-      "born": 0
-    }
-  ],
-  "now": 1000,
-  "manifests": [
-    {
-      "seq": 2,
-      "objects": [
-        "a"
-      ],
-      "domain": "public",
-      "createdAt": 400,
-      "compactorEpoch": 1
-    }
-  ],
-  "lease": 1
-}
+{"walCount": 0,
+ "steps":
+ [{"accepted": true},
+  {"reason": "manifestPinned", "accepted": false},
+  {"reason": "walNotQuarantined", "accepted": false},
+  {"accepted": true},
+  {"reason": "walNotQuarantined", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resolvable": ["a"],
+ "readable": ["a"],
+ "packs": [{"tombstone": null, "members": ["a"], "id": "p1", "born": 0}],
+ "now": 1300,
+ "manifests":
+ [{"seq": 2,
+   "objects": ["a"],
+   "domain": "public",
+   "createdAt": 400,
+   "compactorEpoch": 1}],
+ "lease": 1}

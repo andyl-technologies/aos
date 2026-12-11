@@ -78,7 +78,7 @@ terrane-token-root-v1     root
 terrane-token-block-v1    [bytes previous signature, block]
 terrane-request-v1        [bytes previous signature, request, text method,
                            text target, bytes body hash, uint timestamp,
-                           bytes nonce]
+                           bytes nonce (, bytes selectorHash)?]
 request                   [domain, uint 0 | [text, ...], verb]
 ```
 
@@ -101,8 +101,11 @@ request to the token's last block. `request` is what `Authz` decides on: the
 domain, the ref (0 when the request is about the domain's objects), and the
 verb. The rest is the HTTP request the signature is bound to (`Envelope`):
 the method, the request target (path and query exactly as sent), the SHA-256
-of the body, the timestamp, and a 16-byte nonce. The gateway rebuilds the
-envelope from the request it received, so a signature moved to another
+of the body, the timestamp, a 16-byte nonce, and—when a catalog request
+carries a non-empty `Terrane-Selector` header (`selectorBytes`)—an optional
+8th element holding `BLAKE3(selectorBytes)` (`Envelope.selectorHash`, omitted
+when empty so non-selector requests preserve the 7-element encoding). The
+gateway rebuilds the envelope from the request it received, so a signature moved to another
 method, URL, body, time, or nonce does not verify (`request_bound`).
 
 Different well-formed messages have different bytes (`Message.bytes_injective`),

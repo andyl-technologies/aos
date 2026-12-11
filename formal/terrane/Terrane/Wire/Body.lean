@@ -472,18 +472,35 @@ theorem selectorLayout_exact : selectorLayout.Exact := by
       each_exact scopedLabelOf_exact ls local_ hL, freshnessModeOf_exact fmV fm hF]
   · cases hFrom
 
+/-- Maximum allowed byte length of an encoded `Terrane-Selector` header payload
+(4 KiB), preventing oversized CBOR selector allocations before decoding. -/
+def maxSelectorBytes : Nat := 4096
+
 /-- Canonical CBOR encoding of a `Provenance.Selector`. -/
 def encodeSelector (sel : Provenance.Selector) : Bytes :=
   selectorLayout.encode sel
 
-/-- Strict canonical CBOR decoding of a `Provenance.Selector`. -/
+/-- Strict canonical CBOR decoding of a `Provenance.Selector`, enforcing the
+`maxSelectorBytes` pre-decode size bound. -/
 def decodeSelector (bs : Bytes) : Option Provenance.Selector :=
-  selectorLayout.decode bs
+  if bs.length ≤ maxSelectorBytes then selectorLayout.decode bs else none
+
+/-- Every successfully decoded selector respects `maxSelectorBytes`. -/
+theorem decodeSelector_within_limit {bs : Bytes} {sel : Provenance.Selector}
+    (h : decodeSelector bs = some sel) :
+    bs.length ≤ maxSelectorBytes := by
+  unfold decodeSelector at h
+  split at h
+  · assumption
+  · cases h
 
 /-- Exact roundtrip characterization of `decodeSelector`. -/
 theorem decodeSelector_eq_some_iff {bs : Bytes} {sel : Provenance.Selector} :
     decodeSelector bs = some sel ↔
-      selectorLayout.Valid sel ∧ encodeSelector sel = bs :=
-  selectorLayout.decode_eq_some_iff selectorLayout_exact bs sel
+      bs.length ≤ maxSelectorBytes ∧ selectorLayout.Valid sel ∧ encodeSelector sel = bs := by
+  unfold decodeSelector encodeSelector
+  by_cases hLen : bs.length ≤ maxSelectorBytes
+  · simp [hLen, selectorLayout.decode_eq_some_iff selectorLayout_exact]
+  · simp [hLen]
 
 end Terrane.Wire

@@ -72,13 +72,14 @@ open Terrane.Wire
 open Terrane.Wire.Gateway
 
 /-- Whether the edge handles a route (6 read routes). `has`, `catalogScan`, and
-all five write routes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`)
-are routed to the home gateway (`421 notServed(home)`). -/
+all six write routes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`,
+`globalRecall`) are routed to the home gateway (`421 notServed(home)`). -/
 def served : Route → Bool
   | .store | .packGet _ _ | .index _ _ | .presign _
   | .catalogManifest _ | .catalogGet _ _ _ => true
   | .has _ | .catalogScan _ _ _ _ _
-  | .packPut _ _ | .walAppend _ _ | .walPackPut _ _ _ | .endorse _ | .recall _ => false
+  | .packPut _ _ | .walAppend _ _ | .walPackPut _ _ _ | .endorse _ | .recall _
+  | .globalRecall => false
 
 /-- The answer for anything the edge does not serve: the home gateway's address. -/
 def elsewhere (home : Bytes) : Response := ⟨.notServed home, .none⟩
@@ -136,8 +137,11 @@ def answer (reader : Reader) (home : Bytes) (readable : List Domain) (shelves : 
   | .catalogGet domain ns key =>
     serveHotcacheGet reader home shelves now token proof request domain ns key
   | .catalogManifest domain =>
-    let gw := serveCatalogManifest reader shelves none now request domain
-    if gw.outcome.success then gw else elsewhere home
+    match request.parsedSelector reader with
+    | none => ⟨.invalid, .none⟩
+    | some _ =>
+      let gw := serveCatalogManifest reader shelves none now request domain
+      if gw.outcome.success then gw else elsewhere home
   | route => serveRead reader readable shelves none now token proof request route
 
 /-- The edge reader. `shelves` is the store as GET and LIST return it. -/
@@ -196,6 +200,7 @@ theorem served_no_effect (config : Config) (readable : List Domain) (token : Aut
   · intro _ _ _ same; rw [same] at isServed; cases isServed
   · intro _ same; rw [same] at isServed; cases isServed
   · intro _ same; rw [same] at isServed; cases isServed
+  · intro same; rw [same] at isServed; cases isServed
 
 private theorem maskedForRoute_of_served (readable : List Domain) {route : Route}
     (isServed : served route = true) (s : Domain → Shelf) :

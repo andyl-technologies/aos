@@ -1,5 +1,6 @@
 import Terrane.Cache.Layout
 import Terrane.Wal.Segment
+import Terrane.Wire
 
 /-!
 # GitHub Actions cache keys (`ns = "actions"`)
@@ -14,16 +15,20 @@ directly under a single flat key:
 <64-hex-version>/<escNul(normalizeKey key)>
 ```
 
-Because multimap primary keys are `0x00`-delimited (`entries\0<ns>\0<key>\0<vid>`),
-escaping ONLY NUL (`0x00 -> "%00"`) and `%` (`0x25 -> "%25"`) via `escNul`
-is sufficient:
+Because multimap primary keys are `0x00`-delimited (`entries\0<ns>\0<key>\0<vid>`)
+and HTTP wire lookup routes (`GET /v1/<domain>/catalog/actions/<key>`) require
+non-empty slash-separated path segments (`Wire.validCatalogKey`), `escNul`
+escapes NUL (`0x00 -> "%00"`), `%` (`0x25 -> "%25"`), and `/` (`0x2F -> "%2F"`):
 
 * `escNul_no_zero`: escaped keys never contain `0x00`.
+* `escNul_no_slash`: escaped keys never contain `/` (`0x2F`).
 * `escNul_append`: `escNul` is a monoid homomorphism (`escNul (a ++ b) = escNul a ++ escNul b`).
 * `escNul_injective`: distinct byte sequences have distinct escaped forms.
 * `escNul_prefix_iff`: prefix matching on normalized keys is **exact** on
   escaped keys (`a <+: b ↔ escNul a <+: escNul b`), enabling native L1 Prolly
   prefix range scans (`Multimap.prefixScan`) for `restore-keys`!
+* `actionsKey_validCatalogKey`: every valid `actionsKey version key` passes
+  `Wire.validCatalogKey` (even when `key` starts/ends with `/` or contains `//`).
 * `actionsKey_within_budget`: for every valid `version` (64 B) and `key`
   (≤ 512 B), `(version ++ "/" ++ escNul (normalizeKey key)).length ≤ 1601 ≤
   Wal.Budget.standard.maxKeyBytes` (2048 B).
@@ -31,16 +36,18 @@ is sufficient:
 
 namespace Terrane.Cache.Actions
 
-/-! ## NUL-only escaping (`0x00 -> "%00"`, `'%' -> "%25"`) -/
+/-! ## NUL, `%`, and `/` escaping (`0x00 -> "%00"`, `'%' -> "%25"`, `'/' -> "%2F"`) -/
 
-/-- Escapes a single byte for `0x00`-delimited multimap keys:
-`0x00 -> "%00"`, `0x25 ('%') -> "%25"`, every other byte unchanged. -/
+/-- Escapes a single byte for `0x00`-delimited multimap keys and HTTP catalog
+URL paths: `0x00 -> "%00"`, `0x25 ('%') -> "%25"`, `0x2F ('/') -> "%2F"`,
+every other byte unchanged. -/
 def escNulByte (b : UInt8) : Bytes :=
   if b = 0x00 then [0x25, 0x30, 0x30]
   else if b = 0x25 then [0x25, 0x32, 0x35]
+  else if b = 0x2F then [0x25, 0x32, 0x46]
   else [b]
 
-/-- Escapes `0x00` and `%` across a byte sequence. -/
+/-- Escapes `0x00`, `%`, and `/` across a byte sequence. -/
 def escNul (bs : Bytes) : Bytes :=
   bs.flatMap escNulByte
 
@@ -55,7 +62,7 @@ inductive UnescState where
 def unescNulFrom : UnescState → Bytes → Option Bytes
   | .plain, [] => some []
   | .plain, b :: rest =>
-    if b = 0x00 then none
+    if b = 0x00 ∨ b = 0x2F then none
     else if b = 0x25 then unescNulFrom .pct rest
     else (unescNulFrom .plain rest).map (b :: ·)
   | .pct, 0x30 :: rest => unescNulFrom .pct0 rest
@@ -64,10 +71,11 @@ def unescNulFrom : UnescState → Bytes → Option Bytes
   | .pct0, 0x30 :: rest => (unescNulFrom .plain rest).map (0x00 :: ·)
   | .pct0, _ => none
   | .pct2, 0x35 :: rest => (unescNulFrom .plain rest).map (0x25 :: ·)
+  | .pct2, 0x46 :: rest => (unescNulFrom .plain rest).map (0x2F :: ·)
   | .pct2, _ => none
 
 /-- Decodes `escNul`-escaped bytes, failing closed (`none`) on any raw `0x00`,
-truncated escape, or unknown `%XX` sequence. -/
+raw `/`, truncated escape, or unknown `%XX` sequence. -/
 def unescNul (bs : Bytes) : Option Bytes :=
   unescNulFrom .plain bs
 
@@ -82,9 +90,30 @@ theorem escNul_no_zero (bs : Bytes) : (0 : UInt8) ∉ escNul bs := by
   · split at hIn
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
       rcases hIn with h | h | h <;> cases h
-    · rename_i hNe0 _
-      simp only [List.mem_singleton] at hIn
-      exact hNe0 hIn.symm
+    · split at hIn
+      · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
+        rcases hIn with h | h | h <;> cases h
+      · rename_i hNe0 _ _
+        simp only [List.mem_singleton] at hIn
+        exact hNe0 hIn.symm
+
+/-- `escNul` never produces a slash (`0x2F`) byte. -/
+theorem escNul_no_slash (bs : Bytes) : (0x2F : UInt8) ∉ escNul bs := by
+  intro hMem
+  obtain ⟨b, _, hIn⟩ := List.mem_flatMap.mp hMem
+  unfold escNulByte at hIn
+  split at hIn
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
+    rcases hIn with h | h | h <;> cases h
+  · split at hIn
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
+      rcases hIn with h | h | h <;> cases h
+    · split at hIn
+      · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
+        rcases hIn with h | h | h <;> cases h
+      · rename_i _ _ hNe2F
+        simp only [List.mem_singleton] at hIn
+        exact hNe2F hIn.symm
 
 /-- `escNul` distributes over list concatenation. -/
 theorem escNul_append (a b : Bytes) : escNul (a ++ b) = escNul a ++ escNul b := by
@@ -97,7 +126,9 @@ private theorem unescNul_escNulByte (b : UInt8) (rest : Bytes) :
   · subst h0; rfl
   · by_cases h25 : b = 0x25
     · subst h25; rfl
-    · simp [unescNulFrom, h0, h25]
+    · by_cases h2F : b = 0x2F
+      · subst h2F; rfl
+      · simp [unescNulFrom, h0, h25, h2F]
 
 /-- `unescNul` is a left inverse of `escNul`. -/
 theorem unescNul_escNul (bs : Bytes) : unescNul (escNul bs) = some bs := by
@@ -135,7 +166,9 @@ theorem escNul_prefix_iff (a b : Bytes) : a <+: b ↔ escNul a <+: escNul b := b
           unfold escNulByte
           split
           · decide
-          · split <;> simp
+          · split
+            · decide
+            · split <;> simp
         simp only [List.length_append, List.length_nil] at hLen
         omega
       | cons y ys =>
@@ -150,8 +183,11 @@ theorem escNul_prefix_iff (a b : Bytes) : a <+: b ↔ escNul a <+: escNul b := b
             · exact hy0.symm
             · by_cases hy25 : y = 0x25
               · subst hy25; simp [hy0] at ht
-              · simp only [hy0, hy25, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
-                exact absurd ht.1.symm hy25
+              · by_cases hy2F : y = 0x2F
+                · subst hy2F; simp [hy0] at ht
+                · simp only [hy0, hy25, hy2F, ↓reduceIte, List.cons_append, List.nil_append,
+                    List.cons.injEq] at ht
+                  exact absurd ht.1.symm hy25
           · by_cases hx25 : x = 0x25
             · subst hx25
               simp only [hx0, ↓reduceIte, List.cons_append, List.nil_append] at ht
@@ -159,17 +195,39 @@ theorem escNul_prefix_iff (a b : Bytes) : a <+: b ↔ escNul a <+: escNul b := b
               · subst hy0; simp at ht
               · by_cases hy25 : y = 0x25
                 · exact hy25.symm
-                · simp only [hy0, hy25, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
-                  exact absurd ht.1.symm hy25
-            · simp only [hx0, hx25, ↓reduceIte, List.cons_append, List.nil_append] at ht
-              by_cases hy0 : y = 0x00
-              · subst hy0; simp only [↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
-                exact absurd ht.1 hx25
-              · by_cases hy25 : y = 0x25
-                · subst hy25; simp only [hy0, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
+                · by_cases hy2F : y = 0x2F
+                  · subst hy2F; simp [hy0] at ht
+                  · simp only [hy0, hy25, hy2F, ↓reduceIte, List.cons_append, List.nil_append,
+                      List.cons.injEq] at ht
+                    exact absurd ht.1.symm hy25
+            · by_cases hx2F : x = 0x2F
+              · subst hx2F
+                simp only [hx0, hx25, ↓reduceIte, List.cons_append, List.nil_append] at ht
+                by_cases hy0 : y = 0x00
+                · subst hy0; simp at ht
+                · by_cases hy25 : y = 0x25
+                  · subst hy25; simp at ht
+                  · by_cases hy2F : y = 0x2F
+                    · exact hy2F.symm
+                    · simp only [hy0, hy25, hy2F, ↓reduceIte, List.cons_append, List.nil_append,
+                        List.cons.injEq] at ht
+                      exact absurd ht.1.symm hy25
+              · simp only [hx0, hx25, hx2F, ↓reduceIte, List.cons_append, List.nil_append] at ht
+                by_cases hy0 : y = 0x00
+                · subst hy0; simp only [↓reduceIte, List.cons_append, List.nil_append,
+                    List.cons.injEq] at ht
                   exact absurd ht.1 hx25
-                · simp only [hy0, hy25, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
-                  exact ht.1
+                · by_cases hy25 : y = 0x25
+                  · subst hy25; simp only [hy0, ↓reduceIte, List.cons_append, List.nil_append,
+                      List.cons.injEq] at ht
+                    exact absurd ht.1 hx25
+                  · by_cases hy2F : y = 0x2F
+                    · subst hy2F; simp only [hy0, hy25, ↓reduceIte, List.cons_append,
+                        List.nil_append, List.cons.injEq] at ht
+                      exact absurd ht.1 hx25
+                    · simp only [hy0, hy25, hy2F, ↓reduceIte, List.cons_append, List.nil_append,
+                        List.cons.injEq] at ht
+                      exact ht.1
         subst hHead
         have hTailEq : escNul xs ++ t = escNul ys := by
           simpa [escNul, List.append_assoc] using List.append_cancel_left ht
@@ -185,7 +243,9 @@ theorem escNul_length (bs : Bytes) : (escNul bs).length ≤ 3 * bs.length := by
       unfold escNulByte
       split
       · decide
-      · split <;> simp
+      · split
+        · decide
+        · split <;> simp
     simp only [escNul, List.flatMap_cons, List.length_append, List.length_cons] at ih ⊢
     omega
 
@@ -352,5 +412,73 @@ theorem actionsKey_within_budget {version k : Bytes}
   rw [normalizeKey_length] at hEsc
   simp only [List.length_append, List.length_singleton, hVLen, Wal.Budget.standard]
   omega
+
+/-- **Wire Catalog Key Compatibility (`actionsKey_validCatalogKey`):**
+Because `escNul` escapes `/` (`0x2F -> "%2F"`), every valid Actions key
+(including keys like `"/foo"`, `"foo/"`, or `"a//b"`) splits into exactly two
+non-empty slash-free segments `[version, escNul (normalizeKey key)]` and passes
+`Wire.validCatalogKey` (`GET /v1/<domain>/catalog/actions/<key>`). -/
+theorem actionsKey_validCatalogKey {version key : Bytes}
+    (hv : validHash version = true) (hk : validKey key = true) :
+    Wire.validCatalogKey (actionsKey version key) = true := by
+  have hVNoSlash : (0x2F : UInt8) ∉ version := by
+    intro hIn
+    unfold validHash at hv
+    simp only [Bool.and_eq_true, List.all_eq_true] at hv
+    exact (isHex_clean (hv.2 0x2F hIn)).1 rfl
+  have hVNe : version ≠ [] := by
+    intro hNil
+    unfold validHash at hv
+    simp [hNil] at hv
+  have hKNe : escNul (normalizeKey key) ≠ [] := by
+    intro hNil
+    unfold validKey at hk
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
+    cases hNorm : normalizeKey key with
+    | nil =>
+      have hLen := normalizeKey_length key
+      rw [hNorm] at hLen
+      simp at hLen
+      omega
+    | cons b rest =>
+      rw [hNorm] at hNil
+      unfold escNul at hNil
+      simp only [List.flatMap_cons, List.append_eq_nil_iff] at hNil
+      unfold escNulByte at hNil
+      split at hNil
+      · cases hNil.1
+      · split at hNil
+        · cases hNil.1
+        · split at hNil <;> cases hNil.1
+  have hSplit : SlashPath.split (actionsKey version key) =
+      [version, escNul (normalizeKey key)] := by
+    have hJoin : actionsKey version key =
+        SlashPath.join [version, escNul (normalizeKey key)] := by
+      simp [actionsKey, SlashPath.join, List.append_assoc]
+    rw [hJoin]
+    exact SlashPath.split_join (by simp) (fun c hc => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+      rcases hc with rfl | rfl
+      · exact hVNoSlash
+      · exact escNul_no_slash (normalizeKey key))
+  have hNoZero : (actionsKey version key).contains 0x00 = false := by
+    cases hC : (actionsKey version key).contains 0x00 with
+    | false => rfl
+    | true => exact absurd (List.contains_iff_mem.mp hC) (actionsKey_no_zero hv)
+  have hAkNe : (actionsKey version key).isEmpty = false := by
+    cases hV : version with
+    | nil => exact absurd hV hVNe
+    | cons _ _ => simp [actionsKey]
+  unfold Wire.validCatalogKey
+  rw [hAkNe, hNoZero, hSplit]
+  have hVEmpty : version.isEmpty = false := by
+    cases version with
+    | nil => exact absurd rfl hVNe
+    | cons _ _ => rfl
+  have hKEmpty : (escNul (normalizeKey key)).isEmpty = false := by
+    cases hE : escNul (normalizeKey key) with
+    | nil => exact absurd hE hKNe
+    | cons _ _ => rfl
+  simp [hVEmpty, hKEmpty]
 
 end Terrane.Cache.Actions
