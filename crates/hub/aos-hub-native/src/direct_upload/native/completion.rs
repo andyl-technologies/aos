@@ -44,10 +44,10 @@ impl NativeDirectUpload {
         if state.state == DirectSessionState::Committed {
             return self.cleanup(&mut record, &mut state).await;
         }
-        if state.state == DirectSessionState::BlockedUnknown {
-            if !self.settle_unknown(&mut record, &mut state).await? {
-                return Ok(());
-            }
+        if state.state == DirectSessionState::BlockedUnknown
+            && !self.settle_unknown(&mut record, &mut state).await?
+        {
+            return Ok(());
         }
         if state.complete.is_none() {
             if state.state == DirectSessionState::Creating && state.pending.is_none() {

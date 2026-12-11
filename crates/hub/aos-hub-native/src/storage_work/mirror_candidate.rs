@@ -43,11 +43,12 @@ impl RemoteStorageWorkClient {
             self.controlled_mirror.is_some(),
             "controlled TLS requires isolated candidate authority"
         );
-        self.http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(30))
-            .add_root_certificate(reqwest::Certificate::from_pem(certificate)?)
-            .build()?;
+        self.http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+                .with_timeout(Some(std::time::Duration::from_secs(30)))
+                .with_additional_root(reqwest::Certificate::from_pem(certificate)?),
+        )?;
         Ok(self)
     }
 

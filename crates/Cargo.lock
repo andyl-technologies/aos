@@ -750,6 +750,7 @@ name = "aos-hub-console"
 version = "0.1.0"
 dependencies = [
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-ui",
  "aos-registry-format",
@@ -851,6 +852,7 @@ name = "aos-hub-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-assessment",
  "aos-core",
  "aos-crypto",
@@ -864,6 +866,7 @@ dependencies = [
  "aos-nar",
  "aos-oci",
  "aos-oci-types",
+ "aos-proc",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",

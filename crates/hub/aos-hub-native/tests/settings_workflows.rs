@@ -15,7 +15,7 @@ use aos_hub_native::db::{
     Database, EndpointHostInput, EndpointRevisionSpec, GatewayGrantCarryForward,
     GatewayRevisionSpec, GrantResource,
 };
-use aos_hub_native::domain::{Permission, Principal, Scope};
+use aos_hub_native::domain::{Permission, Principal};
 use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};

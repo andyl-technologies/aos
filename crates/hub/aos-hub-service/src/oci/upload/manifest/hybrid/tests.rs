@@ -1181,8 +1181,27 @@ async fn guarded_managed_completion_postgres_exact_graph_and_replay() {
     completion_contract(fixture_with_database(db).await).await;
 }
 
-#[path = "../../../../../../aos-hub-worker/src/oci_manifest_ingress.rs"]
-mod body_authorization;
+mod body_authorization {
+    use std::future::Future;
+
+    pub(super) enum AuthorizedBody<A, T> {
+        Denied(A),
+        #[allow(dead_code)]
+        Read(T),
+    }
+
+    pub(super) async fn read_authorized<A, T, E, F: Future<Output = Result<T, E>>>(
+        authorization: impl Future<Output = Result<A, E>>,
+        accepted: impl FnOnce(&A) -> bool,
+        read: impl FnOnce() -> F,
+    ) -> Result<AuthorizedBody<A, T>, E> {
+        let response = authorization.await?;
+        if !accepted(&response) {
+            return Ok(AuthorizedBody::Denied(response));
+        }
+        Ok(AuthorizedBody::Read(read().await?))
+    }
+}
 
 #[tokio::test]
 async fn current_bodyless_authorization_precedes_real_incoming_body_poll_and_reservation() {

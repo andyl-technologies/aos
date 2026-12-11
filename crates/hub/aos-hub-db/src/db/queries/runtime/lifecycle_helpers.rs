@@ -25,7 +25,6 @@ impl Database {
         );
         Ok(())
     }
-
     /// The SQL dialect of the underlying backend.
     pub(in crate::db) fn dialect(&self) -> Dialect {
         self.backend.dialect()

@@ -20,7 +20,6 @@ use aos_hub_db::storage_authority::lease::control::{
 };
 use aos_hub_db::storage_authority::lease::{EpochLeaseVerifier, LeaseClock, LeaseInteger};
 use aos_hub_db::storage_work::{STORAGE_WORK_SIGNATURE_HEADER, StorageWorkKey};
-use rand::TryRngCore as _;
 use serde::Serialize;
 
 use super::RemoteStorageWorkClient;
@@ -373,14 +372,12 @@ impl RemoteStorageWorkClient {
             uncertainty,
         )?
         .observed_at;
-        let mut nonce = [0_u8; 32];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut nonce)
+        let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
             .map_err(|_| anyhow::anyhow!("issuer nonce generation failed"))?;
         let request = IssuerRequest {
             protocol_version: 1,
             installation: issuer.installation.clone(),
-            nonce: hex::encode(nonce),
+            nonce,
             issued_at: LeaseInteger::new(now)?,
             expires_at: LeaseInteger::new(
                 now.checked_add(30)

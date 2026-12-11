@@ -41,7 +41,6 @@ use aos_hub_service::surface_write::SurfaceWriteProvider;
 /// Keeps every SQLite value comfortably below Durable Object SQL's value cap.
 const SURFACE_CHUNK_BYTES: usize = 256 * 1024;
 const MAIN_HTTP_ENDPOINT_ID: &str = "worker-e2e-http";
-const PUBLIC_BOUNDARY_ID: &str = "instance:public";
 const MAIN_HTTP_PORT: u16 = 8799;
 
 /// Persistent test provider rooted in Durable Object SQLite.

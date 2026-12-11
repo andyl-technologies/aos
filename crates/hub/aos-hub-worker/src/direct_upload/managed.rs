@@ -259,16 +259,6 @@ pub(crate) async fn abort_checked_observed<F: Fn() -> Result<()>>(
     Ok(())
 }
 
-/// Deletes the exact acknowledged empty stage under its original dispatch cutoff.
-pub(crate) async fn abort_empty_checked<F: Fn() -> Result<()>>(
-    env: &Env,
-    key: &str,
-    original: &ObjectReceipt,
-    before_dispatch: F,
-) -> Result<()> {
-    abort_empty_checked_observed(env, key, original, None, before_dispatch).await
-}
-
 /// Preserves the ordinary SDK operation while attaching an optional original.
 ///
 /// # Errors
@@ -477,28 +467,6 @@ pub(crate) async fn verify_class_observed(
     Ok(())
 }
 
-pub(crate) async fn copy_part(
-    env: &Env,
-    source_key: &str,
-    closed: &ObjectReceipt,
-    destination_key: &str,
-    upload_id: &str,
-    intent: &DirectUploadIntent,
-    part: &DirectPart,
-) -> Result<DirectManifestPart> {
-    copy_part_checked(
-        env,
-        source_key,
-        closed,
-        destination_key,
-        upload_id,
-        intent,
-        part,
-        || Ok(()),
-    )
-    .await
-}
-
 /// Rechecks the original cutoff after the awaited source GET and before upload.
 pub(crate) async fn copy_part_checked<F: Fn() -> Result<()>>(
     env: &Env,
@@ -587,32 +555,6 @@ pub(crate) async fn copy_part_checked_observed<F: Fn() -> Result<()>>(
     })
 }
 
-pub(crate) async fn read_metadata(
-    env: &Env,
-    key: &str,
-    closed: &ObjectReceipt,
-    maximum: usize,
-) -> Result<Vec<u8>> {
-    read_metadata_class(
-        env,
-        key,
-        closed,
-        maximum,
-        super::provider_capacity::Class::Foreground,
-    )
-    .await
-}
-
-pub(crate) async fn read_metadata_class(
-    env: &Env,
-    key: &str,
-    closed: &ObjectReceipt,
-    maximum: usize,
-    class: super::provider_capacity::Class,
-) -> Result<Vec<u8>> {
-    read_metadata_class_observed(env, key, closed, maximum, class, None).await
-}
-
 /// Measures bounded semantic rereads independently of the full-source read.
 pub(crate) async fn read_metadata_class_observed(
     env: &Env,
@@ -650,16 +592,6 @@ pub(crate) async fn read_metadata_class_observed(
     Ok(bytes)
 }
 
-pub(crate) async fn upload_probe_part(
-    env: &Env,
-    key: &str,
-    upload_id: &str,
-    number: u32,
-    bytes: &[u8],
-) -> Result<String> {
-    upload_probe_part_checked(env, key, upload_id, number, bytes, || Ok(())).await
-}
-
 /// Rechecks the probe's original cutoff after waiting for provider capacity.
 pub(crate) async fn upload_probe_part_checked<F: Fn() -> Result<()>>(
     env: &Env,
@@ -681,16 +613,6 @@ pub(crate) async fn upload_probe_part_checked<F: Fn() -> Result<()>>(
     )
     .await?;
     aos_hub_model::delivery_http::strong_if_match_etag(&text(&result, "etag")?)
-}
-
-/// Distinguishes a positive provider NoSuchUpload refusal from transport ambiguity.
-pub(crate) async fn rejected_closed_part(
-    env: &Env,
-    key: &str,
-    upload_id: &str,
-    bytes: &[u8],
-) -> Result<&'static str> {
-    rejected_closed_part_checked(env, key, upload_id, bytes, || Ok(())).await
 }
 
 /// Checks the original probe cutoff immediately before the late-part dispatch.
@@ -764,14 +686,6 @@ pub(crate) fn resume(bucket: &JsValue, key: &str, upload_id: &str) -> Result<JsV
         "resumeMultipartUpload",
         &[JsValue::from_str(key), JsValue::from_str(upload_id)],
     )
-}
-
-pub(crate) async fn invoke_await(
-    object: &JsValue,
-    method: &str,
-    arguments: &[JsValue],
-) -> Result<JsValue> {
-    invoke_await_checked(object, method, arguments, || Ok(())).await
 }
 
 pub(crate) async fn invoke_await_checked<F: Fn() -> Result<()>>(

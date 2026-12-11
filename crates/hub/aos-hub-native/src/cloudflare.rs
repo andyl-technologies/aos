@@ -65,7 +65,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{bail, Context, Result};
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 mod direct_upload;
@@ -1244,12 +1243,12 @@ fn json_array(v: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
 /// Used to mint `HUB_JWT_SECRET` / `HUB_SEAL_KEY` when the operator does not
 /// supply them. A 32-byte value yields the 64 hex chars the seal key parses as a
 /// raw AES-256 key.
-#[must_use]
-pub fn generate_hex_secret(bytes: usize) -> String {
-    use rand::RngCore;
-    let mut buf = vec![0u8; bytes];
-    rand::rng().fill_bytes(&mut buf);
-    hex::encode(buf)
+///
+/// # Errors
+///
+/// Returns an error if the OS CSPRNG cannot supply random bytes.
+pub fn generate_hex_secret(bytes: usize) -> Result<String> {
+    aos_crypto::nonce::try_random_hex(bytes).map_err(Into::into)
 }
 
 /// Creates the instance root admin by POSTing to a deployed worker's seal-gated
@@ -1517,6 +1516,12 @@ fn require_recovery_match(value: &serde_json::Value, field: &str, expected: &str
 ///
 /// Returns an error if the process cannot be spawned, the stdin pipe cannot be
 /// written, or `wrangler` exits non-zero (the captured stderr is included).
+/// Maximum wall-clock duration allowed for one non-interactive `wrangler` command.
+const WRANGLER_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Grace period between `SIGTERM` and `SIGKILL` when a `wrangler` command times out.
+const WRANGLER_KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn run_wrangler(
     assets: &Assets,
     args: &[String],
@@ -1532,31 +1537,14 @@ async fn run_wrangler(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning `{program} {}`", args.join(" ")))?;
-    if let Some(value) = stdin {
-        let mut pipe = child
-            .stdin
-            .take()
-            .context("wrangler stdin pipe was not captured")?;
-        pipe.write_all(value.as_bytes())
-            .await
-            .context("writing to wrangler stdin")?;
-        drop(pipe); // close stdin so wrangler sees EOF
-    }
-    let output = child
-        .wait_with_output()
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(WRANGLER_COMMAND_TIMEOUT)
+        .kill_grace(WRANGLER_KILL_GRACE)
+        .optional_stdin(stdin.map(str::as_bytes));
+    let output = aos_proc::run_bounded_async(cmd, &limits)
         .await
-        .context("waiting for wrangler")?;
+        .with_context(|| format!("running `{program} {}`", args.join(" ")))?;
     if !output.status.success() {
         // Wrangler can print structured provider failures to stdout instead of
         // stderr; include both so the real cause is not swallowed.
@@ -2291,9 +2279,6 @@ pub async fn deploy_with_extra_secrets(
 /// It runs before `wrangler deploy` and before any Worker secret write, so a
 /// missing or stale gateway key cannot create or rotate a Worker deployment.
 async fn authenticate_gateway_contract(gateway_url: &str, shared_key: &str) -> Result<()> {
-    use base64::Engine as _;
-    use rand::RngCore as _;
-
     let (key_id, key_text) = shared_key
         .split_once(':')
         .context("hardened-egress shared secret must be KEY_ID:KEY")?;
@@ -2310,9 +2295,7 @@ async fn authenticate_gateway_contract(gateway_url: &str, shared_key: &str) -> R
     let mut challenge_url = url::Url::parse(gateway_url).context("invalid hardened-egress URL")?;
     challenge_url.set_path("/v1/challenge");
     challenge_url.set_query(None);
-    let mut nonce_bytes = [0_u8; 32];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce_bytes);
+    let nonce = aos_crypto::nonce::try_random_base64url_fixed::<32>()?;
     let timestamp = aos_hub_model::clock::now_unix_secs();
     let evidence = aos_hub_service::egress_protocol::ChallengeObservation {
         timestamp,
@@ -2419,7 +2402,7 @@ async fn apply_secret(
         }
         None if existing.iter().any(|n| n == name) => Ok(None),
         None => {
-            let minted = generate_hex_secret(32);
+            let minted = generate_hex_secret(32)?;
             put_secret(assets, name, &minted, config).await?;
             Ok(Some(minted))
         }
@@ -2546,11 +2529,11 @@ mod tests {
 
     #[test]
     fn generated_secret_is_hex_of_expected_length() {
-        let s = generate_hex_secret(32);
+        let s = generate_hex_secret(32).unwrap();
         assert_eq!(s.len(), 64);
         assert!(s.chars().all(|c| c.is_ascii_hexdigit()));
         // Two draws differ with overwhelming probability.
-        assert_ne!(s, generate_hex_secret(32));
+        assert_ne!(s, generate_hex_secret(32).unwrap());
     }
 
     #[test]

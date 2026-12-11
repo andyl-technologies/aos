@@ -10,7 +10,8 @@ use aos_hub_native::server::{AppState, router};
 use aos_hub_service::service::RouteReservationKeyring as _;
 
 use crate::cli_args::ServeArgs;
-use crate::{now_secs, resolve_root, serve_helpers, signing_input};
+use aos_hub_model::clock::now_unix_secs as now_secs;
+use crate::{resolve_root, serve_helpers, signing_input};
 
 type HybridRuntime = (
     String,
@@ -1082,7 +1083,10 @@ pub(crate) async fn run_serve(
     app_state.supervisor = Some(Arc::clone(&supervisor));
     // The console footer label is single-sourced in core; set it to this
     // binary's name + version so the footer reflects the serving hub.
-    aos_hub_native::ui::render::set_app_version(concat!("aos-hub ", env!("CARGO_PKG_VERSION")));
+    aos_hub_service::web::console_render::set_app_version(concat!(
+        "aos-hub ",
+        env!("CARGO_PKG_VERSION")
+    ));
     let state = Arc::new(app_state);
     // Resolve webhook signing material only inside the delivery worker;
     // control-plane rows and replay records carry immutable references.
