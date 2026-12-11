@@ -782,6 +782,28 @@ pub fn surface_write_authority_mutation_failure(
 /// one database round trip without allowing an unbounded transaction.
 pub const MAX_PLACEMENT_SCAN_PRESENCE_BATCH: usize = 256;
 
+/// Maximum age (seconds, 7 days) of another active placement's `observed_at`
+/// verification timestamp that may justify deleting a placement holding a live
+/// object (`RUN-17`). Presence rows older than this window are treated as stale
+/// and cannot prove redundancy.
+pub const MAX_COPY_VERIFICATION_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Live object on a draining placement that currently lacks a fresh verified
+/// `present` copy on any active sibling placement (`RUN-9`, `RUN-17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreplicatedPlacementObject {
+    /// Catalog `surface_objects.id`.
+    pub surface_object_id: i64,
+    /// Relative object key within the owning surface.
+    pub object_key: String,
+    /// Expected content SHA-256 hex digest, when catalogued.
+    pub content_hash: Option<String>,
+    /// Expected byte size, when catalogued.
+    pub size: Option<i64>,
+    /// Catalog `surface_objects.resource_version` to record on copy presence.
+    pub catalog_object_resource_version: i64,
+}
+
 // Durable Object SQLite accepts at most 100 bound parameters per statement.
 // The placement occupies one slot in each bulk delete.
 const MAX_PLACEMENT_SCAN_DELETE_IDS: usize = 99;

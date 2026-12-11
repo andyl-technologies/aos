@@ -217,4 +217,162 @@ impl Database {
             .checked_settlement_batch(&statements)
             .await
     }
+
+    /// Atomically settles an `abort_unknown` direct-upload session to terminal
+    /// `aborted` once provider/guard cleanup evidence confirms disposal,
+    /// releasing its held cache write slot, OCI upload claims, and reserved
+    /// organization quota in one checked batch.
+    ///
+    /// Returns `Ok(true)` if this call settled the session to `aborted`, or
+    /// `Ok(false)` if another settlement already advanced the row concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `now`, `receipt_digest`, or `candidate` is invalid,
+    /// if the session is not in `abort_unknown` with a retained abort intent,
+    /// or if the database transaction fails while the row remains unresolved.
+    pub async fn settle_abort_unknown_direct_upload_session(
+        &self,
+        candidate: &ExpiredDirectUploadSession,
+        receipt_digest: &str,
+        now: i64,
+    ) -> Result<bool> {
+        ensure!(
+            now > 0 && valid_direct_digest(receipt_digest),
+            "direct upload abort_unknown settlement parameters are invalid"
+        );
+        ensure!(
+            candidate.state == "abort_unknown",
+            "direct upload settlement requires abort_unknown state"
+        );
+        ensure!(
+            candidate.resource_version > 0 && candidate.resource_version.checked_add(1).is_some(),
+            "direct upload abort_unknown resource version is invalid"
+        );
+        let existing_op_id = candidate
+            .existing_abort_operation_id
+            .as_deref()
+            .context("abort_unknown direct upload lacks retained abort operation")?;
+
+        let mut statements = Vec::new();
+        statements.push(
+            Statement::new(
+                "UPDATE direct_upload_sessions SET updated_at = updated_at
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state = 'abort_unknown'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                       AND b.session_id = direct_upload_sessions.session_id
+                   )",
+                vals![
+                    &candidate.deployment_id,
+                    &candidate.session_id,
+                    candidate.resource_version
+                ],
+            )
+            .expecting(1),
+        );
+
+        match candidate.target_kind.as_str() {
+            "cache_object" => {
+                if let Some(ticket_id) = &candidate.cache_ticket_id
+                    && let Some(ticket) = self.cache_write_ticket(ticket_id).await?
+                    && matches!(ticket.state.as_str(), "observing" | "active" | "completing")
+                {
+                    statements.extend(Self::reap_cache_write_ticket_statements(
+                        ticket_id,
+                        ticket.resource_version,
+                        now,
+                    ));
+                }
+            }
+            "oci_blob" => {
+                if let Some(upload_id) = &candidate.oci_upload_id {
+                    let active_oci = self
+                        .backend
+                        .query_opt(
+                            "SELECT state FROM oci_upload_sessions WHERE id = ?1",
+                            &vals![upload_id],
+                        )
+                        .await?
+                        .map(|row| row.get::<String>(0))
+                        .transpose()?;
+                    if matches!(active_oci.as_deref(), Some("active" | "completing")) {
+                        statements.extend(Self::reap_direct_oci_upload_statements(upload_id, now));
+                    }
+                }
+            }
+            "publication_object" => {}
+            other => anyhow::bail!("unknown direct upload target kind '{other}'"),
+        }
+
+        statements.push(
+            Statement::new(
+                "UPDATE direct_upload_abort_intents
+                 SET terminal_receipt_digest = ?4,
+                     settled_at = CASE WHEN ?5 >= admitted_at THEN ?5 ELSE admitted_at END
+                 WHERE deployment_id = ?1 AND session_id = ?2 AND operation_id = ?3
+                   AND terminal_receipt_digest IS NULL",
+                vals![
+                    &candidate.deployment_id,
+                    &candidate.session_id,
+                    existing_op_id,
+                    receipt_digest,
+                    now
+                ],
+            )
+            .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "UPDATE direct_upload_sessions
+                 SET state = 'aborted',
+                     updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                     resource_version = resource_version + 1
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state = 'abort_unknown'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                       AND b.session_id = direct_upload_sessions.session_id
+                   )",
+                vals![
+                    &candidate.deployment_id,
+                    &candidate.session_id,
+                    candidate.resource_version,
+                    now
+                ],
+            )
+            .expecting(1),
+        );
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let still_unknown = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM direct_upload_sessions
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state = 'abort_unknown'",
+                        &vals![
+                            &candidate.deployment_id,
+                            &candidate.session_id,
+                            candidate.resource_version
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if still_unknown {
+                    Err(error).context("settling abort_unknown direct upload session")
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
 }

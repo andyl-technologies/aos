@@ -65,6 +65,8 @@ fn unknown_absence_replacement_and_foreign_original_never_settle() {
     let receipt = MutationReceipt {
         mutation: record.mutation.clone(),
         outcome: MutationOutcome::Acknowledged,
+        attempt: None,
+        incarnation: None,
     };
     let mut foreign = work.clone();
     foreign.original.upload_resource_version += 1;
@@ -120,6 +122,8 @@ async fn cold_pending_refuses_and_exact_positive_receipt_replays_without_new_tur
     let receipt = MutationReceipt {
         mutation: cold.mutation.clone(),
         outcome: MutationOutcome::Acknowledged,
+        attempt: None,
+        incarnation: None,
     };
     db.execute(
         "INSERT INTO state VALUES('receipt',?1)",
@@ -158,25 +162,19 @@ fn fresh_control_and_independent_guard_mac_cannot_renew_upload_or_infer_delete()
     let app = StorageWorkKey::new(b"actual-test-application-authority").unwrap();
     let guard = StorageWorkKey::new(b"independent-test-physical-guard-role").unwrap();
     let (body, signature) = work.sign(&app).unwrap();
-    assert!(ManagedOciCleanupRequest::authenticate(
-        &app,
-        &signature,
-        &body,
-        &work.deployment_id,
-        330
-    )
-    .is_err());
-    assert!(ManagedOciCleanupRequest::authenticate(
-        &guard,
-        &signature,
-        &body,
-        &work.deployment_id,
-        302
-    )
-    .is_err());
+    assert!(
+        ManagedOciCleanupRequest::authenticate(&app, &signature, &body, &work.deployment_id, 330)
+            .is_err()
+    );
+    assert!(
+        ManagedOciCleanupRequest::authenticate(&guard, &signature, &body, &work.deployment_id, 302)
+            .is_err()
+    );
     let receipt = MutationReceipt {
         mutation: record.mutation.clone(),
         outcome: MutationOutcome::Acknowledged,
+        attempt: None,
+        incarnation: None,
     };
     let reply = record.reply(&work, Some(&receipt)).unwrap();
     let (body, signature) = reply.sign(&work, &guard).unwrap();

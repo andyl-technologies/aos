@@ -108,6 +108,67 @@ impl Database {
             .collect()
     }
 
+    /// Lists one bounded, cursor-ordered page of `abort_unknown`
+    /// `direct_upload_sessions` eligible for evidence-driven settlement.
+    ///
+    /// Pass `""` for the initial page, then advance using the last returned
+    /// row's `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid page limit (`1..=256`), database
+    /// failure, or malformed persisted columns.
+    pub async fn list_abort_unknown_direct_upload_sessions(
+        &self,
+        after_session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<ExpiredDirectUploadSession>> {
+        ensure!(
+            (1..=MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "direct upload abort_unknown settlement page limit is invalid"
+        );
+        let rows = self
+            .backend
+            .query(
+                "SELECT s.deployment_id, s.session_id, s.logical_fingerprint, s.target_kind,
+                        s.cache_id, s.cache_ticket_id, s.oci_upload_id, s.state,
+                        s.expires_at, s.resource_version, abort.operation_id
+                 FROM direct_upload_sessions s
+                 LEFT JOIN direct_upload_abort_intents abort
+                   ON abort.deployment_id = s.deployment_id
+                  AND abort.session_id = s.session_id
+                 WHERE s.state = 'abort_unknown'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = s.deployment_id
+                       AND b.session_id = s.session_id
+                   )
+                   AND s.session_id > ?1
+                 ORDER BY s.session_id ASC
+                 LIMIT ?2",
+                &vals![after_session_id, i64::from(limit)],
+            )
+            .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(ExpiredDirectUploadSession {
+                    deployment_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    logical_fingerprint: row.get(2)?,
+                    target_kind: row.get(3)?,
+                    cache_id: row.get(4)?,
+                    cache_ticket_id: row.get(5)?,
+                    oci_upload_id: row.get(6)?,
+                    state: row.get(7)?,
+                    expires_at: row.get(8)?,
+                    resource_version: row.get(9)?,
+                    existing_abort_operation_id: row.get(10)?,
+                })
+            })
+            .collect()
+    }
+
     /// Atomically fences one expired non-terminal `direct_upload_sessions` row
     /// into `abort_pending` and advances `resource_version` before any external
     /// provider cleanup hook executes.
@@ -347,13 +408,14 @@ impl Database {
             "cache_object" => {
                 if let Some(ticket_id) = &candidate.cache_ticket_id
                     && let Some(ticket) = self.cache_write_ticket(ticket_id).await?
-                        && matches!(ticket.state.as_str(), "observing" | "active" | "completing") {
-                            statements.extend(Self::reap_cache_write_ticket_statements(
-                                ticket_id,
-                                ticket.resource_version,
-                                now,
-                            ));
-                        }
+                    && matches!(ticket.state.as_str(), "observing" | "active" | "completing")
+                {
+                    statements.extend(Self::reap_cache_write_ticket_statements(
+                        ticket_id,
+                        ticket.resource_version,
+                        now,
+                    ));
+                }
             }
             "oci_blob" => {
                 if let Some(upload_id) = &candidate.oci_upload_id {

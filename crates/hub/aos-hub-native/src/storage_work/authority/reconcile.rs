@@ -185,6 +185,36 @@ impl RemoteStorageWorkClient {
         .await
     }
 
+    /// Reviewed operator entry point that adopts a remote ledger watermark
+    /// ahead of (or forked from) a restored SQL database, clears stale
+    /// acknowledgements, writes a fail-closed `blocked` revision chaining from
+    /// the ledger head, and immediately reconciles ledger -> issuer -> SQL
+    /// acknowledgement (`AUTH-2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the remote ledger has no watermark to adopt, the
+    /// operator plan record is missing, adoption fails in SQL, or subsequent
+    /// ledger/issuer/SQL synchronization fails.
+    pub async fn adopt_storage_authority_from_ledger(
+        &self,
+        db: &Database,
+        authority_id: &PhysicalStorageAuthorityId,
+        namespace: &str,
+        executor: &str,
+        approval_plan_id: &str,
+    ) -> Result<StorageAuthorityControlSynchronization> {
+        let remote = self
+            .fresh_storage_authority_watermark(authority_id.clone(), namespace.to_owned())
+            .await?
+            .context("authority ledger has no watermark to adopt")?;
+        let now = aos_hub_model::clock::now_unix_secs();
+        db.adopt_storage_authority_from_ledger(&remote, approval_plan_id, now)
+            .await?;
+        self.synchronize_storage_authority(db, authority_id, namespace, executor)
+            .await
+    }
+
     async fn synchronize_storage_authority_inner(
         &self,
         db: &Database,

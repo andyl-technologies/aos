@@ -4,7 +4,7 @@
 //! storage; Native streams completed objects for verification. Completion work
 //! runs independently of short HTTP control requests and is polled with Status.
 
-mod completion;
+pub(crate) mod completion;
 
 use std::{
     collections::BTreeMap,

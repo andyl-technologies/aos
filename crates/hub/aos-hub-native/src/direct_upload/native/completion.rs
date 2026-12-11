@@ -522,198 +522,16 @@ impl NativeDirectUpload {
         state: &mut NativeUploadState,
         dispatch_lag_secs: i64,
     ) -> Result<bool> {
-        if state.state != DirectSessionState::BlockedUnknown {
-            return Ok(false);
-        }
-        let Some(pending) = state.pending.as_deref() else {
-            return Ok(false);
-        };
-        let Some(operation) = parse_pending_operation(pending) else {
-            return Ok(false);
-        };
-        let now = aos_hub_model::clock::now_unix_secs();
-        if state
-            .pending_dispatched_at
-            .is_some_and(|ts| now.saturating_sub(ts) < dispatch_lag_secs)
-        {
-            return Ok(false);
-        }
-        let lag_elapsed = state
-            .pending_dispatched_at
-            .is_some_and(|ts| now.saturating_sub(ts) >= dispatch_lag_secs);
-        match operation {
-            NativePendingOperation::CreateStage(index) => {
-                if !lag_elapsed {
-                    return Ok(false);
-                }
-                let Some(pin) = state.original.placements.get(index).cloned() else {
-                    return Ok(false);
-                };
-                let Some(destination) = state.destinations.get(index) else {
-                    return Ok(false);
-                };
-                if destination.staging_object.is_some() {
-                    return Ok(false);
-                }
-                let staging_path = destination.staging_path.clone();
-                let provider = self.provider_for_settlement(&pin, "read").await?;
-                if provider.head(&staging_path, now).await?.is_some() {
-                    return Ok(false);
-                }
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::Creating;
-                self.save(record, state, Vec::new()).await?;
-                Ok(true)
-            }
-            NativePendingOperation::CompleteStage(index) => {
-                let Some(pin) = state.original.placements.get(index).cloned() else {
-                    return Ok(false);
-                };
-                let Some(destination) = state.destinations.get(index) else {
-                    return Ok(false);
-                };
-                let staging_path = destination.staging_path.clone();
-                let provider = self.provider_for_settlement(&pin, "read").await?;
-                let Some(head) = provider.head(&staging_path, now).await? else {
-                    if !lag_elapsed {
-                        return Ok(false);
-                    }
-                    // Settled as notPerformed after dispatch_lag: clear pending so
-                    // completion can retry or the session can abort cleanly.
-                    state.pending = None;
-                    state.pending_dispatched_at = None;
-                    state.state = DirectSessionState::CompletingStaging;
-                    self.save(record, state, Vec::new()).await?;
-                    return Ok(true);
-                };
-                if provider
-                    .verify(&staging_path, &head, &state.original.intent, false, now)
-                    .await
-                    .is_err()
-                {
-                    return Ok(false);
-                }
-                state.destinations[index].staging_object = Some(head);
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::CompletingStaging;
-                self.save(record, state, Vec::new()).await?;
-                Ok(true)
-            }
-            NativePendingOperation::EmptyFinal(index)
-            | NativePendingOperation::CompleteFinal(index) => {
-                let Some(pin) = state.original.placements.get(index).cloned() else {
-                    return Ok(false);
-                };
-                if index >= state.destinations.len() {
-                    return Ok(false);
-                }
-                let final_path = state.original.path.clone();
-                let provider = self.provider_for_settlement(&pin, "read").await?;
-                let Some(head) = provider.head(&final_path, now).await? else {
-                    if !lag_elapsed {
-                        return Ok(false);
-                    }
-                    // Settled as notPerformed after dispatch_lag: clear pending so
-                    // promotion can retry cleanly.
-                    state.pending = None;
-                    state.pending_dispatched_at = None;
-                    state.state = DirectSessionState::Promoting;
-                    self.save(record, state, Vec::new()).await?;
-                    return Ok(true);
-                };
-                if provider
-                    .verify(&final_path, &head, &state.original.intent, false, now)
-                    .await
-                    .is_ok()
-                {
-                    state.destinations[index].final_object = Some(head);
-                    state.pending = None;
-                    state.pending_dispatched_at = None;
-                    state.state = DirectSessionState::Promoting;
-                    self.save(record, state, Vec::new()).await?;
-                    return Ok(true);
-                }
-                // If the prior baseline object is still unchanged at `final_path`
-                // after `dispatch_lag`, the new write was not performed.
-                if lag_elapsed
-                    && state
-                        .baseline
-                        .as_ref()
-                        .is_some_and(|baseline| baseline.etag == head.etag)
-                {
-                    state.pending = None;
-                    state.pending_dispatched_at = None;
-                    state.state = DirectSessionState::Promoting;
-                    self.save(record, state, Vec::new()).await?;
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            NativePendingOperation::CreateFinal(index) => {
-                if !lag_elapsed {
-                    return Ok(false);
-                }
-                let Some(destination) = state.destinations.get(index) else {
-                    return Ok(false);
-                };
-                if destination.final_object.is_some() {
-                    return Ok(false);
-                }
-                // An uncommitted final multipart upload has no visible side
-                // effect; clear pending so promotion creates a fresh upload.
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::Promoting;
-                self.save(record, state, Vec::new()).await?;
-                Ok(true)
-            }
-            NativePendingOperation::CopyFinal { index, .. } => {
-                if !lag_elapsed {
-                    return Ok(false);
-                }
-                let Some(destination) = state.destinations.get(index) else {
-                    return Ok(false);
-                };
-                if destination.final_object.is_some() || destination.final_upload.is_none() {
-                    return Ok(false);
-                }
-                // UploadPartCopy into an uncommitted multipart upload replaces
-                // the same part number idempotently without visible effects.
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::Promoting;
-                self.save(record, state, Vec::new()).await?;
-                Ok(true)
-            }
-            NativePendingOperation::AbortStage(index) => {
-                let Some(pin) = state.original.placements.get(index).cloned() else {
-                    return Ok(false);
-                };
-                let Some(destination) = state.destinations.get(index) else {
-                    return Ok(false);
-                };
-                if let Some(upload) = destination.staging_upload.clone() {
-                    let staging_path = destination.staging_path.clone();
-                    if self
-                        .provider_for_settlement(&pin, "write")
-                        .await?
-                        .abort(&staging_path, &upload, now)
-                        .await
-                        .is_err()
-                    {
-                        return Ok(false);
-                    }
-                    state.destinations[index].staging_upload = None;
-                }
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::Aborting;
-                self.save(record, state, Vec::new()).await?;
-                Ok(true)
-            }
-        }
+        settle_native_upload_unknown_with_lag(
+            &self.db,
+            &self.credentials,
+            &self.http,
+            record,
+            state,
+            dispatch_lag_secs,
+            aos_hub_model::clock::now_unix_secs(),
+        )
+        .await
     }
 
     pub(super) async fn abort(
@@ -782,6 +600,257 @@ impl NativeDirectUpload {
         self.save(&mut record, &state, statements).await?;
         state.status(None)
     }
+}
+
+/// Shared read-back settlement for a `BlockedUnknown` native direct upload
+/// after enforcing a bounded `dispatch_lag_secs` wait since
+/// `pending_dispatched_at`.
+///
+/// Used by both client-polled `StatusBatch` (`NativeDirectUpload`) and the
+/// background `DirectUploadReaper` recovery hook so abandoned sessions with
+/// unknown writes settle without waiting for a client poll.
+pub(crate) async fn settle_native_upload_unknown_with_lag(
+    db: &Database,
+    credentials: &DatabaseStorageCredentialResolver,
+    http: &reqwest::Client,
+    record: &mut NativeDirectUploadRecord,
+    state: &mut NativeUploadState,
+    dispatch_lag_secs: i64,
+    now: i64,
+) -> Result<bool> {
+    if state.state != DirectSessionState::BlockedUnknown {
+        return Ok(false);
+    }
+    let Some(pending) = state.pending.as_deref() else {
+        return Ok(false);
+    };
+    let Some(operation) = parse_pending_operation(pending) else {
+        return Ok(false);
+    };
+    if state
+        .pending_dispatched_at
+        .is_some_and(|ts| now.saturating_sub(ts) < dispatch_lag_secs)
+    {
+        return Ok(false);
+    }
+    let lag_elapsed = state
+        .pending_dispatched_at
+        .is_some_and(|ts| now.saturating_sub(ts) >= dispatch_lag_secs);
+    match operation {
+        NativePendingOperation::CreateStage(index) => {
+            if !lag_elapsed {
+                return Ok(false);
+            }
+            let Some(pin) = state.original.placements.get(index).cloned() else {
+                return Ok(false);
+            };
+            let Some(destination) = state.destinations.get(index) else {
+                return Ok(false);
+            };
+            if destination.staging_object.is_some() {
+                return Ok(false);
+            }
+            let staging_path = destination.staging_path.clone();
+            let provider = resolve_settlement_provider(db, credentials, http, &pin, "read").await?;
+            if provider.head(&staging_path, now).await?.is_some() {
+                return Ok(false);
+            }
+            state.pending = None;
+            state.pending_dispatched_at = None;
+            state.state = DirectSessionState::Creating;
+            persist_native_upload_state(db, record, state).await?;
+            Ok(true)
+        }
+        NativePendingOperation::CompleteStage(index) => {
+            let Some(pin) = state.original.placements.get(index).cloned() else {
+                return Ok(false);
+            };
+            let Some(destination) = state.destinations.get(index) else {
+                return Ok(false);
+            };
+            let staging_path = destination.staging_path.clone();
+            let provider = resolve_settlement_provider(db, credentials, http, &pin, "read").await?;
+            let Some(head) = provider.head(&staging_path, now).await? else {
+                if !lag_elapsed {
+                    return Ok(false);
+                }
+                state.pending = None;
+                state.pending_dispatched_at = None;
+                state.state = DirectSessionState::CompletingStaging;
+                persist_native_upload_state(db, record, state).await?;
+                return Ok(true);
+            };
+            if provider
+                .verify(&staging_path, &head, &state.original.intent, false, now)
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
+            state.destinations[index].staging_object = Some(head);
+            state.pending = None;
+            state.pending_dispatched_at = None;
+            state.state = DirectSessionState::CompletingStaging;
+            persist_native_upload_state(db, record, state).await?;
+            Ok(true)
+        }
+        NativePendingOperation::EmptyFinal(index)
+        | NativePendingOperation::CompleteFinal(index) => {
+            let Some(pin) = state.original.placements.get(index).cloned() else {
+                return Ok(false);
+            };
+            if index >= state.destinations.len() {
+                return Ok(false);
+            }
+            let final_path = state.original.path.clone();
+            let provider = resolve_settlement_provider(db, credentials, http, &pin, "read").await?;
+            let Some(head) = provider.head(&final_path, now).await? else {
+                if !lag_elapsed {
+                    return Ok(false);
+                }
+                state.pending = None;
+                state.pending_dispatched_at = None;
+                state.state = DirectSessionState::Promoting;
+                persist_native_upload_state(db, record, state).await?;
+                return Ok(true);
+            };
+            if provider
+                .verify(&final_path, &head, &state.original.intent, false, now)
+                .await
+                .is_ok()
+            {
+                state.destinations[index].final_object = Some(head);
+                state.pending = None;
+                state.pending_dispatched_at = None;
+                state.state = DirectSessionState::Promoting;
+                persist_native_upload_state(db, record, state).await?;
+                return Ok(true);
+            }
+            if lag_elapsed
+                && state
+                    .baseline
+                    .as_ref()
+                    .is_some_and(|baseline| baseline.etag == head.etag)
+            {
+                state.pending = None;
+                state.pending_dispatched_at = None;
+                state.state = DirectSessionState::Promoting;
+                persist_native_upload_state(db, record, state).await?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        NativePendingOperation::CreateFinal(index) => {
+            if !lag_elapsed {
+                return Ok(false);
+            }
+            let Some(destination) = state.destinations.get(index) else {
+                return Ok(false);
+            };
+            if destination.final_object.is_some() {
+                return Ok(false);
+            }
+            state.pending = None;
+            state.pending_dispatched_at = None;
+            state.state = DirectSessionState::Promoting;
+            persist_native_upload_state(db, record, state).await?;
+            Ok(true)
+        }
+        NativePendingOperation::CopyFinal { index, .. } => {
+            if !lag_elapsed {
+                return Ok(false);
+            }
+            let Some(destination) = state.destinations.get(index) else {
+                return Ok(false);
+            };
+            if destination.final_object.is_some() || destination.final_upload.is_none() {
+                return Ok(false);
+            }
+            state.pending = None;
+            state.pending_dispatched_at = None;
+            state.state = DirectSessionState::Promoting;
+            persist_native_upload_state(db, record, state).await?;
+            Ok(true)
+        }
+        NativePendingOperation::AbortStage(index) => {
+            let Some(pin) = state.original.placements.get(index).cloned() else {
+                return Ok(false);
+            };
+            let Some(destination) = state.destinations.get(index) else {
+                return Ok(false);
+            };
+            if let Some(upload) = destination.staging_upload.clone() {
+                let staging_path = destination.staging_path.clone();
+                if resolve_settlement_provider(db, credentials, http, &pin, "write")
+                    .await?
+                    .abort(&staging_path, &upload, now)
+                    .await
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                state.destinations[index].staging_upload = None;
+            }
+            state.pending = None;
+            state.pending_dispatched_at = None;
+            state.state = DirectSessionState::Aborting;
+            persist_native_upload_state(db, record, state).await?;
+            Ok(true)
+        }
+    }
+}
+
+async fn resolve_settlement_provider(
+    db: &Database,
+    credentials: &DatabaseStorageCredentialResolver,
+    http: &reqwest::Client,
+    pin: &NativePlacementPin,
+    purpose: &str,
+) -> Result<NativeS3Upload> {
+    let row = db
+        .surface_placement(pin.placement_id)
+        .await?
+        .context("Native upload placement absent")?;
+    ensure!(
+        row.binding_id == pin.binding_id,
+        "Native upload placement binding changed"
+    );
+    let binding = db
+        .binding(pin.binding_id)
+        .await?
+        .context("Native upload binding absent")?;
+    let generation = match purpose {
+        "write" => pin.write_credential_generation,
+        "read" => pin.read_credential_generation,
+        "presign" => pin.presign_credential_generation,
+        _ => anyhow::bail!("invalid upload credential purpose"),
+    };
+    let material = credentials
+        .resolve_exact(pin.binding_id, purpose, generation)
+        .await?;
+    let surface = S3Surface::from_binding(&binding, &row.prefix, Some(material.secret()?))?
+        .context("Native upload backend cannot sign multipart requests")?;
+    Ok(NativeS3Upload::new(surface, http.clone()))
+}
+
+async fn persist_native_upload_state(
+    db: &Database,
+    record: &mut NativeDirectUploadRecord,
+    state: &NativeUploadState,
+) -> Result<()> {
+    let expected = record.resource_version;
+    let mut next = record.clone();
+    next.resource_version = expected
+        .checked_add(1)
+        .context("Native journal version overflow")?;
+    next.state_json = serde_json::to_string(state)?;
+    next.state = super::phase(state.state).to_owned();
+    next.verified_sha256 = state.verified_sha256.clone();
+    next.verified_size = state.verified_size.map(i64::try_from).transpose()?;
+    *record = db
+        .replace_native_direct_upload(&next, expected, Vec::new())
+        .await?;
+    Ok(())
 }
 
 /// Parsed pending provider operation recorded before dispatch.

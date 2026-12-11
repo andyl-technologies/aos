@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Result};
-use serde::de::DeserializeOwned;
+use anyhow::{Result, ensure};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 
 use crate::storage_authority::ApproveStorageAuthorityAlias;
@@ -60,6 +60,10 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
                 "snapshot numeric setting is invalid"
             );
             Ok(None)
+        }
+        "direct_upload_reap_cursor" => {
+            let _ = parse(value)?;
+            Ok(Some(PrivateDependencyReason::OpaqueJson))
         }
         _ => anyhow::bail!("snapshot instance configuration key is unclassified"),
     }
@@ -203,8 +207,8 @@ pub(super) fn validate_private(
 
 fn validate_receipt(value: JsonValue, table: &str, column: &str) -> Result<()> {
     use aos_release_format::receipt::{
-        ChannelReceiptV1, PublicationReceiptV1, QualificationReceiptV1, SignedReceiptEnvelopeV1,
-        SIGNED_RECEIPT_V1,
+        ChannelReceiptV1, PublicationReceiptV1, QualificationReceiptV1, SIGNED_RECEIPT_V1,
+        SignedReceiptEnvelopeV1,
     };
     let envelope: SignedReceiptEnvelopeV1 = closed(value)?;
     ensure!(
@@ -433,7 +437,7 @@ pub(super) fn validate_idp_locator(raw: &str) -> Result<()> {
 /// Admits generation-eight evidence without rewriting historical private cells.
 pub(super) fn validate_current_release_receipt(table: &str, text: &str) -> Result<()> {
     use aos_release_format::receipt::{
-        ChannelReceipt, PublicationReceipt, SignedEnvelope, SIGNED_RECEIPT,
+        ChannelReceipt, PublicationReceipt, SIGNED_RECEIPT, SignedEnvelope,
     };
 
     let envelope: SignedEnvelope = closed(parse(text)?)?;

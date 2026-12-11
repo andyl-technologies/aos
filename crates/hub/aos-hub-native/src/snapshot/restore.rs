@@ -5,9 +5,9 @@
 //! state. Existing non-empty databases and existing SQLite target files fail
 //! closed without mutation.
 
-use std::collections::BTreeMap;
 #[cfg(any(test, feature = "postgres"))]
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +20,7 @@ use aos_hub_db::backend::sqlite_snapshot::{
 use aos_hub_db::db::{MIGRATIONS, MIN_SERVING_SCHEMA_VERSION, SCHEMA_IDENTITY};
 use aos_hub_db::snapshot::SnapshotSchemaManifest;
 use aos_hub_db::value::{Row, Value};
+use aos_hub_model::auth::seal::{SecretSealer, sealed_key_id};
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, ToSql};
 use serde::Serialize;
@@ -72,7 +73,107 @@ pub async fn restore_sqlite(
     budget: SnapshotBudget,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
     let _cancellation = CancelOnDrop(budget.clone());
-    restore_sqlite_inner(archive, destination_sqlite, credentials, budget).await
+    restore_sqlite_inner(archive, destination_sqlite, credentials, budget, None).await
+}
+
+/// Imports a verified snapshot archive into a fresh SQLite database file after
+/// additionally verifying that every sealing `key_id` referenced by encrypted
+/// rows in the archive is present on `sealing_keyring` (`LIFE-22`).
+///
+/// Fails closed with [`SnapshotError::Verification`] before publishing
+/// `destination_sqlite` if any referenced sealing `key_id` is absent from
+/// `sealing_keyring`.
+///
+/// # Errors
+///
+/// Returns sanitized [`SnapshotError`] values for invalid custody/limits,
+/// existing destination, missing sealing keys on the active keyring,
+/// verification/constraint mismatch, cancellation, or I/O failure.
+pub async fn restore_sqlite_with_keyring(
+    archive: &Path,
+    destination_sqlite: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+    sealing_keyring: &dyn SecretSealer,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    let _cancellation = CancelOnDrop(budget.clone());
+    restore_sqlite_inner(
+        archive,
+        destination_sqlite,
+        credentials,
+        budget,
+        Some(sealing_keyring),
+    )
+    .await
+}
+
+/// Verifies that every versioned sealing `key_id` (`v1:<key_id>:<payload>`)
+/// referenced by encrypted rows in `staged_sqlite` (`org_idp_configs.client_secret_enc`,
+/// `instance_config.value` for `draft_signing_key`, and `invitations.secret_enc`)
+/// is loaded on `sealing_keyring` (`LIFE-22`).
+///
+/// Returns the sorted set of verified sealing key identifiers referenced by the
+/// staged archive. Fails closed with a clear error naming any missing `key_id`s
+/// before the caller touches any target database.
+///
+/// # Errors
+///
+/// Returns an error if reading `staged_sqlite` fails or if one or more
+/// referenced sealing `key_id`s are absent from `sealing_keyring`.
+pub fn verify_staged_archive_sealing_keys(
+    staged_sqlite: &Path,
+    sealing_keyring: &dyn SecretSealer,
+) -> Result<BTreeSet<String>> {
+    let conn = Connection::open_with_flags(
+        staged_sqlite,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let queries = [
+        (
+            "org_idp_configs",
+            "SELECT client_secret_enc FROM org_idp_configs WHERE client_secret_enc IS NOT NULL",
+        ),
+        (
+            "instance_config",
+            "SELECT value FROM instance_config WHERE config_key = 'draft_signing_key' AND value IS NOT NULL",
+        ),
+        (
+            "invitations",
+            "SELECT secret_enc FROM invitations WHERE secret_enc IS NOT NULL",
+        ),
+    ];
+
+    let mut referenced = BTreeSet::new();
+    for (table, sql) in queries {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            continue;
+        }
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for cell in rows {
+            let sealed = cell?;
+            if let Some(kid) = sealed_key_id(&sealed) {
+                referenced.insert(kid.to_owned());
+            }
+        }
+    }
+
+    let missing: Vec<String> = referenced
+        .iter()
+        .filter(|kid| !sealing_keyring.has_key_id(kid))
+        .cloned()
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "archive references sealing key_id(s) {:?} absent from the configured active keyring",
+        missing
+    );
+    Ok(referenced)
 }
 
 async fn restore_sqlite_inner(
@@ -80,6 +181,7 @@ async fn restore_sqlite_inner(
     destination_sqlite: &Path,
     credentials: &VerifyCredentials,
     budget: SnapshotBudget,
+    sealing_keyring: Option<&dyn SecretSealer>,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
     budget.check()?;
 
@@ -188,6 +290,19 @@ async fn restore_sqlite_inner(
             SnapshotError::Output
         })?;
 
+    // LIFE-22: verify that every sealing `key_id` referenced by encrypted rows
+    // in the staged archive is present on the configured active keyring BEFORE
+    // publishing `destination_sqlite` or touching any target PostgreSQL DB.
+    if let Some(keyring) = sealing_keyring
+        && let Err(error) = verify_staged_archive_sealing_keys(&staged_path, keyring)
+    {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "refusing snapshot restore because archive references sealing key_id(s) absent from keyring"
+        );
+        return Err(SnapshotError::Verification);
+    }
+
     // If the verified archive came from an older generation within the
     // canonical serving lineage, migrate the staged database forward to
     // `MIGRATIONS.len()` before publishing it at `destination_sqlite`.
@@ -279,6 +394,47 @@ pub async fn restore_postgres(
     credentials: &VerifyCredentials,
     budget: SnapshotBudget,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
+    restore_postgres_inner(archive, target_database_url_file, credentials, budget, None).await
+}
+
+/// Imports a verified snapshot archive into a fresh empty PostgreSQL database
+/// after additionally verifying that every sealing `key_id` referenced by
+/// encrypted rows in the archive is loaded on `sealing_keyring` (`LIFE-22`).
+///
+/// Fails closed before connecting to or mutating the target PostgreSQL database
+/// if any referenced sealing `key_id` is absent from `sealing_keyring`.
+///
+/// # Errors
+///
+/// Returns sanitized [`SnapshotError`] values for invalid custody/limits,
+/// missing sealing keys on the active keyring, unsupported PostgreSQL version,
+/// non-empty target schema, verification failure, cancellation, or SQL error.
+#[cfg(feature = "postgres")]
+pub async fn restore_postgres_with_keyring(
+    archive: &Path,
+    target_database_url_file: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+    sealing_keyring: &dyn SecretSealer,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    restore_postgres_inner(
+        archive,
+        target_database_url_file,
+        credentials,
+        budget,
+        Some(sealing_keyring),
+    )
+    .await
+}
+
+#[cfg(feature = "postgres")]
+async fn restore_postgres_inner(
+    archive: &Path,
+    target_database_url_file: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+    sealing_keyring: Option<&dyn SecretSealer>,
+) -> std::result::Result<RestoreReport, SnapshotError> {
     let _cancellation = CancelOnDrop(budget.clone());
     budget.check()?;
 
@@ -310,8 +466,14 @@ pub async fn restore_postgres(
         )?;
     }
     let staged_sqlite = temp_dir.path().join("verified.sqlite");
-    let sqlite_report =
-        restore_sqlite_inner(archive, &staged_sqlite, credentials, budget.clone()).await?;
+    let sqlite_report = restore_sqlite_inner(
+        archive,
+        &staged_sqlite,
+        credentials,
+        budget.clone(),
+        sealing_keyring,
+    )
+    .await?;
     budget.check()?;
 
     let catalogue = CompiledSqliteSnapshotCatalogue::load()
@@ -976,5 +1138,64 @@ mod tests {
             post_migration_rows > pre_migration_rows,
             "post-migration count ({post_migration_rows}) must reflect backfilled rows beyond pre-migration count ({pre_migration_rows})"
         );
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_archive_when_referenced_sealing_key_id_is_absent_from_keyring() {
+        use aos_hub_model::auth::seal::AesGcmSealer;
+
+        let f = fixture();
+        let source = f.directory.path().join("source-sealed.sqlite");
+        let archive = f.directory.path().join("archive-sealed");
+        let restored_fail = f.directory.path().join("restored-missing-key.sqlite");
+        let restored_ok = f.directory.path().join("restored-full-keyring.sqlite");
+
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_owned(), vec![0x11_u8; 32]);
+        keys.insert("k2".to_owned(), vec![0x22_u8; 32]);
+        let full_keyring = AesGcmSealer::with_keyring("k2", keys).unwrap();
+        let partial_keyring = AesGcmSealer::with_key_id("k1", &[0x11_u8; 32]).unwrap();
+
+        let db = Database::open(&source).await.unwrap();
+        let sealed_draft = full_keyring.seal("draft-signing-seed-secret").unwrap();
+        db.instance_config_set("draft_signing_key", &sealed_draft)
+            .await
+            .unwrap();
+        drop(db);
+
+        let mk_budget = || SnapshotBudget::new(Duration::from_secs(120), 64 * 1024 * 1024).unwrap();
+        workflow::capture(&source, &archive, &f.credentials, mk_budget())
+            .await
+            .unwrap();
+        let verify_creds = reader_credentials(&f);
+
+        // Partial keyring missing `k2` MUST fail closed before creating target DB.
+        let err = restore_sqlite_with_keyring(
+            &archive,
+            &restored_fail,
+            &verify_creds,
+            mk_budget(),
+            &partial_keyring,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SnapshotError::Verification));
+        assert!(
+            !restored_fail.exists(),
+            "target SQLite file must not be created when sealing key_id is missing"
+        );
+
+        // Full keyring containing `k2` restores cleanly.
+        let report = restore_sqlite_with_keyring(
+            &archive,
+            &restored_ok,
+            &verify_creds,
+            mk_budget(),
+            &full_keyring,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.operation, "restore_sqlite");
+        assert!(restored_ok.exists());
     }
 }

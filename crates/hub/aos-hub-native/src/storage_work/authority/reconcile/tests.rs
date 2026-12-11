@@ -12,22 +12,22 @@ use std::sync::Arc;
 
 use aos_hub_db::db::NewTopologyPlan;
 use aos_hub_db::db::ReviewedStorageAuthorityDecision;
-use aos_hub_db::storage_authority::control::sign_authority_message;
-use aos_hub_db::storage_authority::control::verify_authority_message;
+use aos_hub_db::storage_authority::CreatePhysicalStorageAuthority;
+use aos_hub_db::storage_authority::SetStorageAuthorityAdmission;
+use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
+use aos_hub_db::storage_authority::StorageAuthorityDecisionInput;
+use aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH;
 use aos_hub_db::storage_authority::control::StorageAuthorityControlReceipt;
 use aos_hub_db::storage_authority::control::StorageAuthorityOperation;
 use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
 use aos_hub_db::storage_authority::control::StorageAuthorityRequest;
 use aos_hub_db::storage_authority::control::StorageAuthorityResponse;
-use aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH;
-use aos_hub_db::storage_authority::CreatePhysicalStorageAuthority;
-use aos_hub_db::storage_authority::SetStorageAuthorityAdmission;
-use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
-use aos_hub_db::storage_authority::StorageAuthorityDecisionInput;
-use aos_hub_db::storage_work::StorageWorkKey;
+use aos_hub_db::storage_authority::control::sign_authority_message;
+use aos_hub_db::storage_authority::control::verify_authority_message;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::StorageWorkKey;
 use axum::{
-    body::Bytes, extract::State, http::HeaderMap, response::IntoResponse, routing::post, Router,
+    Router, body::Bytes, extract::State, http::HeaderMap, response::IntoResponse, routing::post,
 };
 use tokio::sync::Mutex;
 
@@ -444,4 +444,111 @@ async fn signed_control_sync_refuses_restored_sql_and_same_generation_fork() {
         assert_eq!(acknowledged(&path), None);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn reviewed_operator_adoption_reconciles_restored_db_behind_ledger_and_clears_stale_ack() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("authority.db");
+    let db = database(&path).await;
+    let first = db
+        .storage_authority_publication(&authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap();
+    // Mark gen 1 acknowledged before taking the backup snapshot so we verify
+    // stale acknowledgements are cleared by adoption.
+    db.reconcile_storage_authority_watermark(&watermark(&first))
+        .await
+        .unwrap();
+    assert_eq!(acknowledged(&path), Some(1));
+
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let snapshot = directory.path().join("restored-behind.db");
+    std::fs::copy(&path, &snapshot).unwrap();
+
+    // Advance live DB + ledger to generation 2 after the backup was taken.
+    advance(&db).await;
+    let second = db
+        .storage_authority_publication(&authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap();
+    let mut ledger = Ledger::default();
+    ledger.watermark = Some(watermark(&second));
+    ledger.receipts.insert(1, canonical_digest(&first).unwrap());
+    ledger
+        .receipts
+        .insert(2, canonical_digest(&second).unwrap());
+
+    // Open the restored DB (still at gen 1 with stale ack = 1).
+    let restored_db = Arc::new(Database::open(&snapshot).await.unwrap());
+    let ledger = Arc::new(Mutex::new(ledger));
+    let (client, server) = client(Mock {
+        ledger: ledger.clone(),
+        db: restored_db.clone(),
+    })
+    .await;
+
+    // Ordinary synchronization refuses because restored DB (gen 1) is behind ledger (gen 2).
+    assert!(
+        client
+            .synchronize_storage_authority(&restored_db, &authority_id(), NAMESPACE, EXECUTOR)
+            .await
+            .is_err()
+    );
+
+    // Create a reviewed operator adoption topology plan.
+    let adopt_plan_id = "adopt-plan-ledger-gen-2".to_owned();
+    restored_db
+        .create_topology_plan(&NewTopologyPlan {
+            plan_id: adopt_plan_id.clone(),
+            plan_kind: "set_storage_authority_admission".into(),
+            actor_kind: "user".into(),
+            actor_id: Some(7),
+            actor_incarnation: None,
+            actor_label: "reviewed operator".into(),
+            scope: "instance".into(),
+            input_versions_json: "{}".into(),
+            effects_json: "[]".into(),
+            warnings_json: "[]".into(),
+            confirmation_hash: Some("a".repeat(64)),
+            request_idempotency_key: Some(adopt_plan_id.clone()),
+            expires_at: aos_hub_model::clock::now_unix_secs() + 300,
+        })
+        .await
+        .unwrap();
+
+    // Operator adoption supersedes behind state, clears stale ack, writes
+    // fail-closed Blocked gen 3 chaining from ledger gen 2, and reconciles.
+    let sync = client
+        .adopt_storage_authority_from_ledger(
+            &restored_db,
+            &authority_id(),
+            NAMESPACE,
+            EXECUTOR,
+            &adopt_plan_id,
+        )
+        .await
+        .unwrap();
+    assert!(sync.control_synchronized);
+    assert_eq!(sync.desired_generation, 3);
+    let desired = restored_db
+        .desired_storage_authority_admission(&authority_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(desired.generation, 3);
+    assert_eq!(
+        desired.specification.state,
+        StorageAuthorityAdmissionState::Blocked
+    );
+    assert_eq!(desired.specification.expected_generation, 2);
+    assert_eq!(
+        desired.specification.expected_digest.as_deref(),
+        Some(second.digest.as_str())
+    );
+    assert_eq!(acknowledged(&snapshot), Some(3));
+    server.abort();
 }
