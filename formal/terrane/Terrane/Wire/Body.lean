@@ -13,7 +13,7 @@ has response          bytes bitmap (LSB-first, exact bit length)
 presign request       [[bytes pack id, uint offset, uint length], ...]
 presign response      [[] | [text url, uint expires], ...]
 catalog entry         [bytes key, bytes contentId, bytes variantId, bytes metadata]
-catalog scan          [[bytes key, bytes contentId, bytes variantId, bytes metadata], ...]
+catalog scan          [[[bytes key, bytes contentId, bytes variantId, bytes metadata], ...], [] | [bytes nextAfter]]
 manifest summary      [uint epoch, uint seq, bytes hotcacheDigest, uint snapshotSeq, [] | [uint tsNow]]
 pack, index, wal,     the canonical bytes of each object
 endorse, recall
@@ -132,20 +132,25 @@ theorem catalogRow_roundtrip (row : CatalogRow) :
     catalogRowOf (catalogRowValue row) = some row := by
   cases row; rfl
 
-def catalogScanValue (rows : List CatalogRow) : Value :=
-  .array (rows.map catalogRowValue)
+/-- Encodes one page of a `catalogScan` response along with its optional keyset
+pagination cursor `nextAfter`: `[rows, [] | [bytes nextAfter]]`. -/
+def catalogScanValue (rows : List CatalogRow) (nextAfter : Option Bytes) : Value :=
+  let cursorVal : Value := match nextAfter with | none => .array [] | some k => .array [.bytes k]
+  .array [.array (rows.map catalogRowValue), cursorVal]
 
-def catalogScanOf : Value → Option (List CatalogRow)
-  | .array items => each catalogRowOf items
+/-- Decodes one page of a `catalogScan` response `(rows, nextAfter)`. -/
+def catalogScanOf : Value → Option (List CatalogRow × Option Bytes)
+  | .array [.array items, .array []] => (each catalogRowOf items).map fun rows => (rows, none)
+  | .array [.array items, .array [.bytes k]] => (each catalogRowOf items).map fun rows => (rows, some k)
   | _ => none
 
-theorem catalogScan_roundtrip (rows : List CatalogRow) :
-    catalogScanOf (catalogScanValue rows) = some rows := by
-  simp only [catalogScanValue, catalogScanOf]
-  exact each_map rows fun row _ => catalogRow_roundtrip row
+theorem catalogScan_roundtrip (rows : List CatalogRow) (nextAfter : Option Bytes) :
+    catalogScanOf (catalogScanValue rows nextAfter) = some (rows, nextAfter) := by
+  cases nextAfter <;>
+    simp [catalogScanValue, catalogScanOf, each_map rows fun row _ => catalogRow_roundtrip row]
 
-/-- Summary returned by `GET /v1/<domain>/catalog/manifest`: current L1
-manifest epoch/seq, Hotcache digest, Snapshot seq, and optional Timestamp time. -/
+/-- Summary returned by `GET /v1/<domain>/catalog/_manifest`: current L1
+manifest epoch/seq, Hotcache digest, Snapshot seq, and optional verified Timestamp time. -/
 structure ManifestSummary where
   epoch : Nat
   seq : Nat

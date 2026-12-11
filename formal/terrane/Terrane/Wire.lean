@@ -7,11 +7,12 @@ import Terrane.Format.Keys
 import Terrane.Wal.Keys
 
 /-!
-# The HTTP protocol: unified 12-route surface
+# The HTTP protocol: unified 13-route surface
 
-The gateway speaks plain HTTP over a unified 12-route surface serving content
-packs, writer-scoped L0 WAL appends, L1+L0 catalog point lookups and prefix
-scans, L1 manifest discovery, and provenance endorsements/recalls:
+The gateway speaks plain HTTP over a unified 13-route surface serving content
+packs, writer-scoped L0 WAL appends and delta-pack uploads, L1+L0 catalog point
+lookups and prefix scans, L1 manifest discovery, and provenance
+endorsements/recalls:
 
 ```text
 GET  /v1/store                                   the store descriptor; no token
@@ -21,20 +22,22 @@ PUT  /v1/<domain>/packs/<id>                     upload a verified pack
 GET  /v1/<domain>/packs/<id>.idx                 the pack's index
 POST /v1/<domain>/presign                        ranges -> short-lived bucket URLs
 POST /v1/<domain>/wal/<writer>                   append signed WAL segment / micro-batch
+PUT  /v1/<domain>/wal/<writer>/packs/<id>        upload writer-scoped WAL delta pack
 GET  /v1/<domain>/catalog/<ns>/<key>             point lookup under Selector + FreshnessMode
 GET  /v1/<domain>/catalog/<ns>?prefix=&n=&after= sorted Prolly prefix scan
-GET  /v1/<domain>/catalog/manifest               L1 Manifest + Snapshot + Timestamp + Hotcache ref
+GET  /v1/<domain>/catalog/_manifest              L1 Manifest + Snapshot + Timestamp + Hotcache ref
 POST /v1/<domain>/provenance/endorse             store verified signed Endorsement
-POST /v1/<domain>/provenance/recall              add authorized signed RecallEntry
+POST /v1/<domain>/provenance/recall              add admin-authorized RecallEntry (HTTP Terrane-Proof)
 ```
 
 `<domain>` is `public` or `private/<name>`, where `<name>` is a valid UTF-8
 protocol name (`validUtf8Name`) — the exact components of
 `Format.Keys.domainParts`, read by `Format.Keys.domain?`. `<id>` is
 `blake3:<64 hex>`. `<writer>` satisfies `Wal.validWriterName`, `<ns>`
-satisfies `Wal.validCatalogNamespace`, and `<key>` is any non-empty byte key
-(multi-segment keys such as `heads/main` or `b/<hash>` map to slash-separated
-percent-encoded path components via `SlashPath.split` / `SlashPath.join`).
+satisfies `Wal.validCatalogNamespace` (which excludes `"_manifest"` so
+`/catalog/_manifest` never collides with `/catalog/<ns>`), and `<key>` is any
+non-empty, `0x00`-free slash-segmented byte key with no empty segments
+(`validCatalogKey`).
 
 ## Percent-encoding
 
@@ -53,8 +56,9 @@ never smuggle a separator into a component (`component_no_slash`).
 * `parseDomain_domainText`, `parseDomain_valid`, `Route.components_domain`,
   `key_domain`, `route_domain`: URL and store-key domain alignment.
 * `parse_render`, `render_injective`, `parse_wellFormed`: exact route
-  bijectivity across all 12 routes.
-* `required_none_iff`, `required_domain`: token requirements for every route.
+  bijectivity across all 13 routes.
+* `required_none_iff`, `required_domain`, `required_nonWal_of_not_walRoute`:
+  token requirements for every route.
 * `Condition.parse_headers`, `Condition.parse_neither`, `Condition.parse_both`:
   strict conditional-write header parsing.
 -/
@@ -499,7 +503,7 @@ theorem parseDomain_valid {text : Bytes} {domain : Domain} (read : parseDomain t
     · cases read
   · cases read
 
-/-! ## Unified 12-Route Grammar -/
+/-! ## Unified 13-Route Grammar -/
 
 /-- Top-level URL collections under `/v1/<domain>/`. -/
 inductive Collection where
@@ -534,7 +538,7 @@ theorem Collection.parse_text (collection : Collection) :
 
 def versionText : Bytes := ascii "v1"
 def storeText : Bytes := ascii "store"
-def manifestText : Bytes := ascii "manifest"
+def manifestText : Bytes := ascii "_manifest"
 def endorseText : Bytes := ascii "endorse"
 def recallText : Bytes := ascii "recall"
 def indexSuffix : Bytes := ascii ".idx"
@@ -543,7 +547,13 @@ def limitKey : Bytes := ascii "n="
 def afterKey : Bytes := ascii "after="
 def idTextLength : Nat := 71
 
-/-- The unified 12-route HTTP API of Terrane. -/
+/-- Whether a catalog point-lookup `<key>` is wire-valid: non-empty, free of
+`0x00` bytes (matching `Multimap.RecordKey.valid`), and free of empty slash
+segments (no leading `/`, trailing `/`, or `//`). -/
+def validCatalogKey (key : Bytes) : Bool :=
+  !key.isEmpty && !key.contains 0x00 && (SlashPath.split key).all fun seg => !seg.isEmpty
+
+/-- The unified 13-route HTTP API of Terrane. -/
 inductive Route where
   /-- 1. `GET /v1/store`: the store's identifier and format. -/
   | store
@@ -559,15 +569,20 @@ inductive Route where
   | presign (domain : Domain)
   /-- 7. `POST /v1/<domain>/wal/<writer>`: append a signed WAL segment / micro-batch. -/
   | walAppend (domain : Domain) (writer : Bytes)
-  /-- 8. `GET /v1/<domain>/catalog/<ns>/<key>`: catalog point lookup. -/
+  /-- 8. `PUT /v1/<domain>/wal/<writer>/packs/<id>`: upload a verified writer-scoped
+  WAL delta pack (authorized strictly by the writer's WAL ref scope). -/
+  | walPackPut (domain : Domain) (writer : Bytes) (pack : Digest)
+  /-- 9. `GET /v1/<domain>/catalog/<ns>/<key>`: catalog point lookup. -/
   | catalogGet (domain : Domain) (ns key : Bytes)
-  /-- 9. `GET /v1/<domain>/catalog/<ns>?prefix=&n=&after=`: sorted Prolly prefix scan. -/
+  /-- 10. `GET /v1/<domain>/catalog/<ns>?prefix=&n=&after=`: sorted Prolly prefix scan. -/
   | catalogScan (domain : Domain) (ns pre : Bytes) (limit : Nat) (after : Option Bytes)
-  /-- 10. `GET /v1/<domain>/catalog/manifest`: L1 Manifest + Snapshot + Timestamp + Hotcache ref. -/
+  /-- 11. `GET /v1/<domain>/catalog/_manifest`: L1 Manifest + Snapshot + Timestamp + Hotcache ref. -/
   | catalogManifest (domain : Domain)
-  /-- 11. `POST /v1/<domain>/provenance/endorse`: store a verified signed Endorsement. -/
+  /-- 12. `POST /v1/<domain>/provenance/endorse`: store a verified signed Endorsement. -/
   | endorse (domain : Domain)
-  /-- 12. `POST /v1/<domain>/provenance/recall`: add an authorized signed RecallEntry. -/
+  /-- 13. `POST /v1/<domain>/provenance/recall`: add a permanent `RecallEntry`,
+  authorized via the admin HTTP `Terrane-Proof` token (requiring `.admin` on
+  `["provenance", "recall"]`) rather than a standalone `RecallEntry` signature. -/
   | recall (domain : Domain)
   deriving DecidableEq, Repr
 
@@ -580,8 +595,10 @@ def Route.wellFormed : Route → Bool
     validDomain domain && pack.bytes.length == 32
   | .walAppend domain writer =>
     validDomain domain && Wal.validWriterName writer
+  | .walPackPut domain writer pack =>
+    validDomain domain && Wal.validWriterName writer && pack.bytes.length == 32
   | .catalogGet domain ns key =>
-    validDomain domain && Wal.validCatalogNamespace ns && !key.isEmpty
+    validDomain domain && Wal.validCatalogNamespace ns && validCatalogKey key
   | .catalogScan domain ns _ limit _ =>
     validDomain domain && Wal.validCatalogNamespace ns &&
       decide (0 < limit) && decide (limit < Cbor.limit)
@@ -590,7 +607,7 @@ def Route.wellFormed : Route → Bool
 def Route.method : Route → Method
   | .store | .packGet _ _ | .index _ _ | .catalogGet _ _ _ | .catalogScan _ _ _ _ _
   | .catalogManifest _ => .get
-  | .packPut _ _ => .put
+  | .packPut _ _ | .walPackPut _ _ _ => .put
   | .has _ | .presign _ | .walAppend _ _ | .endorse _ | .recall _ => .post
 
 /-- Decoded path components of a route. -/
@@ -605,6 +622,9 @@ def Route.components : Route → List Bytes
       (Keys.domainParts domain ++ [Collection.packs.text, Ident.text pack ++ indexSuffix])
   | .walAppend domain writer =>
     versionText :: (Keys.domainParts domain ++ [Collection.wal.text, writer])
+  | .walPackPut domain writer pack =>
+    versionText ::
+      (Keys.domainParts domain ++ [Collection.wal.text, writer, Collection.packs.text, Ident.text pack])
   | .catalogGet domain ns key =>
     versionText :: (Keys.domainParts domain ++ Collection.catalog.text :: ns :: SlashPath.split key)
   | .catalogScan domain ns _ _ _ =>
@@ -734,6 +754,10 @@ def resource (method : Method) (query : Bytes) (domain : Domain) (tail : List By
       if method = .post ∧ query = [] ∧ Wal.validWriterName writer then
         some (.walAppend domain writer)
       else none
+    | [writer, sub, last] =>
+      if method = .put ∧ query = [] ∧ Wal.validWriterName writer ∧ sub = Collection.packs.text then
+        (Ident.parse last).map (.walPackPut domain writer)
+      else none
     | _ => none
   | .catalog =>
     if method ≠ .get then none
@@ -749,7 +773,7 @@ def resource (method : Method) (query : Bytes) (domain : Domain) (tail : List By
       | ns :: k :: krest =>
         if query = [] ∧ Wal.validCatalogNamespace ns then
           let key := SlashPath.join (k :: krest)
-          if !key.isEmpty then some (.catalogGet domain ns key) else none
+          if validCatalogKey key then some (.catalogGet domain ns key) else none
         else none
       | [] => none
   | .provenance =>
@@ -866,6 +890,17 @@ theorem Route.components_clean {r : Route} (wf : r.wellFormed = true) :
     · exact noDomain d wf.1 c inD
     · decide
     · exact validUtf8Name_no_slash (Wal.validWriterName_utf8 wf.2)
+  | walPackPut d w p =>
+    simp only [Route.wellFormed, Bool.and_eq_true] at wf
+    intro c mem
+    simp only [Route.components, List.mem_cons, List.mem_append, List.not_mem_nil, or_false] at mem
+    rcases mem with rfl | inD | rfl | rfl | rfl | rfl
+    · decide
+    · exact noDomain d wf.1.1 c inD
+    · decide
+    · exact validUtf8Name_no_slash (Wal.validWriterName_utf8 wf.1.2)
+    · decide
+    · exact idText_no_slash p
   | catalogGet d ns key =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     intro c mem
@@ -934,6 +969,10 @@ theorem parse_render {r : Route} (wf : r.wellFormed = true) :
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
       Keys.domain?_parts, wf.1, wf.2, Collection.parse_text, resource]
+  | walPackPut d w p =>
+    simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at wf
+    simp [Route.components, Route.method, Route.query, route, domainParts_not_store,
+      Keys.domain?_parts, wf.1.1, wf.1.2, Collection.parse_text, resource, Ident.parse_text wf.2]
   | catalogGet d ns key =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     have hSplitNe : SlashPath.split key ≠ [] := SlashPath.split_ne_nil key
@@ -1033,6 +1072,13 @@ theorem parse_wellFormed {method : Method} {path query : Bytes} {r : Route}
               · split at hRes
                 · next ok => cases hRes; simp [Route.wellFormed, hDom, ok.2.2]
                 · cases hRes
+              · split at hRes
+                · next ok =>
+                  simp only [Option.map_eq_some_iff] at hRes
+                  obtain ⟨p, hp, rfl⟩ := hRes
+                  have hLen : p.bytes.length = 32 := (Ident.text_of_parse hp).2
+                  simp [Route.wellFormed, hDom, ok.2.2.1, hLen]
+                · cases hRes
               · cases hRes
             | catalog =>
               dsimp only [resource] at hRes
@@ -1092,7 +1138,7 @@ theorem parse_wellFormed {method : Method} {path query : Bytes} {r : Route}
 def Route.domain? : Route → Option Domain
   | .store => none
   | .has d | .packGet d _ | .packPut d _ | .index d _ | .presign d
-  | .walAppend d _ | .catalogGet d _ _ | .catalogScan d _ _ _ _
+  | .walAppend d _ | .walPackPut d _ _ | .catalogGet d _ _ | .catalogScan d _ _ _ _
   | .catalogManifest d | .endorse d | .recall d => some d
 
 /-- A route's path below `/v1/` begins with the domain's `Format.Keys.domainParts`. -/
@@ -1101,6 +1147,11 @@ theorem Route.components_domain (r : Route) {d : Domain} (hDom : r.domain? = som
   cases r <;> simp only [Route.domain?, Option.some.injEq, reduceCtorEq] at hDom <;> subst hDom
   all_goals exact ⟨_, rfl⟩
 
+/-- Whether a route is writer-scoped WAL (`walAppend` or `walPackPut`). -/
+def Route.isWalRoute : Route → Bool
+  | .walAppend _ _ | .walPackPut _ _ _ => true
+  | _ => false
+
 /-- The `Authz.Request` each route requires of the caller's token (`none` ONLY
 for `GET /v1/store`). -/
 def Route.required : Route → Option Authz.Request
@@ -1108,7 +1159,8 @@ def Route.required : Route → Option Authz.Request
   | .has d | .packGet d _ | .index d _ | .presign d | .catalogManifest d =>
     some ⟨d, none, .read⟩
   | .packPut d _ => some ⟨d, none, .commit⟩
-  | .walAppend d writer => some ⟨d, some (Authz.walRefPath writer), .commit⟩
+  | .walAppend d writer | .walPackPut d writer _ =>
+    some ⟨d, some (Authz.walRefPath writer), .commit⟩
   | .catalogGet d ns _ | .catalogScan d ns _ _ _ =>
     some ⟨d, some [ascii "catalog", ns], .read⟩
   | .endorse d => some ⟨d, some [ascii "provenance", endorseText], .commit⟩
@@ -1124,14 +1176,15 @@ theorem required_domain {r : Route} {req : Authz.Request} (h : r.required = some
   cases r <;> simp only [Route.required, Option.some.injEq, reduceCtorEq] at h <;> subst h <;> rfl
 
 /-- Whether a route's required `Authz.Request` is non-WAL (`Authz.isWalRef = false`).
-Every route except `walAppend` (and unauthenticated `store`) is non-WAL, so
-`Authz.authorized_readable` guarantees `req.domain ∈ token.readable`. -/
-theorem required_nonWal_of_ne_walAppend {r : Route} {req : Authz.Request}
-    (h : r.required = some req) (hNe : ∀ d w, r ≠ .walAppend d w) :
+Every route except `walAppend` and `walPackPut` (and unauthenticated `store`) is
+non-WAL, so `Authz.authorized_readable` guarantees `req.domain ∈ token.readable`. -/
+theorem required_nonWal_of_not_walRoute {r : Route} {req : Authz.Request}
+    (h : r.required = some req) (hNotWal : r.isWalRoute = false) :
     Authz.isWalRef req.ref = false := by
   cases r with
   | store => cases h
-  | walAppend d w => exact absurd rfl (hNe d w)
+  | walAppend _ _ => cases hNotWal
+  | walPackPut _ _ _ => cases hNotWal
   | has _ | packGet _ _ | packPut _ _ | index _ _ | presign _ | catalogManifest _ =>
     cases h; rfl
   | catalogGet _ _ _ | catalogScan _ _ _ _ _ =>

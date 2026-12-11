@@ -1127,20 +1127,32 @@ theorem job_cannot_poison_baseline
 
 /-! ## Compaction-Driven Actions Retention Policy (`actionsRetentionPolicy`) -/
 
+/-- Whether variant `v` carries the issuer-signed `origin.branch = baselineBranch`
+provenance label. -/
+def isBaselineVariant (baselineBranch : Bytes) (v : Variant) : Bool :=
+  v.labels.contains ⟨.origin, originBranchKey, baselineBranch⟩
+
 /-- Unified compaction-driven retention policy for GitHub Actions caches under
-`ns = "actions"`: TTL + LRU byte quota over `ns = "access"` touches and
-`effectiveLastUsed` (zero cross-variant protection needed because each archive
-entry is self-contained). -/
+`ns = "actions"`: TTL + priority-aware LRU byte quota over `ns = "access"`
+touches and `effectiveLastUsed`. When `baselineBranch = some b`, baseline branch
+variants receive `evictionPriority = 1` while PR/untrusted variants receive
+`evictionPriority = 0`, preventing PR floods from evicting baseline caches under
+quota! -/
 def actionsRetentionPolicy (ret : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) : Multimap.Retention.RetentionPolicy where
+    (sizeOf : Variant → Nat)
+    (baselineBranch : Option Bytes := none) : Multimap.Retention.RetentionPolicy where
   byNs := fun ns => if ns == actionsNamespace then ret else {}
   sizeOf := sizeOf
   protectedByLive := fun _ _ => false
   nsRank := fun ns => if ns == actionsNamespace then 0 else 1
+  evictionPriority := fun v =>
+    match baselineBranch with
+    | none => 0
+    | some b => if isBaselineVariant b v then 1 else 0
 
 theorem actionsRetentionPolicy_monotone (ret : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) :
-    Multimap.Retention.ProtectedMonotone (actionsRetentionPolicy ret sizeOf) := by
+    (sizeOf : Variant → Nat) (baselineBranch : Option Bytes := none) :
+    Multimap.Retention.ProtectedMonotone (actionsRetentionPolicy ret sizeOf baselineBranch) := by
   intro _ _ _ _ h; cases h
 
 /-- **Actions Compaction Retention Respects Idle TTL and True LRU Quota
@@ -1152,9 +1164,9 @@ theorem actionsRetentionPolicy_monotone (ret : Multimap.Retention.NsRetention)
 2. **Quota enforcement:** whenever `variants.Nodup` and
    `ret.quotaBytes = some quota`, the surviving `ns = "actions"` variants have
    total size `≤ quota`!
-3. **True LRU eviction order:** within `selectQuotaVictims`, NO strictly more
-   recently used (`effectiveLastUsed`) `ns = "actions"` variant is ever evicted
-   before a strictly older kept variant! -/
+3. **True LRU eviction order (within uniform priority):** within
+   `selectQuotaVictims`, NO strictly more recently used (`effectiveLastUsed`)
+   `ns = "actions"` variant is ever evicted before a strictly older kept variant! -/
 theorem actionsRetention_respects_ttl_and_lru (ret : Multimap.Retention.NsRetention)
     (sizeOf : Variant → Nat) (recalls : RecallSet)
     (touches : List Multimap.Retention.AccessTouch) (now : Nat)
@@ -1222,6 +1234,109 @@ theorem actionsRetention_respects_ttl_and_lru (ret : Multimap.Retention.NsRetent
     simp [Multimap.Retention.totalBytes]
   · intro liveInNs allLive vEv vKept hEv hKeptIn hKeptNotEv
     exact Multimap.Retention.retention_lru_order pol tmap actionsNamespace liveInNs allLive
-      hEv hKeptIn rfl hKeptNotEv
+      hEv hKeptIn rfl hKeptNotEv rfl
+
+/-- **PR Flood Cannot Evict Baseline Under Quota (`pr_flood_cannot_evict_baseline_under_quota`):**
+Under `actionsRetentionPolicy ret sizeOf (some baselineBranch)` with
+`ret.quotaBytes = some quota`, if the total byte size of all baseline-branch
+`ns = "actions"` variants in `variants` fits within `quota`, then EVERY
+non-recalled, non-TTL-expired baseline variant `v ∈ variants` ALWAYS survives
+`planCompactionRetention` — NO MATTER HOW MANY PR/untrusted variants are flooded
+into `variants` with arbitrarily newer `attestedAt` or `AccessTouch` timestamps! -/
+theorem pr_flood_cannot_evict_baseline_under_quota
+    (ret : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
+    (baselineBranch : Bytes) (recalls : RecallSet)
+    (touches : List Multimap.Retention.AccessTouch) (now : Nat)
+    (variants : List Variant) {quota : Nat} {v : Variant}
+    (hQuota : ret.quotaBytes = some quota)
+    (hvMem : v ∈ variants) (hvNotRec : isRecalled recalls v = false)
+    (hvNs : v.ns = actionsNamespace)
+    (hvBase : isBaselineVariant baselineBranch v = true)
+    (hvFresh : Multimap.Retention.ttlExpired
+      (actionsRetentionPolicy ret sizeOf (some baselineBranch))
+      (Multimap.Retention.mergeTouches touches) now v = false)
+    (hBaseFit :
+      Multimap.Retention.totalBytes sizeOf
+        (variants.filter fun u =>
+          u.ns == actionsNamespace && isBaselineVariant baselineBranch u) ≤ quota) :
+    v ∈ (Multimap.Retention.planCompactionRetention
+      (actionsRetentionPolicy ret sizeOf (some baselineBranch))
+      recalls touches now variants).survivingVariants := by
+  let pol := actionsRetentionPolicy ret sizeOf (some baselineBranch)
+  let tmap := Multimap.Retention.mergeTouches touches
+  have hSublistTotal : ∀ {a b : List Variant}, a.Sublist b →
+      Multimap.Retention.totalBytes sizeOf a ≤ Multimap.Retention.totalBytes sizeOf b := by
+    intro a b hSub
+    induction hSub with
+    | slnil => exact Nat.le_refl 0
+    | cons _ _ ih => simp only [Multimap.Retention.totalBytes]; omega
+    | cons_cons _ _ ih => simp only [Multimap.Retention.totalBytes]; omega
+  have hKeepStep : ∀ (live : List Variant) (ns : Bytes),
+      live.Sublist variants → v ∈ live →
+      v ∈ Multimap.Retention.sweepNamespace pol tmap now live ns := by
+    intro live ns hSub hvLive
+    by_cases hEqNs : ns = actionsNamespace
+    · subst hEqNs
+      unfold Multimap.Retention.sweepNamespace
+      have hvAfter : v ∈ live.filter fun u =>
+          u.ns != actionsNamespace || pol.protectedByLive live u ||
+            !Multimap.Retention.ttlExpired pol tmap now u :=
+        List.mem_filter.mpr ⟨hvLive, by simp [pol, tmap, hvFresh]⟩
+      refine List.mem_filter.mpr ⟨hvAfter, ?_⟩
+      simp only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not]
+      have hPolQ : (pol.byNs actionsNamespace).quotaBytes = some quota := by
+        simp [pol, actionsRetentionPolicy, hQuota]
+      have hPv : 1 ≤ pol.evictionPriority v := by
+        simp [pol, actionsRetentionPolicy, hvBase]
+      apply Multimap.Retention.selectQuotaVictims_preserves_high_priority pol tmap
+        actionsNamespace _ _ quota 1 hPolQ _ hPv
+      let afterTtl := live.filter fun u =>
+        u.ns != actionsNamespace || pol.protectedByLive live u ||
+          !Multimap.Retention.ttlExpired pol tmap now u
+      let liveInNs := afterTtl.filter fun u => u.ns == actionsNamespace
+      have hProtNil : (liveInNs.filter fun u => pol.protectedByLive afterTtl u) = [] := by
+        apply List.filter_eq_nil_iff.mpr; intro u _; simp [pol, actionsRetentionPolicy]
+      have hUnprotEq : (liveInNs.filter fun u => !pol.protectedByLive afterTtl u) = liveInNs := by
+        apply List.filter_eq_self.mpr; intro u _; simp [pol, actionsRetentionPolicy]
+      rw [hProtNil, hUnprotEq]
+      simp only [Multimap.Retention.totalBytes, Nat.zero_add]
+      have hSubBase :
+          (liveInNs.filter fun u => decide (1 ≤ pol.evictionPriority u)).Sublist
+            (variants.filter fun u =>
+              u.ns == actionsNamespace && isBaselineVariant baselineBranch u) := by
+        have hLiveInNsSub : liveInNs.Sublist (variants.filter fun u => u.ns == actionsNamespace) :=
+          (List.filter_sublist.trans hSub).filter (fun u => u.ns == actionsNamespace)
+        have hFilt := hLiveInNsSub.filter (fun u => decide (1 ≤ pol.evictionPriority u))
+        have hEqPred :
+            ((variants.filter fun u => u.ns == actionsNamespace).filter
+              fun u => decide (1 ≤ pol.evictionPriority u)) =
+            (variants.filter fun u =>
+              u.ns == actionsNamespace && isBaselineVariant baselineBranch u) := by
+          rw [List.filter_filter]
+          congr 1
+          funext u
+          cases hB : isBaselineVariant baselineBranch u <;>
+            simp [pol, actionsRetentionPolicy, hB, Bool.and_comm]
+        rw [hEqPred] at hFilt
+        exact hFilt
+      exact Nat.le_trans (hSublistTotal hSubBase) hBaseFit
+    · exact Multimap.Retention.sweepNamespace_preserves_other_ns pol tmap now live hvLive
+        (hvNs.symm ▸ fun h => hEqNs h.symm)
+  have hKeepAll : ∀ (nss : List Bytes) (live : List Variant),
+      live.Sublist variants → v ∈ live →
+      v ∈ Multimap.Retention.sweepNamespaces pol tmap now live nss := by
+    intro nss
+    induction nss with
+    | nil => intro _ _ hv; exact hv
+    | cons ns rest ih =>
+      intro live hSub hvLive
+      rw [Multimap.Retention.sweepNamespaces]
+      have hStepSub : (Multimap.Retention.sweepNamespace pol tmap now live ns).Sublist variants := by
+        unfold Multimap.Retention.sweepNamespace
+        exact (List.filter_sublist.trans List.filter_sublist).trans hSub
+      exact ih _ hStepSub (hKeepStep live ns hSub hvLive)
+  unfold Multimap.Retention.planCompactionRetention
+  dsimp only
+  exact hKeepAll _ _ List.filter_sublist (List.mem_filter.mpr ⟨hvMem, by simp [hvNotRec]⟩)
 
 end Terrane.Cache.Actions

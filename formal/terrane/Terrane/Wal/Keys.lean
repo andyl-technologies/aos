@@ -76,17 +76,19 @@ theorem validWriterName_utf8 {w : Bytes} (h : validWriterName w = true) :
   exact h.1.1
 
 /-- Whether a catalog namespace is a valid non-wildcard UTF-8 protocol name
-(`validUtf8Name` and neither `"*"` nor `"**"`). Enforced across WAL entry
-decoding/budgeting, multimap `RecordKey.valid`, and catalog authorization so
-every `catalogRefPath ns = ["catalog", ns]` satisfies `Format.Token.pathValid`
-and `Format.Token.requestValid`, and every namespace is `0x00`-free. -/
+(`validUtf8Name`, neither `"*"` nor `"**"`, and not the reserved `"_manifest"`
+HTTP endpoint segment). Enforced across WAL entry decoding/budgeting, multimap
+`RecordKey.valid`, and catalog authorization so every
+`catalogRefPath ns = ["catalog", ns]` satisfies `Format.Token.pathValid` and
+`Format.Token.requestValid`, every namespace is `0x00`-free, and
+`GET /v1/<domain>/catalog/_manifest` can never collide with `/catalog/<ns>`. -/
 def validCatalogNamespace (ns : Bytes) : Bool :=
-  validUtf8Name ns && ns != [0x2A] && ns != [0x2A, 0x2A]
+  validUtf8Name ns && ns != [0x2A] && ns != [0x2A, 0x2A] && ns != Ident.ascii "_manifest"
 
 theorem validCatalogNamespace_utf8 {ns : Bytes} (h : validCatalogNamespace ns = true) :
     validUtf8Name ns = true := by
   simp only [validCatalogNamespace, Bool.and_eq_true] at h
-  exact h.1.1
+  exact h.1.1.1
 
 theorem validCatalogNamespace_no_nul {ns : Bytes} (h : validCatalogNamespace ns = true) :
     ns.contains 0x00 = false := by

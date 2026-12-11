@@ -372,27 +372,69 @@ def isSupersededByDelete (admitted : List RefBinding) (c : Digest) : Bool :=
     | .delete sups => sups.contains c
     | .advance _ _ => false
 
-/-- Whether commit `c` is strictly dominated by another admitted `.advance c' parents`
-(either `c ∈ parents` or `c ∈ ancestorsOf c'` with `c' ≠ c`). -/
+/-- Whether commit `c` is strictly dominated by another admitted `.advance c' _`
+according to the authenticated commit DAG `ancestorsOf` (`c' ≠ c` and
+`c ∈ ancestorsOf c'`). Never trusts unverified writer-supplied `parents`
+metadata, preventing synthetic 2-cycle erasure attacks. -/
 def isStrictAncestorOfAdmitted (ancestorsOf : Digest → List Digest)
     (admitted : List RefBinding) (c : Digest) : Bool :=
   admitted.any fun other =>
     match other.op with
-    | .advance c' parents => c' != c && (parents.contains c || (ancestorsOf c').contains c)
+    | .advance c' _ => c' != c && (ancestorsOf c').contains c
     | .delete _ => false
 
-/-- Computes the active-head DAG antichain over admitted, non-recalled bindings:
-keeps every admitted `.advance c _` that is neither listed in an admitted
-`.delete supersedes` nor strictly dominated by another admitted advance. -/
+/-- Deduplicates active head bindings by target commit digest, keeping the
+preferred variant (by `Provenance.variantBetter`) when multiple bindings
+advance the same commit. -/
+def dedupActiveHeads : List RefBinding → List RefBinding
+  | [] => []
+  | b :: rest =>
+    let tail := dedupActiveHeads rest
+    match b.op with
+    | .delete _ => tail
+    | .advance c _ =>
+      match tail.find? fun x => match x.op with | .advance c' _ => c' == c | .delete _ => false with
+      | none => b :: tail
+      | some existing =>
+        if Provenance.variantBetter b.variant existing.variant then
+          b :: tail.filter fun x => match x.op with | .advance c' _ => c' != c | .delete _ => true
+        else tail
+
+/-- Computes the deduplicated active-head DAG antichain over admitted,
+non-recalled bindings: keeps one binding per active commit `c` that is neither
+listed in an admitted `.delete supersedes` nor strictly dominated in the
+authenticated commit DAG `ancestorsOf` by another admitted advance. -/
 def activeHeads (ancestorsOf : Digest → List Digest) (recalls : RecallSet)
     (bindings : List RefBinding) : List RefBinding :=
   let admitted := bindings.filter fun b => !isRecalled recalls b.variant
-  admitted.filter fun b =>
+  dedupActiveHeads <| admitted.filter fun b =>
     match b.op with
     | .advance c _ =>
       !isSupersededByDelete admitted c &&
         !isStrictAncestorOfAdmitted ancestorsOf admitted c
     | .delete _ => false
+
+private theorem mem_dedupActiveHeads_subset {xs : List RefBinding} {b : RefBinding}
+    (h : b ∈ dedupActiveHeads xs) : b ∈ xs := by
+  induction xs with
+  | nil => simp [dedupActiveHeads] at h
+  | cons x rest ih =>
+    unfold dedupActiveHeads at h
+    cases hOp : x.op with
+    | delete _ =>
+      simp only [hOp] at h
+      exact List.mem_cons_of_mem _ (ih h)
+    | advance c _ =>
+      simp only [hOp] at h
+      split at h
+      · rcases List.mem_cons.mp h with rfl | hT
+        · exact List.mem_cons_self
+        · exact List.mem_cons_of_mem _ (ih hT)
+      · split at h
+        · rcases List.mem_cons.mp h with rfl | hT
+          · exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (ih (List.mem_filter.mp hT).1)
+        · exact List.mem_cons_of_mem _ (ih h)
 
 /-- **Delete Suppresses Superseded Commits (`delete_suppresses_superseded`):**
 If a non-recalled `.delete supersedes` binding is present in `bindings` with
@@ -408,7 +450,8 @@ theorem delete_suppresses_superseded (ancestorsOf : Digest → List Digest) (rec
     b ∉ activeHeads ancestorsOf recalls bindings := by
   intro hMem
   unfold activeHeads at hMem
-  have hFilt := (List.mem_filter.mp hMem).2
+  have hSub := mem_dedupActiveHeads_subset hMem
+  have hFilt := (List.mem_filter.mp hSub).2
   rw [hAdvOp] at hFilt
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at hFilt
   have hDelAdm : del ∈ bindings.filter (fun x => !isRecalled recalls x.variant) :=
@@ -423,10 +466,9 @@ theorem delete_suppresses_superseded (ancestorsOf : Digest → List Digest) (rec
 
 /-- **Merge Collapses Active Heads (`merge_collapses_heads`):**
 Appending a non-recalled merge commit `m` (`m.op = .advance mergeCommit parents`)
-that is not deleted, is not dominated by any earlier admitted commit, and covers
-every prior admitted advance (directly in `parents` or transitively via
-`ancestorsOf mergeCommit`, with `c ≠ mergeCommit`) collapses `activeHeads` back
-to `[m]`! -/
+that is not deleted, is not dominated in the authenticated commit DAG
+`ancestorsOf` by any earlier admitted commit, and covers every prior admitted
+advance via `ancestorsOf mergeCommit` collapses `activeHeads` back to `[m]`! -/
 theorem merge_collapses_heads (ancestorsOf : Digest → List Digest) (recalls : RecallSet)
     {bindings : List RefBinding} {m : RefBinding} {mergeCommit : Digest} {parents : List Digest}
     (hMOp : m.op = .advance mergeCommit parents)
@@ -434,11 +476,9 @@ theorem merge_collapses_heads (ancestorsOf : Digest → List Digest) (recalls : 
     (hNotDel : ∀ d ∈ bindings, isRecalled recalls d.variant = false →
       ∀ sups, d.op = .delete sups → mergeCommit ∉ sups)
     (hFresh : ∀ b ∈ bindings, isRecalled recalls b.variant = false →
-      ∀ c p, b.op = .advance c p →
-        mergeCommit ∉ p ∧ mergeCommit ∉ ancestorsOf c)
+      ∀ c p, b.op = .advance c p → mergeCommit ∉ ancestorsOf c)
     (hCovers : ∀ b ∈ bindings, isRecalled recalls b.variant = false →
-      ∀ c p, b.op = .advance c p →
-        c ≠ mergeCommit ∧ (c ∈ parents ∨ c ∈ ancestorsOf mergeCommit)) :
+      ∀ c p, b.op = .advance c p → c ≠ mergeCommit ∧ c ∈ ancestorsOf mergeCommit) :
     activeHeads ancestorsOf recalls (m :: bindings) = [m] := by
   unfold activeHeads
   have hAdm : (m :: bindings).filter (fun x => !isRecalled recalls x.variant) =
@@ -472,8 +512,8 @@ theorem merge_collapses_heads (ancestorsOf : Digest → List Digest) (recalls : 
         cases hOp : o.op with
         | delete _ => simp
         | advance c p =>
-          have ⟨hNotP, hNotA⟩ := hFresh o hoIn hoNotRec c p hOp
-          simp [hNotP, hNotA]
+          have hNotA := hFresh o hoIn hoNotRec c p hOp
+          simp [hNotA]
     simp [hDelF, hAncF]
   have hDropTail :
       (bindings.filter (fun x => !isRecalled recalls x.variant)).filter (fun b =>
@@ -492,22 +532,28 @@ theorem merge_collapses_heads (ancestorsOf : Digest → List Digest) (recalls : 
       have hAncT : isStrictAncestorOfAdmitted ancestorsOf adm c = true := by
         unfold isStrictAncestorOfAdmitted
         refine List.any_eq_true.mpr ⟨m, List.mem_cons_self, ?_⟩
-        simp only [hMOp, Bool.and_eq_true, bne_iff_ne, Bool.or_eq_true, List.contains_eq_mem,
-          decide_eq_true_eq]
+        simp only [hMOp, Bool.and_eq_true, bne_iff_ne, List.contains_eq_mem, decide_eq_true_eq]
         exact ⟨hNe.symm, hCov⟩
       simp [hAncT]
-  change ((m :: bindings.filter (fun x => !isRecalled recalls x.variant)).filter (fun b =>
-    match b.op with
-    | .advance c _ =>
-      !isSupersededByDelete adm c && !isStrictAncestorOfAdmitted ancestorsOf adm c
-    | .delete _ => false)) = [m]
-  rw [List.filter_cons, hMOp]
-  simp [hKeepM, hDropTail]
+  have hFiltered : ((m :: bindings.filter (fun x => !isRecalled recalls x.variant)).filter (fun b =>
+      match b.op with
+      | .advance c _ =>
+        !isSupersededByDelete adm c && !isStrictAncestorOfAdmitted ancestorsOf adm c
+      | .delete _ => false)) = [m] := by
+    rw [List.filter_cons, hMOp]
+    simp [hKeepM, hDropTail]
+  change dedupActiveHeads ((m :: bindings.filter (fun x => !isRecalled recalls x.variant)).filter (fun b =>
+      match b.op with
+      | .advance c _ =>
+        !isSupersededByDelete adm c && !isStrictAncestorOfAdmitted ancestorsOf adm c
+      | .delete _ => false)) = [m]
+  rw [hFiltered]
+  simp [dedupActiveHeads, hMOp]
 
 /-- **Single-Writer Linearity (`single_writer_linear`):**
 In a single-writer sequential history (newest binding first, no deletes, every
-advance strictly descending from all earlier advances in the chain),
-`activeHeads` has length `≤ 1` without any cross-writer compare-and-swap! -/
+advance strictly descending in the authenticated commit DAG `ancestorsOf` from
+all earlier advances), `activeHeads` has length `≤ 1` without cross-writer CAS. -/
 theorem single_writer_linear (ancestorsOf : Digest → List Digest) (recalls : RecallSet)
     {bindings : List RefBinding}
     (hChain : ∀ m rest, bindings = m :: rest →
@@ -515,29 +561,149 @@ theorem single_writer_linear (ancestorsOf : Digest → List Digest) (recalls : R
         m.op = .advance c parents ∧
         isRecalled recalls m.variant = false ∧
         (∀ b ∈ rest, ∀ c' p', b.op = .advance c' p' →
-          c' ≠ c ∧ c ∉ p' ∧ c ∉ ancestorsOf c' ∧ (c' ∈ parents ∨ c' ∈ ancestorsOf c)) ∧
+          c' ≠ c ∧ c ∉ ancestorsOf c' ∧ c' ∈ ancestorsOf c) ∧
         (∀ b ∈ rest, ∀ sups, b.op = .delete sups → c ∉ sups)) :
     (activeHeads ancestorsOf recalls bindings).length ≤ 1 := by
   cases bindings with
-  | nil => simp [activeHeads]
+  | nil => simp [activeHeads, dedupActiveHeads]
   | cons m rest =>
     obtain ⟨c, parents, hMOp, hNotRec, hDesc, hNoDel⟩ := hChain m rest rfl
     have hEq := merge_collapses_heads ancestorsOf recalls hMOp hNotRec
       (fun d hd _ sups hDel => hNoDel d hd sups hDel)
-      (fun b hb _ c' p' hAdv => ⟨(hDesc b hb c' p' hAdv).2.1, (hDesc b hb c' p' hAdv).2.2.1⟩)
-      (fun b hb _ c' p' hAdv => ⟨(hDesc b hb c' p' hAdv).1, (hDesc b hb c' p' hAdv).2.2.2⟩)
+      (fun b hb _ c' p' hAdv => (hDesc b hb c' p' hAdv).2.1)
+      (fun b hb _ c' p' hAdv => ⟨(hDesc b hb c' p' hAdv).1, (hDesc b hb c' p' hAdv).2.2⟩)
     rw [hEq]
     simp
 
-/-- Deterministic primary-head branch resolution over `ns = "refs"`: computes
-the `activeHeads` DAG antichain for `name` and selects the primary head using
-`Provenance.select`. -/
-def resolveBranch (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+/-! ## Tier-Scoped Branch & Tag Resolution (Authenticated `snap.recalls`) -/
+
+private def resolveBranchFromTiers (requiredLocal : List Provenance.ScopedLabel)
     (recalls : RecallSet) (ancestorsOf : Digest → List Digest)
-    (bindings : List RefBinding) (sel : Selector) (name : Name) : Option Variant :=
-  let matching := bindings.filter fun b => b.name == name
-  let heads := activeHeads ancestorsOf recalls matching
-  Provenance.select env snap ts (heads.map (·.variant)) sel refsNamespace name.render
+    (named : List RefBinding) : List Provenance.Tier → Option Variant
+  | [] => none
+  | tier :: rest =>
+    let tierBindings := named.filter fun b => b.variant.satisfiesTier requiredLocal tier
+    let heads := activeHeads ancestorsOf recalls tierBindings
+    match Provenance.pickBestVariant (heads.map (·.variant)) with
+    | some winner => some winner
+    | none =>
+      let hadRecalled := tierBindings.any fun b =>
+        match b.op with
+        | .advance _ _ => isRecalled recalls b.variant
+        | .delete _ => false
+      if hadRecalled then
+        if tier.allowFallbackOnRecall then
+          resolveBranchFromTiers requiredLocal recalls ancestorsOf named rest
+        else none
+      else
+        if tier.allowFallbackOnMiss then
+          resolveBranchFromTiers requiredLocal recalls ancestorsOf named rest
+        else none
+
+/-- Authoritative tier-scoped primary-head branch resolution over `ns = "refs"`.
+Uses ONLY authenticated `snap.recalls`, validates `name.valid`, checks
+`freshnessPolicyAllowed` and `checkFreshness`, and evaluates `activeHeads`
+strictly **inside each selector tier** so untrusted/lower-tier writers can
+NEVER suppress or delete a trusted tier's active branch head, while honoring
+both `allowFallbackOnRecall` and `allowFallbackOnMiss` barriers. -/
+def resolveBranch (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest) (bindings : List RefBinding)
+    (sel : Selector) (name : Name) : Option Variant :=
+  if !name.valid then none
+  else if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
+  else if !Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
+      env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then none
+  else
+    let named := bindings.filter fun b =>
+      b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render
+    resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf named
+      (Provenance.sortTiersDesc sel.tiers)
+
+/-- **Untrusted Writer Cannot Suppress Trusted Branch (`untrusted_writer_cannot_suppress_trusted_branch`):**
+Appending arbitrary bindings `untrusted` (including `.delete` or forged `.advance`
+ops) whose variants do NOT satisfy ANY tier in `sel.tiers` leaves `resolveBranch`
+bit-for-bit identical! -/
+theorem untrusted_writer_cannot_suppress_trusted_branch
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest) (sel : Selector) (name : Name)
+    {trusted untrusted : List RefBinding}
+    (hUntrusted : ∀ b ∈ untrusted, ∀ t ∈ Provenance.sortTiersDesc sel.tiers,
+      b.variant.satisfiesTier sel.requiredLocal t = false) :
+    resolveBranch env snap ts ancestorsOf (trusted ++ untrusted) sel name =
+      resolveBranch env snap ts ancestorsOf trusted sel name := by
+  unfold resolveBranch
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · suffices ∀ tiers, (∀ b ∈ untrusted, ∀ t ∈ tiers,
+            b.variant.satisfiesTier sel.requiredLocal t = false) →
+            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+              ((trusted ++ untrusted).filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers =
+            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+              (trusted.filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers by
+          exact this (Provenance.sortTiersDesc sel.tiers) hUntrusted
+        intro tiers hU
+        induction tiers with
+        | nil => rfl
+        | cons tier rest ih =>
+          have hDrop :
+              (untrusted.filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+                (fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [] := by
+            rw [List.filter_eq_nil_iff]
+            intro b hb
+            have hbIn := (List.mem_filter.mp hb).1
+            simp [hU b hbIn tier List.mem_cons_self]
+          have hTierEq :
+              (((trusted ++ untrusted).filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+                fun b => b.variant.satisfiesTier sel.requiredLocal tier) =
+              ((trusted.filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+                fun b => b.variant.satisfiesTier sel.requiredLocal tier) := by
+            rw [List.filter_append, List.filter_append, hDrop, List.append_nil]
+          unfold resolveBranchFromTiers
+          rw [hTierEq]
+          have hRec := ih (fun b hb t ht => hU b hb t (List.mem_cons_of_mem _ ht))
+          simp only [hRec]
+
+/-- **Branch Recall Barrier (`resolveBranch_respects_recall_barrier`):**
+If the highest-priority tier `tier` has `allowFallbackOnRecall = false`, no
+surviving active heads in `tier`, and at least one recalled `.advance` binding
+matching `tier`, then `resolveBranch` fails closed (`none`) and NEVER falls
+back to lower-priority tiers! -/
+theorem resolveBranch_respects_recall_barrier
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest) (bindings : List RefBinding)
+    (sel : Selector) (name : Name) (tier : Provenance.Tier) (rest : List Provenance.Tier)
+    (hSort : Provenance.sortTiersDesc sel.tiers = tier :: rest)
+    (hNoFallback : tier.allowFallbackOnRecall = false)
+    (hNoHeads : activeHeads ancestorsOf snap.recalls
+      ((bindings.filter fun b =>
+        b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [])
+    (hHadRec : ((bindings.filter fun b =>
+        b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier).any
+        (fun b => match b.op with | .advance _ _ => isRecalled snap.recalls b.variant | .delete _ => false) = true) :
+    resolveBranch env snap ts ancestorsOf bindings sel name = none := by
+  unfold resolveBranch
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · rw [hSort]
+        unfold resolveBranchFromTiers
+        dsimp only
+        rw [hNoHeads, hHadRec, hNoFallback]
+        rfl
 
 /-- Earliest-wins ordering for immutable tag bindings: smaller `attestedAt`,
 breaking ties by lexicographically smaller `variantId.bytes`. -/
@@ -552,6 +718,195 @@ def pickEarliestVariant : List Variant → Option Variant
     match pickEarliestVariant rest with
     | none => some v
     | some best => if tagEarlier v best then some v else some best
+
+private theorem bytes_lt_asymm {a b : Bytes} (ab : a < b) : ¬ (b < a) :=
+  fun ba => List.lt_irrefl a (List.lt_trans ab ba)
+
+private theorem bytes_lt_trichotomy (a b : Bytes) : a < b ∨ a = b ∨ b < a := by
+  induction a generalizing b with
+  | nil =>
+    cases b with
+    | nil => exact .inr (.inl rfl)
+    | cons _ _ => exact .inl (by simp)
+  | cons x xs ih =>
+    cases b with
+    | nil => exact .inr (.inr (by simp))
+    | cons y ys =>
+      rcases Nat.lt_trichotomy x.toNat y.toNat with hLt | hEq | hGt
+      · exact .inl (List.Lex.rel hLt)
+      · have hXY : x = y := UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hEq)
+        subst hXY
+        rcases ih ys with hL | rfl | hR
+        · exact .inl (List.Lex.cons hL)
+        · exact .inr (.inl rfl)
+        · exact .inr (.inr (List.Lex.cons hR))
+      · exact .inr (.inr (List.Lex.rel hGt))
+
+private theorem tagEarlier_asymm {a b : Variant} (h : tagEarlier a b = true) :
+    tagEarlier b a = false := by
+  simp only [tagEarlier, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  simp only [tagEarlier, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not,
+    beq_eq_false_iff_ne]
+  rcases h with hLt | ⟨hEq, hBytes⟩
+  · exact ⟨by omega, .inl (by omega)⟩
+  · refine ⟨by omega, .inr ?_⟩
+    exact bytes_lt_asymm hBytes
+
+private theorem tagEarlier_total {a b : Variant}
+    (hNe : a.attestedAt ≠ b.attestedAt ∨ a.variantId.bytes ≠ b.variantId.bytes) :
+    tagEarlier a b = true ∨ tagEarlier b a = true := by
+  simp only [tagEarlier, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  rcases Nat.lt_trichotomy a.attestedAt b.attestedAt with hLt | hEq | hGt
+  · exact .inl (.inl hLt)
+  · rcases hNe with hTime | hId
+    · exact absurd hEq hTime
+    · rcases bytes_lt_trichotomy a.variantId.bytes b.variantId.bytes with hBLt | hBEq | hBGt
+      · exact .inl (.inr ⟨hEq, hBLt⟩)
+      · exact absurd hBEq hId
+      · exact .inr (.inr ⟨hEq.symm, hBGt⟩)
+  · exact .inr (.inl hGt)
+
+private theorem tagEarlier_trans {a b c : Variant}
+    (hab : tagEarlier a b = true) (hbc : tagEarlier b c = true) :
+    tagEarlier a c = true := by
+  simp only [tagEarlier, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hab hbc ⊢
+  rcases hab with h1 | ⟨e1, b1⟩ <;> rcases hbc with h2 | ⟨e2, b2⟩
+  · exact .inl (Nat.lt_trans h1 h2)
+  · exact .inl (e2 ▸ h1)
+  · exact .inl (e1 ▸ h2)
+  · exact .inr ⟨e1.trans e2, List.lt_trans b1 b2⟩
+
+private theorem pickEarliestVariant_eq_none_iff (vs : List Variant) :
+    pickEarliestVariant vs = none ↔ vs = [] := by
+  cases vs with
+  | nil => simp [pickEarliestVariant]
+  | cons a as =>
+    simp only [pickEarliestVariant, reduceCtorEq, iff_false]
+    cases pickEarliestVariant as with
+    | none => intro h; cases h
+    | some b => by_cases h : tagEarlier a b <;> simp [h]
+
+theorem pickEarliestVariant_mem {vs : List Variant} {w : Variant}
+    (h : pickEarliestVariant vs = some w) : w ∈ vs := by
+  induction vs generalizing w with
+  | nil => cases h
+  | cons v rest ih =>
+    unfold pickEarliestVariant at h
+    cases hRest : pickEarliestVariant rest with
+    | none => rw [hRest] at h; cases h; exact List.mem_cons_self
+    | some b =>
+      rw [hRest] at h
+      cases hE : tagEarlier v b with
+      | true =>
+        simp only [hE, ↓reduceIte, Option.some.injEq] at h
+        subst h; exact List.mem_cons_self
+      | false =>
+        simp only [hE, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+        subst h; exact List.mem_cons_of_mem _ (ih hRest)
+
+private theorem pickEarliestVariant_min {vs : List Variant} {w x : Variant}
+    (h : pickEarliestVariant vs = some w) (hx : x ∈ vs)
+    (hNe : x.attestedAt ≠ w.attestedAt ∨ x.variantId.bytes ≠ w.variantId.bytes) :
+    tagEarlier w x = true := by
+  induction vs generalizing w with
+  | nil => cases hx
+  | cons v rest ih =>
+    unfold pickEarliestVariant at h
+    cases hRest : pickEarliestVariant rest with
+    | none =>
+      rw [hRest] at h; cases h
+      have hNil := (pickEarliestVariant_eq_none_iff rest).mp hRest
+      subst hNil
+      cases List.mem_singleton.mp hx
+      rcases hNe with hT | hI <;> exact absurd rfl (by assumption)
+    | some b =>
+      rw [hRest] at h
+      cases hE : tagEarlier v b with
+      | true =>
+        simp only [hE, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        rcases List.mem_cons.mp hx with rfl | hxRest
+        · rcases hNe with hT | hI <;> exact absurd rfl (by assumption)
+        · by_cases hEqB : x.attestedAt = b.attestedAt ∧ x.variantId.bytes = b.variantId.bytes
+          · simp only [tagEarlier, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hE ⊢
+            rcases hE with hLt | ⟨hT, hB⟩
+            · exact .inl (hEqB.1 ▸ hLt)
+            · exact .inr ⟨hT.trans hEqB.1.symm, hEqB.2 ▸ hB⟩
+          · have hNeB : x.attestedAt ≠ b.attestedAt ∨ x.variantId.bytes ≠ b.variantId.bytes := by
+              by_cases hT : x.attestedAt = b.attestedAt
+              · exact .inr fun hI => hEqB ⟨hT, hI⟩
+              · exact .inl hT
+            exact tagEarlier_trans hE (ih hRest hxRest hNeB)
+      | false =>
+        simp only [hE, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        rcases List.mem_cons.mp hx with rfl | hxRest
+        · rcases tagEarlier_total hNe with hVB | hBV
+          · rw [hE] at hVB; cases hVB
+          · exact hBV
+        · exact ih hRest hxRest hNe
+
+/-- **Order Independence of Earliest-Tag Selection (`pickEarliestVariant_order_independent`):**
+Any two lists `xs ys : List Variant` containing the exact same set of variants
+(with distinct `(attestedAt, variantId.bytes)` keys for distinct variants) yield
+the EXACT same `pickEarliestVariant` result regardless of arrival/compaction order! -/
+theorem pickEarliestVariant_order_independent {xs ys : List Variant}
+    (hSame : ∀ v, v ∈ xs ↔ v ∈ ys)
+    (hKeyInj : ∀ a ∈ xs, ∀ b ∈ xs,
+      a.attestedAt = b.attestedAt → a.variantId.bytes = b.variantId.bytes → a = b) :
+    pickEarliestVariant xs = pickEarliestVariant ys := by
+  cases hx : pickEarliestVariant xs with
+  | none =>
+    have hXNil := (pickEarliestVariant_eq_none_iff xs).mp hx
+    have hYNil : ys = [] := by
+      cases ys with
+      | nil => rfl
+      | cons y _ =>
+        have hIn := (hSame y).mpr List.mem_cons_self
+        rw [hXNil] at hIn; cases hIn
+    rw [hYNil]; rfl
+  | some wx =>
+    cases hy : pickEarliestVariant ys with
+    | none =>
+      have hYNil := (pickEarliestVariant_eq_none_iff ys).mp hy
+      have hIn := (hSame wx).mp (pickEarliestVariant_mem hx)
+      rw [hYNil] at hIn; cases hIn
+    | some wy =>
+      congr 1
+      have hWxInX : wx ∈ xs := pickEarliestVariant_mem hx
+      have hWyInY : wy ∈ ys := pickEarliestVariant_mem hy
+      have hWxInY : wx ∈ ys := (hSame wx).mp hWxInX
+      have hWyInX : wy ∈ xs := (hSame wy).mpr hWyInY
+      by_cases hKeyEq : wx.attestedAt = wy.attestedAt ∧ wx.variantId.bytes = wy.variantId.bytes
+      · exact hKeyInj wx hWxInX wy hWyInX hKeyEq.1 hKeyEq.2
+      · have hNe : wy.attestedAt ≠ wx.attestedAt ∨ wy.variantId.bytes ≠ wx.variantId.bytes := by
+          by_cases hT : wy.attestedAt = wx.attestedAt
+          · exact .inr fun hI => hKeyEq ⟨hT.symm, hI.symm⟩
+          · exact .inl hT
+        have h1 : tagEarlier wx wy = true := pickEarliestVariant_min hx hWyInX hNe
+        have hNe' : wx.attestedAt ≠ wy.attestedAt ∨ wx.variantId.bytes ≠ wy.variantId.bytes :=
+          hNe.elim (fun h => .inl h.symm) (fun h => .inr h.symm)
+        have h2 : tagEarlier wy wx = true := pickEarliestVariant_min hy hWxInY hNe'
+        rw [tagEarlier_asymm h1] at h2
+        cases h2
+
+/-- **Backdated Tag Cannot Hijack (`backdated_tag_cannot_hijack`):**
+Because `Wal.effectiveAttestedAt` clamps every entry symmetrically into
+`[serverCreatedAt - Wal.maxAttestSkew, serverCreatedAt]`, any established tag
+written at `t₁` strictly beats an adversarial tag written later at
+`t₂ > t₁ + Wal.maxAttestSkew` — even if the attacker sets `e₂.attestedAt = 0`! -/
+theorem backdated_tag_cannot_hijack (e₁ e₂ : Wal.WalEntry) {t₁ t₂ : Nat}
+    (hLater : t₁ + Wal.maxAttestSkew < t₂)
+    (v₁ v₂ : Variant)
+    (hV1 : v₁.attestedAt = Wal.effectiveAttestedAt e₁ t₁)
+    (hV2 : v₂.attestedAt = Wal.effectiveAttestedAt e₂ t₂) :
+    tagEarlier v₁ v₂ = true ∧ tagEarlier v₂ v₁ = false := by
+  have h1 := Wal.effectiveAttestedAt_le_serverCreatedAt e₁ t₁
+  have h2 := Wal.effectiveAttestedAt_lower_bound e₂ t₂
+  have hLt : v₁.attestedAt < v₂.attestedAt := by omega
+  have hEar : tagEarlier v₁ v₂ = true := by
+    simp [tagEarlier, hLt]
+  exact ⟨hEar, tagEarlier_asymm hEar⟩
 
 private def resolveTagFromTiers (requiredLocal : List Provenance.ScopedLabel) (recalls : RecallSet)
     (candidates : List Variant) : List Provenance.Tier → Option Variant
@@ -571,11 +926,11 @@ private def resolveTagFromTiers (requiredLocal : List Provenance.ScopedLabel) (r
         else none
 
 /-- Authoritative first-wins tag resolution (`name.space = .tags`) over
-`ns = "refs"`: checks freshness, filters to non-recalled `.advance` variants
-for `name`, and selects the earliest attested variant in the highest matching
-selector tier (so later writes never overwrite an established tag). -/
+`ns = "refs"`: uses ONLY authenticated `snap.recalls`, checks freshness,
+filters to non-recalled `.advance` variants for `name`, and selects the
+earliest attested variant in the highest matching selector tier. -/
 def resolveTag (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
-    (recalls : RecallSet) (bindings : List RefBinding) (sel : Selector) (name : Name) :
+    (bindings : List RefBinding) (sel : Selector) (name : Name) :
     Option Variant :=
   if name.space != .tags || !name.valid then none
   else if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
@@ -588,6 +943,6 @@ def resolveTag (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
         | .advance _ _ => some b.variant
         | .delete _ => none
       else none
-    resolveTagFromTiers sel.requiredLocal recalls candidates (Provenance.sortTiersDesc sel.tiers)
+    resolveTagFromTiers sel.requiredLocal snap.recalls candidates (Provenance.sortTiersDesc sel.tiers)
 
 end Terrane.Refs

@@ -247,6 +247,11 @@ def refs (j : Json) : Except String Json := do
       | .ok v => parseDigest v
       | .error _ => pure ⟨List.replicate 32 0⟩
     let contentId := (refOpTarget op).getD ⟨List.replicate 32 0⟩
+    let labelsJson := (item.getObjValAs? (List Json) "labels").toOption.getD []
+    let labels ← labelsJson.mapM fun lj => do
+      let k ← lj.getObjValAs? String "key"
+      let v ← lj.getObjValAs? String "value"
+      pure (⟨.origin, bytes k, bytes v⟩ : Provenance.ScopedLabel)
     let variant : Provenance.Variant := {
       ns := Refs.refsNamespace
       key := dummyName.render
@@ -257,10 +262,24 @@ def refs (j : Json) : Except String Json := do
       attestedAt := attestedAt
       writerTokenId := ⟨List.replicate 32 0⟩
       rawSignature := []
-      labels := []
+      labels := labels
     }
     pure (⟨dummyName, op, variant⟩ : Refs.RefBinding)
-  let heads := Refs.activeHeads ancestorsOf recalls bindings
+  let tierBindings ← match j.getObjVal? "requiredOrigin" with
+    | .ok reqJ => do
+      let rk ← reqJ.getObjValAs? String "key"
+      let rv ← reqJ.getObjValAs? String "value"
+      let reqLab : Provenance.ScopedLabel := ⟨.origin, bytes rk, bytes rv⟩
+      let tier : Provenance.Tier := {
+        name := bytes "trusted"
+        priority := 10
+        requiredLabels := [reqLab]
+        allowFallbackOnMiss := false
+        allowFallbackOnRecall := false
+      }
+      pure (bindings.filter fun b => b.variant.satisfiesTier [] tier)
+    | .error _ => pure bindings
+  let heads := Refs.activeHeads ancestorsOf recalls tierBindings
   let headDigests := heads.filterMap fun b => refOpTarget b.op
   match parsedName with
   | none =>
@@ -278,10 +297,10 @@ def refs (j : Json) : Except String Json := do
     let (resolved, ambiguous) :=
       match name.space with
       | .tags =>
-        -- Tag resolves to earliest attested non-recalled advance
-        let nonRec := bindings.filter fun b =>
+        -- Tag resolves to earliest attested non-recalled advance (first-wins immutability)
+        let nonRec := tierBindings.filter fun b =>
           !Provenance.isRecalled recalls b.variant && (refOpTarget b.op).isSome
-        let picked := Provenance.pickBestVariant (nonRec.map (·.variant))
+        let picked := Refs.pickEarliestVariant (nonRec.map (·.variant))
         (picked.map (·.contentId), false)
       | .heads | .jobs =>
         if headDigests.length == 1 then (headDigests.head?, false)

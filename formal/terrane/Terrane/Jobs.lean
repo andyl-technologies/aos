@@ -3,7 +3,7 @@ import Terrane.Ident
 import Terrane.Relation
 import Terrane.Format.Layout
 import Terrane.Format.Keys
-import Terrane.Provenance.Recall
+import Terrane.Provenance.Router
 
 /-!
 # Tree jobs
@@ -709,49 +709,184 @@ private theorem pickMaxCursor_ge {rs : List CursorRecord} {best r : CursorRecord
         · omega
         · exact ih hRest hInRest
 
+/-- Whether a variant is admitted by at least one tier of `sel` (satisfying both
+the tier's `requiredLabels` and `sel.requiredLocal`). -/
+def variantAdmittedBySelector (sel : Provenance.Selector) (v : Provenance.Variant) : Bool :=
+  sel.tiers.any fun t => Provenance.Variant.satisfiesTier sel.requiredLocal t v
+
 /-- Resolves a shard's durable cursor from admitted, non-recalled `ns = "jobs"`
-variants by taking the maximum monotonic cursor record matching `(job, shard)`.
-Because `max` is associative, commutative, and idempotent, workers advance
-cursors by WAL appends without cross-worker shard CAS contention. -/
-def resolveShardCursor (recalls : Provenance.RecallSet) (variants : List Provenance.Variant)
-    (job : Bytes) (shard : Nat) : Option CursorRecord :=
+variants matching `(job, shard, expectedBaseCommit, expectedTotalShards)` with
+`r.cursor ≤ maxCursor`, taking the maximum monotonic cursor record.
+
+Filtering by `sel`, `expectedBaseCommit`, `expectedTotalShards`, and `maxCursor`
+closes cursor-hijacking attacks from untrusted writers, stale runs on earlier
+commits/shardings, and out-of-bounds synthetic cursors. -/
+def resolveShardCursor (recalls : Provenance.RecallSet) (sel : Provenance.Selector)
+    (variants : List Provenance.Variant)
+    (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
+    (expectedTotalShards maxCursor : Nat) : Option CursorRecord :=
   let records := variants.filterMap fun v =>
-    if v.ns == jobsNamespace && v.key == jobKey job shard && !Provenance.isRecalled recalls v then
+    if v.ns == jobsNamespace && v.key == jobKey job shard &&
+       !Provenance.isRecalled recalls v && variantAdmittedBySelector sel v then
       match decodeCursor v.metadata with
-      | some r => if r.job == job && r.shard == shard then some r else none
+      | some r =>
+        if r.job == job && r.shard == shard &&
+           r.baseCommit == expectedBaseCommit &&
+           r.totalShards == expectedTotalShards &&
+           decide (r.cursor ≤ maxCursor) then
+          some r
+        else none
       | none => none
     else none
   pickMaxCursor records
 
 /-- **Shard Cursor Monotonicity (`resolveShardCursor_monotone`):**
 Appending new admitted variants can ONLY keep or advance the resolved shard
-cursor — a stale replay or out-of-order L0 WAL segment never moves a shard
-cursor backwards. -/
-theorem resolveShardCursor_monotone (recalls : Provenance.RecallSet)
+cursor (always bounded by `maxCursor`). -/
+theorem resolveShardCursor_monotone (recalls : Provenance.RecallSet) (sel : Provenance.Selector)
     {vs₁ vs₂ : List Provenance.Variant} (hSub : ∀ v ∈ vs₁, v ∈ vs₂)
-    (job : Bytes) (shard : Nat) {r₁ : CursorRecord}
-    (h₁ : resolveShardCursor recalls vs₁ job shard = some r₁) :
-    ∃ r₂, resolveShardCursor recalls vs₂ job shard = some r₂ ∧ r₁.cursor ≤ r₂.cursor := by
+    (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
+    (expectedTotalShards maxCursor : Nat) {r₁ : CursorRecord}
+    (h₁ : resolveShardCursor recalls sel vs₁ job shard expectedBaseCommit
+      expectedTotalShards maxCursor = some r₁) :
+    ∃ r₂, resolveShardCursor recalls sel vs₂ job shard expectedBaseCommit
+        expectedTotalShards maxCursor = some r₂ ∧
+      r₁.cursor ≤ r₂.cursor ∧ r₂.cursor ≤ maxCursor := by
   unfold resolveShardCursor at h₁ ⊢
-  have hR1Mem := pickMaxCursor_mem h₁
+  let f : Provenance.Variant → Option CursorRecord := fun v =>
+    if v.ns == jobsNamespace && v.key == jobKey job shard &&
+       !Provenance.isRecalled recalls v && variantAdmittedBySelector sel v then
+      match decodeCursor v.metadata with
+      | some r =>
+        if r.job == job && r.shard == shard &&
+           r.baseCommit == expectedBaseCommit &&
+           r.totalShards == expectedTotalShards &&
+           decide (r.cursor ≤ maxCursor) then
+          some r
+        else none
+      | none => none
+    else none
+  have hR1Mem : r₁ ∈ vs₁.filterMap f := pickMaxCursor_mem h₁
   obtain ⟨v, hv1, hvEq⟩ := List.mem_filterMap.mp hR1Mem
-  have hR1In2 : r₁ ∈ vs₂.filterMap (fun v =>
-      if v.ns == jobsNamespace && v.key == jobKey job shard && !Provenance.isRecalled recalls v then
-        match decodeCursor v.metadata with
-        | some r => if r.job == job && r.shard == shard then some r else none
-        | none => none
-      else none) :=
-    List.mem_filterMap.mpr ⟨v, hSub v hv1, hvEq⟩
-  cases h2 : pickMaxCursor (vs₂.filterMap fun v =>
-      if v.ns == jobsNamespace && v.key == jobKey job shard && !Provenance.isRecalled recalls v then
-        match decodeCursor v.metadata with
-        | some r => if r.job == job && r.shard == shard then some r else none
-        | none => none
-      else none) with
+  have hR1In2 : r₁ ∈ vs₂.filterMap f := List.mem_filterMap.mpr ⟨v, hSub v hv1, hvEq⟩
+  cases h2 : pickMaxCursor (vs₂.filterMap f) with
   | none =>
     rw [(pickMaxCursor_eq_none_iff _).mp h2] at hR1In2
     cases hR1In2
   | some r₂ =>
-    exact ⟨r₂, rfl, pickMaxCursor_ge h2 hR1In2⟩
+    have hR2Mem : r₂ ∈ vs₂.filterMap f := pickMaxCursor_mem h2
+    obtain ⟨v₂, _, hv2Eq⟩ := List.mem_filterMap.mp hR2Mem
+    have hBound : r₂.cursor ≤ maxCursor := by
+      dsimp only [f] at hv2Eq
+      split at hv2Eq
+      · cases hDec : decodeCursor v₂.metadata with
+        | none => simp [hDec] at hv2Eq
+        | some r =>
+          simp only [hDec] at hv2Eq
+          split at hv2Eq
+          · next hOk =>
+            cases hv2Eq
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+            exact hOk.2
+          · cases hv2Eq
+      · cases hv2Eq
+    exact ⟨r₂, rfl, pickMaxCursor_ge h2 hR1In2, hBound⟩
+
+/-- **Untrusted Writer Cannot Hijack Job Cursor (`untrusted_writer_cannot_hijack_job_cursor`):**
+Appending arbitrary variants `untrusted` that fail `variantAdmittedBySelector sel`
+leaves `resolveShardCursor` bit-for-bit unchanged! -/
+theorem untrusted_writer_cannot_hijack_job_cursor (recalls : Provenance.RecallSet)
+    (sel : Provenance.Selector) (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
+    (expectedTotalShards maxCursor : Nat) {trusted untrusted : List Provenance.Variant}
+    (hUntrusted : ∀ v ∈ untrusted, variantAdmittedBySelector sel v = false) :
+    resolveShardCursor recalls sel (trusted ++ untrusted) job shard expectedBaseCommit
+        expectedTotalShards maxCursor =
+      resolveShardCursor recalls sel trusted job shard expectedBaseCommit
+        expectedTotalShards maxCursor := by
+  unfold resolveShardCursor
+  rw [List.filterMap_append]
+  have hDrop : untrusted.filterMap (fun v =>
+      if v.ns == jobsNamespace && v.key == jobKey job shard &&
+         !Provenance.isRecalled recalls v && variantAdmittedBySelector sel v then
+        match decodeCursor v.metadata with
+        | some r =>
+          if r.job == job && r.shard == shard &&
+             r.baseCommit == expectedBaseCommit &&
+             r.totalShards == expectedTotalShards &&
+             decide (r.cursor ≤ maxCursor) then
+            some r
+          else none
+        | none => none
+      else none) = [] := by
+    induction untrusted with
+    | nil => rfl
+    | cons u rest ih =>
+      have hu := hUntrusted u List.mem_cons_self
+      simp only [List.filterMap_cons, hu, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+      exact ih fun v hv => hUntrusted v (List.mem_cons_of_mem _ hv)
+  rw [hDrop, List.append_nil]
+
+/-- **Stale Run Cannot Hijack Job Cursor (`stale_run_cannot_hijack_job_cursor`):**
+Appending arbitrary cursor variants `stale` whose decoded `baseCommit` or
+`totalShards` differs from `(expectedBaseCommit, expectedTotalShards)` (or whose
+cursor exceeds `maxCursor`) leaves `resolveShardCursor` bit-for-bit unchanged! -/
+theorem stale_run_cannot_hijack_job_cursor (recalls : Provenance.RecallSet)
+    (sel : Provenance.Selector) (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
+    (expectedTotalShards maxCursor : Nat) {current stale : List Provenance.Variant}
+    (hStale : ∀ v ∈ stale, ∀ r, decodeCursor v.metadata = some r →
+      r.baseCommit ≠ expectedBaseCommit ∨ r.totalShards ≠ expectedTotalShards ∨ maxCursor < r.cursor) :
+    resolveShardCursor recalls sel (current ++ stale) job shard expectedBaseCommit
+        expectedTotalShards maxCursor =
+      resolveShardCursor recalls sel current job shard expectedBaseCommit
+        expectedTotalShards maxCursor := by
+  unfold resolveShardCursor
+  rw [List.filterMap_append]
+  have hDrop : stale.filterMap (fun v =>
+      if v.ns == jobsNamespace && v.key == jobKey job shard &&
+         !Provenance.isRecalled recalls v && variantAdmittedBySelector sel v then
+        match decodeCursor v.metadata with
+        | some r =>
+          if r.job == job && r.shard == shard &&
+             r.baseCommit == expectedBaseCommit &&
+             r.totalShards == expectedTotalShards &&
+             decide (r.cursor ≤ maxCursor) then
+            some r
+          else none
+        | none => none
+      else none) = [] := by
+    induction stale with
+    | nil => rfl
+    | cons u rest ih =>
+      have hu := hStale u List.mem_cons_self
+      have hNone : (if u.ns == jobsNamespace && u.key == jobKey job shard &&
+          !Provenance.isRecalled recalls u && variantAdmittedBySelector sel u then
+        match decodeCursor u.metadata with
+        | some r =>
+          if r.job == job && r.shard == shard &&
+             r.baseCommit == expectedBaseCommit &&
+             r.totalShards == expectedTotalShards &&
+             decide (r.cursor ≤ maxCursor) then
+            some r
+          else none
+        | none => none
+      else none) = none := by
+        split
+        · cases hDec : decodeCursor u.metadata with
+          | none => rfl
+          | some r =>
+            have hBad : (r.job == job && r.shard == shard &&
+                r.baseCommit == expectedBaseCommit &&
+                r.totalShards == expectedTotalShards &&
+                decide (r.cursor ≤ maxCursor)) = false := by
+              simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not]
+              rcases hu r hDec with hBase | hShards | hCur
+              · exact .inl (.inl (.inr hBase))
+              · exact .inl (.inr hShards)
+              · exact .inr (by omega)
+            simp [hBad]
+        · rfl
+      simp only [List.filterMap_cons, hNone]
+      exact ih fun v hv => hStale v (List.mem_cons_of_mem _ hv)
+  rw [hDrop, List.append_nil]
 
 end Terrane.Jobs

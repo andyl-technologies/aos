@@ -251,10 +251,25 @@ re-applying the same entry from the same token always produces the exact same
 def computeVariantId (domain : Domain) (writerTokenId : Digest) (e : WalEntry) : Digest :=
   computeVariantIdWith Blake3.hash256 domain writerTokenId e
 
-/-- Effective attestation timestamp bounded by object-store `serverCreatedAt`:
-prevents a writer with a fast clock from setting `attestedAt = 2^64 - 1`. -/
+/-- Effective attestation timestamp symmetrically clamped to
+`[serverCreatedAt - maxAttestSkew, serverCreatedAt]`: prevents a writer with a
+fast clock from setting `attestedAt = 2^64 - 1` AND prevents an adversarial
+writer from backdating `attestedAt = 0` to hijack earliest-wins tags. -/
 def effectiveAttestedAt (e : WalEntry) (serverCreatedAt : Nat) : Nat :=
-  min e.attestedAt serverCreatedAt
+  max (serverCreatedAt - maxAttestSkew) (min e.attestedAt serverCreatedAt)
+
+/-- `effectiveAttestedAt` never exceeds `serverCreatedAt`. -/
+theorem effectiveAttestedAt_le_serverCreatedAt (e : WalEntry) (serverCreatedAt : Nat) :
+    effectiveAttestedAt e serverCreatedAt ≤ serverCreatedAt := by
+  unfold effectiveAttestedAt
+  omega
+
+/-- `effectiveAttestedAt` never drops below `serverCreatedAt - maxAttestSkew`,
+closing unbounded backdating attacks (`attestedAt = 0`). -/
+theorem effectiveAttestedAt_lower_bound (e : WalEntry) (serverCreatedAt : Nat) :
+    serverCreatedAt - maxAttestSkew ≤ effectiveAttestedAt e serverCreatedAt := by
+  unfold effectiveAttestedAt
+  exact Nat.le_max_left _ _
 
 /-! ## RFC 6962 Binary Merkle Tree -/
 
@@ -925,7 +940,9 @@ def validateSegment (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Schem
     (seg.header.segmentMerkleRoot.bytes.length == 32) &&
     (seg.header.signer.length == 32) &&
     (seg.header.signature.length == 64) &&
-    (seg.entries.all fun e => decide (e.attestedAt ≤ ps.serverCreatedAt + maxAttestSkew)) &&
+    (seg.entries.all fun e =>
+      decide (e.attestedAt ≤ ps.serverCreatedAt + maxAttestSkew) &&
+      decide (ps.serverCreatedAt ≤ e.attestedAt + maxAttestSkew)) &&
     sigScheme.verify seg.header.signer (segmentPreimage seg.header) seg.header.signature &&
     seg.header.token.authorizesWriter authScheme issuers ps.serverCreatedAt
       ⟨seg.header.signer, domain, seg.header.writerId, seg.header.token.root.expiry⟩ &&

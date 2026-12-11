@@ -2440,7 +2440,7 @@ private def runCatalog (j : Json) : Except String Json := do
       ⟨[.literal (ascii "wal"), .literal writer], false⟩ [(ascii "builder", ascii "hydra")]
     let appEntry : Wal.WalEntry := {
       ns := Nix.Catalog.nixNamespace, key := spApp.hash,
-      contentId := appDig, metadata := appMeta, attestedAt := 300
+      contentId := appDig, metadata := appMeta, attestedAt := now - 50
     }
     let seg := mkSignedWalSegment .public writer 1 Wal.genesisHash wTok "wnix-secret" [appEntry]
     let pulled : List (Bytes × List Wal.ListedWalObject) := [(writer, [⟨1, some ⟨seg, 1, now⟩⟩])]
@@ -2540,7 +2540,7 @@ private def runCatalog (j : Json) : Except String Json := do
       ⟨[.literal (ascii "wal"), .literal writer], false⟩ [(ascii "builder", ascii "ci")]
     let walEntry : Wal.WalEntry := {
       ns := Cache.Reapi.reapiAcNamespace, key := Cache.Reapi.actionKey action,
-      contentId := resCidWal, metadata := resBytesWal, attestedAt := 250
+      contentId := resCidWal, metadata := resBytesWal, attestedAt := now - 50
     }
     let seg := mkSignedWalSegment .public writer 1 Wal.genesisHash wTok "wreapi-secret" [walEntry]
     let pulled : List (Bytes × List Wal.ListedWalObject) := [(writer, [⟨1, some ⟨seg, 1, now⟩⟩])]

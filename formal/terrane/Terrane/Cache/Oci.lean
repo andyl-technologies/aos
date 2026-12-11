@@ -2355,9 +2355,14 @@ def parseOciVariant (v : Variant) : Option OciVariantKind :=
   | none => none
 
 /-- Dependency protection predicate for OCI compaction retention over `ns = "oci"`:
-* **Fail-closed on corrupt metadata:** if ANY surviving `ns = "oci"` variant in
-  `live` fails `parseOciVariant` (corrupt key or unparseable metadata), EVERY
-  `ns = "oci"` variant is protected (`true`).
+* **Corrupt variants NEVER protect themselves:** if `parseOciVariant v = none`,
+  `ociProtectedByLive` returns `false`, so unparseable garbage entries can
+  always be evicted by TTL/quota once expired.
+* **Trusted-tier fail-closed on corrupt metadata:** if ANY surviving `ns = "oci"`
+  variant `u ∈ live` from a trusted/admitted tier (`isTrustedVariant u = true`)
+  fails `parseOciVariant`, EVERY parseable `ns = "oci"` variant is protected
+  (`true`). Untrusted corrupt entries (`isTrustedVariant u = false`) NEVER
+  freeze OCI GC!
 * **Delete tombstones are evictable:** `.blobTombstone`, `.manifestTombstone`,
   and `.referrer ... .tombstone` are never protected (`false`).
 * **Live tags → manifests:** a live (non-tombstoned) tag `t/<repo>:<name>`
@@ -2369,54 +2374,59 @@ def parseOciVariant (v : Variant) : Option OciVariantKind :=
   every referrer index entry `r/<repo>:<subj>:<ref>`.
 * **Live manifests → blobs:** a live manifest `m/<repo>:<d>` with
   `hash ∈ mmeta.blobRefs` protects `b/<hash>`. -/
-def ociProtectedByLive (live : List Variant) (v : Variant) : Bool :=
+def ociProtectedByLive (isTrustedVariant : Variant → Bool := fun _ => true)
+    (live : List Variant) (v : Variant) : Bool :=
   if v.ns != ociNamespace then false
   else
-    let anyCorrupt := live.any fun u =>
-      u.ns == ociNamespace && (parseOciVariant u).isNone
-    if anyCorrupt then true
-    else
-      match parseOciVariant v with
-      | none => true
-      | some (.tag _ _ _) => false
-      | some (.blobTombstone _) => false
-      | some (.manifestTombstone _ _) => false
-      | some (.manifest repo digest mmeta) =>
-        live.any fun u =>
-          u.ns == ociNamespace &&
-            match parseOciVariant u with
-            | some (.tag r _ (.live target)) => r == repo && target == digest
-            | some (.manifest r d pMeta) =>
-              r == repo &&
-                (pMeta.manifestRefs.contains digest || (mmeta.subject == some d))
-            | _ => false
-      | some (.referrer _ _ _ .tombstone) => false
-      | some (.referrer repo subj ref (.live _ _)) =>
-        live.any fun u =>
-          u.ns == ociNamespace &&
-            match parseOciVariant u with
-            | some (.manifest r d mMeta) =>
-              r == repo && (d == subj || (d == ref && mMeta.subject == some subj))
-            | _ => false
-      | some (.blob hash _) =>
-        live.any fun u =>
-          u.ns == ociNamespace &&
-            match parseOciVariant u with
-            | some (.manifest _ _ mMeta) => mMeta.blobRefs.contains hash
-            | _ => false
+    match parseOciVariant v with
+    | none => false
+    | some kind =>
+      let anyTrustedCorrupt := live.any fun u =>
+        u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone
+      if anyTrustedCorrupt then true
+      else
+        match kind with
+        | .tag _ _ _ => false
+        | .blobTombstone _ => false
+        | .manifestTombstone _ _ => false
+        | .manifest repo digest mmeta =>
+          live.any fun u =>
+            u.ns == ociNamespace &&
+              match parseOciVariant u with
+              | some (.tag r _ (.live target)) => r == repo && target == digest
+              | some (.manifest r d pMeta) =>
+                r == repo &&
+                  (pMeta.manifestRefs.contains digest || (mmeta.subject == some d))
+              | _ => false
+        | .referrer _ _ _ .tombstone => false
+        | .referrer repo subj ref (.live _ _) =>
+          live.any fun u =>
+            u.ns == ociNamespace &&
+              match parseOciVariant u with
+              | some (.manifest r d mMeta) =>
+                r == repo && (d == subj || (d == ref && mMeta.subject == some subj))
+              | _ => false
+        | .blob hash _ =>
+          live.any fun u =>
+            u.ns == ociNamespace &&
+              match parseOciVariant u with
+              | some (.manifest _ _ mMeta) => mMeta.blobRefs.contains hash
+              | _ => false
 
 /-- Unified compaction-driven retention policy for OCI under `ns = "oci"`. -/
 def ociRetentionPolicy (ociRet : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) : Multimap.Retention.RetentionPolicy where
+    (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool := fun _ => true) : Multimap.Retention.RetentionPolicy where
   byNs := fun ns => if ns == ociNamespace then ociRet else {}
   sizeOf := sizeOf
-  protectedByLive := ociProtectedByLive
+  protectedByLive := ociProtectedByLive isTrustedVariant
   nsRank := fun ns => if ns == ociNamespace then 0 else 1
 
 /-- `ociRetentionPolicy`'s protection predicate is monotone in the live set. -/
 theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) :
-    Multimap.Retention.ProtectedMonotone (ociRetentionPolicy ociRet sizeOf) := by
+    (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool := fun _ => true) :
+    Multimap.Retention.ProtectedMonotone (ociRetentionPolicy ociRet sizeOf isTrustedVariant) := by
   intro l1 l2 hSub v hProt
   unfold ociRetentionPolicy ociProtectedByLive at hProt ⊢
   dsimp only at hProt ⊢
@@ -2424,20 +2434,20 @@ theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
   · cases hProt
   · rename_i hNs
     simp only [hNs]
-    by_cases hC2 : (l2.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = true
-    · simp [hC2]
-    · have hC1 : (l1.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = false := by
-        cases h : l1.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone with
-        | false => rfl
-        | true =>
-          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp h
-          exact absurd (List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩) hC2
-      simp only [hC1, Bool.false_eq_true, ↓reduceIte] at hProt
-      simp only [hC2]
-      cases hPv : parseOciVariant v with
-      | none => rfl
-      | some kind =>
-        rw [hPv] at hProt
+    cases hPv : parseOciVariant v with
+    | none => rw [hPv] at hProt; cases hProt
+    | some kind =>
+      rw [hPv] at hProt
+      by_cases hC2 : (l2.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = true
+      · simp [hC2]
+      · have hC1 : (l1.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
+          cases h : l1.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone with
+          | false => rfl
+          | true =>
+            obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp h
+            exact absurd (List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩) hC2
+        simp only [hC1, Bool.false_eq_true, ↓reduceIte] at hProt
+        simp only [hC2]
         cases kind with
         | tag _ _ _ => cases hProt
         | blobTombstone _ => cases hProt
@@ -2455,7 +2465,8 @@ theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
           obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
           exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
 
-private theorem ociProtected_of_closure {live : List Variant} {parent child : Variant}
+private theorem ociProtected_of_closure {isTrustedVariant : Variant → Bool}
+    {live : List Variant} {parent child : Variant}
     (hParentIn : parent ∈ live) (hParentNs : parent.ns = ociNamespace)
     (hChildNs : child.ns = ociNamespace)
     (hEdge :
@@ -2470,22 +2481,26 @@ private theorem ociProtected_of_closure {live : List Variant} {parent child : Va
         parseOciVariant parent = some (.manifest repo manDigest manMeta) ∧
         hash ∈ manMeta.blobRefs ∧
         parseOciVariant child = some (.blob hash sz))) :
-    ociProtectedByLive live child = true := by
+    ociProtectedByLive isTrustedVariant live child = true := by
   unfold ociProtectedByLive
   simp only [hChildNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  split
-  · rfl
-  · rcases hEdge with ⟨repo, name, digest, mmeta, hP, hC⟩ |
+  rcases hEdge with ⟨repo, name, digest, mmeta, hP, hC⟩ |
       ⟨repo, idxD, idxM, cD, cM, hP, hIn, hC⟩ |
       ⟨repo, mD, mM, h, sz, hP, hIn, hC⟩
-    · rw [hC]
-      refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
+  · rw [hC]; dsimp only
+    split
+    · rfl
+    · refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
       simp [hParentNs, hP]
-    · rw [hC]
-      refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
+  · rw [hC]; dsimp only
+    split
+    · rfl
+    · refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
       simp [hParentNs, hP, hIn]
-    · rw [hC]
-      refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
+  · rw [hC]; dsimp only
+    split
+    · rfl
+    · refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
       simp [hParentNs, hP, hIn]
 
 /-- **OCI Compaction Retention Preserves Full Closure (`ociRetention_preserves_closures`):**
@@ -2497,8 +2512,9 @@ For ANY non-recalled OCI variant `child ∈ variants`, if a surviving `parent` i
 3. live manifest → referenced blob (`hash ∈ manMeta.blobRefs`),
 then `child` MUST survive! -/
 theorem ociRetention_preserves_closures (ociRet : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) (recalls : RecallSet)
-    (touches : List Multimap.Retention.AccessTouch) (now : Nat) (variants : List Variant)
+    (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool := fun _ => true)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant)
     {parent child : Variant}
     (hChildMem : child ∈ variants) (hNotRec : isRecalled recalls child = false)
     (hParentNs : parent.ns = ociNamespace) (hChildNs : child.ns = ociNamespace)
@@ -2514,20 +2530,24 @@ theorem ociRetention_preserves_closures (ociRet : Multimap.Retention.NsRetention
         parseOciVariant parent = some (.manifest repo manDigest manMeta) ∧
         hash ∈ manMeta.blobRefs ∧
         parseOciVariant child = some (.blob hash sz))) :
-    (parent ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+    (parent ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
-      child ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+      child ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) ∧
-    (parent ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+    (parent ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
-      child ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+      child ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) := by
   refine ⟨fun hP => ?_, fun hP => ?_⟩
   · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf) hChildMem hNotRec
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hChildMem hNotRec
       (ociProtected_of_closure hP hParentNs hChildNs hEdge)
   · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf) hChildMem hNotRec
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hChildMem hNotRec
       (ociProtected_of_closure hP hParentNs hChildNs hEdge)
 
 /-- **OCI Compaction Retention Preserves `subject` Referrers (`ociRetention_preserves_subject_referrers`):**
@@ -2536,8 +2556,9 @@ non-recalled referrer manifest `refVar` (whose `mmeta.subject = some subjDigest`
 AND every non-recalled `r/<repo>:<subjDigest>:<refDigest>` index record in
 `variants` MUST survive (for both single-pass and fixed-point compaction)! -/
 theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) (recalls : RecallSet)
-    (touches : List Multimap.Retention.AccessTouch) (now : Nat) (variants : List Variant)
+    (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool := fun _ => true)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant)
     {subjVar refVar : Variant} {repo subjDigest : Bytes} {subjMeta : ManifestMeta}
     (hRefMem : refVar ∈ variants) (hNotRec : isRecalled recalls refVar = false)
     (hSubjNs : subjVar.ns = ociNamespace) (hRefNs : refVar.ns = ociNamespace)
@@ -2548,77 +2569,192 @@ theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.Ns
         refMeta.subject = some subjDigest) ∨
       (∃ refDigest sz mt,
         parseOciVariant refVar = some (.referrer repo subjDigest refDigest (.live sz mt)))) :
-    (subjVar ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+    (subjVar ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
-      refVar ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+      refVar ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) ∧
-    (subjVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+    (subjVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
-      refVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+      refVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) := by
-  have mkProt : ∀ {live : List Variant}, subjVar ∈ live → ociProtectedByLive live refVar = true := by
+  have mkProt : ∀ {live : List Variant}, subjVar ∈ live →
+      ociProtectedByLive isTrustedVariant live refVar = true := by
     intro live hSubjIn
     unfold ociProtectedByLive
     simp only [hRefNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    split
-    · rfl
-    · rcases hRefKind with ⟨refD, refM, hP, hS⟩ | ⟨refD, sz, mt, hP⟩
-      · rw [hP]
-        refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
+    rcases hRefKind with ⟨refD, refM, hP, hS⟩ | ⟨refD, sz, mt, hP⟩
+    · rw [hP]; dsimp only
+      split
+      · rfl
+      · refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
         simp [hSubjNs, hSubjParse, hS]
-      · rw [hP]
-        refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
+    · rw [hP]; dsimp only
+      split
+      · rfl
+      · refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
         simp [hSubjNs, hSubjParse]
   refine ⟨fun hS => ?_, fun hS => ?_⟩
   · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf) hRefMem hNotRec (mkProt hS)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hRefMem hNotRec (mkProt hS)
   · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf) hRefMem hNotRec (mkProt hS)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hRefMem hNotRec (mkProt hS)
 
-/-- **OCI Compaction Retention Fails Closed on Corrupt Metadata (`ociRetention_corrupt_fail_closed`):**
-If ANY surviving `ns = "oci"` variant fails `parseOciVariant` (corrupt key or
-unparseable CBOR/tag metadata), then EVERY non-recalled `ns = "oci"` variant in
-`variants` survives (zero risk of deleting live closures due to corrupt metadata)! -/
+/-- **OCI Compaction Retention Fails Closed on Trusted Corrupt Metadata
+(`ociRetention_corrupt_fail_closed`):**
+If ANY surviving trusted `ns = "oci"` variant (`isTrustedVariant corrupt = true`)
+fails `parseOciVariant`, then EVERY non-recalled parseable `ns = "oci"` variant
+`v ∈ variants` (`(parseOciVariant v).isSome = true`) survives (zero risk of
+deleting live closures due to trusted corrupt metadata, while never letting
+unparseable garbage pin itself)! -/
 theorem ociRetention_corrupt_fail_closed (ociRet : Multimap.Retention.NsRetention)
-    (sizeOf : Variant → Nat) (recalls : RecallSet)
-    (touches : List Multimap.Retention.AccessTouch) (now : Nat) (variants : List Variant)
+    (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool := fun _ => true)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant)
     {corrupt v : Variant}
     (hvMem : v ∈ variants) (hvNotRec : isRecalled recalls v = false)
-    (hCorruptNs : corrupt.ns = ociNamespace) (hvNs : v.ns = ociNamespace)
+    (hCorruptNs : corrupt.ns = ociNamespace) (hCorruptTrusted : isTrustedVariant corrupt = true)
+    (hvNs : v.ns = ociNamespace) (hvValid : (parseOciVariant v).isSome = true)
     (hCorrupt : parseOciVariant corrupt = none) :
-    (corrupt ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+    (corrupt ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
-      v ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+      v ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) ∧
-    (corrupt ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+    (corrupt ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
-      v ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+      v ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) := by
-  have mkProt : ∀ {live : List Variant}, corrupt ∈ live → ociProtectedByLive live v = true := by
+  have mkProt : ∀ {live : List Variant}, corrupt ∈ live →
+      ociProtectedByLive isTrustedVariant live v = true := by
     intro live hIn
     unfold ociProtectedByLive
     simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    have hAny : (live.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = true :=
-      List.any_eq_true.mpr ⟨corrupt, hIn, by simp [hCorruptNs, hCorrupt]⟩
-    simp [hAny]
+    cases hPv : parseOciVariant v with
+    | none => rw [hPv] at hvValid; cases hvValid
+    | some kind =>
+      have hAny : (live.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = true :=
+        List.any_eq_true.mpr ⟨corrupt, hIn, by simp [hCorruptNs, hCorruptTrusted, hCorrupt]⟩
+      simp [hAny]
   refine ⟨fun hC => ?_, fun hC => ?_⟩
   · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf) hvMem hvNotRec (mkProt hC)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hvMem hvNotRec (mkProt hC)
   · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf) hvMem hvNotRec (mkProt hC)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hvMem hvNotRec (mkProt hC)
+
+/-- **Untrusted Corrupt Entries Cannot Freeze OCI GC
+(`untrusted_corrupt_entry_cannot_freeze_oci_gc`):**
+1. An unparseable variant `corrupt` (`parseOciVariant corrupt = none`) NEVER
+   protects itself (`ociProtectedByLive isTrustedVariant live corrupt = false`).
+2. An untrusted corrupt entry (`isTrustedVariant corrupt = false`,
+   `parseOciVariant corrupt = none`) has ZERO effect on `ociProtectedByLive`
+   for any variant `v` (`ociProtectedByLive isTrustedVariant (corrupt :: live) v =
+   ociProtectedByLive isTrustedVariant live v`).
+3. Once its idle TTL expires (`effectiveLastUsed + ttl ≤ now`), `corrupt` itself
+   is evicted by BOTH `planCompactionRetention` and `planCompactionRetentionFixpoint`
+   (it cannot self-pin or freeze OCI GC!). -/
+theorem untrusted_corrupt_entry_cannot_freeze_oci_gc
+    (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant) {corrupt : Variant}
+    (hCorruptNs : corrupt.ns = ociNamespace)
+    (hUntrusted : isTrustedVariant corrupt = false)
+    (hCorrupt : parseOciVariant corrupt = none) :
+    (∀ live, ociProtectedByLive isTrustedVariant live corrupt = false) ∧
+    (∀ live v, ociProtectedByLive isTrustedVariant (corrupt :: live) v =
+      ociProtectedByLive isTrustedVariant live v) ∧
+    (∀ ttl, ociRet.ttl = some ttl →
+      Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) corrupt + ttl ≤ now →
+      corrupt ∉ (Multimap.Retention.planCompactionRetention
+          (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+          recalls touches now variants).survivingVariants ∧
+      corrupt ∉ (Multimap.Retention.planCompactionRetentionFixpoint
+          (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+          recalls touches now variants).survivingVariants) := by
+  have hSelfFalse : ∀ live, ociProtectedByLive isTrustedVariant live corrupt = false := fun live => by
+    unfold ociProtectedByLive
+    simp [hCorruptNs, hCorrupt]
+  have hInert : ∀ live v, ociProtectedByLive isTrustedVariant (corrupt :: live) v =
+      ociProtectedByLive isTrustedVariant live v := by
+    intro live v
+    unfold ociProtectedByLive
+    by_cases hVNs : v.ns = ociNamespace
+    · simp only [hVNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      cases parseOciVariant v with
+      | none => rfl
+      | some kind =>
+        simp only [List.any_cons, hUntrusted, Bool.and_false, Bool.false_and, Bool.false_or]
+        split
+        · rfl
+        · cases kind with
+          | tag _ _ _ => rfl
+          | blobTombstone _ => rfl
+          | manifestTombstone _ _ => rfl
+          | manifest _ _ _ => simp [hCorrupt]
+          | referrer _ _ _ rv => cases rv <;> simp [hCorrupt]
+          | blob _ _ => simp [hCorrupt]
+    · simp [hVNs]
+  refine ⟨hSelfFalse, hInert, ?_⟩
+  intro ttl hTtl hExp
+  have hSingle : corrupt ∉ (Multimap.Retention.planCompactionRetention
+      (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+      recalls touches now variants).survivingVariants := by
+    intro hcSurv
+    unfold Multimap.Retention.planCompactionRetention at hcSurv
+    dsimp only at hcSurv
+    let pol := ociRetentionPolicy ociRet sizeOf isTrustedVariant
+    let tMap := Multimap.Retention.mergeTouches touches
+    let notRec := variants.filter fun u => !isRecalled recalls u
+    let orderedNss := Multimap.Retention.sortNsByRank pol (Multimap.Retention.distinctNamespaces notRec)
+    have hcNotRec : corrupt ∈ notRec :=
+      Multimap.Retention.sweepNamespaces_subset pol tMap now orderedNss hcSurv
+    have hNsIn : ociNamespace ∈ orderedNss :=
+      Multimap.Retention.mem_sortNsByRank.mpr
+        (Multimap.Retention.mem_distinctNamespaces.mpr ⟨corrupt, hcNotRec, hCorruptNs⟩)
+    have hDrop : ∀ (nss : List Bytes) (live : List Variant),
+        ociNamespace ∈ nss →
+        corrupt ∉ Multimap.Retention.sweepNamespaces pol tMap now live nss := by
+      intro nss
+      induction nss with
+      | nil => intro _ h; cases h
+      | cons ns rest ih =>
+        intro live hIn hcS
+        rw [Multimap.Retention.sweepNamespaces] at hcS
+        rcases List.mem_cons.mp hIn with rfl | hRest
+        · have hStep := Multimap.Retention.sweepNamespaces_subset pol tMap now rest hcS
+          unfold Multimap.Retention.sweepNamespace at hStep
+          have hAfter := (List.mem_filter.mp hStep).1
+          have hCond := (List.mem_filter.mp hAfter).2
+          have hProtF : pol.protectedByLive live corrupt = false := hSelfFalse live
+          have hTtlT : Multimap.Retention.ttlExpired pol tMap now corrupt = true := by
+            unfold Multimap.Retention.ttlExpired
+            simp [pol, ociRetentionPolicy, hCorruptNs, hTtl, hExp, tMap]
+          simp [hCorruptNs, hProtF, hTtlT] at hCond
+        · exact ih (Multimap.Retention.sweepNamespace pol tMap now live ns) hRest hcS
+    exact hDrop orderedNss notRec hNsIn hcSurv
+  refine ⟨hSingle, fun hcFix => hSingle (Multimap.Retention.fixpoint_subset_single_pass
+    (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants hcFix)⟩
 
 /-- **OCI Delete Tombstones Are Clean & Evictable (`oci_delete_tombstone_not_corrupt_and_evictable`):**
 A WAL delete tombstone (`v.metadata = ociDeleteTombstoneMeta`) on a blob or
 manifest key:
 1. Parses cleanly via `parseOciVariant` (never `none`, so it NEVER trips
-   `anyCorrupt` or freezes OCI compaction GC).
-2. Is unprotected (`ociProtectedByLive live v = false`) whenever `live` contains
-   no genuinely corrupt OCI variants.
+   `anyTrustedCorrupt` or freezes OCI compaction GC).
+2. Is unprotected (`ociProtectedByLive isTrustedVariant live v = false`) whenever
+   `live` contains no genuinely corrupt trusted OCI variants.
 3. Is evicted by both `planCompactionRetention` and
    `planCompactionRetentionFixpoint` once its idle TTL expires (when all
-   surviving OCI variants in `variants` parse cleanly). -/
+   surviving trusted OCI variants in `variants` parse cleanly). -/
 theorem oci_delete_tombstone_not_corrupt_and_evictable
     (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool := fun _ => true)
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant) {v : Variant}
     (hvNs : v.ns = ociNamespace)
@@ -2627,14 +2763,16 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
              (∃ repo digest, OciKey.decode v.key = some (.manifest repo digest))) :
     (parseOciVariant v).isSome = true ∧
     (∀ live : List Variant,
-      (∀ u ∈ live, u.ns = ociNamespace → (parseOciVariant u).isSome = true) →
-      ociProtectedByLive live v = false) ∧
+      (∀ u ∈ live, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
+      ociProtectedByLive isTrustedVariant live v = false) ∧
     (∀ ttl, ociRet.ttl = some ttl →
       Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
-      (∀ u ∈ variants, u.ns = ociNamespace → (parseOciVariant u).isSome = true) →
-      v ∉ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+      (∀ u ∈ variants, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
+      v ∉ (Multimap.Retention.planCompactionRetention
+            (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
             recalls touches now variants).survivingVariants ∧
-      v ∉ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+      v ∉ (Multimap.Retention.planCompactionRetentionFixpoint
+            (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
             recalls touches now variants).survivingVariants) := by
   have hParse : (∃ hash, parseOciVariant v = some (.blobTombstone hash)) ∨
       (∃ repo digest, parseOciVariant v = some (.manifestTombstone repo digest)) := by
@@ -2644,35 +2782,36 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
   have hSome : (parseOciVariant v).isSome = true := by
     rcases hParse with ⟨_, h⟩ | ⟨_, _, h⟩ <;> simp [h]
   have hUnprot : ∀ live : List Variant,
-      (∀ u ∈ live, u.ns = ociNamespace → (parseOciVariant u).isSome = true) →
-      ociProtectedByLive live v = false := by
+      (∀ u ∈ live, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
+      ociProtectedByLive isTrustedVariant live v = false := by
     intro live hClean
     unfold ociProtectedByLive
     simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    have hNoCorrupt : (live.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = false := by
-      cases hAny : live.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone with
+    have hNoCorrupt :
+        (live.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
+      cases hAny : live.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone with
       | false => rfl
       | true =>
         obtain ⟨u, huIn, huC⟩ := List.any_eq_true.mp hAny
         simp only [Bool.and_eq_true, beq_iff_eq] at huC
-        have hS := hClean u huIn huC.1
+        have hS := hClean u huIn huC.1.1 huC.1.2
         cases hP : parseOciVariant u with
         | none => simp [hP] at hS
         | some _ => simp [hP] at huC
-    simp only [hNoCorrupt, Bool.false_eq_true, ↓reduceIte]
-    rcases hParse with ⟨_, h⟩ | ⟨_, _, h⟩ <;> simp [h]
+    rcases hParse with ⟨_, h⟩ | ⟨_, _, h⟩ <;> simp [h, hNoCorrupt]
   refine ⟨hSome, hUnprot, ?_⟩
   intro ttl hTtl hExp hAllClean
   have hSingle : v ∉ (Multimap.Retention.planCompactionRetention
-      (ociRetentionPolicy ociRet sizeOf) recalls touches now variants).survivingVariants := by
+      (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants).survivingVariants := by
     intro hvSurv
     unfold Multimap.Retention.planCompactionRetention at hvSurv
     dsimp only at hvSurv
-    let pol := ociRetentionPolicy ociRet sizeOf
+    let pol := ociRetentionPolicy ociRet sizeOf isTrustedVariant
     let tMap := Multimap.Retention.mergeTouches touches
     let notRec := variants.filter fun u => !isRecalled recalls u
     let orderedNss := Multimap.Retention.sortNsByRank pol (Multimap.Retention.distinctNamespaces notRec)
-    have hCleanNotRec : ∀ u ∈ notRec, u.ns = ociNamespace → (parseOciVariant u).isSome = true :=
+    have hCleanNotRec : ∀ u ∈ notRec, u.ns = ociNamespace → isTrustedVariant u = true →
+        (parseOciVariant u).isSome = true :=
       fun u hu => hAllClean u (List.mem_filter.mp hu).1
     have hvNotRec : v ∈ notRec :=
       Multimap.Retention.sweepNamespaces_subset pol tMap now orderedNss hvSurv
@@ -2681,7 +2820,7 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
         (Multimap.Retention.mem_distinctNamespaces.mpr ⟨v, hvNotRec, hvNs⟩)
     have hEvictSweep : ∀ (nss : List Bytes) (live : List Variant),
         ociNamespace ∈ nss →
-        (∀ u ∈ live, u.ns = ociNamespace → (parseOciVariant u).isSome = true) →
+        (∀ u ∈ live, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
         v ∉ Multimap.Retention.sweepNamespaces pol tMap now live nss := by
       intro nss
       induction nss with
@@ -2706,7 +2845,7 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
   refine ⟨hSingle, ?_⟩
   intro hvFix
   have hSub := Multimap.Retention.fixpoint_subset_single_pass
-    (ociRetentionPolicy ociRet sizeOf) recalls touches now variants hvFix
+    (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants hvFix
   exact hSingle hSub
 
 end Terrane.Cache.Oci

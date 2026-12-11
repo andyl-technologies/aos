@@ -244,6 +244,9 @@ def routeJson : Wire.Route → Json
     Json.mkObj [("route", "index"), ("domain", domainJson domain), ("pack", digestJson pack)]
   | .walAppend domain writer =>
     Json.mkObj [("route", "walAppend"), ("domain", domainJson domain), ("writer", text writer)]
+  | .walPackPut domain writer pack =>
+    Json.mkObj [("route", "walPackPut"), ("domain", domainJson domain),
+      ("writer", text writer), ("pack", digestJson pack)]
   | .catalogGet domain ns key =>
     Json.mkObj [("route", "catalogGet"), ("domain", domainJson domain),
       ("ns", text ns), ("key", text key)]
@@ -420,15 +423,25 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
       let catId ← match optional String cj "catalogId" with
         | some h => unhex h
         | none => pure defaultCatalogId
-      let hotcache ← (fieldOr (List Json) cj "hotcache" []).mapM fun row => do
-        let v ← parseVariant row
-        pure ((v.ns, v.key), v)
+      let hotcacheVars ← (fieldOr (List Json) cj "hotcache" []).mapM parseVariant
+      let l1Records : List Multimap.Record := hotcacheVars.map fun v =>
+        ⟨⟨v.ns, v.key, v.variantId⟩,
+         ⟨v.contentId, v.unsignedPayloadHash, v.writerTokenId, v.metadata, [], v.attestedAt⟩⟩
+      let l1 : Multimap.Multimap := Multimap.normalize l1Records
+      let (hc, hcShards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 64 4
+      let watermarks ← (fieldOr (List Json) cj "watermarks" []).mapM fun row => do
+        let w := bytes (← row.getObjValAs? String "writer")
+        let s ← row.getObjValAs? Nat "seq"
+        pure (w, ({ seq := s, walHash := Wal.genesisHash } : Wal.Watermark))
+      let walSlots ← (fieldOr (List Json) cj "walSlots" []).mapM fun row => do
+        let w := bytes (← row.getObjValAs? String "writer")
+        let s ← row.getObjValAs? Nat "seq"
+        pure (w, ([⟨s, none⟩] : List Wal.ListedWalObject))
       let manifestSeq? := optional Nat cj "manifestSeq"
       let epoch := fieldOr Nat cj "compactorEpoch" 1
       let snapKey := symbolicKey (fieldOr String cj "snapshotKey" "snap-authority")
       let tsKey := symbolicKey (fieldOr String cj "tsKey" "ts-authority")
       let recalls : RecallSet := ⟨[]⟩
-      let l1 : Multimap.Multimap := []
       let (manifest?, snap?, ts?) :=
         match manifestSeq? with
         | none => (none, none, none)
@@ -445,8 +458,9 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
             prevManifestHash := prevHash
             treeRoot := Multimap.multimapRoot l1
             packDirRoot := Wal.genesisHash
-            watermarks := []
+            watermarks := watermarks
             recallRoot := recalls.root
+            hotcacheHash := Multimap.hotcacheDigest hc
             compactorEpoch := epoch
             createdAt := 0
           }
@@ -471,7 +485,8 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         snapshot := snap?
         timestamp := ts?
         l1 := l1
-        hotcache := hotcache
+        hotcache := some (hc, hcShards)
+        wals := walSlots
         recalls := recalls
       }
   return { packs, tombstones, catalog }
@@ -524,7 +539,7 @@ def parseConfig (j : Json) : Except String Config := do
     packNonce := packNonce
   }
 
-def parseBody (j : Json) : Except String Bytes := do
+def parseBody (token? : Option Authz.Token) (j : Json) : Except String Bytes := do
   if let .ok ids := j.getObjValAs? (List String) "ids" then
     return Cbor.encode (idsValue (← ids.mapM parseDigest))
   if let .ok ranges := j.getObjValAs? (List Json) "ranges" then
@@ -532,6 +547,42 @@ def parseBody (j : Json) : Except String Bytes := do
       pure (Range.mk (← parseDigest (← row.getObjValAs? String "pack"))
         (← row.getObjValAs? Nat "offset") (← row.getObjValAs? Nat "length"))
     return Cbor.encode (rangesValue ranges)
+  if let .ok wseg := j.getObjVal? "walSegment" then
+    let tok ← match token? with
+      | some t => pure t
+      | none => throw "walSegment body requires request token"
+    let dom ← domainField wseg "domain"
+    let writer := bytes (← wseg.getObjValAs? String "writer")
+    let seq ← wseg.getObjValAs? Nat "seq"
+    let ns := bytes (← wseg.getObjValAs? String "ns")
+    let key := bytes (← wseg.getObjValAs? String "key")
+    let cid ← parseDigest (← wseg.getObjValAs? String "contentId")
+    let md := bytes (fieldOr String wseg "metadata" "")
+    let attestedAt ← wseg.getObjValAs? Nat "attestedAt"
+    let signerKey := symbolicKey (← wseg.getObjValAs? String "signerKey")
+    let prevHash ← match optional String wseg "prevWalHash" with
+      | some h => parseDigest h
+      | none => pure Wal.genesisHash
+    let catId ← match optional String wseg "catalogId" with
+      | some h => unhex h
+      | none => pure defaultCatalogId
+    let entries : List Wal.WalEntry := [{ ns, key, contentId := cid, metadata := md, attestedAt }]
+    let baseHdr : Wal.SegmentHeader := {
+      catalogId := catId
+      domain := dom
+      writerId := writer
+      seq := seq
+      prevWalHash := prevHash
+      baseL1Epoch := 0
+      deltaPacks := []
+      token := tok
+      segmentMerkleRoot := Wal.merkleRoot entries
+      filterSummary := []
+      signer := signerKey
+      signature := []
+    }
+    let sig := sign signerKey (Wal.segmentPreimage baseHdr)
+    return Wal.encodeSegment { header := { baseHdr with signature := sig }, entries }
   if let .ok source := j.getObjValAs? String "hex" then
     return ← unhex source
   return bytes (← j.getObjValAs? String "text")
@@ -541,12 +592,12 @@ def parseRequest (j : Json) : Except String Request := do
     | some method => pure method
     | none => throw "unknown method"
   let (path, query) := Route.cut (bytes (← j.getObjValAs? String "url"))
-  let body ← match j.getObjVal? "body" with
-    | .ok source => parseBody source
-    | .error _ => pure []
   let token ← match j.getObjVal? "token" with
     | .ok source => some <$> parseToken symbolic source
     | .error _ => pure none
+  let body ← match j.getObjVal? "body" with
+    | .ok source => parseBody token source
+    | .error _ => pure []
   let range ← match j.getObjVal? "range" with
     | .error _ | .ok .null => pure none
     | .ok val =>
@@ -631,6 +682,8 @@ def effectFields : Effect → List (String × Json)
   | .putPack domain pack _ _ _ => [("putPack", digestJson pack), ("domain", domainJson domain)]
   | .putWal domain writer seq _ _ =>
     [("putWal", text writer), ("domain", domainJson domain), ("seq", toJson seq)]
+  | .putWalPack domain writer pack _ _ _ =>
+    [("putWalPack", digestJson pack), ("domain", domainJson domain), ("writer", text writer)]
   | .putEndorsement domain _ => [("putEndorsement", domainJson domain)]
   | .putRecall domain _ => [("putRecall", domainJson domain)]
 
@@ -651,7 +704,7 @@ def run (j : Json) : Except String Json := do
   let seen ← (fieldOr (List Json) j "seen" []).mapM fun entry => do
     pure (bytes (← entry.getObjValAs? String "nonce"), ← entry.getObjValAs? Nat "timestamp")
   let request ← parseRequest (← j.getObjVal? "request")
-  let result := handle config ⟨shelves, ⟨seen⟩⟩ (← j.getObjValAs? Nat "now") request
+  let result := handle config ⟨shelves, ⟨seen⟩, none⟩ (← j.getObjValAs? Nat "now") request
   return Json.mkObj (responseFields result.response ++ [
     ("effects", Json.arr (result.effects.map effectJson).toArray),
     ("remembered", Json.arr (result.replay.seen.map fun (nonce, timestamp) =>
