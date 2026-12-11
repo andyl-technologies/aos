@@ -24,17 +24,29 @@ use super::{
     EvaluationInputs, NativeDeploymentCommand, read_regular_document, read_retained_evaluation_in,
 };
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ProfileApplyRequest<'a> {
+    pub(super) path: &'a Path,
+    pub(super) deployment: &'a Deployment,
+    pub(super) image_admission: TrustedRoots,
+    pub(super) image_evaluation: &'a EvaluationInputs,
+    pub(super) cancellation: &'a CancellationToken,
+    pub(super) sources: Option<BootstrapSources<'a>>,
+    pub(super) recovered: Option<&'a RecoveredPublication>,
+}
+
 pub(super) fn apply_profile(
     command: &NativeDeploymentCommand,
-    path: &Path,
-    deployment: &Deployment,
-    _image_admission: TrustedRoots,
-    image_evaluation: &EvaluationInputs,
-    cancellation: &CancellationToken,
-    mut sources: Option<BootstrapSources<'_>>,
-    recovered: Option<&RecoveredPublication>,
+    request: ProfileApplyRequest<'_>,
 ) -> Result<()> {
+    let ProfileApplyRequest {
+        path,
+        deployment,
+        image_admission: _image_admission,
+        image_evaluation,
+        cancellation,
+        mut sources,
+        recovered,
+    } = request;
     ensure!(
         deployment.scope() == ["profile", "system"],
         "host deployment must use the system profile scope"
@@ -235,13 +247,15 @@ pub(super) fn apply_profile(
                 drop(consumer);
                 let config = aos_registry_client::config::ApmConfig::load(ProfileScope::System)?;
                 return crate::install::native::configuration::apply_from_descriptor(
-                    &config,
-                    &profile,
-                    &installed,
-                    descriptor,
-                    deployment,
-                    names,
-                    cancellation,
+                    crate::install::native::configuration::DescriptorApplyRequest {
+                        config: &config,
+                        profile: &profile,
+                        installed: &installed,
+                        descriptor,
+                        baseline: deployment,
+                        names,
+                        cancellation,
+                    },
                     &aos_cli_ui::output::Printer::new(0, true, false),
                 );
             }

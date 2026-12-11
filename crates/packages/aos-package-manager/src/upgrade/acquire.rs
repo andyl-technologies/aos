@@ -67,13 +67,15 @@ pub(super) async fn acquire_upgrade(
     .await?;
     realized_modules.extend(
         crate::install::native::realize_module_upgrades(
-            request.config,
-            &plan.inspect_profile,
-            &plan.registries,
-            &plan.installed,
-            &plan.allowed_names,
+            &crate::install::native::ModuleUpgradeRequest {
+                config: request.config,
+                profile: &plan.inspect_profile,
+                registries: &plan.registries,
+                installed: &plan.installed,
+                refresh_names: &plan.allowed_names,
+                download_only: false,
+            },
             printer,
-            false,
             &mut plan.temporary_roots,
         )
         .await?,

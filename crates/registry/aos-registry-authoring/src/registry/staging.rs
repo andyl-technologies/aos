@@ -26,6 +26,7 @@ pub use aos_registry_format::staging::{
     STAGE_SCHEMA, StageContainerGraph, StageObject, StagePointer, StageRecord, StageRevision,
     StageState, inventory_digest, validate_stage_id,
 };
+pub use capture::StageCaptureRequest;
 
 /// Stores immutable candidate bytes and compare-and-swap stage records locally.
 #[derive(Clone, Debug)]

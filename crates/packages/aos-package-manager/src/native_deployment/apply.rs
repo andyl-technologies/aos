@@ -64,13 +64,15 @@ fn apply_in(
         evaluation.admit(&deployment, &mut admission)?;
         return apply_profile(
             command,
-            path,
-            &deployment,
-            admission,
-            &evaluation,
-            cancellation,
-            None,
-            recovered,
+            super::profile::ProfileApplyRequest {
+                path,
+                deployment: &deployment,
+                image_admission: admission,
+                image_evaluation: &evaluation,
+                cancellation,
+                sources: None,
+                recovered,
+            },
         );
     }
     let descriptor = command.input.join("evaluation.json");

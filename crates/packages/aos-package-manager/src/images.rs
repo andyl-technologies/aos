@@ -190,12 +190,15 @@ pub async fn list(
     } else {
         None
     };
+    let trusted_keys_dirs = config.scope.trusted_keys_dirs();
     let result = git::sync_git_with_continuity(
         registry,
         &tracking,
-        &cache_dir,
-        &registry_dir,
-        &config.scope.trusted_keys_dirs(),
+        git::GitSyncDirectories {
+            cache_dir: &cache_dir,
+            registries_dir: &registry_dir,
+            trusted_keys_dirs: &trusted_keys_dirs,
+        },
         &mut state,
         printer,
         git::SyncContinuity {

@@ -554,36 +554,42 @@ mod tests {
         let commit = testutil::git(&repo, &["rev-parse", "HEAD"]);
         let state = RegistryState::default();
         verify_commit_metadata(
-            &repo,
-            "core",
-            &commit,
-            None,
-            std::slice::from_ref(&key.trust),
-            &state,
-            parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
-            true,
+            &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                repo_dir: &repo,
+                registry: "core",
+                commit: &commit,
+                previous_commit: None,
+                trusted_keys: std::slice::from_ref(&key.trust),
+                state: &state,
+                now_secs: parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
+                enforce_expiry: true,
+            },
         )
         .unwrap();
         verify_commit_metadata(
-            &repo,
-            "core",
-            &commit,
-            None,
-            std::slice::from_ref(&key.trust),
-            &state,
-            parse_iso8601_utc_secs("2100-01-01T00:00:00Z").unwrap(),
-            false,
+            &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                repo_dir: &repo,
+                registry: "core",
+                commit: &commit,
+                previous_commit: None,
+                trusted_keys: std::slice::from_ref(&key.trust),
+                state: &state,
+                now_secs: parse_iso8601_utc_secs("2100-01-01T00:00:00Z").unwrap(),
+                enforce_expiry: false,
+            },
         )
         .unwrap();
         let expired = verify_commit_metadata(
-            &repo,
-            "core",
-            &commit,
-            None,
-            std::slice::from_ref(&key.trust),
-            &state,
-            parse_iso8601_utc_secs("2100-01-01T00:00:00Z").unwrap(),
-            true,
+            &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                repo_dir: &repo,
+                registry: "core",
+                commit: &commit,
+                previous_commit: None,
+                trusted_keys: std::slice::from_ref(&key.trust),
+                state: &state,
+                now_secs: parse_iso8601_utc_secs("2100-01-01T00:00:00Z").unwrap(),
+                enforce_expiry: true,
+            },
         )
         .unwrap_err();
         assert!(format!("{expired:#}").contains("expired"));
@@ -593,14 +599,16 @@ mod tests {
         testutil::git(&repo, &["commit", "-m", "tamper"]);
         let tampered = testutil::git(&repo, &["rev-parse", "HEAD"]);
         let err = verify_commit_metadata(
-            &repo,
-            "core",
-            &tampered,
-            Some(&commit),
-            std::slice::from_ref(&key.trust),
-            &state,
-            parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
-            true,
+            &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                repo_dir: &repo,
+                registry: "core",
+                commit: &tampered,
+                previous_commit: Some(&commit),
+                trusted_keys: std::slice::from_ref(&key.trust),
+                state: &state,
+                now_secs: parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
+                enforce_expiry: true,
+            },
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("catalog does not match"));
@@ -618,28 +626,32 @@ mod tests {
         let state = RegistryState::default();
 
         let err = verify_commit_metadata(
-            &repo,
-            "core",
-            &commit,
-            None,
-            std::slice::from_ref(&key.trust),
-            &state,
-            parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
-            true,
+            &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                repo_dir: &repo,
+                registry: "core",
+                commit: &commit,
+                previous_commit: None,
+                trusted_keys: std::slice::from_ref(&key.trust),
+                state: &state,
+                now_secs: parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
+                enforce_expiry: true,
+            },
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("missing required TUF metadata"));
 
         assert!(
             verify_commit_metadata(
-                &repo,
-                "core",
-                &commit,
-                None,
-                std::slice::from_ref(&key.trust),
-                &state,
-                parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
-                false,
+                &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                    repo_dir: &repo,
+                    registry: "core",
+                    commit: &commit,
+                    previous_commit: None,
+                    trusted_keys: std::slice::from_ref(&key.trust),
+                    state: &state,
+                    now_secs: parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
+                    enforce_expiry: false,
+                },
             )
             .unwrap()
             .is_none()
@@ -673,14 +685,16 @@ mod tests {
         };
 
         let err = verify_commit_metadata(
-            &repo,
-            "core",
-            &commit,
-            None,
-            std::slice::from_ref(&key.trust),
-            &state,
-            parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
-            true,
+            &aos_registry_client::registry::tuf::CommitMetadataVerification {
+                repo_dir: &repo,
+                registry: "core",
+                commit: &commit,
+                previous_commit: None,
+                trusted_keys: std::slice::from_ref(&key.trust),
+                state: &state,
+                now_secs: parse_iso8601_utc_secs("2026-01-01T00:00:00Z").unwrap(),
+                enforce_expiry: true,
+            },
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("previous accepted TUF metadata is unavailable"));

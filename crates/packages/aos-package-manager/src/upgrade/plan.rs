@@ -49,8 +49,7 @@ pub(super) async fn plan_upgrade(
     let registries = load_registries(request.config)?;
 
     let candidates = find_upgradable(&installed, &registries, request.packages);
-    let (to_upgrade, held_back) =
-        filter_held_and_excluded(candidates, &installed, request.exclude);
+    let (to_upgrade, held_back) = filter_held_and_excluded(candidates, &installed, request.exclude);
     let allowed_names =
         module_upgrade::refresh_names(&installed, request.packages, request.exclude);
 
@@ -181,18 +180,18 @@ pub(super) async fn plan_upgrade(
 
     if request.dry_run {
         if json_mode {
-            printer.json(&upgrade_result_json(
-                "planned",
-                request.packages,
-                request.exclude,
-                &to_upgrade,
-                &held_back,
-                true,
-                None,
-                &resolved,
-                0,
-                0,
-            ));
+            printer.json(&upgrade_result_json(&super::output::UpgradeResultSummary {
+                status: "planned",
+                packages: request.packages,
+                exclude: request.exclude,
+                upgrades: &to_upgrade,
+                held_back: &held_back,
+                dry_run: true,
+                generation: None,
+                planned_downloads: &resolved,
+                downloaded: 0,
+                imported: 0,
+            }));
         }
         printer.info("Dry run -- no changes made.");
         return Ok(UpgradePlanOutcome::EarlyReturn);
@@ -256,18 +255,22 @@ async fn handle_interface_only_upgrade(
             Some(module_upgrade::commit(&profile, installed, prepared, printer)?.number)
         };
         if json_mode {
-            let mut result = upgrade_result_json(
-                if request.dry_run { "planned" } else { "upgraded" },
-                request.packages,
-                request.exclude,
-                &[],
+            let mut result = upgrade_result_json(&super::output::UpgradeResultSummary {
+                status: if request.dry_run {
+                    "planned"
+                } else {
+                    "upgraded"
+                },
+                packages: request.packages,
+                exclude: request.exclude,
+                upgrades: &[],
                 held_back,
-                request.dry_run,
+                dry_run: request.dry_run,
                 generation,
-                &[],
-                0,
-                0,
-            );
+                planned_downloads: &[],
+                downloaded: 0,
+                imported: 0,
+            });
             // Companion discovery has its own download accounting; this
             // branch must not report zero downloads as an observed count.
             result
@@ -297,18 +300,18 @@ async fn handle_interface_only_upgrade(
         } else {
             "held_back"
         };
-        printer.json(&upgrade_result_json(
+        printer.json(&upgrade_result_json(&super::output::UpgradeResultSummary {
             status,
-            request.packages,
-            request.exclude,
-            &[],
+            packages: request.packages,
+            exclude: request.exclude,
+            upgrades: &[],
             held_back,
-            request.dry_run,
-            None,
-            &[],
-            0,
-            0,
-        ));
+            dry_run: request.dry_run,
+            generation: None,
+            planned_downloads: &[],
+            downloaded: 0,
+            imported: 0,
+        }));
     }
     printer.info("All packages are up to date.");
     Ok(())
@@ -361,8 +364,7 @@ fn enforce_upgrade_sysroot_lock(
     if matches!(ignore_lock, IgnoreSysrootLock::All) {
         return Ok(());
     }
-    let Some((sysroot_refs, sys_name, sys_version)) =
-        sysroot_lock::get_sysroot_references(config)?
+    let Some((sysroot_refs, sys_name, sys_version)) = sysroot_lock::get_sysroot_references(config)?
     else {
         return Ok(());
     };

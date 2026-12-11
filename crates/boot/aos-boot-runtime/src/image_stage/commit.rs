@@ -1,12 +1,12 @@
 //! Durable slot write, dm-verity verification, and private candidate profile publication.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use aos_fs::{AtomicWriteOptions, Durability, OverwritePolicy, StagedFile};
 use serde_json::{Value, json};
 
 use crate::boot_storage::with_writable_boot;
@@ -137,28 +137,28 @@ pub(super) fn publish_candidate(
         sources.push((&recovery.entry, format!("recovery-{copy}.conf")));
     }
     for (source, name) in sources {
-        let temp = destination.join(format!(".{name}.tmp"));
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&temp)?;
-        io::copy(&mut File::open(source)?, &mut output)?;
-        output.sync_all()?;
+        let target = destination.join(&name);
+        let mut staged = StagedFile::new(&target, AtomicWriteOptions::new().mode(0o600))
+            .with_context(|| format!("staging hidden boot artifact {}", target.display()))?;
+        io::copy(&mut File::open(source)?, &mut staged)?;
+        staged
+            .persist(OverwritePolicy::Replace, Durability::Full)
+            .with_context(|| format!("publishing hidden boot artifact {}", target.display()))?;
         ensure!(
-            digest_reader(&mut File::open(&temp)?)? == digest_reader(&mut File::open(source)?)?,
+            digest_reader(&mut File::open(&target)?)? == digest_reader(&mut File::open(source)?)?,
             "hidden boot artifact read-back differs"
         );
-        fs::rename(temp, destination.join(name))?;
+
+        // Remove any stale pre-migration `.{name}.tmp` partial file from an interrupted write.
+        let legacy_temp = destination.join(format!(".{name}.tmp"));
+        match fs::symlink_metadata(&legacy_temp) {
+            Ok(metadata) if metadata.is_file() => fs::remove_file(&legacy_temp)?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    File::open(&destination)?.sync_all()?;
-    File::open(
-        destination
-            .parent()
-            .context("candidate directory has no parent")?,
-    )?
-    .sync_all()?;
+    aos_fs::sync_directory(&destination)?;
+    aos_fs::sync_parent(&destination)?;
     Ok(())
 }

@@ -206,6 +206,96 @@ impl ReleaseLock {
     }
 }
 
+/// Parameters for [`release`].
+pub struct ReleaseRequest<'a> {
+    /// Semantic version for the release tag.
+    pub semver: &'a str,
+    /// Optional externally finalized canonical container release file.
+    pub container_release: Option<&'a Path>,
+    /// Optional container signature input paired with `container_release`.
+    pub container_signature_input: Option<&'a Path>,
+    /// Optional Nix store path to publish into the release before tagging.
+    pub store_path: Option<&'a str>,
+    /// Optional package name override for `store_path`.
+    pub name: Option<&'a str>,
+    /// Optional package version override for `store_path`.
+    pub version_override: Option<&'a str>,
+    /// Optional target platform override.
+    pub platform: Option<&'a str>,
+    /// Optional package description metadata.
+    pub description: Option<&'a str>,
+    /// Optional package homepage metadata.
+    pub homepage: Option<&'a str>,
+    /// Optional package license metadata.
+    pub license: Option<&'a str>,
+    /// Optional package maintainer metadata.
+    pub maintainer: Option<&'a str>,
+    /// Whether the published store path is an OS sysroot image package.
+    pub sysroot: bool,
+    /// Optional previous release commit or tag reference.
+    pub previous: Option<&'a str>,
+    /// Optional explicit source derivation path for provenance.
+    pub source_drv: Option<&'a str>,
+    /// Image payload paths attached to a sysroot release.
+    pub image_payload_paths: &'a [String],
+    /// Image disk paths attached to a sysroot release.
+    pub image_disk_paths: &'a [String],
+    /// Image info metadata paths attached to a sysroot release.
+    pub image_info_paths: &'a [String],
+    /// Image format labels paired with attached image paths.
+    pub image_formats: &'a [String],
+    /// Image contract schema versions paired with attached image paths.
+    pub image_contract_schemas: &'a [String],
+    /// Whether to bless closure store realisations during publication.
+    pub bless: bool,
+    /// Optional tag and commit message override.
+    pub message: Option<&'a str>,
+    /// Optional rollout channel name to initialize or advance.
+    pub channel: Option<&'a str>,
+    /// Whether to initialize `channel` when absent.
+    pub init_channel: bool,
+    /// Optional partition count for channel advance.
+    pub count: Option<usize>,
+    /// Optional explicit partition specification for channel advance.
+    pub partitions: Option<&'a str>,
+    /// Optional SSH signing key path or literal key.
+    pub key: Option<&'a str>,
+    /// Optional signing key identifier from the registry roster.
+    pub key_id: Option<&'a str>,
+    /// Optional previous key path when rotating signing keys.
+    pub rotate_from: Option<&'a Path>,
+    /// Optional binary-cache Ed25519 signing key path.
+    pub cache_key: Option<&'a Path>,
+    /// Optional binary-cache public URL recorded in `registry.toml`.
+    pub cache_url: Option<&'a str>,
+    /// Optional `nix-cache-info` priority value.
+    pub cache_priority: Option<u32>,
+    /// Whether to disable remote membership skipping during cache generation/upload.
+    pub no_skip: bool,
+    /// Destination upload URLs for generated origin and binary cache artifacts.
+    pub upload_urls: &'a [String],
+    /// Upload authentication configuration.
+    pub auth: &'a CacheUploadAuthArgs,
+    /// When `true`, print the release plan without mutating repository or remotes.
+    pub dry_run: bool,
+    /// Whether to resume an interrupted staged preparation.
+    pub resume: bool,
+    /// Optional registry name override.
+    pub registry: Option<&'a str>,
+    /// Optional worker parallelism cap for cache compression.
+    pub jobs: Option<usize>,
+    /// Optional OCI container layout directory to stage alongside the release.
+    pub container_layout: Option<&'a Path>,
+    /// Optional target container repository name paired with `container_layout`.
+    pub container_repository: Option<&'a str>,
+    /// Optional local stage candidate ID to capture into instead of publishing directly.
+    pub stage: Option<&'a str>,
+    /// Optional expected stage revision for compare-and-swap capture or publish.
+    pub stage_revision: Option<u64>,
+    /// Optional local stage candidate ID to publish an already-staged revision from.
+    pub from_stage: Option<&'a str>,
+}
+
 /// `apr release <SEMVER>` — runs the end-to-end registry release workflow.
 ///
 /// When `--store-path` is given, first publishes that store path into the
@@ -226,54 +316,56 @@ impl ReleaseLock {
 /// an aggregate root does not directly retain its required corresponding
 /// source, the publish step fails, or any delegated release step fails (see
 /// [`release_registry_tree`]).
-#[allow(clippy::too_many_arguments)]
 pub async fn release(
     config: &ApmConfig,
-    semver: &str,
-    container_release: Option<&Path>,
-    container_signature_input: Option<&Path>,
-    store_path: Option<&str>,
-    name: Option<&str>,
-    version_override: Option<&str>,
-    platform: Option<&str>,
-    description: Option<&str>,
-    homepage: Option<&str>,
-    license: Option<&str>,
-    maintainer: Option<&str>,
-    sysroot: bool,
-    previous: Option<&str>,
-    source_drv: Option<&str>,
-    image_payload_paths: &[String],
-    image_disk_paths: &[String],
-    image_info_paths: &[String],
-    image_formats: &[String],
-    image_contract_schemas: &[String],
-    bless: bool,
-    message: Option<&str>,
-    channel: Option<&str>,
-    init_channel: bool,
-    count: Option<usize>,
-    partitions: Option<&str>,
-    key: Option<&str>,
-    key_id: Option<&str>,
-    rotate_from: Option<&Path>,
-    cache_key: Option<&Path>,
-    cache_url: Option<&str>,
-    cache_priority: Option<u32>,
-    no_skip: bool,
-    upload_urls: &[String],
-    auth: &CacheUploadAuthArgs,
-    dry_run: bool,
-    resume: bool,
-    registry: Option<&str>,
-    jobs: Option<usize>,
-    container_layout: Option<&Path>,
-    container_repository: Option<&str>,
-    stage: Option<&str>,
-    stage_revision: Option<u64>,
-    from_stage: Option<&str>,
+    request: &ReleaseRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let ReleaseRequest {
+        semver,
+        container_release,
+        container_signature_input,
+        store_path,
+        name,
+        version_override,
+        platform,
+        description,
+        homepage,
+        license,
+        maintainer,
+        sysroot,
+        previous,
+        source_drv,
+        image_payload_paths,
+        image_disk_paths,
+        image_info_paths,
+        image_formats,
+        image_contract_schemas,
+        bless,
+        message,
+        channel,
+        init_channel,
+        count,
+        partitions,
+        key,
+        key_id,
+        rotate_from,
+        cache_key,
+        cache_url,
+        cache_priority,
+        no_skip,
+        upload_urls,
+        auth,
+        dry_run,
+        resume,
+        registry,
+        jobs,
+        container_layout,
+        container_repository,
+        stage,
+        stage_revision,
+        from_stage,
+    } = *request;
     let mut expected_stage_revision = stage_revision;
     if stage.is_some() && from_stage.is_some() {
         bail!("--stage and --from-stage cannot be combined");

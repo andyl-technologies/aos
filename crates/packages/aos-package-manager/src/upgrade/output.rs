@@ -8,36 +8,46 @@ use crate::registry::store_path_hash;
 
 use super::UpgradeCandidate;
 
+/// Data rendered into the `apm upgrade` JSON output envelope.
+pub(super) struct UpgradeResultSummary<'a> {
+    pub(super) status: &'a str,
+    pub(super) packages: &'a [String],
+    pub(super) exclude: &'a [String],
+    pub(super) upgrades: &'a [UpgradeCandidate],
+    pub(super) held_back: &'a [UpgradeCandidate],
+    pub(super) dry_run: bool,
+    pub(super) generation: Option<u32>,
+    pub(super) planned_downloads: &'a [ResolvedDownload],
+    pub(super) downloaded: usize,
+    pub(super) imported: usize,
+}
+
 /// Build the JSON document for `apm upgrade` (planned, held_back, current,
 /// or upgraded).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn upgrade_result_json(
-    status: &str,
-    packages: &[String],
-    exclude: &[String],
-    upgrades: &[UpgradeCandidate],
-    held_back: &[UpgradeCandidate],
-    dry_run: bool,
-    generation: Option<u32>,
-    planned_downloads: &[ResolvedDownload],
-    downloaded: usize,
-    imported: usize,
-) -> serde_json::Value {
+pub(super) fn upgrade_result_json(summary: &UpgradeResultSummary<'_>) -> serde_json::Value {
     serde_json::json!({
         "action": "upgrade",
-        "status": status,
-        "requested": packages,
-        "exclude": exclude,
-        "dry_run": dry_run,
-        "generation": generation,
-        "upgraded": upgrades.len(),
-        "held_back": held_back.iter().map(upgrade_candidate_json).collect::<Vec<_>>(),
-        "upgrades": upgrades.iter().map(upgrade_candidate_json).collect::<Vec<_>>(),
+        "status": summary.status,
+        "requested": summary.packages,
+        "exclude": summary.exclude,
+        "dry_run": summary.dry_run,
+        "generation": summary.generation,
+        "upgraded": summary.upgrades.len(),
+        "held_back": summary
+            .held_back
+            .iter()
+            .map(upgrade_candidate_json)
+            .collect::<Vec<_>>(),
+        "upgrades": summary
+            .upgrades
+            .iter()
+            .map(upgrade_candidate_json)
+            .collect::<Vec<_>>(),
         "downloads": {
-            "planned": planned_downloads.len(),
-            "downloaded": downloaded,
-            "imported": imported,
-            "paths": resolved_downloads_json(planned_downloads),
+            "planned": summary.planned_downloads.len(),
+            "downloaded": summary.downloaded,
+            "imported": summary.imported,
+            "paths": resolved_downloads_json(summary.planned_downloads),
         },
     })
 }

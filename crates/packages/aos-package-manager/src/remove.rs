@@ -110,16 +110,16 @@ async fn run_inner(
 
     if dry_run {
         if printer.mode() == OutputMode::Json {
-            printer.json(&remove_result_json(
-                "remove",
-                "planned",
+            printer.json(&remove_result_json(&RemoveResultSummary {
+                action: "remove",
+                status: "planned",
                 packages,
                 auto_remove,
-                true,
-                &to_remove,
-                &orphans,
-                None,
-            ));
+                dry_run: true,
+                explicit_removals: &to_remove,
+                orphan_removals: &orphans,
+                generation: None,
+            }));
         }
         printer.info("Dry run -- no changes made.");
         return Ok(RemoveOutcome {
@@ -157,16 +157,16 @@ async fn run_inner(
         new_gen.number,
     ));
     if printer.mode() == OutputMode::Json {
-        printer.json(&remove_result_json(
-            "remove",
-            "removed",
+        printer.json(&remove_result_json(&RemoveResultSummary {
+            action: "remove",
+            status: "removed",
             packages,
             auto_remove,
-            false,
-            &to_remove,
-            &orphans,
-            Some(new_gen.number),
-        ));
+            dry_run: false,
+            explicit_removals: &to_remove,
+            orphan_removals: &orphans,
+            generation: Some(new_gen.number),
+        }));
     }
 
     Ok(RemoveOutcome {
@@ -210,16 +210,16 @@ pub async fn run_autoremove(
 
     if orphans.is_empty() {
         if printer.mode() == OutputMode::Json {
-            printer.json(&remove_result_json(
-                "autoremove",
-                "current",
-                &[],
-                true,
-                false,
-                &[],
-                &[],
-                None,
-            ));
+            printer.json(&remove_result_json(&RemoveResultSummary {
+                action: "autoremove",
+                status: "current",
+                packages: &[],
+                auto_remove: true,
+                dry_run: false,
+                explicit_removals: &[],
+                orphan_removals: &[],
+                generation: None,
+            }));
         }
         printer.info("No orphaned packages to remove.");
         return Ok(RemoveOutcome::default());
@@ -233,16 +233,16 @@ pub async fn run_autoremove(
 
     if dry_run {
         if printer.mode() == OutputMode::Json {
-            printer.json(&remove_result_json(
-                "autoremove",
-                "planned",
-                &[],
-                true,
-                true,
-                &[],
-                &orphans,
-                None,
-            ));
+            printer.json(&remove_result_json(&RemoveResultSummary {
+                action: "autoremove",
+                status: "planned",
+                packages: &[],
+                auto_remove: true,
+                dry_run: true,
+                explicit_removals: &[],
+                orphan_removals: &orphans,
+                generation: None,
+            }));
         }
         printer.info("Dry run -- no changes made.");
         return Ok(RemoveOutcome {
@@ -279,16 +279,16 @@ pub async fn run_autoremove(
         new_gen.number,
     ));
     if printer.mode() == OutputMode::Json {
-        printer.json(&remove_result_json(
-            "autoremove",
-            "removed",
-            &[],
-            true,
-            false,
-            &[],
-            &orphans,
-            Some(new_gen.number),
-        ));
+        printer.json(&remove_result_json(&RemoveResultSummary {
+            action: "autoremove",
+            status: "removed",
+            packages: &[],
+            auto_remove: true,
+            dry_run: false,
+            explicit_removals: &[],
+            orphan_removals: &orphans,
+            generation: Some(new_gen.number),
+        }));
     }
 
     Ok(RemoveOutcome {
@@ -306,16 +306,16 @@ fn publish_removal(
     printer: &Printer,
 ) -> Result<()> {
     let registries = aos_registry_client::registry::RegistrySet::new(Vec::new());
-    let native = crate::install::native::prepare(
+    let native = crate::install::native::prepare(&crate::install::native::PrepareRequest {
         config,
         profile,
-        &registries,
+        registries: &registries,
         installed,
-        &[],
-        &[],
-        removed,
-        None,
-    )?;
+        closures: &[],
+        realized_modules: &[],
+        obsolete: removed,
+        refresh_names: None,
+    })?;
     anyhow::ensure!(
         native.additional.is_empty(),
         "removal would require an additional native package"
@@ -341,33 +341,36 @@ fn publish_removal(
 
 // Helper functions
 
-/// Build the JSON document for `apm remove`/`autoremove` results.
-#[allow(clippy::too_many_arguments)]
-fn remove_result_json(
-    action: &str,
-    status: &str,
-    packages: &[String],
+struct RemoveResultSummary<'a> {
+    action: &'a str,
+    status: &'a str,
+    packages: &'a [String],
     auto_remove: bool,
     dry_run: bool,
-    explicit_removals: &[InstalledPackageRecord],
-    orphan_removals: &[InstalledPackageRecord],
+    explicit_removals: &'a [InstalledPackageRecord],
+    orphan_removals: &'a [InstalledPackageRecord],
     generation: Option<u32>,
-) -> serde_json::Value {
+}
+
+/// Build the JSON document for `apm remove`/`autoremove` results.
+fn remove_result_json(summary: &RemoveResultSummary<'_>) -> serde_json::Value {
     serde_json::json!({
-        "action": action,
-        "status": status,
-        "requested": packages,
-        "autoremove": auto_remove,
-        "dry_run": dry_run,
-        "generation": generation,
-        "removed": explicit_removals.len() + orphan_removals.len(),
-        "explicit_removed": explicit_removals.len(),
-        "orphan_removed": orphan_removals.len(),
-        "packages": explicit_removals
+        "action": summary.action,
+        "status": summary.status,
+        "requested": summary.packages,
+        "autoremove": summary.auto_remove,
+        "dry_run": summary.dry_run,
+        "generation": summary.generation,
+        "removed": summary.explicit_removals.len() + summary.orphan_removals.len(),
+        "explicit_removed": summary.explicit_removals.len(),
+        "orphan_removed": summary.orphan_removals.len(),
+        "packages": summary
+            .explicit_removals
             .iter()
             .map(installed_meta_json)
             .collect::<Vec<_>>(),
-        "orphans": orphan_removals
+        "orphans": summary
+            .orphan_removals
             .iter()
             .map(installed_meta_json)
             .collect::<Vec<_>>(),
@@ -415,12 +418,7 @@ fn select_installed_for_removal(
     for name in names {
         let matches: Vec<InstalledPackageRecord> = installed
             .iter()
-            .filter(|meta_entry| {
-                meta_entry
-                    .apm
-                    .as_ref()
-                    .is_some_and(|apm| apm.name == *name)
-            })
+            .filter(|meta_entry| meta_entry.apm.as_ref().is_some_and(|apm| apm.name == *name))
             .cloned()
             .collect();
 

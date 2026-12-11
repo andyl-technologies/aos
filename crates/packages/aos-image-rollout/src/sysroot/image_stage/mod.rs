@@ -137,9 +137,11 @@ pub(crate) async fn stage_candidate(
         registries,
         &closure.registry_name,
         &mirror,
-        &raw.store_path,
-        &raw.nar_hash,
-        raw.nar_size,
+        ExactImportArtifact {
+            store_path: &raw.store_path,
+            nar_hash: &raw.nar_hash,
+            nar_size: raw.nar_size,
+        },
         printer,
     )
     .await?;
@@ -149,9 +151,11 @@ pub(crate) async fn stage_candidate(
         registries,
         &closure.registry_name,
         &mirror,
-        &document.store_path,
-        &document.nar_hash,
-        document.nar_size,
+        ExactImportArtifact {
+            store_path: &document.store_path,
+            nar_hash: &document.nar_hash,
+            nar_size: document.nar_size,
+        },
         printer,
     )
     .await?;
@@ -166,9 +170,11 @@ pub(crate) async fn stage_candidate(
         registries,
         &closure.registry_name,
         &mirror,
-        &artifacts.store_path,
-        &artifacts.nar_hash,
-        artifacts.nar_size,
+        ExactImportArtifact {
+            store_path: &artifacts.store_path,
+            nar_hash: &artifacts.nar_hash,
+            nar_size: artifacts.nar_size,
+        },
         printer,
     )
     .await?;
@@ -348,10 +354,11 @@ pub(crate) async fn stage_candidate(
         &aos_registry_client::types::ProfileScope::System.profile_path(),
         &aos_package_manager::install::native::packaged_path("AOS_NIX_STORE")?,
     )?;
-    let retained_initrd = aos_package_manager::deployment::retained::RetainedStoreRoots::open_deployment(
-        &initrd_state_directory,
-        &aos_package_manager::install::native::packaged_path("AOS_NIX_STORE")?,
-    )?;
+    let retained_initrd =
+        aos_package_manager::deployment::retained::RetainedStoreRoots::open_deployment(
+            &initrd_state_directory,
+            &aos_package_manager::install::native::packaged_path("AOS_NIX_STORE")?,
+        )?;
     let request = StageRequest {
         schema: "aos.image-candidate-stage",
         action: "stage",
@@ -595,23 +602,26 @@ async fn import_toplevel(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ExactImportArtifact<'a> {
+    store_path: &'a str,
+    nar_hash: &'a str,
+    nar_size: u64,
+}
+
 async fn import_exact(
     config: &ApmConfig,
     registries: &RegistrySet,
     registry_name: &str,
     mirror: &[String],
-    store_path: &str,
-    nar_hash: &str,
-    nar_size: u64,
+    artifact: ExactImportArtifact<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let roots = [(registry_name, store_path_hash(store_path))];
+    let roots = [(registry_name, store_path_hash(artifact.store_path))];
     let trust = registries.trust_context_for_roots(&roots);
     trust.enforce_totality()?;
     let resolved = fetch_narinfo_closure_for_trust(
         Arc::new(default_engine()),
-        &[request(store_path, mirror)],
+        &[request(artifact.store_path, mirror)],
         config.settings.parallel_downloads,
         printer,
         &trust,
@@ -626,21 +636,22 @@ async fn import_exact(
     .await?;
     for result in &results {
         ensure!(
-            result.store_path == store_path || trust.enforced(store_path_hash(&result.store_path)),
+            result.store_path == artifact.store_path
+                || trust.enforced(store_path_hash(&result.store_path)),
             "image artifact dependency is absent from its authenticated release graph"
         );
     }
     aos_package_manager::verify::verify_downloads(&results, &trust, printer)?;
     let root_index = results
         .iter()
-        .position(|result| result.store_path == store_path)
+        .position(|result| result.store_path == artifact.store_path)
         .context("image artifact root download is missing")?;
     let result = &results[root_index];
     aos_package_manager::verify::verify_download_hash(&result.local_path, &result.download_hash)?;
     aos_package_manager::verify::verify_nar_identity_with_compression(
         &result.local_path,
-        nar_hash,
-        nar_size,
+        artifact.nar_hash,
+        artifact.nar_size,
         &result.compression,
     )?;
     for result in results {
@@ -731,7 +742,9 @@ fn validate_executable(value: &str) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error for a pending selection or an active rollout.
-pub(super) fn ensure_staging_available(state: &aos_package_manager::types::ImageGenerationState) -> Result<()> {
+pub(super) fn ensure_staging_available(
+    state: &aos_package_manager::types::ImageGenerationState,
+) -> Result<()> {
     ensure!(
         state.pending.is_none() && state.active_rollout.is_none(),
         "cannot overwrite a slot while an image transition is pending"
@@ -777,7 +790,6 @@ fn run_stage<T: serde::de::DeserializeOwned>(
     );
     serde_json::from_slice(&output.stdout).context("decoding physical staging receipt")
 }
-
 
 #[cfg(test)]
 mod tests;

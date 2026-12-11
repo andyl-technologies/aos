@@ -105,18 +105,30 @@ pub(crate) fn read_attestation_measurement(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct VerifyPackageAttestationRequest<'a> {
+    pub(crate) event_log: &'a Path,
+    pub(crate) measurement: AttestationMeasurement,
+    pub(crate) catalog_files: &'a [PathBuf],
+    pub(crate) pcr15_baseline: &'a Option<String>,
+    pub(crate) generation_attestation: Option<&'a Path>,
+    pub(crate) generation_policy_file: Option<&'a Path>,
+    pub(crate) result_file: Option<&'a Path>,
+}
+
 pub(crate) fn run_verify_package_attestation(
     config: &config::ApmConfig,
-    event_log: &Path,
-    measurement: AttestationMeasurement,
-    catalog_files: &[PathBuf],
-    pcr15_baseline: &Option<String>,
-    generation_attestation: Option<&Path>,
-    generation_policy_file: Option<&Path>,
-    result_file: Option<&Path>,
+    request: VerifyPackageAttestationRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let VerifyPackageAttestationRequest {
+        event_log,
+        measurement,
+        catalog_files,
+        pcr15_baseline,
+        generation_attestation,
+        generation_policy_file,
+        result_file,
+    } = request;
     let (pcr15, trust, quoted_generation_quote) = match measurement {
         AttestationMeasurement::Pcr15(pcr15) => (pcr15, AttestationQuoteTrust::PcrValueOnly, None),
         AttestationMeasurement::Quote {
@@ -302,13 +314,14 @@ pub(crate) fn write_attestation_result(path: &Path, value: &serde_json::Value) -
     let mut bytes = serde_json::to_vec(value).context("encoding package attestation result")?;
     bytes.push(b'\n');
 
-    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
-        .with_context(|| {
+    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644)).with_context(
+        || {
             format!(
                 "atomically replacing package attestation result {}",
                 path.display()
             )
-        })
+        },
+    )
 }
 
 pub(crate) fn verify_generation_attestation_cli(
@@ -483,7 +496,10 @@ pub(crate) fn read_package_attestation_catalog(
         .with_context(|| format!("parsing package attestation catalog {}", path.display()))
 }
 
-pub(crate) fn read_attestation_nonce(nonce: &Option<String>, nonce_file: &Option<PathBuf>) -> Result<String> {
+pub(crate) fn read_attestation_nonce(
+    nonce: &Option<String>,
+    nonce_file: &Option<PathBuf>,
+) -> Result<String> {
     match (nonce.as_deref(), nonce_file.as_ref()) {
         (Some(_), Some(_)) => bail!("use either --nonce or --nonce-file, not both"),
         (Some(nonce), None) => Ok(nonce.to_string()),
@@ -543,4 +559,3 @@ pub(crate) fn run_enroll_package_attestation_quote(
     }
     Ok(())
 }
-

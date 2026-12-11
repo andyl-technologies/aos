@@ -103,10 +103,10 @@ pub(crate) use publish::{
     publish_canonical_release_entry,
 };
 pub use publish::{PublishRequest, publish};
-pub use query::{packages, show, unpublish, verify};
+pub use query::{UnpublishRequest, packages, show, unpublish, verify};
 pub use release::{
-    ContainerReleaseAttachment, ReleaseReport, ReleaseStorePublish, ReleaseTreeOptions,
-    load_container_release_attachment, release, release_registry_tree,
+    ContainerReleaseAttachment, ReleaseReport, ReleaseRequest, ReleaseStorePublish,
+    ReleaseTreeOptions, load_container_release_attachment, release, release_registry_tree,
 };
 pub use staging::run_stage;
 pub use store_commands::run_store;

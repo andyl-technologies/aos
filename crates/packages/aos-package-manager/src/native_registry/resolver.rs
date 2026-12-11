@@ -13,6 +13,17 @@ use aos_registry_format::consumer::PackageMeta;
 use super::admission::{VerifiedRegistryRoots, catalog_nar_hash};
 use super::solver;
 
+/// Parameters controlling native package scope resolution.
+pub(crate) struct ScopeResolutionRequest<'a> {
+    pub(crate) system: &'a str,
+    pub(crate) roots: Vec<Envelope>,
+    pub(crate) payloads: &'a [aos_deployment_format::model::Artifact],
+    pub(crate) allow_resolution: bool,
+    pub(crate) refresh_names: Option<&'a BTreeSet<String>>,
+    pub(crate) cancellation: &'a aos_activation::adapter::CancellationToken,
+    pub(crate) os_release: Option<&'a aos_module_docs::runtime::OsRelease>,
+}
+
 /// Resolves exact native envelopes from the authenticated registry selection.
 pub(crate) struct NativeRegistry<'a> {
     pub(super) registries: &'a RegistrySet,
@@ -178,20 +189,22 @@ impl<'a> NativeRegistry<'a> {
         self.admission
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_scope(
         &mut self,
-        system: &str,
-        roots: Vec<Envelope>,
-        payloads: &[aos_deployment_format::model::Artifact],
-        allow_resolution: bool,
-        refresh_names: Option<&BTreeSet<String>>,
-        cancellation: &aos_activation::adapter::CancellationToken,
-        os_release: Option<&aos_module_docs::runtime::OsRelease>,
+        request: ScopeResolutionRequest<'_>,
     ) -> Result<(
         aos_deployment_format::model::ResolvedPackages,
         Option<aos_deployment_format::resolution_lock::ResolutionLock>,
     )> {
+        let ScopeResolutionRequest {
+            system,
+            roots,
+            payloads,
+            allow_resolution,
+            refresh_names,
+            cancellation,
+            os_release,
+        } = request;
         if allow_resolution {
             let mut candidates = self.envelopes.values().cloned().collect::<Vec<_>>();
             candidates.retain(|candidate| candidate.system == system);

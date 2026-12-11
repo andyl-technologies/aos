@@ -60,11 +60,13 @@ async fn static_nix_cache_e2e_generates_serves_and_downloads_real_store_path() -
     let report = nixcache::generate_static_cache(
         &registry_dir,
         &output_dir,
-        Some(&key_file),
-        37,
-        None,
-        None,
-        false,
+        &nixcache::StaticCacheOptions {
+            key_path: Some(&key_file),
+            priority: 37,
+            jobs: None,
+            membership: None,
+            no_skip: false,
+        },
         &printer,
     )
     .await?;

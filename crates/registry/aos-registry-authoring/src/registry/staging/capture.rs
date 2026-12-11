@@ -28,6 +28,32 @@ impl DestinationReader {
     }
 }
 
+/// Inputs required to capture an immutable stage candidate revision.
+pub struct StageCaptureRequest<'a> {
+    /// Stage candidate identifier within the local stage store.
+    pub id: &'a str,
+    /// Canonical registry name owning the candidate release.
+    pub registry: &'a str,
+    /// Semver release identifier for the candidate tag.
+    pub release_id: &'a str,
+    /// Authoring branch checked out in `workspace`.
+    pub source_branch: &'a str,
+    /// Clean git worktree containing the prepared candidate commit and signed tag.
+    pub workspace: &'a Path,
+    /// Expected prior revision for compare-and-swap updates, or `None` for revision 1.
+    pub expected_revision: Option<u64>,
+    /// Optional generated static Nix cache directory to capture alongside the origin.
+    pub cache_dir: Option<&'a Path>,
+    /// Required publication destination URLs whose current pointers are snapshotted.
+    pub destinations: &'a [String],
+    /// Authentication options for reading destination snapshots.
+    pub auth: &'a AuthOptions,
+    /// Optional container image publication graph attached to the release.
+    pub container_graph: Option<&'a StageContainerGraph>,
+    /// Additional content-addressed objects belonging to the container graph.
+    pub graph_objects: &'a [StageObject],
+}
+
 impl LocalStageStore {
     /// Captures a new immutable revision against its required destination snapshots.
     ///
@@ -38,21 +64,20 @@ impl LocalStageStore {
     ///
     /// Returns an error for stale revisions, dirty preparation, missing bootstrap
     /// metadata, divergent destinations, incomplete container bytes, or unsafe paths.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn capture(
-        &self,
-        id: &str,
-        registry: &str,
-        release_id: &str,
-        source_branch: &str,
-        workspace: &Path,
-        expected_revision: Option<u64>,
-        cache_dir: Option<&Path>,
-        destinations: &[String],
-        auth: &AuthOptions,
-        container_graph: Option<&StageContainerGraph>,
-        graph_objects: &[StageObject],
-    ) -> Result<StageRecord> {
+    pub async fn capture(&self, request: &StageCaptureRequest<'_>) -> Result<StageRecord> {
+        let StageCaptureRequest {
+            id,
+            registry,
+            release_id,
+            source_branch,
+            workspace,
+            expected_revision,
+            cache_dir,
+            destinations,
+            auth,
+            container_graph,
+            graph_objects,
+        } = *request;
         aos_registry_client::dry_run::refuse_mutation("capture a candidate revision")?;
         validate_stage_id(id)?;
         semver::Version::parse(release_id)?;

@@ -133,6 +133,24 @@ pub(crate) fn record_pending_unqualified_image_selection(
     Ok(())
 }
 
+/// Options controlling [`install_system`].
+#[derive(Clone, Copy, Debug)]
+pub struct InstallSystemOptions<'a> {
+    /// Optional registry name filter.
+    pub registry_filter: Option<&'a str>,
+    /// Optional image format to download instead of staging a live sysroot transition.
+    pub image_format: Option<&'a str>,
+    /// Optional destination path for downloaded image output.
+    pub image_output: Option<&'a str>,
+    /// Print the planned operation without staging or mutating state.
+    pub dry_run: bool,
+    /// Skip interactive confirmation prompts.
+    pub yes: bool,
+    /// Reboot/transition policy for live image rollout.
+    pub transition_mode: SystemTransitionMode,
+    /// Wait for active sessions or workloads to drain before restarting.
+    pub drain: bool,
+}
 
 /// Downloads a sysroot image artifact or rejects direct boot selection installation.
 ///
@@ -144,17 +162,10 @@ pub(crate) fn record_pending_unqualified_image_selection(
 /// Returns an error when the package cannot be resolved, is not a sysroot
 /// package, image admission or staging fails, a required platform operation is
 /// unavailable, or the native image-selection transaction fails.
-#[allow(clippy::too_many_arguments)]
 pub async fn install_system(
     config: &ApmConfig,
     packages: &[String],
-    registry_filter: Option<&str>,
-    image_format: Option<&str>,
-    image_output: Option<&str>,
-    dry_run: bool,
-    yes: bool,
-    transition_mode: SystemTransitionMode,
-    drain: bool,
+    options: &InstallSystemOptions<'_>,
     printer: &Printer,
 ) -> Result<()> {
     if packages.len() != 1 {
@@ -162,7 +173,7 @@ pub async fn install_system(
     }
     let package_name = &packages[0];
     let (registries, closure) =
-        image_prepare::resolve_candidate(config, package_name, registry_filter)?;
+        image_prepare::resolve_candidate(config, package_name, options.registry_filter)?;
     let package = closure
         .closure
         .iter()
@@ -174,20 +185,28 @@ pub async fn install_system(
         "package '{package_name}' is not a sysroot package (missing sysroot = true)"
     );
 
-    if let Some(format) = image_format {
-        return download_image(config, package, format, image_output, dry_run, printer).await;
+    if let Some(format) = options.image_format {
+        return download_image(
+            config,
+            package,
+            format,
+            options.image_output,
+            options.dry_run,
+            printer,
+        )
+        .await;
     }
 
-    image_rollout::preflight_image_selection(config, transition_mode, drain)?;
+    image_rollout::preflight_image_selection(config, options.transition_mode, options.drain)?;
     printer.info(&format!(
         "Stage system image {} {}",
         package.name, package.version
     ));
-    if dry_run {
+    if options.dry_run {
         printer.info("Dry run -- image staging and selection have not run.");
         return Ok(());
     }
-    if !yes && !config.settings.assume_yes {
+    if !options.yes && !config.settings.assume_yes {
         aos_package_manager::confirm::confirm()?;
     }
 
@@ -199,12 +218,18 @@ pub async fn install_system(
         &registries,
         &closure,
         &created_at,
-        image_rollout::is_qualified_image_rollout(transition_mode, drain),
+        image_rollout::is_qualified_image_rollout(options.transition_mode, options.drain),
         cancellation.token(),
         printer,
     )
     .await?;
-    image_rollout::submit_image_selection(config, &candidate, transition_mode, drain, printer)
+    image_rollout::submit_image_selection(
+        config,
+        &candidate,
+        options.transition_mode,
+        options.drain,
+        printer,
+    )
 }
 
 /// Checks for a different sysroot version and stages its image.
@@ -270,13 +295,15 @@ pub async fn upgrade_system(
     install_system(
         config,
         std::slice::from_ref(&current_gen.package_name),
-        Some(&reg_name),
-        None,
-        None,
-        false,
-        yes,
-        transition_mode,
-        drain,
+        &InstallSystemOptions {
+            registry_filter: Some(&reg_name),
+            image_format: None,
+            image_output: None,
+            dry_run: false,
+            yes,
+            transition_mode,
+            drain,
+        },
         printer,
     )
     .await
@@ -721,11 +748,7 @@ mod tests {
         immutable_root: &Path,
         toplevel_link: &Path,
     ) -> Result<ImageGeneration> {
-        load_running_image_generation_from(
-            image_profile,
-            toplevel_link,
-            immutable_root,
-        )
+        load_running_image_generation_from(image_profile, toplevel_link, immutable_root)
     }
 
     #[test]

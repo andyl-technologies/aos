@@ -23,7 +23,7 @@ mod generate;
 mod static_gc;
 
 pub use closure_discovery::{collect_static_cache_roots, registry_has_store_roots};
-pub use generate::{generate_static_cache, generate_static_cache_with_roots};
+pub use generate::{StaticCacheOptions, generate_static_cache, generate_static_cache_with_roots};
 pub use static_gc::{gc_static_cache, gc_static_cache_retaining_paths};
 
 use std::collections::BTreeSet;
