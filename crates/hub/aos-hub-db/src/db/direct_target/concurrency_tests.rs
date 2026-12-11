@@ -15,8 +15,8 @@ use crate::db::NewTopologyOperationTargetRef;
 use crate::db::PlacementScanPresence;
 use crate::db::RegistryPublicationManifestObject;
 use crate::db::SurfaceTarget;
-use aos_hub_model::auth::jwt::Claims;
 use aos_hub_model::auth::jwt::AUTHORIZATION_CLAIMS_VERSION;
+use aos_hub_model::auth::jwt::Claims;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 
@@ -31,17 +31,17 @@ const SCOPE: &str = "cache:00000000000000000000000000000001";
 const GATE: i64 = 923715;
 
 async fn external_original(db: &Database) -> DirectUploadSessionRecord {
+    use crate::storage_authority::ApproveStorageAuthorityAlias;
+    use crate::storage_authority::CreatePhysicalStorageAuthority;
+    use crate::storage_authority::PhysicalStorageAuthorityId;
+    use crate::storage_authority::StorageAuthorityAliasSpec;
+    use crate::storage_authority::StorageAuthorityHost;
     use crate::storage_authority::lease::LeaseAssociation;
     use crate::storage_authority::lease::LeaseCohort;
     use crate::storage_authority::lease::LeaseCredential;
     use crate::storage_authority::lease::LeaseEffect;
     use crate::storage_authority::lease::LeaseInteger;
     use crate::storage_authority::lease::LeasePurpose;
-    use crate::storage_authority::ApproveStorageAuthorityAlias;
-    use crate::storage_authority::CreatePhysicalStorageAuthority;
-    use crate::storage_authority::PhysicalStorageAuthorityId;
-    use crate::storage_authority::StorageAuthorityAliasSpec;
-    use crate::storage_authority::StorageAuthorityHost;
     db.install_write_failure_test_tickets().await.unwrap();
     db.backend
         .execute(
@@ -406,10 +406,11 @@ async fn publication_with_pointers(db: &Database, pointers: &[(&str, &str)]) -> 
     db.backend.execute("UPDATE object_placements SET observed_placement_resource_version = 1,
         observed_write_spec_version = 1, observed_binding_resource_version = 1, provider_version = 'test-incarnation'
         WHERE surface_object_id = ?1 AND placement_id = 2", &vals![object.id]).await.unwrap();
-    assert!(db
-        .advance_registry_publication(publication, "preparing", "writing_pointers", 14)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(publication, "preparing", "writing_pointers", 14)
+            .await
+            .unwrap()
+    );
     let placement = db.surface_placement(2).await.unwrap().unwrap();
     db.begin_registry_pointer_advance(
         publication,
@@ -426,15 +427,15 @@ async fn publication_with_pointers(db: &Database, pointers: &[(&str, &str)]) -> 
 // The guard oracle below signs controlled positive metadata. It tests the real
 // Direct-to-mirror SQL consumer; it does not qualify an SDK/provider execution.
 async fn mirror_reimport_preserves_direct_charge(db: &Database, object_id: i64) {
-    use crate::mirror_guard::sign_mirror_guard_reply;
-    use crate::mirror_guard::verify_mirror_guard_reply;
     use crate::mirror_guard::MirrorGuardExecution;
     use crate::mirror_guard::MirrorGuardIssuer;
     use crate::mirror_guard::MirrorGuardLookup;
     use crate::mirror_guard::MirrorGuardReply;
-    use crate::mirror_work::digest;
+    use crate::mirror_guard::sign_mirror_guard_reply;
+    use crate::mirror_guard::verify_mirror_guard_reply;
     use crate::mirror_work::MirrorOriginal;
     use crate::mirror_work::MirrorVerification;
+    use crate::mirror_work::digest;
     use crate::storage_work::StorageWorkKey;
 
     let prior = db.surface_object_usage(object_id).await.unwrap().unwrap();
@@ -514,15 +515,16 @@ async fn mirror_reimport_preserves_direct_charge(db: &Database, object_id: i64) 
         .await
         .unwrap()
         .unwrap();
-    assert!(db
-        .remove_surface_write_authority(
+    assert!(
+        db.remove_surface_write_authority(
             old.id,
             &old.incarnation_id,
             old.resource_version,
             old.observed_generation.unwrap()
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     db.create_surface_write_authority(
         SurfaceTarget::Registry(1),
         "direct-mirror-authority",
@@ -649,8 +651,8 @@ async fn direct_nonversioned_publication_provenance_survives_restart_and_observa
 }
 
 #[tokio::test]
-async fn direct_publication_postgres_quota_rollback_and_mirror_reimport_preserve_one_logical_charge(
-) {
+async fn direct_publication_postgres_quota_rollback_and_mirror_reimport_preserve_one_logical_charge()
+ {
     let Ok(url) = std::env::var("AOS_HUB_DIRECT_ACCOUNTING_TEST_PG_URL") else {
         return;
     };
@@ -927,8 +929,8 @@ async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
     )
     .await
     .unwrap();
-    assert!(db
-        .commit_direct_upload(
+    assert!(
+        db.commit_direct_upload(
             "deployment",
             &record,
             &evidence,
@@ -939,7 +941,8 @@ async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
             13
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert!(db.surface_object_usage(object).await.unwrap().is_none());
     assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 0);
     assert_eq!(
@@ -1246,11 +1249,12 @@ async fn direct_authority_postgres_concurrent_revoke_rotation_dependency_and_rol
     reset_ticket(&db).await;
     // The original head predicate is repeated after the lock wait. An old
     // retained upload cannot silently adopt the newly registered generation.
-    assert!(db
-        .direct_batch(&record)
-        .checked_batch(&plan(&db, &claims, &record).await)
-        .await
-        .is_err());
+    assert!(
+        db.direct_batch(&record)
+            .checked_batch(&plan(&db, &claims, &record).await)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.cache_write_ticket("cache-single-pre")
             .await
@@ -1287,11 +1291,12 @@ async fn direct_authority_postgres_concurrent_revoke_rotation_dependency_and_rol
         Database::direct_publication_phase_fence("direct-concurrent-publication", true).unwrap(),
     );
     statements.extend(plan(&db, &claims, &record).await);
-    assert!(db
-        .direct_batch(&record)
-        .checked_batch(&statements)
-        .await
-        .is_err());
+    assert!(
+        db.direct_batch(&record)
+            .checked_batch(&statements)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.cache_write_ticket("cache-single-pre")
             .await
@@ -1330,17 +1335,20 @@ async fn direct_authority_postgres_concurrent_revoke_rotation_dependency_and_rol
                     16,
                     None,
                     None,
+                    None,
+                    &[],
                 )
                 .await?;
             Ok(())
         },
     )
     .await;
-    assert!(db
-        .cache_write_ticket("concurrent-new-ticket")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.cache_write_ticket("concurrent-new-ticket")
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     reset_ticket(&db).await;
     let object = db
@@ -1403,11 +1411,12 @@ async fn direct_authority_postgres_concurrent_revoke_rotation_dependency_and_rol
         Database::direct_cache_metadata_fence(1, "signing-nar", &"c".repeat(64), 1, None).unwrap(),
     );
     statements.extend(plan(&db, &claims, &record).await);
-    assert!(db
-        .direct_batch(&record)
-        .checked_batch(&statements)
-        .await
-        .is_err());
+    assert!(
+        db.direct_batch(&record)
+            .checked_batch(&statements)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.cache_write_ticket("cache-single-pre")
             .await

@@ -621,6 +621,8 @@ mod tests {
                 10,
                 None,
                 None,
+                None,
+                &[],
             )
             .await
             .unwrap();
@@ -1049,6 +1051,8 @@ mod tests {
                 10,
                 None,
                 None,
+                None,
+                &[],
             )
             .await
             .unwrap();

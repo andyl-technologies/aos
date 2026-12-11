@@ -2,16 +2,17 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::Digest as _;
 
 use crate::backend::{CheckedStatement, Statement};
-use crate::db::{validate_key_bytes, Database};
+use crate::db::{Database, validate_key_bytes};
 
 use super::types::{
-    digest_text, epoch_assertion_statement, epoch_update_statement, validate_optional_provider_version, validate_stable_key,
-    validate_store_hash, CacheInventoryListedObject, CacheInventoryNarinfoCandidate,
-    CacheObjectPresenceObservation, MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH,
+    CacheInventoryListedObject, CacheInventoryNarinfoCandidate, CacheObjectPresenceObservation,
+    MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH, digest_text, epoch_assertion_statement,
+    epoch_update_statement, validate_optional_provider_version, validate_stable_key,
+    validate_store_hash,
 };
 
 impl Database {
@@ -501,7 +502,10 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1)
                AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
-                 WHERE job.cache_id = ?1 AND job.active_slot = 1)",
+                 WHERE job.cache_id = ?1 AND job.active_slot = 1)
+               AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                 WHERE receipt.cache_id = ?1
+                   AND receipt.state IN ('requested', 'responded'))",
                 vals![
                     cache_id,
                     generation,
@@ -832,8 +836,9 @@ impl Database {
         for reference in &references {
             validate_store_hash(reference)?;
         }
-        let mut statements = vec![Statement::new(
-            "INSERT INTO cache_inventory_narinfo_candidates
+        let mut statements = vec![
+            Statement::new(
+                "INSERT INTO cache_inventory_narinfo_candidates
                  (cache_id, generation, store_hash, placement_id,
                   identity_digest, narinfo_object_key, nar_object_key,
                   store_name, nar_hash, nar_size, file_hash, file_size, compression,
@@ -856,28 +861,29 @@ impl Database {
              WHERE placement.id = ?4 AND placement.cache_id = ?1
                AND inventory.state = 'building' AND inventory.owner_token = ?18
                AND scan.completed_at IS NULL",
-            vals![
-                input.cache_id,
-                input.generation,
-                input.store_hash,
-                input.placement_id,
-                input.identity_digest,
-                input.narinfo_object_key,
-                input.nar_object_key,
-                input.store_name,
-                input.nar_hash,
-                input.nar_size,
-                input.file_hash,
-                input.file_size,
-                input.compression,
-                input.deriver,
-                input.signature,
-                input.content_address,
-                input.published_at,
-                owner_token
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    input.cache_id,
+                    input.generation,
+                    input.store_hash,
+                    input.placement_id,
+                    input.identity_digest,
+                    input.narinfo_object_key,
+                    input.nar_object_key,
+                    input.store_name,
+                    input.nar_hash,
+                    input.nar_size,
+                    input.file_hash,
+                    input.file_size,
+                    input.compression,
+                    input.deriver,
+                    input.signature,
+                    input.content_address,
+                    input.published_at,
+                    owner_token
+                ],
+            )
+            .expecting(1),
+        ];
         for reference in references {
             statements.push(
                 Statement::new(
@@ -1166,7 +1172,21 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                      WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1)
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
-                     WHERE job.cache_id = ?1 AND job.active_slot = 1)
+                     WHERE job.cache_id = ?1
+                       AND (job.active_slot = 1
+                         OR job.created_at >= cache_inventory_generations.created_at
+                         OR (job.finished_at IS NOT NULL
+                           AND job.finished_at >= cache_inventory_generations.created_at)))
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.cache_id = ?1
+                       AND (receipt.state IN ('requested', 'responded')
+                         OR receipt.requested_at >= cache_inventory_generations.created_at
+                         OR (receipt.finalized_at IS NOT NULL
+                           AND receipt.finalized_at >= cache_inventory_generations.created_at)))
+                   AND NOT EXISTS (SELECT 1 FROM cache_gc_plans plan
+                     WHERE plan.cache_id = ?1
+                       AND plan.applied_at IS NOT NULL
+                       AND plan.applied_at >= cache_inventory_generations.created_at)
                    AND EXISTS (SELECT 1 FROM cache_inventory_placement_scans scan
                      WHERE scan.cache_id = ?1 AND scan.generation = ?2)
                    AND NOT EXISTS (SELECT 1 FROM cache_inventory_placement_scans scan
@@ -1347,6 +1367,20 @@ impl Database {
                      SET lifecycle_state = 'active', tombstoned_at = NULL,
                          updated_at = ?3, resource_version = resource_version + 1
                      WHERE cache_id = ?1 AND lifecycle_state = 'tombstoned'
+                       AND (tombstoned_at IS NULL OR tombstoned_at < (
+                         SELECT created_at FROM cache_inventory_generations
+                         WHERE cache_id = ?1 AND generation = ?2))
+                       AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
+                         WHERE job.cache_id = ?1
+                           AND job.surface_object_id = surface_objects.id
+                           AND (job.active_slot = 1
+                             OR job.created_at >= (SELECT created_at
+                               FROM cache_inventory_generations
+                               WHERE cache_id = ?1 AND generation = ?2)
+                             OR (job.finished_at IS NOT NULL
+                               AND job.finished_at >= (SELECT created_at
+                                 FROM cache_inventory_generations
+                                 WHERE cache_id = ?1 AND generation = ?2))))
                        AND object_key IN (
                          SELECT narinfo_object_key
                          FROM cache_inventory_narinfo_candidates
@@ -1365,6 +1399,21 @@ impl Database {
                          published_at = ?3,
                          resource_version = resource_version + 1
                      WHERE cache_id = ?1 AND lifecycle_state = 'tombstoned'
+                       AND (tombstoned_at IS NULL OR tombstoned_at < (
+                         SELECT created_at FROM cache_inventory_generations
+                         WHERE cache_id = ?1 AND generation = ?2))
+                       AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
+                         WHERE job.cache_id = ?1
+                           AND (job.surface_object_id = cache_objects.narinfo_surface_object_id
+                             OR job.surface_object_id = cache_objects.nar_surface_object_id)
+                           AND (job.active_slot = 1
+                             OR job.created_at >= (SELECT created_at
+                               FROM cache_inventory_generations
+                               WHERE cache_id = ?1 AND generation = ?2)
+                             OR (job.finished_at IS NOT NULL
+                               AND job.finished_at >= (SELECT created_at
+                                 FROM cache_inventory_generations
+                                 WHERE cache_id = ?1 AND generation = ?2))))
                        AND EXISTS (SELECT 1
                          FROM cache_inventory_narinfo_candidates candidate
                          WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
@@ -1464,7 +1513,19 @@ impl Database {
                      WHERE cache_id = ?1
                        AND placement_id IN (SELECT placement_id
                          FROM cache_inventory_placement_scans
-                         WHERE cache_id = ?1 AND generation = ?2)",
+                         WHERE cache_id = ?1 AND generation = ?2)
+                       AND NOT (state IN ('deleting', 'missing')
+                         AND observed_at >= (SELECT created_at
+                           FROM cache_inventory_generations
+                           WHERE cache_id = ?1 AND generation = ?2))
+                       AND NOT EXISTS (SELECT 1 FROM surface_objects surface
+                         WHERE surface.id = object_placements.surface_object_id
+                           AND surface.cache_id = object_placements.cache_id
+                           AND surface.lifecycle_state = 'tombstoned'
+                           AND surface.tombstoned_at IS NOT NULL
+                           AND surface.tombstoned_at >= (SELECT created_at
+                             FROM cache_inventory_generations
+                             WHERE cache_id = ?1 AND generation = ?2))",
                     vals![cache_id, generation],
                 )
                 .unchecked(),
@@ -1484,7 +1545,10 @@ impl Database {
                        ON object.cache_id = observation.cache_id
                       AND object.object_key = observation.object_key
                      WHERE observation.cache_id = ?1
-                       AND observation.generation = ?2",
+                       AND observation.generation = ?2
+                       AND NOT EXISTS (SELECT 1 FROM object_placements preserved
+                         WHERE preserved.surface_object_id = object.id
+                           AND preserved.placement_id = observation.placement_id)",
                     vals![cache_id, generation],
                 )
                 .unchecked(),
@@ -1532,6 +1596,7 @@ impl Database {
                     "UPDATE object_placements
                      SET observed_inventory_generation = ?2, observed_at = ?3
                      WHERE cache_id = ?1
+                       AND state NOT IN ('deleting', 'missing')
                        AND placement_id IN (SELECT placement_id
                          FROM cache_inventory_placement_scans
                          WHERE cache_id = ?1 AND generation = ?2)",
@@ -1865,4 +1930,3 @@ fn prune_superseded_cache_inventory_statements(
         .unchecked(),
     ]
 }
-

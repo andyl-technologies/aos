@@ -215,9 +215,11 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
     assert!(phases.iter().any(
         |phase| phase["phase"] == "mutable_objects_promoted" && phase["completedItems"] == "1"
     ));
-    assert!(phases
-        .iter()
-        .any(|phase| phase["phase"] == "response_materialized"));
+    assert!(
+        phases
+            .iter()
+            .any(|phase| phase["phase"] == "response_materialized")
+    );
 
     let usage = db.org_usage(org_id).await.unwrap();
     assert_eq!((usage.used_bytes, usage.object_count), (16, 2));
@@ -320,10 +322,12 @@ async fn cache_upload_batch_returns_replayable_proxy_tickets_in_input_order() {
     assert_eq!(first.uploads.len(), 2);
     assert_eq!(first.uploads[0].path, "nar/bulk-one.nar");
     assert_eq!(first.uploads[1].path, "nar/bulk-two.nar");
-    assert!(first
-        .uploads
-        .iter()
-        .all(|upload| upload.expires_at == 0 && !upload.upload_url.is_empty()));
+    assert!(
+        first
+            .uploads
+            .iter()
+            .all(|upload| upload.expires_at == 0 && !upload.upload_url.is_empty())
+    );
     assert_eq!(
         first
             .uploads
@@ -369,16 +373,19 @@ async fn presigned_preflight_failure_never_creates_a_ticket() {
         .await
         .unwrap()
         .unwrap();
-    assert!(service
-        .mint_presigned_cache_write(&cache, "nar/direct-preflight.nar", 4, 9)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(db
-        .test_cache_write_ticket_for_key("nar/direct-preflight.nar")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .mint_presigned_cache_write(&cache, "nar/direct-preflight.nar", 4, 9)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.test_cache_write_ticket_for_key("nar/direct-preflight.nar")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -717,11 +724,12 @@ async fn narinfo_batch_rejects_uninspectable_hash_before_writing() {
         .unwrap_err();
 
     assert!(matches!(error, RpcError::InvalidArgument(_)));
-    assert!(db
-        .surface_object_named(SurfaceTarget::BinaryCache(cache.id), "fleetgc.narinfo")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.surface_object_named(SurfaceTarget::BinaryCache(cache.id), "fleetgc.narinfo")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -834,10 +842,11 @@ async fn commit_registry_publication_replay_promotes_stranded_ready_head_and_rel
     // `ready`, but `registry_publication_state.current_publication_id` was
     // never flipped.
     lease.acquire(registry_id, pub1, 4).await.unwrap();
-    assert!(db
-        .advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
+            .await
+            .unwrap()
+    );
     let begun = db
         .begin_registry_pointer_advance(
             pub1,
@@ -860,10 +869,11 @@ async fn commit_registry_publication_replay_promotes_stranded_ready_head_and_rel
     db.promote_registry_publication_mutable_objects(pub1)
         .await
         .unwrap();
-    assert!(db
-        .advance_registry_publication(pub1, "writing_pointers", "ready", 7)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub1, "writing_pointers", "ready", 7)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         db.registry_publication_state(registry_id)
             .await
@@ -1740,5 +1750,132 @@ async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed(
             .unwrap()
             .state,
         "active"
+    );
+}
+
+#[tokio::test]
+async fn client_uploads_refuse_replication_tickets_and_missing_narinfo_dependencies() {
+    let (service, db, _lease, auth) = injected_service(vec![], vec![]).await;
+    let cache = db
+        .binary_cache_by_slug("failure/cache")
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = db
+        .reconciled_surface_writer(SurfaceTarget::BinaryCache(cache.id))
+        .await
+        .unwrap();
+    let now = aos_hub_model::clock::now_unix_secs();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_write_state
+               (binding_id, current_write_revision, resource_version, updated_at)
+             VALUES (?1, 1, 1, ?2)
+             ON CONFLICT(binding_id) DO UPDATE SET current_write_revision = 1",
+            &[
+                aos_hub_db::value::Value::Int(placement.binding_id),
+                aos_hub_db::value::Value::Int(now),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Create a real active replication write ticket on the cache placement.
+    let repl_ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl:service-isolation-test",
+            cache.id,
+            placement.id,
+            placement.resource_version,
+            "nar/replicated.nar.zst",
+            16,
+            cache.org_id,
+            16,
+            0,
+            now + 600,
+            now,
+        )
+        .await
+        .unwrap();
+
+    // CACHE-35: resolve_cache_upload_ticket must refuse replication tickets.
+    let resolved = service
+        .resolve_cache_upload_ticket(
+            Some(&auth),
+            &cache.slug,
+            "nar/replicated.nar.zst",
+            &repl_ticket.ticket_id,
+            true,
+        )
+        .await;
+    assert!(
+        matches!(
+            resolved,
+            Err(crate::service::SurfaceWriteOutcome::NotWritable(_))
+        ),
+        "resolve_cache_upload_ticket must refuse replication write tickets"
+    );
+
+    // CACHE-35: upload_cache_object must refuse replication tickets.
+    let encoded_path =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("nar/replicated.nar.zst");
+    let upload_err = service
+        .upload_cache_object(
+            Some(&auth),
+            &cache.stable_id,
+            &repl_ticket.ticket_id,
+            &encoded_path,
+            b"0123456789abcdef",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(upload_err, RpcError::FailedPrecondition(_)),
+        "upload_cache_object must refuse replication write tickets: {upload_err:?}"
+    );
+
+    // CACHE-35: write_cache_object with a replication ticket admission must refuse.
+    let direct_outcome = service
+        .write_cache_object(
+            Some(&auth),
+            &cache,
+            "nar/replicated.nar.zst",
+            b"0123456789abcdef",
+            Some(repl_ticket.clone()),
+        )
+        .await;
+    assert!(
+        matches!(
+            direct_outcome,
+            crate::service::SurfaceWriteOutcome::NotWritable(_)
+        ),
+        "write_cache_object must refuse replication write tickets"
+    );
+
+    // CACHE-9 & CACHE-20: uploading a `.narinfo` whose NAR or References are absent must fail.
+    let missing_nar_body = "\
+StorePath: /nix/store/0000000000000000000000000000009a-pkg\n\
+URL: nar/missing-on-placement.nar.zst\n\
+Compression: zstd\n\
+FileHash: sha256:aaa\n\
+FileSize: 10\n\
+NarHash: sha256:bbb\n\
+NarSize: 20\n\
+References: 0000000000000000000000000000009b-dep\n";
+    let narinfo_outcome = service
+        .write_cache_object_authorized(
+            &cache,
+            "0000000000000000000000000000009a.narinfo",
+            missing_nar_body.as_bytes(),
+            None,
+        )
+        .await;
+    assert!(
+        !matches!(
+            narinfo_outcome,
+            crate::service::SurfaceWriteOutcome::Created
+                | crate::service::SurfaceWriteOutcome::Overwritten
+        ),
+        "narinfo upload must fail when declared NAR or referenced narinfo is missing on placement: {narinfo_outcome:?}"
     );
 }

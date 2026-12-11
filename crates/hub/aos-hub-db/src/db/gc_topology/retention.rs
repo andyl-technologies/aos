@@ -15,6 +15,11 @@ use super::types::{
     validate_store_hash,
 };
 
+/// Maximum duration a `building` retention refresh may remain unfinished
+/// before background maintenance reaps it as failed so crashed workers cannot
+/// strand their subscription indefinitely.
+pub const CACHE_RETENTION_REFRESH_LEASE_TIMEOUT_SECS: i64 = 900;
+
 impl Database {
     /// Creates or replaces one registry-derived retention subscription.
     ///
@@ -642,6 +647,76 @@ impl Database {
         self.backend.checked_batch(&statements).await
     }
 
+    /// Reaps crashed `building` retention refreshes whose `started_at` is at or
+    /// before `stale_before`, marking them `failed` without disturbing active
+    /// roots from the subscription's last complete refresh head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds or database failure.
+    pub async fn reap_stale_cache_retention_refreshes(
+        &self,
+        stale_before: i64,
+        finished_at: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        if !(1..=1000).contains(&limit) {
+            bail!("stale retention refresh reap limit must be between 1 and 1000");
+        }
+        let candidates = self
+            .backend
+            .query(
+                "SELECT refresh_id
+                 FROM cache_retention_refreshes
+                 WHERE state = 'building'
+                   AND started_at <= ?1
+                 ORDER BY started_at, refresh_id
+                 LIMIT ?2",
+                &vals![stale_before, limit],
+            )
+            .await?;
+
+        let mut reaped = 0_u64;
+        for row in candidates {
+            let refresh_id: String = row.get(0)?;
+            let error = "retention refresh lease expired before completion";
+            let statements = [
+                Statement::new(
+                    "UPDATE cache_retention_refreshes
+                     SET state = 'failed',
+                         actual_reason_count = (SELECT COUNT(*) FROM cache_root_reasons
+                           WHERE refresh_id = ?1),
+                         error = ?2,
+                         finished_at = ?3
+                     WHERE refresh_id = ?1
+                       AND state = 'building'
+                       AND started_at <= ?4",
+                    vals![refresh_id, error, finished_at, stale_before],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE cache_retention_subscriptions
+                     SET refresh_state = 'failed',
+                         refresh_error = ?2,
+                         last_refresh_at = ?3,
+                         updated_at = ?3
+                     WHERE id = (SELECT subscription_id
+                       FROM cache_retention_refreshes WHERE refresh_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM cache_retention_refreshes newer
+                         WHERE newer.subscription_id = cache_retention_subscriptions.id
+                           AND newer.started_at > (SELECT started_at
+                             FROM cache_retention_refreshes WHERE refresh_id = ?1))",
+                    vals![refresh_id, error, finished_at],
+                )
+                .unchecked(),
+            ];
+            if self.backend.checked_batch(&statements).await.is_ok() {
+                reaped = reaped.saturating_add(1);
+            }
+        }
+        Ok(reaped)
+    }
+
     /// Creates an indefinite or lease-governed root and advances the root epoch.
     ///
     /// The root, optional first lease, active reason, and cache-state CAS are a
@@ -851,7 +926,7 @@ impl Database {
                  (id, manual_retention_root_id, begins_at, expires_at,
                   renewed_from_lease_id, state, renewed_by, renewed_at,
                   resource_version)
-                 SELECT ?1, root.id, ?2, ?3, head.current_lease_id,
+                 SELECT ?1, root.id, prior.begins_at, ?3, head.current_lease_id,
                         'active', ?4, ?2, 1
                  FROM manual_retention_roots root
                  JOIN manual_retention_lease_heads head
@@ -861,6 +936,7 @@ impl Database {
                  WHERE root.id = ?5 AND root.cache_id = ?6
                    AND root.resource_version = ?7 AND root.deleted_at IS NULL
                    AND root.protection_kind = 'leased' AND prior.state = 'active'
+                   AND ?3 >= prior.expires_at
                    AND EXISTS (SELECT 1 FROM cache_gc_state WHERE cache_id = ?6
                      AND epoch = ?8 AND epoch_owner_token = ?9)",
                 vals![
