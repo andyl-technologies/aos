@@ -25,33 +25,35 @@ pub mod engine {
     };
     pub use crucible_engine::{
         Action, AssertionDef, AssertionId, AssertionPhase, AssertionQuantifierKind,
-        BlackBoxHostOracle, CRASH_RESTART_SCENARIO_NAME, Checkpoint, CheckpointKind,
-        CheckpointTerminalCause, ChoiceTag, CodePoint, ConditionEventLogPrefix, Configuration,
-        ContentAddressedBlobRef, ContentHash, CoverageGuidedCorpusConfig, CoverageGuidedCorpusRun,
-        CoverageGuidedFuzzConfig, CoverageGuidedFuzzRun, DagStore, DagStoreError,
-        DebugCheckpointStride, DebugCliSurfaceContract, DebugCoordinate, DebugGdbEndpoint,
-        DebugReverseStepGrain, Decision, DeliveryOrderDecision, EngineError, EventAttributeValue,
-        EventDiagnosticPayload, EventGraph, EventId, EventKey, EventLevel, EventLog,
-        EventLogCoverageFeedback, EventLogCoverageObservation, EventLogOffset, EventLogTickStamp,
-        EventLogTime, EventPayload, EventSource, ExampleCorpusError, ExampleScenarioVerifyReport,
-        ExecutionFingerprint, FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION,
-        FAULT_CAMPAIGN_FAMILY_NAME, FailureCluster, FailureClusterFinding, FailureClusterReport,
-        FailureClusterReportFailure, FailureClusterReportFormat, FailureClusterReportSet,
-        FailureClusteringResult, FailureFindingsLedger, FailureKind,
-        FailureMinimizationDisposition, FailurePropertyViolationRecord, FailureRecordedEventLog,
-        FailureSignature, FailureSignatureNormalization,
-        FailureSignaturePreservingMinimizationResult, FailureSignaturePreservingMinimizationRun,
-        FailureTimeoutBudgetKind, FailureTimeoutRecord, FailureTriageReplayEvidence,
-        FailureTriageResult, FailureTriageSignatureSelfCheck, FailureTriageSignatureSelfCheckInput,
-        FailureTriageStoredArtifact, FamilySpace, FaultSignalPlan, FindingDiscoveryPath,
-        FindingReproductionArtifact, FingerprintSample, GenesisCheckpoint, GuestMeasurementEvent,
-        GuestMeasurementValue, GuestSemanticMarkerDetail, HAPPY_PATH_SCENARIO_NAME,
-        HostAssertionEvaluator, HostAssertionOutcomeKind, HostAssertionViolation, Icount,
-        IrqVector, LinkDef, LinkLossProbability, LocalDagStore, LogLevel, MarkerId,
-        MaterializationPolicy, MaterializationTrigger, MaterializedSearchMutation,
-        MaterializedSearchPlan, MaterializedState, MemPlace, MemoryCmp, MemoryDagStore,
-        MemoryWidth, MinimizationConfig, MinimizationRun, NetworkFaultSelectable,
-        NetworkLinkDirection, NodeId, NodeTemplate, ObservableEvent, ObservableEventPayload,
+        BlackBoxHostOracle, CRASH_RESTART_SCENARIO_NAME, ChannelRequirement, Checkpoint,
+        CheckpointKind, CheckpointTerminalCause, ChoiceTag, CodePoint, ConditionEventLogPrefix,
+        Configuration, ContentAddressedBlobRef, ContentHash, CoverageGuidedCorpusConfig,
+        CoverageGuidedCorpusRun, CoverageGuidedFuzzConfig, CoverageGuidedFuzzRun, DagStore,
+        DagStoreError, DebugCheckpointStride, DebugCliSurfaceContract, DebugCoordinate,
+        DebugGdbEndpoint, DebugReverseStepGrain, Decision, DeliveryOrderDecision, EngineError,
+        EventAttributeValue, EventDiagnosticPayload, EventGraph, EventId, EventKey, EventLevel,
+        EventLog, EventLogCoverageFeedback, EventLogCoverageObservation, EventLogOffset,
+        EventLogTickStamp, EventLogTime, EventPayload, EventSource, ExampleCorpusError,
+        ExampleScenarioVerifyReport, ExecutionFingerprint,
+        FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION, FAULT_CAMPAIGN_FAMILY_NAME, FailureCluster,
+        FailureClusterFinding, FailureClusterReport, FailureClusterReportFailure,
+        FailureClusterReportFormat, FailureClusterReportSet, FailureClusteringResult,
+        FailureFindingsLedger, FailureKind, FailureMinimizationDisposition,
+        FailurePropertyViolationRecord, FailureRecordedEventLog, FailureSignature,
+        FailureSignatureNormalization, FailureSignaturePreservingMinimizationResult,
+        FailureSignaturePreservingMinimizationRun, FailureTimeoutBudgetKind, FailureTimeoutRecord,
+        FailureTriageReplayEvidence, FailureTriageResult, FailureTriageSignatureSelfCheck,
+        FailureTriageSignatureSelfCheckInput, FailureTriageStoredArtifact, FamilySpace,
+        FaultSignalPlan, FindingDiscoveryPath, FindingReproductionArtifact, FingerprintSample,
+        FormalEventSink, FormalTraceCapabilityError, FormalTraceEvent, GenesisCheckpoint,
+        GuestMeasurementEvent, GuestMeasurementValue, GuestSemanticMarkerDetail,
+        HAPPY_PATH_SCENARIO_NAME, HostAssertionEvaluator, HostAssertionOutcomeKind,
+        HostAssertionViolation, Icount, IrqVector, LeanWorkloadViolation, LinkDef,
+        LinkLossProbability, LocalDagStore, LogLevel, MarkerId, MaterializationPolicy,
+        MaterializationTrigger, MaterializedSearchMutation, MaterializedSearchPlan,
+        MaterializedState, MemPlace, MemoryCmp, MemoryDagStore, MemoryWidth, MinimizationConfig,
+        MinimizationRun, NetworkFaultSelectable, NetworkLinkDirection, NodeId, NodeTemplate,
+        ObservableEvent, ObservableEventPayload, OracleEncoding, OracleHelloCapabilities,
         OverrideDecision, PARTITION_RECOVERY_SCENARIO_NAME, Plan, Predicate, PreemptionDecision,
         PreemptionKind, Properties, Property, QuantumLoop, QuantumOutcome, QuantumRequest,
         ReadyPoint, RecordedAssertionLog, ReplayOracleCheck, ReproductionArtifact,
@@ -68,16 +70,19 @@ pub mod engine {
         SignaturePolicy, SignaturePolicyLevel, SimBackend, SimDuration, SimulationBackend,
         TemporalGraph, TemporalGraphReplayEvidence, TemporalGraphSampledSearchRun,
         TemporalGraphSearchRun, TemporalGraphStoreError, TimerId, TopologyShape, TopologySizeRange,
-        UnifiedGraphOperationEvidence, UnifiedGraphOperationKind, UnifiedGraphOperationReport,
-        VcpuId, VirtualInstant, VirtualTime, VmArchitecture, WhiteBoxPolicy, World,
-        WorldBlockLatency, WorldIoCoreConfig, WorldIoNode, WorldIoNodeKind, WorldNinePLatency,
-        WorldNode, WorldNodeDef, bake, built_in_example_corpus, crash_restart_scenario,
-        fault_campaign_family, happy_path_scenario, is_live_world_network_selection,
-        materialize_search_plans, partition_recovery_scenario, run_fault_campaign_example,
-        try_step, verify_example_scenario_runs,
+        TraceChannel, TraceChannelMask, TraceConfig, TraceProfile, UnifiedGraphOperationEvidence,
+        UnifiedGraphOperationKind, UnifiedGraphOperationReport, VcpuId, VecFormalEventSink,
+        VirtualInstant, VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldBlockLatency,
+        WorldIoCoreConfig, WorldIoNode, WorldIoNodeKind, WorldNinePLatency, WorldNode,
+        WorldNodeDef, bake, built_in_example_corpus, crash_restart_scenario, fault_campaign_family,
+        happy_path_scenario, is_live_world_network_selection, materialize_search_plans,
+        partition_recovery_scenario, run_fault_campaign_example, try_step,
+        verify_example_scenario_runs,
     };
 }
 
+/// External `crucible.formal-oracle.v1` sidecar client, hook trait, and trace buffer.
+pub mod formal_oracle;
 /// Session-owned replay and validation DAG adapters.
 pub mod validation;
 
@@ -131,6 +136,7 @@ mod session_exploration_support;
 #[path = "session/streams.rs"]
 mod session_streams;
 
+pub use formal_oracle::*;
 pub use session_actor::*;
 pub use session_breakpoint_metadata::*;
 pub use session_commands::*;

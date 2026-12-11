@@ -67,6 +67,9 @@ structure OracleSession where
   reset : Json → IO (Except String Unit)
   /-- Attempts one event, returning `(accepted, refusal?)`. -/
   step : Json → IO (Except String (Bool × Option String))
+  /-- Optional rich step callback returning extra structured violation fields
+  (`machine`, `invariant`, `failed_guard`, `causal_event_seqs`, `violation`). -/
+  stepWithMeta : Option (Json → IO (Except String (Bool × Option String × List (String × Json)))) := none
   /-- Renders the current state as JSON. -/
   stateJson : IO Json
 
@@ -171,6 +174,15 @@ private def channelReqJson (req : Crucible.Core.Trace.ChannelRequirement) : Json
     [("channel", Json.str req.channel.name),
      ("min_payload_bytes", Json.num req.minPayloadCapBytes)]
 
+private def runSessionStep (session : OracleSession) (eventJson : Json) :
+    IO (Except String (Bool × Option String × List (String × Json))) := do
+  match session.stepWithMeta with
+  | some fn => fn eventJson
+  | none =>
+    match ← session.step eventJson with
+    | .error msg => return .error msg
+    | .ok (accepted, refusal?) => return .ok (accepted, refusal?, [])
+
 /-- Handles one `serve` request, returning `(response, nextFraming)`. -/
 private def handleRequest (model : OracleModel) (framing : Framing) (session : OracleSession)
     (req : Json) : IO (Json × Framing) := do
@@ -229,9 +241,9 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
     | .error message => return (errorResponse message, framing)
     | .ok eventJson =>
       let idx ← session.stepCount
-      match ← session.step eventJson with
+      match ← runSessionStep session eventJson with
       | .error message => return (errorResponse message, framing)
-      | .ok (accepted, refusal?) =>
+      | .ok (accepted, refusal?, extraFields) =>
         let st ← session.stateJson
         let fields : List (String × Json) :=
           [("ok", Json.bool accepted),
@@ -239,6 +251,7 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
           (match refusal? with
             | some r => [("reason", Json.str r)]
             | none => []) ++
+          extraFields ++
           [("state", st)]
         return (Json.mkObj fields, framing)
   | .ok "step_batch" =>
@@ -251,7 +264,7 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
       let mut allOk : Bool := true
       let mut results : Array Json := #[]
       for ev in events do
-        match ← session.step ev with
+        match ← runSessionStep session ev with
         | .error message =>
           results := results.push <| Json.mkObj
             [("index", Json.num idx),
@@ -261,10 +274,11 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
           idx := idx + 1
           unless continueOnError do
             break
-        | .ok (accepted, refusal?) =>
+        | .ok (accepted, refusal?, extraFields) =>
           let entryFields : List (String × Json) :=
             [("index", Json.num idx), ("ok", Json.bool accepted)] ++
-            (match refusal? with | some r => [("reason", Json.str r)] | none => [])
+            (match refusal? with | some r => [("reason", Json.str r)] | none => []) ++
+            extraFields
           results := results.push (Json.mkObj entryFields)
           idx := idx + 1
           if accepted then
@@ -363,22 +377,23 @@ def checkTrace (model : OracleModel) (framing : Framing) : IO UInt32 := do
           | .ok (.obj m) =>
             (.obj m, fieldOr Bool record "expected_ok" true, fieldOpt String record "expected_reason")
           | _ => (record, true, none)
-        match ← session.step eventJson with
+        match ← runSessionStep session eventJson with
         | .error message =>
           failures := failures.push <| Json.mkObj
             [("index", Json.num checked), ("error", Json.str message)]
-        | .ok (accepted, refusal?) =>
+        | .ok (accepted, refusal?, extraFields) =>
           let reasonMatches :=
             match expectedReason? with
             | none => true
             | some exp => refusal? == some exp
           if accepted != expectedOk || !reasonMatches then
-            failures := failures.push <| Json.mkObj
+            let baseFields : List (String × Json) :=
               [("index", Json.num checked),
                ("expected_ok", Json.bool expectedOk),
                ("actual_ok", Json.bool accepted),
                ("expected_reason", optJson Json.str expectedReason?),
                ("actual_reason", optJson Json.str refusal?)]
+            failures := failures.push <| Json.mkObj (baseFields ++ extraFields)
         checked := checked + 1
   let st ← session.stateJson
   let summary := Json.mkObj

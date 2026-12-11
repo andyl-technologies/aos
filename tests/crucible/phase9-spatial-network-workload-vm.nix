@@ -4,6 +4,7 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase9.spatialNetworkWorkloadVm",
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
@@ -163,6 +164,207 @@
       require_case_marker "$workload_case" "$evidence"
     done
 
+    # Validate the live spatial-network workload pacing & 2-class priority
+    # trace against the proven Lean 4 `spatial-pacing-oracle` (plus fail-closed
+    # negative controls for BDP overshoot and Class 0 priority inversion).
+    ${pkgs.python3}/bin/python3 - \
+      ${crucibleModel}/bin/spatial-pacing-oracle <<'PY'
+    import json
+    import subprocess
+    import sys
+
+    oracle_bin = sys.argv[1]
+
+    def run_check_trace(events):
+        ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+        proc = subprocess.run(
+            [oracle_bin, "check-trace"],
+            input=ndjson,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return proc
+
+    # 1. Positive trace matching the live degraded spatial-fade workload.
+    positive_trace = [
+        {
+            "kind": "node_lifecycle_observed",
+            "virtual_time_ticks": 0,
+            "node_id": "sat-tx",
+            "phase": "boot",
+        },
+        {
+            "kind": "link_state_changed",
+            "virtual_time_ticks": 1000,
+            "link_id": "sat-ground-segment",
+            "up": True,
+            "bandwidth_bps": 10000000,
+            "rtt_us": 5000,
+            "loss_ppm": 0,
+            "beam_id": "clear-sky",
+        },
+        {
+            "kind": "applied_fault_observed",
+            "virtual_time_ticks": 2000,
+            "fault_id": "spatial-fade-token-bucket",
+            "target": "sat-tx-egress",
+            "fault_kind": "token_bucket",
+            "active": True,
+        },
+        {
+            "kind": "link_state_changed",
+            "virtual_time_ticks": 2500,
+            "link_id": "sat-ground-segment",
+            "up": True,
+            "bandwidth_bps": 128000,
+            "rtt_us": 45000,
+            "loss_ppm": 240000,
+            "beam_id": "storm-anvil",
+        },
+        {
+            "kind": "guest_marker_observed",
+            "virtual_time_ticks": 3000,
+            "node_id": "sat-tx",
+            "tag": "enqueue_high",
+            "value": 1,
+        },
+        {
+            "kind": "guest_marker_observed",
+            "virtual_time_ticks": 3100,
+            "node_id": "sat-tx",
+            "tag": "enqueue_bulk",
+            "value": 2,
+        },
+        {
+            "kind": "net_frame_observed",
+            "virtual_time_ticks": 3200,
+            "src_node": "sat-tx",
+            "dst_node": "ground-rx",
+            "link_id": "sat-ground-segment",
+            "priority": 0,
+            "seq": 1,
+            "bytes": 256,
+            "action": "emit",
+            "payload_prefix_hex": "",
+        },
+        {
+            "kind": "net_frame_observed",
+            "virtual_time_ticks": 3400,
+            "src_node": "sat-tx",
+            "dst_node": "ground-rx",
+            "link_id": "sat-ground-segment",
+            "priority": 0,
+            "seq": 1,
+            "bytes": 256,
+            "action": "deliver",
+            "payload_prefix_hex": "",
+        },
+        {
+            "kind": "net_frame_observed",
+            "virtual_time_ticks": 3600,
+            "src_node": "sat-tx",
+            "dst_node": "ground-rx",
+            "link_id": "sat-ground-segment",
+            "priority": 1,
+            "seq": 2,
+            "bytes": 256,
+            "action": "emit",
+            "payload_prefix_hex": "",
+        },
+        {
+            "kind": "net_frame_observed",
+            "virtual_time_ticks": 3800,
+            "src_node": "sat-tx",
+            "dst_node": "ground-rx",
+            "link_id": "sat-ground-segment",
+            "priority": 1,
+            "seq": 2,
+            "bytes": 256,
+            "action": "drop",
+            "payload_prefix_hex": "",
+        },
+    ]
+
+    pos_proc = run_check_trace(positive_trace)
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+    assert pos_verdict["state"]["class0_delivered"] == 1, pos_verdict
+    assert pos_verdict["state"]["dropped_frames"] == 1, pos_verdict
+
+    # 2. Fail-closed negative control: BDP ceiling violation during fade.
+    bdp_violation_trace = [
+        {
+            "kind": "link_state_changed",
+            "virtual_time_ticks": 1000,
+            "link_id": "sat-ground-segment",
+            "up": True,
+            "bandwidth_bps": 128000,
+            "rtt_us": 45000,
+            "loss_ppm": 240000,
+            "beam_id": "storm-anvil",
+        },
+        {
+            "kind": "net_frame_observed",
+            "virtual_time_ticks": 2000,
+            "src_node": "sat-tx",
+            "dst_node": "ground-rx",
+            "link_id": "sat-ground-segment",
+            "priority": 1,
+            "seq": 10,
+            "bytes": 1024,
+            "action": "emit",
+            "payload_prefix_hex": "",
+        },
+    ]
+
+    bdp_proc = run_check_trace(bdp_violation_trace)
+    assert bdp_proc.returncode != 0, "BDP ceiling violation must fail closed"
+    bdp_verdict = json.loads(bdp_proc.stdout)
+    assert bdp_verdict["ok"] is False, bdp_verdict
+    assert bdp_verdict["failures"][0]["actual_reason"] == "bdp_ceiling_exceeded", bdp_verdict
+
+    # 3. Fail-closed negative control: Class 1 bulk emitted ahead of queued Class 0.
+    priority_violation_trace = [
+        {
+            "kind": "link_state_changed",
+            "virtual_time_ticks": 1000,
+            "link_id": "sat-ground-segment",
+            "up": True,
+            "bandwidth_bps": 128000,
+            "rtt_us": 45000,
+            "loss_ppm": 240000,
+            "beam_id": "storm-anvil",
+        },
+        {
+            "kind": "guest_marker_observed",
+            "virtual_time_ticks": 1500,
+            "node_id": "sat-tx",
+            "tag": "enqueue_high",
+            "value": 1,
+        },
+        {
+            "kind": "net_frame_observed",
+            "virtual_time_ticks": 2000,
+            "src_node": "sat-tx",
+            "dst_node": "ground-rx",
+            "link_id": "sat-ground-segment",
+            "priority": 1,
+            "seq": 2,
+            "bytes": 256,
+            "action": "emit",
+            "payload_prefix_hex": "",
+        },
+    ]
+
+    prio_proc = run_check_trace(priority_violation_trace)
+    assert prio_proc.returncode != 0, "Class 0 priority inversion must fail closed"
+    prio_verdict = json.loads(prio_proc.stdout)
+    assert prio_verdict["ok"] is False, prio_verdict
+    assert prio_verdict["failures"][0]["actual_reason"] == "priority_inversion", prio_verdict
+    PY
+
     printf '%s\n' \
       'PASS' \
       'gate=gate:spatial-network-workload' \
@@ -173,6 +375,8 @@
       'spatial_network_qos_priority_preserved=true' \
       'spatial_network_hot_fork_identical=true' \
       'spatial_network_cold_reference_identical=true' \
+      'spatial_pacing_oracle_verified=true' \
+      'spatial_pacing_oracle_negative_controls_failed_closed=true' \
       'check=${attrPath}' \
       > ${resultPath}
     cat ${resultPath}
@@ -185,6 +389,7 @@ in
     memory = 8192;
     headlessVcpuCount = 6;
     rootfsDeps = [
+      crucibleModel
       flight
       guest
       pkgs.qemu-crucible
@@ -194,6 +399,7 @@ in
       pkgs.coreutils
       pkgs.util-linux
       pkgs.grep
+      pkgs.python3
     ];
     testScript = runtimeScript;
   }

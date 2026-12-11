@@ -35,6 +35,8 @@ pub(crate) struct RunArgs {
     /// Stream the live status line alongside the trace.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) watch: bool,
+    #[command(flatten)]
+    pub(crate) formal_oracle: FormalOracleArgs,
     /// Emit a mock failure artifact for gate testing.
     #[cfg(any(test, feature = "test-double"))]
     #[arg(long, hide = true, action = ArgAction::SetTrue)]
@@ -205,6 +207,8 @@ pub(crate) struct ReplayArgs {
     /// Inject and require authenticated bounded host scheduler preemption during live QEMU replay.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) bounded_scheduler_preemption: bool,
+    #[command(flatten)]
+    pub(crate) formal_oracle: FormalOracleArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -436,6 +440,8 @@ pub(crate) struct DebugArgs {
     /// Fail when the guest agent produces no response for this duration.
     #[arg(long, value_name = "dur")]
     pub(crate) guest_idle_timeout: Option<String>,
+    #[command(flatten)]
+    pub(crate) formal_oracle: FormalOracleArgs,
     #[command(subcommand)]
     pub(crate) verb: Option<DebugVerbArgs>,
 }

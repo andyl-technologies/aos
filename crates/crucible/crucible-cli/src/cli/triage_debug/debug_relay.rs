@@ -17,6 +17,7 @@ pub(crate) fn plan_debug_invocation(
         ));
     }
 
+    args.formal_oracle.validate_static()?;
     let target = debug_target(args)?;
     if let DebugPlanTarget::Session(session) = &target {
         parse_debug_session_ref(session)?;

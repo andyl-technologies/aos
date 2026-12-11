@@ -79,7 +79,8 @@ structure Program where
 under `vectors/`. -/
 def modelCommands : List String :=
   ["control-lifecycle", "node-contract", "order-key", "rng-domain",
-   "rr-boundary", "scheduler", "shmem", "spsc-ring", "time-grid", "trace-profile"]
+   "rr-boundary", "scheduler", "shmem", "spsc-ring", "time-grid", "trace-profile",
+   "workload"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -157,10 +158,11 @@ def crucibleEngine : Program where
      "Crucible.Core.Time", "Crucible.Core.Trace",
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
      "Crucible.Engine.Scheduler.HeldStop", "Crucible.Engine.Scheduler.Horizon",
-     "Crucible.Engine.Scheduler.RunJournal", "Crucible.NodeContract"]
+     "Crucible.Engine.Scheduler.RunJournal", "Crucible.NodeContract",
+     "Crucible.Workload.Env"]
   vectors :=
     ["node-contract", "order-key", "rng-domain", "scheduler", "time-grid",
-     "trace-profile"]
+     "trace-profile", "workload"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -191,8 +193,12 @@ def crucibleCli : Program where
   name := "crucible-cli"
   role := "Operator command-line interface issuing control-plane RPCs and " ++
     "rendering read-only observations, traces, and campaign status."
-  modules := ["Crucible.Core.Trace"]
-  vectors := ["trace-profile"]
+  modules :=
+    ["Crucible.Core.Trace", "Crucible.Workload", "Crucible.Workload.Env",
+     "Crucible.Workload.Main", "Crucible.Workload.NetQueue",
+     "Crucible.Workload.SpatialPacing", "Crucible.Workload.Spec",
+     "Crucible.Workload.Storage"]
+  vectors := ["trace-profile", "workload"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]

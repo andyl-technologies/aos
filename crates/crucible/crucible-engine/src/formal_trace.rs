@@ -515,8 +515,48 @@ pub enum OracleEncoding {
     /// Newline-delimited JSON matching [`FORMAL_ORACLE_SCHEMA_VERSION`].
     #[default]
     Ndjson,
-    /// Compact binary framing version 1.
+    /// Compact binary framing version 1 (`u32be len | json-utf8`).
     BinaryV1,
+}
+
+impl OracleEncoding {
+    /// Parses a wire encoding name in canonical `snake_case` or `kebab-case`.
+    #[must_use]
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name {
+            "ndjson" => Some(Self::Ndjson),
+            "binary_v1" | "binary-v1" | "length_prefixed" | "length-prefixed" => {
+                Some(Self::BinaryV1)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical `snake_case` wire name for this encoding.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ndjson => "ndjson",
+            Self::BinaryV1 => "binary_v1",
+        }
+    }
+}
+
+impl fmt::Display for OracleEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OracleEncoding {
+    type Err = ParseTraceNameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_name(s).ok_or_else(|| ParseTraceNameError {
+            kind: "encoding",
+            input: s.to_owned(),
+        })
+    }
 }
 
 /// One channel requirement declared by an oracle during capability handshake.
@@ -973,6 +1013,102 @@ pub enum FormalTraceEvent {
         /// Canonical reason triggering the seal (`"size_threshold"` or `"modeled_stop"`).
         stop_reason: String,
     },
+
+    /// One workload network frame was emitted, delivered, or dropped on a link.
+    NetFrameObserved {
+        /// Virtual time at which the frame transition occurred in ticks.
+        virtual_time_ticks: u64,
+        /// Logical source node identifier.
+        src_node: String,
+        /// Logical destination node identifier.
+        dst_node: String,
+        /// Logical link or segment identifier.
+        link_id: String,
+        /// Application or QoS traffic priority class (`0` = highest).
+        priority: u32,
+        /// Sequence number assigned to the observed frame.
+        seq: u64,
+        /// Total wire length of the frame in bytes.
+        bytes: u32,
+        /// Canonical action label (`"tx"`, `"rx"`, `"drop"`, `"enqueue"`, etc.).
+        action: String,
+        /// Hex-encoded leading payload prefix bounded by `net_payload_prefix_bytes`.
+        #[serde(default)]
+        payload_prefix_hex: String,
+    },
+
+    /// One workload network link changed operational state or impairment parameters.
+    LinkStateChanged {
+        /// Virtual time at which the link state transition took effect in ticks.
+        virtual_time_ticks: u64,
+        /// Logical link or segment identifier.
+        link_id: String,
+        /// Whether the link is operationally up.
+        up: bool,
+        /// Effective link bandwidth in bits per second.
+        bandwidth_bps: u64,
+        /// Effective round-trip propagation delay in microseconds.
+        rtt_us: u64,
+        /// Effective packet loss rate in parts per million (`0..=1_000_000`).
+        loss_ppm: u32,
+        /// Active beam, corridor, or spatial topology slice identifier.
+        #[serde(default)]
+        beam_id: String,
+    },
+
+    /// One workload block or storage I/O operation was observed on a node.
+    DiskOpObserved {
+        /// Virtual time at which the disk operation occurred in ticks.
+        virtual_time_ticks: u64,
+        /// Logical node identifier owning the block device.
+        node_id: String,
+        /// Canonical operation kind (`"read"`, `"write"`, `"flush"`, `"discard"`, etc.).
+        op_kind: String,
+        /// Logical block address targeted by the operation.
+        lba: u64,
+        /// Byte length of the operation.
+        len_bytes: u32,
+        /// Monotonic storage or crash-consistency epoch.
+        epoch: u64,
+    },
+
+    /// One workload node transitioned between lifecycle phases.
+    NodeLifecycleObserved {
+        /// Virtual time at which the lifecycle transition occurred in ticks.
+        virtual_time_ticks: u64,
+        /// Logical node identifier.
+        node_id: String,
+        /// Canonical lifecycle phase label (`"booting"`, `"ready"`, `"crashed"`, `"restarted"`, etc.).
+        phase: String,
+    },
+
+    /// One scheduled or spatial fault signal became active or cleared.
+    AppliedFaultObserved {
+        /// Virtual time at which the fault transition took effect in ticks.
+        virtual_time_ticks: u64,
+        /// Stable identifier of the fault binding or rule.
+        fault_id: String,
+        /// Target object identifier (node, link, queue, or disk).
+        target: String,
+        /// Canonical fault mechanism label; serialized as `"fault_kind"` on the
+        /// wire so it does not collide with the `"kind"` envelope tag.
+        #[serde(rename = "fault_kind")]
+        kind: String,
+        /// `true` when the fault effect is active; `false` when cleared.
+        active: bool,
+    },
+
+    /// One guest-emitted semantic or assertion marker was observed.
+    GuestMarkerObserved {
+        /// Virtual time at which the guest marker was emitted in ticks.
+        virtual_time_ticks: u64,
+        /// Logical node identifier whose guest emitted the marker.
+        node_id: String,
+        /// Symbolic marker tag name.
+        tag: String,
+        /// Numeric payload associated with the marker.
+        value: u64,
+    },
 }
 
 impl FormalTraceEvent {
@@ -999,6 +1135,13 @@ impl FormalTraceEvent {
             | Self::SchedulerAdmissionReplan { .. }
             | Self::SchedulerHeldStop { .. }
             | Self::SchedulerRunJournalSealed { .. } => TraceChannel::SCHEDULER,
+            Self::NetFrameObserved { .. } | Self::LinkStateChanged { .. } => {
+                TraceChannel::NET_FRAMES
+            }
+            Self::DiskOpObserved { .. } => TraceChannel::DISK_IO,
+            Self::NodeLifecycleObserved { .. } => TraceChannel::LIFECYCLE,
+            Self::AppliedFaultObserved { .. } => TraceChannel::FAULT_SIGNAL,
+            Self::GuestMarkerObserved { .. } => TraceChannel::GUEST_MARKERS,
         }
     }
 
@@ -1025,6 +1168,12 @@ impl FormalTraceEvent {
             Self::SchedulerAdmissionReplan { .. } => "scheduler_admission_replan",
             Self::SchedulerHeldStop { .. } => "scheduler_held_stop",
             Self::SchedulerRunJournalSealed { .. } => "scheduler_run_journal_sealed",
+            Self::NetFrameObserved { .. } => "net_frame_observed",
+            Self::LinkStateChanged { .. } => "link_state_changed",
+            Self::DiskOpObserved { .. } => "disk_op_observed",
+            Self::NodeLifecycleObserved { .. } => "node_lifecycle_observed",
+            Self::AppliedFaultObserved { .. } => "applied_fault_observed",
+            Self::GuestMarkerObserved { .. } => "guest_marker_observed",
         }
     }
 }
@@ -1715,5 +1864,124 @@ mod tests {
             }
         });
         assert!(called);
+    }
+
+    #[test]
+    fn workload_events_roundtrip_json_and_map_to_expected_channels() -> TestResult {
+        let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
+            (
+                FormalTraceEvent::NetFrameObserved {
+                    virtual_time_ticks: 50_000,
+                    src_node: "sat-tx".to_owned(),
+                    dst_node: "ground-rx".to_owned(),
+                    link_id: "sat-ground-segment".to_owned(),
+                    priority: 0,
+                    seq: 7,
+                    bytes: 256,
+                    action: "tx".to_owned(),
+                    payload_prefix_hex: "deadbeef".to_owned(),
+                },
+                TraceChannel::NET_FRAMES,
+                "net_frame_observed",
+            ),
+            (
+                FormalTraceEvent::LinkStateChanged {
+                    virtual_time_ticks: 100_000,
+                    link_id: "sat-ground-segment".to_owned(),
+                    up: true,
+                    bandwidth_bps: 128_000,
+                    rtt_us: 45_000,
+                    loss_ppm: 240_000,
+                    beam_id: "storm-anvil-1".to_owned(),
+                },
+                TraceChannel::NET_FRAMES,
+                "link_state_changed",
+            ),
+            (
+                FormalTraceEvent::DiskOpObserved {
+                    virtual_time_ticks: 150_000,
+                    node_id: "storage-0".to_owned(),
+                    op_kind: "write".to_owned(),
+                    lba: 4096,
+                    len_bytes: 512,
+                    epoch: 3,
+                },
+                TraceChannel::DISK_IO,
+                "disk_op_observed",
+            ),
+            (
+                FormalTraceEvent::NodeLifecycleObserved {
+                    virtual_time_ticks: 200_000,
+                    node_id: "sat-tx".to_owned(),
+                    phase: "ready".to_owned(),
+                },
+                TraceChannel::LIFECYCLE,
+                "node_lifecycle_observed",
+            ),
+            (
+                FormalTraceEvent::AppliedFaultObserved {
+                    virtual_time_ticks: 250_000,
+                    fault_id: "spatial-fade-token-bucket".to_owned(),
+                    target: "sat-tx-egress".to_owned(),
+                    kind: "token_bucket".to_owned(),
+                    active: true,
+                },
+                TraceChannel::FAULT_SIGNAL,
+                "applied_fault_observed",
+            ),
+            (
+                FormalTraceEvent::GuestMarkerObserved {
+                    virtual_time_ticks: 300_000,
+                    node_id: "ground-rx".to_owned(),
+                    tag: "pacing_summary".to_owned(),
+                    value: 26,
+                },
+                TraceChannel::GUEST_MARKERS,
+                "guest_marker_observed",
+            ),
+        ];
+
+        let net_sink = VecFormalEventSink::from_profile(TraceProfile::WorkloadNet);
+        let full_sink = VecFormalEventSink::from_profile(TraceProfile::WorkloadFull);
+
+        for (event, expected_channel, expected_kind) in &cases {
+            assert_eq!(event.channel(), *expected_channel);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            net_sink.record(event.clone());
+            full_sink.record(event.clone());
+        }
+
+        // WorkloadNet excludes DISK_IO while WorkloadFull captures all 6 events.
+        assert_eq!(net_sink.len(), 5);
+        assert_eq!(full_sink.len(), 6);
+
+        assert_eq!(
+            OracleEncoding::parse_name("ndjson"),
+            Some(OracleEncoding::Ndjson)
+        );
+        assert_eq!(
+            OracleEncoding::parse_name("binary-v1"),
+            Some(OracleEncoding::BinaryV1)
+        );
+        assert_eq!(
+            OracleEncoding::parse_name("binary_v1"),
+            Some(OracleEncoding::BinaryV1)
+        );
+        assert_eq!(
+            "binary-v1".parse::<OracleEncoding>()?,
+            OracleEncoding::BinaryV1
+        );
+        assert!("bogus".parse::<OracleEncoding>().is_err());
+        Ok(())
     }
 }

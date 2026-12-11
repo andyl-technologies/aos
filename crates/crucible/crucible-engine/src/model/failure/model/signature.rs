@@ -434,6 +434,140 @@ impl FailureTimeoutRecord {
     }
 }
 
+/// Canonical domain separator for [`LeanWorkloadViolation`] evidence digests.
+const LEAN_WORKLOAD_VIOLATION_DOMAIN: &str = "crucible.lean-workload-violation.v1";
+
+/// Formal-oracle workload invariant violation record consumed by failure
+/// signature construction.
+///
+/// Captures the stable oracle identity, specification/binary digest, violated
+/// invariant name, and failed guard reported over `crucible.formal-oracle.v1`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LeanWorkloadViolation {
+    /// Stable identifier of the formal oracle that detected the violation.
+    pub oracle_id: String,
+    /// Content digest of the formal oracle binary or specification revision.
+    pub oracle_digest: String,
+    /// Violated invariant name reported by the formal model.
+    pub invariant: String,
+    /// Failed guard or refusal tag reported by the formal model.
+    pub failed_guard: String,
+    /// Optional faulting node attributed to the violation.
+    pub node: Option<NodeId>,
+    /// Optional absolute retired instruction count for reports only.
+    pub at_icount: Option<Icount>,
+}
+
+impl LeanWorkloadViolation {
+    /// Builds a formal-oracle workload violation record.
+    #[must_use]
+    pub fn new(
+        oracle_id: impl Into<String>,
+        oracle_digest: impl Into<String>,
+        invariant: impl Into<String>,
+        failed_guard: impl Into<String>,
+    ) -> Self {
+        Self {
+            oracle_id: oracle_id.into(),
+            oracle_digest: oracle_digest.into(),
+            invariant: invariant.into(),
+            failed_guard: failed_guard.into(),
+            node: None,
+            at_icount: None,
+        }
+    }
+
+    /// Attaches an attributed faulting node to this violation record.
+    #[must_use]
+    pub fn with_node(mut self, node: NodeId) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// Attaches a report-only retired instruction count to this violation record.
+    #[must_use]
+    pub const fn with_icount(mut self, at_icount: Icount) -> Self {
+        self.at_icount = Some(at_icount);
+        self
+    }
+
+    /// Returns the deterministic property key used to cluster this violation.
+    #[must_use]
+    pub fn property_key(&self) -> FailurePropertyKey {
+        FailurePropertyKey {
+            id: AssertionId::from_name(format!(
+                "lean_workload_violation:{}:{}:{}:{}:{}:{}",
+                self.oracle_id.len(),
+                self.oracle_id,
+                self.invariant.len(),
+                self.invariant,
+                self.failed_guard.len(),
+                self.failed_guard
+            )),
+            quantifier: AssertionQuantifierKind::Always,
+        }
+    }
+
+    /// Returns the first attributable failing point for this violation.
+    #[must_use]
+    pub fn first_failing_point(&self) -> FailureFirstFailingPoint {
+        self.first_failing_point_with(&FailureSymmetryCanonicalizer::identity(
+            ContentHash::default(),
+        ))
+    }
+
+    /// Returns the first attributable failing point under a symmetry relabeling.
+    #[must_use]
+    pub fn first_failing_point_with(
+        &self,
+        canonicalizer: &FailureSymmetryCanonicalizer,
+    ) -> FailureFirstFailingPoint {
+        FailureFirstFailingPoint {
+            event_kind: String::from("lean_workload_violation"),
+            faulting_node: canonicalizer.canonical_node_option(&self.node),
+        }
+    }
+
+    /// Returns the canonical material encoding oracle identity, digest,
+    /// invariant, and failed guard.
+    #[must_use]
+    pub fn canonical_material(&self) -> String {
+        let mut lines = vec![
+            format!("oracle_id={}:{}", self.oracle_id.len(), self.oracle_id),
+            format!(
+                "oracle_digest={}:{}",
+                self.oracle_digest.len(),
+                self.oracle_digest
+            ),
+            format!("invariant={}:{}", self.invariant.len(), self.invariant),
+            format!(
+                "failed_guard={}:{}",
+                self.failed_guard.len(),
+                self.failed_guard
+            ),
+        ];
+        if let Some(node) = &self.node {
+            lines.push(format!("node={}:{}", node.name.len(), node.name));
+        }
+        lines.join("\n")
+    }
+
+    /// Returns the deterministic content address of this violation record.
+    #[must_use]
+    pub fn content_hash(&self) -> ContentHash {
+        ContentHash::from_canonical_material(
+            LEAN_WORKLOAD_VIOLATION_DOMAIN,
+            &self.canonical_material(),
+        )
+    }
+
+    /// Converts this violation into a deterministic [`FailureSignature`].
+    #[must_use]
+    pub fn to_failure_signature(&self, coverage_fingerprint: ContentHash) -> FailureSignature {
+        FailureSignature::from_lean_workload_violation(self, coverage_fingerprint, None)
+    }
+}
+
 /// Deterministic, content-addressed root-cause signature for one finding.
 ///
 /// The tuple is computed from stored finding artifacts, violation records, and
@@ -643,6 +777,59 @@ impl FailureSignature {
         })
     }
 
+    /// Builds a deterministic signature for a formal-oracle workload invariant
+    /// violation.
+    ///
+    /// Integrates with existing [`FailureKind::PropertyViolation`] triage and
+    /// clustering pipelines while keying `oracle_id`, `oracle_digest`,
+    /// `invariant`, and `failed_guard` deterministically into the property key,
+    /// evidence binding, and causal cone.
+    #[must_use]
+    pub fn from_lean_workload_violation(
+        violation: &LeanWorkloadViolation,
+        coverage_fingerprint: ContentHash,
+        causal_cone_suffix: Option<&str>,
+    ) -> Self {
+        Self::from_lean_workload_violation_with_normalization(
+            violation,
+            coverage_fingerprint,
+            causal_cone_suffix,
+            &FailureSignatureNormalization::identity(),
+        )
+    }
+
+    /// Builds a deterministic signature for a formal-oracle workload invariant
+    /// violation with explicit symmetry normalization.
+    #[must_use]
+    pub fn from_lean_workload_violation_with_normalization(
+        violation: &LeanWorkloadViolation,
+        coverage_fingerprint: ContentHash,
+        causal_cone_suffix: Option<&str>,
+        normalization: &FailureSignatureNormalization,
+    ) -> Self {
+        let canonicalizer = FailureSymmetryCanonicalizer::new(
+            coverage_fingerprint,
+            normalization.symmetry_classes.clone(),
+        );
+        let cone_material = match causal_cone_suffix {
+            Some(suffix) if !suffix.is_empty() => {
+                format!("{}\ncausal_suffix={suffix}", violation.canonical_material())
+            }
+            _ => violation.canonical_material(),
+        };
+        let causal_cone = FailureCausalCone::from_canonical_material(cone_material);
+        Self {
+            failure_kind: FailureKind::PropertyViolation,
+            property: Some(violation.property_key()),
+            first_failing_point: violation.first_failing_point_with(&canonicalizer),
+            coverage_class: FailureCoverageClass::from_coverage_fingerprint(coverage_fingerprint),
+            evidence_binding: violation.content_hash(),
+            causal_slice_hash: Some(causal_cone.content_hash()),
+            causal_cone: Some(causal_cone),
+            at_icount_report_only: violation.at_icount,
+        }
+    }
+
     /// Returns the deterministic content address of this signature tuple.
     #[must_use]
     pub fn content_hash(&self) -> ContentHash {
@@ -673,5 +860,93 @@ impl FailureSignature {
         policy: SignaturePolicy,
     ) -> Result<FailureSignatureKey, EngineError> {
         policy.signature_key(self)
+    }
+}
+
+#[cfg(test)]
+mod lean_workload_violation_tests {
+    use super::*;
+
+    #[test]
+    fn lean_workload_violation_mints_deterministic_signatures_across_all_policies()
+    -> Result<(), EngineError> {
+        let coverage = ContentHash::from_bytes(b"spatial-pacing-coverage");
+        let v1 = LeanWorkloadViolation::new(
+            "crucible-workload/spatial-pacing",
+            "blake3:digest-v1",
+            "qos_priority_preservation",
+            "class0_below_class1_ratio",
+        )
+        .with_node(NodeId {
+            name: String::from("sat-tx"),
+        })
+        .with_icount(Icount { retired: 42_000 });
+        let v1_repeat = v1.clone();
+        let v1_other_digest = LeanWorkloadViolation::new(
+            "crucible-workload/spatial-pacing",
+            "blake3:digest-v2",
+            "qos_priority_preservation",
+            "class0_below_class1_ratio",
+        )
+        .with_node(NodeId {
+            name: String::from("sat-tx"),
+        })
+        .with_icount(Icount { retired: 42_000 });
+        let v2_other_guard = LeanWorkloadViolation::new(
+            "crucible-workload/spatial-pacing",
+            "blake3:digest-v1",
+            "bdp_pacing_bound",
+            "burst_exceeds_bdp",
+        );
+
+        let sig1 = v1.to_failure_signature(coverage);
+        let sig1_repeat = v1_repeat.to_failure_signature(coverage);
+        let sig1_other_digest = v1_other_digest.to_failure_signature(coverage);
+        let sig2 = v2_other_guard.to_failure_signature(coverage);
+
+        assert_eq!(sig1.failure_kind, FailureKind::PropertyViolation);
+        assert_eq!(
+            sig1.first_failing_point.event_kind,
+            "lean_workload_violation"
+        );
+        assert_eq!(sig1.content_hash(), sig1_repeat.content_hash());
+        assert_ne!(sig1.content_hash(), sig1_other_digest.content_hash());
+        assert_ne!(sig1.content_hash(), sig2.content_hash());
+
+        // Coarse and default policies cluster the same (oracle_id, invariant, failed_guard)
+        // across oracle digest revisions, while fine and exact separate distinct digests.
+        assert_eq!(
+            sig1.signature_key(SignaturePolicy::coarse())?
+                .content_hash(),
+            sig1_other_digest
+                .signature_key(SignaturePolicy::coarse())?
+                .content_hash()
+        );
+        assert_eq!(
+            sig1.signature_key(SignaturePolicy::default_policy())?
+                .content_hash(),
+            sig1_other_digest
+                .signature_key(SignaturePolicy::default_policy())?
+                .content_hash()
+        );
+        assert_ne!(
+            sig1.signature_key(SignaturePolicy::fine())?.content_hash(),
+            sig1_other_digest
+                .signature_key(SignaturePolicy::fine())?
+                .content_hash()
+        );
+        assert_ne!(
+            sig1.signature_key(SignaturePolicy::exact())?.content_hash(),
+            sig1_other_digest
+                .signature_key(SignaturePolicy::exact())?
+                .content_hash()
+        );
+        assert_ne!(
+            sig1.signature_key(SignaturePolicy::coarse())?
+                .content_hash(),
+            sig2.signature_key(SignaturePolicy::coarse())?
+                .content_hash()
+        );
+        Ok(())
     }
 }

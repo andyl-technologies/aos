@@ -188,6 +188,9 @@ pub enum PauseReason {
         /// The completed step mode.
         mode: StepMode,
     },
+    /// A formal oracle reported an invariant violation at the current quantum
+    /// boundary in [`FormalOracleMode::Break`] mode (zero quantum slip).
+    OracleViolation(Box<FormalOracleViolation>),
 }
 
 /// Closed pause-reason kind set used by lifecycle model checks.
@@ -201,15 +204,18 @@ pub enum PauseReasonKind {
     Breakpoint,
     /// Bounded step completed.
     StepComplete,
+    /// Formal oracle suspended the run on an invariant violation.
+    OracleViolation,
 }
 
 impl PauseReasonKind {
     /// The closed pause-reason vocabulary.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Instantiated,
         Self::UserRequested,
         Self::Breakpoint,
         Self::StepComplete,
+        Self::OracleViolation,
     ];
 }
 
@@ -220,6 +226,7 @@ impl From<&PauseReason> for PauseReasonKind {
             PauseReason::UserRequested => Self::UserRequested,
             PauseReason::Breakpoint { .. } => Self::Breakpoint,
             PauseReason::StepComplete { .. } => Self::StepComplete,
+            PauseReason::OracleViolation(_) => Self::OracleViolation,
         }
     }
 }

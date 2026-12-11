@@ -16,6 +16,13 @@ import Crucible.Protocol.Control
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
 import Crucible.Vm.RrBoundary
+import Crucible.Workload
+import Crucible.Workload.Env
+import Crucible.Workload.Main
+import Crucible.Workload.NetQueue
+import Crucible.Workload.SpatialPacing
+import Crucible.Workload.Spec
+import Crucible.Workload.Storage
 
 /-!
 # Crucible formal model
@@ -67,4 +74,21 @@ policy, and nine-program privilege and license boundaries.
 * `Crucible.Engine.Scheduler.RunJournal` — `RunJournal` 8 MiB size-and-stop-only
   sealing invariance across checkpoint, pause, fork, wall-clock, and worker count.
 * `Crucible.Programs` — nine-program architectural table and boundary theorems.
+* `Crucible.Workload` — barrel module re-exporting the zero-dependency Lean 4
+  User SDK (`Env`, `Spec`, `NetQueue`, `Storage`, `Main`, `SpatialPacing`).
+* `Crucible.Workload.Env` — canonical `WorldObs` types and
+  `crucible.formal-oracle.v1` JSON wire codecs (`net_frame_observed`,
+  `link_state_changed`, `disk_op_observed`, `node_lifecycle_observed`,
+  `applied_fault_observed`, `guest_marker_observed`).
+* `Crucible.Workload.Spec` — `WorkloadSpec` interface, `Violation` metadata,
+  and generic invariant/replay preservation proofs.
+* `Crucible.Workload.NetQueue` — proven `TokenBucket`, `PriorityQueue`,
+  `InFlightWindow`, and `HandoverState` networking primitives with weakened
+  counterexamples.
+* `Crucible.Workload.Storage` — proven `DurableLog` crash-consistency and
+  `fsync` durability primitives with weakened counterexample.
+* `Crucible.Workload.Main` — drop-in `Crucible.Workload.serveMain` executable
+  runtime for `serve` and `check-trace` with structured break-on-violation JSON.
+* `Crucible.Workload.SpatialPacing` — pilot spatial-network packet pacing & QoS
+  `WorkloadSpec` compiled into `spatial-pacing-oracle`.
 -/
