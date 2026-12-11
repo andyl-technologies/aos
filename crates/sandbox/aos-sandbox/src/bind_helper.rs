@@ -457,18 +457,22 @@ fn sync_one_attachment(
                 let _ = fs::set_permissions(&index_path, fs::Permissions::from_mode(0o644));
             }
 
-            // Acquire a durable `terrane-cached` lease for the `public` domain
-            // cache so S3-FIFO eviction cannot drop entries while mounted in the
-            // sandbox. Skip the `public` cache socket for `private/*` domains so
-            // private attachments never probe or pin entries in the public cache.
-            let acquired_lease = if domain == "public" && !job.terrane_ipc_dir.is_empty() {
-                try_acquire_cache_lease(
-                    Path::new(&job.terrane_ipc_dir),
-                    &resolved.sealed_file_ids,
-                    SANDBOX_CACHE_LEASE_TTL_SECS,
-                )
-                .ok()
-                .flatten()
+            // Acquire a durable `terrane-cached` lease on the domain-isolated
+            // cache socket (`domains/public` or `domains/private-<name>`) so
+            // S3-FIFO eviction cannot drop entries while mounted, without ever
+            // probing `public`'s socket for private attachments.
+            let acquired_lease = if !job.terrane_ipc_dir.is_empty() {
+                crate::scoped_store::domain_cache_ipc_dir(Path::new(&job.terrane_ipc_dir), domain)
+                    .ok()
+                    .and_then(|dom_ipc| {
+                        try_acquire_cache_lease(
+                            &dom_ipc,
+                            &resolved.sealed_file_ids,
+                            SANDBOX_CACHE_LEASE_TTL_SECS,
+                        )
+                        .ok()
+                        .flatten()
+                    })
             } else {
                 None
             };

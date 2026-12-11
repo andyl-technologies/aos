@@ -24,11 +24,13 @@ rustix = { workspace = true, features = ["fs", "mount", "net", "process", "termi
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+terrane-catalog = { workspace = true }
 terrane-checkout = { workspace = true }
 terrane-core = { workspace = true }
 terrane-format = { workspace = true }
 terrane-host-ipc = { workspace = true }
 terrane-index = { workspace = true }
+terrane-nar = { workspace = true }
 terrane-pack = { workspace = true }
 terrane-store = { workspace = true }
 thiserror = { workspace = true }

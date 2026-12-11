@@ -444,6 +444,10 @@ pub(crate) fn run_net_up_helper(
     all: &BTreeMap<u64, LoadedSandbox>,
 ) -> Result<(), String> {
     let id = sbx.meta.id;
+    if sbx.spec.network.is_offline() {
+        let job = json!({ "offline": true });
+        return run_helper(config, &HelperCall::NetUp(id), &job, None).map(|_| ());
+    }
     let addr = policy.address(sbx.meta.slot as u32);
     let gw = policy.gateway();
     let peers = same_owner_peers(policy, sbx, all);

@@ -90,14 +90,22 @@ impl InitState {
 
 /// Entry point for `aos-sbx-init` (PID 1 inside a sandbox).
 ///
+/// Honors `--ephemeral` on the command line or `AOS_SBX_INIT_MODE=ephemeral`
+/// to run `run_agent_loop` directly as PID 1 (notifying `READY=1` over
+/// `NOTIFY_SOCKET` without booting guest `systemd`).
+///
 /// # Errors
 /// Returns an I/O error if seccomp installation or listener setup fails.
 pub fn run_init() -> io::Result<()> {
-    run_init_with_config(LISTEN_FD, Path::new(JOBS_DIR), true)
+    let ephemeral = std::env::args().skip(1).any(|arg| arg == "--ephemeral")
+        || std::env::var("AOS_SBX_INIT_MODE")
+            .ok()
+            .is_some_and(|v| v == "ephemeral");
+    run_init_with_mode(LISTEN_FD, Path::new(JOBS_DIR), true, ephemeral)
 }
 
 /// Runs the `aos-sbx-init` event loop against an explicit `SOCK_SEQPACKET`
-/// listener FD and job-capture directory.
+/// listener FD and job-capture directory in standard (`systemd`) mode.
 ///
 /// # Errors
 /// Returns an I/O error if `listen_fd` is not a `SOCK_SEQPACKET` socket, or if
@@ -106,6 +114,26 @@ pub fn run_init_with_config(
     listen_fd: RawFd,
     jobs_dir: &Path,
     link_secrets: bool,
+) -> io::Result<()> {
+    run_init_with_mode(listen_fd, jobs_dir, link_secrets, false)
+}
+
+/// Runs the `aos-sbx-init` event loop with explicit `ephemeral` direct-PID-1
+/// mode control.
+///
+/// When `ephemeral` is `true`, `aos-sbx-init` installs the identical 3-rule
+/// `Sandbox.Confine` seccomp filter, links `/run/secrets`, immediately sends
+/// `READY=1\n` to `NOTIFY_SOCKET`, and serves `exec.sock` directly as PID 1
+/// without launching guest `systemd` or `/usr/lib/aos-container/setup`.
+///
+/// # Errors
+/// Returns an I/O error if `listen_fd` is not a `SOCK_SEQPACKET` socket, or if
+/// seccomp installation or listener setup fails.
+pub fn run_init_with_mode(
+    listen_fd: RawFd,
+    jobs_dir: &Path,
+    link_secrets: bool,
+    ephemeral: bool,
 ) -> io::Result<()> {
     verify_seqpacket_listener(listen_fd)?;
 
@@ -120,10 +148,41 @@ pub fn run_init_with_config(
     let _ = fs::create_dir_all(jobs_dir);
 
     if link_secrets && std::process::id() == 1 {
+        if ephemeral {
+            notify_systemd_ready();
+            return run_agent_loop(listen_fd, jobs_dir);
+        }
         return handoff_to_systemd(listen_fd, jobs_dir);
     }
 
+    if ephemeral {
+        notify_systemd_ready();
+    }
     run_agent_loop(listen_fd, jobs_dir)
+}
+
+/// Sends `READY=1\n` to `NOTIFY_SOCKET` (when configured by `systemd-nspawn`)
+/// so ephemeral direct-PID-1 sandboxes reach `Running` in ~1-2 ms without
+/// booting guest `systemd`.
+pub fn notify_systemd_ready() {
+    let Ok(raw_sock) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if raw_sock.is_empty() {
+        return;
+    }
+    let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    let payload = b"READY=1\n";
+    if let Some(abstract_name) = raw_sock.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt as _;
+        if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name) {
+            let _ = sock.send_to_addr(payload, &addr);
+        }
+    } else {
+        let _ = sock.send_to(payload, &raw_sock);
+    }
 }
 
 /// Forks the exec/job agent into a dedicated leaf cgroup scope
