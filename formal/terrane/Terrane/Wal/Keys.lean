@@ -125,7 +125,7 @@ def WalKey.parts (k : WalKey) : List Bytes :=
 
 /-- Renders a WAL key to its object-store key bytes. -/
 def WalKey.render (k : WalKey) : Bytes :=
-  Refs.join k.parts
+  SlashPath.join k.parts
 
 /-- Parses a 20-digit WAL segment stem `<20-digit-seq>`. -/
 def parseSegmentSeq (stem : Bytes) : Option Nat :=
@@ -170,7 +170,7 @@ def candidate (parts : List Bytes) : Option WalKey :=
 
 /-- Strict canonical parser for WAL keys. -/
 def parse (text : Bytes) : Option WalKey :=
-  (candidate (Refs.split text)).filter fun k => k.valid && (k.render == text)
+  (candidate (SlashPath.split text)).filter fun k => k.valid && (k.render == text)
 
 private theorem parseSegmentSeq_seqText {seq : Nat} (small : seq < seqLimit) :
     parseSegmentSeq (seqText seq) = some seq := by
@@ -205,22 +205,22 @@ private theorem parts_noSlash {k : WalKey} (valid : k.valid = true) : NoSlash k.
       · exact digits_no_slash seqWidth seq front
       · exact absurd back (by decide)
     exact ((domainParts_noSlash valid.1.1.1).append
-      (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash (validWriterName_utf8 valid.1.1.2)) .nil))).append
+      (.cons (by decide) (.cons (validUtf8Name_no_slash (validWriterName_utf8 valid.1.1.2)) .nil))).append
       (.cons hNo .nil)
   | deltaPack d w id nonce =>
     simp only [WalKey.valid, Bool.and_eq_true] at valid
     exact ((domainParts_noSlash valid.1.1.1).append
-      (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash (validWriterName_utf8 valid.1.1.2)) .nil))).append
+      (.cons (by decide) (.cons (validUtf8Name_no_slash (validWriterName_utf8 valid.1.1.2)) .nil))).append
       (.cons (by decide) (.cons (short id) (.cons (file id nonce _ (by decide)) .nil)))
   | deltaIndex d w id nonce =>
     simp only [WalKey.valid, Bool.and_eq_true] at valid
     exact ((domainParts_noSlash valid.1.1.1).append
-      (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash (validWriterName_utf8 valid.1.1.2)) .nil))).append
+      (.cons (by decide) (.cons (validUtf8Name_no_slash (validWriterName_utf8 valid.1.1.2)) .nil))).append
       (.cons (by decide) (.cons (short id) (.cons (file id nonce _ (by decide)) .nil)))
   | probe d w nonce =>
     simp only [WalKey.valid, Bool.and_eq_true] at valid
     exact ((domainParts_noSlash valid.1.1).append
-      (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash (validWriterName_utf8 valid.1.2)) .nil))).append
+      (.cons (by decide) (.cons (validUtf8Name_no_slash (validWriterName_utf8 valid.1.2)) .nil))).append
       (.cons (by decide) (.cons (hexEncode_no_slash nonce) .nil))
 
 private theorem candidate_parts {k : WalKey} (valid : k.valid = true) :
@@ -287,7 +287,7 @@ theorem parse_eq_some_iff (text : Bytes) (k : WalKey) :
   constructor
   · intro parsed
     unfold parse at parsed
-    cases read : candidate (Refs.split text) with
+    cases read : candidate (SlashPath.split text) with
     | none => simp [read] at parsed
     | some found =>
       simp only [read, Option.filter] at parsed
@@ -297,8 +297,8 @@ theorem parse_eq_some_iff (text : Bytes) (k : WalKey) :
         simpa using ok
       · cases parsed
   · rintro ⟨valid, rfl⟩
-    have hSplit : Refs.split k.render = k.parts :=
-      Refs.split_join (parts_ne_nil k) (parts_noSlash valid)
+    have hSplit : SlashPath.split k.render = k.parts :=
+      SlashPath.split_join (parts_ne_nil k) (parts_noSlash valid)
     simp [parse, hSplit, candidate_parts valid, Option.filter, valid]
 
 /-- A valid WAL key parses back from its rendered text. -/
@@ -313,7 +313,7 @@ theorem render_injective {a b : WalKey} (va : a.valid = true) (vb : b.valid = tr
   exact (Option.some.inj h).symm
 
 private theorem join_append_nonempty (a b : List Bytes) (ha : a ≠ []) (hb : b ≠ []) :
-    Refs.join (a ++ b) = Refs.join a ++ [0x2F] ++ Refs.join b := by
+    SlashPath.join (a ++ b) = SlashPath.join a ++ [0x2F] ++ SlashPath.join b := by
   induction a with
   | nil => exact absurd rfl ha
   | cons x xs ih =>
@@ -321,10 +321,10 @@ private theorem join_append_nonempty (a b : List Bytes) (ha : a ≠ []) (hb : b 
     | nil =>
       cases b with
       | nil => exact absurd rfl hb
-      | cons y ys => simp [Refs.join]
+      | cons y ys => simp [SlashPath.join]
     | cons x' xs' =>
       have hRest := ih (by simp)
-      simp only [List.cons_append, Refs.join] at hRest ⊢
+      simp only [List.cons_append, SlashPath.join] at hRest ⊢
       rw [hRest]
       simp [List.append_assoc]
 
@@ -334,7 +334,7 @@ theorem render_under_writerPrefix (k : WalKey) :
     Store.bytesPrefix (walPrefix k.domain k.writer) k.render = true := by
   have hPreNe : domainParts k.domain ++ [walPart, k.writer] ≠ [] := by
     cases k.domain <;> simp [domainParts]
-  have hRender : k.render = walPrefix k.domain k.writer ++ Refs.join k.relParts := by
+  have hRender : k.render = walPrefix k.domain k.writer ++ SlashPath.join k.relParts := by
     unfold WalKey.render WalKey.parts walPrefix
     rw [join_append_nonempty _ _ hPreNe (relParts_ne_nil k)]
   rw [hRender]
@@ -352,7 +352,7 @@ theorem writer_inboxes_disjoint {d₁ : Domain} {w₁ : Bytes} {k : WalKey}
   obtain ⟨rest₁, hEq₁⟩ := (Store.bytesPrefix_iff _ _).mp matched
   have hPreNe : domainParts k.domain ++ [walPart, k.writer] ≠ [] := by
     cases k.domain <;> simp [domainParts]
-  have hEq₂ : k.render = walPrefix k.domain k.writer ++ Refs.join k.relParts := by
+  have hEq₂ : k.render = walPrefix k.domain k.writer ++ SlashPath.join k.relParts := by
     unfold WalKey.render WalKey.parts walPrefix
     rw [join_append_nonempty _ _ hPreNe (relParts_ne_nil k)]
   have hDomK : domainValid k.domain = true := by
@@ -363,7 +363,7 @@ theorem writer_inboxes_disjoint {d₁ : Domain} {w₁ : Bytes} {k : WalKey}
     · exact validWriterName_utf8 vk.1.1.2
     · exact validWriterName_utf8 vk.1.1.2
     · exact validWriterName_utf8 vk.1.2
-  have hSame : walPrefix d₁ w₁ ++ rest₁ = walPrefix k.domain k.writer ++ Refs.join k.relParts :=
+  have hSame : walPrefix d₁ w₁ ++ rest₁ = walPrefix k.domain k.writer ++ SlashPath.join k.relParts :=
     hEq₁.symm.trans hEq₂
   have ⟨hd, hw, _⟩ := walPrefix_disjoint vd₁ hDomK vw₁ hWriK hSame
   exact ⟨hd, hw⟩
@@ -380,7 +380,7 @@ theorem segment_seq_order {d : Domain} {w : Bytes} {s₁ s₂ : Nat}
     intro s
     unfold WalKey.render WalKey.parts WalKey.domain WalKey.writer WalKey.relParts walPrefix
     rw [join_append_nonempty _ _ hPreNe (by simp)]
-    simp [Refs.join]
+    simp [SlashPath.join]
   rw [hEq, hEq]
   refine append_lt_append _ ?_
   refine append_lt_of_lt _ _ ((digits_length _ _).trans (digits_length _ _).symm) ?_
@@ -388,14 +388,14 @@ theorem segment_seq_order {d : Domain} {w : Bytes} {s₁ s₂ : Nat}
 
 /-- No valid `WalKey` collides with any main-store `Format.Keys.Key`: the
 `wal` subdirectory under `<domain>/` is disjoint from `STORE`, `PROBE`, `gc/`,
-and `<domain>/{packs,refs,logs}/`. -/
+and `<domain>/packs/`. -/
 theorem disjoint_from_main_store {wk : WalKey} {mk : Format.Keys.Key}
     (vw : wk.valid = true) (vm : mk.valid = true) :
     wk.render ≠ Format.Keys.render mk := by
   intro same
-  have hSplitW : Refs.split wk.render = wk.parts :=
-    Refs.split_join (parts_ne_nil wk) (parts_noSlash vw)
-  have hSplitM : Refs.split (Format.Keys.render mk) = mk.parts :=
+  have hSplitW : SlashPath.split wk.render = wk.parts :=
+    SlashPath.split_join (parts_ne_nil wk) (parts_noSlash vw)
+  have hSplitM : SlashPath.split (Format.Keys.render mk) = mk.parts :=
     Format.Keys.split_render vm
   have hParts : wk.parts = mk.parts := by rw [← hSplitW, same, hSplitM]
   unfold WalKey.parts at hParts
@@ -424,14 +424,6 @@ theorem disjoint_from_main_store {wk : WalKey} {mk : Format.Keys.Key}
     simp only [Format.Keys.Key.parts] at hParts
     have ⟨_, hTail⟩ := domainParts_append_inj hParts
     exact absurd (List.cons.inj hTail).1 (by decide)
-  | ref d _ =>
-    simp only [Format.Keys.Key.parts] at hParts
-    have ⟨_, hTail⟩ := domainParts_append_inj hParts
-    exact absurd (List.cons.inj hTail).1 (by decide)
-  | log d _ _ =>
-    simp only [Format.Keys.Key.parts] at hParts
-    have ⟨_, hTail⟩ := domainParts_append_inj hParts
-    exact absurd (List.cons.inj hTail).1 (by decide)
 
 /-- No valid `WalKey` collides with any valid `Format.Keys.CatalogKey`:
 `<domain>/wal/` is disjoint from `<domain>/{manifests,catalog,provenance,leases}/`. -/
@@ -439,9 +431,9 @@ theorem disjoint_from_catalog_key {wk : WalKey} {ck : Format.Keys.CatalogKey}
     (vw : wk.valid = true) (vc : ck.valid = true) :
     wk.render ≠ ck.render := by
   intro same
-  have hSplitW : Refs.split wk.render = wk.parts :=
-    Refs.split_join (parts_ne_nil wk) (parts_noSlash vw)
-  have hSplitC : Refs.split ck.render = ck.parts :=
+  have hSplitW : SlashPath.split wk.render = wk.parts :=
+    SlashPath.split_join (parts_ne_nil wk) (parts_noSlash vw)
+  have hSplitC : SlashPath.split ck.render = ck.parts :=
     Format.Keys.CatalogKey.split_render vc
   have hParts : wk.parts = ck.parts := by rw [← hSplitW, same, hSplitC]
   unfold WalKey.parts Format.Keys.CatalogKey.parts at hParts

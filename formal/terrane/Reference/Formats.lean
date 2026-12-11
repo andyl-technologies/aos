@@ -5,7 +5,6 @@ import Terrane.Format.Node
 import Terrane.Format.TreeId
 import Terrane.Format.TreeLoad
 import Terrane.Format.Commit
-import Terrane.Format.RefRecord
 import Reference.Tree
 import Reference.Content
 
@@ -13,7 +12,7 @@ import Reference.Content
 # Reference commands: Formats
 
 The bytes of stored objects, as an implementation must reproduce them:
-`gear`, `manifest`, `node`, `treeid`, `commit`, `refrecord`, and `store`.
+`gear`, `manifest`, `node`, `treeid`, `commit`, and `store`.
 These vectors are the byte-level conformance suite. Every identifier here is
 a real BLAKE3 identifier and every `hex` is a canonical encoding. The
 answers come from `Terrane.Format`; this file only translates JSON.
@@ -350,50 +349,9 @@ def commit (j : Json) : Except String Json := do
   | .error _ =>
     return decoded commitToJson (Format.Commit.decode (← unhex (← j.getObjValAs? String "decode")))
 
-/-! ## `refrecord`: the ref record encoding and its entity tag
-
-```text
-input:  {"encode": RECORD} | {"decode": HEX}
-output: {"hex": HEX, "tag": STRING} | RECORD | null
-RECORD: {"target": D | null, "seq": N, "epoch": N, "retired": [[D, N], ...]}
-```
-
-A `null` target is a deleted ref. `tag` is `Format.RefRecord.tag`, the
-entity tag a gateway reports. -/
-
-/-- A ref record as JSON. -/
-def recordToJson (r : Refs.Record) : Json :=
-  Json.mkObj [
-    ("target", match r.target with
-      | .commit id => digestToJson id
-      | .deleted => Json.null),
-    ("seq", r.seq), ("epoch", r.epoch),
-    ("retired", Json.arr (r.retired.map fun (id, time) =>
-      Json.arr #[digestToJson id, toJson time]).toArray)]
-
-/-- Reads a ref record. -/
-def recordFromJson (j : Json) : Except String Refs.Record := do
-  let target ← match ← j.getObjVal? "target" with
-    | .null => pure Refs.Target.deleted
-    | id => Refs.Target.commit <$> digestFromJson id
-  return ⟨target, ← j.getObjValAs? Nat "seq", ← j.getObjValAs? Nat "epoch",
-    ← pairsFromJson (← j.getObjVal? "retired")⟩
-
-/-- The `refrecord` command. -/
-def refrecord (j : Json) : Except String Json := do
-  match j.getObjVal? "encode" with
-  | .ok description =>
-    let record ← recordFromJson description
-    return encoded Format.RefRecord.layout record fun _ =>
-      [("tag", Json.str (String.ofList ((Format.RefRecord.tag record).map fun b =>
-        Char.ofNat b.toNat)))]
-  | .error _ =>
-    return decoded recordToJson
-      (Format.RefRecord.decode (← unhex (← j.getObjValAs? String "decode")))
-
 /-- The `terrane-model` commands of this area: name and JSON function. -/
 def commands : List (String × (Json → Except String Json)) :=
   [("gear", gear), ("manifest", manifest), ("node", node), ("treeid", treeid),
-    ("commit", commit), ("refrecord", refrecord), ("store", store)]
+    ("commit", commit), ("store", store)]
 
 end Reference.Formats

@@ -1,9 +1,10 @@
 {
- "key": {
-  "type": "ref",
-  "domain": {
-   "private": "a/b"
-  },
-  "name": "heads/main"
- }
+  "key": {
+    "type": "pack",
+    "domain": {
+      "private": "a/b"
+    },
+    "id": "blake3:abababababababababababababababababababababababababababababababab",
+    "nonce": "0102030405060708090a0b0c0d0e0f10"
+  }
 }

@@ -1,0 +1,15 @@
+{
+  "route": {
+    "route": "catalogManifest",
+    "domain": "public"
+  },
+  "required": {
+    "verb": "read",
+    "ref": null,
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/catalog/manifest",
+    "method": "GET"
+  }
+}

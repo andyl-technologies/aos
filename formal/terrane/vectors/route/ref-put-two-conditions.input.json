@@ -1,6 +1,0 @@
-{
-  "method": "PUT",
-  "url": "/v1/public/refs/tags/v1",
-  "ifMatch": "\"41\"",
-  "ifNoneMatch": "*"
-}

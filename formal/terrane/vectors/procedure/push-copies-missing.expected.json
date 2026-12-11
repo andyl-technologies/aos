@@ -1,18 +1,73 @@
-{"effects":
- [{"site": "home", "ref": "heads/main", "do": "readRef"},
-  {"site": "remote", "ref": "heads/main", "do": "readRef"},
-  {"site": "remote",
-   "objects": ["c2", "c1", "t2", "t1", "f1", "f2"],
-   "do": "has"},
-  {"site": "home", "objects": ["f2", "c2", "t2"], "do": "fetch"},
-  {"site": "remote", "members": ["f2"], "do": "putPack"},
-  {"site": "remote", "members": ["f2"], "do": "putIndex"},
-  {"site": "remote", "members": ["c2", "t2"], "do": "putPack"},
-  {"site": "remote", "members": ["c2", "t2"], "do": "putIndex"},
-  {"site": "remote",
-   "ref": "heads/main",
-   "new": "c2",
-   "expect": "c1",
-   "do": "swapRef",
-   "descends": true},
-  {"site": "remote", "ref": "heads/main", "do": "writeLog"}]}
+{
+  "effects": [
+    {
+      "site": "home",
+      "ref": "heads/main",
+      "do": "readRef"
+    },
+    {
+      "site": "remote",
+      "ref": "heads/main",
+      "do": "readRef"
+    },
+    {
+      "site": "remote",
+      "objects": [
+        "c2",
+        "c1",
+        "t2",
+        "t1",
+        "f1",
+        "f2"
+      ],
+      "do": "has"
+    },
+    {
+      "site": "home",
+      "objects": [
+        "f2",
+        "c2",
+        "t2"
+      ],
+      "do": "fetch"
+    },
+    {
+      "site": "remote",
+      "members": [
+        "f2"
+      ],
+      "do": "putDeltaPack"
+    },
+    {
+      "site": "remote",
+      "members": [
+        "f2"
+      ],
+      "do": "putDeltaIndex"
+    },
+    {
+      "site": "remote",
+      "members": [
+        "c2",
+        "t2"
+      ],
+      "do": "putDeltaPack"
+    },
+    {
+      "site": "remote",
+      "members": [
+        "c2",
+        "t2"
+      ],
+      "do": "putDeltaIndex"
+    },
+    {
+      "site": "remote",
+      "ref": "heads/main",
+      "new": "c2",
+      "expect": "c1",
+      "do": "appendWal",
+      "descends": true
+    }
+  ]
+}

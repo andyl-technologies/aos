@@ -1,28 +1,23 @@
 import Terrane.Format.Keys
 import Terrane.Format.Manifest
-import Terrane.Format.RefRecord
 import Terrane.Wal.Keys
 
 /-!
 # Store records
 
-The small values a store keeps beside its packs and refs. Each is one value
-of the canonical encoding (`Terrane.Cbor`), so each has exactly one byte
-string, and a reader refuses every other.
+The small values a store keeps beside its packs, WALs, and manifests. Each is
+one value of the canonical encoding (`Terrane.Cbor`), so each has exactly one
+byte string, and a reader refuses every other.
 
 ```text
 key                               value
-STORE                             [uuid, 1]
+STORE                             [uuid, 1]  |  [uuid, 1, catalogId]
 gc/lease                          [store uuid, holder, epoch, expiry]
 gc/trash/<domain>/<id>-<nonce>    [epoch, written]
-<domain>/logs/<ref name>/<seq>    [record, []]               the record is a deletion
-                                  [record, [token, time]]    the record names a commit
 
-uuid, store uuid   byte string, 16 bytes
-holder             text (UTF-8): the collector's name for itself, for operators
-record             the ref record, as Terrane.Format.RefRecord writes it
-token              byte string, 32 bytes
-everything else    unsigned integer; times are seconds of the store's clock
+uuid, store uuid, catalogId   byte string, 16 bytes
+holder                        text (UTF-8): the collector's name for itself
+everything else               unsigned integer; times are seconds of the store's clock
 ```
 
 Each record is a `Layout` (`Terrane.Format.Manifest`): a value to write and
@@ -52,11 +47,6 @@ later of `written` and the key's modification time as the store reports it
 (`Tombstone.since`), so the wait is never shorter than the protocol's
 (`Terrane.Collect.Catalog.since_waited_catalog`).
 
-**The log entry.** After a ref swap succeeds the writer stores the new ref
-record again under `logs/<ref name>/<seq>`, with the token identifier and
-time the commit it names records. An entry for a deletion carries neither.
-Nothing reads a log entry to make a decision.
-
 **Copies and restores.** A byte-for-byte copy of a bucket carries the same
 `STORE` record, so it is the same store to every program (`copy_same_store`):
 the same caches apply and the same collector may hold its lease. Two copies
@@ -68,19 +58,18 @@ tombstone. A collector acts only under a lease that names the store whose
 collector of the old store may act (`restore_refuses_old`); with the
 tombstones gone every pack is resolvable again (`restore_resolvable`), and
 the first collector of the new store starts from a new lease and no marks.
-A restore never touches a ref, a log entry, a pack, or an index
-(`restore_untouched`).
+A restore never touches packs, indexes, manifests, or WAL segments
+(`restore_untouched`, `restoreRaw_untouched`).
 
 ## Theorems
 
 * `writable_iff`: the writer's check accepts exactly the valid records.
 * `storeLayout_valid_iff`, `leaseLayout_valid_iff`,
-  `tombstoneLayout_valid_iff`, `logLayout_valid_iff`: exactly which records
-  are valid.
+  `tombstoneLayout_valid_iff`: exactly which records are valid.
 * `decodeStore_eq_some_iff`, `decodeLease_eq_some_iff`,
-  `decodeTombstone_eq_some_iff`, `decodeLogEntry_eq_some_iff`: each decoder
-  accepts exactly the encodings of valid records, so a record has one byte
-  string and a byte string one record.
+  `decodeTombstone_eq_some_iff`: each decoder accepts exactly the encodings
+  of valid records, so a record has one byte string and a byte string one
+  record.
 * `takeover_epoch`: a takeover raises the epoch by one.
 * `permits_epoch`: a collector that may act names the lease's epoch.
 * `takeover_permits`: the collector that took over may act.
@@ -90,11 +79,9 @@ A restore never touches a ref, a log entry, a pack, or an index
 * `restore_entries`: what a restore leaves under every key.
 * `restore_store`, `restore_lease`, `restore_live`: the fresh record, no
   lease, no tombstone.
-* `restore_untouched`: refs, logs, packs, and indexes are as they were.
+* `restore_untouched`: packs, indexes, manifests, and WALs are untouched.
 * `restore_refuses_old`: no collector from before the restore may act.
 * `restore_resolvable`: after a restore everything readable is resolvable.
-* `logEntry_agrees`: a decoded log entry carries a token and time exactly
-  when its record names a commit.
 -/
 
 namespace Terrane.Format.Records
@@ -408,165 +395,6 @@ theorem decodeTombstone_eq_some_iff (bytes : Bytes) (r : Tombstone) :
     decodeTombstone bytes = some r ↔ r.wellFormed = true ∧ encodeTombstone r = bytes := by
   rw [← tombstoneLayout_valid_iff]
   exact Layout.decode_eq_some_iff tombstoneLayout_exact bytes r
-
-/-! ## The ref log entry -/
-
-/-- The value under a ref log key. -/
-structure LogEntry where
-  /-- The ref record the swap stored. -/
-  record : Refs.Record
-  /-- The token identifier and the time recorded in the commit the record
-  names; `none` exactly when the record is a deletion. -/
-  commit : Option (Digest × Nat)
-  deriving DecidableEq, Repr
-
-/-- Whether an entry carries a token and time exactly when its record names
-a commit. -/
-def LogEntry.agrees (entry : LogEntry) : Bool :=
-  match entry.record.target, entry.commit with
-  | .commit _, some _ => true
-  | .deleted, none => true
-  | _, _ => false
-
-/-- The key an entry is stored under: the log key of its record's `seq`. The
-log of a ref therefore holds at most one entry per record and lists in
-record order (`Keys.log_order`). -/
-def LogEntry.key (domain : Domains.Domain) (name : Refs.Name) (entry : LogEntry) : Keys.Key :=
-  .log domain name entry.record.seq
-
-/-- The second item of an entry: `[token, time]`, or `[]` for a deletion. -/
-def commitValue : Option (Digest × Nat) → Value
-  | some (token, time) => .array [digestValue token, .uint time]
-  | none => .array []
-
-/-- Reads the second item of an entry. -/
-def readCommit : Value → Option (Option (Digest × Nat))
-  | .array [] => some none
-  | .array [token, .uint time] => (readDigest token).map fun token => some (token, time)
-  | _ => none
-
-/-- How a log entry is written: `[record, []]` or `[record, [token, time]]`. -/
-def logLayout : Layout LogEntry where
-  toValue entry := .array [RefRecord.layout.toValue entry.record, commitValue entry.commit]
-  fromValue
-    | .array [record, commit] =>
-      (RefRecord.layout.fromValue record).bind fun record =>
-        (readCommit commit).bind fun commit =>
-          if (LogEntry.mk record commit).agrees then some ⟨record, commit⟩ else none
-    | _ => none
-
-/-- A value read as an entry's second item is that item's value. -/
-theorem commitValue_of_readCommit {v : Value} {commit : Option (Digest × Nat)}
-    (read : readCommit v = some commit) : commitValue commit = v := by
-  unfold readCommit at read
-  split at read
-  · cases read
-    rfl
-  · simp only [Option.map_eq_some_iff] at read
-    obtain ⟨token, readToken, rfl⟩ := read
-    simp [commitValue, digestValue_of_readDigest readToken]
-  · cases read
-
-/-- The log entry's reader accepts only what its writer writes. -/
-theorem logLayout_exact : logLayout.Exact := by
-  intro v entry read
-  simp only [logLayout] at read ⊢
-  split at read
-  · simp only [Option.bind_eq_some_iff] at read
-    obtain ⟨record, readRecord, commit, readCommit, accepted⟩ := read
-    split at accepted
-    · cases accepted
-      simp [RefRecord.exact _ _ readRecord, commitValue_of_readCommit readCommit]
-    · cases accepted
-  · cases read
-
-/-- An entry is valid when its record can be stored as a ref record, it
-carries a token and time exactly for a commit, the token identifier is 32
-bytes, and the time is below 2^64. -/
-theorem logLayout_valid {entry : LogEntry} (record : RefRecord.Representable entry.record)
-    (agrees : entry.agrees = true)
-    (sized : ∀ token time, entry.commit = some (token, time) →
-      token.bytes.length = 32 ∧ time < Cbor.limit) : logLayout.Valid entry := by
-  obtain ⟨recordCanonical, recordBack⟩ := RefRecord.valid_of record
-  obtain ⟨stored, commit⟩ := entry
-  have commitCanonical : (commitValue commit).wellFormed = true := by
-    cases commit with
-    | none => rfl
-    | some pair =>
-      obtain ⟨whole, small⟩ := sized pair.1 pair.2 rfl
-      simp only [Cbor.limit] at small
-      simp [commitValue, digestValue, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, whole,
-        small]
-  have commitBack : readCommit (commitValue commit) = some commit := by
-    cases commit with
-    | none => rfl
-    | some pair =>
-      simp [commitValue, readCommit, (readDigest_digestValue_iff pair.1).mpr (sized _ _ rfl).1]
-  constructor
-  · simp [logLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, recordCanonical,
-      commitCanonical]
-  · simp only [logLayout, recordBack, commitBack, Option.bind_some, agrees, ↓reduceIte]
-
-/-- Exactly which entries are valid: the record can be stored as a ref
-record, the entry carries a token and time exactly for a commit, the token
-identifier is 32 bytes, and the time is below 2^64. -/
-theorem logLayout_valid_iff (entry : LogEntry) :
-    logLayout.Valid entry ↔
-      RefRecord.Representable entry.record ∧ entry.agrees = true ∧
-        ∀ token time, entry.commit = some (token, time) →
-          token.bytes.length = 32 ∧ time < Cbor.limit := by
-  constructor
-  · rintro ⟨canonical, back⟩
-    obtain ⟨stored, commit⟩ := entry
-    simp only [logLayout, Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true] at canonical
-    simp only [logLayout, Option.bind_eq_some_iff] at back
-    obtain ⟨record, readRecord, found, readFound, accepted⟩ := back
-    split at accepted
-    · rename_i agrees
-      cases accepted
-      refine ⟨RefRecord.representable_of ⟨canonical.2.1, readRecord⟩, agrees, ?_⟩
-      intro token time carried
-      cases carried
-      have commitCanonical := canonical.2.2.1
-      simp only [commitValue, readCommit, readDigest, digestValue, Option.map_eq_some_iff]
-        at readFound
-      simp only [commitValue, digestValue, Value.wellFormed, Cbor.wellFormedItems,
-        Bool.and_eq_true, decide_eq_true_eq] at commitCanonical
-      obtain ⟨read, whole, -⟩ := readFound
-      split at whole
-      · rename_i sized
-        exact ⟨sized, commitCanonical.2.2.1⟩
-      · cases whole
-    · cases accepted
-  · rintro ⟨record, agrees, sized⟩
-    exact logLayout_valid record agrees sized
-
-/-- The bytes of a log entry. -/
-def encodeLogEntry (entry : LogEntry) : Bytes :=
-  logLayout.encode entry
-
-/-- The log entry a byte string holds. -/
-def decodeLogEntry (bytes : Bytes) : Option LogEntry :=
-  logLayout.decode bytes
-
-/-- `decodeLogEntry` accepts exactly the encodings of valid log entries
-(`logLayout_valid_iff` says which those are). -/
-theorem decodeLogEntry_eq_some_iff (bytes : Bytes) (entry : LogEntry) :
-    decodeLogEntry bytes = some entry ↔ logLayout.Valid entry ∧ encodeLogEntry entry = bytes :=
-  Layout.decode_eq_some_iff logLayout_exact bytes entry
-
-/-- A decoded log entry carries a token and time exactly when its record
-names a commit. -/
-theorem logEntry_agrees {bytes : Bytes} {entry : LogEntry}
-    (decoded : decodeLogEntry bytes = some entry) : entry.agrees = true := by
-  have back := ((decodeLogEntry_eq_some_iff bytes entry).mp decoded).1.2
-  simp only [logLayout, Option.bind_eq_some_iff] at back
-  obtain ⟨record, -, commit, -, accepted⟩ := back
-  split at accepted
-  · rename_i agrees
-    cases accepted
-    exact agrees
-  · cases accepted
 
 /-! ## The lease and the collector -/
 
@@ -948,7 +776,7 @@ private theorem render_store_ne_tombstone (d : Domains.Domain) (id : Digest) (no
     Keys.render .store ≠ Keys.render (.tombstone d id nonce) := by
   intro h
   have h0 := congrArg List.head? h
-  simp [Keys.render, Keys.Key.parts, Refs.join, Keys.storePart, Keys.gcPart] at h0
+  simp [Keys.render, Keys.Key.parts, SlashPath.join, Keys.storePart, Keys.gcPart] at h0
   exact absurd h0 (by decide)
 
 private theorem render_store_ne_walTombstone (d : Domains.Domain) (w : Bytes) (id : Digest)
@@ -956,7 +784,7 @@ private theorem render_store_ne_walTombstone (d : Domains.Domain) (w : Bytes) (i
     Keys.render .store ≠ Keys.render (.walTombstone d w id nonce) := by
   intro h
   have h0 := congrArg List.head? h
-  simp [Keys.render, Keys.Key.parts, Refs.join, Keys.storePart, Keys.gcPart] at h0
+  simp [Keys.render, Keys.Key.parts, SlashPath.join, Keys.storePart, Keys.gcPart] at h0
   exact absurd h0 (by decide)
 
 private theorem render_store_ne_compactLease (d : Domains.Domain) :
@@ -964,7 +792,7 @@ private theorem render_store_ne_compactLease (d : Domains.Domain) :
   intro h
   have h0 := congrArg List.head? h
   cases d <;> simp [Keys.render, Keys.Key.parts, Keys.compactLeaseKey, Keys.domainParts,
-    Refs.join, Keys.storePart, Keys.publicPart, Keys.privatePart] at h0 <;>
+    SlashPath.join, Keys.storePart, Keys.publicPart, Keys.privatePart] at h0 <;>
     exact absurd h0 (by decide)
 
 /-- After `restoreRaw`, the raw bucket holds the fresh `STORE` record. -/

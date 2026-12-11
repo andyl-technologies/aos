@@ -1,0 +1,12 @@
+{
+  "args": [
+    "endorse",
+    "heads/main",
+    "--label",
+    "qa=passed",
+    "--key",
+    "/etc/terrane/qa.key",
+    "--expires",
+    "9999"
+  ]
+}

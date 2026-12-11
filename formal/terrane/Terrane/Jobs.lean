@@ -1,6 +1,9 @@
 import Terrane.Base
+import Terrane.Ident
 import Terrane.Relation
 import Terrane.Format.Layout
+import Terrane.Format.Keys
+import Terrane.Provenance.Recall
 
 /-!
 # Tree jobs
@@ -602,5 +605,153 @@ shard, and laying all shards end to end reproduces the pinned key snapshot. -/
 theorem pinnedJob_covers (j : PinnedJob κ) (pos : 0 < j.totalShards) :
     j.parts.length = j.totalShards ∧ j.parts.flatten = j.keys :=
   ⟨shards_length j.totalShards j.keys, shards_flatten j.totalShards j.keys pos⟩
+
+/-! ## Unified WAL / Multimap Shard Cursors (`ns = "jobs"`) -/
+
+/-- Catalog namespace for tree-job shard cursors in the unified WAL + L1 multimap. -/
+def jobsNamespace : Bytes :=
+  Ident.ascii "jobs"
+
+/-- Canonical multimap key for `(job, shard)` under `ns = "jobs"`:
+`<job>/<20-digit-shard>`. -/
+def jobKey (job : Bytes) (shard : Nat) : Bytes :=
+  job ++ [0x2F] ++ Format.Keys.seqText shard
+
+/-- Writer inbox identifier for shard `shard` of `job` under `<domain>/wal/<writer>/`. -/
+def jobWriterId (job : Bytes) (shard : Nat) : Bytes :=
+  Ident.ascii "job-" ++ job ++ [0x2D] ++ Format.Keys.seqText shard
+
+/-- Distinct valid `(job, shard)` pairs produce distinct `ns = "jobs"` keys. -/
+theorem jobKey_injective {j₁ j₂ : Bytes} {s₁ s₂ : Nat}
+    (hj₁ : validUtf8Name j₁ = true) (hj₂ : validUtf8Name j₂ = true)
+    (hs₁ : s₁ < Format.Keys.seqLimit) (hs₂ : s₂ < Format.Keys.seqLimit)
+    (same : jobKey j₁ s₁ = jobKey j₂ s₂) : j₁ = j₂ ∧ s₁ = s₂ := by
+  have hSplit := congrArg SlashPath.split same
+  unfold jobKey at hSplit
+  have hNo₁ := validUtf8Name_no_slash hj₁
+  have hNo₂ := validUtf8Name_no_slash hj₂
+  have hS1 : SlashPath.split (j₁ ++ [0x2F] ++ Format.Keys.seqText s₁) =
+      [j₁, Format.Keys.seqText s₁] := by
+    rw [List.append_assoc, List.singleton_append, SlashPath.split_append _ hNo₁]
+    unfold Format.Keys.seqText
+    rw [SlashPath.split_of_no_slash (Format.Keys.digits_no_slash _ _)]
+  have hS2 : SlashPath.split (j₂ ++ [0x2F] ++ Format.Keys.seqText s₂) =
+      [j₂, Format.Keys.seqText s₂] := by
+    rw [List.append_assoc, List.singleton_append, SlashPath.split_append _ hNo₂]
+    unfold Format.Keys.seqText
+    rw [SlashPath.split_of_no_slash (Format.Keys.digits_no_slash _ _)]
+  rw [hS1, hS2] at hSplit
+  simp only [List.cons.injEq, and_true] at hSplit
+  have hNum := congrArg Format.Keys.number hSplit.2
+  unfold Format.Keys.seqText at hNum
+  rw [Format.Keys.number_digits (Nat.lt_trans hs₁ Format.Keys.seqLimit_lt_pow),
+    Format.Keys.number_digits (Nat.lt_trans hs₂ Format.Keys.seqLimit_lt_pow)] at hNum
+  exact ⟨hSplit.1, Option.some.inj hNum⟩
+
+private def pickMaxCursor : List CursorRecord → Option CursorRecord
+  | [] => none
+  | r :: rest =>
+    match pickMaxCursor rest with
+    | none => some r
+    | some best => if best.cursor < r.cursor then some r else some best
+
+private theorem pickMaxCursor_eq_none_iff (rs : List CursorRecord) :
+    pickMaxCursor rs = none ↔ rs = [] := by
+  cases rs with
+  | nil => simp [pickMaxCursor]
+  | cons a as =>
+    simp only [pickMaxCursor, reduceCtorEq, iff_false]
+    cases pickMaxCursor as with
+    | none => intro h; cases h
+    | some b => by_cases h : b.cursor < a.cursor <;> simp [h]
+
+private theorem pickMaxCursor_mem {rs : List CursorRecord} {best : CursorRecord}
+    (h : pickMaxCursor rs = some best) : best ∈ rs := by
+  induction rs with
+  | nil => cases h
+  | cons r rest ih =>
+    unfold pickMaxCursor at h
+    cases hRest : pickMaxCursor rest with
+    | none => rw [hRest] at h; cases h; exact List.mem_cons_self
+    | some b =>
+      rw [hRest] at h
+      by_cases hLt : b.cursor < r.cursor
+      · simp only [hLt, ↓reduceIte, Option.some.injEq] at h
+        subst h; exact List.mem_cons_self
+      · simp only [hLt, ↓reduceIte, Option.some.injEq] at h
+        subst h; exact List.mem_cons_of_mem _ (ih hRest)
+
+private theorem pickMaxCursor_ge {rs : List CursorRecord} {best r : CursorRecord}
+    (h : pickMaxCursor rs = some best) (hMem : r ∈ rs) : r.cursor ≤ best.cursor := by
+  induction rs generalizing best with
+  | nil => cases hMem
+  | cons x rest ih =>
+    unfold pickMaxCursor at h
+    cases hRest : pickMaxCursor rest with
+    | none =>
+      rw [hRest] at h
+      cases h
+      have hNil := (pickMaxCursor_eq_none_iff rest).mp hRest
+      subst hNil
+      cases List.mem_singleton.mp hMem
+      exact Nat.le_refl _
+    | some b =>
+      rw [hRest] at h
+      by_cases hLt : b.cursor < x.cursor
+      · simp only [hLt, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        rcases List.mem_cons.mp hMem with rfl | hInRest
+        · exact Nat.le_refl _
+        · have hLeB := ih hRest hInRest; omega
+      · simp only [hLt, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        rcases List.mem_cons.mp hMem with rfl | hInRest
+        · omega
+        · exact ih hRest hInRest
+
+/-- Resolves a shard's durable cursor from admitted, non-recalled `ns = "jobs"`
+variants by taking the maximum monotonic cursor record matching `(job, shard)`.
+Because `max` is associative, commutative, and idempotent, workers advance
+cursors by WAL appends without cross-worker shard CAS contention. -/
+def resolveShardCursor (recalls : Provenance.RecallSet) (variants : List Provenance.Variant)
+    (job : Bytes) (shard : Nat) : Option CursorRecord :=
+  let records := variants.filterMap fun v =>
+    if v.ns == jobsNamespace && v.key == jobKey job shard && !Provenance.isRecalled recalls v then
+      match decodeCursor v.metadata with
+      | some r => if r.job == job && r.shard == shard then some r else none
+      | none => none
+    else none
+  pickMaxCursor records
+
+/-- **Shard Cursor Monotonicity (`resolveShardCursor_monotone`):**
+Appending new admitted variants can ONLY keep or advance the resolved shard
+cursor — a stale replay or out-of-order L0 WAL segment never moves a shard
+cursor backwards. -/
+theorem resolveShardCursor_monotone (recalls : Provenance.RecallSet)
+    {vs₁ vs₂ : List Provenance.Variant} (hSub : ∀ v ∈ vs₁, v ∈ vs₂)
+    (job : Bytes) (shard : Nat) {r₁ : CursorRecord}
+    (h₁ : resolveShardCursor recalls vs₁ job shard = some r₁) :
+    ∃ r₂, resolveShardCursor recalls vs₂ job shard = some r₂ ∧ r₁.cursor ≤ r₂.cursor := by
+  unfold resolveShardCursor at h₁ ⊢
+  have hR1Mem := pickMaxCursor_mem h₁
+  obtain ⟨v, hv1, hvEq⟩ := List.mem_filterMap.mp hR1Mem
+  have hR1In2 : r₁ ∈ vs₂.filterMap (fun v =>
+      if v.ns == jobsNamespace && v.key == jobKey job shard && !Provenance.isRecalled recalls v then
+        match decodeCursor v.metadata with
+        | some r => if r.job == job && r.shard == shard then some r else none
+        | none => none
+      else none) :=
+    List.mem_filterMap.mpr ⟨v, hSub v hv1, hvEq⟩
+  cases h2 : pickMaxCursor (vs₂.filterMap fun v =>
+      if v.ns == jobsNamespace && v.key == jobKey job shard && !Provenance.isRecalled recalls v then
+        match decodeCursor v.metadata with
+        | some r => if r.job == job && r.shard == shard then some r else none
+        | none => none
+      else none) with
+  | none =>
+    rw [(pickMaxCursor_eq_none_iff _).mp h2] at hR1In2
+    cases hR1In2
+  | some r₂ =>
+    exact ⟨r₂, rfl, pickMaxCursor_ge h2 hR1In2⟩
 
 end Terrane.Jobs

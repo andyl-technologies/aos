@@ -1089,8 +1089,7 @@ theorem job_cannot_poison_baseline
     (unforgeable : ∀ key ∈ issuers, ∀ message signature,
       authScheme.verify key message signature = true →
         ∃ block, issued block ∧ formed (.root block) ∧ message = authScheme.encode (.root block))
-    {budget : Wal.Budget} {expectedCatalogId : Bytes} {domain : Domains.Domain}
-    {epochs : Domains.Domain → Path → Nat} {labelNow : Nat}
+    {budget : Wal.Budget} {expectedCatalogId : Bytes} {domain : Domains.Domain} {labelNow : Nat}
     {policies : List Provenance.QuorumPolicy} {localLabels : List (Bytes × Bytes)}
     {env : Provenance.RouterEnv} {snap : Provenance.Snapshot} {ts : Option Provenance.Timestamp}
     {baselineBranch key : Bytes} {variants : List Variant}
@@ -1099,7 +1098,7 @@ theorem job_cannot_poison_baseline
         (closureDigest : Option Digest) (endorsements : List Provenance.Endorsement),
         formed (.root ps.segment.header.token.root) ∧
         v.labels = Provenance.effectiveLabels sigScheme authScheme issuers budget expectedCatalogId
-          domain epochs labelNow policies localLabels ps entry closureDigest endorsements ∧
+          domain labelNow policies localLabels ps entry closureDigest endorsements ∧
         (originBranchKey, baselineBranch) ∉ ps.segment.header.token.root.claims) :
     Provenance.select env snap ts variants (baselineSelector baselineBranch) actionsNamespace key = none := by
   let primaryTier : Tier := {

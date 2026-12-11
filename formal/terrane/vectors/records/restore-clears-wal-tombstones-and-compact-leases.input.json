@@ -27,7 +27,7 @@
         "hex": "a10103"
       },
       {
-        "key": "public/refs/heads/main",
+        "key": "public/wal/writer-1/00000000000000000001.wal",
         "hex": "8482005820ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5010080"
       }
     ],

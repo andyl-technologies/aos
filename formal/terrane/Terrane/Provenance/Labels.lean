@@ -90,9 +90,8 @@ containing `entry` in `(expectedCatalogId, domain)`. Never trusts an
 unauthenticated boolean flag! -/
 def deriveOriginLabels (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Wal.Budget) (expectedCatalogId : Bytes) (domain : Domain)
-    (epochs : Domain → Path → Nat) (ps : Wal.PulledSegment) (entry : Wal.WalEntry) :
-    List ScopedLabel :=
-  if Wal.validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps &&
+    (ps : Wal.PulledSegment) (entry : Wal.WalEntry) : List ScopedLabel :=
+  if Wal.validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps &&
      decide (entry ∈ ps.segment.entries) then
     ps.segment.header.token.root.claims.map fun kv => ⟨.origin, kv.1, kv.2⟩
   else []
@@ -281,12 +280,11 @@ endorsements derived strictly from `(domain, entry, closureDigest)`, and
 `local.*` from reader policy). -/
 def effectiveLabels (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Wal.Budget) (expectedCatalogId : Bytes) (domain : Domain)
-    (epochs : Domain → Path → Nat) (now : Nat)
-    (policies : List QuorumPolicy) (localLabels : List (Bytes × Bytes))
+    (now : Nat) (policies : List QuorumPolicy) (localLabels : List (Bytes × Bytes))
     (ps : Wal.PulledSegment) (entry : Wal.WalEntry)
     (closureDigest : Option Digest) (endorsements : List Endorsement) : List ScopedLabel :=
   let target : DigestTarget := ⟨expectedCatalogId, domain, entry.ns, entry.key, entry.contentId, closureDigest⟩
-  deriveOriginLabels sigScheme authScheme issuers budget expectedCatalogId domain epochs ps entry ++
+  deriveOriginLabels sigScheme authScheme issuers budget expectedCatalogId domain ps entry ++
     deriveEndorsedLabels sigScheme now policies target endorsements ++
     localLabels.map fun kv => ⟨.localPolicy, kv.1, kv.2⟩
 
@@ -303,17 +301,16 @@ theorem origin_only_from_issuer_root
     (unforgeable : ∀ key ∈ issuers, ∀ message signature,
       authScheme.verify key message signature = true →
         ∃ block, issued block ∧ formed (.root block) ∧ message = authScheme.encode (.root block))
-    {budget : Wal.Budget} {expectedCatalogId : Bytes} {domain : Domain}
-    {epochs : Domain → Path → Nat} {now : Nat}
+    {budget : Wal.Budget} {expectedCatalogId : Bytes} {domain : Domain} {now : Nat}
     {policies : List QuorumPolicy} {localLabels : List (Bytes × Bytes)}
     {ps : Wal.PulledSegment} {entry : Wal.WalEntry}
     (rootFormed : formed (.root ps.segment.header.token.root))
     {closureDigest : Option Digest} {endorsements : List Endorsement} {k v : Bytes}
     (mem : ScopedLabel.mk .origin k v ∈
-      effectiveLabels sigScheme authScheme issuers budget expectedCatalogId domain epochs now policies
+      effectiveLabels sigScheme authScheme issuers budget expectedCatalogId domain now policies
         localLabels ps entry closureDigest endorsements) :
     issued ps.segment.header.token.root ∧
-      Wal.validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = true ∧
+      Wal.validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps = true ∧
       entry ∈ ps.segment.entries ∧
       (k, v) ∈ ps.segment.header.token.root.claims := by
   simp only [effectiveLabels, List.mem_append, List.mem_map] at mem
@@ -327,7 +324,7 @@ theorem origin_only_from_issuer_root
       have hVal := hCond.1
       simp only [Wal.validateSegment, Bool.and_eq_true] at hVal
       have hAuth := hVal.1.2
-      have hVer := (Authz.authorizesWriter_spec hAuth).2.2.1
+      have hVer := (Authz.authorizesWriter_spec hAuth).2.1
       simp only [Authz.Token.verified, Bool.and_eq_true, List.any_eq_true] at hVer
       obtain ⟨key, hKey, hSig⟩ := hVer.1
       obtain ⟨block, hIssued, hFormed, hEnc⟩ := unforgeable key hKey _ _ hSig

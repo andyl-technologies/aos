@@ -1,5 +1,4 @@
 import Terrane.Cache.Layout
-import Terrane.Refs
 
 /-!
 # OCI registry names
@@ -137,7 +136,7 @@ def validComponent (component : Bytes) : Bool :=
 joined by `/`, at most 255 bytes in all. -/
 def validRepo (name : Bytes) : Bool :=
   decide (0 < name.length) && decide (name.length ≤ 255) && name.all isRepoByte &&
-    name.head?.any isLowerAlnum && (Refs.split name).all validComponent
+    name.head?.any isLowerAlnum && (SlashPath.split name).all validComponent
 
 /-- A letter, a digit, or `_`. -/
 def isWord (b : UInt8) : Bool :=

@@ -307,11 +307,13 @@ def parseState (j : Json) : Except String St := do
     return (parseDomain (← e.getObjValAs? String "domain"), ← e.getObjValAs? Nat "seq")
   let epochPairs ← (listed Json j "compactorEpoch").mapM fun e => do
     return (parseDomain (← e.getObjValAs? String "domain"), ← e.getObjValAs? Nat "epoch")
-  let derivedLatest (d : Domains.Domain) : Nat :=
-    (manifests.filter fun m => m.manifest.domain == d).foldl (fun acc m => max acc m.manifest.seq) 0
   let derivedEpoch (d : Domains.Domain) : Nat :=
     (manifests.filter fun m => m.manifest.domain == d).foldl
       (fun acc m => max acc m.manifest.compactorEpoch) 0
+  let derivedLatest (d : Domains.Domain) : Nat :=
+    (manifests.filter fun m =>
+      m.manifest.domain == d && m.manifest.compactorEpoch == derivedEpoch d).foldl
+      (fun acc m => max acc m.manifest.seq) 0
   return {
     packs := packs
     manifests := manifests

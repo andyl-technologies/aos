@@ -1,5 +1,6 @@
 import Terrane.Tree
 import Terrane.Relation
+import Terrane.Refs
 
 /-!
 # Views, confinement, and reader/writer modes
@@ -300,79 +301,191 @@ theorem resolve_outside_irrelevant (first second : Node) (subdir : Path) (path :
 
 /-! ## Reader modes -/
 
+/-- Catalog position observed by a following reader: the L1 manifest sequence
+number together with per-writer L0 WAL watermarks `(writerId, seq)`. -/
+structure CatalogCursor where
+  /-- L1 manifest sequence number observed (`0` before the first manifest). -/
+  manifestSeq : Nat := 0
+  /-- Per-writer L0 WAL watermarks `(writerId, seq)`. -/
+  watermarks : List (Bytes × Nat) := []
+  deriving DecidableEq, Repr
+
+/-- The maximum watermark sequence observed for `writer` (`0` if unseen). -/
+def CatalogCursor.watermarkOf (c : CatalogCursor) (writer : Bytes) : Nat :=
+  (c.watermarks.filter fun e => e.1 == writer).foldl (fun acc e => max acc e.2) 0
+
+private theorem foldl_max_ge_init (init : Nat) :
+    ∀ (xs : List (Bytes × Nat)), init ≤ xs.foldl (fun acc e => max acc e.2) init
+  | [] => Nat.le_refl _
+  | _ :: rest => Nat.le_trans (Nat.le_max_left _ _) (foldl_max_ge_init _ rest)
+
+private theorem foldl_max_le_bound (bound : Nat) :
+    ∀ (xs : List (Bytes × Nat)) (init : Nat),
+      init ≤ bound → (∀ e ∈ xs, e.2 ≤ bound) →
+      xs.foldl (fun acc e => max acc e.2) init ≤ bound
+  | [], _, hInit, _ => hInit
+  | x :: rest, init, hInit, hAll =>
+    foldl_max_le_bound bound rest (max init x.2)
+      (Nat.max_le.mpr ⟨hInit, hAll x List.mem_cons_self⟩)
+      (fun e he => hAll e (List.mem_cons_of_mem _ he))
+
+private theorem watermarkOf_le_of_all {a b : CatalogCursor}
+    (hAll : ∀ e ∈ a.watermarks, e.2 ≤ b.watermarkOf e.1) (w : Bytes) :
+    a.watermarkOf w ≤ b.watermarkOf w := by
+  unfold CatalogCursor.watermarkOf
+  refine foldl_max_le_bound (b.watermarkOf w) _ 0 (Nat.zero_le _) ?_
+  intro e he
+  obtain ⟨heIn, hEq⟩ := List.mem_filter.mp he
+  have hw := beq_iff_eq.mp hEq
+  rw [← hw]
+  exact hAll e heIn
+
+/-- Partial order on catalog positions: `a ≤ b` iff `b` is at least as fresh
+as `a` in L1 `manifestSeq` AND in every writer's L0 WAL watermark. -/
+def CatalogCursor.le (a b : CatalogCursor) : Bool :=
+  decide (a.manifestSeq ≤ b.manifestSeq) &&
+    a.watermarks.all fun e => decide (e.2 ≤ b.watermarkOf e.1)
+
+/-- Strict advance of catalog position: `a ≤ b` AND either `manifestSeq`
+strictly increased OR at least one writer watermark strictly increased. -/
+def CatalogCursor.lt (a b : CatalogCursor) : Bool :=
+  a.le b &&
+    (decide (a.manifestSeq < b.manifestSeq) ||
+      b.watermarks.any fun e => decide (a.watermarkOf e.1 < e.2))
+
+theorem CatalogCursor.le_spec {a b : CatalogCursor} (h : a.le b = true) :
+    a.manifestSeq ≤ b.manifestSeq ∧ ∀ w, a.watermarkOf w ≤ b.watermarkOf w := by
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  exact ⟨h.1, watermarkOf_le_of_all h.2⟩
+
+theorem CatalogCursor.le_refl (a : CatalogCursor) : a.le a = true := by
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+  refine ⟨Nat.le_refl _, fun e he => ?_⟩
+  unfold CatalogCursor.watermarkOf
+  have hIn : e ∈ a.watermarks.filter (fun x => x.1 == e.1) :=
+    List.mem_filter.mpr ⟨he, beq_self_eq_true _⟩
+  have hAux : ∀ (xs : List (Bytes × Nat)) (init : Nat),
+      e ∈ xs → e.2 ≤ xs.foldl (fun acc x => max acc x.2) init := by
+    intro xs
+    induction xs with
+    | nil => intro _ h; cases h
+    | cons x rest ih =>
+      intro init hMem
+      rcases List.mem_cons.mp hMem with rfl | hR
+      · exact Nat.le_trans (Nat.le_max_right _ _) (foldl_max_ge_init _ rest)
+      · exact ih _ hR
+  exact hAux _ 0 hIn
+
+theorem CatalogCursor.le_trans {a b c : CatalogCursor}
+    (hab : a.le b = true) (hbc : b.le c = true) : a.le c = true := by
+  have ⟨hSeqAB, hWmAB⟩ := le_spec hab
+  have ⟨hSeqBC, hWmBC⟩ := le_spec hbc
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hab ⊢
+  exact ⟨Nat.le_trans hSeqAB hSeqBC, fun e he => Nat.le_trans (hab.2 e he) (hWmBC e.1)⟩
+
+theorem CatalogCursor.not_lt_of_le {a b : CatalogCursor}
+    (hba : b.le a = true) : a.lt b = false := by
+  have ⟨hSeqBA, hWmBA⟩ := le_spec hba
+  have hRefl := le_refl b
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hRefl
+  unfold CatalogCursor.lt
+  cases hAB : a.le b with
+  | false => rfl
+  | true =>
+    simp only [Bool.true_and, Bool.or_eq_false_iff, decide_eq_false_iff_not, List.any_eq_false]
+    refine ⟨by omega, fun e he => ?_⟩
+    have hLeB : e.2 ≤ b.watermarkOf e.1 := hRefl.2 e he
+    have hLeA : b.watermarkOf e.1 ≤ a.watermarkOf e.1 := hWmBA e.1
+    intro h
+    simp only [decide_eq_true_eq] at h
+    omega
+
 /-- How a reader chooses the commit it shows. -/
 inductive ReaderMode where
   /-- One commit, for the life of the reader. -/
   | pinned
-  /-- The head of a ref, as it advances. -/
+  /-- Following a ref in `ns = "refs"`, advancing monotonically along catalog
+  `(manifestSeq, watermarks)` positions. -/
   | following
   deriving DecidableEq, Repr
 
-/-- A reader: its mode, and the commit it shows with the sequence number of
-the ref record that named it. `Commit` is whatever identifies a commit. -/
+/-- A reader: its mode, optional followed ref name (`Refs.Name`), current
+catalog cursor `(manifestSeq, watermarks)`, and shown commit. -/
 structure Reader (Commit : Type) where
   /-- The reader's mode. It never changes. -/
   mode : ReaderMode
-  /-- The sequence number of the ref record the shown commit came from. -/
-  seq : Nat
+  /-- The ref name being followed (present in `.following` mode). -/
+  refName : Option Refs.Name := none
+  /-- The catalog cursor `(manifestSeq, watermarks)` the shown commit came from. -/
+  cursor : CatalogCursor := {}
   /-- The commit whose tree the reader shows. -/
   commit : Commit
 
 variable {Commit : Type}
 
-/-- A reader learns of a ref record: its sequence number and its commit, or
-no commit when the record marks the ref deleted. A following reader moves to
-the record's commit when the record is newer than the one it shows. In every
-other case, a pinned reader, an old record, or a deleted ref, the reader
-keeps showing what it shows. -/
-def Reader.observe (reader : Reader Commit) (seq : Nat) (head : Option Commit) : Reader Commit :=
+/-- A reader observes a catalog snapshot at `cursor` resolving its ref to
+`head`. A following reader moves to `head` only when `reader.cursor.lt cursor`
+holds (monotonically advancing `(manifestSeq, watermarks)`). In every other
+case — a pinned reader, a stale/incomparable cursor, or an absent/deleted ref —
+the reader keeps showing what it shows. -/
+def Reader.observe (reader : Reader Commit) (cursor : CatalogCursor) (head : Option Commit) :
+    Reader Commit :=
   match reader.mode, head with
-  | .following, some commit => if reader.seq < seq then { reader with seq := seq, commit := commit } else reader
+  | .following, some commit =>
+    if reader.cursor.lt cursor then { reader with cursor := cursor, commit := commit } else reader
   | _, _ => reader
 
-/-- One step of a reader: it observes some record. `published seq commit`
-says the ref held `commit` at sequence number `seq`; a reader only ever
-observes records the ref really held, in any order and any number of
-times. -/
-def ReaderStep (published : Nat → Commit → Prop) (before after : Reader Commit) : Prop :=
-  ∃ seq head, (∀ commit, head = some commit → published seq commit) ∧ after = before.observe seq head
+/-- One step of a reader: it observes a published catalog `(cursor, commit)`
+snapshot. -/
+def ReaderStep (published : CatalogCursor → Commit → Prop) (before after : Reader Commit) : Prop :=
+  ∃ cursor head, (∀ commit, head = some commit → published cursor commit) ∧
+    after = before.observe cursor head
 
 /-- A pinned reader shows the same commit forever. -/
-theorem pinned_fixed {published : Nat → Commit → Prop} {start finish : Reader Commit}
+theorem pinned_fixed {published : CatalogCursor → Commit → Prop} {start finish : Reader Commit}
     (pinned : start.mode = .pinned) (reach : Star (ReaderStep published) start finish) :
     finish = start := by
   induction reach with
   | refl => rfl
   | tail _ step ih =>
-    obtain ⟨seq, head, _, moved⟩ := step
+    obtain ⟨cursor, head, _, moved⟩ := step
     rw [moved, ih]
     simp [Reader.observe, pinned]
 
-/-- A reader never moves backwards: its sequence number never decreases, and
-while the number is unchanged so is the commit. -/
-theorem reader_monotone {published : Nat → Commit → Prop} {start finish : Reader Commit}
+/-- A reader never moves backwards: its catalog cursor `(manifestSeq, watermarks)`
+only advances monotonically (`start.cursor.le finish.cursor`), and while the
+cursor is unchanged so is the shown commit. -/
+theorem reader_monotone {published : CatalogCursor → Commit → Prop} {start finish : Reader Commit}
     (reach : Star (ReaderStep published) start finish) :
-    start.seq ≤ finish.seq ∧ (finish.seq = start.seq → finish.commit = start.commit) := by
+    start.cursor.le finish.cursor = true ∧
+      (finish.cursor = start.cursor → finish.commit = start.commit) := by
   induction reach with
-  | refl => exact ⟨Nat.le_refl _, fun _ => rfl⟩
+  | refl => exact ⟨CatalogCursor.le_refl _, fun _ => rfl⟩
   | tail _ step ih =>
-    obtain ⟨seq, head, _, moved⟩ := step
+    obtain ⟨cursor, head, _, moved⟩ := step
     subst moved
     unfold Reader.observe
     split
     · split
-      · exact ⟨by simp only; omega, fun same => by simp only at same; omega⟩
+      · rename_i hLt
+        have hStepLe : _ := (Bool.and_eq_true _ _).mp hLt |>.1
+        refine ⟨CatalogCursor.le_trans ih.1 hStepLe, fun hEq => ?_⟩
+        dsimp only at hEq
+        exfalso
+        have hNotLt := CatalogCursor.not_lt_of_le (hEq ▸ ih.1)
+        rw [hNotLt] at hLt
+        cases hLt
       · exact ih
     · exact ih
 
 /-- A reader that starts on a published commit shows a published commit at
 every moment: one commit's tree, whole, and never a mixture of two. -/
-theorem reader_shows_published {published : Nat → Commit → Prop} {start finish : Reader Commit}
-    (reach : Star (ReaderStep published) start finish) (initial : published start.seq start.commit) :
-    published finish.seq finish.commit := by
-  refine Star.invariant (inv := fun reader => published reader.seq reader.commit) ?_ reach initial
+theorem reader_shows_published {published : CatalogCursor → Commit → Prop} {start finish : Reader Commit}
+    (reach : Star (ReaderStep published) start finish) (initial : published start.cursor start.commit) :
+    published finish.cursor finish.commit := by
+  refine Star.invariant (inv := fun reader => published reader.cursor reader.commit) ?_ reach initial
   intro before after holds step
-  obtain ⟨seq, head, real, moved⟩ := step
+  obtain ⟨cursor, head, real, moved⟩ := step
   subst moved
   unfold Reader.observe
   split

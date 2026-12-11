@@ -3,106 +3,129 @@ import Terrane.Wire.Gateway
 /-!
 # The edge reader
 
-`terrane-edge` is the read subset of the gateway, built to run in a
-WebAssembly worker next to the bucket. It serves five routes and sends every
-other request to the home gateway:
+`terrane-edge` is the stateless read subset of the gateway, built to run in a
+WebAssembly worker next to the bucket. It serves six routes and routes every
+other request to the home gateway (`421 notServed(home)`):
 
 ```text
-GET  /v1/store                     the store descriptor
-GET  /v1/<domain>/refs/<name>      the ref record
-GET  /v1/<domain>/packs/<id>.idx   the pack's index
-POST /v1/<domain>/presign          ranges -> bucket URLs
-GET  /v1/<domain>/packs/<id>       307 to a presigned bucket URL
+GET  /v1/store                          the store descriptor
+GET  /v1/<domain>/packs/<id>            307 to a presigned bucket URL
+GET  /v1/<domain>/packs/<id>.idx        the pack's index
+POST /v1/<domain>/presign               ranges -> bucket URLs
+GET  /v1/<domain>/catalog/manifest      active signed manifest summary
+GET  /v1/<domain>/catalog/<ns>/<key>    stateless L1 Hotcache hit (or 421 on miss)
 ```
 
-A worker has no disk, no long-lived memory, and should not carry pack bytes
-through itself. So the edge never proxies a pack: it answers a pack GET with
-a redirect to a presigned URL, valid for `presignLifetime`, and the client
-reads the bytes from the bucket and verifies them against the identifier as
-it does for every tier.
+## Stateless L1 Hotcache for `catalogGet`
 
-**Why `POST /v1/<domain>/has` stays on `terraned`.** Raw object-store buckets
-have no global object-to-pack index: answering `has` requires consulting the
-index of every live pack in the domain (and `public`). A stateless WASM edge
-worker has no local disk or persistent in-memory index cache to maintain that
-mapping, so `POST /v1/<domain>/has` is not served by the edge and is answered
-with `421 notServed(home)` (`has_not_served`), routing callers to `terraned`.
+A WASM edge worker has no local disk and does not scan uncompacted L0 WAL
+inboxes. On `GET /v1/<domain>/catalog/<ns>/<key>`:
 
-## What the edge is allowed to use
+1. The edge validates credentials, `selectorAdmittedByToken`,
+   `freshnessPolicyAllowed`, and `checkFreshness` (honoring `FreshnessMode`:
+   both `.strict maxAge` and `.monotonic` with `localFloorSeq`), plus
+   manifest-snapshot binding (`catalogId`, `domain`, `manifestSeq`,
+   `catalogRoot`, `recallRoot`, `manifestHash`).
+2. Only when `catalog.wals` is empty (no uncompacted L0 overlay needed) AND
+   the L1 Hotcache (`catalog.hotcache`) contains a matching entry for `(ns, key)`
+   that is NOT recalled in `snap.recalls` and satisfies the caller's selector,
+   the edge returns `200 OK` with `.catalogRow`.
+3. On any L1 Hotcache miss, non-empty L0 WAL overlay, or unverified/stale
+   snapshot, the edge returns `421 notServed(home)` (`elsewhere home`),
+   routing the caller transparently to `terraned` (which merges L0 + L1 and
+   runs `readThroughOnMiss`).
 
-`handle` takes a `Gateway.Reader` (the signature algorithm and issuer keys
-for token verification, the object graph, URL signing, the store
-descriptor), the clock, and the store as GET and LIST on the bucket return
-it. It returns a response and nothing else. It has no write-side
-configuration, no effect list, and no replay state to update, so by
-construction it performs no PUT, no conditional PUT, no DELETE, and takes no
-lease. `matches_home` and `served_no_effect` tie this to the gateway: on the
-routes it serves, the edge answers exactly what the home gateway would, and
-the home gateway would have written nothing either.
+## What the edge never serves
 
-## Freshness without memory
-
-The edge checks the request's timestamp against its clock but cannot
-remember nonces, so it checks a request against `Replay.empty`. A captured read
-request can be presented again within the skew window and gets the same
-answer its sender got. This is accepted for reads: they change nothing, and
-the answer goes to whoever already holds the signed request. Every write
-goes to the home gateway, which does remember.
-
-## Everything else
-
-A request for any other route, or for a URL that is no route at all, is
-answered `notServed` with the home gateway's address, before any token is
-looked at.
+* `POST /v1/<domain>/has`: raw buckets have no global object-to-pack index.
+* `GET /v1/<domain>/catalog/<ns>?...` (`catalogScan`): prefix scans require
+  L0 WAL + L1 Prolly merging.
+* All writes (`packPut`, `walAppend`, `endorse`, `recall`).
 
 Theorems:
 
-* `unserved_elsewhere`, `has_not_served`: a route the edge does not serve
-  (including `POST /v1/<domain>/has`) is answered with the home gateway's
-  address.
-* `served_no_effect`: the home gateway writes nothing on a route the edge
-  serves.
-* `matches_home`: on every served route but pack GET the edge's answer is
-  the answer of a home gateway with an empty replay state.
-* `pack_redirect`: a pack GET is answered with a redirect to a presigned URL
-  exactly when the home gateway would have served the pack, and `absent`
-  otherwise.
+* `unserved_elsewhere`, `has_not_served`, `catalogScan_not_served`: unserved
+  routes (including `has`, `catalogScan`, and all writes) return `421 notServed(home)`.
+* `served_no_effect`: the home gateway writes nothing on any route the edge serves.
+* `matches_home`: on `store`, `index`, `presign`, and `catalogManifest`, the
+  edge answers identically to the home gateway with an empty replay state.
+* `pack_redirect`: `packGet` returns a 307 redirect iff the home gateway would
+  have served the pack, and `absent` otherwise.
+* `hotcache_hit_sound`: an edge `catalogGet` `200 OK` honors `FreshnessMode`,
+  `selectorAdmittedByToken`, manifest-snapshot binding, and deny-overrides recalls.
 * `handle_agree`: stores that agree on the token's readable domains get the
-  same answer from the edge.
+  exact same answer from the edge.
 -/
 
 namespace Terrane.Edge
 
 open Terrane.Domains (Domain)
-open Terrane.Format.Token (Replay)
+open Terrane.Format.Token (Proof Replay)
+open Terrane.Provenance
 open Terrane.Wire
 open Terrane.Wire.Gateway
 
-/-- Whether the edge serves a route. `POST /v1/<domain>/has` is intentionally
-unserved: raw bucket storage has no global object-to-pack index, so `has`
-stays on `terraned` and the stateless edge answers `421 notServed(home)`. -/
+/-- Whether the edge handles a route (6 read routes). `has`, `catalogScan`, and
+all four write routes (`packPut`, `walAppend`, `endorse`, `recall`) are routed
+to the home gateway (`421 notServed(home)`). -/
 def served : Route → Bool
-  | .store | .refGet _ _ | .index _ _ | .presign _ | .packGet _ _ => true
-  | .has _ | .packPut _ _ | .refPut _ _ | .refList _ _ | .log _ _ _ => false
+  | .store | .packGet _ _ | .index _ _ | .presign _
+  | .catalogManifest _ | .catalogGet _ _ _ => true
+  | .has _ | .catalogScan _ _ _ _ _
+  | .packPut _ _ | .walAppend _ _ | .endorse _ | .recall _ => false
 
-/-- The answer for anything the edge does not serve: the home gateway's
-address. -/
+/-- The answer for anything the edge does not serve: the home gateway's address. -/
 def elsewhere (home : Bytes) : Response := ⟨.notServed home, .none⟩
 
-/-- The edge's answer to an accepted request for a served route. A pack GET
-is answered with a redirect where the gateway would send the bytes; every
-other route is answered by the gateway's own read handler. -/
-def answer (reader : Reader) (readable : List Domain) (shelves : Domain → Shelf) (now : Nat)
-    (token : Authz.Token) (request : Request) : Route → Response
+/-- Stateless L1 Hotcache lookup on the edge for `catalogGet`. Honors
+`FreshnessMode`, `selectorAdmittedByToken`, manifest-snapshot binding, and
+deny-overrides recalls; returns `elsewhere home` (`421`) on any miss, pending
+L0 WAL overlay, or unverified/stale snapshot. -/
+def serveHotcacheGet (reader : Reader) (home : Bytes) (shelves : Domain → Shelf)
+    (now : Nat) (token : Authz.Token) (request : Request)
+    (domain : Domain) (ns key : Bytes) : Response :=
+  let cat := (shelves domain).catalog
+  let sel := request.effectiveSelector reader
+  match cat.manifest, cat.snapshot with
+  | some m, some snap =>
+    if cat.wals.isEmpty &&
+       selectorAdmittedByToken token sel &&
+       freshnessPolicyAllowed reader.minFreshness sel.freshness &&
+       checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+         reader.catalogId domain sel.freshness sel.localFloorSeq now snap cat.timestamp &&
+       m.wellFormed &&
+       m.catalogId == reader.catalogId &&
+       m.domain == domain &&
+       snap.catalogId == reader.catalogId &&
+       snap.domain == domain &&
+       snap.manifestSeq == m.seq &&
+       snap.catalogRoot == m.treeRoot &&
+       snap.recallRoot == m.recallRoot &&
+       snap.manifestHash == Multimap.manifestHash m then
+      match cat.hotcache.lookup (ns, key) with
+      | none => elsewhere home
+      | some v =>
+        if !isRecalled snap.recalls v &&
+           sel.tiers.any (fun t => Variant.satisfiesTier sel.requiredLocal t v) then
+          ⟨.ok, .catalogRow (variantToRow key v)⟩
+        else elsewhere home
+    else elsewhere home
+  | _, _ => elsewhere home
+
+/-- The edge's answer to an accepted request for a served route. -/
+def answer (reader : Reader) (home : Bytes) (readable : List Domain) (shelves : Domain → Shelf)
+    (now : Nat) (token : Authz.Token) (proof : Proof) (request : Request) : Route → Response
   | .packGet domain pack =>
-    if (serveRead reader readable shelves now token request (.packGet domain pack)).outcome.success
+    if (serveRead reader readable shelves now token proof request (.packGet domain pack)).outcome.success
     then
       match (shelves domain).findPack pack with
       | some (nonce, _) =>
         ⟨.redirect (reader.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
       | none => absent
     else absent
-  | route => serveRead reader readable shelves now token request route
+  | .catalogGet domain ns key =>
+    serveHotcacheGet reader home shelves now token request domain ns key
+  | route => serveRead reader readable shelves now token proof request route
 
 /-- The edge reader. `shelves` is the store as GET and LIST return it. -/
 def handle (reader : Reader) (home : Bytes) (shelves : Domain → Shelf) (now : Nat)
@@ -115,14 +138,14 @@ def handle (reader : Reader) (home : Bytes) (shelves : Domain → Shelf) (now : 
     else
       match credentials reader ⟨shelves, Replay.empty⟩ now request route with
       | none => absent
-      | some (token, _) =>
-        answer reader token.readable (masked token.readable shelves) now token request route
+      | some (token, proof) =>
+        answer reader home token.readable (masked token.readable shelves) now token proof
+          request route
 
 variable {reader : Reader} {home : Bytes} {shelves : Domain → Shelf} {now : Nat}
   {request : Request}
 
-/-- Anything the edge does not serve is answered with the home gateway's
-address: `has`, writes, listings, logs, and URLs that are no route. -/
+/-- Anything the edge does not serve is answered `421 notServed(home)`. -/
 theorem unserved_elsewhere
     (unserved : ∀ route, parse request.method request.path request.query = some route →
       served route = false) :
@@ -132,30 +155,41 @@ theorem unserved_elsewhere
   | none => rfl
   | some route => simp [unserved route parsed]
 
-/-- `POST /v1/<domain>/has` is not served on the stateless WASM edge and is
-answered `421 notServed(home)` so callers route `has` to `terraned`. -/
+/-- `POST /v1/<domain>/has` is routed to `terraned` via `421 notServed(home)`. -/
 theorem has_not_served {domain : Domain}
     (parsed : parse request.method request.path request.query = some (.has domain)) :
     handle reader home shelves now request = elsewhere home :=
   unserved_elsewhere fun route h => by
-    rw [parsed] at h
-    cases h
-    rfl
+    rw [parsed] at h; cases h; rfl
 
-/-- The home gateway writes nothing when it handles a route the edge
-serves: the edge loses no effect by having none. -/
+/-- `GET /v1/<domain>/catalog/<ns>?...` (`catalogScan`) is routed to `terraned`
+via `421 notServed(home)` because prefix scans require L0 + L1 merging. -/
+theorem catalogScan_not_served {domain : Domain} {ns pre : Bytes} {limit : Nat}
+    {after : Option Bytes}
+    (parsed : parse request.method request.path request.query =
+      some (.catalogScan domain ns pre limit after)) :
+    handle reader home shelves now request = elsewhere home :=
+  unserved_elsewhere fun route h => by
+    rw [parsed] at h; cases h; rfl
+
+/-- The home gateway writes nothing when handling any route the edge serves. -/
 theorem served_no_effect (config : Config) (readable : List Domain) (token : Authz.Token)
-    {route : Route} (isServed : served route = true) :
-    serve config readable shelves now token request route =
-      (serveRead config.toReader readable shelves now token request route, []) := by
-  apply reads_no_effect <;> intro _ _ same <;> rw [same] at isServed <;> cases isServed
+    (proof : Proof) {route : Route} (isServed : served route = true) :
+    serve config readable shelves now token proof request route =
+      (serveRead config.toReader readable shelves now token proof request route, []) := by
+  apply reads_no_effect
+  · intro _ _ same; rw [same] at isServed; cases isServed
+  · intro _ _ same; rw [same] at isServed; cases isServed
+  · intro _ same; rw [same] at isServed; cases isServed
+  · intro _ same; rw [same] at isServed; cases isServed
 
-/-- On every served route but pack GET, the edge answers exactly what a home
-gateway with the same configuration, the same store, and an empty replay
-state answers. -/
+/-- On `store`, `index`, `presign`, and `catalogManifest`, the edge answers
+identically to the home gateway with an empty replay state. -/
 theorem matches_home (config : Config) {route : Route}
     (parsed : parse request.method request.path request.query = some route)
-    (isServed : served route = true) (notPack : ∀ domain pack, route ≠ .packGet domain pack) :
+    (isServed : served route = true)
+    (notPack : ∀ domain pack, route ≠ .packGet domain pack)
+    (notCatGet : ∀ domain ns key, route ≠ .catalogGet domain ns key) :
     handle config.toReader home shelves now request =
       (Gateway.handle config ⟨shelves, Replay.empty⟩ now request).response := by
   unfold handle Gateway.handle
@@ -167,14 +201,14 @@ theorem matches_home (config : Config) {route : Route}
     | none => rfl
     | some pair =>
       obtain ⟨token, proof⟩ := pair
-      simp only [served_no_effect config token.readable token isServed]
+      simp only [served_no_effect config token.readable token proof isServed]
       cases route <;> first
         | rfl
         | exact absurd rfl (notPack _ _)
+        | exact absurd rfl (notCatGet _ _ _)
 
-/-- A pack GET is answered with a redirect to a URL presigned for that pack
-exactly when the home gateway would have served the pack, and `absent`
-otherwise. The URL expires `presignLifetime` after the request. -/
+/-- A `packGet` is answered with a 307 redirect to a presigned URL iff the home
+gateway would have served the pack, and `absent` otherwise. -/
 theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
     (parsed : parse request.method request.path request.query = some (.packGet domain pack)) :
     handle config.toReader home shelves now request =
@@ -190,14 +224,68 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
   | none => simp [refusal, absent, Outcome.success]
   | some pair =>
     obtain ⟨token, proof⟩ := pair
-    obtain ⟨needed, req, -, -, -, -, -, known⟩ := credentials_sound passed
-    simp only [Route.required, Option.some.injEq] at req
-    subst req
-    simp only [served_no_effect config token.readable token (route := .packGet domain pack) rfl,
+    obtain ⟨needed, req, -, -, -, -, -, hRead⟩ := credentials_sound passed
+    have known : domain ∈ token.readable := by
+      have hNonWal : ∀ d w, Route.packGet domain pack ≠ .walAppend d w := by
+        intro _ _ h; cases h
+      have hDom := hRead hNonWal
+      simp only [Route.required, Option.some.injEq] at req
+      subst req
+      exact hDom
+    simp only [served_no_effect config token.readable token proof (route := .packGet domain pack) rfl,
       answer, masked, known, ↓reduceIte]
 
+/-- Whenever the edge's stateless L1 Hotcache serves `200 OK` on `catalogGet`,
+`selectorAdmittedByToken`, `freshnessPolicyAllowed`, `checkFreshness`, empty L0
+WAL overlay, and deny-overrides recall exclusion all hold. -/
+theorem hotcache_hit_sound {domain : Domain} {ns key : Bytes} {token : Authz.Token}
+    {row : CatalogRow}
+    (hit : serveHotcacheGet reader home shelves now token request domain ns key =
+      ⟨.ok, .catalogRow row⟩) :
+    ∃ m snap v,
+      (shelves domain).catalog.manifest = some m ∧
+      (shelves domain).catalog.snapshot = some snap ∧
+      (shelves domain).catalog.wals = [] ∧
+      selectorAdmittedByToken token (request.effectiveSelector reader) = true ∧
+      freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness = true ∧
+      checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+        reader.catalogId domain (request.effectiveSelector reader).freshness
+        (request.effectiveSelector reader).localFloorSeq now snap
+        (shelves domain).catalog.timestamp = true ∧
+      (shelves domain).catalog.hotcache.lookup (ns, key) = some v ∧
+      isRecalled snap.recalls v = false ∧
+      row = variantToRow key v := by
+  unfold serveHotcacheGet at hit
+  cases hM : (shelves domain).catalog.manifest with
+  | none => simp [hM, elsewhere] at hit
+  | some m =>
+    cases hS : (shelves domain).catalog.snapshot with
+    | none => simp [hM, hS, elsewhere] at hit
+    | some snap =>
+      simp only [hM, hS] at hit
+      split at hit
+      · next hCond =>
+        simp only [Bool.and_eq_true] at hCond
+        cases hLook : (shelves domain).catalog.hotcache.lookup (ns, key) with
+        | none => simp [hLook, elsewhere] at hit
+        | some v =>
+          simp only [hLook] at hit
+          split at hit
+          · next hVar =>
+            simp only [Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
+            simp only [Bool.and_eq_true, Bool.not_eq_true'] at hVar
+            have hWals : (shelves domain).catalog.wals = [] :=
+              List.isEmpty_iff.mp hCond.1.1.1.1.1.1.1.1.1.1.1.1
+            exact ⟨m, snap, v, rfl, rfl, hWals,
+              hCond.1.1.1.1.1.1.1.1.1.1.1.2,
+              hCond.1.1.1.1.1.1.1.1.1.1.2,
+              hCond.1.1.1.1.1.1.1.1.1.2,
+              rfl, hVar.1, hit.symm⟩
+          · simp [elsewhere] at hit
+      · simp [elsewhere] at hit
+
 /-- Stores that agree on every domain the request's token may read get the
-same answer from the edge: it discloses nothing the gateway would not. -/
+exact same answer from the edge: it discloses nothing the gateway would not. -/
 theorem handle_agree (reader : Reader) (home : Bytes) {s t : Domain → Shelf} (now : Nat)
     (request : Request)
     (agree : ∀ token, request.token = some token →
@@ -218,9 +306,7 @@ theorem handle_agree (reader : Reader) (home : Bytes) {s t : Domain → Shelf} (
       · have sameCredentials : credentials reader ⟨s, Replay.empty⟩ now request route =
             credentials reader ⟨t, Replay.empty⟩ now request route := by
           unfold credentials
-          split
-          · next needed token proof _ held _ => simp [same token held]
-          · rfl
+          rfl
         simp only [isServed, Bool.not_true, Bool.false_eq_true, ↓reduceIte, isStore,
           sameCredentials]
         cases passed : credentials reader ⟨t, Replay.empty⟩ now request route with

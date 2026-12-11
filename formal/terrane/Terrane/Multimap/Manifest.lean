@@ -227,7 +227,7 @@ theorem manifestKey_eq_render (domain : Domain) (epoch seq : Nat) :
     manifestKey domain epoch seq = (CatalogKey.manifest domain epoch seq).render := by
   unfold manifestKey manifestsPrefix CatalogKey.render CatalogKey.parts CatalogKey.domain
     CatalogKey.relParts
-  cases domain <;> simp [domainParts, Refs.join, List.append_assoc]
+  cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
 
 /-- `(epoch, seq)`-keyed manifest keys sort lexicographically in `(epoch, seq)` order. -/
 theorem manifestKey_order {domain : Domain} {e₁ e₂ s₁ s₂ : Nat}
@@ -2224,9 +2224,9 @@ theorem restoreCatalog_clears_wal_tombstones (bucket : Store.Bucket Bytes Bytes)
       | nil => intro _; simp [Store.bytesPrefix]
       | cons x xs ih => intro q; simp [Store.bytesPrefix, ih q]
     have hEq : Format.Keys.render (.walTombstone domain writer packId nonce) =
-        walTrashPrefix ++ Refs.join (domainParts domain ++ [writer, packStem packId nonce]) := by
+        walTrashPrefix ++ SlashPath.join (domainParts domain ++ [writer, packStem packId nonce]) := by
       unfold Format.Keys.render Format.Keys.Key.parts walTrashPrefix
-      cases domain <;> simp [domainParts, Refs.join, List.append_assoc]
+      cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
     rw [hEq]
     exact hPref walTrashPrefix _
   simp [restoreCatalog, hPre]
@@ -2291,23 +2291,23 @@ def CompactorOp.writeDomain? : CompactorOp → Option Domain
   | .createLease d _ | .swapLease d _ _ => some d
 
 private theorem join_domain_prefix (d : Domain) (rest : List Bytes) (hNe : rest ≠ []) :
-    Store.bytesPrefix (Refs.join (domainParts d) ++ [0x2F]) (Refs.join (domainParts d ++ rest)) = true := by
-  have hJoin : Refs.join (domainParts d ++ rest) =
-      (Refs.join (domainParts d) ++ [0x2F]) ++ Refs.join rest := by
+    Store.bytesPrefix (SlashPath.join (domainParts d) ++ [0x2F]) (SlashPath.join (domainParts d ++ rest)) = true := by
+  have hJoin : SlashPath.join (domainParts d ++ rest) =
+      (SlashPath.join (domainParts d) ++ [0x2F]) ++ SlashPath.join rest := by
     cases rest with
     | nil => exact absurd rfl hNe
     | cons r rs =>
-      cases d <;> simp [domainParts, Refs.join, List.append_assoc]
+      cases d <;> simp [domainParts, SlashPath.join, List.append_assoc]
   rw [hJoin]
   exact Store.bytesPrefix_append _ _
 
 /-- **Type-Enforced Domain Confinement of Compactor Writes:** Every write
 `CompactorOp` targeting domain `d` writes exclusively to a key starting with
-`<d>/` (`Refs.join (domainParts d) ++ [0x2F]`), so a prefix-scoped `ScopedStore`
+`<d>/` (`SlashPath.join (domainParts d) ++ [0x2F]`), so a prefix-scoped `ScopedStore`
 compactor for domain `d` never touches global keys or another domain's prefix. -/
 theorem compactor_op_domain_confined {op : CompactorOp} {d : Domain}
     (hDom : op.writeDomain? = some d) :
-    Store.bytesPrefix (Refs.join (domainParts d) ++ [0x2F]) (requestKey op.toRequest) = true := by
+    Store.bytesPrefix (SlashPath.join (domainParts d) ++ [0x2F]) (requestKey op.toRequest) = true := by
   cases op with
   | read _ => cases hDom
   | writeImmutablePack d' _ _ _ | writeImmutablePackIndex d' _ _ _
@@ -2319,19 +2319,19 @@ theorem compactor_op_domain_confined {op : CompactorOp} {d : Domain}
   | commitManifest d' epoch seq _ =>
     cases hDom
     dsimp only [CompactorOp.toRequest, requestKey, manifestKey, manifestsPrefix]
-    have hEq : (Refs.join (domainParts d ++ [manifestsPart]) ++ [0x2F]) ++ seqText epoch ++
+    have hEq : (SlashPath.join (domainParts d ++ [manifestsPart]) ++ [0x2F]) ++ seqText epoch ++
         [0x2D] ++ seqText seq ++ manifestSuffix =
-        (Refs.join (domainParts d) ++ [0x2F]) ++
+        (SlashPath.join (domainParts d) ++ [0x2F]) ++
           (manifestsPart ++ [0x2F] ++ seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix) := by
-      cases d <;> simp [domainParts, Refs.join, List.append_assoc]
+      cases d <;> simp [domainParts, SlashPath.join, List.append_assoc]
     rw [hEq]
     exact Store.bytesPrefix_append _ _
   | createLatestHint d' _ | updateLatestHint d' _ _ =>
     cases hDom
     dsimp only [CompactorOp.toRequest, requestKey, latestHintKey, manifestsPrefix]
-    have hEq : (Refs.join (domainParts d ++ [manifestsPart]) ++ [0x2F]) ++ latestPart =
-        (Refs.join (domainParts d) ++ [0x2F]) ++ (manifestsPart ++ [0x2F] ++ latestPart) := by
-      cases d <;> simp [domainParts, Refs.join, List.append_assoc]
+    have hEq : (SlashPath.join (domainParts d ++ [manifestsPart]) ++ [0x2F]) ++ latestPart =
+        (SlashPath.join (domainParts d) ++ [0x2F]) ++ (manifestsPart ++ [0x2F] ++ latestPart) := by
+      cases d <;> simp [domainParts, SlashPath.join, List.append_assoc]
     rw [hEq]
     exact Store.bytesPrefix_append _ _
 
@@ -2796,7 +2796,7 @@ theorem parseLatestHintKey_eq_some_iff (bs : Bytes) (d : Domain) :
   have hRender : (CatalogKey.manifestLatest d).render = latestHintKey d := by
     unfold CatalogKey.render CatalogKey.parts CatalogKey.domain CatalogKey.relParts
       latestHintKey manifestsPrefix
-    cases d <;> simp [domainParts, Refs.join, List.append_assoc]
+    cases d <;> simp [domainParts, SlashPath.join, List.append_assoc]
   unfold parseLatestHintKey
   constructor
   · intro h
@@ -2955,7 +2955,7 @@ private theorem slash_delim_injective : ∀ {a b s t : Bytes},
 
 private theorem domain_no_slash {name : Bytes}
     (vd : Format.Keys.domainValid (.«private» name) = true) : (0x2F : UInt8) ∉ name :=
-  Refs.validUtf8Name_no_slash vd
+  validUtf8Name_no_slash vd
 
 /-- General domain-prefix disjointness lemma: for valid domains `d₁, d₂`, if two
 keys render as `domainPath d₁ ++ 0x2F :: b₁ :: r₁` and `domainPath d₂ ++ 0x2F :: b₂ :: r₂`
@@ -2963,46 +2963,44 @@ with `b₁ ≠ b₂`, the keys can NEVER be equal! -/
 private theorem domain_tag_disjoint {d₁ d₂ : Domain}
     (vd₁ : Format.Keys.domainValid d₁ = true) (vd₂ : Format.Keys.domainValid d₂ = true)
     {b₁ b₂ : UInt8} (hNe : b₁ ≠ b₂) (r₁ r₂ : Bytes) :
-    Refs.join (domainParts d₁ ++ [b₁ :: r₁]) ≠ Refs.join (domainParts d₂ ++ [b₂ :: r₂]) := by
+    SlashPath.join (domainParts d₁ ++ [b₁ :: r₁]) ≠ SlashPath.join (domainParts d₂ ++ [b₂ :: r₂]) := by
   intro hEq
   cases d₁ with
   | «public» =>
     cases d₂ with
     | «public» =>
-      simp only [domainParts, List.cons_append, List.nil_append, Refs.join] at hEq
+      simp only [domainParts, List.cons_append, List.nil_append, SlashPath.join] at hEq
       have hTail := (List.cons.inj (List.append_cancel_left hEq)).2
       exact hNe (List.cons.inj hTail).1
     | «private» n₂ =>
-      simp [domainParts, Refs.join, publicPart, privatePart, ascii] at hEq
+      simp [domainParts, SlashPath.join, publicPart, privatePart, ascii] at hEq
   | «private» n₁ =>
     cases d₂ with
     | «public» =>
-      simp [domainParts, Refs.join, publicPart, privatePart, ascii] at hEq
+      simp [domainParts, SlashPath.join, publicPart, privatePart, ascii] at hEq
     | «private» n₂ =>
-      simp only [domainParts, List.cons_append, List.nil_append, Refs.join] at hEq
+      simp only [domainParts, List.cons_append, List.nil_append, SlashPath.join] at hEq
       have hAfterPriv := (List.cons.inj (List.append_cancel_left hEq)).2
       have ⟨_, hAfterName⟩ := slash_delim_injective (domain_no_slash vd₁) (domain_no_slash vd₂) hAfterPriv
       exact hNe (List.cons.inj hAfterName).1
 
 private theorem join_cons_tail (d : Domain) (b : UInt8) (hd : Bytes) (rest : List Bytes) :
-    ∃ r, Refs.join (domainParts d ++ (b :: hd) :: rest) = Refs.join (domainParts d ++ [b :: r]) := by
+    ∃ r, SlashPath.join (domainParts d ++ (b :: hd) :: rest) = SlashPath.join (domainParts d ++ [b :: r]) := by
   cases rest with
   | nil => exact ⟨hd, rfl⟩
   | cons p ps =>
-    refine ⟨hd ++ 0x2F :: Refs.join (p :: ps), ?_⟩
-    cases d <;> simp [domainParts, Refs.join]
+    refine ⟨hd ++ 0x2F :: SlashPath.join (p :: ps), ?_⟩
+    cases d <;> simp [domainParts, SlashPath.join]
 
 private theorem walPart_eq : walPart = 0x77 :: [0x61, 0x6C] := rfl
-private theorem refsPart_eq : refsPart = 0x72 :: [0x65, 0x66, 0x73] := rfl
-private theorem logsPart_eq : logsPart = 0x6C :: [0x6F, 0x67, 0x73] := rfl
 private theorem packsPart_eq : packsPart = 0x70 :: [0x61, 0x63, 0x6B, 0x73] := rfl
 
 private theorem manifestKey_tag_form (d : Domain) (epoch seq : Nat) :
     manifestKey d epoch seq =
-      Refs.join (domainParts d ++
+      SlashPath.join (domainParts d ++
         [0x6D :: (ascii "anifests/" ++ seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix)]) := by
   unfold manifestKey manifestsPrefix
-  cases d <;> simp [domainParts, Refs.join, manifestsPart, ascii, List.append_assoc]
+  cases d <;> simp [domainParts, SlashPath.join, manifestsPart, ascii, List.append_assoc]
 
 /-- Per-domain `compactLeaseKey d` (`<d>/leases/compact`) is disjoint from every
 valid `Format.Keys.Key`. -/
@@ -3033,7 +3031,7 @@ theorem manifestKey_disjoint_wal_keys {d₁ : Domain} {epoch seq : Nat} {wk : Wa
     exact domain_tag_disjoint vd₁ vd₂ (by decide) _ r
 
 /-- Every `manifestKey` is disjoint from every `Format.Keys.Key` (`manifests`
-never equals `refs`, `logs`, `packs`, `STORE`, `gc`, or `PROBE`). -/
+never equals `packs`, `STORE`, `gc`, or `PROBE`). -/
 theorem manifestKey_disjoint_format_keys {d₁ : Domain} {epoch seq : Nat} {k : Format.Keys.Key}
     (vd₁ : Format.Keys.domainValid d₁ = true)
     (vd₂ : ∀ d, k.domain? = some d → Format.Keys.domainValid d = true) :
@@ -3041,26 +3039,10 @@ theorem manifestKey_disjoint_format_keys {d₁ : Domain} {epoch seq : Nat} {k : 
   cases k with
   | store | lease | probe _ =>
     cases d₁ <;> intro hEq <;> simp [manifestKey_tag_form, Format.Keys.render, Format.Keys.Key.parts,
-      domainParts, Refs.join, storePart, gcPart, leasePart, probePart, publicPart, privatePart, ascii] at hEq
+      domainParts, SlashPath.join, storePart, gcPart, leasePart, probePart, publicPart, privatePart, ascii] at hEq
   | tombstone d₂ _ _ | walTombstone d₂ _ _ _ =>
     cases d₁ <;> cases d₂ <;> intro hEq <;> simp [manifestKey_tag_form, Format.Keys.render, Format.Keys.Key.parts,
-      domainParts, Refs.join, gcPart, trashPart, trashWalPart, publicPart, privatePart, ascii] at hEq
-  | ref d₂ name =>
-    have hvd₂ := vd₂ d₂ rfl
-    rw [manifestKey_tag_form]
-    unfold Format.Keys.render Format.Keys.Key.parts
-    simp only [refsPart_eq]
-    obtain ⟨r, hr⟩ := join_cons_tail d₂ 0x72 [0x65, 0x66, 0x73] _
-    rw [hr]
-    exact domain_tag_disjoint vd₁ hvd₂ (by decide) _ r
-  | log d₂ name n =>
-    have hvd₂ := vd₂ d₂ rfl
-    rw [manifestKey_tag_form]
-    unfold Format.Keys.render Format.Keys.Key.parts
-    simp only [logsPart_eq]
-    obtain ⟨r, hr⟩ := join_cons_tail d₂ 0x6C [0x6F, 0x67, 0x73] _
-    rw [hr]
-    exact domain_tag_disjoint vd₁ hvd₂ (by decide) _ r
+      domainParts, SlashPath.join, gcPart, trashPart, trashWalPart, publicPart, privatePart, ascii] at hEq
   | pack d₂ id nonce | index d₂ id nonce =>
     have hvd₂ := vd₂ d₂ rfl
     rw [manifestKey_tag_form]

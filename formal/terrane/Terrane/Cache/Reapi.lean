@@ -743,7 +743,7 @@ def authorizedSelectActionResultTransitive (hash : Hash) (env : RouterEnv)
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
-  else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
+  else if !Authz.authorize env.authScheme env.issuers env.now token
         ⟨env.domain, some (catalogRefPath reapiAcNamespace), .read⟩ possession then
     none
   else if !selectorAdmittedByToken token sel then
@@ -765,7 +765,7 @@ def authorizedSelectActionResultTransitive (hash : Hash) (env : RouterEnv)
     none
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
     | none => none
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
@@ -1021,7 +1021,7 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
       sel direct parseDir depth cas action reloadedAfterGap = some resultBytes) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
-      Authz.authorize env.authScheme env.issuers env.now env.epochs token
+      Authz.authorize env.authScheme env.issuers env.now token
         ⟨env.domain, some (catalogRefPath reapiAcNamespace), .read⟩ possession = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
@@ -1060,7 +1060,7 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
   split at found; · cases found
   rename_i hBind
   cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-      budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+      budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
   | none => rw [hWal] at found; cases found
   | some l0Entries =>
     rw [hWal] at found
@@ -1526,7 +1526,7 @@ def hotcacheAuthorizedSelectActionResultTransitive (hash : Hash) (env : RouterEn
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
-  else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
+  else if !Authz.authorize env.authScheme env.issuers env.now token
         ⟨env.domain, some (catalogRefPath reapiAcNamespace), .read⟩ possession then
     none
   else if !selectorAdmittedByToken token sel then
@@ -1548,7 +1548,7 @@ def hotcacheAuthorizedSelectActionResultTransitive (hash : Hash) (env : RouterEn
     let aKey := actionKey action
     match Multimap.hotcacheLookup manifest hc fetchShard reapiAcNamespace aKey,
         collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-          budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+          budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
     | some l1KeyRecs, some l0Entries =>
       let l0KeyRecs := Multimap.normalize
         ((l0Entries.filter fun ae => ae.entry.ns == reapiAcNamespace && ae.entry.key == aKey).map
@@ -1700,7 +1700,7 @@ theorem hotcacheAuthorizedSelectActionResultTransitive_equiv
           · rfl
           · rw [hLookup]
             cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+                budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
             | none => rfl
             | some l0Entries =>
               dsimp only [selectActionResultTransitiveWithVariants, selectActionResultWithVariants]
@@ -1784,7 +1784,7 @@ theorem single_bad_writer_cannot_dos_reapi_catalog {hash : Hash} {env : RouterEn
     (∀ seq reason,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
         (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
-          badWriter env.epochs badObjs) = .corruptChain badWriter seq reason →
+          badWriter badObjs) = .corruptChain badWriter seq reason →
       ∀ reloaded : Bool,
         authorizedSelectActionResultTransitive hash env token possession manifest l1 budget
           (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
@@ -1795,7 +1795,7 @@ theorem single_bad_writer_cannot_dos_reapi_catalog {hash : Hash} {env : RouterEn
     (∀ expected,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
         (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
-          badWriter env.epochs badObjs) = .gapDetected badWriter expected →
+          badWriter badObjs) = .gapDetected badWriter expected →
       authorizedSelectActionResultTransitive hash env token possession manifest l1 budget
         (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
         closureOf decodeAction sel direct parseDir depth cas action true =
@@ -1806,12 +1806,12 @@ theorem single_bad_writer_cannot_dos_reapi_catalog {hash : Hash} {env : RouterEn
   · intro seq reason hCorrupt reloaded
     unfold authorizedSelectActionResultTransitive
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.catalogId env.domain env.epochs manifest reloaded left right badWriter badObjs
+      env.catalogId env.domain manifest reloaded left right badWriter badObjs
       hFreshWriter (.inl ⟨seq, reason, hCorrupt⟩)]
   · intro expected hGap
     unfold authorizedSelectActionResultTransitive
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.catalogId env.domain env.epochs manifest true left right badWriter badObjs
+      env.catalogId env.domain manifest true left right badWriter badObjs
       hFreshWriter (.inr ⟨rfl, expected, hGap⟩)]
 
 

@@ -1117,7 +1117,7 @@ def authorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     .error .unauthorized
-  else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
+  else if !Authz.authorize env.authScheme env.issuers env.now token
         ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession then
     .error .unauthorized
   else if !selectorAdmittedByToken token sel then
@@ -1142,7 +1142,7 @@ def authorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
     .error .unauthorized
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
     | none => .error .unauthorized
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
@@ -1560,7 +1560,7 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Config} {env : 
       reloadedAfterGap = .ok closure) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
-      Authz.authorize env.authScheme env.issuers env.now env.epochs token
+      Authz.authorize env.authScheme env.issuers env.now token
         ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
@@ -1592,7 +1592,7 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Config} {env : 
   split at ok; · cases ok
   rename_i hBind
   cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-      budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+      budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
   | none => rw [hWal] at ok; cases ok
   | some l0Entries =>
     rw [hWal] at ok
@@ -2246,7 +2246,7 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : Ro
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     .error .unauthorized
-  else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
+  else if !Authz.authorize env.authScheme env.issuers env.now token
         ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession then
     .error .unauthorized
   else if !selectorAdmittedByToken token sel then
@@ -2273,7 +2273,7 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : Ro
     .error .unauthorized
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
     | none => .error .unauthorized
     | some l0Entries =>
       let resolveLazy (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) :
@@ -2487,7 +2487,7 @@ theorem hotcacheAuthorizedCanonicalizeClosure_equiv
             split
             · rfl
             · cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                  budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+                  budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
               | none => rfl
               | some l0Entries =>
                 dsimp only [canonicalizeClosureWithVariants]
@@ -2566,7 +2566,7 @@ theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Config}
     (∀ seq reason,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
         (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
-          badWriter env.epochs badObjs) = .corruptChain badWriter seq reason →
+          badWriter badObjs) = .corruptChain badWriter seq reason →
       ∀ reloaded : Bool,
         authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
           (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
@@ -2577,7 +2577,7 @@ theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Config}
     (∀ expected,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
         (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
-          badWriter env.epochs badObjs) = .gapDetected badWriter expected →
+          badWriter badObjs) = .gapDetected badWriter expected →
       authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
         (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
         closureOf decodeNix sel fuel roots true =
@@ -2588,12 +2588,12 @@ theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Config}
   · intro seq reason hCorrupt reloaded
     unfold authorizedCanonicalizeClosure
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.catalogId env.domain env.epochs manifest reloaded left right badWriter badObjs
+      env.catalogId env.domain manifest reloaded left right badWriter badObjs
       hFreshWriter (.inl ⟨seq, reason, hCorrupt⟩)]
   · intro expected hGap
     unfold authorizedCanonicalizeClosure
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.catalogId env.domain env.epochs manifest true left right badWriter badObjs
+      env.catalogId env.domain manifest true left right badWriter badObjs
       hFreshWriter (.inr ⟨rfl, expected, hGap⟩)]
 
 end Terrane.Nix.Catalog

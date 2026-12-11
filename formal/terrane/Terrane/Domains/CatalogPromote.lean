@@ -110,7 +110,7 @@ so any endorsement carrying `e.target.closureDigest = some d` MUST match
 closure digest computation returns `none`). -/
 def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (trustedEndorsers : List Bytes)
-    (budget : Wal.Budget) (catalogId : Bytes) (epochs : Domain → Path → Nat)
+    (budget : Wal.Budget) (catalogId : Bytes)
     (tm : CatalogTiming) (packDomain : ι → Domain) (packDigest : ι → Digest)
     (g : Graph α) (variantObjects : Variant → List α)
     (computeClosureDigest : List α → Option Digest)
@@ -138,7 +138,7 @@ def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.S
     (Format.Token.Message.root req.promoterToken.root).wellFormed = true ∧
     s.storeNow < req.promoterToken.root.expiry ∧
     Wal.validateSegment sigScheme authScheme issuers budget catalogId req.dstDomain
-      epochs { segment := req.dstSegment, keySeq := req.dstSegment.header.seq, serverCreatedAt := s.storeNow } = true ∧
+      { segment := req.dstSegment, keySeq := req.dstSegment.header.seq, serverCreatedAt := s.storeNow } = true ∧
     req.dstSegment.entries = [req.srcEntry] ∧
     req.dstSegment.header.deltaPacks = req.copiedDeltaPacks.map (fun pn => (packDigest pn.1.id, pn.2)) ∧
   -- 5. Optional endorsements are strictly authenticated and bound to `(catalogId, dstDomain, ns, key, contentId, computeClosureDigest req.closureRoots)`
@@ -184,11 +184,11 @@ def promoteApply [DecidableEq ι] (hash : Hash) (authScheme : Authz.Scheme)
 unified multi-domain Ref + Catalog GC protocol. -/
 theorem promote_is_catalogStep [DecidableEq ι] {hash : Hash} {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {trustedEndorsers : List Bytes}
-    {budget : Wal.Budget} {catalogId : Bytes} {epochs : Domain → Path → Nat}
+    {budget : Wal.Budget} {catalogId : Bytes}
     {tm : CatalogTiming} {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req) :
     CatalogStep hash authScheme tm packDomain g variantObjects s
       (promoteApply hash authScheme tm s req) := by
@@ -219,12 +219,12 @@ theorem promote_is_catalogStep [DecidableEq ι] {hash : Hash} {sigScheme : Forma
 `dstDomain` preserves the full unified Ref + Catalog GC inductive invariant. -/
 theorem promote_preserves_catalogInv [DecidableEq ι] {hash : Hash} {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {trustedEndorsers : List Bytes}
-    {budget : Wal.Budget} {catalogId : Bytes} {epochs : Domain → Path → Nat}
+    {budget : Wal.Budget} {catalogId : Bytes}
     {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req) :
     CatalogInv hash authScheme tm packDomain g variantObjects
       (promoteApply hash authScheme tm s req) :=
@@ -237,13 +237,12 @@ object in `variantObjects req.srcVariant` and `req.closureRoots` — is readable
 exclusively from `.public` packs, NEVER from a private pack! -/
 theorem promote_preserves_public_closed [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming} (valid : tm.Valid)
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming} (valid : tm.Valid)
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req)
     (hPublic : req.dstDomain = .public) :
     (∀ o, CatalogRootedIn tm g (promoteApply hash authScheme tm s req) .public o →
@@ -287,15 +286,14 @@ ANY `.contentDigest` recall on `req.srcVariant.contentId` in `srcDomain`!) OR in
 `effectiveRecalls s req.dstDomain`, promotion is unconditionally refused! -/
 theorem promote_blocks_recalled_content [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     (hRecalled :
       isRecalled (effectiveRecalls s req.srcDomain) req.srcVariant = true ∨
       isRecalled (effectiveRecalls s req.dstDomain) req.srcVariant = true) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, hNotSrc, hNotDst, _⟩ := hAllow
@@ -310,15 +308,14 @@ target domain is unconditionally refused (binding `req.srcVariant.unsignedPayloa
 cryptographically so a forged `srcVariant` cannot evade the recall)! -/
 theorem promote_blocks_recalled_unsigned_payload [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     {r : RecallEntry}
     (hr : r ∈ (effectiveRecalls s req.srcDomain).entries)
     (hTarget : r.target = .unsignedPayload (Wal.computeUnsignedPayloadHash req.srcDomain req.srcEntry)) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, hUph, _, hNotSrc, _⟩ := hAllow
@@ -332,15 +329,14 @@ If the source domain has a `.tokenId` recall targeting `req.srcVariant.writerTok
 promotion into ANY target domain is unconditionally refused! -/
 theorem promote_blocks_recalled_token [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     {r : RecallEntry} {exp : Nat}
     (hr : r ∈ (effectiveRecalls s req.srcDomain).entries)
     (hTarget : r.target = .tokenId req.srcVariant.writerTokenId exp) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, hNotSrc, _⟩ := hAllow
@@ -735,13 +731,12 @@ succeed), AND every attached endorsement carrying `e.target.closureDigest =
 some dEnd` has `dEnd = d` and agrees with both canonical digests. -/
 theorem promote_closure_digest_canonical [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α} {d : Digest}
     (hSound : ClosureDigestSound g computeClosureDigest)
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req)
     (hDig : computeClosureDigest req.closureRoots = some d) :
     let dstVar := promotedVariant hash authScheme req s.storeNow
@@ -777,8 +772,7 @@ the same reachable closure under `g` as `variantObjects req.srcVariant`, then
 promotion is unconditionally refused! -/
 theorem promote_rejects_different_reachable_closure [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
@@ -788,7 +782,7 @@ theorem promote_rejects_different_reachable_closure [DecidableEq ι] {hash : Has
     (hOther : computeClosureDigest otherRoots = some dOther)
     (hDig : e.target.closureDigest = some dOther)
     (hDiffClosure : ¬ ∀ o, Reachable g otherRoots o ↔ Reachable g (variantObjects req.srcVariant) o) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _⟩ := hAllow
@@ -808,8 +802,7 @@ some d` (either a mismatched digest OR fail-closed `none`), promotion is
 unconditionally refused! -/
 theorem promote_rejects_mismatched_closure_digest [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
@@ -817,7 +810,7 @@ theorem promote_rejects_mismatched_closure_digest [DecidableEq ι] {hash : Hash}
     (he : e ∈ req.dstEndorsements)
     (hDig : e.target.closureDigest = some d)
     (hMismatch : computeClosureDigest req.closureRoots ≠ some d) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, _⟩ := hAllow
@@ -936,12 +929,11 @@ from `variantObjects req.srcVariant`) is readable in `req.dstDomain` in the
 post-promotion store! -/
 theorem promote_preserves_content_equivalence [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
-    {epochs : Domain → Path → Nat} {tm : CatalogTiming}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req) :
     let dstVar := promotedVariant hash authScheme req s.storeNow
     dstVar.ns = req.srcVariant.ns ∧

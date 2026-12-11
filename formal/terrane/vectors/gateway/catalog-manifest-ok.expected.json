@@ -1,0 +1,20 @@
+{
+  "status": 200,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "n3"
+    }
+  ],
+  "outcome": "ok",
+  "effects": [],
+  "detail": null,
+  "bytes": "850207582058e0338dc65346e389eea77d71ab0d22a97e6db85df6a6c972c807ccfbe56ed40781185f",
+  "body": {
+    "timestampNow": 95,
+    "snapshotSeq": 7,
+    "seq": 7,
+    "hotcacheDigest": "blake3:58e0338dc65346e389eea77d71ab0d22a97e6db85df6a6c972c807ccfbe56ed4",
+    "epoch": 2
+  }
+}

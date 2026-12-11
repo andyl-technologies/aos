@@ -1,0 +1,15 @@
+{
+  "route": {
+    "route": "recall",
+    "domain": "public"
+  },
+  "required": {
+    "verb": "admin",
+    "ref": "provenance/recall",
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/provenance/recall",
+    "method": "POST"
+  }
+}

@@ -440,18 +440,15 @@ COMMAND: {"op": "init"}
           "objects": [O, ...]}
        | {"op": "tag", "name": REF, "commit": O}
        | {"op": "delete", "ref": REF}
-       | {"op": "fence", "ref": REF}
-       | {"op": "retain", "ref": REF, "new": O, "objects": [O, ...]}
        | {"op": "push", "ref": REF} | {"op": "pull", "ref": REF}
 EFFECT:  {"do": "probe" | "createStore", "site": SITE}
        | {"do": "prepare", "objects": [O, ...]}
        | {"do": "readRef", "site": SITE, "ref": REF}
        | {"do": "fetch" | "has", "site": SITE, "objects": [O, ...]}
        | {"do": "sign", "commit": O}
-       | {"do": "putPack" | "putIndex", "site": SITE, "members": [O, ...]}
-       | {"do": "swapRef", "site": SITE, "ref": REF, "expect": O | null,
+       | {"do": "putDeltaPack" | "putDeltaIndex", "site": SITE, "members": [O, ...]}
+       | {"do": "appendWal", "site": SITE, "ref": REF, "expect": O | null,
           "new": O | null, "descends": BOOL}
-       | {"do": "writeLog", "site": SITE, "ref": REF}
 SITE:    "home" | "remote"
 ```
 
@@ -474,7 +471,7 @@ output: {"steps": [{"do": "mark", "epoch": N, "live": [O, ...]}
 ```
 
 The collector's cycle, `Terrane.Procedure.cycle`, with the constants of
-`Collect.Timing.standard`. `P` is any string naming a pack.
+`Collect.Catalog.CatalogTiming.standard`. `P` is any string naming a pack.
 
 ```text
 input:  {"command": {"op": "restore", "uuid": HEX, "tag": N,
@@ -513,15 +510,13 @@ def effectToJson : Procedure.Effect String → Json
   | .sign commit => Json.mkObj [("do", "sign"), ("commit", commit)]
   | .has site objects =>
     Json.mkObj [("do", "has"), ("site", siteToJson site), ("objects", toJson objects)]
-  | .putPack site members =>
-    Json.mkObj [("do", "putPack"), ("site", siteToJson site), ("members", toJson members)]
-  | .putIndex site members =>
-    Json.mkObj [("do", "putIndex"), ("site", siteToJson site), ("members", toJson members)]
-  | .swapRef site ref expect new descends =>
-    Json.mkObj [("do", "swapRef"), ("site", siteToJson site), ("ref", refToJson ref),
+  | .putDeltaPack site members =>
+    Json.mkObj [("do", "putDeltaPack"), ("site", siteToJson site), ("members", toJson members)]
+  | .putDeltaIndex site members =>
+    Json.mkObj [("do", "putDeltaIndex"), ("site", siteToJson site), ("members", toJson members)]
+  | .appendWal site ref expect new descends =>
+    Json.mkObj [("do", "appendWal"), ("site", siteToJson site), ("ref", refToJson ref),
       ("expect", optionToJson expect), ("new", optionToJson new), ("descends", descends)]
-  | .writeLog site ref =>
-    Json.mkObj [("do", "writeLog"), ("site", siteToJson site), ("ref", refToJson ref)]
 
 /-- Reads a field that may be omitted when empty. -/
 def listField (j : Json) (field : String) : Except String (List Json) :=
@@ -548,8 +543,6 @@ def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
   | "fold" => return .fold (← ref "source") (← ref "target") (← object "merged") (← objects)
   | "tag" => return .tag (← ref "name") (← object "commit")
   | "delete" => return .delete (← ref "ref")
-  | "fence" => return .fence (← ref "ref")
-  | "retain" => return .retain (← ref "ref") (← object "new") (← objects)
   | "push" => return .push (← ref "ref")
   | "pull" => return .pull (← ref "ref")
   | other => throw s!"unknown command {other}"
@@ -750,7 +743,7 @@ def capabilityName : Programs.Capability → String
   | .clientKey => "clientKey"
   | .issuerKey => "issuerKey"
   | .storeWrite => "storeWrite"
-  | .refWrite => "refWrite"
+  | .walWrite => "walWrite"
   | .storeDelete => "storeDelete"
   | .cacheWrite => "cacheWrite"
   | .sealedWrite => "sealedWrite"
