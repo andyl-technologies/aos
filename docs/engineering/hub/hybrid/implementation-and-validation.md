@@ -50,16 +50,9 @@ hosted provider qualification:
   Native Hub container image in AOS-built containerd/runc),
   `checks.fleet.hub-oci`, `checks.fleet.native-hub-apm-smoke`, and
   `checks.fleet.native-hub-release-pipeline`.
-- `tests/fleet/hub-hybrid.nix` and `tests/fleet/hub-hybrid-postgres.nix` define
-  multi-VM hybrid contract tests with separate client, PostgreSQL Native Hub,
-  Miniflare/workerd Worker with R2 emulation, and Garage S3 machines, comparing
-  hybrid against Worker-only on the same signed fixtures. Both files are
-  currently excluded from `checks.fleet` auto-discovery in `tests/checks.nix`
-  (`excludedFleetFiles`) while the direct-external S3 fleet qualification
-  harness is stabilized; direct-external runs invoke `hub-hybrid.nix`
-  explicitly with `externalDirect = true` through
-  `tests/fleet/_hub-hybrid-runtime.nix` and
-  `tests/fleet/_hub-direct-development.nix`.
+- `pkgs/tools/aos-hub-worker-do-e2e.nix` and `tests/native/hub-worker-only.py`
+  exercise the packaged Worker runtime and production control-plane and data
+  paths locally in workerd/Miniflare.
 - Rust unit and integration tests across `aos-hub-db`, `aos-hub-service`,
   `aos-hub-native`, and `aos-hub-worker` verify protocol codecs, fencing,
   idempotency, and failure modes.
