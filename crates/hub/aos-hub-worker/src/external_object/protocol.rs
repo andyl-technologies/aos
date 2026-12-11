@@ -8,7 +8,7 @@
 //!         dispatch_nonce}
 //! ```
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::storage_authority::control::StorageAuthorityObjectScope;
 #[cfg(target_arch = "wasm32")]
 pub(super) use aos_hub_db::storage_authority::external_object::ExternalObjectHead as HeadValue;
@@ -142,6 +142,10 @@ impl Intent {
 pub(super) struct Pending {
     pub intent: Intent,
     pub dispatch_nonce: String,
+    /// Monotonic never-pruned guard attempt number stamped onto external S3
+    /// writes (`EFF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

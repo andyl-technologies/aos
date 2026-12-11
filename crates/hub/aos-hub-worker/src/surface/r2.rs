@@ -302,6 +302,7 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
             etag,
             version: r2_object_version(&object, key)?,
             guard_attempt,
+            guard_incarnation: None,
         }))
     }
 
@@ -1693,7 +1694,7 @@ impl SurfaceWrite for R2Write {
                 expected_size: size,
                 expected_hash: expected.content_hash.clone(),
                 expected_provider_version: Some(version.to_owned()),
-                expected_incarnation: None,
+                expected_incarnation: expected.expected_incarnation,
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &key, &claim).await?;
             return match outcome {

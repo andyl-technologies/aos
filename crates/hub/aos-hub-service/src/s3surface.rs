@@ -38,6 +38,8 @@
 mod direct_multipart;
 mod direct_requests;
 mod direct_xml;
+
+pub use crate::sigv4::{S3_GUARD_ATTEMPT_HEADER, parse_guard_attempt_header};
 pub use direct_multipart::*;
 
 use aos_hub_db::db::BindingRecord;
@@ -58,7 +60,7 @@ pub const MAX_S3_LIST_PAGES: usize = 10_000;
 pub const MAX_S3_LIST_KEYS: usize = 1_000_000;
 /// Maximum aggregate XML bytes accepted for one complete S3 inventory walk.
 pub const MAX_S3_LIST_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use zeroize::Zeroizing;
 
 /// How long a minted presigned URL stays valid. The hub uses each URL
@@ -363,6 +365,35 @@ impl S3Surface {
                 Ok(format!("{}://{}{}", self.scheme, self.host, object_path))
             }
         }
+    }
+
+    /// Mints a presigned `PUT` URL whose signature covers
+    /// [`S3_GUARD_ATTEMPT_HEADER`] with the guard's strictly positive monotonic
+    /// `attempt` counter (`EFF-3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero attempt, unsafe path, public (read-only)
+    /// binding, or SigV4 signing failure.
+    pub fn put_url_with_guard_attempt(&self, path: &str, attempt: u64, now: i64) -> Result<String> {
+        let key = self.physical_key(path)?;
+        let object_path = format!("/{key}");
+        let creds = self
+            .creds
+            .as_ref()
+            .context("guarded PUT requires a private binding")?;
+        let params = crate::sigv4::PresignParams {
+            access_key: &creds.access_key,
+            secret_key: &creds.secret_key,
+            region: &creds.region,
+            service: "s3",
+            scheme: &self.scheme,
+            host: &self.host,
+            path: &object_path,
+            expires_secs: PRESIGN_TTL_SECS,
+            amz_date: &crate::sigv4::amz_date_from_unix(now),
+        };
+        crate::sigv4::presign_put_url_with_guard_attempt(&params, attempt)
     }
 
     /// Mints a presigned `PUT` URL whose signature covers `If-None-Match: *`
@@ -986,10 +1017,12 @@ mod tests {
         let empty = "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>";
         // Crash after abort: recovery observes no incomplete upload and may
         // safely start one fresh create+abort cycle.
-        assert!(surface
-            .parse_exact_multipart_uploads(".aos/credential-probes/write/1/token", empty,)
-            .unwrap()
-            .is_empty());
+        assert!(
+            surface
+                .parse_exact_multipart_uploads(".aos/credential-probes/write/1/token", empty,)
+                .unwrap()
+                .is_empty()
+        );
         let xml = "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>bucket/tenant/.aos/credential-probes/write/1/token</Key><UploadId>first</UploadId></Upload><Upload><Key>bucket/tenant/.aos/credential-probes/write/1/token</Key><UploadId>second</UploadId></Upload></ListMultipartUploadsResult>";
         // Crashes before the create response and after parsing the upload id
         // have the same recovery surface: every exact-key upload is enumerated
@@ -1000,18 +1033,22 @@ mod tests {
                 .unwrap(),
             vec!["first", "second"]
         );
-        assert!(surface
-            .parse_exact_multipart_uploads(
-                ".aos/credential-probes/write/1/token",
-                &xml.replace("bucket/tenant/.aos", "bucket/foreign/.aos"),
-            )
-            .is_err());
-        assert!(surface
-            .parse_exact_multipart_uploads(
-                ".aos/credential-probes/write/1/token",
-                &xml.replace("<IsTruncated>false", "<IsTruncated>true"),
-            )
-            .is_err());
+        assert!(
+            surface
+                .parse_exact_multipart_uploads(
+                    ".aos/credential-probes/write/1/token",
+                    &xml.replace("bucket/tenant/.aos", "bucket/foreign/.aos"),
+                )
+                .is_err()
+        );
+        assert!(
+            surface
+                .parse_exact_multipart_uploads(
+                    ".aos/credential-probes/write/1/token",
+                    &xml.replace("<IsTruncated>false", "<IsTruncated>true"),
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -1040,10 +1077,12 @@ mod tests {
         .unwrap();
         assert!(xml.find("<PartNumber>1").unwrap() < xml.find("<PartNumber>2").unwrap());
         assert!(validate_complete_multipart_response("").is_ok());
-        assert!(validate_complete_multipart_response(
-            "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>"
-        )
-        .is_ok());
+        assert!(
+            validate_complete_multipart_response(
+                "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>"
+            )
+            .is_ok()
+        );
         assert!(
             validate_complete_multipart_response("<Error><Code>InternalError</Code></Error>")
                 .is_err()
@@ -1111,10 +1150,12 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("inventory budget exhausted"));
         assert_eq!(visited, 2);
-        assert!(parse_list_objects_v2(
-            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
-        )
-        .is_err());
+        assert!(
+            parse_list_objects_v2(
+                "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+            )
+            .is_err()
+        );
         assert!(parse_list_objects_v2(
             "<ListBucketResult><Contents><Key>x&amp</Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"
         )
@@ -1141,11 +1182,13 @@ mod tests {
         assert!(parse_list_objects_v2_evidence(&xml.replace("<Size>17</Size>", "")).is_err());
         assert!(parse_list_objects_v2_evidence(&xml.replace("<ETag>", "<ETag>W/")).is_err());
         assert!(parse_list_objects_v2_evidence(&xml.replace("</Contents>", "")).is_err());
-        assert!(parse_list_objects_v2_evidence(&xml.replace(
-            "<IsTruncated>false",
-            "<Key>tenant/reg/extra</Key><IsTruncated>false",
-        ))
-        .is_err());
+        assert!(
+            parse_list_objects_v2_evidence(&xml.replace(
+                "<IsTruncated>false",
+                "<Key>tenant/reg/extra</Key><IsTruncated>false",
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1193,9 +1236,11 @@ mod tests {
             scoped.contains("prefix=andyl%2Fdemo%2Foci%2Fblobs%2Fsha256%2F"),
             "{scoped}"
         );
-        assert!(surface
-            .list_url("/oci/blobs/sha256/", None, 256, 1_700_000_000)
-            .is_err());
+        assert!(
+            surface
+                .list_url("/oci/blobs/sha256/", None, 256, 1_700_000_000)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1249,22 +1294,26 @@ mod tests {
                 .object_url(Method::Get, "objects/ab", 1_700_000_100)
                 .unwrap(),
         );
-        assert!(S3Surface::from_snapshot(
-            &snapshot,
-            "deployment-1",
-            "registry",
-            Some(credential),
-            snapshot.expires_at + 1,
-        )
-        .is_err());
-        assert!(S3Surface::from_snapshot(
-            &snapshot,
-            "deployment-1",
-            "registry",
-            Some("AKID:secret:another-region"),
-            1_700_000_100,
-        )
-        .is_err());
+        assert!(
+            S3Surface::from_snapshot(
+                &snapshot,
+                "deployment-1",
+                "registry",
+                Some(credential),
+                snapshot.expires_at + 1,
+            )
+            .is_err()
+        );
+        assert!(
+            S3Surface::from_snapshot(
+                &snapshot,
+                "deployment-1",
+                "registry",
+                Some("AKID:secret:another-region"),
+                1_700_000_100,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1326,9 +1375,11 @@ mod tests {
             .unwrap();
         // `..` toward another tenant's prefix, an absolute path, and a doubled
         // slash are all refused — never signed.
-        assert!(surface
-            .object_url(Method::Get, "../other/info/refs", 1)
-            .is_err());
+        assert!(
+            surface
+                .object_url(Method::Get, "../other/info/refs", 1)
+                .is_err()
+        );
         assert!(surface.object_url(Method::Get, "/etc/passwd", 1).is_err());
         assert!(surface.object_url(Method::Put, "a//b", 1).is_err());
     }

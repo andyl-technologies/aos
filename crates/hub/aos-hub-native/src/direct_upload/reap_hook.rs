@@ -179,12 +179,23 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
         session: &ExpiredDirectUploadSession,
         now: i64,
     ) -> Result<()> {
+        let _ = self
+            .on_expired_direct_session_with_receipt(session, now)
+            .await?;
+        Ok(())
+    }
+
+    async fn on_expired_direct_session_with_receipt(
+        &self,
+        session: &ExpiredDirectUploadSession,
+        now: i64,
+    ) -> Result<Option<String>> {
         let Some(record) = self
             .db
             .direct_upload_session(&session.deployment_id, &session.session_id)
             .await?
         else {
-            return Ok(());
+            return Ok(None);
         };
 
         let abort_operation_id = record
@@ -200,10 +211,21 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                 hex::encode(hasher.finalize())
             });
 
+        let mut receipt_hasher = Sha256::new();
+        receipt_hasher.update(b"aos.direct-upload.reap-settlement-receipt.v1\0");
+        receipt_hasher.update(session.deployment_id.as_bytes());
+        receipt_hasher.update(b"\0");
+        receipt_hasher.update(session.session_id.as_bytes());
+        receipt_hasher.update(b"\0");
+        receipt_hasher.update(abort_operation_id.as_bytes());
+        receipt_hasher.update(b"\0");
+        receipt_hasher.update(now.to_be_bytes());
+
         // In hybrid deployments, settle the Worker DO journal, abort open R2
         // multipart uploads, delete closed R2 stages, and release direct_guard
         // reservations before finalizing SQL.
         let mut external_open_uploads: HashMap<u64, String> = HashMap::new();
+        let mut worker_reap_performed = false;
         if let Some(work) = self.storage_work.as_ref()
             && !record.admission.placements.is_empty()
         {
@@ -235,15 +257,17 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                         &row,
                         &binding,
                         record.admission.clone(),
-                        abort_operation_id,
+                        abort_operation_id.clone(),
                         now,
                     )
                     .await?;
+                worker_reap_performed = true;
                 for (placement_id, upload_id) in open {
                     external_open_uploads.insert(placement_id, upload_id);
                 }
             }
         }
+        receipt_hasher.update([u8::from(worker_reap_performed)]);
 
         for placement in &record.admission.placements {
             let staging_key = direct_staging_key(&record.admission.session_id, placement)?;
@@ -254,14 +278,24 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                 .await?
                 .context("expired direct session binding absent")?;
 
+            receipt_hasher.update(b"\0placement:");
+            receipt_hasher.update(placement.placement_id.get().to_be_bytes());
+            receipt_hasher.update(b":");
+            receipt_hasher.update(binding.kind.as_bytes());
+            receipt_hasher.update(b":");
+            receipt_hasher.update(staging_key.as_bytes());
+
             if matches!(binding.kind.as_str(), "s3" | "r2") {
                 if let Some(upload_id) = external_open_uploads.get(&placement.placement_id.get()) {
                     let Some(writer) = self.direct_s3_provider(placement, "write").await? else {
                         anyhow::bail!("expired direct session S3 writer unavailable");
                     };
                     writer.abort(&staging_key, upload_id, now).await?;
+                    receipt_hasher.update(b":aborted-upload:");
+                    receipt_hasher.update(upload_id.as_bytes());
                 }
                 let Some(reader) = self.direct_s3_provider(placement, "read").await? else {
+                    receipt_hasher.update(b":no-reader");
                     continue;
                 };
                 if let Some(object) = reader.head(&staging_key, now).await? {
@@ -269,6 +303,10 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                         anyhow::bail!("expired direct session S3 writer unavailable");
                     };
                     writer.delete(&staging_key, &object.etag, now).await?;
+                    receipt_hasher.update(b":deleted-etag:");
+                    receipt_hasher.update(object.etag.as_bytes());
+                } else {
+                    receipt_hasher.update(b":absent");
                 }
             } else if binding.kind == "deployment_r2" && self.storage_work.is_none() {
                 let placement_id = i64::try_from(placement.placement_id.get())?;
@@ -289,9 +327,12 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                 // `.aos-direct-upload/`; pass them verbatim rather than
                 // stripping `row.prefix` or silently skipping mismatches.
                 deleter.delete(&staging_key).await?;
+                receipt_hasher.update(b":deleted-r2");
+            } else {
+                receipt_hasher.update(b":worker-reaped");
             }
         }
-        Ok(())
+        Ok(Some(hex::encode(receipt_hasher.finalize())))
     }
 
     async fn on_expired_native_upload(
@@ -661,6 +702,8 @@ mod tests {
             cache_ticket_id: None,
             oci_upload_id: Some(upload.id),
             existing_abort_operation_id: Some("66".repeat(32)),
+            reaper_owner: None,
+            reaper_lease_expires_at: None,
         };
 
         // Without surface_writers or storage_work, deployment_r2 cleanup MUST fail closed.

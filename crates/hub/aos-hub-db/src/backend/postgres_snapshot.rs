@@ -131,8 +131,8 @@ impl PostgresSnapshotReader {
     pub async fn open(database_url: &str, limits: PostgresSnapshotLimits) -> Result<Self> {
         limits.validate()?;
         ensure!(
-            crate::db::MIGRATIONS.len() == 31,
-            "PostgreSQL capture contract requires explicit generation-thirty-one support"
+            crate::db::MIGRATIONS.len() == 32,
+            "PostgreSQL capture contract requires explicit generation-thirty-two support"
         );
         Self::open_inner(database_url, limits)
             .await
@@ -198,7 +198,7 @@ impl PostgresSnapshotReader {
             );
         }
 
-        let compiled = CompiledSqliteSnapshotCatalogue::load_generation(31).await?;
+        let compiled = CompiledSqliteSnapshotCatalogue::load_generation(32).await?;
         let schema = compiled.schema().clone();
         // All names come from the compiled catalogue. These locks prohibit
         // concurrent rewrite/drop while ordinary DML and VACUUM remain allowed.
@@ -230,7 +230,7 @@ impl PostgresSnapshotReader {
             "changed PostgreSQL semantic catalogue"
         );
         let version_matches: bool = sqlx::query_scalar(
-            "SELECT count(*)=1 AND min(version)=31 AND max(version)=31 FROM public.schema_version",
+            "SELECT count(*)=1 AND min(version)=32 AND max(version)=32 FROM public.schema_version",
         )
         .fetch_one(&mut *transaction)
         .await?;

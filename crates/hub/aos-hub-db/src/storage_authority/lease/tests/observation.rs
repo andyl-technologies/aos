@@ -95,6 +95,7 @@ fn reply_sign_observation_keeps_canonical_signature_and_rejects_changed_original
         issued_at: integer(100),
         expires_at: integer(130),
         operation: IssuerOperation::Current,
+        ledger_receipt: None,
     };
     let current = IssuerLiveState {
         installation: installation.clone(),
@@ -110,6 +111,7 @@ fn reply_sign_observation_keeps_canonical_signature_and_rejects_changed_original
         current: current.head().unwrap(),
         applied: None,
         lease: None,
+        ledger_receipt_digest: None,
     };
     let signer = keys().0;
     let plain = sign_issuer_reply(&signer, &request, reply.clone()).unwrap();
@@ -120,9 +122,11 @@ fn reply_sign_observation_keeps_canonical_signature_and_rejects_changed_original
 
     assert_eq!(plain, observed);
     assert_eq!(events.len(), 2);
-    assert!(events
-        .iter()
-        .all(|event| event.kind == LeaseSignatureKind::Reply));
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind == LeaseSignatureKind::Reply)
+    );
     let mut changed = reply;
     changed.nonce = "b".repeat(64);
     events.clear();

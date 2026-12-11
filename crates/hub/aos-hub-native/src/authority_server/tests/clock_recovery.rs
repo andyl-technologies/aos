@@ -61,6 +61,7 @@ fn configuration(file: &Fixture) -> AuthorityConfiguration {
         renewal_key_file: renewal,
         signing_seed_file: seed,
         signing_key_id: "fixture-authority-signing-v1".into(),
+        ledger_receipt_key_file: None,
         tls: None,
     }
 }
@@ -249,6 +250,7 @@ async fn actual_process_lock_reviewed_successor_and_sigkill_preserve_cold_refusa
             cohort: cohort(&initial),
             requested_not_after: integer(now + 30),
         },
+        ledger_receipt: None,
     };
     let bytes = serde_json::to_vec(&request).unwrap();
     let signature = sign_issuer_request(&StorageWorkKey::new([12; 32]).unwrap(), &bytes).unwrap();

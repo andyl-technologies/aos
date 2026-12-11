@@ -157,9 +157,9 @@ async fn current_compiled_catalogue_preserves_every_declared_check() {
 
     let checks = extract_compiled_checks(&objects).unwrap();
 
-    // This exact count binds the current thirty-one-migration catalogue. A future
+    // This exact count binds the current thirty-two-migration catalogue. A future
     // constraint change requires reviewing extraction coverage alongside it.
-    assert_eq!(checks.values().map(Vec::len).sum::<usize>(), 733);
+    assert_eq!(checks.values().map(Vec::len).sum::<usize>(), 737);
     for name in checks.keys() {
         assert!(tables.iter().any(|table| &table.name == name));
     }

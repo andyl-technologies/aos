@@ -308,6 +308,7 @@ impl CacheGcDeletionController {
             etag: receipt.expected_etag.clone(),
             content_hash: receipt.expected_hash.clone(),
             size: receipt.expected_size,
+            expected_incarnation: None,
         };
         match deleter
             .delete_if_matches_claimed(&receipt.object_key, &expected, &receipt.request_id)
@@ -450,6 +451,7 @@ mod tests {
             etag: Some("\"etag-1\"".into()),
             content_hash: Some("sha256:object".into()),
             size: Some(12),
+            expected_incarnation: None,
         };
         let local = verified_delete_response(
             SurfaceDeleteOutcome::Deleted {

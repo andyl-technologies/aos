@@ -388,6 +388,9 @@ fn response(
         expires_at: request.expires_at,
         watermark,
         control_receipt,
+        watermark_nonce: matches!(request.operation, StorageAuthorityOperation::Watermark(_))
+            .then(|| request.nonce.clone()),
+        ledger_receipt: None,
     })
 }
 

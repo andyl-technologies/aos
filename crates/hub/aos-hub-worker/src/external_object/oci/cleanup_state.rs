@@ -4,17 +4,17 @@
 //! pending cell is never a dispatch permit; cold positive replay uses the same
 //! receipt even after the physical visible pointer was cleared by deletion.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
+use aos_hub_db::storage_authority::external_object::oci::ExternalOciOriginal;
+use aos_hub_db::storage_authority::external_object::oci::OciObjectOriginal;
+use aos_hub_db::storage_authority::external_object::oci::OciProviderIncarnation;
 use aos_hub_db::storage_authority::external_object::oci::cleanup::OciCleanupOriginal;
 use aos_hub_db::storage_authority::external_object::oci::cleanup::OciCleanupReply;
 use aos_hub_db::storage_authority::external_object::oci::cleanup::OciCleanupRequest;
 use aos_hub_db::storage_authority::external_object::oci::reply::OciClosedObject;
-use aos_hub_db::storage_authority::external_object::oci::ExternalOciOriginal;
-use aos_hub_db::storage_authority::external_object::oci::OciObjectOriginal;
-use aos_hub_db::storage_authority::external_object::oci::OciProviderIncarnation;
 use serde::{Deserialize, Serialize};
 
-use super::super::protocol::{digest, Effect, Intent, Outcome, Pending, Receipt};
+use super::super::protocol::{Effect, Intent, Outcome, Pending, Receipt, digest};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +120,7 @@ impl Record {
                     effect: Effect::Head,
                 },
                 dispatch_nonce: nonce,
+                attempt: None,
             },
             positive: None,
         };

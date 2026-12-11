@@ -84,6 +84,9 @@ enum GuardReply {
     },
     Head {
         object: Option<StorageObjectIdentity>,
+        /// Monotonic guard incarnation observed alongside this HEAD (`EFF-6`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_incarnation: Option<u64>,
     },
     Receipt {
         outcome: Option<MutationOutcome>,
@@ -292,6 +295,7 @@ impl DurableObject for HybridObjectGuard {
                 )
                 .await
                 .map_err(storage_error)?;
+                let guard_incarnation = Some(self.current_incarnation().await?);
                 GuardReply::Head {
                     object: object.map(|head| StorageObjectIdentity {
                         key,
@@ -299,6 +303,7 @@ impl DurableObject for HybridObjectGuard {
                         etag: head.etag,
                         provider_version: Some(head.version),
                     }),
+                    guard_incarnation,
                 }
             }
             "/put" if request.method() == Method::Put => {
@@ -1068,7 +1073,10 @@ async fn call(
 pub(crate) async fn head(env: &Env, key: &str) -> Result<Option<crate::r2_adapter::R2HeadObject>> {
     let reply = call(env, key, "/head", Method::Post, JsValue::NULL).await?;
     match reply {
-        GuardReply::Head { object } => object
+        GuardReply::Head {
+            object,
+            guard_incarnation,
+        } => object
             .map(|object| {
                 anyhow::ensure!(
                     object.key == key,
@@ -1081,6 +1089,7 @@ pub(crate) async fn head(env: &Env, key: &str) -> Result<Option<crate::r2_adapte
                         .provider_version
                         .context("guard HEAD returned no upload version")?,
                     guard_attempt: None,
+                    guard_incarnation,
                 })
             })
             .transpose(),

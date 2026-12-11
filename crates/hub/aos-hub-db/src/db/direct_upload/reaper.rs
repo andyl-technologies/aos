@@ -11,6 +11,12 @@ use super::*;
 /// Maximum number of expired direct upload sessions returned per reaper page.
 pub const MAX_DIRECT_UPLOAD_REAP_PAGE: u32 = 256;
 
+/// Default durable claim lease duration (seconds) held by a reaper worker
+/// between claiming a session into `abort_pending` and finalizing `aborted`.
+pub const DEFAULT_REAP_LEASE_SECONDS: i64 = 120;
+
+const DEFAULT_REAP_OWNER: &str = "default-reaper";
+
 /// Summary of one overdue non-terminal `direct_upload_sessions` row eligible
 /// for background reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +37,7 @@ pub struct ExpiredDirectUploadSession {
     pub oci_upload_id: Option<String>,
     /// Current reap-eligible non-terminal SQL state (`admitted`,
     /// `staged_verified`, or `abort_pending`). Sessions in `abort_unknown` or
-    /// latched into promotion with retained baselines are never reaped.
+    /// latched into promotion (`promoting` / retained baselines) are never reaped.
     pub state: String,
     /// Original Unix expiry timestamp of the admission.
     pub expires_at: i64,
@@ -40,6 +46,10 @@ pub struct ExpiredDirectUploadSession {
     /// Existing retained abort operation id when an abort intent row already
     /// exists (for example, `abort_pending`).
     pub existing_abort_operation_id: Option<String>,
+    /// Durable reaper owner holding an active or expired claim lease, if any.
+    pub reaper_owner: Option<String>,
+    /// Unix timestamp when `reaper_owner`'s claim lease expires, if any.
+    pub reaper_lease_expires_at: Option<i64>,
 }
 
 impl Database {
@@ -70,12 +80,14 @@ impl Database {
             .query(
                 "SELECT s.deployment_id, s.session_id, s.logical_fingerprint, s.target_kind,
                         s.cache_id, s.cache_ticket_id, s.oci_upload_id, s.state,
-                        s.expires_at, s.resource_version, abort.operation_id
+                        s.expires_at, s.resource_version, abort.operation_id,
+                        s.reaper_owner, s.reaper_lease_expires_at
                  FROM direct_upload_sessions s
                  LEFT JOIN direct_upload_abort_intents abort
                    ON abort.deployment_id = s.deployment_id
                   AND abort.session_id = s.session_id
                  WHERE s.state IN ('admitted', 'staged_verified', 'abort_pending')
+                   AND s.promotion_state <> 'promoting'
                    AND NOT EXISTS (
                      SELECT 1 FROM direct_upload_baselines b
                      WHERE b.deployment_id = s.deployment_id
@@ -103,6 +115,8 @@ impl Database {
                     expires_at: row.get(8)?,
                     resource_version: row.get(9)?,
                     existing_abort_operation_id: row.get(10)?,
+                    reaper_owner: row.get(11)?,
+                    reaper_lease_expires_at: row.get(12)?,
                 })
             })
             .collect()
@@ -132,12 +146,14 @@ impl Database {
             .query(
                 "SELECT s.deployment_id, s.session_id, s.logical_fingerprint, s.target_kind,
                         s.cache_id, s.cache_ticket_id, s.oci_upload_id, s.state,
-                        s.expires_at, s.resource_version, abort.operation_id
+                        s.expires_at, s.resource_version, abort.operation_id,
+                        s.reaper_owner, s.reaper_lease_expires_at
                  FROM direct_upload_sessions s
                  LEFT JOIN direct_upload_abort_intents abort
                    ON abort.deployment_id = s.deployment_id
                   AND abort.session_id = s.session_id
                  WHERE s.state = 'abort_unknown'
+                   AND s.promotion_state <> 'promoting'
                    AND NOT EXISTS (
                      SELECT 1 FROM direct_upload_baselines b
                      WHERE b.deployment_id = s.deployment_id
@@ -164,6 +180,8 @@ impl Database {
                     expires_at: row.get(8)?,
                     resource_version: row.get(9)?,
                     existing_abort_operation_id: row.get(10)?,
+                    reaper_owner: row.get(11)?,
+                    reaper_lease_expires_at: row.get(12)?,
                 })
             })
             .collect()
@@ -194,10 +212,50 @@ impl Database {
         cutoff: i64,
         now: i64,
     ) -> Result<Option<ExpiredDirectUploadSession>> {
+        self.claim_expired_direct_upload_session_for_abort_leased(
+            candidate,
+            cutoff,
+            now,
+            DEFAULT_REAP_OWNER,
+            DEFAULT_REAP_LEASE_SECONDS,
+        )
+        .await
+    }
+
+    /// Atomically fences one expired non-terminal `direct_upload_sessions` row
+    /// into `abort_pending`, acquires a durable owner-fenced reaper claim lease
+    /// (`reaper_owner`, `reaper_lease_expires_at`), and advances
+    /// `resource_version` before any external provider cleanup hook executes.
+    ///
+    /// A sibling reaper cannot steal the row while another owner's lease is
+    /// unexpired (`reaper_lease_expires_at > now`); once the lease expires, a
+    /// healthy reaper can reclaim it. Refuses `abort_unknown` and `promoting`
+    /// (baseline-latched) rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds, invalid owner/lease parameters, or
+    /// an unrecoverable database failure while the row remains overdue and
+    /// claimable by `owner`.
+    pub async fn claim_expired_direct_upload_session_for_abort_leased(
+        &self,
+        candidate: &ExpiredDirectUploadSession,
+        cutoff: i64,
+        now: i64,
+        owner: &str,
+        lease_seconds: i64,
+    ) -> Result<Option<ExpiredDirectUploadSession>> {
         ensure!(
             cutoff > 0 && now > 0 && now >= cutoff && candidate.expires_at <= cutoff,
             "direct upload reap timestamp or cutoff is invalid"
         );
+        ensure!(
+            !owner.is_empty() && owner.len() <= 128 && lease_seconds > 0,
+            "direct upload reaper lease owner or duration is invalid"
+        );
+        let lease_expires_at = now
+            .checked_add(lease_seconds)
+            .context("direct upload reaper lease expiry overflowed")?;
         if candidate.state == "abort_unknown" {
             return Ok(None);
         }
@@ -211,28 +269,37 @@ impl Database {
         let (next_state, abort_operation_id) = match &candidate.existing_abort_operation_id {
             Some(existing_op_id) => {
                 // Already in `abort_pending` (e.g., retry after an earlier hook
-                // failure). Bump `resource_version` as a CAS fence; never claim
-                // `abort_unknown` or promotion-latched sessions.
+                // failure or expired lease). Enforce owner/expiry lease fence
+                // and bump `resource_version`; never claim `abort_unknown` or
+                // `promoting` sessions.
                 statements.push(
                     Statement::new(
                         "UPDATE direct_upload_sessions
                          SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
-                             resource_version = resource_version + 1
+                             resource_version = resource_version + 1,
+                             reaper_owner = ?6,
+                             reaper_lease_expires_at = ?7
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
                            AND state = 'abort_pending'
+                           AND promotion_state <> 'promoting'
                            AND NOT EXISTS (
                              SELECT 1 FROM direct_upload_baselines b
                              WHERE b.deployment_id = direct_upload_sessions.deployment_id
                                AND b.session_id = direct_upload_sessions.session_id
                            )
+                           AND (reaper_lease_expires_at IS NULL
+                                OR reaper_lease_expires_at <= ?4
+                                OR reaper_owner = ?6)
                            AND expires_at <= ?5",
                         vals![
                             &candidate.deployment_id,
                             &candidate.session_id,
                             candidate.resource_version,
                             now,
-                            cutoff
+                            cutoff,
+                            owner,
+                            lease_expires_at
                         ],
                     )
                     .expecting(1),
@@ -280,22 +347,30 @@ impl Database {
                         "UPDATE direct_upload_sessions
                          SET state = 'abort_pending',
                              updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
-                             resource_version = resource_version + 1
+                             resource_version = resource_version + 1,
+                             reaper_owner = ?6,
+                             reaper_lease_expires_at = ?7
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
                            AND state IN ('admitted', 'staged_verified')
+                           AND promotion_state <> 'promoting'
                            AND NOT EXISTS (
                              SELECT 1 FROM direct_upload_baselines b
                              WHERE b.deployment_id = direct_upload_sessions.deployment_id
                                AND b.session_id = direct_upload_sessions.session_id
                            )
+                           AND (reaper_lease_expires_at IS NULL
+                                OR reaper_lease_expires_at <= ?4
+                                OR reaper_owner = ?6)
                            AND expires_at <= ?5",
                         vals![
                             &candidate.deployment_id,
                             &candidate.session_id,
                             candidate.resource_version,
                             now,
-                            cutoff
+                            cutoff,
+                            owner,
+                            lease_expires_at
                         ],
                     )
                     .expecting(1),
@@ -310,6 +385,8 @@ impl Database {
                 claimed.state = next_state;
                 claimed.resource_version = next_version;
                 claimed.existing_abort_operation_id = Some(abort_operation_id);
+                claimed.reaper_owner = Some(owner.to_owned());
+                claimed.reaper_lease_expires_at = Some(lease_expires_at);
                 Ok(Some(claimed))
             }
             Err(error) => {
@@ -320,17 +397,23 @@ impl Database {
                          WHERE deployment_id = ?1 AND session_id = ?2
                            AND resource_version = ?3
                            AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                           AND promotion_state <> 'promoting'
                            AND NOT EXISTS (
                              SELECT 1 FROM direct_upload_baselines b
                              WHERE b.deployment_id = direct_upload_sessions.deployment_id
                                AND b.session_id = direct_upload_sessions.session_id
                            )
+                           AND (reaper_lease_expires_at IS NULL
+                                OR reaper_lease_expires_at <= ?5
+                                OR reaper_owner = ?6)
                            AND expires_at <= ?4",
                         &vals![
                             &candidate.deployment_id,
                             &candidate.session_id,
                             candidate.resource_version,
-                            cutoff
+                            cutoff,
+                            now,
+                            owner
                         ],
                     )
                     .await?
@@ -349,7 +432,7 @@ impl Database {
     /// claims, and reserved organization quota inside one checked batch.
     ///
     /// Refuses `abort_unknown` rows (which require explicit settlement) and
-    /// promotion-latched rows (`direct_upload_baselines` present).
+    /// promotion-latched rows (`promoting` / `direct_upload_baselines` present).
     ///
     /// Returns `Ok(true)` if this call transitioned the session to `aborted`,
     /// or `Ok(false)` if a concurrent commit, abort, promotion latch, or
@@ -366,6 +449,32 @@ impl Database {
         cutoff: i64,
         now: i64,
     ) -> Result<bool> {
+        self.reap_expired_direct_upload_session_with_evidence(candidate, cutoff, now, None, None)
+            .await
+    }
+
+    /// Atomically transitions one expired non-terminal `direct_upload_sessions`
+    /// row to `aborted`, enforcing the caller's durable reaper lease when
+    /// `expected_owner` is supplied and recording a verified settlement receipt
+    /// digest when `receipt_digest` is supplied.
+    ///
+    /// Clears `reaper_owner` and `reaper_lease_expires_at` upon terminal
+    /// transition. Returns `Ok(false)` if another reaper took over an expired
+    /// lease or a concurrent commit/abort/promotion race modified the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds, invalid owner or receipt digest,
+    /// inconsistent target state, or an unrecoverable database failure while
+    /// the session remains overdue and owned by `expected_owner`.
+    pub async fn reap_expired_direct_upload_session_with_evidence(
+        &self,
+        candidate: &ExpiredDirectUploadSession,
+        cutoff: i64,
+        now: i64,
+        expected_owner: Option<&str>,
+        receipt_digest: Option<&str>,
+    ) -> Result<bool> {
         ensure!(
             cutoff > 0 && now > 0 && now >= cutoff && candidate.expires_at <= cutoff,
             "direct upload reap timestamp or cutoff is invalid"
@@ -374,31 +483,61 @@ impl Database {
             candidate.resource_version > 0 && candidate.resource_version.checked_add(1).is_some(),
             "direct upload reap resource version is invalid"
         );
+        if let Some(owner) = expected_owner {
+            ensure!(
+                !owner.is_empty() && owner.len() <= 128,
+                "direct upload reaper lease owner is invalid"
+            );
+        }
+        if let Some(digest) = receipt_digest {
+            ensure!(
+                valid_direct_digest(digest),
+                "direct upload reaper settlement receipt digest is invalid"
+            );
+        }
         if candidate.state == "abort_unknown" {
             return Ok(false);
         }
 
+        let (owner_fence_sql, fence_owner) = match expected_owner {
+            Some(owner) => (
+                "AND reaper_owner = ?6 AND (reaper_lease_expires_at IS NULL OR reaper_lease_expires_at >= ?5)",
+                owner,
+            ),
+            None => (
+                "AND (reaper_lease_expires_at IS NULL OR reaper_lease_expires_at <= ?5 OR reaper_owner = ?6)",
+                DEFAULT_REAP_OWNER,
+            ),
+        };
+
         let mut statements = Vec::new();
-        // Lock and fence the exact session revision before touching target
-        // accounting rows so a concurrent commit, promotion latch, explicit
-        // abort, or unknown-outcome transition wins cleanly.
+        // Lock and fence the exact session revision and lease owner before
+        // touching target accounting rows so a concurrent commit, promotion
+        // latch, explicit abort, lease takeover, or unknown-outcome transition
+        // wins cleanly.
         statements.push(
             Statement::new(
-                "UPDATE direct_upload_sessions SET updated_at = updated_at
-                 WHERE deployment_id = ?1 AND session_id = ?2
-                   AND resource_version = ?3
-                   AND state IN ('admitted', 'staged_verified', 'abort_pending')
-                   AND NOT EXISTS (
-                     SELECT 1 FROM direct_upload_baselines b
-                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
-                       AND b.session_id = direct_upload_sessions.session_id
-                   )
-                   AND expires_at <= ?4",
+                format!(
+                    "UPDATE direct_upload_sessions SET updated_at = updated_at
+                     WHERE deployment_id = ?1 AND session_id = ?2
+                       AND resource_version = ?3
+                       AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                       AND promotion_state <> 'promoting'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM direct_upload_baselines b
+                         WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                           AND b.session_id = direct_upload_sessions.session_id
+                       )
+                       AND expires_at <= ?4
+                       {owner_fence_sql}"
+                ),
                 vals![
                     &candidate.deployment_id,
                     &candidate.session_id,
                     candidate.resource_version,
-                    cutoff
+                    cutoff,
+                    now,
+                    fence_owner
                 ],
             )
             .expecting(1),
@@ -437,14 +576,18 @@ impl Database {
             other => anyhow::bail!("unknown direct upload target kind '{other}'"),
         }
 
-        // Preserve load-time abort-intent invariants so `direct_upload_session`
-        // can still read and validate reaped terminal rows cleanly.
-        let receipt_digest = digest(&(
-            "aos-direct-upload-reaper-settled-v1",
-            &candidate.deployment_id,
-            &candidate.session_id,
-            candidate.expires_at,
-        ))?;
+        // Persist the caller-supplied provider/guard settlement receipt digest
+        // when verified by a cleanup hook, falling back to a canonical SQL-only
+        // settlement digest only when no provider hook is attached.
+        let receipt_digest = match receipt_digest {
+            Some(verified) => verified.to_owned(),
+            None => digest(&(
+                "aos-direct-upload-reaper-settled-v1",
+                &candidate.deployment_id,
+                &candidate.session_id,
+                candidate.expires_at,
+            ))?,
+        };
 
         if let Some(existing_op_id) = &candidate.existing_abort_operation_id {
             statements.push(
@@ -505,25 +648,32 @@ impl Database {
 
         statements.push(
             Statement::new(
-                "UPDATE direct_upload_sessions
-                 SET state = 'aborted',
-                     updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
-                     resource_version = resource_version + 1
-                 WHERE deployment_id = ?1 AND session_id = ?2
-                   AND resource_version = ?3
-                   AND state IN ('admitted', 'staged_verified', 'abort_pending')
-                   AND NOT EXISTS (
-                     SELECT 1 FROM direct_upload_baselines b
-                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
-                       AND b.session_id = direct_upload_sessions.session_id
-                   )
-                   AND expires_at <= ?5",
+                format!(
+                    "UPDATE direct_upload_sessions
+                     SET state = 'aborted',
+                         reaper_owner = NULL,
+                         reaper_lease_expires_at = NULL,
+                         updated_at = CASE WHEN ?5 >= created_at THEN ?5 ELSE created_at END,
+                         resource_version = resource_version + 1
+                     WHERE deployment_id = ?1 AND session_id = ?2
+                       AND resource_version = ?3
+                       AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                       AND promotion_state <> 'promoting'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM direct_upload_baselines b
+                         WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                           AND b.session_id = direct_upload_sessions.session_id
+                       )
+                       AND expires_at <= ?4
+                       {owner_fence_sql}"
+                ),
                 vals![
                     &candidate.deployment_id,
                     &candidate.session_id,
                     candidate.resource_version,
+                    cutoff,
                     now,
-                    cutoff
+                    fence_owner
                 ],
             )
             .expecting(1),
@@ -535,21 +685,27 @@ impl Database {
                 let still_same_due = self
                     .backend
                     .query_opt(
-                        "SELECT 1 FROM direct_upload_sessions
-                         WHERE deployment_id = ?1 AND session_id = ?2
-                           AND resource_version = ?3
-                           AND state IN ('admitted', 'staged_verified', 'abort_pending')
-                           AND NOT EXISTS (
-                             SELECT 1 FROM direct_upload_baselines b
-                             WHERE b.deployment_id = direct_upload_sessions.deployment_id
-                               AND b.session_id = direct_upload_sessions.session_id
-                           )
-                           AND expires_at <= ?4",
+                        &format!(
+                            "SELECT 1 FROM direct_upload_sessions
+                             WHERE deployment_id = ?1 AND session_id = ?2
+                               AND resource_version = ?3
+                               AND state IN ('admitted', 'staged_verified', 'abort_pending')
+                               AND promotion_state <> 'promoting'
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM direct_upload_baselines b
+                                 WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                                   AND b.session_id = direct_upload_sessions.session_id
+                               )
+                               AND expires_at <= ?4
+                               {owner_fence_sql}"
+                        ),
                         &vals![
                             &candidate.deployment_id,
                             &candidate.session_id,
                             candidate.resource_version,
-                            cutoff
+                            cutoff,
+                            now,
+                            fence_owner
                         ],
                     )
                     .await?

@@ -197,6 +197,7 @@ impl OciGcDeletionController {
                 etag: Some(expected_etag.clone()),
                 content_hash: Some(claim.expected_hash.to_string()),
                 size: Some(expected_size),
+                expected_incarnation: None,
             },
             &claim.action_id,
         )
@@ -460,6 +461,7 @@ impl OciUntrackedRepairController {
                 etag: Some(claim.repair.strong_etag.clone()),
                 content_hash: Some(claim.repair.observed_hash.to_string()),
                 size: Some(expected_size),
+                expected_incarnation: None,
             },
             &claim.repair.id,
         )
@@ -579,6 +581,7 @@ mod tests {
                 etag: Some(etag.clone()),
                 content_hash: Some(hash),
                 size: Some(bytes.len() as i64),
+                expected_incarnation: None,
             },
             "probe-success",
         )
@@ -633,6 +636,7 @@ mod tests {
                 etag: Some("\"reviewed\"".into()),
                 content_hash: None,
                 size: None,
+                expected_incarnation: None,
             },
             "probe-mismatch",
         )
@@ -664,6 +668,7 @@ mod tests {
                 etag: Some(etag),
                 content_hash: Some(hash),
                 size: Some(bytes.len() as i64),
+                expected_incarnation: None,
             },
             "probe-incomplete",
         )

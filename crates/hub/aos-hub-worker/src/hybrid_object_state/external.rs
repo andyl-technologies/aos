@@ -529,11 +529,20 @@ pub(crate) enum ExternalDispatchFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalReadback {
     /// Full-object read-back verified exact PUT digest and size at the key.
-    VerifiedPut { sha256: String, size: u64 },
+    VerifiedPut {
+        sha256: String,
+        size: u64,
+        /// Monotonic guard attempt stamp observed on `x-amz-meta-aos-guard-attempt`
+        /// metadata (`EFF-3`).
+        guard_attempt: Option<u64>,
+    },
     /// Full-object read-back verified the completed multipart object and strong ETag.
     VerifiedMultipart {
         etag: String,
         matched_verified_content: bool,
+        /// Monotonic guard attempt stamp observed on `x-amz-meta-aos-guard-attempt`
+        /// metadata (`EFF-3`).
+        guard_attempt: Option<u64>,
     },
     /// Provider conclusively reported a terminal outcome compatible with the effect.
     ConclusiveOutcome(ExternalOutcome),
@@ -585,6 +594,28 @@ where
     Fut:
         std::future::Future<Output = std::result::Result<ExternalOutcome, ExternalDispatchFailure>>,
 {
+    mutate_with_attempt(journal, mutation, |_| effect()).await
+}
+
+/// Executes an external mutation with an explicit pre-dispatch boundary and
+/// supplies the allocated monotonic guard attempt number (`EFF-3`) to `effect`
+/// so external S3 PUT and multipart-create calls stamp
+/// `x-amz-meta-aos-guard-attempt`.
+///
+/// # Errors
+/// Returns an error for identity changes, unknown outcomes, disabled DELETE,
+/// incompatible provider evidence, or journal/provider failure.
+pub(crate) async fn mutate_with_attempt<J, F, Fut>(
+    journal: &mut J,
+    mutation: &ExternalMutation,
+    effect: F,
+) -> Result<ExternalOutcome>
+where
+    J: ExternalJournal,
+    F: FnOnce(Option<u64>) -> Fut,
+    Fut:
+        std::future::Future<Output = std::result::Result<ExternalOutcome, ExternalDispatchFailure>>,
+{
     pin(journal, &mutation.scope).await?;
     repair_pending(journal).await?;
     if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
@@ -609,7 +640,7 @@ where
 
     let attempt = journal.allocate_attempt().await?;
     journal.write_pending(mutation).await?;
-    let outcome = match effect().await {
+    let outcome = match effect(attempt).await {
         Ok(outcome) => outcome,
         Err(ExternalDispatchFailure::PreDispatch(error)) => {
             journal.clear_undispatched_pending(mutation).await?;
@@ -745,21 +776,29 @@ where
     for attempt in 0..max_attempts {
         let settled = match (readback(attempt).await?, &mutation.effect) {
             (
-                ExternalReadback::VerifiedPut { sha256, size },
+                ExternalReadback::VerifiedPut {
+                    sha256,
+                    size,
+                    guard_attempt,
+                },
                 ExternalEffect::Put {
                     sha256: expected_sha256,
                     size: expected_size,
                 },
-            ) if sha256 == *expected_sha256 && size == *expected_size => {
+            ) if sha256 == *expected_sha256
+                && size == *expected_size
+                && pending_attempt.is_none_or(|expected| guard_attempt == Some(expected)) =>
+            {
                 Some(ExternalOutcome::PutAcknowledged)
             }
             (
                 ExternalReadback::VerifiedMultipart {
                     etag,
                     matched_verified_content: true,
+                    guard_attempt,
                 },
                 ExternalEffect::CompleteMultipart { .. },
-            ) => {
+            ) if pending_attempt.is_none_or(|expected| guard_attempt == Some(expected)) => {
                 let strong = aos_hub_model::delivery_http::strong_if_match_etag(&etag)?;
                 Some(ExternalOutcome::MultipartCompleted { etag: strong })
             }

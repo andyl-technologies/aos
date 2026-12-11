@@ -344,6 +344,7 @@ mod tests {
             etag: Some(delete_etag(path, metadata)),
             content_hash: Some(format!("sha256:{}", hex::encode(Sha256::digest(bytes)))),
             size: Some(bytes.len() as i64),
+            expected_incarnation: None,
         }
     }
 
@@ -477,6 +478,7 @@ mod tests {
             etag: Some(format!("\"snapshot-sha256-{digest}\"")),
             content_hash: Some(format!("sha256:{digest}")),
             size: Some(bytes.len() as i64),
+            expected_incarnation: None,
         };
 
         assert!(matches!(

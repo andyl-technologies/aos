@@ -346,6 +346,7 @@ pub(super) async fn configure_bindings(
         renewal_key_file: root.join("renewal.key"),
         signing_seed_file: root.join("signing.key"),
         signing_key_id: "copy-fixture-issuer".into(),
+        ledger_receipt_key_file: None,
         tls: None,
     };
     (configuration, object, copy, rpc, auth)

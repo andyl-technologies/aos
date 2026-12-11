@@ -1,11 +1,10 @@
 //! Exact archival delete material for frozen metadata and conditional cleanup.
 
 use super::{
-    runtime::{credential_key, read, write, Outcome},
+    runtime::{Outcome, credential_key, read, write},
     state::HeldCredential,
 };
-use anyhow::{ensure, Result};
-use aos_hub_db::storage_work::binding_custody::*;
+use anyhow::{Result, ensure};
 use aos_hub_db::storage_work::StorageBindingPublication;
 use aos_hub_db::storage_work::StorageCredentialMaterial;
 use aos_hub_db::storage_work::StorageCredentialSelector;
@@ -15,6 +14,7 @@ use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkPlan;
+use aos_hub_db::storage_work::binding_custody::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use worker::{Env, Method, Request, RequestInit, RequestRedirect, Storage};
@@ -282,6 +282,7 @@ fn delete_plan(request: &StorageFrozenDeleteCustodyRequest) -> Result<StorageWor
             expected_hash: Some(claim.expected_hash.to_string()),
             expected_provider_version: Some(request.expected_provider_version.clone()),
             delete_binding_write_revision: Some(claim.access.binding_write_revision),
+            expected_incarnation: None,
         },
     };
     plan.validate(

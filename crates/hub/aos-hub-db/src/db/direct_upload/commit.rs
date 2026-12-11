@@ -187,8 +187,10 @@ impl Database {
             return Ok(None);
         }
         ensure!(
-            record.state == DirectSessionState::StagedVerified
-                && record.stage_evidence.is_some()
+            matches!(
+                record.state,
+                DirectSessionState::Promoting | DirectSessionState::StagedVerified
+            ) && record.stage_evidence.is_some()
                 && !target_statements.is_empty()
                 && record.baselines.len() == record.admission.placements.len()
                 && target_statements
@@ -237,10 +239,15 @@ impl Database {
         ).expecting(1));
         statements.push(
             Statement::new(
-                "UPDATE direct_upload_sessions SET state = 'committed', completed_at = ?4,
-               updated_at = ?4, resource_version = resource_version + 1
-             WHERE deployment_id = ?1 AND session_id = ?2 AND resource_version = ?3
-               AND state = 'staged_verified'
+                "UPDATE direct_upload_sessions
+                 SET state = 'committed',
+                     promotion_state = 'committed',
+                     promotion_deadline = NULL,
+                     completed_at = ?4,
+                     updated_at = ?4,
+                     resource_version = resource_version + 1
+                 WHERE deployment_id = ?1 AND session_id = ?2 AND resource_version = ?3
+                   AND state = 'staged_verified'
                AND NOT EXISTS (
                  SELECT 1 FROM direct_upload_abort_intents a
                  WHERE a.deployment_id = direct_upload_sessions.deployment_id

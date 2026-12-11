@@ -188,6 +188,7 @@ async fn frozen_local_access_never_reselects_a_current_placement_address() {
                     etag: Some(format!("\"snapshot-sha256-{digest}\"")),
                     content_hash: Some(format!("sha256:{digest}")),
                     size: Some(bytes.len() as i64),
+                    expected_incarnation: None,
                 },
             )
             .await

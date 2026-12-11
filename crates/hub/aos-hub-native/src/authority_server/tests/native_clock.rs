@@ -58,6 +58,7 @@ async fn real_native_issuance_is_immediately_valid_at_actual_consumer_time() {
             cohort: cohort(&current.publication),
             requested_not_after: integer(requested + 30),
         },
+        ledger_receipt: None,
     };
 
     // The production server performs actual SQLite commits and NativeClock

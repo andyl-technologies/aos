@@ -37,6 +37,7 @@ fn request(p: &StorageAuthorityPublication, operation: IssuerOperation) -> Issue
         issued_at: integer(100),
         expires_at: integer(130),
         operation,
+        ledger_receipt: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn reply(request: &IssuerRequest, current: IssuerLiveState) -> IssuerReply {
         current: current.head().unwrap(),
         applied: None,
         lease: None,
+        ledger_receipt_digest: None,
     }
 }
 
