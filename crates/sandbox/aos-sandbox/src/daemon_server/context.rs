@@ -81,6 +81,20 @@ pub(crate) struct AuthorizedSandbox {
     pub(crate) phase: Phase,
 }
 
+/// Unforgeable origin of a daemon RPC connection determined strictly by the
+/// listening Unix socket that accepted the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerOrigin {
+    /// Connection arrived on the global host-only `/run/aos-sandbox/daemon.sock`.
+    Host,
+    /// Connection arrived on `/run/aos-sandbox/<parent_id>/child.sock` mounted
+    /// at `/run/host/sandbox.sock` inside sandbox `parent_id`.
+    Sandbox {
+        /// Owning parent sandbox identifier.
+        parent_id: u64,
+    },
+}
+
 /// Shared immutable context carried across every handler for one client request.
 pub(crate) struct RequestCtx<'a> {
     /// Daemon runtime paths and helper binary configuration.
@@ -101,6 +115,8 @@ pub(crate) struct RequestCtx<'a> {
     pub(crate) systemd: &'a SystemdClient,
     /// Raw decoded JSON request frame for optional extension fields.
     pub(crate) raw_req: &'a Value,
+    /// Unforgeable socket-bound caller origin (`Host` vs `Sandbox { parent_id }`).
+    pub(crate) origin: CallerOrigin,
 }
 
 impl<'a> RequestCtx<'a> {
@@ -115,6 +131,31 @@ impl<'a> RequestCtx<'a> {
         systemd: &'a SystemdClient,
         raw_req: &'a Value,
     ) -> Self {
+        Self::with_origin(
+            config,
+            policy,
+            cred,
+            peer,
+            peer_home,
+            systemd,
+            raw_req,
+            CallerOrigin::Host,
+        )
+    }
+
+    /// Constructs a request context with an explicit socket-bound [`CallerOrigin`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub(crate) fn with_origin(
+        config: &'a DaemonConfig,
+        policy: &'a HostPolicy,
+        cred: PeerCred,
+        peer: Peer,
+        peer_home: String,
+        systemd: &'a SystemdClient,
+        raw_req: &'a Value,
+        origin: CallerOrigin,
+    ) -> Self {
         Self {
             config,
             policy,
@@ -125,6 +166,7 @@ impl<'a> RequestCtx<'a> {
             audit: AuditLogger::new(&config.audit_socket),
             systemd,
             raw_req,
+            origin,
         }
     }
 

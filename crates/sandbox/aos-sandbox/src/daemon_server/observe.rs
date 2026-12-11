@@ -49,8 +49,17 @@ pub(crate) async fn handle_list(
     }
 
     let all = list_sandboxes().unwrap_or_default();
+    let parents: BTreeMap<u64, Option<u64>> = all
+        .iter()
+        .map(|(&id, s)| (id, s.spec.nesting.parent))
+        .collect();
     let mut entries = Vec::new();
     for (id, sbx) in all {
+        if let super::context::CallerOrigin::Sandbox { parent_id } = ctx.origin
+            && !aos_sandbox_core::nesting::is_strict_ancestor(&parents, parent_id, id)
+        {
+            continue;
+        }
         let obs = ctx.systemd.observe_unit(&unit(id)).await;
         let phase = observe_phase(true, obs.unit_state());
         let rec = sbx.authz_record(phase);

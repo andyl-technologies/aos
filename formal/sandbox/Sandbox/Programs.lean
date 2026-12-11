@@ -117,8 +117,8 @@ structure Program where
 after its directory under `vectors/`. -/
 def modelCommands : List String :=
   ["activation", "admit", "attach", "audit", "caches", "cli", "commands", "confine", "disclosure",
-   "environment", "exports", "firewall", "frame", "ids", "layers", "layout", "netsteps", "network",
-   "ports", "procedure", "quota", "reply", "report", "request",
+   "environment", "exports", "firewall", "frame", "ids", "layers", "layout", "nesting", "netsteps",
+   "network", "ports", "procedure", "quota", "reply", "report", "request",
    "requests", "secrets", "spec", "tree", "unit", "update", "values"]
 
 /-- The command that prints this table; checked by `tests/formal`, not a
@@ -157,10 +157,11 @@ def daemon : Program where
     ["Sandbox.Daemon", "Sandbox.Wire", "Sandbox.Authz", "Sandbox.Lifecycle", "Sandbox.System",
      "Sandbox.Ids", "Sandbox.Spec", "Sandbox.HostPolicy", "Sandbox.Unit", "Sandbox.Activation",
      "Sandbox.Secrets", "Sandbox.Observe", "Sandbox.Report", "Sandbox.Limits", "Sandbox.Policy",
-     "Sandbox.Disclosure", "Sandbox.Alloc", "Sandbox.Layout", "Sandbox.Helpers", "Sandbox.Confine"]
+     "Sandbox.Disclosure", "Sandbox.Alloc", "Sandbox.Layout", "Sandbox.Helpers", "Sandbox.Confine",
+     "Sandbox.Nesting"]
   vectors :=
     ["procedure", "requests", "request", "spec", "admit", "unit", "audit", "frame", "activation",
-     "ports", "quota", "ids", "secrets", "disclosure", "report", "layout", "confine"]
+     "ports", "quota", "ids", "secrets", "disclosure", "report", "layout", "confine", "nesting"]
   denied := [.nftablesWrite, .storeMount, .bindMount, .rootfsWrite]
 
 /-- PID 1 inside each sandbox. -/
