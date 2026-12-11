@@ -180,6 +180,11 @@ async fn main() -> Result<()> {
             root_password_stdin,
             root_password_file,
         } => {
+            validate_init_database_target(
+                cli.root.as_deref(),
+                cli.database_url.as_deref(),
+                std::env::var("HUB_TOPOLOGY").ok().as_deref(),
+            )?;
             // `open_db` opens and migrates the local database. Worker HubDb
             // bootstrap is handled by the Worker command family.
             let db = open_db(&cli.root, &cli.target, cli.database_url.as_deref()).await?;
@@ -253,6 +258,32 @@ async fn ensure_root(db: &Database, email: &str, plaintext: &str) -> Result<(Str
     )
     .await?;
     Ok((email, user_id))
+}
+
+fn validate_init_database_target(
+    root: Option<&std::path::Path>,
+    database_url: Option<&str>,
+    topology_env: Option<&str>,
+) -> Result<()> {
+    if database_url.is_some() {
+        return Ok(());
+    }
+    if topology_env.is_some_and(|value| value.trim().eq_ignore_ascii_case("hybrid")) {
+        anyhow::bail!(
+            "aos-hub init requires HUB_DATABASE_URL or HUB_DATABASE_URL_FILE when HUB_TOPOLOGY=hybrid; refusing to initialize a local SQLite database"
+        );
+    }
+    let Some(root) = root else {
+        anyhow::bail!(
+            "aos-hub init requires HUB_DATABASE_URL / HUB_DATABASE_URL_FILE, or an explicit --root / HUB_ROOT for local SQLite"
+        );
+    };
+    if root == std::path::Path::new("/tmp/aos-hub") {
+        anyhow::bail!(
+            "refusing to initialize an ephemeral SQLite database under /tmp/aos-hub; configure HUB_DATABASE_URL / HUB_DATABASE_URL_FILE or specify a persistent --root"
+        );
+    }
+    Ok(())
 }
 
 fn now_secs() -> i64 {
@@ -709,5 +740,43 @@ mod production_vm_coverage {
         assert!(hybrid_seed_a.starts_with("hybrid-inventory-"));
         assert_ne!(hybrid_a, hybrid_b);
         assert_ne!(hybrid_seed_a, hybrid_seed_b);
+    }
+
+    #[test]
+    fn init_guards_against_silent_ephemeral_sqlite_fallback() {
+        // Explicit database URL is always allowed.
+        assert!(
+            super::validate_init_database_target(
+                None,
+                Some("postgres://hub@db.internal/aos"),
+                Some("hybrid"),
+            )
+            .is_ok()
+        );
+        // Hybrid mode without database URL must fail closed even with --root.
+        assert!(
+            super::validate_init_database_target(
+                Some(Path::new("/state")),
+                None,
+                Some("hybrid"),
+            )
+            .is_err()
+        );
+        // Ephemeral /tmp/aos-hub without database URL must fail closed.
+        assert!(
+            super::validate_init_database_target(
+                Some(Path::new("/tmp/aos-hub")),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        // Missing both database URL and --root fails closed.
+        assert!(super::validate_init_database_target(None, None, None).is_err());
+        // Persistent native --root is allowed for local SQLite init.
+        assert!(
+            super::validate_init_database_target(Some(Path::new("/var/lib/aos-hub")), None, None)
+                .is_ok()
+        );
     }
 }

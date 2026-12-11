@@ -57,6 +57,18 @@ async fn main() -> Result<()> {
             .await
             .context("opening durable hardened-egress nonce database")?,
     );
+    let prune_db = Arc::clone(&nonce_database);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let now = aos_hub_model::clock::now_unix_secs();
+            if let Err(error) = prune_db.prune_expired_egress_nonces(now).await {
+                tracing::warn!(error = %format!("{error:#}"), "expired egress nonce cleanup failed");
+            }
+        }
+    });
     let gateway = aos_hub_native::egress_gateway::EgressGateway::new(keys, nonce_database).await?;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await

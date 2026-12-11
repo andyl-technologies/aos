@@ -184,7 +184,23 @@ impl TaskSupervisor {
                         () = ctx.token().cancelled() => break,
                         _ = ticker.tick() => {
                             ctx.heartbeat();
-                            iteration().await;
+                            // Keep heartbeating while long-running maintenance or
+                            // GC passes execute so /healthz never falsely reports
+                            // 503 during a healthy >5 minute work iteration.
+                            let heartbeat_period = interval.min(Duration::from_secs(60));
+                            let mut keepalive = tokio::time::interval(heartbeat_period);
+                            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            // Consume the immediate initial tick.
+                            keepalive.tick().await;
+                            let mut run = std::pin::pin!(iteration());
+                            loop {
+                                tokio::select! {
+                                    () = &mut run => break,
+                                    _ = keepalive.tick() => {
+                                        ctx.heartbeat();
+                                    }
+                                }
+                            }
                             ctx.heartbeat();
                         }
                     }
@@ -490,6 +506,34 @@ mod tests {
             token.is_cancelled(),
             "schema drift outside ServingVersionWindow must fail closed"
         );
+        supervisor.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn periodic_task_keeps_heartbeating_during_slow_iteration() {
+        let supervisor = TaskSupervisor::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_rx = Arc::new(tokio::sync::Mutex::new(Some(done_rx)));
+
+        supervisor.spawn_periodic(
+            "slow-gc",
+            Duration::from_millis(20),
+            true,
+            move || {
+                let done_rx = Arc::clone(&done_rx);
+                async move {
+                    if let Some(rx) = done_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                }
+            },
+        );
+
+        // Sleep longer than 2x the periodic interval while the first iteration
+        // is still running; keepalive heartbeats must keep `/healthz` healthy.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(supervisor.health(now_unix_secs()).healthy);
+        let _ = done_tx.send(());
         supervisor.shutdown(Duration::from_secs(2)).await;
     }
 }

@@ -110,11 +110,166 @@ mod tree_projection;
 
 // Limit each index walk's simultaneous cross-cloud inspection requests.
 const MAX_PARALLEL_GIT_INSPECTION_BATCHES: usize = 8;
-// Indexing, inventory, and replication can run together while uploads use the
-// same Worker. Keep their combined request pressure below the executor's
-// capacity, including time spent reading each response.
-const MAX_IN_FLIGHT_STORAGE_PLANS: usize = 4;
+// Background indexing, inventory, cleanup, and mirror passes share a bounded
+// controller pool so they never starve interactive user traffic.
+const MAX_BACKGROUND_IN_FLIGHT_STORAGE_PLANS: usize = 4;
+// Interactive reads, uploads, and OCI range operations run on a dedicated
+// higher-concurrency semaphore.
+const MAX_INTERACTIVE_IN_FLIGHT_STORAGE_PLANS: usize = 16;
+const DEFAULT_STORAGE_WORK_TIMEOUT_SECS: u64 = 60;
+const MIN_STORAGE_WORK_TIMEOUT_SECS: u64 = 5;
+const MAX_STORAGE_WORK_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_STORAGE_WORK_LONG_TIMEOUT_SECS: u64 = 10 * 60;
+const MIN_STORAGE_WORK_LONG_TIMEOUT_SECS: u64 = 60;
+const MAX_STORAGE_WORK_LONG_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_READ_WORK_ATTEMPTS: usize = 3;
+
+/// Result of probing the paired hybrid Worker's capabilities and console bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleReadiness {
+    /// Worker capabilities and console asset bundle version match Native.
+    Ready,
+    /// Worker capabilities match this deployment, but its console asset bundle
+    /// differs from Native (expected briefly during rolling deploys).
+    AssetVersionSkew {
+        /// Console asset version compiled into this Native binary.
+        expected: &'static str,
+        /// Console asset version reported by the Worker, if any.
+        actual: Option<String>,
+    },
+}
+
+/// Configurable concurrency and HTTP timeout policy for [`RemoteStorageWorkClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageWorkClientConfig {
+    /// Maximum simultaneous interactive storage-work requests.
+    pub interactive_concurrency: usize,
+    /// Maximum simultaneous background/controller storage-work requests.
+    pub background_concurrency: usize,
+    /// Base HTTP timeout for standard storage-work requests.
+    pub request_timeout: Duration,
+    /// Extended HTTP timeout for large `InspectSha256`, `ComposeOciBlob`, and
+    /// mirror/pack verification operations.
+    pub long_request_timeout: Duration,
+}
+
+impl Default for StorageWorkClientConfig {
+    fn default() -> Self {
+        Self {
+            interactive_concurrency: MAX_INTERACTIVE_IN_FLIGHT_STORAGE_PLANS,
+            background_concurrency: MAX_BACKGROUND_IN_FLIGHT_STORAGE_PLANS,
+            request_timeout: Duration::from_secs(DEFAULT_STORAGE_WORK_TIMEOUT_SECS),
+            long_request_timeout: Duration::from_secs(DEFAULT_STORAGE_WORK_LONG_TIMEOUT_SECS),
+        }
+    }
+}
+
+impl StorageWorkClientConfig {
+    /// Reads client timeouts and concurrency limits from process environment variables.
+    ///
+    /// Supported variables:
+    /// - `HUB_STORAGE_WORK_TIMEOUT_SECS` (default `60`, range `5..=600`)
+    /// - `HUB_STORAGE_WORK_LONG_TIMEOUT_SECS` (default `600`, range `60..=1800`)
+    /// - `HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY` (default `16`, range `1..=128`)
+    /// - `HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY` (default `4`, range `1..=64`)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any configured variable cannot be parsed or is outside its valid range.
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut config = Self::default();
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_TIMEOUT_SECS")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let secs = raw
+                .trim()
+                .parse::<u64>()
+                .context("HUB_STORAGE_WORK_TIMEOUT_SECS must be an integer")?;
+            anyhow::ensure!(
+                (MIN_STORAGE_WORK_TIMEOUT_SECS..=MAX_STORAGE_WORK_TIMEOUT_SECS).contains(&secs),
+                "HUB_STORAGE_WORK_TIMEOUT_SECS must be between {MIN_STORAGE_WORK_TIMEOUT_SECS} and {MAX_STORAGE_WORK_TIMEOUT_SECS}"
+            );
+            config.request_timeout = Duration::from_secs(secs);
+        }
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_LONG_TIMEOUT_SECS")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let secs = raw
+                .trim()
+                .parse::<u64>()
+                .context("HUB_STORAGE_WORK_LONG_TIMEOUT_SECS must be an integer")?;
+            anyhow::ensure!(
+                (MIN_STORAGE_WORK_LONG_TIMEOUT_SECS..=MAX_STORAGE_WORK_LONG_TIMEOUT_SECS)
+                    .contains(&secs),
+                "HUB_STORAGE_WORK_LONG_TIMEOUT_SECS must be between {MIN_STORAGE_WORK_LONG_TIMEOUT_SECS} and {MAX_STORAGE_WORK_LONG_TIMEOUT_SECS}"
+            );
+            config.long_request_timeout = Duration::from_secs(secs);
+        }
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let count = raw
+                .trim()
+                .parse::<usize>()
+                .context("HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY must be an integer")?;
+            anyhow::ensure!(
+                (1..=128).contains(&count),
+                "HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY must be between 1 and 128"
+            );
+            config.interactive_concurrency = count;
+        }
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let count = raw
+                .trim()
+                .parse::<usize>()
+                .context("HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY must be an integer")?;
+            anyhow::ensure!(
+                (1..=64).contains(&count),
+                "HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY must be between 1 and 64"
+            );
+            config.background_concurrency = count;
+        }
+        if config.long_request_timeout < config.request_timeout {
+            config.long_request_timeout = config.request_timeout;
+        }
+        Ok(config)
+    }
+}
+
+pub(crate) fn is_background_storage_operation(operation: &StorageWorkOperation) -> bool {
+    long_running_storage_operation(operation)
+        || matches!(
+            operation,
+            StorageWorkOperation::ListPage { .. }
+                | StorageWorkOperation::InspectMirrorMembership { .. }
+                | StorageWorkOperation::InspectMirrorTreeInventory { .. }
+                | StorageWorkOperation::InspectMirrorLiveMetadata { .. }
+                | StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
+                | StorageWorkOperation::MirrorTransfer { .. }
+                | StorageWorkOperation::MirrorTransferBatch { .. }
+                | StorageWorkOperation::DeleteIfMatches { .. }
+                | StorageWorkOperation::DeleteOciStaging { .. }
+                | StorageWorkOperation::DeleteProbe { .. }
+                | StorageWorkOperation::InspectGitObject { .. }
+                | StorageWorkOperation::InspectGitObjects { .. }
+                | StorageWorkOperation::FilterGitTreeEntries { .. }
+                | StorageWorkOperation::InspectMetadata { .. }
+                | StorageWorkOperation::InspectMetadataObjects { .. }
+                | StorageWorkOperation::InspectDocumentation { .. }
+                | StorageWorkOperation::InspectDocumentationContent { .. }
+                | StorageWorkOperation::VerifyPreparedGitIndex { .. }
+                | StorageWorkOperation::PutPreparedControl { .. }
+        )
+}
 
 fn retryable_read_operation(operation: &StorageWorkOperation) -> bool {
     if let StorageWorkOperation::MirrorTransferBatch { items } = operation {
@@ -188,7 +343,11 @@ pub struct RemoteStorageWorkClient {
     controlled_external_mirror: Option<mirror_external::controlled::FunctionalAuthority>,
     http: reqwest::Client,
     semantic_observation_http: reqwest::Client,
+    long_request_timeout: Duration,
+    /// Bounded semaphore for background controller work (inventory, GC, mirrors).
     in_flight: Semaphore,
+    /// Dedicated higher-concurrency semaphore for interactive user-facing work.
+    interactive_in_flight: Semaphore,
     binding_publication_gate: Mutex<()>,
     binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts,
     published_bindings: RwLock<BTreeMap<i64, StorageBindingSnapshot>>,
@@ -198,12 +357,30 @@ pub struct RemoteStorageWorkClient {
 }
 
 impl RemoteStorageWorkClient {
-    /// Creates a client for one explicit HTTPS Worker authority.
+    /// Creates a client for one explicit HTTPS Worker authority using
+    /// [`StorageWorkClientConfig::from_env`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid URL, weak key, invalid timeout/concurrency
+    /// environment variables, or HTTP client setup.
+    pub fn new(worker_origin: &str, deployment_id: String, key: &[u8]) -> Result<Self> {
+        let config = StorageWorkClientConfig::from_env()?;
+        Self::new_with_config(worker_origin, deployment_id, key, config)
+    }
+
+    /// Creates a client for one explicit HTTPS Worker authority with explicit
+    /// timeout and concurrency limits.
     ///
     /// # Errors
     ///
     /// Returns an error for an invalid URL, weak key, or HTTP client setup.
-    pub fn new(worker_origin: &str, deployment_id: String, key: &[u8]) -> Result<Self> {
+    pub fn new_with_config(
+        worker_origin: &str,
+        deployment_id: String,
+        key: &[u8],
+        config: StorageWorkClientConfig,
+    ) -> Result<Self> {
         let origin = url::Url::parse(worker_origin).context("parsing storage Worker origin")?;
         anyhow::ensure!(
             origin.scheme() == "https"
@@ -241,7 +418,7 @@ impl RemoteStorageWorkClient {
                 // Retire idle connections before workerd's five-second server
                 // timeout, even when a busy executor delays reading its close.
                 .with_pool_idle_timeout(Some(Duration::from_secs(3)))
-                .with_timeout(Some(Duration::from_secs(30))),
+                .with_timeout(Some(config.request_timeout)),
         )
         .context("building storage Worker client")?;
         Ok(Self {
@@ -262,8 +439,10 @@ impl RemoteStorageWorkClient {
             #[cfg(test)]
             controlled_external_mirror: None,
             http,
-            semantic_observation_http: single_attempt_http_client()?,
-            in_flight: Semaphore::new(MAX_IN_FLIGHT_STORAGE_PLANS),
+            semantic_observation_http: single_attempt_http_client(config.request_timeout)?,
+            long_request_timeout: config.long_request_timeout,
+            in_flight: Semaphore::new(config.background_concurrency.max(1)),
+            interactive_in_flight: Semaphore::new(config.interactive_concurrency.max(1)),
             binding_publication_gate: Mutex::new(()),
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
             published_bindings: RwLock::new(BTreeMap::new()),
@@ -279,6 +458,27 @@ impl RemoteStorageWorkClient {
     pub fn with_authority_issuer(mut self, issuer: StorageAuthorityIssuerTarget) -> Self {
         self.authority_issuer = Some(issuer);
         self
+    }
+
+    /// Registers a previous storage-work key for overlap-window verification
+    /// and role-separation checks during zero-downtime key rotation.
+    ///
+    /// Outbound plans are always signed with the active key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the previous key is shorter than 32 bytes.
+    pub fn with_previous_key(mut self, previous: &[u8]) -> Result<Self> {
+        self.key = self.key.with_previous(previous)?;
+        Ok(self)
+    }
+
+    fn semaphore_for_operation(&self, operation: &StorageWorkOperation) -> &Semaphore {
+        if is_background_storage_operation(operation) {
+            &self.in_flight
+        } else {
+            &self.interactive_in_flight
+        }
     }
 
     #[cfg(test)]
@@ -387,6 +587,32 @@ impl RemoteStorageWorkClient {
         self.capabilities().await.map(|_| ())
     }
 
+    /// Probes storage capabilities and compares the Worker's console bundle
+    /// version against this Native binary.
+    ///
+    /// Unlike [`Self::check_console_ready`], a console asset version mismatch
+    /// returns `Ok(ConsoleReadiness::AssetVersionSkew { .. })` so rolling
+    /// deploys can log a clear warning while waiting for the paired Worker to
+    /// converge. Storage contract or deployment-identity mismatches still fail
+    /// closed with `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Worker is unreachable, unauthenticated, or
+    /// fails deployment/protocol capability validation.
+    pub async fn probe_console_readiness(&self) -> Result<ConsoleReadiness> {
+        let capabilities = self.capabilities().await?;
+        let expected = aos_hub_service::web::assets::asset_version();
+        if capabilities.console_asset_version.as_deref() == Some(expected) {
+            Ok(ConsoleReadiness::Ready)
+        } else {
+            Ok(ConsoleReadiness::AssetVersionSkew {
+                expected,
+                actual: capabilities.console_asset_version,
+            })
+        }
+    }
+
     /// Confirms storage readiness and the console bundle used by Native pages.
     ///
     /// Hybrid serving requires this probe because the Worker serves console
@@ -397,8 +623,12 @@ impl RemoteStorageWorkClient {
     /// Returns an error for a failed storage probe or a missing or different
     /// Worker console bundle identity.
     pub async fn check_console_ready(&self) -> Result<()> {
-        let capabilities = self.capabilities().await?;
-        validate_console_asset_version(&capabilities)
+        match self.probe_console_readiness().await? {
+            ConsoleReadiness::Ready => Ok(()),
+            ConsoleReadiness::AssetVersionSkew { .. } => {
+                bail!("hybrid Worker console bundle is missing or differs from the Native bundle")
+            }
+        }
     }
 
     async fn capabilities(&self) -> Result<StorageCapabilities> {
@@ -894,7 +1124,7 @@ impl RemoteStorageWorkClient {
         control: Option<&[u8]>,
     ) -> Result<StorageWorkResult> {
         let _permit = self
-            .in_flight
+            .semaphore_for_operation(&plan.operation)
             .acquire()
             .await
             .context("hybrid storage work executor closed")?;
@@ -1006,7 +1236,7 @@ impl RemoteStorageWorkClient {
                     | StorageWorkOperation::InspectMirrorTreeInventory { .. }
             ) || long_running_storage_operation(&plan.operation)
             {
-                request = request.timeout(Duration::from_secs(10 * 60));
+                request = request.timeout(self.long_request_timeout);
             }
             exchange.offer_plan(request_bytes);
             let response = match request.send().await {
@@ -1211,12 +1441,12 @@ impl StorageCredentialProbeProvider for HybridStorageCredentialProbeProvider {
 #[error("storage Worker result exceeds its limit")]
 struct StorageWorkResultTooLarge;
 
-fn single_attempt_http_client() -> Result<reqwest::Client> {
+fn single_attempt_http_client(timeout: Duration) -> Result<reqwest::Client> {
     aos_http::client::build_client(
         &aos_http::client::HttpClientConfig::default()
             .with_redirect_policy(aos_http::client::RedirectPolicy::None)
             .with_disable_reqwest_retry(true)
-            .with_timeout(Some(std::time::Duration::from_secs(30))),
+            .with_timeout(Some(timeout)),
     )
     .context("building single-attempt external storage client")
 }
@@ -1248,6 +1478,7 @@ async fn read_observed_response_chunks(
         })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_console_asset_version(capabilities: &StorageCapabilities) -> Result<()> {
     anyhow::ensure!(
         capabilities.console_asset_version.as_deref()
@@ -1356,7 +1587,7 @@ fn long_running_storage_operation(operation: &StorageWorkOperation) -> bool {
     ) || matches!(
         operation,
         StorageWorkOperation::InspectSha256 { max_source_bytes, .. }
-            if *max_source_bytes > 64 * 1024 * 1024
+            if *max_source_bytes > 16 * 1024 * 1024
     )
 }
 
@@ -4825,5 +5056,86 @@ mod tests {
             source.etag = "\"another-etag\"".into();
         }
         assert!(validate_result(&plan, &result).is_err());
+    }
+
+    #[test]
+    fn storage_work_client_config_and_operation_classification() {
+        let defaults = StorageWorkClientConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(defaults.interactive_concurrency, 16);
+        assert_eq!(defaults.background_concurrency, 4);
+        assert_eq!(defaults.request_timeout, Duration::from_secs(60));
+        assert_eq!(defaults.long_request_timeout, Duration::from_secs(600));
+
+        let custom = StorageWorkClientConfig::from_lookup(|name| match name {
+            "HUB_STORAGE_WORK_TIMEOUT_SECS" => Some("90".into()),
+            "HUB_STORAGE_WORK_LONG_TIMEOUT_SECS" => Some("900".into()),
+            "HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY" => Some("32".into()),
+            "HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY" => Some("6".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom.interactive_concurrency, 32);
+        assert_eq!(custom.background_concurrency, 6);
+        assert_eq!(custom.request_timeout, Duration::from_secs(90));
+        assert_eq!(custom.long_request_timeout, Duration::from_secs(900));
+
+        assert!(StorageWorkClientConfig::from_lookup(|name| {
+            (name == "HUB_STORAGE_WORK_TIMEOUT_SECS").then(|| "1".into())
+        })
+        .is_err());
+
+        // Interactive head/small-hash stay on the interactive pool while
+        // background listing/GC/large-compose stay on the background pool.
+        assert!(!is_background_storage_operation(&StorageWorkOperation::Head {
+            path: "nar/a.nar".into(),
+        }));
+        assert!(!is_background_storage_operation(
+            &StorageWorkOperation::InspectSha256 {
+                path: "nar/a.nar".into(),
+                expected_sha256: None,
+                max_source_bytes: 1024,
+            }
+        ));
+        assert!(is_background_storage_operation(
+            &StorageWorkOperation::InspectSha256 {
+                path: "nar/huge.nar".into(),
+                expected_sha256: None,
+                max_source_bytes: 32 * 1024 * 1024,
+            }
+        ));
+        assert!(is_background_storage_operation(
+            &StorageWorkOperation::ListPage {
+                prefix: "nar/".into(),
+                cursor: None,
+                limit: 100,
+            }
+        ));
+    }
+
+    #[test]
+    fn storage_work_client_separates_interactive_and_background_semaphores() {
+        let client = RemoteStorageWorkClient::new_with_config(
+            "https://worker.example.test",
+            "deploy-1".into(),
+            &[7_u8; 32],
+            StorageWorkClientConfig {
+                interactive_concurrency: 8,
+                background_concurrency: 2,
+                request_timeout: Duration::from_secs(60),
+                long_request_timeout: Duration::from_secs(600),
+            },
+        )
+        .unwrap()
+        .with_previous_key(&[8_u8; 32])
+        .unwrap();
+
+        assert_eq!(client.interactive_in_flight.available_permits(), 8);
+        assert_eq!(client.in_flight.available_permits(), 2);
+
+        // Exhausting the background semaphore must not block interactive ops.
+        let _bg1 = client.in_flight.try_acquire().unwrap();
+        let _bg2 = client.in_flight.try_acquire().unwrap();
+        assert!(client.in_flight.try_acquire().is_err());
+        assert!(client.interactive_in_flight.try_acquire().is_ok());
     }
 }

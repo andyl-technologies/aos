@@ -204,14 +204,16 @@ pub struct OciClaims {
     pub exp: i64,
 }
 
-/// An HS256 signing key for minting and verifying access tokens.
+/// An HS256 signing key set for minting and verifying access tokens.
 ///
-/// Clone-cheap: it holds the raw HS256 secret bytes. Construct from a
-/// configured secret with [`JwtKeys::from_secret`] or generate an ephemeral
-/// one with [`JwtKeys::random`].
+/// Clone-cheap: it holds the active HS256 signing secret plus zero or more
+/// retired verification-only secrets for zero-downtime key rotation. Tokens are
+/// always minted with the active key and verified against the active key first,
+/// falling back to any configured previous keys.
 #[derive(Clone)]
 pub struct JwtKeys {
     secret: Vec<u8>,
+    previous_secrets: Vec<Vec<u8>>,
 }
 
 impl JwtKeys {
@@ -220,7 +222,25 @@ impl JwtKeys {
     pub fn from_secret(secret: &[u8]) -> JwtKeys {
         JwtKeys {
             secret: secret.to_vec(),
+            previous_secrets: Vec::new(),
         }
+    }
+
+    /// Builds a key set with one active signing secret and additional
+    /// verification-only secrets retained during key rotation.
+    #[must_use]
+    pub fn from_secrets(primary: &[u8], previous: &[&[u8]]) -> JwtKeys {
+        JwtKeys {
+            secret: primary.to_vec(),
+            previous_secrets: previous.iter().map(|key| key.to_vec()).collect(),
+        }
+    }
+
+    /// Appends one verification-only previous secret for zero-downtime rotation.
+    #[must_use]
+    pub fn with_previous_secret(mut self, previous: &[u8]) -> JwtKeys {
+        self.previous_secrets.push(previous.to_vec());
+        self
     }
 
     /// Generates an ephemeral key set from 32 random bytes.
@@ -465,11 +485,21 @@ impl JwtKeys {
         let signature = B64
             .decode(sig_b64)
             .context("invalid JWT signature base64")?;
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.secret)
-            .unwrap_or_else(|_| unreachable!("HMAC-SHA256 accepts any key length"));
-        mac.update(signing_input.as_bytes());
-        mac.verify_slice(&signature)
-            .map_err(|_| anyhow::anyhow!("invalid JWT signature"))?;
+        let mut verified = false;
+        for candidate in std::iter::once(self.secret.as_slice())
+            .chain(self.previous_secrets.iter().map(Vec::as_slice))
+        {
+            let mut mac = <HmacSha256 as Mac>::new_from_slice(candidate)
+                .unwrap_or_else(|_| unreachable!("HMAC-SHA256 accepts any key length"));
+            mac.update(signing_input.as_bytes());
+            if mac.verify_slice(&signature).is_ok() {
+                verified = true;
+                break;
+            }
+        }
+        if !verified {
+            bail!("invalid JWT signature");
+        }
         B64.decode(claims_b64).context("invalid JWT claims base64")
     }
 }
@@ -937,5 +967,27 @@ mod tests {
         let mut wrong_scope = full_claims;
         wrong_scope.scope = "instance".to_string();
         assert!(!wrong_scope.matches_token_auth(&parent));
+    }
+
+    #[test]
+    fn dual_key_rotation_mints_with_active_and_verifies_previous_secret() {
+        let old_keys = JwtKeys::from_secret(&[1_u8; 32]);
+        let new_only = JwtKeys::from_secret(&[2_u8; 32]);
+        let rotated = JwtKeys::from_secret(&[2_u8; 32]).with_previous_secret(&[1_u8; 32]);
+        let stranger = JwtKeys::from_secret(&[3_u8; 32]);
+        let auth = sample_auth();
+
+        let old_token = old_keys.mint(&auth, 600).unwrap();
+        let new_token = rotated.mint(&auth, 600).unwrap();
+        let stranger_token = stranger.mint(&auth, 600).unwrap();
+
+        // Rotated keyring accepts both active and previous secrets, rejecting others.
+        assert_eq!(rotated.verify(&old_token).unwrap().sub, auth.token_id);
+        assert_eq!(rotated.verify(&new_token).unwrap().sub, auth.token_id);
+        assert!(rotated.verify(&stranger_token).is_err());
+
+        // Tokens minted during rotation are always signed with the active secret.
+        assert!(new_only.verify(&new_token).is_ok());
+        assert!(old_keys.verify(&new_token).is_err());
     }
 }

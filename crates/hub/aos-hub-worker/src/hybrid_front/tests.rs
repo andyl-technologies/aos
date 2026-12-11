@@ -835,3 +835,12 @@ fn browse_purge_keys_match_active_kv_revisions_instead_of_default() {
     assert!(purge_keys.contains(&expected_packages));
     assert!(!purge_keys.contains(&wrong_default_packages));
 }
+
+#[test]
+fn origin_shield_default_and_configurable_active_limit() {
+    assert_eq!(ShieldLimits::default().active, 64);
+    assert_eq!(ShieldLimits::from_max_active(None).active, 64);
+    assert_eq!(ShieldLimits::from_max_active(Some(0)).active, 64);
+    assert_eq!(ShieldLimits::from_max_active(Some(128)).active, 128);
+    assert_eq!(ShieldLimits::from_max_active(Some(10_000)).active, 512);
+}

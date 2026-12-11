@@ -60,7 +60,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             return Response::error("method not allowed", 405);
         }
         let expected = env.var(HUB_DEPLOYMENT_ID)?.to_string();
-        let response = crate::hybrid::proxy(req, &env).await?;
+        let response = crate::hybrid::proxy(req, &env, &ctx).await?;
         if response.status_code() != 200
             || response.headers().get("x-aos-deployment-id")?.as_deref() != Some(expected.as_str())
         {

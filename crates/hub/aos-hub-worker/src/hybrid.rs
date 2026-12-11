@@ -6,8 +6,6 @@
 
 mod oci_final;
 
-use std::cell::Cell;
-use std::sync::Arc;
 use std::time::Duration;
 
 use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
@@ -70,34 +68,74 @@ use worker::{
 
 const MAX_CONTROL_BODY_BYTES: usize = aos_hub_service::connect::CONNECT_REQUEST_BODY_LIMIT_BYTES;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 30;
+const MIN_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 5;
+const MAX_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 120;
 
 thread_local! {
     // Buffered upload bodies share one isolate's memory. Cloudflare can run
     // other isolates in parallel, while a local workerd cannot absorb an
     // unbounded burst of large bodies in one instance.
-    static UPLOAD_GATES: [Arc<Mutex<()>>; 2] = [
-        Arc::new(Mutex::new(())),
-        Arc::new(Mutex::new(())),
-    ];
-    static NEXT_UPLOAD_GATE: Cell<usize> = const { Cell::new(0) };
+    static UPLOAD_GATE: crate::upload_gate::UploadGate = crate::upload_gate::UploadGate::new(2);
 }
 
-async fn acquire_upload_permit() -> OwnedMutexGuard<()> {
-    let gate = UPLOAD_GATES.with(|gates| {
-        NEXT_UPLOAD_GATE.with(|next| {
-            let index = next.get();
-            next.set((index + 1) % gates.len());
-            Arc::clone(&gates[index])
-        })
-    });
+async fn acquire_upload_permit() -> crate::upload_gate::UploadPermit {
+    let acquire = UPLOAD_GATE.with(crate::upload_gate::UploadGate::acquire);
+    let mut acquire = std::pin::pin!(acquire);
     loop {
-        if let Some(permit) = gate.try_lock_owned() {
-            return permit;
+        // Wake immediately in FIFO order when a permit drops; keep a coarse 1s
+        // runtime timer only while waiting so workerd's IoContext does not
+        // cancel a request queued behind another isolate turn.
+        let keepalive = std::pin::pin!(worker::Delay::from(Duration::from_secs(1)));
+        match futures_util::future::select(acquire.as_mut(), keepalive).await {
+            futures_util::future::Either::Left((permit, _)) => return permit,
+            futures_util::future::Either::Right(((), _)) => {}
         }
-        // Workerd cancels a request that only waits on an in-isolate future.
-        // A runtime timer keeps the queued request alive until a slot opens.
-        worker::Delay::from(Duration::from_millis(50)).await;
     }
+}
+
+/// Loads the active `HUB_HYBRID_INGRESS_KEY` plus an optional
+/// `HUB_HYBRID_INGRESS_PREVIOUS_KEY` for zero-downtime key rotation.
+pub(crate) fn load_hybrid_ingress_key(env: &Env) -> Result<HybridIngressKey> {
+    let active = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
+    let mut key = HybridIngressKey::from_utf8_secret(&active)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if let Ok(previous) = env.secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY") {
+        let previous = previous.to_string();
+        if !previous.trim().is_empty() {
+            key = key
+                .with_previous_utf8(&previous)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        }
+    }
+    Ok(key)
+}
+
+/// Loads the active `HUB_STORAGE_WORK_KEY` plus an optional
+/// `HUB_STORAGE_WORK_PREVIOUS_KEY` for zero-downtime key rotation.
+pub(crate) fn load_storage_work_key(env: &Env) -> Result<StorageWorkKey> {
+    let active = env.secret("HUB_STORAGE_WORK_KEY")?.to_string();
+    let mut key = StorageWorkKey::from_utf8_secret(&active)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if let Ok(previous) = env.secret("HUB_STORAGE_WORK_PREVIOUS_KEY") {
+        let previous = previous.to_string();
+        if !previous.trim().is_empty() {
+            key = key
+                .with_previous_utf8(&previous)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        }
+    }
+    Ok(key)
+}
+
+fn origin_fetch_timeout(env: &Env) -> Duration {
+    let secs = env
+        .var("HUB_ORIGIN_FETCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.to_string().trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(MIN_ORIGIN_FETCH_TIMEOUT_SECS, MAX_ORIGIN_FETCH_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 /// Dispatches hybrid control and authenticated storage-work requests.
@@ -272,7 +310,7 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
     if is_unrouted_oci_upload(&request.method(), &path) {
         return Response::error("hybrid storage upload is unavailable", 503);
     }
-    proxy(request, env).await
+    proxy(request, env, context).await
 }
 
 fn is_oci_upload_collection(path: &str) -> bool {
@@ -749,7 +787,7 @@ async fn finalize_oci_upload(mut request: Request, env: &Env) -> Result<Response
             return Response::error("OCI completion replay requires an empty body", 409);
         }
         let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-        return proxy(completion, env).await;
+        return proxy_control(completion, env).await;
     }
 
     if admission.external {
@@ -763,7 +801,7 @@ async fn finalize_oci_upload(mut request: Request, env: &Env) -> Result<Response
             }
         }
         let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-        return proxy(completion, env).await;
+        return proxy_control(completion, env).await;
     }
 
     let Some(final_bytes) = read_bounded_body(&mut request, MAX_HYBRID_OCI_CHUNK_BYTES).await?
@@ -787,7 +825,7 @@ async fn finalize_oci_upload(mut request: Request, env: &Env) -> Result<Response
     }
 
     let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-    match proxy(completion, env).await {
+    match proxy_control(completion, env).await {
         Ok(response) => Ok(response),
         Err(error) => {
             worker::console_error!("hybrid_oci_finalization_failed: {error:#}");
@@ -813,7 +851,7 @@ async fn begin_oci_upload(mut request: Request, env: &Env) -> Result<Response> {
         .with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
     let control = Request::new_with_init(request.url()?.as_str(), &init)?;
-    proxy(control, env).await
+    proxy_control(control, env).await
 }
 
 fn is_unrouted_oci_upload(method: &worker::Method, path: &str) -> bool {
@@ -1368,8 +1406,7 @@ async fn storage_capabilities(mut request: Request, env: &Env) -> Result<Respons
     else {
         return Response::error("storage capability challenge is invalid", 401);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = load_storage_work_key(env)?;
     if body != STORAGE_CAPABILITIES_CHALLENGE {
         return crate::direct_upload::broker::capabilities(&request, env, &key, &signature, &body)
             .await;
@@ -1442,8 +1479,7 @@ async fn probe_storage_credential(mut request: Request, env: &Env) -> Result<Res
     let Some(body) = read_bounded_body(&mut request, MAX_CREDENTIAL_PROBE_BYTES).await? else {
         return Response::error("credential probe body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = load_storage_work_key(env)?;
     if key.verify_body(&signature, &body).is_err() {
         return Response::error("credential probe signature is invalid", 401);
     }
@@ -1517,8 +1553,7 @@ async fn control_storage_binding(mut request: Request, env: &Env) -> Result<Resp
     let Some(body) = read_bounded_body(&mut request, MAX_BINDING_CONTROL_BYTES).await? else {
         return Response::error("binding control body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = load_storage_work_key(env)?;
     if key.verify_body(&signature, &body).is_err() {
         return Response::error("binding control signature is invalid", 401);
     }
@@ -1565,8 +1600,7 @@ async fn frozen_cleanup_head(mut request: Request, env: &Env) -> Result<Response
     let Some(body) = read_bounded_body(&mut request, MAX_FROZEN_CLEANUP_BYTES).await? else {
         return Response::error("frozen cleanup body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = load_storage_work_key(env)?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let grant = match crate::hybrid_frozen_cleanup::FrozenCleanupHead::authorize(
         &key,
@@ -1637,8 +1671,7 @@ async fn execute_storage_work(
     } else {
         (wire_body.as_slice(), None)
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = load_storage_work_key(env)?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let plan = match key.verify_plan(
         &signature,
@@ -1794,8 +1827,12 @@ async fn execute_storage_work(
 ///
 /// Returns an error for invalid deployment configuration or a failed origin
 /// request. Unauthorized or oversized requests receive an HTTP response.
-pub async fn proxy(request: Request, env: &Env) -> Result<Response> {
-    proxy_with_upload_phase(request, env, None).await
+pub async fn proxy(request: Request, env: &Env, context: &worker::Context) -> Result<Response> {
+    crate::hybrid_front::proxy(request, env, Some(context), None).await
+}
+
+async fn proxy_control(request: Request, env: &Env) -> Result<Response> {
+    crate::hybrid_front::proxy(request, env, None, None).await
 }
 
 pub(crate) async fn proxy_upload_phase(
@@ -1817,12 +1854,13 @@ async fn proxy_with_upload_phase(
     env: &Env,
     upload_phase: Option<&str>,
 ) -> Result<Response> {
-    crate::hybrid_front::proxy(request, env, upload_phase).await
+    crate::hybrid_front::proxy(request, env, None, upload_phase).await
 }
 
 pub(crate) async fn proxy_origin(
     mut request: Request,
     env: &Env,
+    context: Option<&worker::Context>,
     upload_phase: Option<&str>,
 ) -> Result<Response> {
     let request_started_ms = js_sys::Date::now();
@@ -1900,17 +1938,7 @@ pub(crate) async fn proxy_origin(
         }
         Err(_) => None,
     };
-    let primary_ingress = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
-    let previous_ingress = env
-        .secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY")
-        .ok()
-        .map(|secret| secret.to_string())
-        .filter(|value| !value.is_empty());
-    let key = HybridIngressKey::from_primary_and_optional_previous(
-        primary_ingress.as_bytes(),
-        previous_ingress.as_deref().map(str::as_bytes),
-    )
-    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = load_hybrid_ingress_key(env)?;
     let now = aos_hub_model::clock::now_unix_secs();
     let assertion = HybridIngressAssertion {
         version: 1,
@@ -1959,7 +1987,29 @@ pub(crate) async fn proxy_origin(
     }
     let upstream = Request::new_with_init(&target, &init)?;
     let origin_started_ms = js_sys::Date::now();
-    let response = Fetch::Request(upstream).send().await?;
+    let timeout = origin_fetch_timeout(env);
+    let controller = worker::web_sys::AbortController::new()
+        .map_err(|_| worker::Error::RustError("hybrid origin AbortController unavailable".into()))?;
+    let signal = worker::AbortSignal::from(controller.signal());
+    let fetch_req = Fetch::Request(upstream);
+    let response = {
+        let fetch = std::pin::pin!(fetch_req.send_with_signal(&signal));
+        let timer = std::pin::pin!(worker::Delay::from(timeout));
+        match futures_util::future::select(fetch, timer).await {
+            futures_util::future::Either::Left((result, _)) => result?,
+            futures_util::future::Either::Right(((), _)) => {
+                controller.abort();
+                worker::console_error!(
+                    "hybrid_origin_fetch_timeout id={} method={} phase={:?} timeout_secs={}",
+                    assertion.request_id,
+                    assertion.method,
+                    upload_phase,
+                    timeout.as_secs(),
+                );
+                return Response::error("hybrid origin timed out", 504);
+            }
+        }
+    };
     let origin_elapsed_ms = (js_sys::Date::now() - origin_started_ms).max(0.0) as u64;
     let headers = response.headers().clone();
     let native_elapsed_ms = headers
@@ -2041,6 +2091,7 @@ pub(crate) async fn proxy_origin(
         );
         return deliver_storage(
             env,
+            context,
             request.method(),
             requested_range.as_deref(),
             target,
@@ -2098,6 +2149,7 @@ pub(crate) async fn proxy_origin(
 
 async fn deliver_storage(
     env: &Env,
+    context: Option<&worker::Context>,
     method: worker::Method,
     range_header: Option<&str>,
     target: HybridDeliveryTarget,
@@ -2212,7 +2264,7 @@ async fn deliver_storage(
     let mut response = Response::from_bytes(bytes)?
         .with_status(status)
         .with_headers(headers);
-    crate::hybrid_front::store_response(&key, &mut response).await?;
+    crate::hybrid_front::store_response(&key, &mut response, context).await?;
     Ok(response)
 }
 
