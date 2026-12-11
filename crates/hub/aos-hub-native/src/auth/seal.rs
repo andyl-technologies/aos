@@ -68,7 +68,10 @@ pub struct ResealReport {
 /// Returns an error if the configured key file cannot be read or parsed, if a
 /// new key cannot be written, or if any loaded key is invalid.
 pub fn instance_sealer(root: &Path) -> Result<Box<dyn SecretSealer>> {
-    if let Some(path) = std::env::var_os("AOS_HUB_SECRET_KEY_FILE") {
+    if let Some(path) = std::env::var_os("AOS_HUB_SECRET_KEY_FILE")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HUB_SECRET_KEY_FILE").filter(|value| !value.is_empty()))
+    {
         let path = Path::new(&path);
         return sealer_from_file(path);
     }

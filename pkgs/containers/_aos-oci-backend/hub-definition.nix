@@ -56,8 +56,7 @@ in {
       entrypoint = ["/usr/bin/aos-hub"];
       command = ["serve"];
       environment = {
-        HUB_ROOT = "/tmp/aos-hub";
-        HUB_LISTEN = "0.0.0.0:8080";
+        PORT = "8080";
         HUB_TOPOLOGY = "hybrid";
         SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
       };

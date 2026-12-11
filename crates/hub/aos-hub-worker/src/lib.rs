@@ -154,6 +154,8 @@ mod authority_issuer_storage;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod binding_custody;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod upload_gate;
 #[cfg(target_arch = "wasm32")]
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]

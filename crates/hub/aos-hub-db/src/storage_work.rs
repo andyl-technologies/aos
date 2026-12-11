@@ -1055,9 +1055,14 @@ pub enum StorageWorkError {
 }
 
 /// HMAC key for the Native-to-Worker storage work trust domain.
+///
+/// Supports zero-downtime key rotation: outbound plans are signed with the
+/// active key, while verification tries the active key first and falls back to
+/// any configured previous verification keys.
 #[derive(Clone)]
 pub struct StorageWorkKey {
     bytes: Vec<u8>,
+    previous: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for StorageWorkKey {
@@ -1065,6 +1070,7 @@ impl std::fmt::Debug for StorageWorkKey {
         formatter
             .debug_struct("StorageWorkKey")
             .field("bytes", &"[REDACTED]")
+            .field("previous_count", &self.previous.len())
             .finish()
     }
 }
@@ -1082,7 +1088,41 @@ impl StorageWorkKey {
         }
         Ok(Self {
             bytes: bytes.to_vec(),
+            previous: Vec::new(),
         })
+    }
+
+    /// Creates a signer and verifier from a UTF-8 secret, trimming accidental
+    /// trailing CR/LF line endings consistently across Native and Worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the trimmed secret contains fewer than 32 bytes.
+    pub fn from_utf8_secret(raw: &str) -> Result<Self, StorageWorkError> {
+        Self::new(raw.trim_end_matches(['\r', '\n']).as_bytes())
+    }
+
+    /// Adds a previous verification-only key for zero-downtime secret rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the previous key contains fewer than 32 bytes.
+    pub fn with_previous(mut self, previous: impl AsRef<[u8]>) -> Result<Self, StorageWorkError> {
+        let previous = previous.as_ref();
+        if previous.len() < 32 {
+            return Err(StorageWorkError::WeakKey);
+        }
+        self.previous.push(previous.to_vec());
+        Ok(self)
+    }
+
+    /// Adds a previous UTF-8 verification-only key, trimming trailing CR/LF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the trimmed key contains fewer than 32 bytes.
+    pub fn with_previous_utf8(self, raw: &str) -> Result<Self, StorageWorkError> {
+        self.with_previous(raw.trim_end_matches(['\r', '\n']).as_bytes())
     }
 
     /// Signs the exact JSON body sent to the Worker.
@@ -1130,15 +1170,25 @@ impl StorageWorkKey {
             return Err(StorageWorkError::InvalidPlan);
         }
         let signature = hex::decode(signature).map_err(|_| StorageWorkError::InvalidSignature)?;
-        aos_crypto::envelope::verify_hmac_sha256_parts(
-            &self.bytes,
-            &[b"aos-storage-work-v1\0", body],
-            &signature,
-        )
-        .map_err(|err| match err {
-            aos_crypto::EnvelopeError::InvalidKey => StorageWorkError::WeakKey,
-            _ => StorageWorkError::InvalidSignature,
-        })
+        let mut last_error = StorageWorkError::InvalidSignature;
+        for candidate in std::iter::once(self.bytes.as_slice())
+            .chain(self.previous.iter().map(Vec::as_slice))
+        {
+            match aos_crypto::envelope::verify_hmac_sha256_parts(
+                candidate,
+                &[b"aos-storage-work-v1\0", body],
+                &signature,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(aos_crypto::EnvelopeError::InvalidKey) => {
+                    return Err(StorageWorkError::WeakKey);
+                }
+                Err(_) => {
+                    last_error = StorageWorkError::InvalidSignature;
+                }
+            }
+        }
+        Err(last_error)
     }
 }
 
@@ -2887,6 +2937,30 @@ mod tests {
             }
             .deterministic_operation_id(7, 9)
             .is_none()
+        );
+    }
+
+    #[test]
+    fn dual_key_rotation_and_utf8_newline_trimming() {
+        let old_secret = "old-storage-work-secret-material-0001";
+        let new_secret = "new-storage-work-secret-material-0002";
+        let old_key = StorageWorkKey::from_utf8_secret(&format!("{old_secret}\r\n")).unwrap();
+        let rotated = StorageWorkKey::from_utf8_secret(&format!("{new_secret}\n"))
+            .unwrap()
+            .with_previous_utf8(&format!("{old_secret}\n"))
+            .unwrap();
+        let stranger = StorageWorkKey::new([9; 32]).unwrap();
+
+        let body = b"{\"plan\":\"ok\"}";
+        let old_sig = old_key.sign_body(body).unwrap();
+        let new_sig = rotated.sign_body(body).unwrap();
+        let stranger_sig = stranger.sign_body(body).unwrap();
+
+        assert!(rotated.verify_body(&old_sig, body).is_ok());
+        assert!(rotated.verify_body(&new_sig, body).is_ok());
+        assert_eq!(
+            rotated.verify_body(&stranger_sig, body),
+            Err(StorageWorkError::InvalidSignature)
         );
     }
 }
