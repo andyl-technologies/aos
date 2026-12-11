@@ -36,10 +36,11 @@ the code and the model, not reproduced on a running system.
   `create_surface_placement` (locking existing `oci_registry_state` before
   checking `oci_gc_registry_locks`), and `begin_oci_upload_session` /
   `begin_oci_publication_session` (locking `org_usage` then
-  `oci_registry_state`). Unbacked anti-join guards remain on cross-keyring
-  URL reservations ([CTL-11](control.md#ctl-11-url-uniqueness-across-distinct-endpoints-and-keyrings-remains-an-anti-join)),
-  write-authority promotion ticket checks
-  ([PUB-A2](publication.md#pub-a2-cache-write-ticket-absence-check-on-authority-promotion-remains-an-unbacked-anti-join)),
+  `oci_registry_state`), and cache write-authority/ticket admission (`PUB-A2`,
+  now conforming in [publication.md](publication.md#already-conforming),
+  locking `cache_gc_state` in `hubRank` order). Unbacked anti-join guards
+  remain on cross-keyring URL reservations
+  ([CTL-11](control.md#ctl-11-url-uniqueness-across-distinct-endpoints-and-keyrings-remains-an-anti-join))
   and OCI lock/fence subqueries
   ([OCI-1](oci.md#oci-1-the-lock-and-fence-remain-separate-tables-from-oci_registry_state)),
   and no `allBacked` guard inventory covers every remaining batch.
@@ -98,7 +99,10 @@ the code and the model, not reproduced on a running system.
   `crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs:155`), and
   `begin_oci_upload_session` / `begin_oci_publication_session` (`org_usage`
   before `oci_registry_state` before guarded rows,
-  `crates/hub/aos-hub-db/src/db/oci_upload.rs`, `oci_publication.rs`). The
+  `crates/hub/aos-hub-db/src/db/oci_upload.rs`, `oci_publication.rs`), and
+  cache write-authority mutations / `begin_cache_proxy_write_tickets`
+  (`cache_gc_state` before `surface_write_authorities` / `cache_write_tickets`,
+  `coordination_mutations.rs`, `cache_upload_tickets_batch.rs:173`). The
   lock orders of the remaining batches across `crates/hub/aos-hub-db/src/db/`
   have not been surveyed.
 - **Status.** confirmed for the four fixed batches; reported for remaining

@@ -83,63 +83,7 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
 - **Kind.** design change for the native issuer; correctness for the Worker
   issuer if its clock can be unqualified.
 
-## The database and the ledger
-
-### AUTH-10 A watermark answer is not bound to the read that asked for it
-
-- **Requires.** An acknowledgement or an adoption carries a watermark
-  answered for a nonce this reconciler issued for this operation; the
-  database write consumes the nonce, and a reconciler crash voids every
-  nonce.
-- **Code today.** The native reconciler reads the watermark immediately
-  before acknowledging or adopting
-  (`native/storage_work/authority/reconcile.rs:199-215`), but nothing binds
-  the answer to the read via a consumed nonce.
-- **Status.** confirmed.
-- **Consequence.** Harmless for acknowledgement, whose guard requires the
-  watermark to equal the head. Now that operator adoption exists (formerly
-  `AUTH-2`, under `## Conforms`), a watermark delivered late can be adopted
-  and replace a reviewed, recorded, acknowledged decision in the database.
-- **Support.** `adopt_not_older_than_probe`, `consumed_watermark_refused`,
-  `crash_voids_watermarks`; counterexample `stale_adopt_discards_decision`
-  against `fresh_watermark_refuses_stale_adopt`; vectors
-  `authority-system/stale-watermark-without-rule`,
-  `authority-system/stale-watermark-refused`.
-- **Kind.** correctness.
-
 ## The stores together
-
-### AUTH-11 Hybrid reconciliation is now issuer-coupled, while the standalone native issuer still lacks ledger receipts
-
-- **Requires.** One order: the ledger records the decision; the issuer
-  applies a publication or a denial only for a mark the ledger recorded; the
-  database acknowledges only a fresh watermark that the issuer's journal has
-  reached. Usable admission then means all three stores hold the same mark.
-- **Code today.** `synchronize_storage_authority_with_issuer`
-  (`native/storage_work/authority/reconcile.rs:170`) is now wired into
-  `AuthorityControlSync` and `RemoteStorageWorkClient` (`native/main.rs`),
-  bootstrapping uninstalled generation-1 issuers via
-  `IssuerOperation::Install` with ledger-before-issuer reconciliation before
-  database acknowledgement. The remaining gap is that the standalone native
-  issuer server (`native/authority_server/mod.rs:306-321`, `:399-430`) still
-  applies `Publish`/`Deny` without verifying a ledger receipt outside the
-  hybrid reconciler flow.
-- **Status.** confirmed.
-- **Consequence.** Hybrid authority control operations now follow the single
-  ledger -> issuer -> database acknowledgement order without wedging fresh
-  Worker issuers, while standalone native issuer direct control calls remain
-  unlinked to a ledger receipt.
-- **Support.** `signed_was_recorded`, `issuer_never_ahead`,
-  `issuer_behind_or_agreed`, `acknowledged_was_applied`,
-  `usable_issuer_agrees`, `agreement_reachable`, `settlement_reachable`,
-  `denial_completes`, `admission_completes`, `denial_applies`;
-  counterexample `issuer_first_forks` against `ordered_refuses_issuer_first`;
-  vectors `authority-system/operation-ledger-issuer-acknowledge`,
-  `authority-system/issuer-before-ledger-refused`,
-  `authority-system/issuer-first-forks-without-order`,
-  `authority-system/crash-between-ledger-and-issuer-converges`,
-  `authority-system/ledger-ahead-issuer-jumps-by-denial`.
-- **Kind.** correctness.
 
 ### AUTH-13 Nothing is ever pruned
 
@@ -241,7 +185,34 @@ These were read and match the specification:
   generation, clear stale acknowledgements, and record a fail-closed
   `blocked` revision chaining from the ledger watermark so ordinary sync and
   acknowledgement converge (`agreement_reachable`, `adopt_agrees`,
-  `adopt_clears_ack`; `AUTH-10` watermark nonce binding remains open).
+  `adopt_clears_ack`).
+- Single-use caller challenge nonce binding on storage-authority watermark
+  queries and responses (formerly `AUTH-10`, confirmed):
+  `WatermarkChallengeOperation`, `WatermarkChallenge`, and
+  `WatermarkChallengeTracker` (`db/storage_authority/control.rs:624-690`,
+  `:807`) bind Worker DO authority watermark reads
+  (`worker/hybrid_authority.rs`, `worker/hybrid_authority_state.rs`), native
+  storage-work watermark transport (`native/storage_work/authority.rs:139`,
+  `:203`), and ledger acknowledgement/adoption
+  (`db/db/storage_authority.rs:305`,
+  `db/db/storage_authority/publication.rs:150`,
+  `native/storage_work/authority/reconcile.rs:327`) to process-ephemeral,
+  single-use challenge nonces so replayed or pre-crash watermarks are refused
+  (`adopt_not_older_than_probe`, `consumed_watermark_refused`,
+  `crash_voids_watermarks`).
+- Ledger-coupled issuer receipts across hybrid and standalone native issuers
+  (formerly `AUTH-11`, confirmed): hybrid reconciliation enforces
+  ledger-before-issuer order via `synchronize_storage_authority_with_issuer`
+  (`native/storage_work/authority/reconcile.rs`), and the standalone native
+  issuer server (`native/authority_server/config.rs:62`,
+  `native/authority_server/mod.rs:326`) verifies signed
+  `AuthorityLedgerReceipt` records (`db/storage_authority/control.rs:500-595`,
+  `db/storage_authority/lease/control.rs:231`, `:311`) persisted in an
+  owner-private `.ledger-receipts` sidecar
+  (`native/authority_journal/filesystem.rs:24`, `:106`, `:141`,
+  `native/authority_journal/mod.rs:431`, `:445`) prior to journal mutation on
+  `Publish` and `Deny` (`signed_was_recorded`, `issuer_never_ahead`,
+  `acknowledged_was_applied`).
 - Durable namespace-used markers block fresh `Install` reuse at generation 1
   (formerly `AUTH-5`, confirmed): `initialize_fresh_namespace_checked`
   (`db/storage_authority/lease/state.rs:201-215`) refuses installation when

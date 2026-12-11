@@ -13,63 +13,38 @@ is cited by its last component.
 
 ## Write authority
 
-### PUB-A1 Write authority is confirmed without fencing the old writer
+### PUB-A1 DB-side write-authority fencing is wired, while store-side per-placement generation floors remain open
 
 - **Requires.** Confirming a new writer requires a recorded fence of every
   placement at the new generation: each store refuses writes stamped with an
   older generation. This needs a `fenced_generation` column and a store-side
   floor per placement.
-- **Code today.** `confirm_surface_write_authority_inner` checks the row
-  version, generation, state, candidate eligibility, and the absence of write
-  tickets; it has no fence column and no fence predicate
-  (`DB/queries/runtime/coordination_mutations.rs:1244-1285`). The optional
-  `ControllerLeaseFence` fences the controller, not the old writer.
+- **Code today.** `confirm_surface_write_authority_inner`
+  (`DB/queries/runtime/coordination_mutations.rs:1378-1507`) now fences
+  active DB-side writers before confirming promotion: it blocks on active
+  `publish_leases`, `registry_publications`, `cache_write_tickets`, and
+  `oci_publication_sessions`, enforces `desired_generation >
+  observed_generation`, purges expired `publish_leases`, advances
+  `oci_registry_state.mutation_epoch` and `cache_gc_state.epoch` /
+  `topology_generation`, and bumps `surface_placements.resource_version` on
+  the old placement (`:1495-1507`); `confirm_surface_write_authority_after_fence`
+  (`:1355`) adds an explicit `fenced_generation >= desired_generation` check,
+  and publication pointer transitions/commits check write-authority
+  readiness. The remaining gap is that `surface_write_authorities` still has
+  no persisted `fenced_generation` column, physical object stores enforce no
+  store-side generation floor per placement, and controller callers
+  (`SVC/topology_probe.rs:2860`,
+  `SVC/service/operations/runtime/coordination_mutations.rs:546`) do not yet
+  drive `confirm_surface_write_authority_after_fence`.
 - **Status.** confirmed.
-- **Consequence.** A write admitted under the old generation can still land
-  at the old placement after the new writer is confirmed: two writers.
+- **Consequence.** No DB-fenced writer can acquire a lease, ticket, or
+  publication on a superseded generation, but an already-dispatched raw store
+  write admitted under the old generation has no store-side floor to reject
+  it.
 - **Support.** `land_only_at_observed`, `superseded_write_refused`,
   `one_writer_per_generation`; counterexample `unfenced_confirm_two_writers`;
   vectors `write-authority/confirm-without-fence-refused`,
   `write-authority/promotion-fences-old-writer`.
-- **Kind.** correctness.
-
-### PUB-A2 Cache write-ticket absence check on authority promotion remains an unbacked anti-join
-
-- **Requires.** "No write in flight" is a counter on the authority row that
-  ticket open, ticket close, and promotion all compare and swap.
-  Publications in flight are counted too.
-- **Code today.** For registry surfaces, `request_surface_write_promotion`,
-  `confirm_surface_write_authority_fenced`, and
-  `remove_surface_write_authority`
-  (`coordination_mutations.rs:206-290`, `:1257`, `:1492`) now lock the
-  owning `registries` row first and check `NOT EXISTS` over
-  `registry_publications` (`preparing`, `writing_pointers`), mutually
-  serializing against publication creation and retry (`PUB-J1`, now
-  conforming). The remaining gap is that cache surfaces still check
-  `NOT EXISTS` over `cache_write_tickets` without locking `cache_gc_state`
-  or maintaining an in-flight counter on `surface_write_authorities`.
-- **Status.** confirmed.
-- **Consequence.** Registry publications and write-authority changes now
-  serialize under `READ COMMITTED`, while a concurrent cache write ticket
-  can still commit between the anti-join read and a cache authority
-  promotion's commit.
-- **Support.** `ticket_blocks_promotion`, `writer_fixed_in_flight`;
-  `writeSkew_reached` for the general shape; vector
-  `write-authority/promotion-refused-while-write-in-flight`.
-- **Kind.** correctness.
-
-### PUB-A4 A cancelled candidate is not fenced before the old writer returns
-
-- **Requires.** Recording the fence requires every placement's floor at the
-  new generation, including the cancelled candidate's, before the old writer
-  is confirmed again.
-- **Code today.** Cancel re-requests the observed writer under a new
-  generation, and confirm then has no fence requirement (PUB-A1).
-- **Status.** confirmed.
-- **Consequence.** A write on its way to the cancelled candidate can land
-  after the old writer is back.
-- **Support.** `land_only_at_observed`, `fenced_pending_lands_nothing`; vector
-  `write-authority/failed-cancel-restores-after-fence`.
 - **Kind.** correctness.
 
 ## Manifest session
@@ -128,53 +103,6 @@ is cited by its last component.
 - **Kind.** lifetime.
 
 ## Publication
-
-### PUB-P2 A failed publication leaves its pointers installed
-
-- **Requires.** The watermark records the publication it replaced in the
-  statement that sets it pending. Failing a publication moves every watermark
-  naming it back to pending restore, and the pointers are restored per
-  placement before the slot is released.
-- **Code today.** `fail_registry_publication`
-  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:302-338`)
-  now clears `registry_placement_publication_watermarks.pending_publication_id`
-  and advances `resource_version` (`:327-335`), leaving
-  `mutable_publication_id` fail-closed as `NULL` so subsequent publications
-  are no longer deadlocked. The remaining gap is that pointer advance still
-  does not record the replaced publication on the watermark, and failing a
-  publication does not restore the previous pointers on affected placements.
-- **Status.** confirmed.
-- **Consequence.** Clearing `pending_publication_id` unblocks later
-  publications and keeps Hub reads fail-closed on affected placements, but
-  partially written pointers from the failed publication remain in the store
-  until a subsequent publication overwrites them.
-- **Support.** `failed_keeps_serving`, `begin_records_previous`,
-  `restore_reinstates`, `failure_leaves_no_trace`, `can_retire`;
-  counterexample `abort_without_restore_strands_placement`; vector
-  `publication/abort-restores-previous-pointers`.
-- **Kind.** correctness and lifetime.
-
-### PUB-P6 Pointer keys are overwritten with no ordering between publications
-
-- **Requires.** One pointer write per placement at a time; the next is sent
-  only after the last was settled as landed or lost, and recovery waits for
-  that settlement.
-- **Code today.** For the direct writers, `write(path, bytes)` has no
-  precondition (`SVC/surface_write.rs:207`); Worker R2 is
-  `bucket.put(key, bytes)` (`WORKER/surface.rs:1543-1562`), and native S3
-  passes `if_match = None` (`NATIVE/coreports.rs:2367-2385`). The guards are
-  SQL-side before and after the write. On the hybrid Worker path the per-key
-  Durable Object guard serializes writes per key but carries no publication
-  id or epoch.
-- **Status.** confirmed for the direct writers.
-- **Consequence.** A pointer write dispatched before a publication is failed
-  still lands, possibly after the restore, and nothing orders it against a
-  newer publication's write.
-- **Support.** `served_pointers_are_head`, `pointer_simulates_guard`,
-  `unsettled_write_blocks_next`, `fate_before_settlement`; vectors
-  `publication/crash-in-pointer-phase-recovered-by-deadline`,
-  `publication/lost-pointer-write-is-resent`.
-- **Kind.** correctness.
 
 ### PUB-P8 A failed publication is resumed in place
 
@@ -323,27 +251,6 @@ is cited by its last component.
 
 ## Mirror imports
 
-### PUB-X1 Mirror scheduling takes no lease
-
-- **Requires.** Mirror scheduling runs under a fenced lease
-  (`mirror_scheduler_leases` with an epoch and an expiry); every import
-  transition carries its epoch, and no token acts before the first acquire.
-- **Code today.** There is no lease in `NATIVE/mirror/scheduler.rs`; it runs
-  from the unguarded `periodic-housekeeping` task on every replica
-  (`NATIVE/main.rs:1794-1806`). What limits the damage is one row per source
-  path (a unique index) and transitions that compare the exact prior progress
-  JSON and pinned resource versions (`DB/mirror_imports.rs:568-582`), not a
-  scheduler epoch.
-- **Status.** confirmed.
-- **Consequence.** Two replicas drive one import at once; each transition is
-  decided by whichever compare happens to match.
-- **Support.** `stale_scheduler_refused`, `takeover_fences_scheduler`,
-  `no_token_before_acquire`, `scheduler_simulates`, `initial_admit_refused`;
-  counterexample `unacquired_scheduler_admits`; vectors
-  `mirror-import/takeover-fences-old-scheduler`,
-  `mirror-import/no-token-before-first-acquire`.
-- **Kind.** correctness.
-
 ### PUB-X2 Uncommitted mirror import abort deletes SQL rows without store object cleanup
 
 - **Requires.** Any uncommitted import row can be aborted without the pin
@@ -363,20 +270,21 @@ is cited by its last component.
   `mirror-import/stale-pins-abort-then-delete`.
 - **Kind.** lifetime.
 
-### PUB-X3 Mirror unknown-outcome settlement depends on arrival bounds and attempt stamps
+### PUB-X3 Mirror unknown-outcome settlement awaits a qualified arrival bound
 
 - **Requires.** A mirror store effect whose reply was lost settles by a
   read-back under the per-key guard.
-- **Code today.** `settle_unknown_by_readback_at` and DO alarm recovery are
-  now wired into `HybridObjectGuard` and `external.rs`
-  ([EFF-1](effects.md#eff-1-automatic-unknown-settlement-is-wired-but-lacks-a-qualified-arrival-bound-and-attempt-stamp),
+- **Code today.** `settle_unknown_by_readback_at`, monotonic attempt stamps
+  (`EFF-3`, now conforming), and DO alarm recovery are wired into
+  `HybridObjectGuard` and `external.rs`
+  ([EFF-1](effects.md#eff-1-automatic-unknown-settlement-is-wired-with-attempt-stamps-awaiting-a-qualified-arrival-bound),
   [EFF-4](effects.md#eff-4-dispatch-marks-are-wired-in-hybridobjectguard-and-externalrs-with-deterministic-operation-ids)).
-  The remaining gap is the same provider arrival-bound and attempt-stamp
-  dependency as `EFF-2` and `EFF-3`.
+  The remaining gap is the provider arrival-bound dependency tracked under
+  [EFF-2](effects.md#eff-2-settlement-needs-an-established-bound-on-late-arrival).
 - **Status.** confirmed.
-- **Consequence.** Mirror unknown outcomes now have an automated readback
-  and undispatched settlement path, while full soundness against unbounded
-  late arrivals awaits `EFF-2` and `EFF-3`.
+- **Consequence.** Mirror unknown outcomes now have an automated
+  attempt-stamped readback and undispatched settlement path, while full
+  soundness against unbounded late arrivals awaits `EFF-2`.
 - **Support.** `unknown_blocks_everything`, `can_clear_row`,
   `mirror_simulates_guard`, `settle_clears_fence`, `lost_reply_performed`;
   vector `mirror-import/unknown-outcome-settles`.
@@ -537,15 +445,17 @@ is cited by its last component.
   head or of a pinned publication. A removed id is never attached again.
 - **Code today.** `delete_surface_placement`
   (`DB/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:1547`)
-  locks the owning surface row before evaluating `SOLE_LIVE_COPY_DRAIN_GUARD`
-  with `MAX_COPY_VERIFICATION_AGE_SECS` sibling freshness (`RUN-17`), removes
-  the `desired_state = 'offline'` bypass, and protects objects of pinned
-  `'retired'` publications, while `PlacementDrainController`
-  (`SVC/placement_scan.rs:1235`, `NATIVE/serve_cmd.rs:764`) replicates
-  draining placements with SHA-256 verification (`RUN-9`). The remaining gap
-  is that placements still have no full `attached` / `draining` / `removed`
-  lifecycle state machine enforcing catch-up before require and no
-  placement-ID non-reuse guard.
+  forbids direct deletion of `'active'` placements (`RUN-9` / `RUN-17`, now
+  conforming), locks the owning surface row before evaluating
+  `SOLE_LIVE_COPY_DRAIN_GUARD` with `MAX_COPY_VERIFICATION_AGE_SECS` sibling
+  freshness, removes the `desired_state = 'offline'` bypass, and protects
+  objects of pinned `'retired'` publications, while
+  `PlacementDrainController` (`SVC/placement_scan.rs:1294-1460`,
+  `NATIVE/serve_cmd.rs:764`) replicates draining placements with SHA-256
+  verification and fenced copy commits. The remaining gap is that placements
+  still have no full `attached` / `draining` / `removed` lifecycle state
+  machine enforcing catch-up before require and no placement-ID non-reuse
+  guard.
 - **Status.** confirmed.
 - **Consequence.** Concurrent deletion of the last two placements and
   offline-bypass destruction of live or pinned-retired copies are closed,
@@ -572,8 +482,16 @@ is cited by its last component.
   pointers and to nothing elsewhere, and raises the generation counter above
   every generation a store names. Flooring the epoch is not enough: the
   restored epoch reissues numbers issued after the capture.
-- **Code today.** Not searched.
-- **Status.** reported.
+- **Code today.** Deployment-level `deployment_incarnation`, post-restore
+  quarantine, and clearing of restored `publish_leases` now run atomically
+  in `Database::apply_post_restore_fencing` (`DB/restore_fencing.rs:452`,
+  `LIFE-13` / `LIFE-16` conforming), and `reconcile_post_restore` (`:787`)
+  retires operator-supplied `withdrawn_publication_ids`; however,
+  `registry_publications` rows still carry no per-row creation incarnation
+  column and per-placement watermark/generation floors are not yet derived
+  directly from external store receipts.
+- **Status.** confirmed for `restore_fencing.rs`; reported for per-row
+  publication incarnation and store-receipt flooring.
 - **Consequence.** A restored publication that was writing pointers commits
   over a head published after the backup; a token from before the restore is
   accepted on a different publication; a new publication is verified against
@@ -602,8 +520,16 @@ is cited by its last component.
   the store. This needs the receipts, `ledger_generation_offset`,
   `timestamp_version_offset`, and a mode and incarnation guard row locked by
   every registry and mirror transaction.
-- **Code today.** Not searched.
-- **Status.** reported.
+- **Code today.** `Database::apply_post_restore_fencing`
+  (`DB/restore_fencing.rs:452`) now sets deployment-level quarantine, clears
+  `publish_leases`, and advances `oci_registry_state.mutation_epoch`, and
+  `reconcile_post_restore` (`:787`) retires operator-supplied
+  `withdrawn_publication_ids`; however, whole-registry external-receipt
+  reconciliation (rebuilding authority, index generation, channel floors,
+  `ledger_generation_offset`, `timestamp_version_offset`, frozen stages, and
+  mirror imports from out-of-SQL receipts) is not yet implemented.
+- **Status.** confirmed for `restore_fencing.rs`; reported for whole-registry
+  external-receipt reconciliation.
 - **Consequence.** With the restored rows trusted, a channel lists a release
   older than the floor consumers were given, a published index generation is
   issued again with other content, and writes land at two placements under
@@ -716,8 +642,8 @@ is cited by its last component.
   (`NATIVE/mirror/hybrid/publication.rs:161-234`), and seed
   (`NATIVE/seed/publication.rs:240-299`) paths; and startup refuses
   `InMemoryLease` in multi-process, hybrid, and shared-SQL modes
-  (`NATIVE/serve_cmd.rs:325`, `:1591`). Pointer restoration on failure
-  remains tracked under `PUB-P2`.
+  (`NATIVE/serve_cmd.rs:330`, `:1606`). Pointer restoration on failure is now
+  also implemented (`PUB-P2`, below).
 - Mutual serialization of registry publications and write-authority changes
   (formerly `PUB-J1`, confirmed): `request_surface_write_promotion`,
   `confirm_surface_write_authority_fenced`, and
@@ -763,3 +689,56 @@ is cited by its last component.
   immutable objects already catalogued as `present` on the target placement
   via both `mirror_immutable_object_is_catalogued` and an atomic SQL
   `NOT EXISTS` guard (`catalogued_has_bytes`).
+- Mutual serialization of cache write-ticket admission and write-authority
+  changes in `hubRank` lock order (formerly `PUB-A2`, confirmed):
+  `push_write_authority_surface_locks`
+  (`DB/queries/runtime/coordination_mutations.rs`) locks `cache_gc_state` (or
+  `registries`) before `surface_write_authorities` across request, cancel,
+  confirm, retry, and remove; `begin_cache_proxy_write_tickets`
+  (`DB/cache_upload_tickets_batch.rs:173-255`) locks `cache_gc_state` and
+  advances its epoch first; and cache write-ticket admission (including
+  replication tickets in `DB/gc_topology/write_tickets.rs`) refuses admission
+  when write authority is not ready (`ticket_blocks_promotion`,
+  `writer_fixed_in_flight`).
+- Cancelled write-authority candidate DB-side fencing (formerly `PUB-A4`,
+  confirmed): `cancel_surface_write_promotion`
+  (`DB/queries/runtime/coordination_mutations.rs:356-421`) atomically bumps
+  the cancelled candidate placement's `surface_placements.resource_version`
+  when reverting to a distinct observed placement, while confirmation applies
+  the active-writer and epoch fences of `confirm_surface_write_authority_inner`
+  (store-side per-placement generation floors remain tracked under
+  [PUB-A1](#pub-a1-db-side-write-authority-fencing-is-wired-while-store-side-per-placement-generation-floors-remain-open)).
+- Durable lease fencing for scheduled mirror synchronization (formerly
+  `PUB-X1`, confirmed): `renew_publish_lease` (`DB/publish_lease.rs:205`) and
+  `verify_publish_lease` (`:238`) are non-reacquiring; `sync_due_mirrors`
+  (`SVC/maintenance.rs:86-140`), native local/hybrid mirror executors
+  (`NATIVE/mirror.rs`, `NATIVE/mirror/hybrid.rs:695`, `:727`, `:864`,
+  `NATIVE/mirror/hybrid/publication.rs:162`, `:218`,
+  `NATIVE/mirror/scheduler.rs`), and Worker full-mirror maintenance
+  (`WORKER/maintenance.rs:127`, `:153`, `:257`, `:271`) acquire, re-check,
+  heartbeat, and release durable `publish_leases` rows
+  (`stale_scheduler_refused`, `takeover_fences_scheduler`).
+- Previous-head pointer backup and rollback on failed/aborted publications
+  (formerly `PUB-P2`, confirmed): `upload_registry_publication_mutable_pointer`
+  (`SVC/service/operations/caches/uploads_mutations_upload_cache_object.rs:1192-1221`)
+  stashes previous committed pointer bytes under a non-serving backup prefix
+  before overwrite; abort/failure recovery
+  (`SVC/service/operations/registries/configuration_mutations.rs:1630-1762`)
+  deletes new pointers, restores and read-after-write verifies previous head
+  pointers (from backup or sibling placement), reinstates presence and
+  watermarks via `record_restored_publication_pointer_presence`
+  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:1224`)
+  and `restore_registry_placement_watermark` (`:1346`), and cleans up backup
+  objects on commit or restore (`failed_keeps_serving`, `restore_reinstates`).
+- Conditional storage writes and DB fence re-verification for mutable
+  pointers (formerly `PUB-P6`, confirmed): `ConditionalWritePrecondition`,
+  `ConditionalWriteOutcome`, and `SurfaceWrite::write_conditional`
+  (`SVC/surface_write.rs:69`, `:253`) are implemented across `LocalFsWrite`
+  and native `S3Write` (`NATIVE/coreports.rs:1355`), Worker `R2Write`
+  (`WORKER/surface/r2.rs:62`, `:1620`, `WORKER/r2_adapter.rs:72`, `:156`), and
+  Worker `S3Write` (`WORKER/surface/s3.rs:661`), paired with pre- and
+  post-write `verify_registry_publication_pointer_fence`
+  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:1146`,
+  `uploads_mutations_upload_cache_object.rs:1137`, `:1233`, `:1246`, `:1283`);
+  provider arrival bounds for unknown-outcome settlement remain tracked under
+  [EFF-2](effects.md#eff-2-settlement-needs-an-established-bound-on-late-arrival).

@@ -47,35 +47,21 @@ there. Item numbers are stable; KER-6 is not in use.
   `redirect-grant/cleartext-refused`.
 - **Kind.** design change.
 
-## Capability classes
-
-### KER-13 Capability classifier remains three-class and separate from live delivery_audience
-
-- **Requires.** One classification of a surface-relative path into OCI, Nix
-  cache, Git and registry machine data, or web, independent of the order of
-  checks.
-- **Code today.** `is_registry_git_path`
-  (`crates/hub/aos-hub-model/src/delivery.rs:346`) now classifies bare
-  `images`, `tuf`, and `publication-receipts` browse paths as `Web` while
-  keeping machine subpaths (`images/...`, `tuf/...`, `publication-receipts/...`)
-  as `Git`, restoring Registry `GET /images` HTML browse. The remaining gap
-  is that `classify_capability` still models three classes (without a fourth
-  `Oci` class) and `delivery_audience` in `connect/routing.rs` remains a
-  separate classifier.
-- **Status.** confirmed.
-- **Consequence.** Registry HTML browse and `images/...` machine paths agree
-  again, while unifying the four-class classifier across `aos-hub-model` and
-  `aos-hub-service` remains open.
-- **Support.** `class_unique`, `order_free`, `machine_grammars_disjoint`,
-  `extends_route_classify`; vectors
-  `route-match/capability-cache-never-git`,
-  `oci-path/image-path-is-registry-machine-data`.
-- **Kind.** correctness.
-
 ## Conforms
 
 These decisions agree with the code. Each names how the agreement was
 established.
+
+- **Unified four-class capability classifier** (formerly `KER-13`, confirmed).
+  `DeliveryCapability` and `classify_capability`
+  (`crates/hub/aos-hub-model/src/delivery.rs:312-346`) now classify surface-relative
+  paths into four pairwise-disjoint classes (`Oci` for `v2` / `v2/...`, `NixCache`,
+  `Git` for registry machine data, and `Web`), `DeliveryAudience` and
+  `delivery_audience` (`crates/hub/aos-hub-service/src/connect/routing.rs:70-79`,
+  `:407-425`) delegate directly to `aos_hub_model::delivery::classify_capability`,
+  and `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs` replays the
+  `target-decode.json` `"class": "oci"` vector (`class_unique`, `order_free`,
+  `machine_grammars_disjoint`, `extends_route_classify`).
 
 - **Atomic visibility lockdown disabling broad routes** (formerly `KER-4`,
   confirmed). `lock_down_registry_visibility` and
