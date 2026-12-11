@@ -1,12 +1,12 @@
 {
- "shardCount": 3,
- "missingShardRejected": true,
- "l1WinMetadata": "from-l1-only",
- "l1WinEquiv": true,
- "hotcacheMetadata": "from-wal-fast",
- "fullMetadata": "from-wal-fast",
- "forgedRejected": true,
- "equiv": true,
- "bloomFalsePositiveTriggered": true,
- "bloomFalsePositiveEquiv": true
+  "bloomFalsePositiveEquiv": true,
+  "bloomFalsePositiveTriggered": true,
+  "equiv": true,
+  "forgedRejected": true,
+  "fullMetadata": "from-wal-fast",
+  "hotcacheMetadata": "from-wal-fast",
+  "l1WinEquiv": true,
+  "l1WinMetadata": "from-l1-only",
+  "missingShardRejected": true,
+  "shardCount": 1
 }

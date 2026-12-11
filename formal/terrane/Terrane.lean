@@ -359,6 +359,7 @@ def allDomainTags : List Bytes :=
   , Wal.unsignedPayloadDomain
   , Wal.variantIdDomain
   , Multimap.multimapRootDomain
+  , Multimap.multimapInnerDomain
   , Multimap.manifestDomain
   , Multimap.shardDomain
   , Multimap.hotcacheDomain
@@ -378,7 +379,7 @@ def allDomainTags : List Bytes :=
   , Refs.refOpMetaDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 35 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 36 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

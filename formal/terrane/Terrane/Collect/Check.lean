@@ -126,7 +126,7 @@ inductive Refusal where
   | metaAlreadyTombstoned
   /-- `tombstoneMeta`: catalog metadata artifact has not aged `tm.grace` before `mk.taken`. -/
   | metaTooYoung
-  /-- `deleteMeta`: catalog metadata artifact has no tombstone or its tombstone has not aged `tm.grace`. -/
+  /-- `deleteMeta` / `restoreMeta`: catalog metadata artifact has no tombstone, or (for `deleteMeta`) its tombstone has not aged `tm.grace`. -/
   | metaNotTombstoned
   /-- `compact` / `zombieCompact`: manifest attempted to reuse a tombstoned metadata artifact. -/
   | metaTombstoned

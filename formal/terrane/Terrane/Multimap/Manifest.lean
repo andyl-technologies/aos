@@ -654,11 +654,6 @@ theorem resolveLatest_rejects_foreign_store {expectedCatalogId : Bytes} {domain 
 
 /-! ## Concrete Bitset Bloom Filter & External Content-Addressed Hotcache -/
 
-/-- Composite key bytes used for Bloom hashing and zone-map range checks:
-`ns ++ [0x00] ++ key`. -/
-def compositeKey (ns key : Bytes) : Bytes :=
-  ns ++ 0x00 :: key
-
 /-- Concrete Bloom bit position for hash function index `k` over `(ns, key)`,
 mapped into `[0, numBits)`. -/
 def bloomIndex (numBits k : Nat) (ns key : Bytes) : Nat :=
@@ -775,126 +770,6 @@ theorem buildBloom_no_false_negatives {numBits : Nat} (pos : 0 < numBits) (m : M
         exact ⟨foldMono xs _ _ hSelf.1, foldMono xs _ _ hSelf.2⟩
       · exact ih _ (by rw [bloomInsert_length, hLen]) hTl
   exact foldMem m (List.replicate numBits false) (List.length_replicate) mem
-
-/-- Canonical CBOR encoding of one `Record` for content-addressed shard hashing,
-unified directly onto `Core.recordLayout.toValue` so shard wire layout and
-`multimapRoot` share one single authoritative `Record` encoding. -/
-def recordValue (r : Record) : Cbor.Value :=
-  recordLayout.toValue r
-
-/-- Concrete canonical CBOR `Format.Layout` for an external multimap shard
-(`List Record`). -/
-def shardLayout : Format.Layout (List Record) where
-  toValue rs := .array (rs.map recordLayout.toValue)
-  fromValue
-    | .array vs => Format.traverse recordLayout.fromValue vs
-    | _ => none
-
-theorem shardLayout_exact : shardLayout.Exact := by
-  intro v rs h
-  simp only [shardLayout] at h ⊢
-  split at h
-  · simp only [Format.traverse_inv recordLayout_exact h]
-  · cases h
-
-def encodeShard (rs : List Record) : Bytes := shardLayout.encode rs
-def decodeShard (bs : Bytes) : Option (List Record) := shardLayout.decode bs
-
-theorem decodeShard_eq_some_iff (bs : Bytes) (rs : List Record) :
-    decodeShard bs = some rs ↔ shardLayout.Valid rs ∧ encodeShard rs = bs :=
-  Format.Layout.decode_eq_some_iff shardLayout_exact bs rs
-
-/-- Domain separation tag for external multimap shard digests. -/
-def shardDomain : Bytes := ascii "terrane-shard-v1"
-
-theorem shardDomain_no_zero : (0 : UInt8) ∉ shardDomain := by decide
-
-/-- Exact preimage bytes hashed for an external multimap shard digest. -/
-def shardPreimage (rs : List Record) : Bytes :=
-  shardDomain ++ 0x00 :: Cbor.encode (shardLayout.toValue rs)
-
-/-- Content-addressed digest of an external multimap shard (`List Record`) under
-an arbitrary byte-string hash `h`. -/
-def shardDigestWith (h : Bytes → Bytes) (rs : List Record) : Digest :=
-  ⟨h (shardPreimage rs)⟩
-
-/-- Content-addressed BLAKE3 digest of an external multimap shard (`List Record`). -/
-def shardDigest (rs : List Record) : Digest :=
-  shardDigestWith Blake3.hash256 rs
-
-/-- **Non-Vacuous Injectivity for `shardDigestWith`:**
-Under any injective byte-string hash `h` (`Blake3.HashInjective h`), two
-`isValid` shards with equal `shardDigestWith h` are IDENTICAL — an attacker
-cannot substitute a forged shard under an authenticated `ZoneShardMeta.nodeId`! -/
-theorem shardDigestWith_injective_of_isValid {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
-    {a b : List Record} (va : isValid a = true) (vb : isValid b = true)
-    (same : shardDigestWith h a = shardDigestWith h b) : a = b := by
-  have ⟨haLen, haRecs⟩ := isValid_iff.mp va
-  have ⟨hbLen, hbRecs⟩ := isValid_iff.mp vb
-  have hPre : shardPreimage a = shardPreimage b := hinj (Digest.mk.inj same)
-  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective shardDomain_no_zero shardDomain_no_zero hPre
-  have hWf : ∀ {xs : List Record}, xs.length < Cbor.limit → (∀ r ∈ xs, recordLayout.Valid r) →
-      (shardLayout.toValue xs).wellFormed = true := by
-    intro xs hLen hRs
-    have hItems : ∀ (ys : List Record), (∀ r ∈ ys, (recordLayout.toValue r).wellFormed = true) →
-        Cbor.wellFormedItems (ys.map recordLayout.toValue) = true := by
-      intro ys
-      induction ys with
-      | nil => intro _; rfl
-      | cons hd tl ih =>
-        intro hAll
-        simp only [List.map_cons, Cbor.wellFormedItems, hAll hd List.mem_cons_self, Bool.true_and]
-        exact ih fun r hr => hAll r (List.mem_cons_of_mem _ hr)
-    simp only [shardLayout, Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true,
-      decide_eq_true_eq]
-    exact ⟨hLen, hItems xs fun r hr => (hRs r hr).1⟩
-  have hVal := Cbor.encode_injective (hWf haLen haRecs) (hWf hbLen hbRecs) hEnc
-  have hMapInj : ∀ {xs ys : List Record},
-      (∀ r ∈ xs, recordLayout.Valid r) → (∀ r ∈ ys, recordLayout.Valid r) →
-      xs.map recordLayout.toValue = ys.map recordLayout.toValue → xs = ys := by
-    intro xs
-    induction xs with
-    | nil =>
-      intro ys _ _ h; cases ys with
-      | nil => rfl
-      | cons _ _ => cases h
-    | cons x xs ih =>
-      intro ys vx vy h
-      cases ys with
-      | nil => cases h
-      | cons y ys =>
-        simp only [List.map_cons, List.cons.injEq] at h
-        have hX := (vx x List.mem_cons_self).2
-        have hY := (vy y List.mem_cons_self).2
-        rw [h.1, hY] at hX
-        have hEq : x = y := Option.some.inj hX.symm
-        subst hEq
-        exact congrArg (x :: ·) (ih
-          (fun r hr => vx r (List.mem_cons_of_mem _ hr))
-          (fun r hr => vy r (List.mem_cons_of_mem _ hr)) h.2)
-  exact hMapInj haRecs hbRecs (Cbor.Value.array.inj hVal)
-
-/-- Exact-preimage collision corollary for concrete BLAKE3 `shardDigest`. -/
-theorem shardDigest_eq_or_collides {a b : List Record}
-    (va : isValid a = true) (vb : isValid b = true)
-    (same : shardDigest a = shardDigest b) :
-    a = b ∨ Blake3.Collides Blake3.hash256 (shardPreimage a) (shardPreimage b) := by
-  by_cases hPre : shardPreimage a = shardPreimage b
-  · exact .inl (shardDigestWith_injective_of_isValid Blake3.hashInjective_id va vb
-      (congrArg Digest.mk hPre))
-  · exact .inr ⟨hPre, Digest.mk.inj same⟩
-
-/-- Compact zone-map metadata stored inside `Hotcache`: carries ONLY
-`(minKey, maxKey, nodeId)` — NO inline copy of the shard's records! -/
-structure ZoneShardMeta where
-  minKey : Bytes
-  maxKey : Bytes
-  nodeId : Digest
-  deriving DecidableEq, Repr
-
-/-- Whether `k` lies within `[z.minKey, z.maxKey]` lexicographically. -/
-def ZoneShardMeta.contains (z : ZoneShardMeta) (k : Bytes) : Bool :=
-  decide (¬ (k < z.minKey)) && decide (¬ (z.maxKey < k))
 
 /-- Compact bundled Hotcache attached to an L1 manifest: stores top-level
 separator pointers, `ZoneShardMeta` bounds/digests, and concrete Bloom bitset,
@@ -1081,23 +956,6 @@ private theorem packBits_unpackBits_exact :
               dsimp only
               simp only [hNotLe8, dite_false, hTake, hDrop, hByte, hPackMore]
 
-private def zoneShardMetaToValue (z : ZoneShardMeta) : Cbor.Value :=
-  .array [.bytes z.minKey, .bytes z.maxKey, Format.digestValue z.nodeId]
-
-private def zoneShardMetaFromValue : Cbor.Value → Option ZoneShardMeta
-  | .array [.bytes minK, .bytes maxK, nidV] =>
-    (Format.readDigest nidV).map fun nid => ⟨minK, maxK, nid⟩
-  | _ => none
-
-private theorem zoneShardMeta_exact :
-    ∀ v z, zoneShardMetaFromValue v = some z → zoneShardMetaToValue z = v := by
-  intro v z h
-  unfold zoneShardMetaFromValue at h
-  split at h
-  · obtain ⟨nid, hNid, rfl⟩ := Option.map_eq_some_iff.mp h
-    simp only [zoneShardMetaToValue, Format.digestValue_of_readDigest hNid]
-  · cases h
-
 private def topLevelToValue (p : Bytes × Digest) : Cbor.Value :=
   .array [.bytes p.1, Format.digestValue p.2]
 
@@ -1201,20 +1059,6 @@ theorem hotcacheDigest_eq_or_collides {a b : Hotcache}
       (congrArg Digest.mk hPre))
   · exact .inr ⟨hPre, Digest.mk.inj same⟩
 
-/-- Whether a `ZoneShardMeta` has non-inverted interval bounds (`minKey ≤ maxKey`)
-and a 32-byte shard digest. -/
-def ZoneShardMeta.wellFormed (z : ZoneShardMeta) : Bool :=
-  decide (¬ (z.maxKey < z.minKey)) && (z.nodeId.bytes.length == 32)
-
-/-- Whether a `Hotcache`'s `ZoneShardMeta` list has well-formed, monotonically
-ordered intervals (`minKey ≤ maxKey`, and `a.maxKey ≤ b.minKey` across adjacent
-shards). -/
-def shardsOrdered : List ZoneShardMeta → Bool
-  | [] => true
-  | [z] => z.wellFormed
-  | a :: b :: rest =>
-    a.wellFormed && decide (¬ (b.minKey < a.maxKey)) && shardsOrdered (b :: rest)
-
 /-- Computable wire-validity + zone-interval check enforced by `hotcacheLookup`
 before trusting a `Hotcache`'s Bloom filter or shard intervals:
 equivalent to `hotcacheLayout.Valid hc ∧ shardsOrdered hc.shards = true`. -/
@@ -1225,38 +1069,39 @@ theorem hotcacheWellFormed_iff (hc : Hotcache) :
     hotcacheWellFormed hc = true ↔ hotcacheLayout.Valid hc ∧ shardsOrdered hc.shards = true := by
   simp [hotcacheWellFormed, decodeHotcache_eq_some_iff]
 
-/-- Groups a sorted multimap into contiguous chunks of size `n`. -/
-def chunkListFuel (n : Nat) : Nat → List Record → List (List Record)
-  | _, [] => []
-  | 0, xs => [xs]
-  | fuel + 1, xs =>
-    if n == 0 then [xs]
-    else xs.take n :: chunkListFuel n fuel (xs.drop n)
-
-def chunkList (n : Nat) (xs : List Record) : List (List Record) :=
-  chunkListFuel n xs.length xs
-
-/-- Computes one `(ZoneShardMeta, chunk)` pair for a non-empty chunk, binding
-`nodeId := shardDigest chunk` to the shard's full content. -/
-def makeZoneShardPair (chunk : List Record) : Option (ZoneShardMeta × List Record) :=
-  match chunk with
-  | [] => none
-  | first :: rest =>
-    let ck0 := compositeKey first.rkey.ns first.rkey.key
-    let minK := rest.foldl (fun acc r =>
-      let ck := compositeKey r.rkey.ns r.rkey.key
-      if ck < acc then ck else acc) ck0
-    let maxK := rest.foldl (fun acc r =>
-      let ck := compositeKey r.rkey.ns r.rkey.key
-      if acc < ck then ck else acc) ck0
-    let nid := shardDigest chunk
-    some (⟨minK, maxK, nid⟩, chunk)
+/-- Every wire-valid `Hotcache` (`hotcacheLayout.Valid hc`) has CBOR-length-valid
+shard metadata (`shardsValid hc.shards = true`). -/
+theorem hotcacheLayout_valid_shardsValid {hc : Hotcache} (hVal : hotcacheLayout.Valid hc) :
+    shardsValid hc.shards = true := by
+  have hWf := hVal.1
+  simp only [hotcacheLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
+    decide_eq_true_eq, List.length_map] at hWf
+  have hShardsWf := hWf.2.2.2.1
+  have hAllZ : ∀ (zs : List ZoneShardMeta),
+      Cbor.wellFormedItems (zs.map zoneShardMetaToValue) = true →
+      ∀ z ∈ zs, z.minKey.length < Cbor.limit ∧ z.maxKey.length < Cbor.limit ∧
+        z.nodeId.bytes.length < Cbor.limit := by
+    intro zs
+    induction zs with
+    | nil => intro _ _ hz; cases hz
+    | cons hd tl ih =>
+      intro hItems z hz
+      simp only [List.map_cons, Cbor.wellFormedItems, zoneShardMetaToValue, Format.digestValue,
+        Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at hItems
+      rcases List.mem_cons.mp hz with rfl | hTl
+      · exact ⟨hItems.1.2.1, hItems.1.2.2.1, hItems.1.2.2.2.1⟩
+      · exact ih hItems.2 z hTl
+  exact shardsValid_iff.mpr ⟨hShardsWf.1, hAllZ hc.shards hShardsWf.2⟩
 
 /-- Builds BOTH the compact `Hotcache` metadata AND the external content-addressed
-shard list `List (Digest × List Record)` from a `Multimap` `m`. -/
-def buildHotcacheWithShards (treeRoot : Digest) (m : Multimap) (bloomBits shardSize : Nat) :
+shard list `List (Digest × List Record)` from a `Multimap` `m` using canonical
+content-defined Prolly sharding (`prollyLeafShards m`). `_shardSize` is retained
+for source compatibility; sharding always follows `multimapProfile` so
+`shardTreeRoot hc.shards = multimapRoot m` holds unconditionally! -/
+def buildHotcacheWithShards (treeRoot : Digest) (m : Multimap) (bloomBits : Nat)
+    (_shardSize : Nat := multimapProfile.limit) :
     Hotcache × List (Digest × List Record) :=
-  let pairs := (chunkList shardSize m).filterMap makeZoneShardPair
+  let pairs := prollyLeafShards m
   let metas := pairs.map Prod.fst
   let tops := metas.map fun s => (s.maxKey, s.nodeId)
   let externalShards := pairs.map fun p => (p.1.nodeId, p.2)
@@ -1285,7 +1130,9 @@ def fullTreeLookup (m : Multimap) (ns key : Bytes) : List Record :=
   lookup m ns key
 
 /-- Hotcache-accelerated lookup against external content-addressed shard storage:
-1. guards `hc.root == manifest.treeRoot`, `hotcacheDigest hc == manifest.hotcacheHash`
+1. guards `hc.root == manifest.treeRoot`, **`shardTreeRoot hc.shards == manifest.treeRoot`**
+   (directly authenticating `hc.shards` against `manifest.treeRoot` with ZERO
+   trust in the Hotcache's shard bounds or completeness!), `hotcacheDigest hc == manifest.hotcacheHash`
    (closing the forged all-false Bloom filter attack!), `hotcacheWellFormed hc`
    (enforcing `hotcacheLayout.Valid hc` AND ordered `ZoneShardMeta` intervals
    `shardsOrdered hc.shards`), `0 < hc.bloomBits`, and `hc.bloom.length == hc.bloomBits`;
@@ -1298,6 +1145,7 @@ def fullTreeLookup (m : Multimap) (ns key : Bytes) : List Record :=
 def hotcacheLookup (manifest : Manifest) (hc : Hotcache)
     (fetchShard : Digest → Option (List Record)) (ns key : Bytes) : Option (List Record) :=
   if hc.root != manifest.treeRoot ||
+     shardTreeRoot hc.shards != manifest.treeRoot ||
      hotcacheDigest hc != manifest.hotcacheHash ||
      !hotcacheWellFormed hc ||
      hc.bloomBits == 0 ||
@@ -1312,9 +1160,9 @@ def hotcacheLookup (manifest : Manifest) (hc : Hotcache)
     | some recs => if isCanonical recs then some recs else none
     | none => none
 
-/-- **Forged Hotcache Rejection:** Any untrusted `Hotcache` (e.g., an attacker's
-all-false Bloom filter matching `manifest.treeRoot`) whose `hotcacheDigest` does
-not match `manifest.hotcacheHash` ALWAYS returns `none` (NEVER `some []`)! -/
+/-- **Forged Hotcache Rejection (Bloom / Digest):** Any untrusted `Hotcache`
+whose `hotcacheDigest` does not match `manifest.hotcacheHash` ALWAYS returns
+`none` (NEVER `some []`)! -/
 theorem hotcache_forged_bloom_rejected (manifest : Manifest) (hc : Hotcache)
     (fetchShard : Digest → Option (List Record)) (ns key : Bytes)
     (forged : hotcacheDigest hc ≠ manifest.hotcacheHash) :
@@ -1322,140 +1170,43 @@ theorem hotcache_forged_bloom_rejected (manifest : Manifest) (hc : Hotcache)
   have hBne : (hotcacheDigest hc != manifest.hotcacheHash) = true := bne_iff_ne.mpr forged
   simp [hotcacheLookup, hBne]
 
-private theorem bytes_lt_asymm {a b : Bytes} (ab : a < b) : ¬ (b < a) :=
-  List.lt_asymm ab
+/-- **Forged Hotcache Shards Rejection:** Any untrusted `Hotcache` with omitted
+shards or falsified `(minKey, maxKey)` bounds (`shardTreeRoot hc.shards ≠ manifest.treeRoot`)
+is ALWAYS rejected fail-closed (`none`) by `hotcacheLookup`, even if its Bloom
+filter matches! -/
+theorem hotcache_forged_shards_rejected (manifest : Manifest) (hc : Hotcache)
+    (fetchShard : Digest → Option (List Record)) (ns key : Bytes)
+    (forged : shardTreeRoot hc.shards ≠ manifest.treeRoot) :
+    hotcacheLookup manifest hc fetchShard ns key = none := by
+  have hBne : (shardTreeRoot hc.shards != manifest.treeRoot) = true := bne_iff_ne.mpr forged
+  simp [hotcacheLookup, hBne]
 
-private theorem bytes_le_trans {a b c : Bytes} (ab : ¬ (b < a)) (bc : ¬ (c < b)) : ¬ (c < a) := by
-  intro ca
-  have tri : ∀ x y : Bytes, x < y ∨ x = y ∨ y < x := by
-    intro x
-    induction x with
-    | nil => intro y; cases y; exact .inr (.inl rfl); exact .inl (by simp)
-    | cons u us ih =>
-      intro y
-      cases y with
-      | nil => exact .inr (.inr (by simp))
-      | cons v vs =>
-        by_cases huv : u < v
-        · exact .inl (List.cons_lt_cons_iff.mpr (.inl huv))
-        · by_cases hvu : v < u
-          · exact .inr (.inr (List.cons_lt_cons_iff.mpr (.inl hvu)))
-          · have heq : u = v := by
-              have h1 : ¬ (u.toNat < v.toNat) := fun h => huv (UInt8.lt_iff_toNat_lt.mpr h)
-              have h2 : ¬ (v.toNat < u.toNat) := fun h => hvu (UInt8.lt_iff_toNat_lt.mpr h)
-              exact UInt8.toNat_inj.mp (by omega)
-            subst heq
-            rcases ih vs with h1 | rfl | h2
-            · exact .inl (List.cons_lt_cons_iff.mpr (.inr ⟨rfl, h1⟩))
-            · exact .inr (.inl rfl)
-            · exact .inr (.inr (List.cons_lt_cons_iff.mpr (.inr ⟨rfl, h2⟩)))
-  rcases tri b a with h | rfl | h
-  · exact ab h
-  · exact bc ca
-  · exact bc (List.lt_trans ca h)
+/-- **Direct Prolly `treeRoot` Authentication of `Hotcache.shards`:**
+Under any injective length-bounded hash `h`, whenever `hc.shards` is CBOR-valid
+and `shardTreeRootWith h hc.shards = multimapRootWith h l1` for an `isValid`
+multimap `l1`, `hc.shards` is STRICTLY IDENTICAL to the canonical Prolly leaf
+shard list `(prollyLeafShardsWith h l1).map Prod.fst` — ZERO omitted shards and
+ZERO forged `(minKey, maxKey)` bounds! -/
+theorem hotcache_shards_authenticated_by_treeRoot {h : Bytes → Bytes}
+    (inj : Blake3.HashInjective h) (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {hc : Hotcache} {l1 : Multimap}
+    (hHcValid : shardsValid hc.shards = true) (hL1Valid : isValid l1 = true)
+    (hRoot : shardTreeRootWith h hc.shards = multimapRootWith h l1) :
+    hc.shards = (prollyLeafShardsWith h l1).map Prod.fst :=
+  shardTreeRootWith_injective inj hBound hHcValid
+    (prollyLeafShardsWith_shardsValid hBound hL1Valid) hRoot
 
-private theorem makeZoneShardPair_covers {chunk : List Record} {z : ZoneShardMeta}
-    {out : List Record} (built : makeZoneShardPair chunk = some (z, out))
-    {r : Record} (mem : r ∈ chunk) :
-    z.contains (compositeKey r.rkey.ns r.rkey.key) = true ∧ z.nodeId = shardDigest chunk ∧ out = chunk := by
-  cases chunk with
-  | nil => cases built
-  | cons first rest =>
-    simp only [makeZoneShardPair, Option.some.injEq, Prod.mk.injEq] at built
-    obtain ⟨rfl, rfl⟩ := built
-    have foldMin : ∀ (rs : List Record) (init : Bytes),
-        (¬ (init < rs.foldl (fun acc x =>
-            let ck := compositeKey x.rkey.ns x.rkey.key; if ck < acc then ck else acc) init)) ∧
-        ∀ x ∈ rs, ¬ (compositeKey x.rkey.ns x.rkey.key <
-            rs.foldl (fun acc y =>
-              let ck := compositeKey y.rkey.ns y.rkey.key; if ck < acc then ck else acc) init) := by
-      intro rs
-      induction rs with
-      | nil => intro init; exact ⟨List.lt_irrefl _, fun _ h => by cases h⟩
-      | cons hd tl ih =>
-        intro init
-        simp only [List.foldl_cons]
-        split
-        · rename_i hlt
-          have ⟨hHd, hTl⟩ := ih (compositeKey hd.rkey.ns hd.rkey.key)
-          refine ⟨bytes_le_trans hHd (bytes_lt_asymm hlt), fun x hx => ?_⟩
-          rcases List.mem_cons.mp hx with rfl | hmem
-          · exact hHd
-          · exact hTl x hmem
-        · rename_i hNotLt
-          have ⟨hInit, hTl⟩ := ih init
-          refine ⟨hInit, fun x hx => ?_⟩
-          rcases List.mem_cons.mp hx with rfl | hmem
-          · exact bytes_le_trans hInit hNotLt
-          · exact hTl x hmem
-    have foldMax : ∀ (rs : List Record) (init : Bytes),
-        (¬ (rs.foldl (fun acc x =>
-            let ck := compositeKey x.rkey.ns x.rkey.key; if acc < ck then ck else acc) init < init)) ∧
-        ∀ x ∈ rs, ¬ (rs.foldl (fun acc y =>
-            let ck := compositeKey y.rkey.ns y.rkey.key; if acc < ck then ck else acc) init <
-            compositeKey x.rkey.ns x.rkey.key) := by
-      intro rs
-      induction rs with
-      | nil => intro init; exact ⟨List.lt_irrefl _, fun _ h => by cases h⟩
-      | cons hd tl ih =>
-        intro init
-        simp only [List.foldl_cons]
-        split
-        · rename_i hlt
-          have ⟨hHd, hTl⟩ := ih (compositeKey hd.rkey.ns hd.rkey.key)
-          refine ⟨bytes_le_trans (bytes_lt_asymm hlt) hHd, fun x hx => ?_⟩
-          rcases List.mem_cons.mp hx with rfl | hmem
-          · exact hHd
-          · exact hTl x hmem
-        · rename_i hNotLt
-          have ⟨hInit, hTl⟩ := ih init
-          refine ⟨hInit, fun x hx => ?_⟩
-          rcases List.mem_cons.mp hx with rfl | hmem
-          · exact bytes_le_trans hNotLt hInit
-          · exact hTl x hmem
-    have ⟨hMin0, hMinR⟩ := foldMin rest (compositeKey first.rkey.ns first.rkey.key)
-    have ⟨hMax0, hMaxR⟩ := foldMax rest (compositeKey first.rkey.ns first.rkey.key)
-    refine ⟨?_, rfl, rfl⟩
-    simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq]
-    rcases List.mem_cons.mp mem with rfl | hRest
-    · exact ⟨hMin0, hMax0⟩
-    · exact ⟨hMinR r hRest, hMaxR r hRest⟩
-
-private theorem chunkListFuel_flatten (n : Nat) : ∀ (fuel : Nat) (xs : List Record),
-    (chunkListFuel n fuel xs).flatten = xs
-  | _, [] => by simp [chunkListFuel]
-  | 0, x :: xs => by simp [chunkListFuel]
-  | fuel + 1, x :: xs => by
-    unfold chunkListFuel
-    split
-    · simp
-    · simp only [List.flatten_cons, chunkListFuel_flatten n fuel]
-      exact List.take_append_drop n (x :: xs)
-
-private theorem chunkList_flatten (n : Nat) (xs : List Record) :
-    (chunkList n xs).flatten = xs :=
-  chunkListFuel_flatten n xs.length xs
-
-private theorem filterMap_makeZoneShardPair_flatten (chunks : List (List Record)) :
-    ((chunks.filterMap makeZoneShardPair).map Prod.snd).flatten = chunks.flatten := by
-  induction chunks with
-  | nil => rfl
-  | cons c cs ih =>
-    cases c with
-    | nil =>
-      simp only [List.filterMap_cons, makeZoneShardPair, List.flatten_cons, List.nil_append]
-      exact ih
-    | cons r rs =>
-      simp only [List.filterMap_cons, makeZoneShardPair, List.map_cons, List.flatten_cons, ih]
-
-private theorem list_len_le_flatten {α : Type} : ∀ {xs : List α} {xss : List (List α)},
-    xs ∈ xss → xs.length ≤ xss.flatten.length
-  | _, [], h => by cases h
-  | xs, hd :: tl, h => by
-    simp only [List.flatten_cons, List.length_append]
-    rcases List.mem_cons.mp h with rfl | hTl
-    · exact Nat.le_add_right _ _
-    · exact Nat.le_trans (list_len_le_flatten hTl) (Nat.le_add_left _ _)
+/-- Concrete BLAKE3 constructive collision dichotomy for `Hotcache.shards`
+authentication against `multimapRoot l1`. -/
+theorem hotcache_shards_authenticated_by_treeRoot_or_collides
+    {hc : Hotcache} {l1 : Multimap}
+    (hHcValid : hotcacheLayout.Valid hc) (hL1Valid : isValid l1 = true)
+    (hRoot : shardTreeRoot hc.shards = multimapRoot l1) :
+    hc.shards = (prollyLeafShards l1).map Prod.fst ∨
+      ∃ a b, Blake3.Collides Blake3.hash256 a b :=
+  shardTreeRoot_eq_or_collides (hotcacheLayout_valid_shardsValid hHcValid)
+    (prollyLeafShardsWith_shardsValid (fun _ => by rw [Blake3.hash256_length]; decide) hL1Valid)
+    hRoot
 
 private theorem bytes_lt_append_of_lt_no_zero_tail {x y u v : Bytes}
     (hlt : x < y) (hNoZero : ∀ c (rest : Bytes), y = x ++ c :: rest → (0x00 : UInt8) < c) :
@@ -1512,66 +1263,6 @@ private theorem compositeKey_le_of_recordKey_lt {a b : Record}
   · rw [hNsEq, hKeyEq]
     exact List.lt_irrefl _
 
-private theorem makeZoneShardPair_endpoints {chunk : List Record} {z : ZoneShardMeta}
-    {out : List Record} (built : makeZoneShardPair chunk = some (z, out)) :
-    (∃ r ∈ chunk, compositeKey r.rkey.ns r.rkey.key = z.minKey) ∧
-      (∃ r ∈ chunk, compositeKey r.rkey.ns r.rkey.key = z.maxKey) ∧
-      z.wellFormed = true := by
-  cases chunk with
-  | nil => cases built
-  | cons first rest =>
-    simp only [makeZoneShardPair, Option.some.injEq, Prod.mk.injEq] at built
-    obtain ⟨rfl, rfl⟩ := built
-    have foldMinMem : ∀ (rs : List Record) (init : Bytes) (src : Record),
-        src ∈ first :: rest → compositeKey src.rkey.ns src.rkey.key = init →
-        (∀ x ∈ rs, x ∈ first :: rest) →
-        ∃ r ∈ first :: rest, compositeKey r.rkey.ns r.rkey.key =
-          rs.foldl (fun acc x =>
-            let ck := compositeKey x.rkey.ns x.rkey.key; if ck < acc then ck else acc) init := by
-      intro rs
-      induction rs with
-      | nil => intro _ src hSrc hEq _; exact ⟨src, hSrc, hEq⟩
-      | cons hd tl ih =>
-        intro init src hSrc hEq hSub
-        simp only [List.foldl_cons]
-        split
-        · exact ih _ hd (hSub hd List.mem_cons_self) rfl
-            (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
-        · exact ih _ src hSrc hEq (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
-    have foldMaxMem : ∀ (rs : List Record) (init : Bytes) (src : Record),
-        src ∈ first :: rest → compositeKey src.rkey.ns src.rkey.key = init →
-        (∀ x ∈ rs, x ∈ first :: rest) →
-        ∃ r ∈ first :: rest, compositeKey r.rkey.ns r.rkey.key =
-          rs.foldl (fun acc x =>
-            let ck := compositeKey x.rkey.ns x.rkey.key; if acc < ck then ck else acc) init := by
-      intro rs
-      induction rs with
-      | nil => intro _ src hSrc hEq _; exact ⟨src, hSrc, hEq⟩
-      | cons hd tl ih =>
-        intro init src hSrc hEq hSub
-        simp only [List.foldl_cons]
-        split
-        · exact ih _ hd (hSub hd List.mem_cons_self) rfl
-            (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
-        · exact ih _ src hSrc hEq (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
-    have hMin := foldMinMem rest _ first List.mem_cons_self rfl
-      (fun x hx => List.mem_cons_of_mem _ hx)
-    have hMax := foldMaxMem rest _ first List.mem_cons_self rfl
-      (fun x hx => List.mem_cons_of_mem _ hx)
-    obtain ⟨rMin, hrMin, hEqMin⟩ := hMin
-    have hBuiltSelf : makeZoneShardPair (first :: rest) =
-        some (⟨rest.foldl (fun acc r => let ck := compositeKey r.rkey.ns r.rkey.key; if ck < acc then ck else acc)
-              (compositeKey first.rkey.ns first.rkey.key),
-            rest.foldl (fun acc r => let ck := compositeKey r.rkey.ns r.rkey.key; if acc < ck then ck else acc)
-              (compositeKey first.rkey.ns first.rkey.key),
-            shardDigest (first :: rest)⟩, first :: rest) := rfl
-    have hCov := (makeZoneShardPair_covers hBuiltSelf hrMin).1
-    simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
-    refine ⟨⟨rMin, hrMin, hEqMin⟩, hMax, ?_⟩
-    simp only [ZoneShardMeta.wellFormed, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
-      shardDigest, shardDigestWith, Blake3.hash256_length]
-    exact ⟨by rw [← hEqMin]; exact hCov.2, trivial⟩
-
 private theorem pairwise_flatten_cross {α : Type} {R : α → α → Prop} {xs : List α}
     {xss : List (List α)} (h : (xs :: xss).flatten.Pairwise R) :
     (∀ x ∈ xs, ∀ ys ∈ xss, ∀ y ∈ ys, R x y) ∧ xss.flatten.Pairwise R := by
@@ -1589,13 +1280,14 @@ private theorem pairwise_flatten_cross {α : Type} {R : α → α → Prop} {xs 
 /-- `buildHotcacheWithShards` over any canonical, valid multimap always produces
 well-formed, monotonically ordered `ZoneShardMeta` intervals (`shardsOrdered = true`). -/
 theorem buildHotcacheWithShards_shardsOrdered (treeRoot : Digest) {m : Multimap}
-    (hCan : isCanonical m = true) (hValid : isValid m = true) (bloomBits shardSize : Nat) :
+    (hCan : isCanonical m = true) (hValid : isValid m = true) (bloomBits : Nat)
+    (shardSize : Nat := multimapProfile.limit) :
     shardsOrdered (buildHotcacheWithShards treeRoot m bloomBits shardSize).1.shards = true := by
   have hPairCan : m.Pairwise (fun a b => a.rkey.lt b.rkey = true) :=
     (isCanonical_iff.mp hCan).1
   have hAllNoZero : ∀ r ∈ m, (0x00 : UInt8) ∉ r.rkey.ns := by
     intro r hr
-    have hV := (isValid_iff.mp hValid).2 r hr
+    have hV := ((isValid_iff.mp hValid).2 r hr).1
     have hFrom := hV.2
     simp only [recordLayout] at hFrom
     split at hFrom
@@ -1619,13 +1311,13 @@ theorem buildHotcacheWithShards_shardsOrdered (treeRoot : Digest) {m : Multimap}
           compositeKey_le_of_recordKey_lt (hV y (List.mem_cons_of_mem _ hy)) (hHd y hy),
           ih (fun r hr => hV r (List.mem_cons_of_mem _ hr)) hTl⟩
     exact aux m hAllNoZero hPairCan
-  have hFlat : (chunkList shardSize m).flatten.Pairwise
+  have hFlat : (prollyLeafChunks m).flatten.Pairwise
       (fun a b => ¬ (compositeKey b.rkey.ns b.rkey.key < compositeKey a.rkey.ns a.rkey.key)) := by
-    rw [chunkList_flatten]; exact hPairCk
+    rw [prollyLeafChunks_flatten]; exact hPairCk
   have hOrd : ∀ (chunks : List (List Record)),
       chunks.flatten.Pairwise
         (fun a b => ¬ (compositeKey b.rkey.ns b.rkey.key < compositeKey a.rkey.ns a.rkey.key)) →
-      shardsOrdered ((chunks.filterMap makeZoneShardPair).map Prod.fst) = true := by
+      shardsOrdered ((chunks.filterMap (makeZoneShardPairWith Blake3.hash256)).map Prod.fst) = true := by
     intro chunks
     induction chunks with
     | nil => intro _; rfl
@@ -1635,7 +1327,7 @@ theorem buildHotcacheWithShards_shardsOrdered (treeRoot : Digest) {m : Multimap}
       have hIh := ih hRestP
       cases c with
       | nil =>
-        simp only [List.filterMap_cons, makeZoneShardPair]
+        simp only [List.filterMap_cons, makeZoneShardPairWith]
         exact hIh
       | cons r rs =>
         let z : ZoneShardMeta :=
@@ -1643,32 +1335,36 @@ theorem buildHotcacheWithShards_shardsOrdered (treeRoot : Digest) {m : Multimap}
               (compositeKey r.rkey.ns r.rkey.key),
            rs.foldl (fun acc x => let ck := compositeKey x.rkey.ns x.rkey.key; if acc < ck then ck else acc)
               (compositeKey r.rkey.ns r.rkey.key),
-           shardDigest (r :: rs)⟩
-        have hBuilt : makeZoneShardPair (r :: rs) = some (z, r :: rs) := rfl
+           shardDigestWith Blake3.hash256 (r :: rs)⟩
+        have hBuilt : makeZoneShardPairWith Blake3.hash256 (r :: rs) = some (z, r :: rs) := rfl
         simp only [List.filterMap_cons, hBuilt, List.map_cons]
-        obtain ⟨_, ⟨rMax, hrMax, hEqMax⟩, hZw⟩ := makeZoneShardPair_endpoints hBuilt
-        cases hRestMap : (rest.filterMap makeZoneShardPair).map Prod.fst with
+        obtain ⟨_, ⟨rMax, hrMax, hEqMax⟩, hMinLeMax, hNid, _⟩ := makeZoneShardPairWith_endpoints hBuilt
+        have hZw : z.wellFormed = true := by
+          simp only [ZoneShardMeta.wellFormed, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+            hNid, shardDigestWith, Blake3.hash256_length]
+          exact ⟨hMinLeMax, trivial⟩
+        cases hRestMap : (rest.filterMap (makeZoneShardPairWith Blake3.hash256)).map Prod.fst with
         | nil =>
           simp [shardsOrdered, hZw]
         | cons z₂ zs =>
           rw [hRestMap] at hIh
-          have hZ2Mem : z₂ ∈ (rest.filterMap makeZoneShardPair).map Prod.fst := by
+          have hZ2Mem : z₂ ∈ (rest.filterMap (makeZoneShardPairWith Blake3.hash256)).map Prod.fst := by
             rw [hRestMap]; exact List.mem_cons_self
           obtain ⟨⟨z₂', c₂⟩, hPairMem, hZ2Eq⟩ := List.mem_map.mp hZ2Mem
           dsimp only at hZ2Eq
           subst hZ2Eq
           obtain ⟨c₂Raw, hc₂In, hc₂Built⟩ := List.mem_filterMap.mp hPairMem
-          obtain ⟨⟨rMin, hrMin, hEqMin⟩, _, _⟩ := makeZoneShardPair_endpoints hc₂Built
+          obtain ⟨⟨rMin, hrMin, hEqMin⟩, _, _, _, _⟩ := makeZoneShardPairWith_endpoints hc₂Built
           have hLe := hCross rMax hrMax c₂Raw hc₂In rMin hrMin
           rw [hEqMax, hEqMin] at hLe
           simp [shardsOrdered, hZw, hLe, hIh]
-  exact hOrd (chunkList shardSize m) hFlat
+  exact hOrd (prollyLeafChunks m) hFlat
 
 /-- Snapshot-authority authenticity contract binding an L1 `Manifest` to its
 canonical multimap `l1`, `Hotcache` `hc`, and external shards `externalShards`. -/
 def ManifestHotcacheAuthentic (manifest : Manifest) (l1 : Multimap)
     (hc : Hotcache) (externalShards : List (Digest × List Record))
-    (bloomBits shardSize : Nat) : Prop :=
+    (bloomBits : Nat) (shardSize : Nat := multimapProfile.limit) : Prop :=
   manifest.wellFormed = true ∧
     isCanonical l1 = true ∧
     isValid l1 = true ∧
@@ -1701,17 +1397,139 @@ theorem hotcacheLookup_no_forged_hotcache {manifest : Manifest} {l1 : Multimap} 
       ((hotcacheWellFormed_iff hc').mp hNotBad.1.1.2).1
     exact hotcacheDigest_eq_or_collides hWf' auth.2.2.2.2.2.2.1 hDigEq
 
+/-- **Zero-Trust Hotcache Lookup Soundness (`hotcacheLookup_sound_untrusted`):**
+Even for a **COMPLETELY UNTRUSTED / ADVERSARIAL** `(hc, fetchShard)` — with ZERO
+`buildHotcacheWithShards` assumption and ZERO trust in `hc`'s Bloom filter or
+shard store! — whenever `hotcacheLookup manifest hc fetchShard ns key = some recs`
+with `recs ≠ []` (a non-empty lookup hit) and the home L1 multimap satisfies
+`multimapRoot l1 = manifest.treeRoot`, `isCanonical l1 = true`, and
+`isValid l1 = true`, `recs` MUST equal `fullTreeLookup l1 ns key` (or produce an
+explicit `Blake3.Collides Blake3.hash256` witness)! -/
+theorem hotcacheLookup_sound_untrusted {manifest : Manifest} {l1 : Multimap}
+    (hRoot : multimapRoot l1 = manifest.treeRoot)
+    (hVal : isValid l1 = true)
+    {hc : Hotcache} {fetchShard : Digest → Option (List Record)}
+    {ns key : Bytes} {recs : List Record}
+    (hHit : hotcacheLookup manifest hc fetchShard ns key = some recs)
+    (hNonEmpty : recs ≠ []) :
+    recs = fullTreeLookup l1 ns key ∨ ∃ a b, Blake3.Collides Blake3.hash256 a b := by
+  unfold hotcacheLookup at hHit
+  split at hHit
+  · cases hHit
+  · rename_i hGuardOk
+    simp only [Bool.or_eq_true, bne_iff_ne, Bool.not_eq_true', not_or,
+      Decidable.not_not, Bool.not_eq_false] at hGuardOk
+    have hTreeEq : shardTreeRoot hc.shards = multimapRoot l1 :=
+      hGuardOk.1.1.1.1.2.trans hRoot.symm
+    have hHcLayoutVal : hotcacheLayout.Valid hc :=
+      ((hotcacheWellFormed_iff hc).mp hGuardOk.1.1.2).1
+    split at hHit
+    · cases hHit
+      exact absurd rfl hNonEmpty
+    · rcases hotcache_shards_authenticated_by_treeRoot_or_collides hHcLayoutVal hVal hTreeEq with
+        hShardsEq | hCol
+      · dsimp only at hHit
+        let ck := compositeKey ns key
+        let p : Record → Bool := fun r => r.rkey.ns == ns && r.rkey.key == key
+        cases hFetch : fetchMatchingShards fetchShard p (hc.shards.filter fun z => z.contains ck) with
+        | none => rw [hFetch] at hHit; cases hHit
+        | some fetched =>
+          rw [hFetch] at hHit
+          dsimp only at hHit
+          split at hHit
+          · cases hHit
+            rw [hShardsEq] at hFetch
+            have hWalk : ∀ (pairs : List (ZoneShardMeta × List Record)) (out : List Record),
+                (∀ pair ∈ pairs,
+                  isValid pair.2 = true ∧
+                  shardDigest pair.2 = pair.1.nodeId ∧
+                  ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true) →
+                fetchMatchingShards fetchShard p ((pairs.map Prod.fst).filter fun z => z.contains ck) =
+                  some out →
+                out = (pairs.map Prod.snd).flatten.filter p ∨
+                  ∃ a b, Blake3.Collides Blake3.hash256 a b := by
+              intro pairs
+              induction pairs with
+              | nil =>
+                intro out _ hF
+                simp only [List.map_nil, List.filter_nil, fetchMatchingShards,
+                  Option.some.injEq] at hF
+                exact .inl (by simp [← hF])
+              | cons pair rest ih =>
+                intro out hAll hF
+                have ⟨hValP, hDigP, hCovP⟩ := hAll pair List.mem_cons_self
+                simp only [List.map_cons, List.filter_cons, List.flatten_cons, List.filter_append] at hF ⊢
+                by_cases hC : pair.1.contains ck = true
+                · simp only [hC, ite_true, fetchMatchingShards] at hF
+                  cases hF1 : fetchShard pair.1.nodeId with
+                  | none => rw [hF1] at hF; cases hF
+                  | some rs =>
+                    cases hF2 : fetchMatchingShards fetchShard p
+                        ((rest.map Prod.fst).filter fun z => z.contains ck) with
+                    | none => rw [hF1, hF2] at hF; cases hF
+                    | some more =>
+                      rw [hF1, hF2] at hF
+                      dsimp only at hF
+                      split at hF
+                      · rename_i hOkRs
+                        cases hF
+                        simp only [Bool.and_eq_true, beq_iff_eq] at hOkRs
+                        have hSameDig : shardDigest rs = shardDigest pair.2 :=
+                          hOkRs.2.trans hDigP.symm
+                        rcases shardDigest_eq_or_collides hOkRs.1 hValP hSameDig with hRsEq | hCol
+                        · rcases ih more (fun q hq => hAll q (List.mem_cons_of_mem _ hq)) hF2 with
+                            hMoreEq | hCol2
+                          · exact .inl (by rw [hRsEq, hMoreEq])
+                          · exact .inr hCol2
+                        · exact .inr ⟨_, _, hCol⟩
+                      · cases hF
+                · simp only [hC] at hF
+                  have hEmpty : pair.2.filter p = [] := by
+                    apply List.filter_eq_nil_iff.mpr
+                    intro r hr
+                    cases hp : p r with
+                    | false => exact Bool.false_ne_true
+                    | true =>
+                      simp only [p, Bool.and_eq_true, beq_iff_eq] at hp
+                      have hCovR := hCovP r hr
+                      rw [hp.1, hp.2] at hCovR
+                      exact absurd hCovR hC
+                  rcases ih out (fun q hq => hAll q (List.mem_cons_of_mem _ hq)) hF with
+                    hMoreEq | hCol2
+                  · exact .inl (by rw [hEmpty, List.nil_append, hMoreEq])
+                  · exact .inr hCol2
+            have hPairsOk : ∀ pair ∈ prollyLeafShards l1,
+                isValid pair.2 = true ∧
+                shardDigest pair.2 = pair.1.nodeId ∧
+                ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true := by
+              intro pair hPair
+              obtain ⟨chunk, _, hMake⟩ := List.mem_filterMap.mp hPair
+              cases chunk with
+              | nil => cases hMake
+              | cons hd tl =>
+                have hBase := makeZoneShardPairWith_covers hMake List.mem_cons_self
+                refine ⟨prollyLeafShardsWith_chunk_isValid hVal hPair, ?_, fun r hr => ?_⟩
+                · rw [hBase.2.2]; exact hBase.2.1.symm
+                · rw [hBase.2.2] at hr
+                  exact (makeZoneShardPairWith_covers hMake hr).1
+            rcases hWalk (prollyLeafShards l1) recs hPairsOk hFetch with hEq | hCol2
+            · rw [prollyLeafShards, prollyLeafShards_flatten] at hEq
+              exact .inl hEq
+            · exact .inr hCol2
+          · cases hHit
+      · exact .inr hCol
+
 /-- **Non-Tautological External Content-Addressed Hotcache Equivalence:**
-For ANY canonical, valid multimap `m`, ANY `bloomBits > 0`, ANY `shardSize`,
-ANY wire-valid built Hotcache (`hotcacheLayout.Valid hc`) committed in
+For ANY canonical, valid multimap `m` with `multimapRoot m = manifest.treeRoot`,
+ANY `bloomBits > 0`, ANY wire-valid built Hotcache committed in
 `manifest.hotcacheHash`, ANY faithful external `fetchShard` serving every
-`(nid, chunk)` produced by `buildHotcacheWithShards` (verified via `isValid` +
-`shardDigest`), and ANY `(ns, key)`:
+`(nid, chunk)` produced by `buildHotcacheWithShards`, and ANY `(ns, key)`:
 `hotcacheLookup manifest hc fetchShard ns key = some (fullTreeLookup m ns key)`! -/
 theorem hotcache_lookup_equiv (manifest : Manifest) (m : Multimap)
     (hCan : isCanonical m = true)
     (hValid : isValid m = true)
-    {bloomBits : Nat} (pos : 0 < bloomBits) (shardSize : Nat)
+    (hRoot : multimapRoot m = manifest.treeRoot)
+    {bloomBits : Nat} (pos : 0 < bloomBits) (shardSize : Nat := multimapProfile.limit)
     (hHcValid : hotcacheLayout.Valid (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1)
     (hHcHash : hotcacheDigest (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1 =
       manifest.hotcacheHash)
@@ -1722,14 +1540,15 @@ theorem hotcache_lookup_equiv (manifest : Manifest) (m : Multimap)
     hotcacheLookup manifest (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1
         fetchShard ns key =
       some (fullTreeLookup m ns key) := by
-  have ⟨hMLen, hMRecs⟩ := isValid_iff.mp hValid
   have hLenB : (buildBloom bloomBits m).length = bloomBits := buildBloom_length bloomBits m
   have hNe0 : (bloomBits == 0) = false := beq_false_of_ne (by omega)
   have hHcWf : hotcacheWellFormed (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1 = true :=
     (hotcacheWellFormed_iff _).mpr ⟨hHcValid,
       buildHotcacheWithShards_shardsOrdered manifest.treeRoot hCan hValid bloomBits shardSize⟩
+  have hShardRoot : shardTreeRoot (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1.shards =
+      manifest.treeRoot := hRoot
   unfold hotcacheLookup
-  rw [hHcHash, hHcWf]
+  rw [hHcHash, hHcWf, hShardRoot]
   unfold buildHotcacheWithShards
   simp only [bne_self_eq_false, hNe0, hLenB, Bool.not_true, Bool.or_self,
     Bool.false_eq_true, ite_false]
@@ -1781,35 +1600,24 @@ theorem hotcache_lookup_equiv (manifest : Manifest) (m : Multimap)
               exact absurd hCovR hC
           simp only [hC, hEmpty, List.nil_append]
           exact hRest
-    have hPairsOk : ∀ pair ∈ (chunkList shardSize m).filterMap makeZoneShardPair,
+    have hPairsOk : ∀ pair ∈ prollyLeafShards m,
         fetchShard pair.1.nodeId = some pair.2 ∧
         isValid pair.2 = true ∧
         shardDigest pair.2 = pair.1.nodeId ∧
         ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true := by
       intro pair hPair
-      obtain ⟨chunk, hChunkMem, hMake⟩ := List.mem_filterMap.mp hPair
+      obtain ⟨chunk, _, hMake⟩ := List.mem_filterMap.mp hPair
       have hF : fetchShard pair.1.nodeId = some pair.2 :=
         hStore (pair.1.nodeId, pair.2) (List.mem_map.mpr ⟨pair, hPair, rfl⟩)
       cases chunk with
       | nil => cases hMake
       | cons hd tl =>
-        have hBase := makeZoneShardPair_covers hMake List.mem_cons_self
-        have hPairVal : isValid pair.2 = true := by
-          rw [hBase.2.2]
-          refine isValid_iff.mpr ⟨?_, fun r hr => ?_⟩
-          · have hLenLe : (hd :: tl).length ≤ (chunkList shardSize m).flatten.length :=
-              list_len_le_flatten hChunkMem
-            rw [chunkList_flatten] at hLenLe
-            omega
-          · have hInFlat : r ∈ (chunkList shardSize m).flatten :=
-              List.mem_flatten.mpr ⟨hd :: tl, hChunkMem, hr⟩
-            rw [chunkList_flatten] at hInFlat
-            exact hMRecs r hInFlat
-        refine ⟨hF, hPairVal, ?_, fun r hr => ?_⟩
+        have hBase := makeZoneShardPairWith_covers hMake List.mem_cons_self
+        refine ⟨hF, prollyLeafShardsWith_chunk_isValid hValid hPair, ?_, fun r hr => ?_⟩
         · rw [hBase.2.2]; exact hBase.2.1.symm
         · rw [hBase.2.2] at hr
-          exact (makeZoneShardPair_covers hMake hr).1
-    rw [aux _ hPairsOk, filterMap_makeZoneShardPair_flatten, chunkList_flatten]
+          exact (makeZoneShardPairWith_covers hMake hr).1
+    rw [aux _ hPairsOk, prollyLeafShards, prollyLeafShards_flatten]
     have hCanLookup : isCanonical (m.filter p) = true :=
       isCanonical_iff.mpr (lookup_canonical (isCanonical_iff.mp hCan) ns key)
     simp [hCanLookup, fullTreeLookup, lookup, p]
@@ -1824,16 +1632,20 @@ def ZoneShardMeta.overlapsPrefix (z : ZoneShardMeta) (ns keyPrefix : Bytes) : Bo
   !decide (z.maxKey < pref) && (decide (z.minKey < pref) || Store.bytesPrefix pref z.minKey)
 
 /-- External content-addressed Hotcache prefix scan: verifies
-`hc.root == manifest.treeRoot`, `hotcacheDigest hc == manifest.hotcacheHash`,
-and `hotcacheWellFormed hc`, fetches ONLY zone shards satisfying
-`ZoneShardMeta.overlapsPrefix ns keyPrefix` (verifying `isValid` and
-`shardDigest` on each fetched shard), and filters to matching `(ns, keyPrefix)`
-records in canonical order! -/
+`hc.root == manifest.treeRoot`, `shardTreeRoot hc.shards == manifest.treeRoot`,
+`hotcacheDigest hc == manifest.hotcacheHash`, and `hotcacheWellFormed hc`,
+fetches ONLY zone shards satisfying `ZoneShardMeta.overlapsPrefix ns keyPrefix`
+(verifying `isValid` and `shardDigest` on each fetched shard), and filters to
+matching `(ns, keyPrefix)` records in canonical order! -/
 def hotcachePrefixScan (manifest : Manifest) (hc : Hotcache)
     (fetchShard : Digest → Option (List Record)) (ns keyPrefix : Bytes) :
     Option (List Record) :=
-  if hc.root != manifest.treeRoot || hotcacheDigest hc != manifest.hotcacheHash ||
-     !hotcacheWellFormed hc || hc.bloomBits == 0 || hc.bloom.length != hc.bloomBits then none
+  if hc.root != manifest.treeRoot ||
+     shardTreeRoot hc.shards != manifest.treeRoot ||
+     hotcacheDigest hc != manifest.hotcacheHash ||
+     !hotcacheWellFormed hc ||
+     hc.bloomBits == 0 ||
+     hc.bloom.length != hc.bloomBits then none
   else
     let matching := hc.shards.filter fun z => z.overlapsPrefix ns keyPrefix
     match fetchMatchingShards fetchShard
@@ -1841,16 +1653,27 @@ def hotcachePrefixScan (manifest : Manifest) (hc : Hotcache)
     | none => none
     | some recs => if isCanonical recs then some recs else none
 
+/-- **Forged Hotcache Shards Rejection on Prefix Scan:** Any `Hotcache` whose
+`shardTreeRoot hc.shards ≠ manifest.treeRoot` is rejected fail-closed (`none`)
+by `hotcachePrefixScan`. -/
+theorem hotcachePrefixScan_forged_shards_rejected (manifest : Manifest) (hc : Hotcache)
+    (fetchShard : Digest → Option (List Record)) (ns keyPrefix : Bytes)
+    (forged : shardTreeRoot hc.shards ≠ manifest.treeRoot) :
+    hotcachePrefixScan manifest hc fetchShard ns keyPrefix = none := by
+  have hBne : (shardTreeRoot hc.shards != manifest.treeRoot) = true := bne_iff_ne.mpr forged
+  simp [hotcachePrefixScan, hBne]
+
 /-- **External Hotcache Prefix-Scan Equivalence (`hotcachePrefixScan_exact`):**
-For ANY canonical, valid multimap `m`, ANY `bloomBits > 0`, ANY `shardSize`,
-ANY wire-valid built Hotcache committed in `manifest.hotcacheHash`, ANY faithful
-external `fetchShard` serving every `(nid, chunk)` produced by
-`buildHotcacheWithShards`, and ANY `(ns, keyPrefix)`:
+For ANY canonical, valid multimap `m` with `multimapRoot m = manifest.treeRoot`,
+ANY `bloomBits > 0`, ANY wire-valid built Hotcache committed in
+`manifest.hotcacheHash`, ANY faithful external `fetchShard` serving every
+`(nid, chunk)` produced by `buildHotcacheWithShards`, and ANY `(ns, keyPrefix)`:
 `hotcachePrefixScan manifest hc fetchShard ns keyPrefix = some (prefixScan m ns keyPrefix)`! -/
 theorem hotcachePrefixScan_exact (manifest : Manifest) (m : Multimap)
     (hCan : isCanonical m = true)
     (hValid : isValid m = true)
-    {bloomBits : Nat} (pos : 0 < bloomBits) (shardSize : Nat)
+    (hRoot : multimapRoot m = manifest.treeRoot)
+    {bloomBits : Nat} (pos : 0 < bloomBits) (shardSize : Nat := multimapProfile.limit)
     (hHcValid : hotcacheLayout.Valid (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1)
     (hHcHash : hotcacheDigest (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1 =
       manifest.hotcacheHash)
@@ -1861,14 +1684,15 @@ theorem hotcachePrefixScan_exact (manifest : Manifest) (m : Multimap)
     hotcachePrefixScan manifest (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1
         fetchShard ns keyPrefix =
       some (prefixScan m ns keyPrefix) := by
-  have ⟨hMLen, hMRecs⟩ := isValid_iff.mp hValid
   have hLenB : (buildBloom bloomBits m).length = bloomBits := buildBloom_length bloomBits m
   have hNe0 : (bloomBits == 0) = false := beq_false_of_ne (by omega)
   have hHcWf : hotcacheWellFormed (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1 = true :=
     (hotcacheWellFormed_iff _).mpr ⟨hHcValid,
       buildHotcacheWithShards_shardsOrdered manifest.treeRoot hCan hValid bloomBits shardSize⟩
+  have hShardRoot : shardTreeRoot (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1.shards =
+      manifest.treeRoot := hRoot
   unfold hotcachePrefixScan
-  rw [hHcHash, hHcWf]
+  rw [hHcHash, hHcWf, hShardRoot]
   unfold buildHotcacheWithShards
   simp only [bne_self_eq_false, hNe0, hLenB, Bool.not_true, Bool.or_self,
     Bool.false_eq_true, ite_false]
@@ -1884,8 +1708,6 @@ theorem hotcachePrefixScan_exact (manifest : Manifest) (m : Multimap)
       simp [compositeKey, hNsEq, hKeyEq, List.append_assoc]
     simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
     obtain ⟨hMinLe, hMaxGe⟩ := hCov
-    have hPrefLeCk : ¬ (compositeKey r.rkey.ns r.rkey.key < compositeKey ns keyPrefix) := by
-      rw [hCkEq]; exact not_append_lt_prefix _ _
     have hMaxNotLt : ¬ (z.maxKey < compositeKey ns keyPrefix) := by
       intro hLt
       by_cases hEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix
@@ -1941,35 +1763,24 @@ theorem hotcachePrefixScan_exact (manifest : Manifest) (m : Multimap)
           | true => exact absurd (hCoversOverlaps pair.1 r hp (hCov r hr)) hC
         simp only [hC, hEmpty, List.nil_append]
         exact hRest
-  have hPairsOk : ∀ pair ∈ (chunkList shardSize m).filterMap makeZoneShardPair,
+  have hPairsOk : ∀ pair ∈ prollyLeafShards m,
       fetchShard pair.1.nodeId = some pair.2 ∧
       isValid pair.2 = true ∧
       shardDigest pair.2 = pair.1.nodeId ∧
       ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true := by
     intro pair hPair
-    obtain ⟨chunk, hChunkMem, hMake⟩ := List.mem_filterMap.mp hPair
+    obtain ⟨chunk, _, hMake⟩ := List.mem_filterMap.mp hPair
     have hF : fetchShard pair.1.nodeId = some pair.2 :=
       hStore (pair.1.nodeId, pair.2) (List.mem_map.mpr ⟨pair, hPair, rfl⟩)
     cases chunk with
     | nil => cases hMake
     | cons hd tl =>
-      have hBase := makeZoneShardPair_covers hMake List.mem_cons_self
-      have hPairVal : isValid pair.2 = true := by
-        rw [hBase.2.2]
-        refine isValid_iff.mpr ⟨?_, fun r hr => ?_⟩
-        · have hLenLe : (hd :: tl).length ≤ (chunkList shardSize m).flatten.length :=
-            list_len_le_flatten hChunkMem
-          rw [chunkList_flatten] at hLenLe
-          omega
-        · have hInFlat : r ∈ (chunkList shardSize m).flatten :=
-            List.mem_flatten.mpr ⟨hd :: tl, hChunkMem, hr⟩
-          rw [chunkList_flatten] at hInFlat
-          exact hMRecs r hInFlat
-      refine ⟨hF, hPairVal, ?_, fun r hr => ?_⟩
+      have hBase := makeZoneShardPairWith_covers hMake List.mem_cons_self
+      refine ⟨hF, prollyLeafShardsWith_chunk_isValid hValid hPair, ?_, fun r hr => ?_⟩
       · rw [hBase.2.2]; exact hBase.2.1.symm
       · rw [hBase.2.2] at hr
-        exact (makeZoneShardPair_covers hMake hr).1
-  rw [aux _ hPairsOk, filterMap_makeZoneShardPair_flatten, chunkList_flatten]
+        exact (makeZoneShardPairWith_covers hMake hr).1
+  rw [aux _ hPairsOk, prollyLeafShards, prollyLeafShards_flatten]
   have hCanScan : isCanonical (m.filter p) = true :=
     isCanonical_iff.mpr (prefixScan_canonical (isCanonical_iff.mp hCan) ns keyPrefix)
   simp [hCanScan, prefixScan, p]

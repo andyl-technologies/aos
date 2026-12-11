@@ -1,11 +1,20 @@
-{"staleTimestampRejected": true,
- "shardCount": 4,
- "overlappingShardCount": 2,
- "noRecalledReturned": true,
- "hotcacheParity": true,
- "fullScanCount": 4,
- "forgedSnapshotRejected": true,
- "authorizedRows":
- [{"metadata": "alpha-hydra", "key": "heads/alpha"},
-  {"metadata": "gamma-dev", "key": "heads/gamma"}],
- "agreesWithAuthorizedSelect": true}
+{
+  "agreesWithAuthorizedSelect": true,
+  "authorizedRows": [
+    {
+      "key": "heads/alpha",
+      "metadata": "alpha-hydra"
+    },
+    {
+      "key": "heads/gamma",
+      "metadata": "gamma-dev"
+    }
+  ],
+  "forgedSnapshotRejected": true,
+  "fullScanCount": 4,
+  "hotcacheParity": true,
+  "noRecalledReturned": true,
+  "overlappingShardCount": 1,
+  "shardCount": 1,
+  "staleTimestampRejected": true
+}

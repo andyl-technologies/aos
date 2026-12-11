@@ -1,0 +1,29 @@
+{
+  "queries": [
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 2,
+      "hotcacheCount": null,
+      "key": "pkg-a",
+      "ns": "nix"
+    },
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "pkg-c",
+      "ns": "nix"
+    },
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "act-1",
+      "ns": "reapi"
+    }
+  ],
+  "shardCount": 1
+}

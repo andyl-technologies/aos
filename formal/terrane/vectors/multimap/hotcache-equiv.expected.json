@@ -41,5 +41,5 @@
       "ns": "reapi"
     }
   ],
-  "shardCount": 3
+  "shardCount": 1
 }

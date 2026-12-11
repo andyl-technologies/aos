@@ -1759,7 +1759,7 @@ theorem hotcacheAuthorizedSelectActionResultTransitive_equiv
   have hLookup : Multimap.hotcacheLookup manifest hc fetchShard reapiAcNamespace (actionKey action) =
       some (Multimap.lookup l1 reapiAcNamespace (actionKey action)) := by
     rw [hHcEq]
-    exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hPos shardSize
+    exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hRoot hPos shardSize
       (hHcEq ▸ hHcValid) (hHcEq ▸ hHcHash) (hShEq ▸ hStore) reapiAcNamespace (actionKey action)
   have hRootBne : (Multimap.multimapRoot l1 != manifest.treeRoot) = false := by simp [hRoot]
   have hHcBne : (Multimap.hotcacheDigest hc != manifest.hotcacheHash) = false := by simp [hHcHash]

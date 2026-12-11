@@ -1650,7 +1650,7 @@ theorem hotcacheAuthorizedSelect_equiv (hash : Hash) (env : RouterEnv)
   have hLookup : Multimap.hotcacheLookup manifest hc fetchShard ns key =
       some (Multimap.lookup l1 ns key) := by
     rw [hHcEq]
-    exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hPos shardSize
+    exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hRoot hPos shardSize
       (hHcEq ▸ hHcValid) (hHcEq ▸ hHcHash) (hShEq ▸ hStore) ns key
   have hRootBne : (Multimap.multimapRoot l1 != manifest.treeRoot) = false := by
     simp [hRoot]
@@ -1683,6 +1683,106 @@ theorem hotcacheAuthorizedSelect_equiv (hash : Hash) (env : RouterEnv)
                 · rw [filter_map_variantOfRecord, filter_map_variantOfRecord,
                     ← Multimap.lookup_overlayAttributed_eq hash env.authScheme hCanL1 l0Entries ns key,
                     lookup_idempotent]
+
+/-- **Zero-Trust Hotcache Selection Soundness (`hotcacheAuthorizedSelect_hit_matches_authorizedSelect_untrusted`):**
+With `pulledByWriter = []` (pure L1 serving, as on the stateless edge) and
+ONLY the home gateway's own L1 integrity (`Multimap.multimapRoot l1 = manifest.treeRoot`,
+`Multimap.isCanonical l1 = true`, `Multimap.isValid l1 = true`), even a
+**completely untrusted / adversarial** `(hc, fetchShard)` CANNOT make
+`hotcacheAuthorizedSelect` return a `some v` hit that disagrees with
+`authorizedSelect` over `l1` (unless it produces a concrete BLAKE3 collision)! -/
+theorem hotcacheAuthorizedSelect_hit_matches_authorizedSelect_untrusted
+    (hash : Hash) (env : RouterEnv)
+    (token : Authz.Token) (possession : Authz.Signature)
+    (manifest : Multimap.Manifest) (l1 : Multimap.Multimap)
+    (hc : Multimap.Hotcache) (fetchShard : Digest → Option (List Multimap.Record))
+    (budget : Wal.Budget)
+    (snap : Snapshot) (ts : Option Timestamp)
+    (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
+    (endorsements : List Endorsement) (closureOf : Multimap.Record → Option Digest)
+    (sel : Selector) (ns key : Bytes) (reloadedAfterGap : Bool := false)
+    {v : Variant}
+    (hRoot : Multimap.multimapRoot l1 = manifest.treeRoot)
+    (hCan : Multimap.isCanonical l1 = true)
+    (hVal : Multimap.isValid l1 = true)
+    (hHit : hotcacheAuthorizedSelect hash env token possession manifest hc fetchShard budget
+      [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
+    authorizedSelect hash env token possession manifest l1 budget
+      [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v ∨
+      ∃ a b, Blake3.Collides Blake3.hash256 a b := by
+  have hRootBne : (Multimap.multimapRoot l1 != manifest.treeRoot) = false := by simp [hRoot]
+  have hCanL1 : Multimap.Canonical l1 := Multimap.isCanonical_iff.mp hCan
+  unfold hotcacheAuthorizedSelect at hHit
+  unfold authorizedSelect
+  simp only [hRootBne, hCan, hVal, Bool.not_true, Bool.or_false]
+  split at hHit
+  · cases hHit
+  · rename_i h1
+    split at hHit
+    · cases hHit
+    · rename_i h2
+      split at hHit
+      · cases hHit
+      · rename_i h3
+        split at hHit
+        · cases hHit
+        · rename_i h4
+          split at hHit
+          · cases hHit
+          · rename_i h5
+            have h5Auth : ¬ ((!manifest.wellFormed || manifest.catalogId != env.catalogId ||
+                manifest.domain != env.domain || snap.catalogId != env.catalogId ||
+                snap.domain != env.domain || snap.manifestSeq != manifest.seq ||
+                snap.catalogRoot != manifest.treeRoot || snap.recallRoot != manifest.recallRoot ||
+                snap.manifestHash != Multimap.manifestHash manifest) = true) := by
+              intro hBad
+              exact h5 (by simp [hBad])
+            cases hLook : Multimap.hotcacheLookup manifest hc fetchShard ns key with
+            | none => rw [hLook] at hHit; cases hHit
+            | some l1Slice =>
+              rw [hLook] at hHit
+              cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+                  budget env.catalogId env.domain manifest [] reloadedAfterGap with
+              | none => rw [hWal] at hHit; cases hHit
+              | some l0Entries =>
+                rw [hWal] at hHit
+                have hL0Nil : l0Entries = [] := by
+                  simp only [collectValidatedWalEntries, collectValidatedWalEntriesGo,
+                    writersDistinct, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+                    Option.some.injEq] at hWal
+                  exact hWal.symm
+                subst hL0Nil
+                have hNonEmpty : l1Slice ≠ [] := by
+                  intro hEmpty
+                  subst hEmpty
+                  simp only [Multimap.normalize, Multimap.merge, select] at hHit
+                  split at hHit
+                  · cases hHit
+                  · split at hHit
+                    · cases hHit
+                    · simp only [List.map_nil, List.filter_nil] at hHit
+                      obtain ⟨tier, _, hEv⟩ := selectTiered_some hHit
+                      simp [pickBestVariant, classifyEmptyTier] at hEv
+                rcases Multimap.hotcacheLookup_sound_untrusted hRoot hVal hLook hNonEmpty with
+                  hSliceEq | hCol
+                · left
+                  rw [hSliceEq] at hHit
+                  dsimp only at hHit ⊢
+                  simp only [h1, h2, h3, h4, h5Auth, Bool.false_eq_true, ↓reduceIte]
+                  unfold select at hHit ⊢
+                  split at hHit
+                  · cases hHit
+                  · rename_i hP; simp only [hP, Bool.false_eq_true, ↓reduceIte]
+                    split at hHit
+                    · cases hHit
+                    · rename_i hF; simp only [hF, Bool.false_eq_true, ↓reduceIte]
+                      rw [filter_map_variantOfRecord]
+                      rw [filter_map_variantOfRecord] at hHit
+                      rw [Multimap.fullTreeLookup,
+                        ← Multimap.lookup_overlayAttributed_eq hash env.authScheme hCanL1 [] ns key,
+                        lookup_idempotent] at hHit
+                      exact hHit
+                · exact .inr hCol
 
 /-! ## Authorized Prefix-Scan Routing (`selectPrefix` & `authorizedPrefixScan`) -/
 

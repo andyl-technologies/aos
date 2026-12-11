@@ -265,31 +265,28 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
       served_no_effect config token.readable token proof (route := .packGet domain pack) rfl,
       answer, masked, known, ↓reduceIte]
 
-/-- **Edge Hotcache Equivalence with Home Gateway (`hotcache_matches_home`):**
-Whenever `Edge.handle` answers `200 OK` on `catalogGet domain ns key` (either
-directly against authenticated `cat.l1` when `cat.hotcache = none`, OR against a
-faithfully built `Multimap.Hotcache` committed in `manifest.hotcacheHash` when
-`cat.hotcache = some (hc, shards)`), its response is PROVABLY IDENTICAL to
-`(Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response`! -/
+/-- **Zero-Trust Edge Hotcache Equivalence with Home Gateway (`hotcache_matches_home`):**
+Because `Multimap.hotcacheLookup` directly authenticates `hc.shards` against
+`manifest.treeRoot` via the canonical Prolly Merkle tree (`Multimap.shardTreeRoot`),
+NO `hFaithfulHc` trust assumption on the edge's `(hc, shards)` is needed!
+Assuming ONLY the home gateway's own L1 integrity (`multimapRoot l1 = manifest.treeRoot`,
+`isCanonical l1`, `isValid l1`), whenever `Edge.handle` answers `200 OK` on
+`catalogGet domain ns key` — even with a **completely untrusted / adversarial**
+`(hc, shards)` — its response is PROVABLY IDENTICAL to
+`(Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response`
+(or produces a concrete `Blake3.Collides Blake3.hash256` witness)! -/
 theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Bytes}
     {row : CatalogRow}
     (parsed : parse request.method request.path request.query = some (.catalogGet domain ns key))
-    (hFaithfulHc : ∀ manifest hc shards,
+    (hHomeL1 : ∀ manifest,
       (shelves domain).catalog.manifest = some manifest →
-      (shelves domain).catalog.hotcache = some (hc, shards) →
-      ∃ bloomBits shardSize,
-        Multimap.buildHotcacheWithShards manifest.treeRoot (shelves domain).catalog.l1
-          bloomBits shardSize = (hc, shards) ∧
-        Multimap.multimapRoot (shelves domain).catalog.l1 = manifest.treeRoot ∧
-        Multimap.hotcacheLayout.Valid hc ∧
-        Multimap.hotcacheDigest hc = manifest.hotcacheHash ∧
-        Multimap.isCanonical (shelves domain).catalog.l1 = true ∧
-        Multimap.isValid (shelves domain).catalog.l1 = true ∧
-        0 < bloomBits ∧
-        ∀ p ∈ shards, Multimap.shardStoreOf shards p.1 = some p.2)
+      Multimap.multimapRoot (shelves domain).catalog.l1 = manifest.treeRoot ∧
+      Multimap.isCanonical (shelves domain).catalog.l1 = true ∧
+      Multimap.isValid (shelves domain).catalog.l1 = true)
     (hit : handle config.toReader home shelves now request = ⟨.ok, .catalogRow row⟩) :
     (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response =
-      ⟨.ok, .catalogRow row⟩ := by
+      ⟨.ok, .catalogRow row⟩ ∨
+      ∃ a b, Blake3.Collides Blake3.hash256 a b := by
   unfold handle at hit
   unfold Gateway.handle
   simp only [parsed, served, Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq] at hit ⊢
@@ -334,26 +331,47 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
                   snap (shelves domain).catalog.timestamp config.policies config.localLabels
                   (shelves domain).catalog.endorsements config.closureOf sel ns key false with
               | none => simp [hSel, elsewhere] at hit
-              | some v => simp [hSel] at hit ⊢; exact hit
+              | some v => simp [hSel] at hit ⊢; exact .inl hit
             | some hcPair =>
               obtain ⟨hc, shards⟩ := hcPair
               simp only [hHc] at hit
-              obtain ⟨bloomBits, shardSize, hBuilt, hRoot, hHcVal, hHcHash, hCan, hVal, hPos, hStore⟩ :=
-                hFaithfulHc manifest hc shards hM hHc
-              have hEquiv := hotcacheAuthorizedSelect_equiv config.hash
-                (config.toReader.routerEnv domain now request proof) token proof.signature
-                manifest (shelves domain).catalog.l1 hc shards bloomBits shardSize
-                (Multimap.shardStoreOf shards) config.budget [] snap
-                (shelves domain).catalog.timestamp config.policies config.localLabels
-                (shelves domain).catalog.endorsements config.closureOf sel ns key false
-                hBuilt hRoot hHcVal hHcHash hCan hVal hPos hStore
-              rw [hEquiv] at hit
-              cases hSel : authorizedSelect config.hash (config.toReader.routerEnv domain now request proof)
-                  token proof.signature manifest (shelves domain).catalog.l1 config.budget []
+              cases hSelHc : hotcacheAuthorizedSelect config.hash
+                  (config.toReader.routerEnv domain now request proof)
+                  token proof.signature manifest hc (Multimap.shardStoreOf shards) config.budget []
                   snap (shelves domain).catalog.timestamp config.policies config.localLabels
                   (shelves domain).catalog.endorsements config.closureOf sel ns key false with
-              | none => simp [hSel, elsewhere] at hit
-              | some v => simp [hSel] at hit ⊢; exact hit
+              | none => simp [hSelHc, elsewhere] at hit
+              | some v =>
+                simp only [hSelHc] at hit
+                obtain ⟨hRoot, hCan, hVal⟩ := hHomeL1 manifest hM
+                rcases hotcacheAuthorizedSelect_hit_matches_authorizedSelect_untrusted
+                    config.hash (config.toReader.routerEnv domain now request proof)
+                    token proof.signature manifest (shelves domain).catalog.l1 hc
+                    (Multimap.shardStoreOf shards) config.budget snap
+                    (shelves domain).catalog.timestamp config.policies config.localLabels
+                    (shelves domain).catalog.endorsements config.closureOf sel ns key false
+                    hRoot hCan hVal hSelHc with hGwSel | hCol
+                · rw [hGwSel]
+                  exact .inl hit
+                · exact .inr hCol
+
+/-- Direct corollary of `hotcache_matches_home` under `Blake3.HashInjective Blake3.hash256`:
+zero trust in `(hc, shards)`, exact agreement with `Gateway.handle`. -/
+theorem hotcache_matches_home_of_hashInjective (config : Config) {domain : Domain} {ns key : Bytes}
+    {row : CatalogRow}
+    (hinj : Blake3.HashInjective Blake3.hash256)
+    (parsed : parse request.method request.path request.query = some (.catalogGet domain ns key))
+    (hHomeL1 : ∀ manifest,
+      (shelves domain).catalog.manifest = some manifest →
+      Multimap.multimapRoot (shelves domain).catalog.l1 = manifest.treeRoot ∧
+      Multimap.isCanonical (shelves domain).catalog.l1 = true ∧
+      Multimap.isValid (shelves domain).catalog.l1 = true)
+    (hit : handle config.toReader home shelves now request = ⟨.ok, .catalogRow row⟩) :
+    (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response =
+      ⟨.ok, .catalogRow row⟩ := by
+  rcases hotcache_matches_home config parsed hHomeL1 hit with hEq | ⟨a, b, hNe, hHashEq⟩
+  · exact hEq
+  · exact absurd (hinj hHashEq) hNe
 
 /-- Whenever the edge's authenticated L1 Hotcache serves `200 OK` on `catalogGet`,
 `cat.wals = []`, `selectorAdmittedByToken`, `freshnessPolicyAllowed`,

@@ -1072,6 +1072,38 @@ theorem nix_serve_honors_token_recall (state : State) {r : Provenance.RecallEntr
     } = true := hRecOf _ rfl
     simp [hRec]
 
+/-- **Co-Signer Token Recall Enforcement (`nix_serve_honors_cosigner_token_recall`):**
+When `state.recalls` contains a `.tokenId tokId exp` recall entry:
+1. Every catalog entry co-signed by `tokId` (`tokId ∈ e.cosignerTokenIds`)
+   satisfies `isEntryRecalled state.recalls e = true` and is excluded from
+   `liveEntries state`.
+2. Any `commitAddSignatures` with `writerTokenId = tokId` over a live record
+   and valid signatures fails closed with `.error .recalled`. -/
+theorem nix_serve_honors_cosigner_token_recall (state : State) {r : Provenance.RecallEntry}
+    {tokId : Digest} {exp : Nat}
+    (hMem : r ∈ state.recalls) (hTarget : r.target = .tokenId tokId exp) :
+    (∀ e, tokId ∈ e.cosignerTokenIds →
+      isEntryRecalled state.recalls e = true ∧ e ∉ liveEntries state) ∧
+    (∀ (cfg : Config) {hash : Bytes} {sigs : List Bytes}
+      {held : CatalogEntry} {info : Narinfo} {facts : Narinfo.Facts},
+      liveRecord cfg state hash = some (held, info, facts) →
+      sigs.all Narinfo.validSignature = true →
+      commitAddSignatures cfg hash sigs state tokId = .error .recalled) := by
+  refine ⟨?_, ?_⟩
+  · intro e hCos
+    have hRec : isEntryRecalled state.recalls e = true := by
+      simp only [isEntryRecalled, List.any_eq_true]
+      exact ⟨r, hMem, by simp [hTarget, hCos]⟩
+    refine ⟨hRec, ?_⟩
+    simp [liveEntries, hRec]
+  · intro cfg hash sigs held info facts hLive hSigs
+    have hTokRev : (Provenance.RecallSet.mk state.recalls).isTokenRevoked tokId = true := by
+      simp only [Provenance.RecallSet.isTokenRevoked, List.any_eq_true]
+      exact ⟨r, hMem, by simp [hTarget]⟩
+    unfold commitAddSignatures
+    rw [hLive]
+    simp [hSigs, hTokRev]
+
 private theorem find_upsertNar (cid : Digest) (nar : Bytes) :
     ∀ xs : List (Digest × Bytes), (upsertNar cid nar xs).find? (fun p => p.1 == cid) = some (cid, nar)
   | [] => by simp [upsertNar]
