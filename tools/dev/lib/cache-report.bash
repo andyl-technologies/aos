@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Cache reports intentionally describe what the backend actually exposes.
 # Cargo has named target trees; Go and Bazel store content-addressed records
 # whose filenames do not identify the source package or Nix derivation.

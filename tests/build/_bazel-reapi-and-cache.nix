@@ -11,6 +11,17 @@
     rustWorkspace
     reapiWorkspace
     ;
+  verifyScripts = builtins.path {
+    path = ../../tools/bazel/tests;
+    name = "aos-bazel-verify-scripts";
+    filter = path: _type:
+      pkgs.lib.elem (baseNameOf path) [
+        "_events.py"
+        "verify_cache.py"
+        "verify_exec_log.py"
+        "verify_local_reapi.py"
+      ];
+  };
 in rec {
   reapi-workspace = reapiWorkspace;
 
@@ -93,7 +104,7 @@ in rec {
       run_build consumer "$TMPDIR/consumer-ws" "--remote-socket $sock"
       run_build uncached "$TMPDIR/consumer-ws" ""
 
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_cache.py} \
+      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_cache.py \
         --producer "$TMPDIR/results/producer" \
         --consumer "$TMPDIR/results/consumer" \
         --uncached "$TMPDIR/results/uncached" \
@@ -123,7 +134,7 @@ in rec {
       run_build remote-exec-1 "$TMPDIR/exec-ws" "--remote-socket $sock --remote-exec"
       run_build remote-exec-2 "$TMPDIR/exec-ws" "--remote-socket $sock --remote-exec"
 
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_local_reapi.py} \
+      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_local_reapi.py \
         "$TMPDIR/results/remote-exec-1" \
         "$TMPDIR/results/remote-exec-2"
 
@@ -166,7 +177,7 @@ in rec {
         -- build //crates/core/aos-core:aos_core \
         --execution_log_json_file="$TMPDIR/exec-b.json"
 
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_exec_log.py} \
+      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_exec_log.py \
         "$TMPDIR/exec-b.json"
 
       mkdir -p "$out"
@@ -209,7 +220,7 @@ in rec {
       run_build consumer "$TMPDIR/consumer-ws" "--cache $TMPDIR/disk-cache"
       run_build uncached "$TMPDIR/consumer-ws" ""
 
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_cache.py} \
+      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_cache.py \
         --producer "$TMPDIR/results/producer" \
         --consumer "$TMPDIR/results/consumer" \
         --uncached "$TMPDIR/results/uncached" \

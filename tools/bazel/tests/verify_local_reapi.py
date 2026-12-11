@@ -1,22 +1,10 @@
 """Verifies local REAPI remote execution, cache hits, and fixture outputs."""
 
-import json
 from pathlib import Path
 import subprocess
 import sys
 
-
-def load_events(path: Path) -> list[dict]:
-    """Reads Bazel's stream of successive JSON execution records."""
-    text = path.read_text()
-    decoder = json.JSONDecoder()
-    events = []
-    while text.strip():
-        text = text.lstrip()
-        event, length = decoder.raw_decode(text)
-        events.append(event)
-        text = text[length:]
-    return events
+from _events import load_events
 
 
 def verify_local_reapi(first_dir: Path, second_dir: Path) -> None:

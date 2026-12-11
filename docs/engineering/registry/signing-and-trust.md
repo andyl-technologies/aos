@@ -37,7 +37,7 @@ Cache-served narinfos are advisory transport metadata, never a trust source.
 
 A signing key is a single line `<registry>:Ed25519:<base64>`, parsed strictly
 by `parse_signing_key` in
-[`crates/registry/aos-registry-client/src/security.rs`](../../../crates/registry/aos-registry-client/src/security.rs)
+[`crates/registry/aos-registry-client/src/security/mod.rs`](../../../crates/registry/aos-registry-client/src/security/mod.rs)
 (exactly three colon-separated fields, non-empty name/key, `Ed25519` only). The
 display fingerprint is the first 8 hex characters of the SHA-256 of the decoded
 key bytes (`key_fingerprint`).
@@ -67,7 +67,7 @@ Neither `apr` nor `apm` invokes `git` or `ssh-keygen`:
     `--key-id <id>` (resolved through active `keys.toml` +
     `[registry.signing_keys]`).
 - **Verification:** `verify_commit_signature` and `verify_tag_signature` in
-  [`crates/registry/aos-registry-client/src/security.rs`](../../../crates/registry/aos-registry-client/src/security.rs)
+  [`crates/registry/aos-registry-client/src/security/mod.rs`](../../../crates/registry/aos-registry-client/src/security/mod.rs)
   extract the signed payload via
   [`crates/registry/aos-registry-client/src/registry/repo/`](../../../crates/registry/aos-registry-client/src/registry/repo/)
   and verify the `git` SSHSIG namespace against `trusted_keys: &[String]`
@@ -78,7 +78,7 @@ Neither `apr` nor `apm` invokes `git` or `ssh-keygen`:
 
 ### 2.3 Trust store (`trusted-keys.d`) and `APM_SYSTEM_CONFIG_DIR`
 
-`KeyStore` (`security.rs`) searches `<registry>.pub` files across a writable
+`KeyStore` (`security/mod.rs`) searches `<registry>.pub` files across a writable
 directory followed by a read-only image anchor
 (`ProfileScope::trusted_keys_dirs` in
 [`crates/registry/aos-registry-client/src/types.rs`](../../../crates/registry/aos-registry-client/src/types.rs)):
@@ -208,7 +208,7 @@ Channel rollout pointers layer three defenses:
 Each consumer persists the highest accepted semver and rejects any target lower
 than that floor even if validly signed and name-bound. Sync also enforces Git
 commit ancestry via libgit2 (`enforce_fast_forward` in `registry/git/`;
-`check_downgrade` in `security.rs` classifies `FastForward`, `SameCommit`,
+`check_downgrade` in `security/mod.rs` classifies `FastForward`, `SameCommit`,
 `Downgrade`, or `Diverged`).
 
 Because consumer floors never retreat, aborting a bad rollout is strictly
@@ -238,7 +238,7 @@ signatures ([`nix-cache.md`](nix-cache.md)).
 
 | Capability | Location |
 |---|---|
-| Key format, `KeyStore`, `# revoked:` masking, `verify_*_signature`, `check_downgrade` | `crates/registry/aos-registry-client/src/security.rs` |
+| Key format, `KeyStore`, `# revoked:` masking, `verify_*_signature`, `check_downgrade` | `crates/registry/aos-registry-client/src/security/` |
 | Pure-Rust Ed25519 OpenSSH keygen and SSHSIG | `crates/core/aos-sshsig/` |
 | Key generation and roster CLI (`apr keys generate/add/retire/list`) | `crates/registry/aos-registry-authoring/src/registry_ops/trust.rs` |
 | In-process tag signing (`apr tag`, `apr sign`, `apr channel init/advance`) | `crates/registry/aos-registry-authoring/src/registry_ops/tags.rs` |

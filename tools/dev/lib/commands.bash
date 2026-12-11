@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 aos_dev_build() {
   local category=${1:-} name=${2:-}
   [[ -n $category && -n $name ]] || aos_dev_error 'build requires a category and target name'

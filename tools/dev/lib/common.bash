@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 aos_dev_error() {
   printf 'aos-dev: %s\n' "$*" >&2
   exit 2

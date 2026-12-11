@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 aos_dev_category() {
   case ${1:-} in
     package|packages|pkg) printf 'packages' ;;
