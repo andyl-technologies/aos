@@ -99,13 +99,21 @@ pub(crate) async fn sync_due_mirrors(
     surface_write: &Arc<dyn SurfaceWriteProvider>,
     now: i64,
 ) -> MirrorSyncBatchReport {
-    aos_hub_service::maintenance::sync_due_mirrors(db, now, |registry, source| {
+    aos_hub_service::maintenance::sync_due_mirrors(db, now, |registry, source, lease_token| {
         let db = Arc::clone(db);
         let origin_fetch = Arc::clone(origin_fetch);
         let surface_write = Arc::clone(surface_write);
         async move {
-            match sync_one_full_mirror(&db, &origin_fetch, &surface_write, &registry, &source, now)
-                .await
+            match sync_one_full_mirror(
+                &db,
+                &origin_fetch,
+                &surface_write,
+                &registry,
+                &source,
+                &lease_token,
+                now,
+            )
+            .await
             {
                 Ok(()) => Ok(()),
                 Err(error) => {
@@ -115,9 +123,15 @@ pub(crate) async fn sync_due_mirrors(
                         error = %detail,
                         "worker maintenance: full mirror sync failed"
                     );
-                    let _ = db
-                        .update_mirror_sync(registry.id, now, "failed", Some(&detail), None)
-                        .await;
+                    if db
+                        .verify_publish_lease(registry.id, &lease_token, now)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        let _ = db
+                            .update_mirror_sync(registry.id, now, "failed", Some(&detail), None)
+                            .await;
+                    }
                     Err(())
                 }
             }
@@ -132,8 +146,14 @@ async fn sync_one_full_mirror(
     surface_write: &Arc<dyn SurfaceWriteProvider>,
     registry: &RegistryRecord,
     source: &MirrorSource,
+    lease_token: &str,
     now: i64,
 ) -> Result<()> {
+    ensure!(
+        db.renew_publish_lease(registry.id, lease_token, now)
+            .await?,
+        "mirror publish lease is not held by this worker"
+    );
     let base = source.upstream_url.trim_end_matches('/');
     aos_hub_model::url_guard::is_safe_remote_url(base)
         .context("mirror upstream URL rejected by egress guard")?;
@@ -233,6 +253,11 @@ async fn sync_one_full_mirror(
             .await
             .with_context(|| format!("writing mirror object {path}"))?;
     }
+    ensure!(
+        db.renew_publish_lease(registry.id, lease_token, now)
+            .await?,
+        "mirror publish lease was lost before writing pointers"
+    );
     writer
         .write("info/refs", &refs_bytes)
         .await
@@ -242,6 +267,11 @@ async fn sync_one_full_mirror(
         .await
         .context("writing mirror HEAD")?;
 
+    ensure!(
+        db.renew_publish_lease(registry.id, lease_token, now)
+            .await?,
+        "mirror publish lease was lost before recording sync completion"
+    );
     let frontier = Some(head_oid.to_hex());
     db.update_mirror_sync(registry.id, now, "ok", None, frontier.as_deref())
         .await

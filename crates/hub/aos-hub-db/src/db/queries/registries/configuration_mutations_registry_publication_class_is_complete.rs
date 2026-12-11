@@ -348,6 +348,13 @@ impl Database {
                                      OR (sibling_pub.state = 'retired'
                                        AND sibling_pub.completed_at IS NOT NULL))))))
                        AND NOT EXISTS (
+                         SELECT 1 FROM surface_write_authorities auth
+                         WHERE auth.registry_id = ?2
+                           AND (auth.reconciliation_state <> 'ready'
+                             OR auth.observed_generation IS NULL
+                             OR auth.observed_generation <> auth.desired_generation
+                             OR auth.observed_placement_id <> auth.desired_placement_id))
+                       AND NOT EXISTS (
                          SELECT 1 FROM registry_publication_manifest_sessions session
                          WHERE session.publication_id = ?1
                            AND session.state <> 'sealed')
@@ -391,6 +398,13 @@ impl Database {
                                    AND (sibling_pub.state = 'ready'
                                      OR (sibling_pub.state = 'retired'
                                        AND sibling_pub.completed_at IS NOT NULL))))))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_write_authorities auth
+                         WHERE auth.registry_id = ?2
+                           AND (auth.reconciliation_state <> 'ready'
+                             OR auth.observed_generation IS NULL
+                             OR auth.observed_generation <> auth.desired_generation
+                             OR auth.observed_placement_id <> auth.desired_placement_id))
                        AND NOT EXISTS (
                          SELECT 1 FROM registry_publication_manifest_sessions session
                          WHERE session.publication_id = ?1
@@ -790,6 +804,13 @@ impl Database {
                      SELECT 1 FROM registry_publication_placements pp
                      WHERE pp.publication_id = ?1 AND pp.required = 1)
                    AND NOT EXISTS (
+                     SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.registry_id = ?2
+                       AND (auth.reconciliation_state <> 'ready'
+                         OR auth.observed_generation IS NULL
+                         OR auth.observed_generation <> auth.desired_generation
+                         OR auth.observed_placement_id <> auth.desired_placement_id))
+                   AND NOT EXISTS (
                      SELECT 1 FROM registry_publication_placements pp
                      JOIN surface_placement_effective p ON p.id = pp.placement_id
                      WHERE pp.publication_id = ?1 AND pp.required = 1
@@ -808,6 +829,13 @@ impl Database {
                    AND EXISTS (
                      SELECT 1 FROM registry_publication_placements pp
                      WHERE pp.publication_id = ?1 AND pp.required = 1)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.registry_id = ?2
+                       AND (auth.reconciliation_state <> 'ready'
+                         OR auth.observed_generation IS NULL
+                         OR auth.observed_generation <> auth.desired_generation
+                         OR auth.observed_placement_id <> auth.desired_placement_id))
                    AND NOT EXISTS (
                      SELECT 1 FROM registry_publication_placements pp
                      JOIN surface_placement_effective p ON p.id = pp.placement_id
@@ -1095,5 +1123,306 @@ impl Database {
                 })
             })
             .transpose()
+    }
+
+    /// Verifies that `publication_id` still holds the active pointer-mutation
+    /// fence for `registry_id` (`PUB-P6` / `PUB-A1`).
+    ///
+    /// Executes atomically under the owning `registries` row lock:
+    /// - When `lease_token` is supplied, requires and renews an unexpired
+    ///   `publish_leases` row matching `(registry_id, lease_token)`.
+    /// - Requires `publication_id` to remain in `'writing_pointers'`.
+    /// - Requires `publication_id`'s frozen `parent_publication_id` to still
+    ///   equal `registry_publication_state.current_publication_id` (no newer
+    ///   publication has committed).
+    /// - Requires any `surface_write_authorities` row for `registry_id` to be
+    ///   reconciled `'ready'` at its current generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lease expired or moved to another holder, the
+    /// publication left `writing_pointers`, a newer head committed, write
+    /// authority is reconciling, or the database fails.
+    pub async fn verify_registry_publication_pointer_fence(
+        &self,
+        publication_id: &str,
+        registry_id: i64,
+        lease_token: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        if let Some(token) = lease_token {
+            validate_key_bytes(token, "publication lease token", 128)?;
+        }
+        let mut statements = Vec::with_capacity(3);
+        statements.push(
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                vals![registry_id],
+            )
+            .expecting(1),
+        );
+        if let Some(token) = lease_token {
+            let renewed_deadline = now
+                .checked_add(aos_hub_model::storage::LEASE_TTL_SECS)
+                .context("publication lease deadline overflowed")?;
+            statements.push(
+                Statement::new(
+                    "UPDATE publish_leases
+                     SET deadline = CASE WHEN deadline > ?3 THEN deadline ELSE ?3 END
+                     WHERE registry_id = ?1
+                       AND holder_token_id = ?2
+                       AND deadline > ?4",
+                    vals![registry_id, token, renewed_deadline, now],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
+                "UPDATE registry_publications
+                 SET mutation_version = mutation_version
+                 WHERE publication_id = ?1
+                   AND registry_id = ?2
+                   AND state = 'writing_pointers'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.registry_id = ?2
+                       AND (auth.reconciliation_state <> 'ready'
+                         OR auth.observed_generation IS NULL
+                         OR auth.observed_generation <> auth.desired_generation
+                         OR auth.observed_placement_id <> auth.desired_placement_id))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM registry_publication_state ps
+                     WHERE ps.registry_id = ?2
+                       AND NOT ((ps.current_publication_id IS NULL
+                           AND registry_publications.parent_publication_id IS NULL)
+                         OR ps.current_publication_id = registry_publications.parent_publication_id))",
+                vals![publication_id, registry_id],
+            )
+            .expecting(1),
+        );
+        self.backend
+            .checked_batch(&statements)
+            .await
+            .context("publication pointer fence is stale, superseded, or unleased")
+    }
+
+    /// Records verified read-after-write presence of one restored mutable
+    /// pointer belonging to the previous committed head publication (`PUB-P2`).
+    ///
+    /// Succeeds only while `previous_publication_id` remains the authoritative
+    /// `'ready'` head (`registry_publication_state.current_publication_id`) and
+    /// the observed `(observed_hash, observed_size)` matches the frozen
+    /// manifest declaration for `(previous_publication_id, surface_object_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs, mismatched digest/size, a
+    /// superseded head, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_restored_publication_pointer_presence(
+        &self,
+        previous_publication_id: &str,
+        surface_object_id: i64,
+        placement_id: i64,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_etag: Option<&str>,
+        observed_at: i64,
+    ) -> Result<()> {
+        validate_key_bytes(previous_publication_id, "previous publication id", 64)?;
+        validate_key_bytes(observed_hash, "observed hash", 128)?;
+        if observed_size < 0 {
+            bail!("restored pointer size cannot be negative");
+        }
+        if let Some(etag) = observed_etag {
+            validate_key_bytes(etag, "observed etag", 255)?;
+        }
+        let Some(pub_row) = self
+            .backend
+            .query_opt(
+                "SELECT registry_id FROM registry_publications WHERE publication_id = ?1",
+                &vals![previous_publication_id],
+            )
+            .await?
+        else {
+            bail!("previous head publication does not exist");
+        };
+        let registry_id: i64 = pub_row.get(0)?;
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO object_placements
+                     (surface_object_id, cache_id, registry_id, placement_id, state,
+                      observed_hash, observed_size, etag,
+                      observed_inventory_generation, observed_at,
+                      catalog_object_resource_version)
+                     SELECT po.surface_object_id, NULL, po.registry_id, p.id, 'present',
+                            ?4, ?5, ?6, 1, ?7, obj.resource_version
+                     FROM registry_publication_objects po
+                     JOIN registry_publications pub
+                       ON pub.publication_id = po.publication_id
+                      AND pub.registry_id = po.registry_id
+                     JOIN registry_publication_state ps
+                       ON ps.registry_id = pub.registry_id
+                      AND ps.current_publication_id = pub.publication_id
+                     JOIN surface_objects obj
+                       ON obj.id = po.surface_object_id
+                      AND obj.registry_id = po.registry_id
+                     JOIN surface_placements p
+                       ON p.id = ?3 AND p.registry_id = po.registry_id
+                     WHERE po.publication_id = ?1
+                       AND po.surface_object_id = ?2
+                       AND po.object_kind = 'mutable_pointer'
+                       AND pub.state = 'ready'
+                       AND po.expected_hash = ?4
+                       AND po.expected_size = ?5
+                     ON CONFLICT(surface_object_id, placement_id) DO UPDATE SET
+                       state = 'present',
+                       observed_hash = excluded.observed_hash,
+                       observed_size = excluded.observed_size,
+                       etag = excluded.etag,
+                       observed_at = excluded.observed_at,
+                       catalog_object_resource_version = excluded.catalog_object_resource_version",
+                    vals![
+                        previous_publication_id,
+                        surface_object_id,
+                        placement_id,
+                        observed_hash,
+                        observed_size,
+                        observed_etag,
+                        observed_at
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE surface_objects
+                     SET content_hash = ?3,
+                         size = ?4,
+                         mutable_publication_id = ?2,
+                         updated_at = ?5
+                     WHERE id = ?1
+                       AND registry_id = ?6
+                       AND object_kind = 'mutable_pointer'
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publication_state ps
+                         WHERE ps.registry_id = ?6
+                           AND ps.current_publication_id = ?2)",
+                    vals![
+                        surface_object_id,
+                        previous_publication_id,
+                        observed_hash,
+                        observed_size,
+                        observed_at,
+                        registry_id
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+            .context("restored pointer presence does not match current ready head")
+    }
+
+    /// Reinstates a placement's publication watermark to `previous_publication_id`
+    /// after a failed publication's pointers have been restored and verified
+    /// (`PUB-P2`).
+    ///
+    /// Executes atomically under the owning `registries` lock and succeeds only
+    /// when `failed_publication_id` is `'failed'`, no publication is currently
+    /// in `'writing_pointers'`, `previous_publication_id` is still the `'ready'`
+    /// head, and every object of `previous_publication_id` has verified
+    /// `object_placements` presence on `placement_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed IDs or database failure. Returns
+    /// `Ok(false)` when any precondition is not satisfied.
+    pub async fn restore_registry_placement_watermark(
+        &self,
+        registry_id: i64,
+        placement_id: i64,
+        failed_publication_id: &str,
+        previous_publication_id: &str,
+        observed_at: i64,
+    ) -> Result<bool> {
+        validate_key_bytes(failed_publication_id, "failed publication id", 64)?;
+        validate_key_bytes(previous_publication_id, "previous publication id", 64)?;
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE registry_placement_publication_watermarks
+                     SET mutable_publication_id = ?4,
+                         pending_publication_id = NULL,
+                         observed_at = ?5,
+                         resource_version = resource_version + 1
+                     WHERE placement_id = ?2
+                       AND registry_id = ?1
+                       AND pending_publication_id IS NULL
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publications failed_pub
+                         WHERE failed_pub.publication_id = ?3
+                           AND failed_pub.registry_id = ?1
+                           AND failed_pub.state = 'failed')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM registry_publications active_pub
+                         WHERE active_pub.registry_id = ?1
+                           AND active_pub.state = 'writing_pointers')
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publication_state ps
+                         JOIN registry_publications prev_pub
+                           ON prev_pub.publication_id = ps.current_publication_id
+                          AND prev_pub.registry_id = ps.registry_id
+                         WHERE ps.registry_id = ?1
+                           AND ps.current_publication_id = ?4
+                           AND prev_pub.state = 'ready')
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publication_objects
+                         WHERE publication_id = ?4)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM registry_publication_objects po
+                         WHERE po.publication_id = ?4
+                           AND NOT EXISTS (
+                             SELECT 1 FROM object_placements op
+                             WHERE op.surface_object_id = po.surface_object_id
+                               AND op.placement_id = ?2
+                               AND op.state = 'present'
+                               AND op.observed_hash = po.expected_hash
+                               AND op.observed_size = po.expected_size))",
+                    vals![
+                        registry_id,
+                        placement_id,
+                        failed_publication_id,
+                        previous_publication_id,
+                        observed_at
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let message = format!("{error:#}");
+                if message.contains("checked batch expected")
+                    || message.contains("checked lock group expected")
+                {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 }

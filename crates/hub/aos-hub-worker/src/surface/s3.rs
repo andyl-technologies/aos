@@ -654,6 +654,60 @@ impl SurfaceWrite for S3Write {
         Ok(())
     }
 
+    fn supports_conditional_write(&self) -> bool {
+        self.egress.supports_if_none_match()
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        use aos_hub_service::surface_write::{
+            ConditionalWriteOutcome, ConditionalWritePrecondition,
+        };
+        let now = aos_hub_model::clock::now_unix_secs();
+        let url = self.surface.object_url(S3Method::Put, path, now)?;
+        let response = match precondition {
+            ConditionalWritePrecondition::IfAbsent => self
+                .egress
+                .send_conditional_put(&url, bytes.to_vec(), "application/octet-stream", "*")
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("s3 conditional PUT {}: {err}", self.surface.describe())
+                })?,
+            ConditionalWritePrecondition::IfMatch(etag) => {
+                let normalized = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
+                self.egress
+                    .send(
+                        &url,
+                        "PUT",
+                        Some(bytes.to_vec()),
+                        None,
+                        None,
+                        Some(&normalized),
+                        None,
+                    )
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!("s3 conditional PUT {}: {err}", self.surface.describe())
+                    })?
+            }
+        };
+        let status = response.status_code();
+        if (200..300).contains(&status) {
+            return Ok(ConditionalWriteOutcome::Written);
+        }
+        if status == 412 || status == 409 {
+            return Ok(ConditionalWriteOutcome::PreconditionFailed);
+        }
+        anyhow::bail!(
+            "s3 conditional PUT {}: status {status}",
+            self.surface.describe()
+        );
+    }
+
     async fn delete(&self, path: &str) -> Result<()> {
         let now = aos_hub_model::clock::now_unix_secs();
         let url = self.surface.object_url(S3Method::Delete, path, now)?;

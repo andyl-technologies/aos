@@ -17,6 +17,9 @@ pub struct MirrorSyncBatchReport {
     pub synced: Vec<i64>,
     /// Registry IDs whose sync attempt failed.
     pub failed: Vec<i64>,
+    /// Registry IDs skipped because another replica or publisher holds a live
+    /// `publish_leases` row (`PUB-X1`).
+    pub skipped_leased: Vec<i64>,
 }
 
 /// Hard-deletes every soft-deleted organization whose grace window elapsed by `now`.
@@ -69,19 +72,24 @@ pub fn due_full_mirror_registry_ids(sources: &[(i64, MirrorSource)], now: i64) -
         .collect()
 }
 
-/// Lists all mirror sources, filters to due full mirrors at `now`, loads each
-/// registry, and invokes `sync_one` for each eligible entry.
+/// Lists all mirror sources, filters to due full mirrors at `now`, acquires a
+/// durable `publish_leases` row per registry (`PUB-X1`), re-checks schedule
+/// eligibility under the lease, and invokes `sync_one` with the held lease
+/// token.
 ///
-/// Listing or per-registry load errors are logged without aborting the batch;
-/// `sync_one` returns `Ok(())` on success or `Err(())` when it handled and
-/// recorded a failure.
+/// Concurrent replicas racing on the same due mirror observe the live lease and
+/// skip the registry (`report.skipped_leased`) instead of running overlapping
+/// mirror publications. The lease is always released on exit. Listing or
+/// per-registry load errors are logged without aborting the batch; `sync_one`
+/// returns `Ok(())` on success or `Err(())` when it handled and recorded a
+/// failure.
 pub async fn sync_due_mirrors<F, Fut>(
     db: &Arc<Database>,
     now: i64,
     mut sync_one: F,
 ) -> MirrorSyncBatchReport
 where
-    F: FnMut(RegistryRecord, MirrorSource) -> Fut,
+    F: FnMut(RegistryRecord, MirrorSource, String) -> Fut,
     Fut: Future<Output = std::result::Result<(), ()>>,
 {
     let mut report = MirrorSyncBatchReport::default();
@@ -100,22 +108,82 @@ where
         if !is_mirror_due(&source, now) {
             continue;
         }
-        let registry = match db.registry_by_id(registry_id).await {
-            Ok(Some(registry)) => registry,
-            Ok(None) => continue,
+        let lease_token = format!(
+            "mirror-sync:{registry_id}:{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        match db
+            .acquire_publish_lease(registry_id, &lease_token, now)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(holder)) => {
+                tracing::debug!(
+                    registry_id,
+                    holder = %holder,
+                    "maintenance: skipping due mirror held by active publish lease"
+                );
+                report.skipped_leased.push(registry_id);
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(
                     registry_id,
                     error = %format!("{error:#}"),
-                    "maintenance: loading mirror registry failed"
+                    "maintenance: acquiring mirror publish lease failed"
                 );
                 report.failed.push(registry_id);
                 continue;
             }
-        };
-        match sync_one(registry, source).await {
-            Ok(()) => report.synced.push(registry_id),
-            Err(()) => report.failed.push(registry_id),
+        }
+
+        let outcome = async {
+            // Re-read the mirror source under the lease so a peer that finished
+            // syncing just before we acquired the lease is not re-synced.
+            let fresh_source = match db.mirror_source(registry_id).await {
+                Ok(Some(fresh)) => fresh,
+                Ok(None) => return None,
+                Err(error) => {
+                    tracing::warn!(
+                        registry_id,
+                        error = %format!("{error:#}"),
+                        "maintenance: reloading mirror source under lease failed"
+                    );
+                    return Some(Err(()));
+                }
+            };
+            if !is_mirror_due(&fresh_source, now) {
+                return None;
+            }
+            let registry = match db.registry_by_id(registry_id).await {
+                Ok(Some(registry)) => registry,
+                Ok(None) => return None,
+                Err(error) => {
+                    tracing::warn!(
+                        registry_id,
+                        error = %format!("{error:#}"),
+                        "maintenance: loading mirror registry failed"
+                    );
+                    return Some(Err(()));
+                }
+            };
+            Some(sync_one(registry, fresh_source, lease_token.clone()).await)
+        }
+        .await;
+
+        if let Err(error) = db.release_publish_lease(registry_id, &lease_token).await {
+            tracing::warn!(
+                registry_id,
+                lease_token = %lease_token,
+                error = %format!("{error:#}"),
+                "maintenance: releasing mirror publish lease failed"
+            );
+        }
+
+        match outcome {
+            Some(Ok(())) => report.synced.push(registry_id),
+            Some(Err(())) => report.failed.push(registry_id),
+            None => {}
         }
     }
 
@@ -164,5 +232,73 @@ mod tests {
             (4, mirror_source("pullthrough", None, 300)),
         ];
         assert_eq!(due_full_mirror_registry_ids(&sources, 1000), vec![1, 2]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sync_due_mirrors_acquires_publish_lease_skips_held_and_releases() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db.create_org("maint-lease", "Maint Lease").await.unwrap();
+        let leased_id = db
+            .create_managed_registry(org_id, "", "already-leased", "public", &[], false)
+            .await
+            .unwrap();
+        let free_id = db
+            .create_managed_registry(org_id, "", "free-mirror", "public", &[], false)
+            .await
+            .unwrap();
+        for reg_id in [leased_id, free_id] {
+            db.create_mirror_source(
+                reg_id,
+                "https://upstream.example.test/org/reg",
+                "full",
+                true,
+                300,
+            )
+            .await
+            .unwrap();
+        }
+        // Another replica already holds the durable lease for `leased_id`.
+        assert_eq!(
+            db.acquire_publish_lease(leased_id, "peer-replica-1", 1_000)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let mut seen = Vec::new();
+        let report = sync_due_mirrors(&db, 1_050, |registry, _source, lease_token| {
+            let db = Arc::clone(&db);
+            seen.push((registry.id, lease_token.clone()));
+            async move {
+                // Inside `sync_one`, the scheduler must actively hold the durable lease.
+                assert!(
+                    db.verify_publish_lease(registry.id, &lease_token, 1_050)
+                        .await
+                        .unwrap()
+                );
+                Ok(())
+            }
+        })
+        .await;
+
+        assert_eq!(report.skipped_leased, vec![leased_id]);
+        assert_eq!(report.synced, vec![free_id]);
+        assert!(report.failed.is_empty());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, free_id);
+
+        // The scheduler released `free_id`'s lease upon completion while leaving
+        // `leased_id`'s peer lease untouched.
+        assert!(
+            !db.verify_publish_lease(free_id, &seen[0].1, 1_050)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.verify_publish_lease(leased_id, "peer-replica-1", 1_050)
+                .await
+                .unwrap()
+        );
     }
 }
