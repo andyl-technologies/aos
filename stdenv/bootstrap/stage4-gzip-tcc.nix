@@ -16,9 +16,11 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.gzip.url;
-    sha256 = sources.gzip.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.gzip) url hash;
   };
 
   # Mes libc returns garbage for st_atime/st_mtime. Override stat to zero them.
@@ -62,7 +64,10 @@ in
 
         export PATH="${bash}/bin:${tinycc}/bin:${posix-tools}/bin"
         CC="${tinycc}/bin/tcc"
-        SRC=${src}
+        ${lib.unpackPosixGz {
+          inherit posix-tools src;
+          topDir = "gzip-${sources.gzip.version}";
+        }}
 
         mkdir $out
         mkdir $out/bin
@@ -75,22 +80,11 @@ in
 
         echo "==> Building GNU gzip 1.2.4"
 
-        # ── Copy source to writable area (need to concat crc.c) ─────────
-        cp_r() {
-          local s="$1" d="$2"
-          if test -d "$s"; then
-            mkdir "$d"
-            for f in "$s"/*; do cp_r "$f" "$d/''${f##*/}"; done
-          else
-            cp "$s" "$d"
-          fi
-        }
-        cp_r $SRC $TMPDIR/src
-        cd $TMPDIR/src
+        cd $SRC
 
         # ── Build makecrc helper and generate crc.c ──────────────────────
         $CC $DEFS -DGZIP -o $TMPDIR/makecrc makecrc.c
-        $TMPDIR/makecrc > $TMPDIR/src/crc.c
+        $TMPDIR/makecrc > $SRC/crc.c
 
         # ── Compile stat override ────────────────────────────────────────
         $CC -c -I$SRC -o $TMPDIR/stat_override.o ${stat-override-c}

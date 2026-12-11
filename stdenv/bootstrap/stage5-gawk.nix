@@ -21,6 +21,7 @@
   diffutils, # diffutils (stage 4)
   gawk, # GNU awk (stage 4)
   tar, # GNU tar (stage 4)
+  posix-tools,
   buildPlatform,
   ...
 }: let
@@ -28,9 +29,10 @@
   lib = import ./lib.nix;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.gawk.url;
-    sha256 = sources.gawk.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.gawk) url hash;
   };
 in
   builtins.derivation {
@@ -63,8 +65,10 @@ in
         export SHELL="${bash}/bin/bash"
 
         # Copy source to writable directory
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "gawk-${sources.gawk.version}";
+        }}
         cd $TMPDIR/src
 
         ${lib.freezeAutotoolsMtimes}

@@ -13,6 +13,8 @@
   perl ? null,
   ...
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
   # The construction sysroot precedes the target interpreter. Complete the
   # public libc utilities once the cross tier has built its static Perl.
   perlCommand =
@@ -20,9 +22,9 @@
     then "true"
     else "${perl}/bin/perl";
 
-  src = builtins.fetchTarball {
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/glibc/glibc-2.17.tar.bz2";
-    sha256 = "10dmn1l45hcpsm5m063ajdmmwrc4wfm6sn8f7wqxlyhywf60yqcd";
+    hash = "sha256-gPWs0LvFc62AV5rpjHiRQ8dfE/s55NvSRJwIZ3S4MVw=";
   };
 
   elfClass =
@@ -56,8 +58,10 @@ in
         export PATH="${prev.coreutils}/bin:${crossGccStage1}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
-        mkdir -p "$TMPDIR/glibc-2.17"
-        (cd ${src} && tar cf - .) | (cd "$TMPDIR/glibc-2.17" && tar xf -)
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/glibc-2.17";
+        }}
         chmod -R u+w "$TMPDIR/glibc-2.17"
 
         # Pin source helpers that configure or make can execute directly.

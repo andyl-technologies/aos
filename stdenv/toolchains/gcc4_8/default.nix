@@ -67,7 +67,18 @@
       ;
 
     # Phase 0: xz built with prev tools (needed to extract .tar.xz sources)
-    xz = callPackage ./xz.nix {};
+    xz = callPackage ./xz.nix {
+      inherit
+        (prev)
+        m4
+        flex
+        bison
+        autoconf
+        automake
+        texinfo
+        help2man
+        ;
+    };
 
     # Phase 1: GCC 4.8.5 built with prev.gcc (4.4.7, provides C++)
     gcc = callPackage ./gcc.nix {};
@@ -85,7 +96,7 @@
     # being built by this stdenv.
     tierBuildStdenv = mkTierStdenv {
       tc = {
-        inherit (scope) gcc binutils glibc;
+        inherit (scope) gcc binutils glibc xz;
         inherit
           (prev)
           coreutils
@@ -96,6 +107,7 @@
           sed
           tar
           gzip
+          bzip2
           diffutils
           patch
           bash

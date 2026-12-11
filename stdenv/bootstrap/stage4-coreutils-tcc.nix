@@ -19,9 +19,11 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.coreutils.url;
-    sha256 = sources.coreutils.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.coreutils) url hash;
   };
 in
   builtins.derivation {
@@ -36,20 +38,11 @@ in
         export PATH="${bash}/bin:${tinycc}/bin:${patch}/bin:${posix-tools}/bin"
         CC="${tinycc}/bin/tcc"
 
-        # ── Recursive copy function (posix-tools cp is single-file) ─────
-        cp_r() {
-          local s="$1" d="$2"
-          if test -d "$s"; then
-            mkdir "$d"
-            for f in "$s"/*; do cp_r "$f" "$d/''${f##*/}"; done
-          else
-            cp "$s" "$d"
-          fi
-        }
-
-        # ── Copy source to writable directory ────────────────────────────
-        cp_r ${src} $TMPDIR/src
-        SRC=$TMPDIR/src
+        # ── Unpack source to writable directory ──────────────────────────
+        ${lib.unpackPosixGz {
+          inherit posix-tools src;
+          topDir = "coreutils-${sources.coreutils.version}";
+        }}
         cd $SRC
 
         # ── Apply patches ────────────────────────────────────────────────

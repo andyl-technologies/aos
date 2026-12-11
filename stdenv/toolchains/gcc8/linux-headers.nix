@@ -9,6 +9,8 @@
   buildPlatform,
   hostPlatform,
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
   # Reuse the source filter so emulated builds do not fork for every kernel file.
   filterSourceScripts = hostPlatform.constraints.cpu != "x86_64";
   sourceScriptFilterSetup =
@@ -31,9 +33,9 @@
     ''
     else "";
 
-  src = builtins.fetchTarball {
+  src = fetchSrc {
     url = "https://git.kernel.org/torvalds/t/linux-4.18.tar.gz";
-    sha256 = "19rb2q5i5kcq0wd1apqmcypz7lhd4x2admzndvg4iyv3hg5i4wlp";
+    hash = "sha256-wkkupEH9lRcbTe+bWgRUibKCWRMAZqro8HkAIxsnUbc=";
   };
 in
   builtins.derivation {
@@ -47,7 +49,10 @@ in
         export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
 
         cd "$TMPDIR"
-        mkdir linux-4.18 && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd linux-4.18 && ${prev.tar}/bin/tar xf -)
+        ${unpack {
+          src = src;
+          dest = "linux-4.18";
+        }}
         cd linux-4.18
         chmod -R u+w .
 

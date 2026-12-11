@@ -21,15 +21,18 @@
   gnumake, # GNU Make 3.79.1 from TCC
   gawk, # GNU awk 3.0.6 from TCC
   tar, # GNU tar from TCC
+  posix-tools,
   buildPlatform,
   ...
 }: let
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.gcc.url;
-    sha256 = sources.gcc.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.gcc) url hash;
   };
 
   target = "i686-unknown-linux-gnu";
@@ -161,8 +164,10 @@ in
         export MAKE="${gnumake}/bin/make"
 
         # ── Copy source to writable directory (store files are read-only) ──
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "gcc-${sources.gcc.version}";
+        }}
         SRC=$TMPDIR/src
 
         # ── Apply Guix bootstrap patch ─────────────────────────────────────

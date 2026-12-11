@@ -12,14 +12,16 @@
   hostPlatform,
   runtimePerl ? null,
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
   perlCommand =
     if runtimePerl == null
     then "true"
     else "${runtimePerl}/bin/perl";
 
-  src = builtins.fetchTarball {
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/glibc/glibc-2.5.tar.bz2";
-    sha256 = "0khysawcx2glspp1nq2j02sszqjc06hjrpiirbw1qr2a73q5jg1w";
+    hash = "sha256-my4Sux6vtVqy5ahoUyuObsOSFsZsJbiZjXR0vE1OtSk=";
   };
 
   stubsSuffix =
@@ -35,11 +37,14 @@ in
       "-c"
       ''
               set -eu
-              export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
+              export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
               export CONFIG_SHELL="${prev.bash}/bin/bash"
 
               cd "$TMPDIR"
-              cp -r --preserve=timestamps ${src} glibc-2.5
+              ${unpack {
+          src = src;
+          dest = "glibc-2.5";
+        }}
               cd glibc-2.5
               chmod -R u+w .
 

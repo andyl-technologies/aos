@@ -96,7 +96,6 @@ in {
     version = "4.2";
     url = "https://mirrors.kernel.org/gnu/bash/bash-4.2.tar.gz";
     hash = "sha256-onoReeycCDDGXGql19q2D3zhoqYIYYVw+Wv6culas9g=";
-    fetchMode = "url";
     makeInfo = "true";
     configureFlags =
       tripletNoNls
@@ -146,7 +145,6 @@ in {
     version = "8.22";
     url = "https://mirrors.kernel.org/gnu/coreutils/coreutils-8.22.tar.xz";
     hash = "sha256-Wz6UmYFSwBfmx11WubmUGI63G/RtQDimQsuRQfb/EhI=";
-    fetchMode = "url";
     buildDeps = [xz];
     makeInfo = "true";
     configureInSource = true;
@@ -183,7 +181,6 @@ in {
     version = "4.2.1";
     url = "https://mirrors.kernel.org/gnu/make/make-4.2.1.tar.bz2";
     hash = "sha256-1uJivzYBtC0rHk74MQAp4dzyAIPFRGtLeqZwgf3/xYk=";
-    fetchMode = "url";
     srcName = "make-4.2.1.tar.bz2";
     buildDeps = [bzip2];
     configureFlags = tripletNoNls;
@@ -198,7 +195,6 @@ in {
     version = "4.2.2";
     url = "https://mirrors.kernel.org/gnu/sed/sed-4.2.2.tar.bz2";
     hash = "sha256-8EjRg42ihMi8l1PkUGuFoeDMHqiZnTb2mVvLlGDN29c=";
-    fetchMode = "url";
     buildDeps = [bzip2];
     makeInfo = "true";
     configureFlags = tripletNoNls;
@@ -213,7 +209,6 @@ in {
     version = "2.20";
     url = "https://mirrors.kernel.org/gnu/grep/grep-2.20.tar.xz";
     hash = "sha256-8K9FK8DQlGS20Im21WoKPBZnLp7ZEY++N7C2rq8GmmU=";
-    fetchMode = "url";
     buildDeps = [xz];
     makeInfo = "true";
     configureFlags =
@@ -232,7 +227,6 @@ in {
     version = "4.0.2";
     url = "https://mirrors.kernel.org/gnu/gawk/gawk-4.0.2.tar.xz";
     hash = "sha256-IeHyjFG1Fg8KS/GnNcYQm0ajvWpD3oCOq8IcF7sCbRM=";
-    fetchMode = "url";
     buildDeps = [xz];
     makeInfo = "true";
     configureFlags = tripletNoNls;
@@ -251,7 +245,6 @@ in {
     version = "4.6.0";
     url = "https://mirrors.kernel.org/gnu/findutils/findutils-4.6.0.tar.gz";
     hash = "sha256-3tTJ9zcxzUj+w7a9rMzolkc7bY4zfpYS4WzxQxuxFp0=";
-    fetchMode = "url";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     postInstall = ''
@@ -266,7 +259,6 @@ in {
     version = "3.3";
     url = "https://mirrors.kernel.org/gnu/diffutils/diffutils-3.3.tar.xz";
     hash = "sha256-ol6JqKtl/e0XMeQYa+G7Jc2pZ4NLbflzWZzc1avfwZw=";
-    fetchMode = "url";
     buildDeps = [xz];
     makeInfo = "true";
     configureFlags = tripletNoNls;
@@ -284,7 +276,6 @@ in {
     version = "1.26";
     url = "https://mirrors.kernel.org/gnu/tar/tar-1.26.tar.bz2";
     hash = "sha256-WlNp9GRQKlmOk4ApwxDUs6vVHmu439BFZj5hyOqfbUE=";
-    fetchMode = "url";
     buildDeps = [bzip2];
     makeInfo = "true";
     configureFlags = tripletNoNls;
@@ -302,7 +293,6 @@ in {
     version = "1.5";
     url = "https://mirrors.kernel.org/gnu/gzip/gzip-1.5.tar.xz";
     hash = "sha256-msIKOEGhJGqL7dgA6h+5PvdlIVNdictZOX0mcCa2oXM=";
-    fetchMode = "url";
     buildDeps = [xz];
     makeInfo = "true";
     configureFlags = tripletBuildHost;
@@ -319,7 +309,6 @@ in {
     version = "2.7.1";
     url = "https://mirrors.kernel.org/gnu/patch/patch-2.7.1.tar.xz";
     hash = "sha256-kSS6RtsKvYc9CZXCyogOgSUmdrtsA+CjffxfYIqbDOs=";
-    fetchMode = "url";
     buildDeps = [xz];
     makeInfo = "true";
     configureFlags = tripletBuildHost;

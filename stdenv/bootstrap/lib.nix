@@ -312,4 +312,56 @@
     freeze_tree_mtimes .
     unset -f freeze_tree_mtimes
   '';
+
+  # Unpack a .tar.gz archive using only stage 1 posix-tools (ungz + untar).
+  # Used by stage 4b-4d builds before coreutils/tar exist.
+  unpackPosixGz = {
+    posix-tools,
+    src,
+    topDir,
+  }: ''
+    _aos_saved_pwd="$PWD"
+    ${posix-tools}/bin/mkdir "$TMPDIR/unpack"
+    ${posix-tools}/bin/ungz --file ${src} --output "$TMPDIR/src.tar"
+    cd "$TMPDIR/unpack"
+    ${posix-tools}/bin/untar --non-strict --file "$TMPDIR/src.tar"
+    cd "$_aos_saved_pwd"
+    ${posix-tools}/bin/rm "$TMPDIR/src.tar"
+    SRC="$TMPDIR/unpack/${topDir}"
+  '';
+
+  # Unpack a .tar.{gz,bz2,xz} archive using stage 1 posix-tools decompressors
+  # and stage 4/5 GNU tar into a writable destination directory.
+  unpackTarball = {
+    posix-tools,
+    tar,
+    src,
+    topDir,
+    dest ? "$TMPDIR/src",
+    format ? "gz",
+    usePosixUntar ? false,
+  }: let
+    decompressor =
+      if format == "gz"
+      then "${posix-tools}/bin/ungz"
+      else if format == "bz2"
+      then "${posix-tools}/bin/unbz2"
+      else if format == "xz"
+      then "${posix-tools}/bin/unxz"
+      else throw "stdenv/bootstrap/lib.nix: unsupported archive format '${format}'";
+    extractor =
+      if usePosixUntar
+      then "${posix-tools}/bin/untar --non-strict --file \"$TMPDIR/src.tar\""
+      else "${tar}/bin/tar xf \"$TMPDIR/src.tar\"";
+  in ''
+    _aos_saved_pwd="$PWD"
+    mkdir -p "$TMPDIR/unpack"
+    ${decompressor} --file ${src} --output "$TMPDIR/src.tar"
+    cd "$TMPDIR/unpack"
+    ${extractor}
+    cd "$_aos_saved_pwd"
+    rm -f "$TMPDIR/src.tar"
+    mv "$TMPDIR/unpack/${topDir}" "${dest}"
+    chmod -R u+w "${dest}"
+  '';
 }

@@ -153,6 +153,8 @@
           sed
           tar
           gzip
+          bzip2
+          xz
           diffutils
           patch
           bash
@@ -185,6 +187,9 @@
         help2man
         ;
     };
+
+    bzip2 = callPackage ./bzip2.nix {};
+    xz = callPackage ./xz.nix {};
   };
 
   manifestTools = mkManifestTools {
@@ -200,7 +205,7 @@ in
     directory = ./.;
     gccVersion = "11.5.0";
     manifestNames = manifestToolNames;
-    extraToolNames = [];
+    extraToolNames = ["bzip2" "xz"];
     compiler = gccRaw;
     compilerSource = ./gcc-export.nix;
     manifestToolOverrides =

@@ -11,9 +11,11 @@
   hostPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/binutils/binutils-2.15.tar.bz2";
-    sha256 = "1igaw1vps1j0l8zmm4npazjwj287kwxd1rqbbgy39nsrxg9njp5d";
+    hash = "sha256-e5ne66eeNityTbkj1bev1GpNOOkiraQFTq6ZuA3JqpM=";
   };
 in
   builtins.derivation {
@@ -24,7 +26,7 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${crossGccStage2}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
+        export PATH="${prev.coreutils}/bin:${crossGccStage2}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         # Dummy lex/flex/makeinfo for configure and install
@@ -35,8 +37,10 @@ in
         chmod +x "$TMPDIR/fakebin/lex" "$TMPDIR/fakebin/flex" "$TMPDIR/fakebin/makeinfo"
         export PATH="$TMPDIR/fakebin:$PATH"
 
-        mkdir -p "$TMPDIR/src"
-        (cd ${src} && tar cf - .) | (cd "$TMPDIR/src" && tar xf -)
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/src";
+        }}
         chmod -R u+w "$TMPDIR/src"
 
         # Configure and make execute helpers from this writable source tree.

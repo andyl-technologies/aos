@@ -5,7 +5,7 @@
   buildPlatform,
   hostPlatform,
 }: let
-  sources = import ./sources.nix;
+  sources = import ./sources.nix {system = buildPlatform.system;};
 
   binutils = import ./binutils.nix {
     inherit buildStdenv buildPackages buildPlatform hostPlatform sources;

@@ -113,21 +113,23 @@
 
   # 4e: GNU Make (file-by-file build, needs coreutils for cp -r)
   gnumake-tcc = import ./stage4-gnumake-tcc.nix {
-    inherit tinycc buildPlatform;
+    inherit tinycc posix-tools buildPlatform;
     bash = bash-tcc;
     coreutils = coreutils-tcc;
+    tar = tar-tcc;
   };
 
   # 4e2: GNU awk (file-by-file build, needed by binutils/gcc configure)
   gawk-tcc = import ./stage4-gawk-tcc.nix {
-    inherit tinycc buildPlatform;
+    inherit tinycc posix-tools buildPlatform;
     bash = bash-tcc;
     coreutils = coreutils-tcc;
+    tar = tar-tcc;
   };
 
   # 4f: binutils (configure+make, needs sed/grep/patch/coreutils/make/awk)
   binutils-tcc = import ./stage4-binutils-tcc.nix {
-    inherit tinycc buildPlatform;
+    inherit tinycc posix-tools buildPlatform;
     bash = bash-tcc;
     sed = sed-tcc;
     grep = grep-tcc;
@@ -136,11 +138,12 @@
     diffutils = diffutils-tcc;
     gnumake = gnumake-tcc;
     gawk = gawk-tcc;
+    tar = tar-tcc;
   };
 
   # 4g: GCC 2.95.3 (configure+make, needs everything + binutils-tcc)
   gcc-tcc = import ./stage4-gcc-tcc.nix {
-    inherit tinycc buildPlatform;
+    inherit tinycc posix-tools buildPlatform;
     bash = bash-tcc;
     sed = sed-tcc;
     grep = grep-tcc;
@@ -161,16 +164,17 @@
   # 5a: Core toolchain (linux-headers, glibc, self-hosted GCC, binutils)
 
   linuxHeaders = import ./stage5-linux-headers.nix {
-    inherit buildPlatform;
+    inherit posix-tools buildPlatform;
     bash = bash-tcc;
     coreutils = coreutils-tcc;
     gnumake = gnumake-tcc;
+    tar = tar-tcc;
   };
 
   glibc = import ./stage5-glibc.nix {
     gcc = gcc-tcc;
     binutils = binutils-tcc;
-    inherit linuxHeaders buildPlatform;
+    inherit linuxHeaders posix-tools buildPlatform;
     bash = bash-tcc;
     sed = sed-tcc;
     grep = grep-tcc;
@@ -179,13 +183,14 @@
     gnumake = gnumake-tcc;
     gawk = gawk-tcc;
     diffutils = diffutils-tcc;
+    tar = tar-tcc;
   };
 
   # GCC 2.95.3 self-hosted (compiled by gcc-tcc, linked against glibc)
   gcc = import ./stage5-gcc.nix {
     gcc = gcc-tcc;
     binutils = binutils-tcc;
-    inherit glibc linuxHeaders buildPlatform;
+    inherit glibc linuxHeaders posix-tools buildPlatform;
     bash = bash-tcc;
     sed = sed-tcc;
     grep = grep-tcc;
@@ -200,6 +205,7 @@
   # Stage 4 tool set — TCC-compiled, used to build the stage 5a toolchain.
   # These may have TCC codegen bugs; we move away from them ASAP.
   stage4-tools = {
+    inherit posix-tools;
     bash = bash-tcc;
     sed = sed-tcc;
     grep = grep-tcc;
@@ -370,7 +376,7 @@ in
   (import ./exports.nix {
     inherit buildPlatform;
     tools = {
-      inherit gcc glibc binutils linuxHeaders bash gnumake sed grep patch coreutils gawk findutils diffutils tar gzip;
+      inherit posix-tools gcc glibc binutils linuxHeaders bash gnumake sed grep patch coreutils gawk findutils diffutils tar gzip;
     };
   })
   // {

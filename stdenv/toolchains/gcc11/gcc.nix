@@ -11,34 +11,35 @@
   buildCxxRuntime ? null,
   installRuntimeLibraryLink ? false,
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
   buildRuntimeFlags =
     if buildCxxRuntime == null
     then ""
     else " -L${buildCxxRuntime}/lib";
 
-  gccSrc = builtins.fetchTarball {
+  gccSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-11.5.0/gcc-11.5.0.tar.xz";
-    sha256 = "1gd9gix3jgbmav964rrp8c8h2dp1mkszwyawvxgik6cw4r2hx9s3";
+    hash = "sha256-puIYaOrVRc+H8MAfhCduS1KB1nIJhZHByJYkHwk2NHg=";
   };
 
-  gmpSrc = builtins.fetchTarball {
+  gmpSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gmp/gmp-6.3.0.tar.xz";
-    sha256 = "1kc3dy4jxand0y118yb9715g9xy1fnzqgkwxy02vd57y2fhg2pcw";
+    hash = "sha256-o8K4AgG4nmhhb0rTC8Zq7kknw85Q4zkpyoGdXENTiJg=";
   };
 
-  mpfrSrc = builtins.fetchTarball {
+  mpfrSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/mpfr/mpfr-4.2.1.tar.xz";
-    sha256 = "1irpgc9aqyhgkwqk7cvib1dgr5v5hf4m0vaaknssyfpkjmab9ydq";
+    hash = "sha256-J3gHNTpnJpeJlpRa8T5Sgp46vXqaW3+yeTiU4Y8fy7I=";
   };
 
-  mpcSrc = builtins.fetchTarball {
+  mpcSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/mpc/mpc-1.3.1.tar.gz";
-    sha256 = "1b6layaybj039fajx8dpy2zvcfy7s02y3y4lficz16vac0fsd0jk";
+    hash = "sha256-q2QkkvXPiCt0qgy3MM1BCoHtzb7IlRg86TDnBsHHWbg=";
   };
 
-  islSrc = builtins.fetchTarball {
+  islSrc = fetchSrc {
     url = "https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.24.tar.bz2";
-    sha256 = "05rkpcwxm1cq0pp10vzkaadppyqylkx79p306js2xm869pibjfl9";
+    hash = "sha256-/PeN2WVsEOuM+fvV9ZoLawE4YgX+GTSzsoegoYmBRcA=";
   };
 
   mkGcc = import ../lib/mk-gcc.nix {

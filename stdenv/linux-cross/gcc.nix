@@ -49,16 +49,16 @@ in
         name = "unpack";
         script = ''
           mkdir source
-          (cd $src && tar cf - .) | (cd source && tar xf -)
+          tar xJf "$src" --strip-components=1 -C source
           chmod -R u+w source
 
           for dependency in gmp mpfr mpc isl; do
             mkdir "source/$dependency"
           done
-          (cd ${sources.gmp} && tar cf - .) | (cd source/gmp && tar xf -)
-          (cd ${sources.mpfr} && tar cf - .) | (cd source/mpfr && tar xf -)
-          (cd ${sources.mpc} && tar cf - .) | (cd source/mpc && tar xf -)
-          (cd ${sources.isl} && tar cf - .) | (cd source/isl && tar xf -)
+          tar xJf ${sources.gmp} --strip-components=1 -C source/gmp
+          tar xJf ${sources.mpfr} --strip-components=1 -C source/mpfr
+          tar xzf ${sources.mpc} --strip-components=1 -C source/mpc
+          tar xJf ${sources.isl} --strip-components=1 -C source/isl
           chmod -R u+w source/gmp source/mpfr source/mpc source/isl
 
           AOS_RUNTIME_SHELL="$CONFIG_SHELL" \

@@ -9,9 +9,11 @@
   hostPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.10.108.tar.gz";
-    sha256 = "1kggmp8gdbsaixp2qjj86jzzgz4kjvcnx8w7i1fbwr2bifaz0hzi";
+    hash = "sha256-r/k0VLLfM6A5QlPIl3xtNscgWkI69tjU4+HWffyeB/g=";
   };
 in
   builtins.derivation {
@@ -24,8 +26,10 @@ in
         set -eu
         export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.bash}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.diffutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.patch}/bin"
 
-        mkdir -p "$TMPDIR/linux-3.10.108"
-        (cd ${src} && tar cf - .) | (cd "$TMPDIR/linux-3.10.108" && tar xf -)
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/linux-3.10.108";
+        }}
         chmod -R u+w "$TMPDIR/linux-3.10.108"
 
         # Pin source helpers that configure or make can execute directly.

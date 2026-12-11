@@ -17,14 +17,16 @@
   targetPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-3.4.6/gcc-3.4.6.tar.bz2";
-    sha256 = "09v2s3ij1pxng9k3z4w98058lvd2m98jywiv5xfiwzxvnp1n5jwq";
+    hash = "sha256-d5GmAYeLdlZpAiuLNAn7ozzHL545NA/sivbQ5vct7Dk=";
   };
 
-  linuxSrc = builtins.fetchTarball {
+  linuxSrc = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v2.6/linux-2.6.9.tar.bz2";
-    sha256 = "1hrnvjlgr4alcs1xcvc98c4vx3bmnc42idp3bav8jnvd0n4kwmq2";
+    hash = "sha256-9dumNm6H6RI00bAGnP6mVbCkyzfql/iZIm8WmY5qufE=";
   };
 in
   builtins.derivation {
@@ -35,7 +37,7 @@ in
       "-c"
       ''
               set -eu
-              export PATH="${prev.coreutils}/bin:${crossGccStage2}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
+              export PATH="${prev.coreutils}/bin:${crossGccStage2}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
               export CONFIG_SHELL="${prev.bash}/bin/bash"
 
               # GCC 3.4's recursive configure rule exports CC_FOR_BUILD but
@@ -44,7 +46,10 @@ in
               export CFLAGS_FOR_BUILD="-O2 -static -DSSIZE_MAX=0x7fffffff"
               export LDFLAGS_FOR_BUILD="-static"
 
-              cp -r ${src} "$TMPDIR/src"
+              ${unpack {
+          src = src;
+          dest = "$TMPDIR/src";
+        }}
               chmod -R u+w "$TMPDIR/src"
 
               # Pin source helpers that configure or make can execute directly.
@@ -70,9 +75,13 @@ in
               for item in "${crossGlibc}/include"/*; do
                 ln -sf "$item" "$out/${targetPlatform.config}/sys-include/"
               done
-              cp -r ${linuxSrc}/include/linux "$out/${targetPlatform.config}/sys-include/" 2>/dev/null || true
-              cp -r ${linuxSrc}/include/asm-x86_64 "$out/${targetPlatform.config}/sys-include/asm" 2>/dev/null || true
-              cp -r ${linuxSrc}/include/asm-generic "$out/${targetPlatform.config}/sys-include/" 2>/dev/null || true
+              ${unpack {
+          src = linuxSrc;
+          dest = "$TMPDIR/linux-2.6.9";
+        }}
+              cp -r "$TMPDIR/linux-2.6.9/include/linux" "$out/${targetPlatform.config}/sys-include/" 2>/dev/null || true
+              cp -r "$TMPDIR/linux-2.6.9/include/asm-x86_64" "$out/${targetPlatform.config}/sys-include/asm" 2>/dev/null || true
+              cp -r "$TMPDIR/linux-2.6.9/include/asm-generic" "$out/${targetPlatform.config}/sys-include/" 2>/dev/null || true
               ln -sf "$out/${targetPlatform.config}/sys-include" "$out/${targetPlatform.config}/include"
 
               mkdir -p "$TMPDIR/build"

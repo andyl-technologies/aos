@@ -153,6 +153,8 @@
           sed
           tar
           gzip
+          bzip2
+          xz
           diffutils
           patch
           bash

@@ -8,14 +8,15 @@
   targetPlatform,
   ...
 }: let
-  gccSrc = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  gccSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-3.4.6/gcc-3.4.6.tar.bz2";
-    sha256 = "09v2s3ij1pxng9k3z4w98058lvd2m98jywiv5xfiwzxvnp1n5jwq";
+    hash = "sha256-d5GmAYeLdlZpAiuLNAn7ozzHL545NA/sivbQ5vct7Dk=";
   };
 
-  linuxSrc = builtins.fetchTarball {
+  linuxSrc = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v2.6/linux-2.6.9.tar.bz2";
-    sha256 = "1hrnvjlgr4alcs1xcvc98c4vx3bmnc42idp3bav8jnvd0n4kwmq2";
+    hash = "sha256-9dumNm6H6RI00bAGnP6mVbCkyzfql/iZIm8WmY5qufE=";
   };
 
   mkGcc = import ../lib/mk-gcc.nix {
@@ -64,14 +65,17 @@ in
       done
       # A completed tier's libc already supplies the matching kernel headers.
       # Preserve those links; only bootstrap libc needs the source fallback.
+      if [ ! -e "$out/${targetPlatform.config}/sys-include/linux" ] || [ ! -e "$out/${targetPlatform.config}/sys-include/asm" ] || [ ! -e "$out/${targetPlatform.config}/sys-include/asm-generic" ]; then
+        aos_unpack_archive ${linuxSrc} "$TMPDIR/linux-2.6.9"
+      fi
       if [ ! -e "$out/${targetPlatform.config}/sys-include/linux" ]; then
-        cp -r ${linuxSrc}/include/linux "$out/${targetPlatform.config}/sys-include/"
+        cp -r "$TMPDIR/linux-2.6.9/include/linux" "$out/${targetPlatform.config}/sys-include/"
       fi
       if [ ! -e "$out/${targetPlatform.config}/sys-include/asm" ]; then
-        cp -r ${linuxSrc}/include/asm-i386 "$out/${targetPlatform.config}/sys-include/asm"
+        cp -r "$TMPDIR/linux-2.6.9/include/asm-i386" "$out/${targetPlatform.config}/sys-include/asm"
       fi
       if [ ! -e "$out/${targetPlatform.config}/sys-include/asm-generic" ]; then
-        cp -r ${linuxSrc}/include/asm-generic "$out/${targetPlatform.config}/sys-include/"
+        cp -r "$TMPDIR/linux-2.6.9/include/asm-generic" "$out/${targetPlatform.config}/sys-include/"
       fi
       ln -sf "$out/${targetPlatform.config}/sys-include" "$out/${targetPlatform.config}/include"
     '';
