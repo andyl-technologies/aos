@@ -21,13 +21,13 @@
 //! cancellation fails closed for it; the requeue and finalization paths own
 //! its recovery.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
-use super::worker::OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS;
 use super::OciGcGenerationRecord;
+use super::worker::OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS;
 use crate::backend::Statement;
-use crate::db::validate_key_bytes;
 use crate::db::Database;
+use crate::db::validate_key_bytes;
 
 /// Durable failure detail recorded on a run an operator cancelled before apply.
 pub const OCI_GC_CANCELLED_REASON: &str = "cancelled by operator before apply";
@@ -84,22 +84,32 @@ impl Database {
 
         // The CAS on state and version loses to a concurrent apply, expiry
         // sweep, or cancellation. Re-reading classifies that race exactly.
+        // Retire never-claimable pending placement actions in the same
+        // transaction so cancelled plans never leak pending rows (OCI-19).
         let cancelled = self
             .backend
-            .checked_batch(&[Statement::new(
-                "UPDATE oci_gc_runs SET state = 'aborted', finished_at = ?4,
-                     last_error = ?5, resource_version = resource_version + 1
-                 WHERE id = ?1 AND registry_id = ?2 AND state = 'planned'
-                   AND resource_version = ?3",
-                vals![
-                    input.generation_id,
-                    input.registry_id,
-                    input.expected_resource_version,
-                    input.now,
-                    OCI_GC_CANCELLED_REASON
-                ],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE oci_gc_runs SET state = 'aborted', finished_at = ?4,
+                         last_error = ?5, resource_version = resource_version + 1
+                     WHERE id = ?1 AND registry_id = ?2 AND state = 'planned'
+                       AND resource_version = ?3",
+                    vals![
+                        input.generation_id,
+                        input.registry_id,
+                        input.expected_resource_version,
+                        input.now,
+                        OCI_GC_CANCELLED_REASON
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "DELETE FROM oci_gc_placement_actions
+                     WHERE run_id = ?1 AND registry_id = ?2 AND state = 'pending'",
+                    vals![input.generation_id, input.registry_id],
+                )
+                .unchecked(),
+            ])
             .await;
 
         let current = self

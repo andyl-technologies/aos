@@ -634,12 +634,15 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
     let epoch_after_revert = mutation_epoch(&db, registry_id).await;
     assert_eq!(epoch_after_revert, epoch_after_shared_root + 1);
 
-    // The periodic re-index rewrites an unchanged projection. Keeping the
-    // epoch keeps provider inventories and GC plans of the registry current.
+    // Every container-release projection rewrite is a catalog-affecting OCI
+    // writer and unconditionally advances mutation_epoch (OCI-2).
     db.apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
         .await
         .unwrap();
-    assert_eq!(mutation_epoch(&db, registry_id).await, epoch_after_revert);
+    assert_eq!(
+        mutation_epoch(&db, registry_id).await,
+        epoch_after_revert + 1
+    );
     assert!(db.has_container_release_catalog(registry_id).await.unwrap());
 
     db.backend

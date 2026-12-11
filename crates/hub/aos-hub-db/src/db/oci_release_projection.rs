@@ -320,37 +320,26 @@ fn extend_release_projection(
 /// Builds the guarded epoch update for a snapshot that touches the
 /// container-release projection.
 ///
-/// `unchanged_since` is the epoch observed with an identical stored
-/// projection. The epoch then stays put only while it still equals that
-/// value; otherwise, and whenever `unchanged_since` is `None`, it advances.
-/// Either way the update fails closed while a GC registry lock is held.
+/// Every container-release projection rewrite is a catalog-affecting OCI
+/// writer: it locks and unconditionally advances `mutation_epoch` while
+/// failing closed whenever an OCI GC registry lock or collecting purge fence
+/// is held.
 pub(super) fn container_release_projection_epoch_statement(
     registry_id: i64,
     indexed_at: i64,
-    unchanged_since: Option<i64>,
+    _unchanged_since: Option<i64>,
 ) -> CheckedStatement {
-    match unchanged_since {
-        Some(epoch) => Statement::new(
-            "UPDATE oci_registry_state
-             SET mutation_epoch = mutation_epoch
-                   + CASE WHEN mutation_epoch = ?3 THEN 0 ELSE 1 END,
-                 updated_at = CASE WHEN mutation_epoch = ?3 THEN updated_at ELSE ?2 END
-             WHERE registry_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                 WHERE registry_lock.registry_id = ?1)",
-            vals![registry_id, indexed_at, epoch],
-        )
-        .expecting(1),
-        None => Statement::new(
-            "UPDATE oci_registry_state
-             SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-             WHERE registry_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                 WHERE registry_lock.registry_id = ?1)",
-            vals![registry_id, indexed_at],
-        )
-        .expecting(1),
-    }
+    Statement::new(
+        "UPDATE oci_registry_state
+         SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+         WHERE registry_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+             WHERE registry_lock.registry_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+             WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
+        vals![registry_id, indexed_at],
+    )
+    .expecting(1)
 }
 
 #[cfg(test)]
@@ -387,19 +376,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unchanged_projection_keeps_only_the_observed_epoch() {
+    async fn container_release_projection_always_advances_epoch_and_enforces_lock_and_fence() {
         let (db, registry_id) = registry_with_epoch(7).await;
 
-        let kept = container_release_projection_epoch_statement(registry_id, 2, Some(7));
-        assert_eq!(epoch_after(&db, kept).await, 7);
+        let same_epoch = container_release_projection_epoch_statement(registry_id, 2, Some(7));
+        assert_eq!(epoch_after(&db, same_epoch).await, 8);
 
-        // A writer advanced the epoch after the projection was compared, so
-        // the compared rows may be stale and the rewrite advances it again.
         let stale = container_release_projection_epoch_statement(registry_id, 3, Some(6));
-        assert_eq!(epoch_after(&db, stale).await, 8);
+        assert_eq!(epoch_after(&db, stale).await, 9);
 
         let changed = container_release_projection_epoch_statement(registry_id, 4, None);
-        assert_eq!(epoch_after(&db, changed).await, 9);
+        assert_eq!(epoch_after(&db, changed).await, 10);
+
+        // Fails closed while an OCI GC registry lock is held.
+        let digest = aos_oci_types::Sha256Digest::digest(b"proj-lock-run").to_string();
+        db.backend
+            .execute(
+                "INSERT INTO oci_gc_runs
+                   (id, registry_id, actor_id, plan_idempotency_key,
+                    apply_idempotency_key, state, captured_mutation_epoch,
+                    applied_mutation_epoch, policy_resource_version, policy_digest,
+                    root_set_digest, placement_inventory_digest, topology_digest,
+                    plan_digest, confirmation_hash, inventory_object_count,
+                    inventory_byte_size, reachable_object_count, planned_bytes,
+                    planned_objects, deleted_object_count, deleted_byte_size,
+                    placement_action_count, expires_at, created_at, applied_at,
+                    finished_at, last_error, resource_version)
+                 VALUES ('proj-lock-run', ?1, 'op', 'proj-lock-run', 'apply-1',
+                         'applying', 10, 10, 0, ?2, ?2, ?2, ?2, ?2, ?2,
+                         0, 0, 0, 0, 0, 0, 0, 0, 100, 1, 2, NULL, NULL, 1)",
+                &vals![registry_id, digest],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+                 VALUES (?1, 'proj-lock-run', 5)",
+                &vals![registry_id],
+            )
+            .await
+            .unwrap();
+        let locked = container_release_projection_epoch_statement(registry_id, 5, Some(10));
+        assert!(db.backend.checked_batch(&[locked]).await.is_err());
+
+        db.backend
+            .execute(
+                "DELETE FROM oci_gc_registry_locks WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await
+            .unwrap();
+
+        // Fails closed while a collecting purge fence is held.
+        db.backend
+            .execute(
+                "INSERT INTO oci_registry_purge_fences
+                   (registry_id, actor_id, idempotency_key,
+                    registry_resource_version, captured_mutation_epoch,
+                    state, created_at, aborted_at, resource_version)
+                 VALUES (?1, 'op', 'fence-1', 1, 10, 'collecting', 6, NULL, 1)",
+                &vals![registry_id],
+            )
+            .await
+            .unwrap();
+        let fenced = container_release_projection_epoch_statement(registry_id, 6, None);
+        assert!(db.backend.checked_batch(&[fenced]).await.is_err());
     }
 
     #[tokio::test]

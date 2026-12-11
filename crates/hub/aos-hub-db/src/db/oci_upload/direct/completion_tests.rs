@@ -129,14 +129,16 @@ async fn completion_contract(
     admission.logical_fingerprint = admission.fingerprint(&input.deployment_id).unwrap();
     let mut exhausted_upload = upload.clone();
     exhausted_upload.resource_version = i64::MAX;
-    assert!(Database::complete_direct_oci_upload_statements(
-        &exhausted_upload,
-        &admission,
-        9000,
-        row.id,
-        input.now,
-    )
-    .is_err());
+    assert!(
+        Database::complete_direct_oci_upload_statements(
+            &exhausted_upload,
+            &admission,
+            9000,
+            row.id,
+            input.now,
+        )
+        .is_err()
+    );
     let scope = db
         .registry_authorization_scope(input.registry_id)
         .await
@@ -166,8 +168,8 @@ async fn completion_contract(
     alternate.session_id = format!("oci-alternate-{index}");
     alternate.intent.client_operation_id = "bb".repeat(32);
     alternate.logical_fingerprint = alternate.fingerprint(&input.deployment_id).unwrap();
-    assert!(db
-        .admit_direct_upload(
+    assert!(
+        db.admit_direct_upload(
             &input.deployment_id,
             &alternate,
             &scope,
@@ -175,17 +177,19 @@ async fn completion_contract(
             input.now
         )
         .await
-        .is_err());
-    assert!(db
-        .direct_upload_session(&input.deployment_id, &alternate.session_id)
-        .await
-        .unwrap()
-        .is_none());
+        .is_err()
+    );
+    assert!(
+        db.direct_upload_session(&input.deployment_id, &alternate.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let overdue = input.expires_at + 1;
     assert!(db.expire_oci_upload(&upload.id, overdue).await.is_err());
     assert_eq!(db.expire_due_oci_uploads(overdue, 10).await.unwrap(), 0);
-    assert!(db
-        .cancel_oci_upload(
+    assert!(
+        db.cancel_oci_upload(
             &upload.id,
             &upload.writer_id,
             &upload.token_id,
@@ -193,7 +197,8 @@ async fn completion_contract(
             input.now
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert_eq!(
         db.direct_oci_upload_for_actor_recovery(&input.deployment_id, &input.actor, &upload.id)
             .await
@@ -244,8 +249,8 @@ async fn completion_contract(
         let release = Database::abort_direct_oci_upload_statements(&upload, overdue).unwrap();
         let mut stale = current.clone();
         stale.resource_version = WireInteger::new(1);
-        assert!(db
-            .report_direct_abort_checked(
+        assert!(
+            db.report_direct_abort_checked(
                 &input.deployment_id,
                 &stale,
                 &evidence,
@@ -253,7 +258,8 @@ async fn completion_contract(
                 overdue
             )
             .await
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
             db.direct_oci_upload_for_actor_recovery(&input.deployment_id, &input.actor, &upload.id)
                 .await
@@ -442,8 +448,8 @@ async fn completion_contract(
     // A lost final CAS must roll back physical catalogue and all logical quota effects.
     let mut stale = record.clone();
     stale.resource_version = WireInteger::new(1);
-    assert!(db
-        .commit_direct_upload(
+    assert!(
+        db.commit_direct_upload(
             &input.deployment_id,
             &stale,
             &evidence,
@@ -452,7 +458,8 @@ async fn completion_contract(
             input.now
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert_eq!(
         db.direct_oci_upload_for_actor_recovery(&input.deployment_id, &input.actor, &upload.id)
             .await
@@ -616,4 +623,146 @@ async fn native_oci_source_requires_committed_exact_owner_and_materialization() 
     completed.materialization_binding_id = Some(20);
     completed.writer_id = "another-account".into();
     assert!(db.validate_direct_oci_source(&completed).await.is_err());
+}
+
+#[tokio::test]
+async fn direct_oci_existing_object_presence_bumps_epoch_and_enforces_lock_and_fence() {
+    let (db, input) = fixture().await;
+    let placement = db
+        .list_surface_placements(SurfaceTarget::Registry(input.registry_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let evidence = db
+        .record_oci_uploaded_object(
+            input.registry_id,
+            placement.id,
+            input.expected_digest,
+            input.expected_size,
+            "\"dedup-etag\"",
+            input.now,
+        )
+        .await
+        .unwrap();
+
+    let epoch_before: i64 = db
+        .backend
+        .query_opt(
+            "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
+            &vals![input.registry_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+
+    let stmts = db
+        .direct_oci_object_presence_statements(
+            input.registry_id,
+            placement.id,
+            input.expected_digest,
+            input.expected_size,
+            "\"dedup-etag\"",
+            input.now + 1,
+            evidence.surface_object_id,
+        )
+        .await
+        .unwrap();
+    db.backend.checked_batch(&stmts).await.unwrap();
+
+    let epoch_after: i64 = db
+        .backend
+        .query_opt(
+            "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
+            &vals![input.registry_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        epoch_after,
+        epoch_before + 1,
+        "existing-object direct presence must advance mutation_epoch (OCI-2)"
+    );
+
+    // Fails closed under an active GC registry lock.
+    let run_digest = Sha256Digest::digest(b"direct-oci2-lock").to_string();
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_runs
+               (id, registry_id, actor_id, plan_idempotency_key,
+                apply_idempotency_key, state, captured_mutation_epoch,
+                applied_mutation_epoch, policy_resource_version, policy_digest,
+                root_set_digest, placement_inventory_digest, topology_digest,
+                plan_digest, confirmation_hash, inventory_object_count,
+                inventory_byte_size, reachable_object_count, planned_bytes,
+                planned_objects, deleted_object_count, deleted_byte_size,
+                placement_action_count, expires_at, created_at, applied_at,
+                finished_at, last_error, resource_version)
+             VALUES ('direct-oci2-lock', ?1, 'op', 'direct-oci2-lock', 'apply-1',
+                     'applying', ?2, ?2, 0, ?3, ?3, ?3, ?3, ?3, ?3, 0, 0, 0, 0,
+                     0, 0, 0, 0, ?4, 1, 2, NULL, NULL, 1)",
+            &vals![input.registry_id, epoch_after, run_digest, input.now + 500],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+             VALUES (?1, 'direct-oci2-lock', ?2)",
+            &vals![input.registry_id, input.now + 2],
+        )
+        .await
+        .unwrap();
+    let locked_stmts = db
+        .direct_oci_object_presence_statements(
+            input.registry_id,
+            placement.id,
+            input.expected_digest,
+            input.expected_size,
+            "\"dedup-etag\"",
+            input.now + 2,
+            evidence.surface_object_id,
+        )
+        .await
+        .unwrap();
+    assert!(db.backend.checked_batch(&locked_stmts).await.is_err());
+
+    // Fails closed under a collecting purge fence.
+    db.backend
+        .execute(
+            "DELETE FROM oci_gc_registry_locks WHERE registry_id = ?1",
+            &vals![input.registry_id],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO oci_registry_purge_fences
+               (registry_id, actor_id, idempotency_key,
+                registry_resource_version, captured_mutation_epoch,
+                state, created_at, aborted_at, resource_version)
+             VALUES (?1, 'op', 'direct-oci2-fence', 1, ?2, 'collecting', ?3, NULL, 1)",
+            &vals![input.registry_id, epoch_after, input.now + 3],
+        )
+        .await
+        .unwrap();
+    let fenced_stmts = db
+        .direct_oci_object_presence_statements(
+            input.registry_id,
+            placement.id,
+            input.expected_digest,
+            input.expected_size,
+            "\"dedup-etag\"",
+            input.now + 3,
+            evidence.surface_object_id,
+        )
+        .await
+        .unwrap();
+    assert!(db.backend.checked_batch(&fenced_stmts).await.is_err());
 }

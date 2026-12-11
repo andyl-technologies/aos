@@ -3335,3 +3335,101 @@ async fn upload_resumes_after_materialization_before_evidence_and_rejects_wrong_
         0
     );
 }
+
+#[tokio::test]
+async fn expired_completing_upload_is_taken_over_and_settled_on_retry() {
+    let registry = spawn_registry("private", true, "hub_auth").await;
+    let token = exchange_oci_token(&registry, &["repository:aos:pull,push"]).await;
+    let owner = registry.keys.verify_oci_claims(&token).unwrap().sub;
+    let bytes = b"expired-completing-takeover-bytes";
+    let digest = Sha256Digest::digest(bytes);
+
+    let started = registry
+        .http
+        .post(format!("{}v2/aos/blobs/uploads/", registry.origin))
+        .bearer_auth(&token)
+        .body(Vec::new())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let upload_url = resolved_location(&registry, started.headers()[LOCATION].to_str().unwrap());
+    let upload_id = url::Url::parse(&upload_url)
+        .unwrap()
+        .path_segments()
+        .unwrap()
+        .next_back()
+        .unwrap()
+        .to_string();
+
+    let patch = registry
+        .http
+        .patch(&upload_url)
+        .bearer_auth(&token)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_RANGE, format!("0-{}", bytes.len() - 1))
+        .body(bytes.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status(), StatusCode::ACCEPTED);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let staged = registry
+        .db
+        .oci_upload(&upload_id, &owner, &owner, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        registry
+            .db
+            .claim_oci_upload(&ClaimOciUpload {
+                upload_id: upload_id.clone(),
+                writer_id: owner.clone(),
+                token_id: owner.clone(),
+                expected_resource_version: staged.resource_version,
+                materialization_placement_id: staged.staging_placement_id.unwrap(),
+                materialization_placement_resource_version: staged
+                    .staging_placement_resource_version
+                    .unwrap(),
+                materialization_binding_id: staged.staging_binding_id.unwrap(),
+                materialization_binding_write_revision: staged
+                    .staging_binding_write_revision
+                    .unwrap(),
+                digest,
+                now: now - 1000,
+                lease_expires_at: now - 10,
+            })
+            .await
+            .unwrap(),
+        OciBlobClaimOutcome::Claimed
+    );
+
+    // Simulate the original completing replica dying and its lease expiring.
+    // A retry PUT on another replica must take over the expired completing
+    // claim and settle the upload instead of returning 404 (OCI-5).
+    let completed = registry
+        .http
+        .put(&upload_url)
+        .query(&[("digest", digest.to_string())])
+        .bearer_auth(&token)
+        .body(Vec::new())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(completed.status(), StatusCode::CREATED);
+
+    let fetched = registry
+        .http
+        .get(format!("{}v2/aos/blobs/{digest}", registry.origin))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), bytes);
+}

@@ -16,24 +16,24 @@ pub(super) mod observations;
 use std::collections::BTreeMap;
 
 use aos_oci_types::{RepositoryName, Sha256Digest};
-use axum::body::{to_bytes, Body};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use futures_util::TryStreamExt as _;
 use uuid::Uuid;
 
 use super::{
-    add_distribution_version, distribution_error_response, unavailable_response,
-    DistributionErrorCode, OciRequest, RegistryRecord, RpcService,
+    DistributionErrorCode, OciRequest, RegistryRecord, RpcService, add_distribution_version,
+    distribution_error_response, unavailable_response,
 };
 use crate::surface_write::SurfaceWriteProvider;
-use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_db::db::AppendOciUploadChunk;
 use aos_hub_db::db::BeginOciUpload;
 use aos_hub_db::db::BindingWriteRevisionRecord;
 use aos_hub_db::db::ClaimOciUpload;
 use aos_hub_db::db::CompleteOciUpload;
 use aos_hub_db::db::Database;
+use aos_hub_db::db::OCI_MAX_SESSION_SECONDS;
 use aos_hub_db::db::OciBlobClaimOutcome;
 use aos_hub_db::db::OciRepositoryRecord;
 use aos_hub_db::db::OciUploadChunkRecord;
@@ -42,12 +42,13 @@ use aos_hub_db::db::OciUploadRecord;
 use aos_hub_db::db::RenewOciUploadCompletionLease;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::db::SurfaceTarget;
-use aos_hub_db::db::OCI_MAX_SESSION_SECONDS;
-use aos_hub_db::hybrid_ingress::oci_chunk_range_matches;
+use aos_hub_db::db::TakeoverExpiredCompletingOciUpload;
+use aos_hub_db::db::oci_blob_object_key;
+use aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER;
 use aos_hub_db::hybrid_ingress::HybridOciChunkAdmission;
 use aos_hub_db::hybrid_ingress::HybridOciChunkCompletionRequest;
-use aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER;
 use aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_CHUNK_BYTES;
+use aos_hub_db::hybrid_ingress::oci_chunk_range_matches;
 use aos_hub_model::storage::MultipartAbortOutcome;
 use aos_hub_model::storage::PartTag;
 
@@ -274,29 +275,31 @@ impl RpcService {
             Ok(owner) => owner,
             Err(response) => return response,
         };
-        if self.hybrid_delivery && method == Method::PUT
-            && let OciRequest::Manifest { reference, .. } = &request {
-                let phase = headers
-                    .get(HYBRID_UPLOAD_PHASE_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                let Some(phase) = phase else {
-                    return unavailable_response("manifest requires Worker-local staging", false);
-                };
-                return self
-                    .serve_hybrid_manifest(
-                        registry,
-                        repository,
-                        owner,
-                        authority,
-                        reference.clone(),
-                        headers,
-                        query,
-                        body,
-                        &phase,
-                    )
-                    .await;
-            }
+        if self.hybrid_delivery
+            && method == Method::PUT
+            && let OciRequest::Manifest { reference, .. } = &request
+        {
+            let phase = headers
+                .get(HYBRID_UPLOAD_PHASE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let Some(phase) = phase else {
+                return unavailable_response("manifest requires Worker-local staging", false);
+            };
+            return self
+                .serve_hybrid_manifest(
+                    registry,
+                    repository,
+                    owner,
+                    authority,
+                    reference.clone(),
+                    headers,
+                    query,
+                    body,
+                    &phase,
+                )
+                .await;
+        }
         if let Some(phase) = headers
             .get(HYBRID_UPLOAD_PHASE_HEADER)
             .and_then(|value| value.to_str().ok())
@@ -681,9 +684,9 @@ impl RpcService {
         }
 
         let (staging_object_key, external) = if external {
-            use aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePreparation;
             use aos_hub_db::storage_authority::external_object::oci::OciUploadOriginal;
             use aos_hub_db::storage_authority::external_object::oci::OciWriterOriginal;
+            use aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePreparation;
             let authenticated = manifest::authority::HybridManifestAuthority::resolve(
                 self, registry, repository, authority, headers,
             )
@@ -1393,15 +1396,15 @@ impl RpcService {
                         .oci_upload_references_staging_key(upload_id, &staging_object_key)
                         .await,
                     Ok(false)
-                )
-                    && let Err(error) = writer.delete(&staging_object_key).await {
-                        tracing::warn!(
-                            upload_id,
-                            staging_object_key,
-                            %error,
-                            "failed to delete unreferenced staged OCI chunk"
-                        );
-                    }
+                ) && let Err(error) = writer.delete(&staging_object_key).await
+                {
+                    tracing::warn!(
+                        upload_id,
+                        staging_object_key,
+                        %error,
+                        "failed to delete unreferenced staged OCI chunk"
+                    );
+                }
                 upload_error(
                     StatusCode::CONFLICT,
                     DistributionErrorCode::BlobUploadInvalid,
@@ -1465,13 +1468,13 @@ impl RpcService {
         if cleanup.upload.cleanup_state != "complete"
             && let Err(error) =
                 cleanup_upload_staging(&self.db, self.surface_write.as_ref(), &cleanup, now()).await
-            {
-                tracing::warn!(
-                    upload_id,
-                    %error,
-                    "cancelled OCI upload left staging cleanup pending"
-                );
-            }
+        {
+            tracing::warn!(
+                upload_id,
+                %error,
+                "cancelled OCI upload left staging cleanup pending"
+            );
+        }
         let mut response = StatusCode::NO_CONTENT.into_response();
         add_distribution_version(&mut response);
         response
@@ -1536,9 +1539,35 @@ impl RpcService {
             }
         }
 
-        let upload = match self.db.oci_upload(upload_id, owner, owner, now()).await {
+        let lookup_now = now();
+        let mut expired_completing_takeover = false;
+        let upload = match self
+            .db
+            .oci_upload(upload_id, owner, owner, lookup_now)
+            .await
+        {
             Ok(Some(upload)) if upload.repository_id == repository.id => upload,
-            Ok(_) => return upload_unknown(),
+            Ok(Some(_)) => return upload_unknown(),
+            Ok(None) => {
+                // Another replica may resume finalization after the original
+                // holder's completion lease expired. Take over via a CAS on
+                // resource_version instead of returning 404 (OCI-5).
+                match self
+                    .db
+                    .expired_completing_oci_upload(upload_id, owner, owner, lookup_now)
+                    .await
+                {
+                    Ok(Some(expired))
+                        if expired.repository_id == repository.id
+                            && expired.final_digest == Some(digest) =>
+                    {
+                        expired_completing_takeover = true;
+                        expired
+                    }
+                    Ok(_) => return upload_unknown(),
+                    Err(_) => return unavailable_response("upload status is unavailable", false),
+                }
+            }
             Err(_) => return unavailable_response("upload status is unavailable", false),
         };
         if upload.state == "complete" {
@@ -1621,48 +1650,92 @@ impl RpcService {
         } else {
             (false, completion_expires_at)
         };
-        let claim = match self
-            .db
-            .claim_oci_upload(&ClaimOciUpload {
-                upload_id: upload_id.to_string(),
-                writer_id: owner.to_string(),
-                token_id: owner.to_string(),
-                expected_resource_version: upload.resource_version,
-                materialization_placement_id: materialization_placement.id,
-                materialization_placement_resource_version: materialization_placement
-                    .resource_version,
-                materialization_binding_id: materialization_revision.binding_id,
-                materialization_binding_write_revision: materialization_revision.revision,
-                digest,
-                now: claim_now,
-                lease_expires_at: completion_expires_at,
-            })
-            .await
+        let (claim, claimed) = if expired_completing_takeover
+            || (upload.state == "completing" && upload.expires_at <= claim_now)
         {
-            Ok(claim) => claim,
-            Err(_) => {
-                return upload_error(
-                    StatusCode::CONFLICT,
-                    DistributionErrorCode::BlobUploadInvalid,
-                    "upload finalization raced; verify the blob before retrying",
-                );
+            if is_external_oci {
+                return upload_unknown();
             }
-        };
-        let claimed = match self.db.oci_upload(upload_id, owner, owner, now()).await {
-            Ok(Some(upload)) if upload.state == "completing" => upload,
-            Ok(Some(upload)) if upload.state == "complete" => {
-                return if upload.final_digest == Some(digest) {
-                    completed_upload_response(repository, digest)
-                } else {
-                    upload_error(
-                        StatusCode::BAD_REQUEST,
-                        DistributionErrorCode::DigestInvalid,
-                        "declared digest does not match the completed upload",
-                    )
-                };
-            }
-            Ok(_) => return upload_unknown(),
-            Err(_) => return unavailable_response("upload status is unavailable", false),
+            let taken_over = match self
+                .db
+                .takeover_expired_completing_oci_upload(&TakeoverExpiredCompletingOciUpload {
+                    upload_id: upload_id.to_string(),
+                    expected_resource_version: upload.resource_version,
+                    digest,
+                    now: claim_now,
+                    lease_expires_at: completion_expires_at,
+                })
+                .await
+            {
+                Ok(claimed) => claimed,
+                Err(_) => {
+                    return upload_error(
+                        StatusCode::CONFLICT,
+                        DistributionErrorCode::BlobUploadInvalid,
+                        "upload completion takeover raced; verify the blob before retrying",
+                    );
+                }
+            };
+            let outcome = match self
+                .db
+                .oci_upload_completion_claim_outcome(&taken_over.id, digest)
+                .await
+            {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) | Err(_) => {
+                    return upload_error(
+                        StatusCode::CONFLICT,
+                        DistributionErrorCode::BlobUploadInvalid,
+                        "upload finalization raced; verify the blob before retrying",
+                    );
+                }
+            };
+            (outcome, taken_over)
+        } else {
+            let claim = match self
+                .db
+                .claim_oci_upload(&ClaimOciUpload {
+                    upload_id: upload_id.to_string(),
+                    writer_id: owner.to_string(),
+                    token_id: owner.to_string(),
+                    expected_resource_version: upload.resource_version,
+                    materialization_placement_id: materialization_placement.id,
+                    materialization_placement_resource_version: materialization_placement
+                        .resource_version,
+                    materialization_binding_id: materialization_revision.binding_id,
+                    materialization_binding_write_revision: materialization_revision.revision,
+                    digest,
+                    now: claim_now,
+                    lease_expires_at: completion_expires_at,
+                })
+                .await
+            {
+                Ok(claim) => claim,
+                Err(_) => {
+                    return upload_error(
+                        StatusCode::CONFLICT,
+                        DistributionErrorCode::BlobUploadInvalid,
+                        "upload finalization raced; verify the blob before retrying",
+                    );
+                }
+            };
+            let claimed = match self.db.oci_upload(upload_id, owner, owner, now()).await {
+                Ok(Some(upload)) if upload.state == "completing" => upload,
+                Ok(Some(upload)) if upload.state == "complete" => {
+                    return if upload.final_digest == Some(digest) {
+                        completed_upload_response(repository, digest)
+                    } else {
+                        upload_error(
+                            StatusCode::BAD_REQUEST,
+                            DistributionErrorCode::DigestInvalid,
+                            "declared digest does not match the completed upload",
+                        )
+                    };
+                }
+                Ok(_) => return upload_unknown(),
+                Err(_) => return unavailable_response("upload status is unavailable", false),
+            };
+            (claim, claimed)
         };
         let (placement, revision) = match exact_upload_placement(
             &self.db,
@@ -1851,17 +1924,17 @@ impl RpcService {
             .placement_writer_at_revision(&placement, &revision)
             .await
             && let Some(provider_upload_id) = provider_upload_id
-                && let Err(error) = writer
-                    .settle_multipart(&oci_blob_object_key(digest), &provider_upload_id)
-                    .await
-                {
-                    tracing::warn!(
-                        upload_id,
-                        provider_upload_id,
-                        %error,
-                        "failed to settle completed OCI multipart upload"
-                    );
-                }
+            && let Err(error) = writer
+                .settle_multipart(&oci_blob_object_key(digest), &provider_upload_id)
+                .await
+        {
+            tracing::warn!(
+                upload_id,
+                provider_upload_id,
+                %error,
+                "failed to settle completed OCI multipart upload"
+            );
+        }
         let cleanup = OciUploadCleanupRecord {
             upload: completed,
             chunks,
@@ -1972,9 +2045,9 @@ impl RpcService {
             let external =
                 !binding.is_instance_default && matches!(binding.kind.as_str(), "s3" | "r2");
             let (evidence, external_preparation) = if external {
-                use aos_hub_db::storage_authority::external_object::oci::materialization::ExternalOciMaterialization;
                 use aos_hub_db::storage_authority::external_object::oci::OciUploadOriginal;
                 use aos_hub_db::storage_authority::external_object::oci::OciWriterOriginal;
+                use aos_hub_db::storage_authority::external_object::oci::materialization::ExternalOciMaterialization;
                 let (upload, authenticated, registry, repository) = business.ok_or(())?;
                 let authenticated = authenticated.ok_or(())?;
                 let write_authority = self
@@ -2438,9 +2511,9 @@ pub(crate) fn parse_start_query(query: &str) -> Result<StartQuery, &'static str>
             && !query
                 .split('&')
                 .any(|field| field.strip_prefix("size=") == Some(size.to_string().as_str()))
-            {
-                return Err("direct OCI size must be canonical decimal");
-            }
+        {
+            return Err("direct OCI size must be canonical decimal");
+        }
     }
     Ok(StartQuery {
         mount,
@@ -2534,9 +2607,10 @@ fn upload_progress_response(
             .insert("docker-upload-uuid", upload_id);
     }
     if offset > 0
-        && let Ok(range) = HeaderValue::from_str(&format!("0-{}", offset - 1)) {
-            response.headers_mut().insert(header::RANGE, range);
-        }
+        && let Ok(range) = HeaderValue::from_str(&format!("0-{}", offset - 1))
+    {
+        response.headers_mut().insert(header::RANGE, range);
+    }
     add_distribution_version(&mut response);
     response
 }

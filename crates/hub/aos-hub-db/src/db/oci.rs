@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{
     Annotations, Descriptor, ImageConfig, ImageIndex, ImageManifest, ManifestReference, MediaType,
     Platform, RepositoryName, Sha256Digest, Tag,
@@ -22,8 +22,8 @@ use crate::backend::Statement;
 use crate::value::Row;
 
 use super::{
-    portable_relational_id, ContainerReleaseDescriptorRole, Database,
-    VerifiedContainerReleaseDescriptor,
+    ContainerReleaseDescriptorRole, Database, VerifiedContainerReleaseDescriptor,
+    portable_relational_id,
 };
 
 #[path = "oci_direct_repository.rs"]
@@ -468,12 +468,13 @@ fn validate_catalog_with_readbacks(
                 .find(|candidate| candidate.descriptor.digest == child.digest)
                 .context("OCI index child projection is absent")?;
             if let Some(OciCatalogProjection::Manifest { platform, .. }) = &target.projection
-                && child.platform.as_ref() != platform.as_ref() {
-                    bail!(
-                        "OCI index platform for {} conflicts with its exact image config",
-                        child.digest
-                    );
-                }
+                && child.platform.as_ref() != platform.as_ref()
+            {
+                bail!(
+                    "OCI index platform for {} conflicts with its exact image config",
+                    child.digest
+                );
+            }
         }
     }
 
@@ -2236,6 +2237,27 @@ impl Database {
         self.backend
             .checked_batch(&[
                 Statement::new(
+                    "INSERT INTO oci_registry_state
+                       (registry_id, mutation_epoch, charged_bytes,
+                        charged_objects, updated_at)
+                     SELECT ?1, 0, 0, 0, ?2
+                     WHERE EXISTS (SELECT 1 FROM registries WHERE id = ?1)
+                     ON CONFLICT(registry_id) DO NOTHING",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
+                Statement::new(
                     "INSERT INTO oci_repositories
                    (id, registry_id, name, visibility, lifecycle_state,
                     resource_version, created_at, updated_at)
@@ -2260,27 +2282,6 @@ impl Database {
                     vals![registry_id, name.as_str(), now],
                 )
                 .unchecked(),
-                Statement::new(
-                    "INSERT INTO oci_registry_state
-                       (registry_id, mutation_epoch, charged_bytes,
-                        charged_objects, updated_at)
-                     SELECT ?1, 0, 0, 0, ?2
-                     WHERE EXISTS (SELECT 1 FROM registries WHERE id = ?1)
-                     ON CONFLICT(registry_id) DO NOTHING",
-                    vals![registry_id, now],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE oci_registry_state
-                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                     WHERE registry_id = ?1
-                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                         WHERE registry_lock.registry_id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                         WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
-                    vals![registry_id, now],
-                )
-                .expecting(1),
             ])
             .await
             .context("creating OCI repository for first push")?;
@@ -2946,8 +2947,8 @@ mod parallel_upload_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::db::ApplyOciAdminMutation;
@@ -3224,19 +3225,20 @@ mod tests {
     #[tokio::test]
     async fn first_uploaded_object_evidence_seeds_registry_state_once() {
         let (db, registry_id, placement_id) = catalog_database().await;
-        assert!(db
-            .backend
-            .query_opt(
-                "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
-                &vals![registry_id],
-            )
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.backend
+                .query_opt(
+                    "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
+                    &vals![registry_id],
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let digest = Sha256Digest::digest(b"first uploaded object");
-        assert!(db
-            .record_oci_uploaded_object(
+        assert!(
+            db.record_oci_uploaded_object(
                 registry_id,
                 placement_id + 10_000,
                 digest,
@@ -3245,16 +3247,18 @@ mod tests {
                 1_700_000_001,
             )
             .await
-            .is_err());
-        assert!(db
-            .backend
-            .query_opt(
-                "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
-                &vals![registry_id],
-            )
-            .await
-            .unwrap()
-            .is_none());
+            .is_err()
+        );
+        assert!(
+            db.backend
+                .query_opt(
+                    "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
+                    &vals![registry_id],
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let evidence = db
             .record_oci_uploaded_object(
@@ -3466,10 +3470,12 @@ mod tests {
                     .starts_with("INSERT INTO oci_repositories")
             })
             .expect("catalog repository insert");
-        assert!(repository_insert
-            .statement
-            .sql
-            .contains("ON CONFLICT(registry_id, name) DO NOTHING"));
+        assert!(
+            repository_insert
+                .statement
+                .sql
+                .contains("ON CONFLICT(registry_id, name) DO NOTHING")
+        );
         let mysql = crate::dialect::Dialect::Mysql
             .translate(&repository_insert.statement.sql)
             .unwrap();
@@ -3522,11 +3528,12 @@ mod tests {
     async fn authorized_first_push_bootstraps_one_empty_repository() {
         let (db, registry_id, _) = catalog_database().await;
         let name = RepositoryName::parse("first/push").unwrap();
-        assert!(db
-            .oci_repository(registry_id, &name)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.oci_repository(registry_id, &name)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let created = db
             .ensure_oci_repository(registry_id, &name, 1_700_000_000)
@@ -3718,11 +3725,12 @@ mod tests {
         .await
         .unwrap();
         assert!(db.index_oci_repository_catalog(&catalog).await.is_err());
-        assert!(db
-            .oci_repository(registry_id, &catalog.repository)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.oci_repository(registry_id, &catalog.repository)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             db.org_usage(org_id).await.unwrap(),
             crate::db::OrgUsage::default()
@@ -3833,8 +3841,8 @@ mod tests {
         );
         assert_eq!(platform.layer_count, 1);
         assert!(platform.config_json.contains("diff_ids"));
-        assert!(db
-            .oci_admin_platform(
+        assert!(
+            db.oci_admin_platform(
                 registry_id,
                 &catalog.repository,
                 catalog.root_digest,
@@ -3842,9 +3850,10 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_some());
-        assert!(db
-            .oci_admin_platform(
+            .is_some()
+        );
+        assert!(
+            db.oci_admin_platform(
                 registry_id,
                 &catalog.repository,
                 catalog.root_digest,
@@ -3852,7 +3861,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let layers = db
             .list_oci_admin_layers(
                 registry_id,
@@ -3932,8 +3942,8 @@ mod tests {
             .unwrap();
         assert_eq!(deletion.tag, Some(manual_tag));
         assert_eq!(deletion.resource_version, 2);
-        assert!(db
-            .oci_repository_object_has_placement(
+        assert!(
+            db.oci_repository_object_has_placement(
                 repository.id,
                 manifest.digest,
                 placement_id,
@@ -3941,7 +3951,8 @@ mod tests {
                 manifest.media_type,
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
         let verified = db
             .oci_release_descriptor_placement(
                 repository.id,
@@ -3998,11 +4009,12 @@ mod tests {
         // Replaying the same signed catalog creates no duplicate immutable
         // objects, links, projections, or tag-history event.
         db.index_oci_repository_catalog(&catalog).await.unwrap();
-        assert!(db
-            .pending_oci_admin_projection_roots(registry_id, 10)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.pending_oci_admin_projection_roots(registry_id, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(db.org_usage(org_id).await.unwrap(), charged);
         for table in [
             "oci_blobs",
@@ -4032,11 +4044,12 @@ mod tests {
         }
 
         let unknown = RepositoryName::parse("private/other").unwrap();
-        assert!(db
-            .oci_repository(registry_id, &unknown)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.oci_repository(registry_id, &unknown)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let root_blob = db
             .oci_blob_for_repository(repository.id, catalog.root_digest)
             .await
@@ -4066,11 +4079,12 @@ mod tests {
         absent.repository = unknown.clone();
         absent.placement_id += 1_000;
         assert!(db.index_oci_repository_catalog(&absent).await.is_err());
-        assert!(db
-            .oci_repository(registry_id, &unknown)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.oci_repository(registry_id, &unknown)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -4191,8 +4205,8 @@ mod tests {
             .unwrap();
         // Without an active upload claim for this upload_id, uncatalogued rows
         // are never adopted as pending evidence (OCI-11).
-        assert!(db
-            .oci_pending_uploaded_object_evidence(
+        assert!(
+            db.oci_pending_uploaded_object_evidence(
                 registry_id,
                 placement_id,
                 pending_digest,
@@ -4201,9 +4215,10 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none());
-        assert!(db
-            .oci_pending_uploaded_object_evidence(
+            .is_none()
+        );
+        assert!(
+            db.oci_pending_uploaded_object_evidence(
                 registry_id,
                 placement_id,
                 pending_digest,
@@ -4212,7 +4227,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none());
+            .is_none()
+        );
 
         let begin = BeginOciUpload {
             registry_id,
@@ -4337,8 +4353,8 @@ mod tests {
             .unwrap(),
             OciBlobClaimOutcome::AlreadyPresent
         );
-        assert!(db
-            .cancel_oci_upload(
+        assert!(
+            db.cancel_oci_upload(
                 &deduplicated.id,
                 &deduplicated.writer_id,
                 &deduplicated.token_id,
@@ -4346,7 +4362,8 @@ mod tests {
                 now + 5,
             )
             .await
-            .is_err());
+            .is_err()
+        );
 
         let mut expiring = begin;
         expiring.idempotency_key = "upload-expiry".to_string();
@@ -4612,14 +4629,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .staged_release_commit_indexed(registry_id, release_tag, source_commit)
-            .await
-            .unwrap());
-        assert!(!db
-            .staged_release_commit_indexed(registry_id, release_tag, "a different candidate")
-            .await
-            .unwrap());
+        assert!(
+            db.staged_release_commit_indexed(registry_id, release_tag, source_commit)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.staged_release_commit_indexed(registry_id, release_tag, "a different candidate")
+                .await
+                .unwrap()
+        );
         assert!(
             db.oci_manifest_for_repository(
                 repository.id,
@@ -4651,8 +4670,8 @@ mod tests {
             .execute(signed_root_insert, &signed_root_values)
             .await
             .unwrap();
-        assert!(db
-            .oci_signed_release_root_exists(
+        assert!(
+            db.oci_signed_release_root_exists(
                 registry_id,
                 repository.id,
                 release_tag,
@@ -4660,7 +4679,8 @@ mod tests {
                 &sidecar_sha256_hex,
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
         let containers = db
             .list_release_browse_containers(registry_id)
             .await
@@ -4747,8 +4767,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .commit_oci_publication(
+        assert!(
+            db.commit_oci_publication(
                 &publication.id,
                 &publication.writer_id,
                 &publication.token_id,
@@ -4759,7 +4779,8 @@ mod tests {
                 now + 2,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         assert_eq!(
             db.oci_publication(
                 &publication.id,
@@ -4800,12 +4821,13 @@ mod tests {
             .is_err(),
             "one degraded required placement must keep the tag invisible"
         );
-        assert!(!db
-            .oci_tags(repository.id, 100, None)
-            .await
-            .unwrap()
-            .iter()
-            .any(|tag| tag.name.as_str() == release_tag));
+        assert!(
+            !db.oci_tags(repository.id, 100, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|tag| tag.name.as_str() == release_tag)
+        );
         db.backend
             .execute(
                 "UPDATE surface_placement_observations SET state = 'ready'
@@ -4928,8 +4950,8 @@ mod tests {
             .unwrap(),
             aborted
         );
-        assert!(db
-            .abort_oci_publication(
+        assert!(
+            db.abort_oci_publication(
                 &aborting.id,
                 &aborting.writer_id,
                 &aborting.token_id,
@@ -4938,7 +4960,8 @@ mod tests {
                 now + 3,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let mut other_owner = abort_begin.clone();
         other_owner.writer_id = "writer:other-owner".to_string();
         other_owner.token_id = "token:other-owner".to_string();
@@ -5012,12 +5035,13 @@ mod tests {
             .is_err(),
             "partition drift after Begin must keep the channel tag invisible"
         );
-        assert!(!db
-            .oci_tags(repository.id, 100, None)
-            .await
-            .unwrap()
-            .iter()
-            .any(|tag| tag.name.as_str() == "stable"));
+        assert!(
+            !db.oci_tags(repository.id, 100, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|tag| tag.name.as_str() == "stable")
+        );
         db.backend
             .execute(
                 "UPDATE channel_partitions SET release = ?2
@@ -5196,8 +5220,8 @@ mod tests {
         assert_eq!(renewed.resource_version, claimed.resource_version + 1);
 
         // A stale holder using the pre-renewal version is fenced out.
-        assert!(db
-            .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+        assert!(
+            db.renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
                 upload_id: claimed.id.clone(),
                 writer_id: claimed.writer_id.clone(),
                 token_id: claimed.token_id.clone(),
@@ -5207,7 +5231,8 @@ mod tests {
                 lease_expires_at: now + 2_000,
             })
             .await
-            .is_err());
+            .is_err()
+        );
 
         // The sweeper cannot expire the upload at the original expiry time.
         assert_eq!(
@@ -5229,8 +5254,8 @@ mod tests {
         assert_eq!(still_completing.state, "completing");
 
         // Renewal cannot resurrect a claim once the renewed expiry has passed.
-        assert!(db
-            .renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+        assert!(
+            db.renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
                 upload_id: renewed.id.clone(),
                 writer_id: renewed.writer_id.clone(),
                 token_id: renewed.token_id.clone(),
@@ -5240,7 +5265,8 @@ mod tests {
                 lease_expires_at: extended_expiry + 900,
             })
             .await
-            .is_err());
+            .is_err()
+        );
 
         // Hybrid manifests retain their original actor cutoff on renewal.
         let cutoff = now + 200;
@@ -5302,6 +5328,407 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renewed_manifest.expires_at, cutoff);
+    }
+
+    #[tokio::test]
+    async fn oci_upload_chunk_and_external_writer_bump_epoch_and_fail_closed_under_lock_or_fence() {
+        let (db, registry_id, placement_id) = catalog_database().await;
+        let catalog = catalog_fixture(registry_id, placement_id);
+        record_catalog_bytes(&db, &catalog).await;
+        let repository = db.index_oci_repository_catalog(&catalog).await.unwrap();
+        let placement = db.surface_placement(placement_id).await.unwrap().unwrap();
+        let write_revision = db
+            .placement_publication_write_revision(placement_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = catalog.observed_at + 100;
+
+        async fn current_epoch(db: &Database, registry_id: i64) -> i64 {
+            db.backend
+                .query_opt(
+                    "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
+                    &vals![registry_id],
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap()
+        }
+
+        // Verify complete_oci_upload_statements locks org_usage then oci_registry_state
+        // before any guarded catalog table mutation (OCI-1).
+        let complete_stmts = Database::complete_oci_upload_statements(&CompleteOciUpload {
+            upload_id: "u1".into(),
+            writer_id: "w1".into(),
+            token_id: "t1".into(),
+            expected_resource_version: 2,
+            digest: Sha256Digest::digest(b"lock-order"),
+            byte_size: 10,
+            surface_object_id: 1,
+            placement_id,
+            now,
+        })
+        .unwrap();
+        assert!(complete_stmts[0].statement.sql.contains("UPDATE org_usage"));
+        assert!(
+            complete_stmts[2]
+                .statement
+                .sql
+                .contains("UPDATE oci_registry_state")
+        );
+        assert!(
+            complete_stmts[2]
+                .statement
+                .sql
+                .contains("mutation_epoch = mutation_epoch + 1")
+        );
+        assert!(
+            complete_stmts[3]
+                .statement
+                .sql
+                .contains("INSERT INTO oci_blobs")
+        );
+
+        let upload = db
+            .begin_oci_upload(&BeginOciUpload {
+                registry_id,
+                repository_id: repository.id,
+                publication_id: None,
+                writer_id: "writer:oci2".into(),
+                token_id: "token:oci2".into(),
+                idempotency_key: "oci2-chunk".into(),
+                expected_digest: None,
+                expected_size: None,
+                maximum_size: 1024,
+                now,
+                expires_at: now + 3_600,
+            })
+            .await
+            .unwrap();
+
+        let epoch_before_chunk = current_epoch(&db, registry_id).await;
+        let bytes_a = b"chunk-a";
+        let mut sha = OciSha256State::initial();
+        sha.update(bytes_a).unwrap();
+        let advanced = db
+            .append_oci_upload_chunk(&AppendOciUploadChunk {
+                upload_id: upload.id.clone(),
+                writer_id: upload.writer_id.clone(),
+                token_id: upload.token_id.clone(),
+                expected_resource_version: upload.resource_version,
+                staging_placement_id: placement_id,
+                staging_placement_resource_version: placement.resource_version,
+                staging_binding_id: placement.binding_id,
+                staging_binding_write_revision: write_revision.revision,
+                chunk: OciUploadChunkRecord {
+                    ordinal: 0,
+                    byte_offset: 0,
+                    byte_size: bytes_a.len() as u64,
+                    digest: Sha256Digest::digest(bytes_a),
+                    staging_object_key: "oci/uploads/oci2/0".into(),
+                    created_at: now + 1,
+                },
+                next_sha256: sha.clone(),
+                now: now + 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            current_epoch(&db, registry_id).await,
+            epoch_before_chunk + 1,
+            "chunk append must advance oci_registry_state.mutation_epoch (OCI-2)"
+        );
+
+        // Verify external_oci_writer_statements bumps mutation_epoch and enforces
+        // both GC lock and collecting purge fence at runtime (OCI-2).
+        use crate::storage_authority::lease::LeaseInteger;
+        let binding = db.binding(placement.binding_id).await.unwrap().unwrap();
+        let writer_orig = crate::storage_authority::external_object::oci::OciWriterOriginal {
+            authority_id: LeaseInteger::new(1).unwrap(),
+            authority_incarnation: "a".repeat(32),
+            authority_resource_version: LeaseInteger::new(1).unwrap(),
+            authority_generation: LeaseInteger::new(1).unwrap(),
+            placement_id: LeaseInteger::new(placement.id).unwrap(),
+            placement_resource_version: LeaseInteger::new(placement.resource_version).unwrap(),
+            write_spec_version: LeaseInteger::new(placement.write_spec_version).unwrap(),
+            placement_prefix: placement.prefix.clone(),
+            binding_prefix: String::new(),
+            binding_id: LeaseInteger::new(binding.id).unwrap(),
+            binding_stable_id: binding.stable_id.clone(),
+            binding_resource_version: LeaseInteger::new(binding.resource_version).unwrap(),
+            binding_write_revision: LeaseInteger::new(write_revision.revision).unwrap(),
+        };
+        let mut write_placement = placement.clone();
+        write_placement.effective_write_enabled = true;
+        let writer_stmts = db
+            .external_oci_writer_statements(registry_id, &write_placement, &writer_orig)
+            .unwrap();
+        let epoch_before_external = current_epoch(&db, registry_id).await;
+        db.backend
+            .checked_batch(&[writer_stmts[0].clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            current_epoch(&db, registry_id).await,
+            epoch_before_external + 1,
+            "external_oci_writer_statements must advance oci_registry_state.mutation_epoch (OCI-2)"
+        );
+
+        // Insert a GC lock -> next chunk append MUST fail closed.
+        let run_digest = Sha256Digest::digest(b"oci2-lock-run").to_string();
+        db.backend
+            .execute(
+                "INSERT INTO oci_gc_runs
+                   (id, registry_id, actor_id, plan_idempotency_key,
+                    apply_idempotency_key, state, captured_mutation_epoch,
+                    applied_mutation_epoch, policy_resource_version, policy_digest,
+                    root_set_digest, placement_inventory_digest, topology_digest,
+                    plan_digest, confirmation_hash, inventory_object_count,
+                    inventory_byte_size, reachable_object_count, planned_bytes,
+                    planned_objects, deleted_object_count, deleted_byte_size,
+                    placement_action_count, expires_at, created_at, applied_at,
+                    finished_at, last_error, resource_version)
+                 VALUES ('oci2-lock', ?1, 'op', 'oci2-lock', 'apply-1', 'applying',
+                         1, 1, 0, ?2, ?2, ?2, ?2, ?2, ?2, 0, 0, 0, 0, 0, 0, 0, 0,
+                         ?3, 1, 2, NULL, NULL, 1)",
+                &vals![registry_id, run_digest, now + 500],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+                 VALUES (?1, 'oci2-lock', ?2)",
+                &vals![registry_id, now + 2],
+            )
+            .await
+            .unwrap();
+        let bytes_b = b"chunk-b";
+        let mut sha_b = sha.clone();
+        sha_b.update(bytes_b).unwrap();
+        let next_chunk = AppendOciUploadChunk {
+            upload_id: advanced.id.clone(),
+            writer_id: advanced.writer_id.clone(),
+            token_id: advanced.token_id.clone(),
+            expected_resource_version: advanced.resource_version,
+            staging_placement_id: placement_id,
+            staging_placement_resource_version: placement.resource_version,
+            staging_binding_id: placement.binding_id,
+            staging_binding_write_revision: write_revision.revision,
+            chunk: OciUploadChunkRecord {
+                ordinal: 1,
+                byte_offset: bytes_a.len() as u64,
+                byte_size: bytes_b.len() as u64,
+                digest: Sha256Digest::digest(bytes_b),
+                staging_object_key: "oci/uploads/oci2/1".into(),
+                created_at: now + 2,
+            },
+            next_sha256: sha_b,
+            now: now + 2,
+        };
+        assert!(db.append_oci_upload_chunk(&next_chunk).await.is_err());
+        assert!(
+            db.backend
+                .checked_batch(&[writer_stmts[0].clone()])
+                .await
+                .is_err()
+        );
+
+        // Release lock, install collecting purge fence -> chunk append and external writer MUST fail closed.
+        db.backend
+            .execute(
+                "DELETE FROM oci_gc_registry_locks WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_registry_purge_fences
+                   (registry_id, actor_id, idempotency_key,
+                    registry_resource_version, captured_mutation_epoch,
+                    state, created_at, aborted_at, resource_version)
+                 VALUES (?1, 'op', 'oci2-fence', 1, ?2, 'collecting', ?3, NULL, 1)",
+                &vals![registry_id, current_epoch(&db, registry_id).await, now + 2],
+            )
+            .await
+            .unwrap();
+        assert!(db.append_oci_upload_chunk(&next_chunk).await.is_err());
+        assert!(
+            db.backend
+                .checked_batch(&[writer_stmts[0].clone()])
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn oci_upload_takeover_after_lease_expiry_fences_prior_holder() {
+        let (db, registry_id, placement_id) = catalog_database().await;
+        let catalog = catalog_fixture(registry_id, placement_id);
+        record_catalog_bytes(&db, &catalog).await;
+        let repository = db.index_oci_repository_catalog(&catalog).await.unwrap();
+        let placement = db.surface_placement(placement_id).await.unwrap().unwrap();
+        let write_revision = db
+            .placement_publication_write_revision(placement_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = catalog.observed_at + 100;
+        let digest = Sha256Digest::digest(b"");
+
+        let upload = db
+            .begin_oci_upload(&BeginOciUpload {
+                registry_id,
+                repository_id: repository.id,
+                publication_id: None,
+                writer_id: "writer:takeover".to_string(),
+                token_id: "token:takeover".to_string(),
+                idempotency_key: "upload-takeover-1".to_string(),
+                expected_digest: Some(digest),
+                expected_size: Some(0),
+                maximum_size: 100,
+                now,
+                expires_at: now + 3_600,
+            })
+            .await
+            .unwrap();
+        let initial_expiry = now + 900;
+        assert_eq!(
+            db.claim_oci_upload(&ClaimOciUpload {
+                upload_id: upload.id.clone(),
+                writer_id: upload.writer_id.clone(),
+                token_id: upload.token_id.clone(),
+                expected_resource_version: upload.resource_version,
+                materialization_placement_id: placement_id,
+                materialization_placement_resource_version: placement.resource_version,
+                materialization_binding_id: placement.binding_id,
+                materialization_binding_write_revision: write_revision.revision,
+                digest,
+                now: now + 1,
+                lease_expires_at: initial_expiry,
+            })
+            .await
+            .unwrap(),
+            OciBlobClaimOutcome::Claimed
+        );
+        let claimed = db
+            .oci_upload(&upload.id, &upload.writer_id, &upload.token_id, now + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.state, "completing");
+
+        // Takeover MUST be refused while the current holder's lease is unexpired.
+        assert!(
+            db.takeover_expired_completing_oci_upload(&TakeoverExpiredCompletingOciUpload {
+                upload_id: claimed.id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                now: initial_expiry - 1,
+                lease_expires_at: initial_expiry + 900,
+            })
+            .await
+            .is_err(),
+            "takeover must fail before completion lease expiry"
+        );
+
+        // Once the lease expires (now >= expires_at), another replica can take over.
+        let takeover_now = initial_expiry;
+        let takeover_expiry = takeover_now + 900;
+        let taken_over = db
+            .takeover_expired_completing_oci_upload(&TakeoverExpiredCompletingOciUpload {
+                upload_id: claimed.id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                now: takeover_now,
+                lease_expires_at: takeover_expiry,
+            })
+            .await
+            .unwrap();
+        assert_eq!(taken_over.state, "completing");
+        assert_eq!(taken_over.expires_at, takeover_expiry);
+        assert_eq!(taken_over.resource_version, claimed.resource_version + 1);
+
+        // A second takeover with the stale version MUST fail.
+        assert!(
+            db.takeover_expired_completing_oci_upload(&TakeoverExpiredCompletingOciUpload {
+                upload_id: claimed.id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                now: takeover_now,
+                lease_expires_at: takeover_expiry + 100,
+            })
+            .await
+            .is_err()
+        );
+
+        // The old holder is fenced from renewing or completing with its stale version!
+        assert!(
+            db.renew_oci_upload_completion_lease(&RenewOciUploadCompletionLease {
+                upload_id: claimed.id.clone(),
+                writer_id: claimed.writer_id.clone(),
+                token_id: claimed.token_id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                now: takeover_now + 1,
+                lease_expires_at: takeover_expiry + 900,
+            })
+            .await
+            .is_err()
+        );
+        let evidence = db
+            .record_oci_uploaded_object(
+                registry_id,
+                placement_id,
+                digest,
+                0,
+                "\"empty-etag\"",
+                takeover_now + 1,
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.complete_oci_upload(&CompleteOciUpload {
+                upload_id: claimed.id.clone(),
+                writer_id: claimed.writer_id.clone(),
+                token_id: claimed.token_id.clone(),
+                expected_resource_version: claimed.resource_version,
+                digest,
+                byte_size: 0,
+                surface_object_id: evidence.surface_object_id,
+                placement_id: evidence.placement_id,
+                now: takeover_now + 2,
+            })
+            .await
+            .is_err(),
+            "old holder must be fenced from completing after takeover"
+        );
+
+        // The new holder completes cleanly using the taken-over resource_version!
+        assert_eq!(
+            db.oci_upload_completion_claim_outcome(&taken_over.id, digest)
+                .await
+                .unwrap(),
+            Some(OciBlobClaimOutcome::Claimed)
+        );
+        let completed = db
+            .complete_oci_upload(&CompleteOciUpload {
+                upload_id: taken_over.id.clone(),
+                writer_id: taken_over.writer_id.clone(),
+                token_id: taken_over.token_id.clone(),
+                expected_resource_version: taken_over.resource_version,
+                digest,
+                byte_size: 0,
+                surface_object_id: evidence.surface_object_id,
+                placement_id: evidence.placement_id,
+                now: takeover_now + 3,
+            })
+            .await
+            .unwrap();
+        assert_eq!(completed.state, "complete");
     }
 }
 fn row_to_oci_repository(row: &Row) -> Result<OciRepositoryRecord> {
