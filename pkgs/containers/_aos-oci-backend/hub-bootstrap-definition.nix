@@ -19,6 +19,7 @@ in {
         // {
           command = ["init"];
           environment = builtins.removeAttrs service.config.runtime.environment [
+            "PORT"
             "HUB_LISTEN"
             "HUB_TOPOLOGY"
           ];

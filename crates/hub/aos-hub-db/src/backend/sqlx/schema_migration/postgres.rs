@@ -153,14 +153,38 @@ pub(super) async fn migrate_with_window(pool: &PgPool, window: ServingVersionWin
     Ok(())
 }
 
+/// SQL predicate checking whether the active schema contains any non-extension
+/// user relation, routine, or type.
+///
+/// Managed PostgreSQL providers commonly pre-install extensions such as
+/// `pg_stat_statements`, `pgcrypto`, or `uuid-ossp` in `public`. Objects owned
+/// by an extension (`pg_depend.deptype = 'e'`) are excluded so a freshly
+/// provisioned managed database is recognized as empty rather than triggering
+/// `RESET_REQUIRED`.
+pub(crate) const EMPTY_SCHEMA_QUERY: &str = "\
+SELECT NOT EXISTS (\
+  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace \
+    WHERE n.nspname=current_schema() \
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e') \
+  UNION ALL \
+  SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace \
+    WHERE n.nspname=current_schema() \
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e') \
+  UNION ALL \
+  SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace \
+    WHERE n.nspname=current_schema() \
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_type'::regclass AND d.objid=t.oid AND d.deptype='e')\
+)";
+
 async fn inspect(
     connection: &mut PgConnection,
     window: ServingVersionWindow,
 ) -> Result<SchemaAdmission> {
-    // Count every user relation, routine and type in the selected schema. A
-    // relation-only check would incorrectly initialize over a function/type.
-    let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() UNION ALL SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() UNION ALL SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=current_schema())")
-        .fetch_one(&mut *connection).await?;
+    // Count every user-owned relation, routine, and type in the selected
+    // schema while ignoring objects owned by installed extensions.
+    let empty: bool = sqlx::query_scalar(EMPTY_SCHEMA_QUERY)
+        .fetch_one(&mut *connection)
+        .await?;
     if empty {
         return admit_serving_window_with_floor(true, &[], &[], None, window);
     }
@@ -210,4 +234,25 @@ async fn inspect(
         min_serving_generation,
         window,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EMPTY_SCHEMA_QUERY;
+
+    #[test]
+    fn empty_schema_query_excludes_extension_owned_objects() {
+        for class in [
+            "'pg_class'::regclass",
+            "'pg_proc'::regclass",
+            "'pg_type'::regclass",
+        ] {
+            assert!(
+                EMPTY_SCHEMA_QUERY.contains(class),
+                "EMPTY_SCHEMA_QUERY must filter extension objects for {class}"
+            );
+        }
+        assert!(EMPTY_SCHEMA_QUERY.contains("pg_depend"));
+        assert!(EMPTY_SCHEMA_QUERY.contains("deptype='e'"));
+    }
 }

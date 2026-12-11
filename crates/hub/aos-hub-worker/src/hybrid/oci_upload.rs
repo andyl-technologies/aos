@@ -14,8 +14,8 @@ use worker::{Env, Headers, Request, RequestInit, RequestRedirect, Response, Resu
 use super::acquire_upload_permit;
 use super::oci_final;
 use super::proxy::{
-    is_forwarded_header, proxy, proxy_upload_phase, proxy_with_upload_phase, read_bounded_body,
-    read_bounded_response,
+    is_forwarded_header, proxy_control, proxy_upload_phase, proxy_with_upload_phase,
+    read_bounded_body, read_bounded_response,
 };
 use super::uploads::{
     upload_phase_request, upload_phase_request_with_method, upload_phase_request_with_url,
@@ -496,7 +496,7 @@ pub(super) async fn finalize_oci_upload(mut request: Request, env: &Env) -> Resu
             return Response::error("OCI completion replay requires an empty body", 409);
         }
         let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-        return proxy(completion, env).await;
+        return proxy_control(completion, env).await;
     }
 
     if admission.external {
@@ -510,7 +510,7 @@ pub(super) async fn finalize_oci_upload(mut request: Request, env: &Env) -> Resu
             }
         }
         let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-        return proxy(completion, env).await;
+        return proxy_control(completion, env).await;
     }
 
     let Some(final_bytes) = read_bounded_body(&mut request, MAX_HYBRID_OCI_CHUNK_BYTES).await?
@@ -534,7 +534,7 @@ pub(super) async fn finalize_oci_upload(mut request: Request, env: &Env) -> Resu
     }
 
     let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-    match proxy(completion, env).await {
+    match proxy_control(completion, env).await {
         Ok(response) => Ok(response),
         Err(error) => {
             worker::console_error!("hybrid_oci_finalization_failed: {error:#}");
@@ -560,7 +560,7 @@ pub(super) async fn begin_oci_upload(mut request: Request, env: &Env) -> Result<
         .with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
     let control = Request::new_with_init(request.url()?.as_str(), &init)?;
-    proxy(control, env).await
+    proxy_control(control, env).await
 }
 
 pub(super) fn is_unrouted_oci_upload(method: &worker::Method, path: &str) -> bool {

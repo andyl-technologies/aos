@@ -913,9 +913,9 @@ impl WorkerArgs {
 /// Arguments for `aos-hub serve`.
 #[derive(Args)]
 pub(crate) struct ServeArgs {
-    /// Listen address.
-    #[arg(long, env = "HUB_LISTEN", default_value = "127.0.0.1:8420")]
-    pub(crate) listen: String,
+    /// Listen address (defaults to 0.0.0.0:$PORT when PORT is set, else 127.0.0.1:8420).
+    #[arg(long, env = "HUB_LISTEN")]
+    pub(crate) listen: Option<String>,
     /// Zero-config development mode: defaults --root to ./.aos-hub.
     #[arg(long)]
     pub(crate) dev: bool,
@@ -928,10 +928,10 @@ pub(crate) struct ServeArgs {
     /// Serving topology: local Native or Worker-fronted hybrid.
     #[arg(long, env = "HUB_TOPOLOGY", default_value = "native", value_parser = ["native", "hybrid"])]
     pub(crate) topology: String,
-    /// HMAC key shared with the hybrid Worker ingress.
+    /// Active HMAC key shared with the hybrid Worker ingress.
     #[arg(long, env = "HUB_HYBRID_INGRESS_KEY_FILE")]
     pub(crate) hybrid_ingress_key_file: Option<PathBuf>,
-    /// Optional previous hybrid ingress HMAC key file retained during secret rotation.
+    /// Previous HMAC key accepted from the hybrid Worker during key rotation.
     #[arg(long, env = "HUB_HYBRID_INGRESS_PREVIOUS_KEY_FILE")]
     pub(crate) hybrid_ingress_previous_key_file: Option<PathBuf>,
     /// HTTPS origin of the hybrid Worker storage executor.
@@ -943,9 +943,15 @@ pub(crate) struct ServeArgs {
     /// Upload transport: direct (default) or explicit Worker proxy compatibility.
     #[arg(long, env = "HUB_HYBRID_UPLOAD_MODE")]
     pub(crate) hybrid_upload_mode: Option<aos_hub_db::hybrid_upload::HybridUploadMode>,
-    /// HMAC key used to authorize Native-issued storage plans.
+    /// Active HMAC key used to authorize Native-issued storage plans.
     #[arg(long, env = "HUB_STORAGE_WORK_KEY_FILE")]
     pub(crate) storage_work_key_file: Option<PathBuf>,
+    /// Previous storage-work HMAC key tracked during key rotation.
+    #[arg(long, env = "HUB_STORAGE_WORK_PREVIOUS_KEY_FILE")]
+    pub(crate) storage_work_previous_key_file: Option<PathBuf>,
+    /// Owner-private file containing the at-rest AES-GCM sealing key or JSON keyring.
+    #[arg(long, env = "AOS_HUB_SECRET_KEY_FILE")]
+    pub(crate) secret_key_file: Option<PathBuf>,
     /// Read independently signed direct provider/runtime acceptance entries.
     #[arg(long, env = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE")]
     pub(crate) direct_upload_acceptance_file: Option<PathBuf>,
@@ -1009,6 +1015,12 @@ pub(crate) struct ServeArgs {
     /// File containing the stable HS256 key used to sign access tokens.
     #[arg(long, env = "HUB_JWT_SECRET_FILE")]
     pub(crate) jwt_secret_file: Option<PathBuf>,
+    /// Optional previous HS256 key accepted for access-token verification during key rotation.
+    #[arg(long, env = "HUB_JWT_PREVIOUS_SECRET_FILE")]
+    pub(crate) jwt_previous_secret_file: Option<PathBuf>,
+    /// DNS-over-HTTPS JSON resolver endpoint used for domain TXT verification.
+    #[arg(long, env = "HUB_DNS_JSON_ENDPOINT")]
+    pub(crate) dns_json_endpoint: Option<String>,
     /// File containing the shared HMAC key used by a trusted TLS/VPN/L7
     /// ingress adapter to authenticate delivery assertions.
     #[arg(long, env = "HUB_DELIVERY_ATTESTATION_KEY_FILE")]

@@ -25,15 +25,13 @@ mod proxy;
 mod storage_work;
 mod uploads;
 
-use std::cell::Cell;
-use std::sync::Arc;
 use std::time::Duration;
 
+use aos_hub_db::hybrid_ingress::HybridIngressKey;
 use aos_hub_db::storage_work::{
     STORAGE_BINDING_CONTROL_PATH, STORAGE_CAPABILITIES_PATH, STORAGE_CREDENTIAL_PROBE_PATH,
-    STORAGE_FROZEN_CLEANUP_PATH, STORAGE_WORK_PATH,
+    STORAGE_FROZEN_CLEANUP_PATH, STORAGE_WORK_PATH, StorageWorkKey,
 };
-use futures_util::lock::{Mutex, OwnedMutexGuard};
 use worker::{Env, Request, Response, Result};
 
 // Re-export the public and crate-internal hybrid proxy and body helpers so
@@ -46,34 +44,74 @@ pub(crate) use proxy::{
 use proxy::is_forwarded_header;
 
 const MAX_CONTROL_BODY_BYTES: usize = aos_hub_service::connect::CONNECT_REQUEST_BODY_LIMIT_BYTES;
+const DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 30;
+const MIN_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 5;
+const MAX_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 120;
 
 thread_local! {
     // Buffered upload bodies share one isolate's memory. Cloudflare can run
     // other isolates in parallel, while a local workerd cannot absorb an
     // unbounded burst of large bodies in one instance.
-    static UPLOAD_GATES: [Arc<Mutex<()>>; 2] = [
-        Arc::new(Mutex::new(())),
-        Arc::new(Mutex::new(())),
-    ];
-    static NEXT_UPLOAD_GATE: Cell<usize> = const { Cell::new(0) };
+    static UPLOAD_GATE: crate::upload_gate::UploadGate = crate::upload_gate::UploadGate::new(2);
 }
 
-async fn acquire_upload_permit() -> OwnedMutexGuard<()> {
-    let gate = UPLOAD_GATES.with(|gates| {
-        NEXT_UPLOAD_GATE.with(|next| {
-            let index = next.get();
-            next.set((index + 1) % gates.len());
-            Arc::clone(&gates[index])
-        })
-    });
+async fn acquire_upload_permit() -> crate::upload_gate::UploadPermit {
+    let acquire = UPLOAD_GATE.with(crate::upload_gate::UploadGate::acquire);
+    let mut acquire = std::pin::pin!(acquire);
     loop {
-        if let Some(permit) = gate.try_lock_owned() {
-            return permit;
+        // Wake immediately in FIFO order when a permit drops; keep a coarse 1s
+        // runtime timer only while waiting so workerd's IoContext does not
+        // cancel a request queued behind another isolate turn.
+        let keepalive = std::pin::pin!(worker::Delay::from(Duration::from_secs(1)));
+        match futures_util::future::select(acquire.as_mut(), keepalive).await {
+            futures_util::future::Either::Left((permit, _)) => return permit,
+            futures_util::future::Either::Right(((), _)) => {}
         }
-        // Workerd cancels a request that only waits on an in-isolate future.
-        // A runtime timer keeps the queued request alive until a slot opens.
-        worker::Delay::from(Duration::from_millis(50)).await;
     }
+}
+
+/// Loads the active `HUB_HYBRID_INGRESS_KEY` plus an optional
+/// `HUB_HYBRID_INGRESS_PREVIOUS_KEY` for zero-downtime key rotation.
+pub(crate) fn load_hybrid_ingress_key(env: &Env) -> Result<HybridIngressKey> {
+    let active = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
+    let mut key = HybridIngressKey::from_utf8_secret(&active)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if let Ok(previous) = env.secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY") {
+        let previous = previous.to_string();
+        if !previous.trim().is_empty() {
+            key = key
+                .with_previous_utf8(&previous)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        }
+    }
+    Ok(key)
+}
+
+/// Loads the active `HUB_STORAGE_WORK_KEY` plus an optional
+/// `HUB_STORAGE_WORK_PREVIOUS_KEY` for zero-downtime key rotation.
+pub(crate) fn load_storage_work_key(env: &Env) -> Result<StorageWorkKey> {
+    let active = env.secret("HUB_STORAGE_WORK_KEY")?.to_string();
+    let mut key = StorageWorkKey::from_utf8_secret(&active)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if let Ok(previous) = env.secret("HUB_STORAGE_WORK_PREVIOUS_KEY") {
+        let previous = previous.to_string();
+        if !previous.trim().is_empty() {
+            key = key
+                .with_previous_utf8(&previous)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        }
+    }
+    Ok(key)
+}
+
+pub(super) fn origin_fetch_timeout(env: &Env) -> Duration {
+    let secs = env
+        .var("HUB_ORIGIN_FETCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.to_string().trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(MIN_ORIGIN_FETCH_TIMEOUT_SECS, MAX_ORIGIN_FETCH_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 /// Dispatches hybrid control and authenticated storage-work requests.
@@ -250,5 +288,5 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
     if oci_upload::is_unrouted_oci_upload(&request.method(), &path) {
         return Response::error("hybrid storage upload is unavailable", 503);
     }
-    proxy(request, env).await
+    proxy(request, env, context).await
 }

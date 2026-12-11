@@ -9,7 +9,7 @@ use aos_hub_db::storage_work::{
     MAX_PLAN_BYTES, MAX_RESULT_BYTES, MAX_VERIFY_SOURCE_BYTES, STORAGE_BINDING_CONTROL_PATH,
     STORAGE_CAPABILITIES_CHALLENGE, STORAGE_CAPABILITIES_PATH,
     STORAGE_CREDENTIAL_PROBE_FAILURE_STAGES, STORAGE_WORK_SIGNATURE_HEADER, StorageBindingControl,
-    StorageCapabilities, StorageCredentialProbeRequest, StorageWorkKey,
+    StorageCapabilities, StorageCredentialProbeRequest,
 };
 use worker::{Env, Fetch, Headers, Request, RequestInit, RequestRedirect, Response, Result};
 
@@ -31,8 +31,7 @@ pub(super) async fn storage_capabilities(mut request: Request, env: &Env) -> Res
     else {
         return Response::error("storage capability challenge is invalid", 401);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     if body != STORAGE_CAPABILITIES_CHALLENGE {
         return crate::direct_upload::broker::capabilities(&request, env, &key, &signature, &body)
             .await;
@@ -105,8 +104,7 @@ pub(super) async fn probe_storage_credential(mut request: Request, env: &Env) ->
     let Some(body) = read_bounded_body(&mut request, MAX_CREDENTIAL_PROBE_BYTES).await? else {
         return Response::error("credential probe body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     if key.verify_body(&signature, &body).is_err() {
         return Response::error("credential probe signature is invalid", 401);
     }
@@ -180,8 +178,7 @@ pub(super) async fn control_storage_binding(mut request: Request, env: &Env) -> 
     let Some(body) = read_bounded_body(&mut request, MAX_BINDING_CONTROL_BYTES).await? else {
         return Response::error("binding control body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     if key.verify_body(&signature, &body).is_err() {
         return Response::error("binding control signature is invalid", 401);
     }
@@ -228,8 +225,7 @@ pub(super) async fn frozen_cleanup_head(mut request: Request, env: &Env) -> Resu
     let Some(body) = read_bounded_body(&mut request, MAX_FROZEN_CLEANUP_BYTES).await? else {
         return Response::error("frozen cleanup body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let grant = match crate::hybrid_frozen_cleanup::FrozenCleanupHead::authorize(
         &key,
@@ -300,8 +296,7 @@ pub(super) async fn execute_storage_work(
     } else {
         (wire_body.as_slice(), None)
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let plan = match key.verify_plan(
         &signature,
