@@ -2,6 +2,7 @@ import Reference.Authority
 import Reference.Campaign
 import Reference.Control
 import Reference.Core
+import Reference.CryptoCodecs
 import Reference.Devices
 import Reference.FaultSignal
 import Reference.NodeContract
@@ -30,6 +31,7 @@ Lean theorems are proved about.
 | Reference module | Area | Model namespace |
 | --- | --- | --- |
 | `Reference.Core` | Time grids, RNG domains, delivery keys, digests, trace profiles | `Crucible.Core.*` |
+| `Reference.CryptoCodecs` | Pure Lean BLAKE3, StableHasher, concrete DecisionRng, JCS, CBOR, CRUCOBJE, RAM Merkle | `Crucible.Crypto.*`, `Crucible.Codec.*`, `Crucible.Core.RngExec`, `Crucible.Ram.MerkleExec` |
 | `Reference.NodeContract` | Whole-world activation barrier | `Crucible.NodeContract` |
 | `Reference.Shmem` | `NodeSlot` rendezvous, SPSC ring, `ControlLifecycle`, `"shmem-rr"` oracle | `Crucible.Protocol.*` |
 | `Reference.RrBoundary` | QEMU 8-state RR control boundary & fault active mask | `Crucible.Vm.RrBoundary` |
@@ -55,8 +57,8 @@ open Reference
 
 /-- Every vector command of `crucible-model`. -/
 def commands : List Command :=
-  Core.commands ++ NodeContract.commands ++ Shmem.commands ++ RrBoundary.commands ++
-    VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
+  Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
+    RrBoundary.commands ++ VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
     ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
     FaultSignal.commands ++ Triggers.commands ++ TemporalGraph.commands ++
     Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++

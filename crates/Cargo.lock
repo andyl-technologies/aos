@@ -3393,6 +3393,7 @@ name = "crucible-determinism"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -3579,6 +3580,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "blake3",
+ "ciborium",
  "crucible-ram",
  "crucible-sqlite-heap",
  "rusqlite",

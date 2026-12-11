@@ -1,7 +1,9 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/ram-tracker.json` against the Rust `crucible-ram`
+//! `formal/crucible/vectors/ram-tracker.json` and
+//! `formal/crucible/vectors/ram-merkle-exec.json` against the Rust `crucible-ram`
 //! `DirtyTracker` (4-consumer `PageVersion` receipt fencing and fork incarnation
-//! isolation) and opaque `RegionTree` Merkle hydration implementations.
+//! isolation), opaque `RegionTree` Merkle hydration, `PageDigest`, `RegionTree`,
+//! `TopologyDigest`, and scoped `RamRootDigest` implementations.
 
 #![forbid(unsafe_code)]
 
@@ -12,8 +14,9 @@ use std::path::{Path, PathBuf};
 
 use crucible_ram::{
     Consumer, DirtyCapture, DirtyTracker, LOGICAL_PAGE_SIZE, Limits, MetadataBudget,
-    PageCoordinate, PageDigest, RamError, RamSnapshot, RegionClass, RegionDescriptor, RegionTree,
-    Scope, Topology, TrackingIncarnation, TrackingLimits,
+    PageCoordinate, PageDigest, RamError, RamRootDigest, RamSnapshot, RegionClass,
+    RegionDescriptor, RegionTree, Scope, Topology, TopologyDigest, TrackingIncarnation,
+    TrackingLimits, empty_leaf_digest, inner_digest, leaf_digest, region_tree_digest,
 };
 use serde_json::Value;
 
@@ -409,5 +412,392 @@ fn ram_tracker_vectors_match_rust_dirty_tracker_and_merkle_tree() -> TestResult 
     assert_eq!(replayed, 2);
     assert_eq!(skipped_counterexamples, 1);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(format!("odd-length hex string `{hex}`").into());
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let pair_str = std::str::from_utf8(pair)?;
+        let value = u8::from_str_radix(pair_str, 16)?;
+        out.push(value);
+    }
+    Ok(out)
+}
+
+fn parse_bytes_field(
+    input: &Value,
+    hex_key: &str,
+    text_key: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if let Some(hex) = input.get(hex_key).and_then(Value::as_str) {
+        return decode_hex(hex);
+    }
+    if let Some(text) = input.get(text_key).and_then(Value::as_str) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    if let Some(zero_len) = input.get("zero_len").and_then(Value::as_u64) {
+        return Ok(vec![0_u8; usize::try_from(zero_len)?]);
+    }
+    Ok(Vec::new())
+}
+
+fn parse_region_class(raw: &str) -> Result<RegionClass, Box<dyn Error>> {
+    match raw {
+        "mutable_main" => Ok(RegionClass::MutableMain),
+        "mutable_device" => Ok(RegionClass::MutableDevice),
+        "immutable_image" => Ok(RegionClass::ImmutableImage),
+        "continuation_private" => Ok(RegionClass::ContinuationPrivate),
+        other => Err(format!("unknown region class `{other}`").into()),
+    }
+}
+
+fn ram_error_name(err: &RamError) -> &'static str {
+    match err {
+        RamError::InvalidLength => "invalid_length",
+        RamError::OutOfRange => "out_of_range",
+        RamError::InvalidRegionId => "invalid_region_id",
+        RamError::InvalidOrder => "invalid_order",
+        RamError::ResourceLimit => "resource_limit",
+        RamError::Overflow => "overflow",
+        RamError::InvalidEncoding => "invalid_encoding",
+        _ => "other",
+    }
+}
+
+#[test]
+fn ram_merkle_exec_vectors_match_rust_digests_trees_and_scoped_roots() -> TestResult {
+    let vectors = load_vectors("ram-merkle-exec.json")?;
+    let budget = MetadataBudget::new(4 * 1024 * 1024);
+    let mut replayed = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+        let op = input["op"].as_str().ok_or("missing input.op")?;
+        let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+
+        match op {
+            "page_and_node_digests" => {
+                let page_bytes = parse_bytes_field(input, "page_hex", "page_text")?;
+                let height =
+                    u32::try_from(input.get("height").and_then(Value::as_u64).unwrap_or(1))?;
+
+                match PageDigest::hash(&page_bytes) {
+                    Err(err) => {
+                        assert!(!expect_ok, "vector {name} unexpectedly failed: {err}");
+                        assert_eq!(
+                            ram_error_name(&err),
+                            expected["error"].as_str().ok_or("missing expected.error")?,
+                            "vector {name} error"
+                        );
+                    }
+                    Ok(page_digest) => {
+                        let leaf = leaf_digest(page_digest);
+                        let empty_leaf = empty_leaf_digest();
+                        let inner = inner_digest(height, leaf, empty_leaf);
+                        match inner {
+                            Err(err) => {
+                                assert!(!expect_ok, "vector {name} inner_digest failed: {err}");
+                                assert_eq!(
+                                    ram_error_name(&err),
+                                    expected["error"].as_str().ok_or("missing expected.error")?,
+                                    "vector {name} inner error"
+                                );
+                            }
+                            Ok(inner_node) => {
+                                assert!(expect_ok, "vector {name} expected failure");
+                                assert_eq!(
+                                    u64::try_from(page_bytes.len())?,
+                                    expected["page_len"]
+                                        .as_u64()
+                                        .ok_or("missing expected.page_len")?,
+                                    "vector {name} page_len"
+                                );
+                                assert_eq!(
+                                    page_digest.to_string(),
+                                    expected["page_digest_hex"]
+                                        .as_str()
+                                        .ok_or("missing expected.page_digest_hex")?,
+                                    "vector {name} page_digest_hex"
+                                );
+                                assert_eq!(
+                                    leaf.to_string(),
+                                    expected["leaf_digest_hex"]
+                                        .as_str()
+                                        .ok_or("missing expected.leaf_digest_hex")?,
+                                    "vector {name} leaf_digest_hex"
+                                );
+                                assert_eq!(
+                                    empty_leaf.to_string(),
+                                    expected["empty_leaf_digest_hex"]
+                                        .as_str()
+                                        .ok_or("missing expected.empty_leaf_digest_hex")?,
+                                    "vector {name} empty_leaf_digest_hex"
+                                );
+                                assert_eq!(
+                                    inner_node.to_string(),
+                                    expected["inner_digest_hex"]
+                                        .as_str()
+                                        .ok_or("missing expected.inner_digest_hex")?,
+                                    "vector {name} inner_digest_hex"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "region_tree_zeroed" => {
+                let logical_length = input["logical_length"]
+                    .as_u64()
+                    .ok_or("missing input.logical_length")?;
+                let tree = RegionTree::zeroed(logical_length, &budget)?;
+                assert!(expect_ok, "vector {name} expected ok");
+
+                let root_node = tree
+                    .node_digest()
+                    .ok_or("zeroed RegionTree must have a materialized root node")?;
+                assert_eq!(
+                    tree.geometry().logical_length(),
+                    expected["logical_length"]
+                        .as_u64()
+                        .ok_or("missing expected.logical_length")?,
+                    "vector {name} logical_length"
+                );
+                assert_eq!(
+                    tree.geometry().page_count(),
+                    expected["page_count"]
+                        .as_u64()
+                        .ok_or("missing expected.page_count")?,
+                    "vector {name} page_count"
+                );
+                assert_eq!(
+                    u64::from(tree.geometry().height()),
+                    expected["height"]
+                        .as_u64()
+                        .ok_or("missing expected.height")?,
+                    "vector {name} height"
+                );
+                assert_eq!(
+                    root_node.to_string(),
+                    expected["root_node_hex"]
+                        .as_str()
+                        .ok_or("missing expected.root_node_hex")?,
+                    "vector {name} root_node_hex"
+                );
+                assert_eq!(
+                    tree.digest().to_string(),
+                    expected["region_tree_digest_hex"]
+                        .as_str()
+                        .ok_or("missing expected.region_tree_digest_hex")?,
+                    "vector {name} region_tree_digest_hex"
+                );
+                assert_eq!(
+                    region_tree_digest(tree.geometry(), root_node),
+                    tree.digest(),
+                    "vector {name} region_tree_digest helper matches tree.digest()"
+                );
+            }
+            "region_tree_pages" => {
+                let logical_length = input["logical_length"]
+                    .as_u64()
+                    .ok_or("missing input.logical_length")?;
+                let page_items = input["pages"].as_array().ok_or("missing input.pages")?;
+                let mut page_digests = Vec::with_capacity(page_items.len());
+                for pj in page_items {
+                    let bytes = parse_bytes_field(pj, "hex", "text")?;
+                    page_digests.push(PageDigest::hash(&bytes)?);
+                }
+
+                let tree = RegionTree::from_page_digests(logical_length, &page_digests, &budget)?;
+                assert!(expect_ok, "vector {name} expected ok");
+
+                let actual_page_hexes: Vec<String> =
+                    page_digests.iter().map(ToString::to_string).collect();
+                let exp_page_hexes: Vec<String> = expected["page_digests_hex"]
+                    .as_array()
+                    .ok_or("missing expected.page_digests_hex")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "page_digests_hex element must be string".into())
+                    })
+                    .collect::<Result<_, Box<dyn Error>>>()?;
+                assert_eq!(
+                    actual_page_hexes, exp_page_hexes,
+                    "vector {name} page digests"
+                );
+
+                let root_node = tree
+                    .node_digest()
+                    .ok_or("from_page_digests RegionTree must have a materialized root node")?;
+                assert_eq!(
+                    tree.geometry().logical_length(),
+                    expected["logical_length"]
+                        .as_u64()
+                        .ok_or("missing expected.logical_length")?,
+                    "vector {name} logical_length"
+                );
+                assert_eq!(
+                    tree.geometry().page_count(),
+                    expected["page_count"]
+                        .as_u64()
+                        .ok_or("missing expected.page_count")?,
+                    "vector {name} page_count"
+                );
+                assert_eq!(
+                    u64::from(tree.geometry().height()),
+                    expected["height"]
+                        .as_u64()
+                        .ok_or("missing expected.height")?,
+                    "vector {name} height"
+                );
+                assert_eq!(
+                    root_node.to_string(),
+                    expected["root_node_hex"]
+                        .as_str()
+                        .ok_or("missing expected.root_node_hex")?,
+                    "vector {name} root_node_hex"
+                );
+                assert_eq!(
+                    tree.digest().to_string(),
+                    expected["region_tree_digest_hex"]
+                        .as_str()
+                        .ok_or("missing expected.region_tree_digest_hex")?,
+                    "vector {name} region_tree_digest_hex"
+                );
+            }
+            "topology_and_roots" => {
+                let region_items = input["regions"].as_array().ok_or("missing input.regions")?;
+                let mut descriptors = Vec::with_capacity(region_items.len());
+                let mut trees_by_id: BTreeMap<String, RegionTree> = BTreeMap::new();
+
+                for rj in region_items {
+                    let id = rj["id"].as_str().ok_or("missing region id")?;
+                    let class =
+                        parse_region_class(rj["class"].as_str().ok_or("missing region class")?)?;
+                    let len = rj["logical_length"]
+                        .as_u64()
+                        .ok_or("missing region logical_length")?;
+                    descriptors.push(RegionDescriptor::new(id, class, len)?);
+
+                    let tree = if let Some(pages) = rj.get("pages").and_then(Value::as_array) {
+                        let mut pds = Vec::with_capacity(pages.len());
+                        for pj in pages {
+                            let bs = parse_bytes_field(pj, "hex", "text")?;
+                            pds.push(PageDigest::hash(&bs)?);
+                        }
+                        RegionTree::from_page_digests(len, &pds, &budget)?
+                    } else {
+                        RegionTree::zeroed(len, &budget)?
+                    };
+                    trees_by_id.insert(id.to_owned(), tree);
+                }
+
+                let topology = Topology::new(descriptors, Limits::default())?;
+                assert!(expect_ok, "vector {name} expected ok");
+
+                let actual_sorted_ids: Vec<&str> = topology
+                    .regions()
+                    .iter()
+                    .map(RegionDescriptor::id)
+                    .collect();
+                let exp_sorted_ids: Vec<&str> = expected["sorted_region_ids"]
+                    .as_array()
+                    .ok_or("missing expected.sorted_region_ids")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or_else(|| "sorted_region_ids element must be string".into())
+                    })
+                    .collect::<Result<_, Box<dyn Error>>>()?;
+                assert_eq!(
+                    actual_sorted_ids, exp_sorted_ids,
+                    "vector {name} sorted_region_ids"
+                );
+                assert_eq!(
+                    topology.total_logical_bytes(),
+                    expected["total_logical_bytes"]
+                        .as_u64()
+                        .ok_or("missing expected.total_logical_bytes")?,
+                    "vector {name} total_logical_bytes"
+                );
+
+                let topology_digest: TopologyDigest = topology.digest();
+                assert_eq!(
+                    topology_digest.to_string(),
+                    expected["topology_digest_hex"]
+                        .as_str()
+                        .ok_or("missing expected.topology_digest_hex")?,
+                    "vector {name} topology_digest_hex"
+                );
+
+                let mut ordered_trees = Vec::with_capacity(topology.regions().len());
+                let exp_region_digests = expected["region_tree_digests"]
+                    .as_array()
+                    .ok_or("missing expected.region_tree_digests")?;
+                assert_eq!(topology.regions().len(), exp_region_digests.len());
+
+                for (region, exp_entry) in topology.regions().iter().zip(exp_region_digests) {
+                    let tree = trees_by_id
+                        .remove(region.id())
+                        .ok_or_else(|| format!("missing tree for region `{}`", region.id()))?;
+                    assert_eq!(
+                        region.id(),
+                        exp_entry["id"].as_str().ok_or("missing region digest id")?,
+                        "vector {name} region_tree_digests id"
+                    );
+                    assert_eq!(
+                        tree.digest().to_string(),
+                        exp_entry["digest_hex"]
+                            .as_str()
+                            .ok_or("missing region digest_hex")?,
+                        "vector {name} region `{}` digest_hex",
+                        region.id()
+                    );
+                    ordered_trees.push(tree);
+                }
+
+                let snapshot = RamSnapshot::new(topology, ordered_trees, &budget)?;
+                let exec_root: RamRootDigest = snapshot.scoped_root(Scope::Execution)?;
+                let exact_root: RamRootDigest = snapshot.scoped_root(Scope::Exact)?;
+                let lifecycle_root: RamRootDigest = snapshot.scoped_root(Scope::Lifecycle)?;
+
+                assert_eq!(
+                    exec_root.to_string(),
+                    expected["ram_root_execution_hex"]
+                        .as_str()
+                        .ok_or("missing expected.ram_root_execution_hex")?,
+                    "vector {name} ram_root_execution_hex"
+                );
+                assert_eq!(
+                    exact_root.to_string(),
+                    expected["ram_root_exact_hex"]
+                        .as_str()
+                        .ok_or("missing expected.ram_root_exact_hex")?,
+                    "vector {name} ram_root_exact_hex"
+                );
+                assert_eq!(
+                    lifecycle_root.to_string(),
+                    expected["ram_root_lifecycle_hex"]
+                        .as_str()
+                        .ok_or("missing expected.ram_root_lifecycle_hex")?,
+                    "vector {name} ram_root_lifecycle_hex"
+                );
+            }
+            other => return Err(format!("unknown ram-merkle-exec op `{other}`").into()),
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 7);
+    assert_eq!(replayed, vectors.len());
     Ok(())
 }
