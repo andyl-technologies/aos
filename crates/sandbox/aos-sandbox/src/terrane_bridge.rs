@@ -1006,6 +1006,10 @@ pub fn materialize_terrane_tree(
     Ok(())
 }
 
+/// Maximum number of content digests sent in one `AcquireLease` or
+/// `ExtendLease` frame (~573 KiB CBOR, safely under `MAX_IPC_FRAME = 1 MiB`).
+const LEASE_BATCH_KEYS: usize = 16_384;
+
 /// Acquires a durable lease from `terrane-cached` over `terrane-host-ipc`
 /// pinning all `keys` for `ttl_secs`, preventing S3-FIFO eviction while a
 /// sandbox mount is active.
@@ -1020,6 +1024,22 @@ pub fn try_acquire_cache_lease(
     keys: &[Digest],
     ttl_secs: u64,
 ) -> Result<Option<u64>, String> {
+    try_acquire_cache_lease_delegated(ipc_dir, keys, ttl_secs, None)
+}
+
+/// Acquires a durable lease from `terrane-cached` over `terrane-host-ipc`
+/// pinning all `keys` for `ttl_secs` with optional root-only `delegate_uid`
+/// ownership delegation (e.g. to `terrane-fuse`), paginating large key sets
+/// across `ExtendLease` RPCs.
+///
+/// # Errors
+/// Returns an error string if the cache daemon returned a protocol error.
+pub fn try_acquire_cache_lease_delegated(
+    ipc_dir: &Path,
+    keys: &[Digest],
+    ttl_secs: u64,
+    delegate_uid: Option<u32>,
+) -> Result<Option<u64>, String> {
     if keys.is_empty() {
         return Ok(None);
     }
@@ -1027,23 +1047,64 @@ pub fn try_acquire_cache_lease(
     let Ok(stream) = UnixStream::connect(&cache_sock) else {
         return Ok(None);
     };
+    let mut chunks = keys.chunks(LEASE_BATCH_KEYS);
+    let first_batch = chunks.next().unwrap_or(&[]);
     let req = CacheRequest::AcquireLease {
-        keys: keys.to_vec(),
+        keys: first_batch.to_vec(),
         ttl_secs,
+        delegate_uid,
     };
     send_cache_request(stream.as_fd(), &req)
         .map_err(|e| format!("send AcquireLease to terrane-cached: {e}"))?;
     let (resp, _fd) = recv_cache_response(stream.as_fd())
         .map_err(|e| format!("recv AcquireLease from terrane-cached: {e}"))?;
-    match resp {
-        CacheResponse::LeaseAcquired { lease_id, .. } => Ok(Some(lease_id)),
-        CacheResponse::Error { code, message } => Err(format!(
-            "terrane-cached AcquireLease error ({code:?}): {message}"
-        )),
-        other => Err(format!(
-            "unexpected terrane-cached AcquireLease reply: {other:?}"
-        )),
+    let lease_id = match resp {
+        CacheResponse::LeaseAcquired { lease_id, .. } => lease_id,
+        CacheResponse::Error { code, message } => {
+            return Err(format!(
+                "terrane-cached AcquireLease error ({code:?}): {message}"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "unexpected terrane-cached AcquireLease reply: {other:?}"
+            ));
+        }
+    };
+
+    for batch in chunks {
+        let ext_req = CacheRequest::ExtendLease {
+            lease_id,
+            keys: batch.to_vec(),
+        };
+        if let Err(err) = send_cache_request(stream.as_fd(), &ext_req) {
+            release_cache_lease(ipc_dir, lease_id);
+            return Err(format!("send ExtendLease to terrane-cached: {err}"));
+        }
+        let (ext_resp, _) = match recv_cache_response(stream.as_fd()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                release_cache_lease(ipc_dir, lease_id);
+                return Err(format!("recv ExtendLease from terrane-cached: {err}"));
+            }
+        };
+        match ext_resp {
+            CacheResponse::LeaseExtended { .. } => {}
+            CacheResponse::Error { code, message } => {
+                release_cache_lease(ipc_dir, lease_id);
+                return Err(format!(
+                    "terrane-cached ExtendLease error ({code:?}): {message}"
+                ));
+            }
+            other => {
+                release_cache_lease(ipc_dir, lease_id);
+                return Err(format!(
+                    "unexpected terrane-cached ExtendLease reply: {other:?}"
+                ));
+            }
+        }
     }
+    Ok(Some(lease_id))
 }
 
 /// Releases a previously acquired `terrane-cached` lease (`ReleaseLease`),

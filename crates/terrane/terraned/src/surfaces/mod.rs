@@ -68,6 +68,10 @@ pub struct SurfaceExposurePolicy {
     /// Optional per-surface retention / staging age override in seconds from
     /// [`terrane_config::Exposure::retention`].
     pub retention: Option<u64>,
+    /// When `true`, collapse authentication and authorization failures to
+    /// `404 Not Found` (HTTP) / `NOT_FOUND` (gRPC) so private exposures never
+    /// leak existence or writability through `401`/`403` distinctions.
+    pub hide_existence: bool,
 }
 
 impl Default for SurfaceExposurePolicy {
@@ -79,6 +83,7 @@ impl Default for SurfaceExposurePolicy {
             public_read: false,
             writable: false,
             retention: None,
+            hide_existence: false,
         }
     }
 }

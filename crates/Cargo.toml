@@ -119,6 +119,7 @@ members = [
     "terrane/terrane-authz",
     "terrane/terrane-cache-core",
     "terrane/terrane-cached",
+    "terrane/terrane-catalog",
     "terrane/terrane-cbor",
     "terrane/terrane-checkout",
     "terrane/terrane-cli",
@@ -386,6 +387,7 @@ aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-authz = { path = "terrane/terrane-authz" }
 terrane-cache-core = { path = "terrane/terrane-cache-core" }
 terrane-cached = { path = "terrane/terrane-cached" }
+terrane-catalog = { path = "terrane/terrane-catalog" }
 terrane-cbor = { path = "terrane/terrane-cbor" }
 terrane-checkout = { path = "terrane/terrane-checkout" }
 terrane-cli = { path = "terrane/terrane-cli" }

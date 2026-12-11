@@ -249,6 +249,7 @@ impl TerranedState {
                 public_read: exposure.domain == Domain::Public,
                 writable: exposure.writer.is_some(),
                 retention: exposure.retention,
+                hide_existence: false,
             };
             match exposure.surface {
                 SurfaceKind::Nix => self.surfaces.nix_policy = policy,

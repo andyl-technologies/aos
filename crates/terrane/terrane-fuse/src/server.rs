@@ -369,27 +369,84 @@ impl UnixCacheClient {
             source: io::Error::other("terrane-cached IPC failed"),
         }))
     }
-    /// Acquires a host-cache lease pinning `keys` for `ttl_secs` seconds.
+    /// Maximum number of content digests sent in one `AcquireLease` or
+    /// `ExtendLease` frame (~573 KiB CBOR, safely under `MAX_IPC_FRAME = 1 MiB`).
+    pub const LEASE_BATCH_KEYS: usize = 16_384;
+
+    /// Acquires a host-cache lease pinning `keys` for `ttl_secs` seconds,
+    /// automatically paginating key sets larger than [`Self::LEASE_BATCH_KEYS`]
+    /// via `ExtendLease`.
     ///
     /// # Errors
     ///
     /// Returns [`FuseError`] if the RPC or lease acquisition fails.
     pub fn acquire_lease(&self, keys: &[Digest], ttl_secs: u64) -> Result<u64, FuseError> {
+        self.acquire_lease_delegated(keys, ttl_secs, None)
+    }
+
+    /// Acquires a host-cache lease pinning `keys` for `ttl_secs` seconds with
+    /// an optional root-only `delegate_uid`, automatically paginating via
+    /// `ExtendLease` for large closures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FuseError`] if the RPC, delegation, or extension fails.
+    pub fn acquire_lease_delegated(
+        &self,
+        keys: &[Digest],
+        ttl_secs: u64,
+        delegate_uid: Option<u32>,
+    ) -> Result<u64, FuseError> {
+        let mut chunks = keys.chunks(Self::LEASE_BATCH_KEYS);
+        let first_batch = chunks.next().unwrap_or(&[]);
         let req = CacheRequest::AcquireLease {
-            keys: keys.to_vec(),
+            keys: first_batch.to_vec(),
             ttl_secs,
+            delegate_uid,
         };
         let (resp, _) = self.round_trip(&req, true)?;
-        match resp {
-            CacheResponse::LeaseAcquired { lease_id, .. } => Ok(lease_id),
-            CacheResponse::Error { message, .. } => Err(FuseError::Io {
-                op: "AcquireLease",
-                source: io::Error::other(message),
-            }),
-            _ => Err(FuseError::Protocol {
-                detail: "unexpected CacheResponse for AcquireLease",
-            }),
+        let lease_id = match resp {
+            CacheResponse::LeaseAcquired { lease_id, .. } => lease_id,
+            CacheResponse::Error { message, .. } => {
+                return Err(FuseError::Io {
+                    op: "AcquireLease",
+                    source: io::Error::other(message),
+                });
+            }
+            _ => {
+                return Err(FuseError::Protocol {
+                    detail: "unexpected CacheResponse for AcquireLease",
+                });
+            }
+        };
+
+        for batch in chunks {
+            let ext_req = CacheRequest::ExtendLease {
+                lease_id,
+                keys: batch.to_vec(),
+            };
+            match self.round_trip(&ext_req, true) {
+                Ok((CacheResponse::LeaseExtended { .. }, _)) => {}
+                Ok((CacheResponse::Error { message, .. }, _)) => {
+                    let _ = self.release_lease(lease_id);
+                    return Err(FuseError::Io {
+                        op: "ExtendLease",
+                        source: io::Error::other(message),
+                    });
+                }
+                Ok(_) => {
+                    let _ = self.release_lease(lease_id);
+                    return Err(FuseError::Protocol {
+                        detail: "unexpected CacheResponse for ExtendLease",
+                    });
+                }
+                Err(err) => {
+                    let _ = self.release_lease(lease_id);
+                    return Err(err);
+                }
+            }
         }
+        Ok(lease_id)
     }
 }
 

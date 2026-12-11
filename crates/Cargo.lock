@@ -8240,6 +8240,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-catalog"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "terrane-authz",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "terrane-nar",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "terrane-cbor"
 version = "0.1.0"
 dependencies = [
