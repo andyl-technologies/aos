@@ -50,7 +50,7 @@ pub mod scheduler;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use aos_registry_client::registry::verify::TagTarget;
+use aos_registry_format::tagobject::TagTarget;
 
 use crate::db::{Database, RegistryRecord};
 use crate::fetch::{SurfaceFetch, fetch_mirror_upstream, safe_join};
@@ -851,7 +851,7 @@ async fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// off).
 fn lenient_tag(payload: &[u8], expected_name: &str) -> Result<crate::surface::tag::SignedTag> {
     let signed = parse_signed_tag(payload)?;
-    aos_registry_client::registry::verify::verify_name_binding(&signed.tag, expected_name)?;
+    aos_registry_format::tagobject::verify_name_binding(&signed.tag, expected_name)?;
     Ok(signed)
 }
 

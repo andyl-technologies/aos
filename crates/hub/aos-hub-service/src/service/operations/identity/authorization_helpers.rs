@@ -185,16 +185,6 @@ impl RpcService {
                         return Err(RpcError::not_found("registry"));
                     }
                 if registry.visibility == "public" || registry.org_id.is_none() {
-                    aos_hub_db::hybrid_ingress::observation::record_existing_check(
-                        "registry_public_read_policy",
-                        &(
-                            registry.id,
-                            &registry.stable_id,
-                            &registry.scope_key,
-                            registry.org_id,
-                            &registry.visibility,
-                        ),
-                    );
                     return Ok(());
                 }
                 let session = self
@@ -215,16 +205,6 @@ impl RpcService {
                     .map_err(RpcError::internal)?
                     .ok_or_else(|| RpcError::not_found("registry scope"))?;
                 if iam::allow(&grants, Permission::Read, &context) {
-                    aos_hub_db::hybrid_ingress::observation::record_existing_check(
-                        "registry_session_read",
-                        &(
-                            session.auth.user_id,
-                            &session.auth.owner_incarnation,
-                            &session.auth.session_id_hash,
-                            scope.as_str(),
-                            aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
-                        ),
-                    );
                     Ok(())
                 } else {
                     Err(RpcError::PermissionDenied(
@@ -306,16 +286,6 @@ impl RpcService {
                 return Err(RpcError::not_found("registry"));
             }
         if registry.visibility == "public" || registry.org_id.is_none() {
-            aos_hub_db::hybrid_ingress::observation::record_existing_check(
-                "registry_public_read_policy",
-                &(
-                    registry.id,
-                    &registry.stable_id,
-                    &registry.scope_key,
-                    registry.org_id,
-                    &registry.visibility,
-                ),
-            );
             return Ok(());
         }
         let claims = self.require_claims(auth)?;

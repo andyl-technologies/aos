@@ -173,20 +173,7 @@ impl DirectUploadTransport {
                 })?;
             let encoded = encode_direct_control(&capabilities)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let evidence = aos_hub_db::application_body_observation::produced_evidence(
-                &encoded,
-                "direct_capabilities",
-                include_bytes!("mod.rs"),
-                "exact_target_and_current_direct_profile",
-            )
-            .map(|mut evidence| {
-                evidence.request = Some(aos_hub_db::application_body_observation::image(&body));
-                evidence
-            });
             let mut response = (StatusCode::OK, encoded).into_response();
-            if let Some(evidence) = evidence {
-                response.extensions_mut().insert(evidence);
-            }
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
@@ -305,29 +292,11 @@ impl DirectUploadTransport {
 }
 
 /// Builds the signed, uncached reply of one private control phase.
-///
-/// `observed` carries the request of a logical phase whose reply is recorded
-/// as body observation evidence.
 fn signed_response(
     signed: SignedDirectControl,
-    observed: Option<&[u8]>,
+    _observed: Option<&[u8]>,
 ) -> Result<Response, StatusCode> {
-    let evidence = observed.and_then(|request| {
-        aos_hub_db::application_body_observation::produced_evidence(
-            &signed.body,
-            "direct_logical_validated",
-            include_bytes!("mod.rs"),
-            "actual_checked_logical_context_original_phase_and_current_sql",
-        )
-        .map(|mut evidence| {
-            evidence.request = Some(aos_hub_db::application_body_observation::image(request));
-            evidence
-        })
-    });
     let mut response = (StatusCode::OK, signed.body).into_response();
-    if let Some(evidence) = evidence {
-        response.extensions_mut().insert(evidence);
-    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

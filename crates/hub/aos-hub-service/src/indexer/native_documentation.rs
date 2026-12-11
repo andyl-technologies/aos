@@ -3,10 +3,78 @@
 //! Catalog metadata originates in a verified release tree. Every object read
 //! rechecks the signed directory NAR and the exact `options.json` byte identity.
 
+use std::collections::BTreeMap;
+
 use anyhow::{ensure, Context, Result};
 use aos_module_docs::runtime::RuntimeDocument;
 use aos_registry_format::manifest::{NativeArtifactMeta, PackageToml};
 use sha2::{Digest, Sha256};
+
+/// Maximum size accepted for a documentation or image narinfo file.
+pub(super) const MAX_IMAGE_NARINFO_BYTES: usize = 64 * 1024;
+
+#[derive(Debug)]
+pub(super) struct DocumentationNarInfo {
+    pub(super) store_path: String,
+    pub(super) url: String,
+    pub(super) compression: String,
+    pub(super) file_hash: String,
+    pub(super) file_size: u64,
+    pub(super) nar_hash: String,
+    pub(super) nar_size: u64,
+    pub(super) references: Vec<String>,
+}
+
+pub(super) fn parse_documentation_narinfo(text: &str) -> Result<DocumentationNarInfo> {
+    let mut fields = BTreeMap::<&str, &str>::new();
+    let mut references = Vec::new();
+    let mut references_seen = false;
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name == "References" {
+            ensure!(!references_seen, "documentation narinfo repeats References");
+            references_seen = true;
+            // Signed locators retain hashes; narinfo normally adds store names.
+            references = value
+                .split_whitespace()
+                .map(narinfo_reference_hash)
+                .collect::<Result<Vec<_>>>()?;
+            continue;
+        }
+        if matches!(
+            name,
+            "StorePath" | "URL" | "Compression" | "FileHash" | "FileSize" | "NarHash" | "NarSize"
+        ) {
+            ensure!(
+                fields.insert(name, value).is_none(),
+                "documentation narinfo repeats {name}"
+            );
+        }
+    }
+    let required = |name| {
+        fields
+            .get(name)
+            .copied()
+            .with_context(|| format!("documentation narinfo has no {name}"))
+    };
+    Ok(DocumentationNarInfo {
+        store_path: required("StorePath")?.to_string(),
+        url: required("URL")?.to_string(),
+        compression: required("Compression")?.to_string(),
+        file_hash: required("FileHash")?.to_string(),
+        file_size: required("FileSize")?
+            .parse()
+            .context("documentation narinfo has an invalid FileSize")?,
+        nar_hash: required("NarHash")?.to_string(),
+        nar_size: required("NarSize")?
+            .parse()
+            .context("documentation narinfo has an invalid NarSize")?,
+        references,
+    })
+}
 
 use crate::fetch::SurfaceFetch;
 
@@ -60,10 +128,10 @@ pub async fn fetch_native_documentation_content(
     let hash = aos_registry_format::store::store_path_hash(&artifact.store_path)?;
     let key = format!("{hash}.narinfo");
     let bytes = fetch
-        .fetch_bounded(&key, super::MAX_IMAGE_NARINFO_BYTES)
+        .fetch_bounded(&key, MAX_IMAGE_NARINFO_BYTES)
         .await?
         .context("native documentation narinfo is unavailable")?;
-    let narinfo = super::parse_documentation_narinfo(std::str::from_utf8(&bytes)?)?;
+    let narinfo = parse_documentation_narinfo(std::str::from_utf8(&bytes)?)?;
     let mut references = narinfo.references.clone();
     references.sort();
     ensure!(
@@ -154,6 +222,7 @@ pub async fn fetch_native_documentation(
     )
 }
 
+#[cfg(feature = "full-service")]
 pub(super) async fn verify_native_documentation(
     fetch: &dyn SurfaceFetch,
     packages: &[PackageToml],

@@ -10,8 +10,6 @@ use sha2::{Digest, Sha256};
 // Decoder dictionaries need an independent bound because they are not part of
 // the archive's signed uncompressed size.
 const MAX_NAR_DECOMPRESSION_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
-const ZSTD_MIN_WINDOW_LOG: u32 = 10;
-const ZSTD_MAX_WINDOW_LOG: u32 = 27;
 
 /// Verifies that a narinfo carries a valid Ed25519 signature by a trusted key.
 ///
@@ -179,14 +177,8 @@ fn decompress_nar_bounded(
             decompress_with_archive_codec(bytes, aos_archive::Codec::None, limits)
         }
         NarCompression::Zstd => {
-            // Bound the zstd back-reference window independently of the signed
-            // output size so a frame header cannot request an oversized window
-            // allocation before producing output.
-            let mut decoder = zstd::Decoder::new(bytes).context("opening zstd NAR decoder")?;
-            let window_log = zstd_window_log_limit(memory_limit);
-            decoder
-                .window_log_max(window_log)
-                .context("configuring bounded zstd NAR decoder window")?;
+            let decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
+                .context("opening zstd NAR decoder")?;
             read_to_end_bounded(decoder, output_limit)
         }
         NarCompression::Xz => {
@@ -213,11 +205,6 @@ fn decompress_nar_bounded(
             decompress_with_archive_codec(bytes, aos_archive::Codec::Gzip, limits)
         }
     }
-}
-
-fn zstd_window_log_limit(memory_limit: u64) -> u32 {
-    let bounded = memory_limit.max(1_u64 << ZSTD_MIN_WINDOW_LOG);
-    (63 - bounded.leading_zeros()).clamp(ZSTD_MIN_WINDOW_LOG, ZSTD_MAX_WINDOW_LOG)
 }
 
 fn decompress_with_archive_codec(

@@ -203,41 +203,8 @@ impl RpcService {
             // IAM awaits may observe a replacement in a recyclable numeric
             // slot. Recheck the exact signed owner and credential before success.
             self.current_principal(claims).await?;
-            let observed_kind = match perm {
-                Permission::Read => Some("permission_read"),
-                Permission::Publish => Some("permission_publish"),
-                _ => None,
-            };
-            if let Some(kind) = observed_kind {
-                aos_hub_db::hybrid_ingress::observation::record_existing_check(
-                    kind,
-                    &(
-                        claims,
-                        principal,
-                        scope.as_str(),
-                        aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
-                    ),
-                );
-            }
             Ok(())
         } else {
-            let observed_kind = match perm {
-                Permission::Read => Some("permission_read"),
-                Permission::Publish => Some("permission_publish"),
-                _ => None,
-            };
-            if let Some(kind) = observed_kind {
-                aos_hub_db::hybrid_ingress::observation::record_existing_outcome(
-                    kind,
-                    false,
-                    &(
-                        claims,
-                        principal,
-                        scope.as_str(),
-                        aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
-                    ),
-                );
-            }
             Err(denied())
         }
     }

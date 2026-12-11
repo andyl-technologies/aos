@@ -56,13 +56,51 @@ SQL_FILES = glob([
     "src/**/*.sql",
     "src/**/*.tsv",
     "src/**/*.sha256",
-]) + [
-    "//crates/hub/aos-hub-service:observation_sources",
-]
+])
+
+HYBRID_DEPS = [
+    "//crates/artifacts/aos-oci-types:aos_oci_types",
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-crypto:aos_crypto",
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "//crates/hub/aos-hub-model:aos_hub_model",
+    "//crates/modules/aos-module-docs:aos_module_docs",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "aes-gcm",
+    "anyhow",
+    "base64",
+    "ed25519-dalek",
+    "futures-util",
+    "hex",
+    "hmac",
+    "rand",
+    "semver",
+    "serde",
+    "serde_json",
+    "sha2",
+    "thiserror",
+    "toml",
+    "tracing",
+    "url",
+    "uuid",
+    "zeroize",
+])
+
+rust_library(
+    name = "aos_hub_db_hybrid",
+    crate_name = "aos_hub_db",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = HYBRID_DEPS,
+)
 
 rust_library(
     name = "aos_hub_db",
     crate_name = "aos_hub_db",
+    crate_features = ["database"],
     srcs = glob(["src/**/*.rs"]),
     compile_data = SQL_FILES,
     crate_root = "src/lib.rs",
@@ -76,7 +114,10 @@ rust_library(
 rust_library(
     name = "aos_hub_db_postgres",
     crate_name = "aos_hub_db",
-    crate_features = ["postgres"],
+    crate_features = [
+        "database",
+        "postgres",
+    ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = SQL_FILES,
     crate_root = "src/lib.rs",
@@ -90,7 +131,10 @@ rust_library(
 rust_library(
     name = "aos_hub_db_do_e2e",
     crate_name = "aos_hub_db",
-    crate_features = ["do-e2e-test-support"],
+    crate_features = [
+        "database",
+        "do-e2e-test-support",
+    ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = SQL_FILES,
     crate_root = "src/lib.rs",
@@ -104,7 +148,10 @@ rust_library(
 rust_library(
     name = "aos_hub_db_query_timing",
     crate_name = "aos_hub_db",
-    crate_features = ["query-timing"],
+    crate_features = [
+        "database",
+        "query-timing",
+    ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = SQL_FILES,
     crate_root = "src/lib.rs",
@@ -120,6 +167,7 @@ rust_library(
     testonly = True,
     crate_name = "aos_hub_db",
     crate_features = [
+        "database",
         "postgres",
         "mysql",
         "do-e2e-test-support",
@@ -138,7 +186,10 @@ rust_library(
     name = "aos_hub_db_test_fixtures",
     testonly = True,
     crate_name = "aos_hub_db",
-    crate_features = ["test-fixtures"],
+    crate_features = [
+        "database",
+        "test-fixtures",
+    ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = SQL_FILES,
     crate_root = "src/lib.rs",
@@ -146,16 +197,6 @@ rust_library(
     proc_macro_deps = aos_crates_deps(["async-trait"]),
     deps = COMMON_DEPS + [
         "//crates/hub/aos-hub-model:aos_hub_model_test_fixtures",
-    ],
-)
-
-filegroup(
-    name = "direct_upload_observation_sources",
-    srcs = [
-        "src/direct_upload/authority_lookup.rs",
-        "src/direct_upload/capabilities_wire.rs",
-        "src/direct_upload/final_guard.rs",
-        "src/direct_upload/wire.rs",
     ],
 )
 

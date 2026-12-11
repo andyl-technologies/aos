@@ -214,24 +214,16 @@ where
         Ok(req) => req,
         Err(err) => return error_response(&err),
     };
-    let evidence = aos_hub_db::application_body_observation::rpc::request::<Req, Resp>(&req, &body);
     match call(svc, auth, req).await {
-        Ok(resp) => {
-            let evidence = aos_hub_db::application_body_observation::rpc::reply(evidence, &resp);
-            let mut response = (
-                [
-                    (header::CACHE_CONTROL, "no-store"),
-                    (header::PRAGMA, "no-cache"),
-                    (header::REFERRER_POLICY, "no-referrer"),
-                ],
-                Json(resp),
-            )
-                .into_response();
-            if let Some(evidence) = evidence {
-                response.extensions_mut().insert(evidence);
-            }
-            response
-        }
+        Ok(resp) => (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::PRAGMA, "no-cache"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            Json(resp),
+        )
+            .into_response(),
         Err(err) => error_response(&err),
     }
 }

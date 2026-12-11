@@ -476,23 +476,7 @@ pub(crate) async fn execute_r2_storage_work(
         "deployment R2 executor requires its exact bound storage kind"
     );
     let bucket = env.bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
-    #[cfg(feature = "do-e2e")]
-    let sdk_trace = match &plan.operation {
-        StorageWorkOperation::HashOciRange { path, .. } => {
-            plan.object_key(path).ok().and_then(|key| {
-                crate::managed_gc_sdk_observer::from_env(
-                    env,
-                    crate::managed_gc_sdk_observer::Scope::ManagedInventoryRange,
-                    &key,
-                    &plan.plan_id,
-                )
-            })
-        }
-        _ => None,
-    };
     let fetcher = R2SurfaceFetch {
-        #[cfg(feature = "do-e2e")]
-        sdk_trace: sdk_trace.clone(),
         contract: R2Contract::new(WorkerR2BucketAdapter {
             bucket: bucket.as_ref().clone(),
         }),
@@ -920,10 +904,6 @@ pub(crate) async fn execute_r2_storage_work(
             anyhow::bail!("mirror requires its exact signed control transport")
         }
     };
-    #[cfg(feature = "do-e2e")]
-    if let Some(trace) = &sdk_trace {
-        trace.finish();
-    }
     Ok(storage_work_result(plan, outcome, source_bytes))
 }
 

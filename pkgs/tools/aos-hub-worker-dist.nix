@@ -30,14 +30,19 @@
 ##!    single `shim.mjs` ES module with source-built `pkgs.esbuild`.
 ##!    `index.wasm` remains separate; these are the two deploy modules.
 ##!
-##! ## wasm-opt
+##! ## wasm-opt and size budget
 ##!
-##! Skipped entirely. `wasm-opt` (binaryen) is a size/speed *optimizer*; the
-##! Worker is correct and runnable without it, and `binaryen` is not packaged
-##! for AOS. `worker-build`/`wasm-pack` only run it as optional polish (and only
-##! when binaryen is present), so omitting it changes nothing about behavior.
-##! Packaging `pkgs.binaryen` from source is the natural follow-on if artifact
-##! size ever matters.
+##! After `wasm-bindgen`, the emitted `index.wasm` is optimized with `wasm-opt
+##! -O1 --strip-debug --strip-producers` from AOS's source-built `binaryen`
+##! (`pkgs/tools/workerd/_binaryen.nix`), on top of fat LTO and `-Copt-level=z`
+##! (`-O1` shrinks both raw and gzipped Cloudflare bundle size, whereas
+##! binaryen's `-Os`/`-Oz` reordering degrades deflate compression by ~10%).
+##! The default build compiles the lean `hybrid` Worker
+##! (`//crates/hub/aos-hub-worker:wasm_hybrid_package`) without the `worker-only`
+##! SQLite Durable Object monolith; `passthru.workerOnly` (`cargoFeatures =
+##! "worker-only"`) retains the standalone `worker_only` build. Both production
+##! variants enforce a hard `< 9 MiB` gzipped budget on `index.wasm` so builds
+##! fail before crossing Cloudflare Workers' 10 MiB limit.
 ##!
 ##! ## Output layout
 ##!
@@ -64,8 +69,9 @@
   mkDerivation,
   aosWorkspaceSliceFor,
   buildPackages,
-  # Extra feature selector for purpose-built test artifacts.
-  # Empty for the default production build; supports "do-e2e" or "query-timing".
+  # Extra feature selector for purpose-built artifacts.
+  # Empty selects the lean hybrid production build; supports "worker-only",
+  # "do-e2e", or "query-timing".
   cargoFeatures ? "",
   # Optional alternate filtered worker source snapshot (used by the revision-refusal fixture).
   workerSourceOverride ? null,
@@ -74,6 +80,7 @@
 
   # Every generator and generated browser input is consumed on Linux even
   # when the final WebAssembly distribution is evaluated for Darwin.
+  buildBinaryen = buildPackages.callPackage ./workerd/_binaryen.nix {};
   buildConsoleDist = buildPackages.aos-hub-console-dist;
   buildEsbuild = buildPackages.esbuild;
   buildWasmBindgen = buildPackages.wasm-bindgen-cli;
@@ -96,6 +103,8 @@
 
     wasmPackageLabel =
       if cargoFeatures == ""
+      then "//crates/hub/aos-hub-worker:wasm_hybrid_package"
+      else if cargoFeatures == "worker-only"
       then "//crates/hub/aos-hub-worker:wasm_package"
       else if cargoFeatures == "do-e2e"
       then "//crates/hub/aos-hub-worker:wasm_do_e2e_package"
@@ -105,7 +114,7 @@
 
     baseWorkerWorkspace = buildPackages.mkAosBazelWorkspace {
       root = ../..;
-      sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
+      sourceDirectories = ["api/proto" "crates" "tools/bazel"];
       toolchains = buildPackages.aosBazelWorkspace.toolchains;
       repositories =
         buildPackages.aosBazelRepositories
@@ -141,6 +150,10 @@
         "-c"
         "opt"
         "--platforms=//tools/bazel/toolchains:wasm32"
+        "--@rules_rust//rust/settings:lto=fat"
+        "--@rules_rust//rust/settings:codegen_units=1"
+        "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z"
+        "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
       ];
     };
 
@@ -178,9 +191,13 @@
       inherit version;
       src = workerSource;
       sharedBuildCache = false;
-      buildDeps = [buildWasmBindgen buildNodejs];
+      buildDeps = [buildWasmBindgen buildNodejs buildBinaryen];
       passthru = {
         src = workerSource;
+        workerOnly = buildDist {
+          cargoFeatures = "worker-only";
+          inherit workerSourceOverride;
+        };
         withWorkerSource = source:
           buildDist {
             inherit cargoFeatures;
@@ -213,6 +230,21 @@
             mkdir -p build/worker
             mv build/index_bg.js   build/worker/index_bg.js
             mv build/index_bg.wasm build/worker/index.wasm
+            # Optimize the bindgen-processed WebAssembly binary for gzipped
+            # Cloudflare bundle size with AOS's source-built binaryen.
+            "${buildBinaryen}/bin/wasm-opt" \
+              -O1 \
+              --strip-debug \
+              --strip-producers \
+              --enable-bulk-memory \
+              --enable-mutable-globals \
+              --enable-nontrapping-float-to-int \
+              --enable-sign-ext \
+              --enable-reference-types \
+              --enable-multivalue \
+              build/worker/index.wasm \
+              -o build/worker/index.opt.wasm
+            mv build/worker/index.opt.wasm build/worker/index.wasm
             # worker 0.8's glue imports an inline-JS snippet (the panic-recovery
             # `state`) via a relative `./snippets/...` path, so the directory must
             # travel alongside index_bg.js for esbuild to resolve the import.
@@ -332,13 +364,22 @@
             cp build/worker/shim.mjs   "$out/shim.mjs"
             cp build/worker/index.wasm "$out/index.wasm"
 
-            ${lib.optionalString (cargoFeatures == "") ''
+            ${lib.optionalString (cargoFeatures == "" || cargoFeatures == "worker-only") ''
               # The disk-backed provider and bootstrap endpoint are permitted only
               # in the purpose-built workerd artifact. Fail the production closure
               # if an e2e route string survives feature gating.
               if grep -a -E -q '/_e2e/|aos_e2e_surface_|workerd-e2e' \
                 "$out/shim.mjs" "$out/index.wasm"; then
                 echo "worker-dist: do-e2e code leaked into the production artifact" >&2
+                exit 1
+              fi
+
+              # Enforce Cloudflare Workers' compressed bundle budget with headroom.
+              wasm_raw_bytes=$(wc -c < "$out/index.wasm")
+              wasm_gz_bytes=$(gzip -9 -c "$out/index.wasm" | wc -c)
+              echo "worker-dist: index.wasm raw=''${wasm_raw_bytes}B gz=''${wasm_gz_bytes}B (limit 9437184B)"
+              if [ "$wasm_gz_bytes" -ge 9437184 ]; then
+                echo "worker-dist: index.wasm gzipped size ''${wasm_gz_bytes}B exceeds 9 MiB budget" >&2
                 exit 1
               fi
             ''}

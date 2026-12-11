@@ -14,6 +14,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{digest_string, hex_id, identifier, reply::OciClosedObject, OciBytes};
+#[cfg(feature = "database")]
 use crate::db::OciTerminalChunkCleanupClaim;
 use crate::mirror_guard::MirrorGuardIssuer;
 use crate::storage_authority::canonical_digest;
@@ -84,6 +85,7 @@ impl OciCleanupOriginal {
     ///
     /// # Errors
     /// Refuses malformed terminal SQL or chunk identity.
+    #[cfg(feature = "database")]
     pub fn from_claim(
         claim: &OciTerminalChunkCleanupClaim,
         placement_prefix: String,

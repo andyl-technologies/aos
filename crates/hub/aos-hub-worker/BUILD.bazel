@@ -41,8 +41,8 @@ WORKER_COMMON_DEPS = [
     "serde-wasm-bindgen",
     "serde_json",
     "sha2",
+    "subtle",
     "toml",
-    "tower",
     "tracing",
     "url",
     "uuid",
@@ -53,13 +53,22 @@ WORKER_COMMON_DEPS = [
     "zeroize",
 ])
 
-WORKER_DEPS = WORKER_COMMON_DEPS + [
+WORKER_ONLY_EXTRA_DEPS = aos_crates_deps([
+    "tower",
+])
+
+WORKER_HYBRID_DEPS = WORKER_COMMON_DEPS + [
+    "//crates/hub/aos-hub-db:aos_hub_db_hybrid",
+    "//crates/hub/aos-hub-service:aos_hub_service_hybrid",
+]
+
+WORKER_DEPS = WORKER_COMMON_DEPS + WORKER_ONLY_EXTRA_DEPS + [
     "//crates/hub/aos-hub-db:aos_hub_db",
     "//crates/hub/aos-hub-service:aos_hub_service",
 ]
 
 WASM_SIZE_FLAGS = [
-    "-Copt-level=s",
+    "-Copt-level=z",
     "-Ccodegen-units=1",
     "-Cstrip=symbols",
 ]
@@ -67,6 +76,7 @@ WASM_SIZE_FLAGS = [
 rust_library(
     name = "aos_hub_worker",
     crate_name = "aos_hub_worker",
+    crate_features = ["worker-only"],
     srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -75,8 +85,22 @@ rust_library(
 )
 
 rust_shared_library(
+    name = "aos_hub_worker_wasm_hybrid",
+    crate_name = "aos_hub_worker",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    rustc_env_files = ["@aos_runtime_tools//:hub_worker.env"],
+    rustc_flags = WASM_SIZE_FLAGS,
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = WORKER_HYBRID_DEPS,
+)
+
+rust_shared_library(
     name = "aos_hub_worker_wasm",
     crate_name = "aos_hub_worker",
+    crate_features = ["worker-only"],
     srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -90,7 +114,10 @@ rust_shared_library(
 rust_shared_library(
     name = "aos_hub_worker_wasm_do_e2e",
     crate_name = "aos_hub_worker",
-    crate_features = ["do-e2e"],
+    crate_features = [
+        "worker-only",
+        "do-e2e",
+    ],
     srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -98,7 +125,7 @@ rust_shared_library(
     rustc_env_files = ["@aos_runtime_tools//:hub_worker.env"],
     rustc_flags = WASM_SIZE_FLAGS,
     target_compatible_with = ["@platforms//cpu:wasm32"],
-    deps = WORKER_COMMON_DEPS + [
+    deps = WORKER_COMMON_DEPS + WORKER_ONLY_EXTRA_DEPS + [
         "//crates/hub/aos-hub-db:aos_hub_db_do_e2e",
         "//crates/hub/aos-hub-service:aos_hub_service_do_e2e",
     ],
@@ -107,7 +134,10 @@ rust_shared_library(
 rust_shared_library(
     name = "aos_hub_worker_wasm_query_timing",
     crate_name = "aos_hub_worker",
-    crate_features = ["query-timing"],
+    crate_features = [
+        "worker-only",
+        "query-timing",
+    ],
     srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -115,10 +145,19 @@ rust_shared_library(
     rustc_env_files = ["@aos_runtime_tools//:hub_worker.env"],
     rustc_flags = WASM_SIZE_FLAGS,
     target_compatible_with = ["@platforms//cpu:wasm32"],
-    deps = WORKER_COMMON_DEPS + [
+    deps = WORKER_COMMON_DEPS + WORKER_ONLY_EXTRA_DEPS + [
         "//crates/hub/aos-hub-db:aos_hub_db_query_timing",
         "//crates/hub/aos-hub-service:aos_hub_service_query_timing",
     ],
+)
+
+aos_package(
+    name = "wasm_hybrid_package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos_hub_worker_wasm_hybrid": "aos_hub_worker.wasm",
+    },
+    target_compatible_with = ["@platforms//cpu:wasm32"],
 )
 
 aos_package(

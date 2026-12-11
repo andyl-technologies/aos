@@ -6,7 +6,6 @@
 //! any route, authentication, or rate-limit middleware can use those facts.
 
 pub mod live;
-pub mod observation;
 mod oci_manifest;
 pub mod projection;
 
@@ -229,6 +228,7 @@ pub struct HybridDeliveryBinding {
 /// # Errors
 ///
 /// Returns an error when the selected binding is missing or unsupported.
+#[cfg(feature = "database")]
 pub async fn delivery_binding(
     db: &crate::db::Database,
     binding_id: i64,
@@ -1056,11 +1056,16 @@ fn validate_assertion(assertion: &HybridIngressAssertion) -> Result<(), HybridIn
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
         || assertion.client_ip.parse::<IpAddr>().is_err()
+        || assertion.authority.is_empty()
         || assertion.authority.contains('@')
-        || assertion
-            .authority
-            .parse::<axum::http::uri::Authority>()
-            .is_err()
+        || assertion.authority.contains('/')
+        || assertion.authority.contains('?')
+        || assertion.authority.contains('#')
+        || assertion.authority.bytes().any(|b| b.is_ascii_whitespace())
+        || url::Url::parse(&format!("https://{}", assertion.authority))
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+            .is_none()
     {
         return Err(HybridIngressError::Malformed);
     }

@@ -114,6 +114,7 @@ mod tests;
 // This private commitment is retained in the upload's existing idempotency
 // field. Both request preparation and the final SQL plan derive it from the
 // same exact current target tuple; no timestamp acts as an incarnation.
+#[cfg(feature = "database")]
 #[allow(clippy::too_many_arguments)]
 pub fn manifest_original_digest(
     registry_id: i64,
