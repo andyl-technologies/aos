@@ -100,7 +100,16 @@ pub async fn run_remote(
     })?;
     let attr = format!("pkgs.{package}");
     let result = run_remote_attr(
-        nix, printer, &attr, package, target, remote_url, view, token,
+        nix,
+        printer,
+        &RemoteBuildRequest {
+            attr: &attr,
+            label: package,
+            target,
+            remote_url,
+            view,
+            token,
+        },
     )
     .await?;
 
@@ -131,6 +140,22 @@ pub async fn run_remote(
     Ok(())
 }
 
+/// Inputs for remotely building one exact closed Nix attribute.
+pub struct RemoteBuildRequest<'a> {
+    /// Closed Nix attribute path to instantiate locally.
+    pub attr: &'a str,
+    /// Human-readable label shown in progress and error messages.
+    pub label: &'a str,
+    /// Optional target platform name for cross instantiation.
+    pub target: Option<&'a str>,
+    /// Remote build server URL.
+    pub remote_url: &'a str,
+    /// Target build view name on the remote server.
+    pub view: &'a str,
+    /// Explicit remote authentication token, if provided on the CLI.
+    pub token: Option<&'a str>,
+}
+
 /// Stable completion identity returned by an exact remote build.
 pub struct RemoteBuildResult {
     /// Locally instantiated derivation sent to the remote builder.
@@ -152,17 +177,19 @@ pub struct RemoteBuildResult {
 /// Returns an error when the token is missing or any local instantiation,
 /// closure export, authentication, upload, or remote build-stream operation
 /// fails.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_remote_attr(
     nix: &NixRunner,
     printer: &Printer,
-    attr: &str,
-    label: &str,
-    target: Option<&str>,
-    remote_url: &str,
-    view: &str,
-    token: Option<&str>,
+    request: &RemoteBuildRequest<'_>,
 ) -> Result<RemoteBuildResult> {
+    let RemoteBuildRequest {
+        attr,
+        label,
+        target,
+        remote_url,
+        view,
+        token,
+    } = *request;
     let resolved_token = crate::commands::auth::resolve_build_token(token);
     let token = resolved_token
         .as_deref()

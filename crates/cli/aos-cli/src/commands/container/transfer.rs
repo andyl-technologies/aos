@@ -23,17 +23,50 @@ use super::OUTPUT_SCHEMA;
 use super::definition::{build_local, parse_platform, validate_definition_name};
 use super::{cancellation_on_signal, finish_reporter, progress_reporter};
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn pull(
-    reference: &str,
-    platform: Option<&str>,
-    format: ContainerFormat,
-    output: Option<&Path>,
-    force: bool,
-    hub: Option<&str>,
-    token: Option<&str>,
-    printer: &Printer,
-) -> Result<()> {
+/// Request parameters for `aos container pull`.
+pub(super) struct ContainerPullRequest<'a> {
+    pub reference: &'a str,
+    pub platform: Option<&'a str>,
+    pub format: ContainerFormat,
+    pub output: Option<&'a Path>,
+    pub force: bool,
+    pub hub: Option<&'a str>,
+    pub token: Option<&'a str>,
+}
+
+/// Request parameters for `aos container push`.
+pub(super) struct ContainerPushRequest<'a> {
+    pub source: &'a str,
+    pub reference: &'a str,
+    pub platform: Option<&'a str>,
+    pub mount_from: &'a [String],
+    pub hub: Option<&'a str>,
+    pub token: Option<&'a str>,
+    pub direct: &'a crate::cli::DirectUploadArgs,
+    pub verbose: u8,
+}
+
+/// Request parameters for pushing a verified local OCI layout directory.
+pub(super) struct PushLayoutRequest<'a> {
+    pub source: &'a Path,
+    pub reference: &'a RegistryReference,
+    pub platform: PlatformSelector,
+    pub mount_from: &'a [RepositoryName],
+    pub hub: Option<&'a str>,
+    pub token: Option<&'a str>,
+    pub direct: &'a crate::cli::DirectUploadArgs,
+}
+
+pub(super) async fn pull(request: ContainerPullRequest<'_>, printer: &Printer) -> Result<()> {
+    let ContainerPullRequest {
+        reference,
+        platform,
+        format,
+        output,
+        force,
+        hub,
+        token,
+    } = request;
     let reference = parse_registry_reference(reference)?;
     let selector = parse_platform(platform)?;
     let format = ArtifactFormat::from(format);
@@ -89,18 +122,17 @@ pub(super) async fn pull(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn push(
-    source: &str,
-    reference: &str,
-    platform: Option<&str>,
-    mount_from: &[String],
-    hub: Option<&str>,
-    token: Option<&str>,
-    direct: &crate::cli::DirectUploadArgs,
-    verbose: u8,
-    printer: &Printer,
-) -> Result<()> {
+pub(super) async fn push(request: ContainerPushRequest<'_>, printer: &Printer) -> Result<()> {
+    let ContainerPushRequest {
+        source,
+        reference,
+        platform,
+        mount_from,
+        hub,
+        token,
+        direct,
+        verbose,
+    } = request;
     let reference = parse_registry_reference(reference)?;
     let selector = parse_platform(platform)?;
     let mount_from = parse_mount_sources(mount_from, &reference)?;
@@ -108,13 +140,15 @@ pub(super) async fn push(
     if source_path.exists() {
         let prepared = prepare_layout(source_path)?;
         let published = push_layout(
-            prepared.root(),
-            &reference,
-            selector,
-            &mount_from,
-            hub,
-            token,
-            direct,
+            PushLayoutRequest {
+                source: prepared.root(),
+                reference: &reference,
+                platform: selector,
+                mount_from: &mount_from,
+                hub,
+                token,
+                direct,
+            },
             printer,
         )
         .await?;
@@ -133,19 +167,20 @@ pub(super) async fn push(
         printer,
     )?;
     let published = push_layout(
-        &produced.store_path,
-        &reference,
-        selector,
-        &mount_from,
-        hub,
-        token,
-        direct,
+        PushLayoutRequest {
+            source: &produced.store_path,
+            reference: &reference,
+            platform: selector,
+            mount_from: &mount_from,
+            hub,
+            token,
+            direct,
+        },
         printer,
     )
     .await?;
     render_push_result(source, &reference, &published, printer)
 }
-
 
 pub(super) async fn pull_layout(
     reference: &RegistryReference,
@@ -172,17 +207,19 @@ pub(super) async fn pull_layout(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn push_layout(
-    source: &Path,
-    reference: &RegistryReference,
-    platform: PlatformSelector,
-    mount_from: &[RepositoryName],
-    hub: Option<&str>,
-    token: Option<&str>,
-    direct: &crate::cli::DirectUploadArgs,
+    request: PushLayoutRequest<'_>,
     printer: &Printer,
 ) -> Result<aos_oci::PushResult> {
+    let PushLayoutRequest {
+        source,
+        reference,
+        platform,
+        mount_from,
+        hub,
+        token,
+        direct,
+    } = request;
     let client = registry_client(reference, hub, token)?;
     #[cfg(unix)]
     let client = client.with_direct_upload_options(direct.options());
@@ -305,8 +342,10 @@ pub(super) fn same_http_origin(left: &str, right: &str) -> Result<bool> {
         && left.port_or_known_default() == right.port_or_known_default())
 }
 
-
-pub(super) fn default_pull_output(reference: &RegistryReference, format: ArtifactFormat) -> PathBuf {
+pub(super) fn default_pull_output(
+    reference: &RegistryReference,
+    format: ArtifactFormat,
+) -> PathBuf {
     let base = reference
         .repository()
         .as_str()
@@ -526,7 +565,6 @@ pub(super) fn write_pulled_archive(
     fs::remove_dir(&staging).context("removing empty archive staging directory")
 }
 
-
 pub(super) fn upload_state_directory(reference: &RegistryReference) -> Result<PathBuf> {
     let cache = if let Some(path) = env::var_os("XDG_CACHE_HOME") {
         PathBuf::from(path)
@@ -550,4 +588,3 @@ pub(super) fn output_parent(path: &Path) -> &Path {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
-

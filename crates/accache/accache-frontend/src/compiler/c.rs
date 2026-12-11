@@ -16,8 +16,8 @@
 
 //! Shared C and C++ compilation metadata and parsed argument structures.
 
+use super::{ColorMode, Language};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
-use super::{ColorMode,Language};
 
 /// Artifact produced by a C/C++ compiler.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,6 @@ pub struct ArtifactDescriptor {
 }
 
 /// The results of parsing a compiler commandline.
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct ParsedArguments {
     /// The input source file.

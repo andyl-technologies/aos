@@ -143,7 +143,9 @@ async fn dispatch_aos(cli: &Cli, printer: &Printer) -> i32 {
         Commands::Cache { command } => commands::cache::run(printer, command).await,
         Commands::Hub { command } => commands::hub::run(printer, command).await,
         Commands::Image { command } => commands::image::run(command, printer).await,
-        Commands::Container { command } => commands::container::run(command, cli.verbose, printer).await,
+        Commands::Container { command } => {
+            commands::container::run(command, cli.verbose, printer).await
+        }
         Commands::Vm { command } => commands::vm::run(command, printer),
         Commands::Doc { command } => match command.as_ref() {
             DocCmd::Repo {
@@ -153,7 +155,9 @@ async fn dispatch_aos(cli: &Cli, printer: &Printer) -> i32 {
                 list,
                 rebuild,
             } => match nix() {
-                Ok(nix) => aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await,
+                Ok(nix) => {
+                    aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await
+                }
                 Err(error) => Err(error),
             },
             DocCmd::Runtime {
@@ -254,12 +258,14 @@ async fn dispatch_aos(cli: &Cli, printer: &Printer) -> i32 {
                     commands::prefetch::run(
                         &nix,
                         printer,
-                        package,
-                        *all,
-                        *update,
-                        *jobs,
-                        *connect_timeout,
-                        *min_speed,
+                        &commands::prefetch::PrefetchRequest {
+                            packages: package,
+                            all: *all,
+                            update: *update,
+                            jobs: *jobs,
+                            connect_timeout: *connect_timeout,
+                            min_speed: *min_speed,
+                        },
                     )
                     .await
                 }

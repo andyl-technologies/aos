@@ -26,7 +26,7 @@ use self::definition::{ContainerBuildRequest, build, list, show};
 use self::inspect::inspect;
 use self::publish::{PublishInput, publish};
 use self::signature::{finalize_signature, prepare_signature};
-use self::transfer::{pull, push};
+use self::transfer::{ContainerPullRequest, ContainerPushRequest, pull, push};
 
 pub(super) const OUTPUT_SCHEMA: &str = "aos.container.cli/v1";
 
@@ -99,13 +99,15 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
         } => {
             let resolved_token = resolve_token_with_legacy_fallback(token.as_deref());
             pull(
-                reference,
-                platform.as_deref(),
-                *format,
-                output.as_deref(),
-                *force,
-                hub.as_deref(),
-                resolved_token.as_deref(),
+                ContainerPullRequest {
+                    reference,
+                    platform: platform.as_deref(),
+                    format: *format,
+                    output: output.as_deref(),
+                    force: *force,
+                    hub: hub.as_deref(),
+                    token: resolved_token.as_deref(),
+                },
                 printer,
             )
             .await
@@ -121,14 +123,16 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
         } => {
             let resolved_token = resolve_token_with_legacy_fallback(token.as_deref());
             push(
-                source,
-                reference,
-                platform.as_deref(),
-                mount_from,
-                hub.as_deref(),
-                resolved_token.as_deref(),
-                direct,
-                verbose,
+                ContainerPushRequest {
+                    source,
+                    reference,
+                    platform: platform.as_deref(),
+                    mount_from,
+                    hub: hub.as_deref(),
+                    token: resolved_token.as_deref(),
+                    direct,
+                    verbose,
+                },
                 printer,
             )
             .await
@@ -188,7 +192,6 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
         }
     }
 }
-
 
 pub(super) fn cancellation_on_signal(cancellation: CancellationToken) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -253,7 +256,6 @@ pub(super) async fn finish_reporter(reporter: Option<JoinHandle<()>>) -> Result<
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

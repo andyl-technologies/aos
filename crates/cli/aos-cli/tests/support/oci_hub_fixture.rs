@@ -69,11 +69,7 @@ impl Drop for RunningHub {
 }
 
 /// Spawns an in-memory native Hub with local-fs primary + replica placements and an OCI route.
-pub async fn spawn_hub(
-    workspace: &Path,
-    trust_key: &str,
-    target_tag: &str,
-) -> Result<RunningHub> {
+pub async fn spawn_hub(workspace: &Path, trust_key: &str, target_tag: &str) -> Result<RunningHub> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let authority = address.to_string();
@@ -393,28 +389,20 @@ pub async fn assert_tag(
     Ok(())
 }
 
+/// Parameters for executing `aos container publish` against a fixture Hub.
+pub struct PublishRunSpec<'a> {
+    pub workspace: &'a Path,
+    pub layout: &'a Path,
+    pub release: &'a Path,
+    pub signature_input: &'a Path,
+    pub reference: &'a str,
+    pub idempotency_key: &'a str,
+    pub stage_only: bool,
+}
+
 /// Runs `aos container publish` and parses its JSON stdout.
-#[allow(clippy::too_many_arguments)]
-pub fn run_publish(
-    hub: &RunningHub,
-    workspace: &Path,
-    layout: &Path,
-    release: &Path,
-    signature_input: &Path,
-    reference: &str,
-    idempotency_key: &str,
-    stage_only: bool,
-) -> Result<Value> {
-    let output = publish_output(
-        hub,
-        workspace,
-        layout,
-        release,
-        signature_input,
-        reference,
-        idempotency_key,
-        stage_only,
-    )?;
+pub fn run_publish(hub: &RunningHub, spec: &PublishRunSpec<'_>) -> Result<Value> {
+    let output = publish_output(hub, spec)?;
     if !output.status.success() {
         bail!(
             "aos container publish failed:\nstdout:\n{}\nstderr:\n{}",
@@ -426,17 +414,16 @@ pub fn run_publish(
 }
 
 /// Runs `aos container publish` and returns raw process output.
-#[allow(clippy::too_many_arguments)]
-pub fn publish_output(
-    hub: &RunningHub,
-    workspace: &Path,
-    layout: &Path,
-    release: &Path,
-    signature_input: &Path,
-    reference: &str,
-    idempotency_key: &str,
-    stage_only: bool,
-) -> Result<Output> {
+pub fn publish_output(hub: &RunningHub, spec: &PublishRunSpec<'_>) -> Result<Output> {
+    let PublishRunSpec {
+        workspace,
+        layout,
+        release,
+        signature_input,
+        reference,
+        idempotency_key,
+        stage_only,
+    } = *spec;
     let home = workspace.join("publisher-home");
     fs::create_dir_all(&home)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_aos"));
@@ -586,9 +573,8 @@ async fn create_ready_placement(
             requires_conditional_writes: false,
         })
         .await?;
-    Ok(db
-        .observe_surface_placement(placement.id, "ready", "complete", 1)
-        .await?)
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
 }
 
 async fn configure_write_authority(

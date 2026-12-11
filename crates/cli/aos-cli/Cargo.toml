@@ -39,7 +39,7 @@ path = "src/boot_configuration.rs"
 
 [[bin]]
 name = "aos-release-fleet-fixture"
-path = "tests/support/release_fleet_fixture.rs"
+path = "tests/support/release_fleet_fixture/mod.rs"
 required-features = ["release-fleet-fixture"]
 
 [[bin]]
@@ -125,6 +125,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 aos-module-format = { workspace = true }
+aos-oci = { workspace = true, features = ["test-support"] }
 aos-registry-authoring = { workspace = true, features = ["test-support"] }
 aos-release-format = { workspace = true }
 aos-hub-native = { workspace = true }
