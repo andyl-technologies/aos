@@ -1861,14 +1861,62 @@ private theorem lookup_upsertAlgMap (key other : DigestAlg × Bytes) (val : Byte
           simp only [hB]
           exact lookup_upsertAlgMap key other val tl
 
+/-- Canonical sorted upsert for `(DigestAlg × Bytes × Nat)` ActionCache maps
+(matching `actionKey action = <alg>/<hash>/<size>` in `ns = "reapi-ac"`). -/
+def upsertAcMap (key : DigestAlg × Bytes × Nat) (val : Bytes) :
+    List ((DigestAlg × Bytes × Nat) × Bytes) → List ((DigestAlg × Bytes × Nat) × Bytes)
+  | [] => [(key, val)]
+  | (k, v) :: tl =>
+    if key == k then (key, val) :: tl
+    else if (key.1.dir ++ key.2.1 ++ Format.Keys.seqText key.2.2) <
+            (k.1.dir ++ k.2.1 ++ Format.Keys.seqText k.2.2) then
+      (key, val) :: (k, v) :: tl
+    else (k, v) :: upsertAcMap key val tl
+
+private theorem lookup_upsertAcMap (key other : DigestAlg × Bytes × Nat) (val : Bytes) :
+    ∀ xs : List ((DigestAlg × Bytes × Nat) × Bytes),
+      (upsertAcMap key val xs).lookup other =
+        if other = key then some val else xs.lookup other
+  | [] => by
+    by_cases h : other = key
+    · subst h; simp [upsertAcMap]
+    · have hB : (other == key) = false := beq_false_of_ne h
+      simp [upsertAcMap, List.lookup, h, hB]
+  | (k, v) :: tl => by
+    unfold upsertAcMap
+    by_cases hKeyK : key = k
+    · subst hKeyK
+      simp only [beq_self_eq_true, ↓reduceIte, List.lookup]
+      by_cases hOk : other = key
+      · subst hOk; simp
+      · have hB : (other == key) = false := beq_false_of_ne hOk
+        simp [hOk, hB]
+    · have hKeyKB : (key == k) = false := beq_false_of_ne hKeyK
+      simp only [hKeyKB, Bool.false_eq_true, ↓reduceIte]
+      split
+      · simp only [List.lookup]
+        by_cases hOk : other = key
+        · subst hOk; simp
+        · have hB : (other == key) = false := beq_false_of_ne hOk
+          simp [hOk, hB]
+      · simp only [List.lookup]
+        by_cases hOk : other = k
+        · subst hOk
+          have hNe : other ≠ key := fun h => hKeyK h.symm
+          simp [hNe]
+        · have hB : (other == k) = false := beq_false_of_ne hOk
+          simp only [hB]
+          exact lookup_upsertAcMap key other val tl
+
 /-- Unified WAL/L1 state for serving REAPI v2 CAS and ActionCache directly over
 `ns = "reapi-cas"`, `ns = "reapi-ac"`, and `Wal.MicroBatch` (zero mutable legacy
 tree path). -/
 structure CatalogState where
   /-- Materialized live CAS blobs (`ns = "reapi-cas"`). -/
   casBlobs : List ((DigestAlg × Bytes) × Bytes)
-  /-- Materialized live ActionResults (`ns = "reapi-ac"`). -/
-  acResults : List ((DigestAlg × Bytes) × Bytes)
+  /-- Materialized live ActionResults (`ns = "reapi-ac"`), keyed by full
+  `(alg, hash, size)` matching `actionKey`. -/
+  acResults : List ((DigestAlg × Bytes × Nat) × Bytes)
   /-- Exposure WAL micro-batch accumulating `reapi-cas` and `reapi-ac` entries. -/
   batch : Wal.MicroBatch
   /-- Gateway clock in seconds. -/
@@ -1885,7 +1933,19 @@ def CatalogState.empty (maxEntries maxBytes : Nat := 256) : CatalogState where
 /-- Projects `CatalogState` to a `Store` for CAS/ActionCache reads. -/
 def CatalogState.toStore (st : CatalogState) : Store where
   blob := fun alg hash => st.casBlobs.lookup (alg, hash)
-  result := fun alg hash => st.acResults.lookup (alg, hash)
+  result := fun alg hash => (st.acResults.find? fun p => p.1.1 == alg && p.1.2.1 == hash).map (·.2)
+
+/-- Exact `(alg, hash, size)`-keyed `GetActionResult` over `CatalogState`
+(matching `ns = "reapi-ac"` `actionKey`). -/
+def CatalogState.getActionResultExact (outputs : Bytes → Option (List BlobDigest))
+    (st : CatalogState) (action : BlobDigest) : Option Bytes :=
+  match st.acResults.lookup (action.alg, action.hash, action.size) with
+  | none => none
+  | some result =>
+    match outputs result with
+    | none => none
+    | some needed =>
+      if needed.all fun digest => (readBlob st.toStore digest).isSome then some result else none
 
 /-- Writes a CAS blob directly onto the unified WAL/L1 path: verifies
 `digestOf digest.alg bytes = digest`, treats the empty blob as virtual/no-op,
@@ -1912,11 +1972,33 @@ theorem write_empty (st : CatalogState) (alg : DigestAlg) :
     writeBlob st (emptyDigest alg) [] = .ok st := by
   simp [writeBlob, emptyDigest, digestOf]
 
-/-- Records an ActionResult directly onto the unified WAL/L1 path, staging a
-canonical `ns = "reapi-ac"` `WalEntry` into `st.batch`. -/
+/-- `writeBlob` preserves CAS soundness (`Sound st.toStore → Sound next.toStore`). -/
+theorem writeBlob_sound {st next : CatalogState} {digest : BlobDigest} {bytes : Bytes}
+    (hSound : Sound st.toStore) (hOk : writeBlob st digest bytes = .ok next) :
+    Sound next.toStore := by
+  unfold writeBlob at hOk
+  split at hOk
+  · rename_i hDig
+    split at hOk
+    · cases hOk; exact hSound
+    · cases hOk
+      intro alg hash bs hLookup
+      simp only [CatalogState.toStore, lookup_upsertAlgMap] at hLookup
+      split at hLookup
+      · rename_i hEq
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq
+        cases hLookup
+        exact congrArg BlobDigest.hash hDig
+      · exact hSound alg hash bs hLookup
+  · cases hOk
+
+/-- Records an ActionResult directly onto the unified WAL/L1 path, validating
+BOTH `validHash action.hash` AND `action.size < Format.Keys.seqLimit` (matching
+`actionKey_injective` and `ActionBindingValid`) before staging a canonical
+`ns = "reapi-ac"` `WalEntry` into `st.batch`. -/
 def updateActionResult (st : CatalogState) (action : BlobDigest) (result : Bytes) :
     Except Error CatalogState :=
-  if validHash action.hash then
+  if validHash action.hash && decide (action.size < Format.Keys.seqLimit) then
     let entry : Wal.WalEntry := {
       ns := reapiAcNamespace
       key := actionKey action
@@ -1925,18 +2007,20 @@ def updateActionResult (st : CatalogState) (action : BlobDigest) (result : Bytes
       attestedAt := st.now
     }
     .ok { st with
-      acResults := upsertAlgMap (action.alg, action.hash) result st.acResults
+      acResults := upsertAcMap (action.alg, action.hash, action.size) result st.acResults
       batch := st.batch.stageEntry entry [] }
   else .error .invalidDigest
 
-/-- Transitive-checked `UpdateActionResult`: verifies `validHash action.hash`
-AND that `transitiveOutputsChecked st.toStore direct parseDir depth result`
-succeeds with every direct & transitive CAS blob readable in `ns = "reapi-cas"`
-before staging the `ns = "reapi-ac"` `WalEntry` into `st.batch`! -/
+/-- Transitive-checked `UpdateActionResult`: verifies `validHash action.hash`,
+`action.size < Format.Keys.seqLimit`, AND that
+`transitiveOutputsChecked st.toStore direct parseDir depth result` succeeds
+with every direct & transitive CAS blob readable in `ns = "reapi-cas"` before
+staging the `ns = "reapi-ac"` `WalEntry` into `st.batch`! -/
 def updateActionResultChecked (st : CatalogState) (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
     (action : BlobDigest) (result : Bytes) : Except Error CatalogState :=
-  if !validHash action.hash then .error .invalidDigest
+  if !(validHash action.hash && decide (action.size < Format.Keys.seqLimit)) then
+    .error .invalidDigest
   else
     match transitiveOutputsChecked st.toStore direct parseDir depth result with
     | none => .error .notFound
@@ -1945,34 +2029,98 @@ def updateActionResultChecked (st : CatalogState) (direct : Bytes → Option Act
         updateActionResult st action result
       else .error .notFound
 
+/-- Soundness of `updateActionResultChecked`: any accepted result has a valid
+64-hex hash, 64-bit bounded size, parses cleanly via `direct`, has every
+direct blob, every reachable directory (`DirReachable`), and every nested file
+(`FileReachable`) present in `st.toStore`, and stages the matching `reapi-ac`
+`WalEntry` into `next.batch`. -/
+theorem updateActionResultChecked_sound {st next : CatalogState}
+    {direct : Bytes → Option ActionOutputs}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)} {depth : Nat}
+    {action : BlobDigest} {result : Bytes}
+    (hOk : updateActionResultChecked st direct parseDir depth action result = .ok next) :
+    validHash action.hash = true ∧
+      action.size < Format.Keys.seqLimit ∧
+      next.acResults.lookup (action.alg, action.hash, action.size) = some result ∧
+      ∃ out, direct result = some out ∧
+        (∀ d ∈ out.directBlobs, (readBlob st.toStore d).isSome = true) ∧
+        (∀ k d, DirReachable st.toStore parseDir k out.outputTrees d →
+          (readBlob st.toStore d).isSome = true) ∧
+        (∀ k f, FileReachable st.toStore parseDir k out.outputTrees f →
+          (readBlob st.toStore f).isSome = true) := by
+  unfold updateActionResultChecked at hOk
+  split at hOk
+  · cases hOk
+  · rename_i hNotBad
+    simp only [Bool.not_eq_true', Bool.and_eq_false_iff] at hNotBad
+    have hVal : (validHash action.hash && decide (action.size < Format.Keys.seqLimit)) = true := by
+      cases hv : validHash action.hash <;> cases hs : decide (action.size < Format.Keys.seqLimit) <;>
+        simp [hv, hs] at hNotBad ⊢
+    obtain ⟨hHashOk, hSizeOk⟩ := Bool.and_eq_true _ _ |>.mp hVal
+    cases hTrans : transitiveOutputsChecked st.toStore direct parseDir depth result with
+    | none => rw [hTrans] at hOk; cases hOk
+    | some needed =>
+      rw [hTrans] at hOk
+      dsimp only at hOk
+      split at hOk
+      · rename_i hEmpty
+        unfold updateActionResult at hOk
+        rw [hVal] at hOk
+        simp only [↓reduceIte, Except.ok.injEq] at hOk
+        subst hOk
+        have hAllPresent : ∀ d ∈ needed, (readBlob st.toStore d).isSome = true := by
+          intro d hd
+          cases hR : readBlob st.toStore d with
+          | some _ => rfl
+          | none =>
+            have hInMiss : d ∈ findMissing st.toStore needed :=
+              (mem_findMissing st.toStore needed d).mpr ⟨hd, hR⟩
+            rw [List.isEmpty_iff.mp hEmpty] at hInMiss
+            cases hInMiss
+        unfold transitiveOutputsChecked at hTrans
+        cases hDir : direct result with
+        | none => simp [hDir] at hTrans
+        | some out =>
+          rw [hDir] at hTrans
+          obtain ⟨treeBlobs, hExp, hEq⟩ := Option.map_eq_some_iff.mp hTrans
+          subst hEq
+          have ⟨hDirAll, hFileAll⟩ := expandTreesChecked_complete depth out.outputTrees treeBlobs hExp
+          refine ⟨hHashOk, of_decide_eq_true hSizeOk,
+            by simp [lookup_upsertAcMap], out, rfl,
+            fun d hd => hAllPresent d (List.mem_append_left _ hd),
+            fun k d hR => hAllPresent d (List.mem_append_right _ (hDirAll k d hR)),
+            fun k f hF => hAllPresent f (List.mem_append_right _ (hFileAll k f hF))⟩
+      · cases hOk
+
 /-- **Algorithm Isolation (`alg_isolated`):**
 Writing a CAS blob or ActionResult under one `DigestAlg` never disturbs any
 blob or ActionResult stored under a different `DigestAlg`. -/
 theorem alg_isolated (st next : CatalogState) (a₁ a₂ : DigestAlg) (hNe : a₁ ≠ a₂) :
     (∀ d bytes, d.alg = a₁ → writeBlob st d bytes = .ok next →
-      ∀ h, next.toStore.blob a₂ h = st.toStore.blob a₂ h ∧
-        next.toStore.result a₂ h = st.toStore.result a₂ h) ∧
+      (∀ h, next.toStore.blob a₂ h = st.toStore.blob a₂ h) ∧
+      (∀ h sz, next.acResults.lookup (a₂, h, sz) = st.acResults.lookup (a₂, h, sz))) ∧
     (∀ act res, act.alg = a₁ → updateActionResult st act res = .ok next →
-      ∀ h, next.toStore.blob a₂ h = st.toStore.blob a₂ h ∧
-        next.toStore.result a₂ h = st.toStore.result a₂ h) := by
+      (∀ h, next.toStore.blob a₂ h = st.toStore.blob a₂ h) ∧
+      (∀ h sz, next.acResults.lookup (a₂, h, sz) = st.acResults.lookup (a₂, h, sz))) := by
   constructor
-  · intro d bytes hAlg hOk h
+  · intro d bytes hAlg hOk
     unfold writeBlob at hOk
     split at hOk
     · split at hOk
-      · cases hOk; exact ⟨rfl, rfl⟩
+      · cases hOk; exact ⟨fun _ => rfl, fun _ _ => rfl⟩
       · cases hOk
+        refine ⟨fun h => ?_, fun _ _ => rfl⟩
         have hPairNe : (a₂, h) ≠ (d.alg, d.hash) := fun eq => hNe (hAlg ▸ (Prod.mk.inj eq).1.symm)
-        refine ⟨?_, rfl⟩
         simp only [CatalogState.toStore, lookup_upsertAlgMap, hPairNe, ↓reduceIte]
     · cases hOk
-  · intro act res hAlg hOk h
+  · intro act res hAlg hOk
     unfold updateActionResult at hOk
     split at hOk
     · cases hOk
-      have hPairNe : (a₂, h) ≠ (act.alg, act.hash) := fun eq => hNe (hAlg ▸ (Prod.mk.inj eq).1.symm)
-      refine ⟨rfl, ?_⟩
-      simp only [CatalogState.toStore, lookup_upsertAlgMap, hPairNe, ↓reduceIte]
+      refine ⟨fun _ => rfl, fun h sz => ?_⟩
+      have hTripNe : (a₂, h, sz) ≠ (act.alg, act.hash, act.size) :=
+        fun eq => hNe (hAlg ▸ (Prod.mk.inj eq).1.symm)
+      simp only [lookup_upsertAcMap, hTripNe, ↓reduceIte]
     · cases hOk
 
 /-- One REAPI v2 RPC call. -/
@@ -2040,7 +2188,7 @@ def serve (cfg : Config) (outputs : Bytes → Option (List BlobDigest))
     | .getCapabilities => (.capabilities (capabilities cfg), st)
     | .findMissing digests => (.missing (findMissing st.toStore digests), st)
     | .readBlob digest => (.blob (readBlob st.toStore digest), st)
-    | .getActionResult action => (.actionResult (getActionResult outputs st.toStore action), st)
+    | .getActionResult action => (.actionResult (st.getActionResultExact outputs action), st)
     | .writeBlob digest bytes =>
       match writeBlob st digest bytes with
       | .ok next => (.written, next)

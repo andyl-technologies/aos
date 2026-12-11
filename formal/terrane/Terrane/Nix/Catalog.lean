@@ -199,6 +199,9 @@ inductive Error where
   cap (`Config.maxStagedPerKey`) or the global cap (`Config.maxStagedInfos` /
   `Config.maxStagedNars`). -/
   | stagingFull
+  /-- The uploaded binding or content digest is permanently quarantined by an
+  active recall entry (`Provenance.RecallEntry`). -/
+  | recalled
   deriving DecidableEq, Repr
 
 /-- Pure admission checks on a `(narinfo, nar)` pair: narinfo syntax/semantics,
@@ -733,7 +736,7 @@ private theorem pickBestNixBinding_mem {bs : List NixBinding} {win : NixBinding}
      scrubbed, unparseable, and unpinned recalled records) → enforces
      `tier.allowFallbackOnRecall`.
   3. Otherwise (tier miss or only corrupt/unparseable non-recalled records,
-     aligned with `ReapiCatalog`), falls back via `tier.allowFallbackOnMiss`. -/
+     aligned with `Cache.Reapi`), falls back via `tier.allowFallbackOnMiss`. -/
 def selectBindingFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
     (allKeyVariants : List Variant) (validAll valid : List NixBinding) :
     List Tier → Option NixBinding

@@ -168,8 +168,6 @@ def terrane : Program where
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Format.Token", "Terrane.Format.Index", "Terrane.Cache.Layout",
-     "Terrane.Cache.Retention", "Terrane.Cache.Retention.Side",
-     "Terrane.Cache.Retention.Oci", "Terrane.Cache.Retention.Actions",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
      "Terrane.Multimap.Core", "Terrane.Multimap.Manifest", "Terrane.Multimap.Retention",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
@@ -197,8 +195,7 @@ def terraned : Program where
      "Terrane.Nix.StorePath", "Terrane.Nix.Narinfo", "Terrane.Nix.Serve",
      "Terrane.Nix.Catalog",
      "Terrane.Cache.Layout", "Terrane.Cache.Store", "Terrane.Cache.Reapi",
-     "Terrane.Cache.Oci",
-     "Terrane.Cache.Oci.Names", "Terrane.Cache.Oci.Invariant", "Terrane.Cache.Oci.Simulates",
+     "Terrane.Cache.Oci", "Terrane.Cache.Oci.Names",
      "Terrane.Cache.Actions", "Terrane.Cache.Actions.Key", "Terrane.Cache.Actions.Order",
      "Terrane.Chunker", "Terrane.Content", "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra",
      "Terrane.Format.Gear", "Terrane.Format.Manifest", "Terrane.Format.Node",

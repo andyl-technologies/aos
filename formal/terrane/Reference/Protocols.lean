@@ -199,6 +199,7 @@ def errorToJson : Catalog.Error → Json
   | .badSignature => "badSignature"
   | .signaturePresent => "signaturePresent"
   | .stagingFull => "stagingFull"
+  | .recalled => "recalled"
 
 /-- A response body as JSON: hexadecimal for binary bytes, a string for
 text. -/
@@ -284,7 +285,9 @@ def nixcache (j : Json) : Except String Json := do
     match comp with
     | .none => some body
     | _ => decompTable.lookup (comp, body)
-  let _ ← Reference.Surface.nodeFromJson (← j.getObjVal? "tree")
+  let initTree ← Reference.Surface.nodeFromJson (← j.getObjVal? "tree")
+  if initTree != .dir [] then
+    throw "nixcache initial tree must be empty"
   let mut state : Serve.State := Serve.State.empty
   let mut responses : Array Json := #[]
   for item in ← j.getObjValAs? (Array Json) "requests" do

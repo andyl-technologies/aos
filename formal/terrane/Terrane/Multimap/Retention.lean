@@ -432,13 +432,13 @@ structure RetentionPlan where
   deriving DecidableEq, Repr
 
 /-- Deduplicates namespace byte strings while preserving order. -/
-private def distinctNamespaces : List Variant → List Bytes
+def distinctNamespaces : List Variant → List Bytes
   | [] => []
   | v :: rest =>
     let tail := distinctNamespaces rest
     if tail.contains v.ns then tail else v.ns :: tail
 
-private theorem mem_distinctNamespaces {ns : Bytes} {vs : List Variant} :
+theorem mem_distinctNamespaces {ns : Bytes} {vs : List Variant} :
     ns ∈ distinctNamespaces vs ↔ ∃ v ∈ vs, v.ns = ns := by
   induction vs with
   | nil => simp [distinctNamespaces]
@@ -932,6 +932,119 @@ theorem retention_prunes_orphan_touches (pol : RetentionPolicy) (recalls : Recal
     ∃ v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants,
       v.ns = t.targetNs ∧ v.key = t.targetKey ∧ v.variantId = t.targetVariantId := by
   unfold planCompactionRetention at ht ⊢
+  dsimp only at ht ⊢
+  obtain ⟨_, hAny⟩ := List.mem_filter.mp ht
+  obtain ⟨v, hv, hCond⟩ := List.any_eq_true.mp hAny
+  simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+  exact ⟨v, hv, hCond.1.1, hCond.1.2, hCond.2⟩
+
+/-! ## Fixed-Point Compaction Retention for Intra-Namespace Dependency Chains -/
+
+/-- Helper loop iterating single-pass `planCompactionRetention` up to `fuel`
+steps, stopping early as soon as a pass removes no variants. -/
+def fixpointSurviving (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) : Nat → List Variant → List Variant
+  | 0, cur => cur
+  | fuel + 1, cur =>
+    let next := (planCompactionRetention pol recalls touches now cur).survivingVariants
+    if next.length == cur.length then next else fixpointSurviving pol recalls touches now fuel next
+
+/-- Iterates `planCompactionRetention` until a fixed point is reached (bounded
+by `variants.length + 1` passes). Cascading intra-namespace dependency graphs
+(such as OCI tags → indexes → leaf manifests → referrers → blobs inside the
+single namespace `ns = "oci"`) are swept completely in one compaction run while
+preserving every safety theorem of `planCompactionRetention`. -/
+def planCompactionRetentionFixpoint (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant) : RetentionPlan :=
+  let survivors := fixpointSurviving pol recalls touches now (variants.length + 1) variants
+  let evicted := variants.filter fun v => !survivors.contains v
+  let keptTouches := touches.filter fun t =>
+    survivors.any fun v =>
+      (v.ns == t.targetNs) && (v.key == t.targetKey) && (v.variantId == t.targetVariantId)
+  ⟨survivors, evicted, keptTouches⟩
+
+private theorem planCompactionRetention_subset (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant) {v : Variant}
+    (hv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants) :
+    v ∈ variants := by
+  unfold planCompactionRetention at hv
+  exact (List.mem_filter.mp (sweepNamespaces_subset pol (mergeTouches touches) now _ hv)).1
+
+private theorem fixpointSurviving_subset (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (fuel : Nat) :
+    ∀ {cur : List Variant} {v : Variant},
+      v ∈ fixpointSurviving pol recalls touches now fuel cur → v ∈ cur := by
+  induction fuel with
+  | zero => intro _ _ hv; exact hv
+  | succ k ih =>
+    intro cur v hv
+    unfold fixpointSurviving at hv
+    dsimp only at hv
+    split at hv
+    · exact planCompactionRetention_subset pol recalls touches now cur hv
+    · exact planCompactionRetention_subset pol recalls touches now cur (ih hv)
+
+/-- **Fixed-Point Recalls Override Everything:** No recalled variant EVER
+survives `planCompactionRetentionFixpoint`. -/
+theorem fixpoint_drops_all_recalled (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    {v : Variant} (hRec : isRecalled recalls v = true) :
+    v ∉ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants := by
+  unfold planCompactionRetentionFixpoint
+  dsimp only
+  unfold fixpointSurviving
+  dsimp only
+  split
+  · exact retention_drops_all_recalled pol recalls touches now variants hRec
+  · intro hv
+    exact retention_drops_all_recalled pol recalls touches now variants hRec
+      (fixpointSurviving_subset pol recalls touches now variants.length hv)
+
+private theorem fixpointSurviving_preserves_protected (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (hMono : ProtectedMonotone pol) (fuel : Nat) :
+    ∀ {cur : List Variant} {v : Variant},
+      v ∈ cur → isRecalled recalls v = false →
+      pol.protectedByLive (fixpointSurviving pol recalls touches now fuel cur) v = true →
+      v ∈ fixpointSurviving pol recalls touches now fuel cur := by
+  induction fuel with
+  | zero => intro _ _ hv _ _; exact hv
+  | succ k ih =>
+    intro cur v hv hNotRec hProt
+    unfold fixpointSurviving at hProt ⊢
+    dsimp only at hProt ⊢
+    by_cases hStop : ((planCompactionRetention pol recalls touches now cur).survivingVariants.length == cur.length) = true
+    · simp only [hStop, ↓reduceIte] at hProt ⊢
+      exact retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hProt
+    · simp only [hStop] at hProt ⊢
+      have hProtNext :
+          pol.protectedByLive (planCompactionRetention pol recalls touches now cur).survivingVariants v = true :=
+        hMono _ _ (fun _ hx => fixpointSurviving_subset pol recalls touches now k hx) v hProt
+      have hvNext : v ∈ (planCompactionRetention pol recalls touches now cur).survivingVariants :=
+        retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hProtNext
+      exact ih hvNext hNotRec hProt
+
+/-- **Fixed-Point Protected Variants Never Evicted:** Under any monotone
+protection predicate, any non-recalled variant `v ∈ variants` protected by the
+final fixed-point surviving set ALWAYS survives `planCompactionRetentionFixpoint`! -/
+theorem fixpoint_preserves_protected (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    (hMono : ProtectedMonotone pol)
+    {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false)
+    (hProt : pol.protectedByLive
+      (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants v = true) :
+    v ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants :=
+  fixpointSurviving_preserves_protected pol recalls touches now hMono (variants.length + 1)
+    hv hNotRec hProt
+
+/-- **Fixed-Point Orphan Touch Pruning:** Every `ns = "access"` touch surviving
+`planCompactionRetentionFixpoint` references an actual surviving variant. -/
+theorem fixpoint_prunes_orphan_touches (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    {t : AccessTouch}
+    (ht : t ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingTouches) :
+    ∃ v ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants,
+      v.ns = t.targetNs ∧ v.key = t.targetKey ∧ v.variantId = t.targetVariantId := by
+  unfold planCompactionRetentionFixpoint at ht ⊢
   dsimp only at ht ⊢
   obtain ⟨_, hAny⟩ := List.mem_filter.mp ht
   obtain ⟨v, hv, hCond⟩ := List.any_eq_true.mp hAny

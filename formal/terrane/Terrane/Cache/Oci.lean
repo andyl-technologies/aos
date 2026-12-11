@@ -1,112 +1,530 @@
-import Terrane.Cache.Oci.Names
 import Terrane.Authz
+import Terrane.Blake3
+import Terrane.Cache.Oci.Names
+import Terrane.Multimap.Core
+import Terrane.Multimap.Retention
+import Terrane.Wal.Segment
 
 /-!
-# The OCI Distribution Spec v1.1 registry
+# The unified OCI Distribution Spec v1.1 registry (WAL + L1 Multimap + Compaction Retention)
 
-A container registry stores blobs (layers and image configurations), image
-manifests, and image indexes (manifest lists that reference child manifests),
-persists each manifest's `Content-Type` (`mediaType`), tracks OCI v1.1
-`subject` referrers, and lets tags name manifests. The gateway serves the OCI
-Distribution Spec v1.1 API from one tree.
+Serves the OCI Distribution Spec v1.1 API directly over the unified WAL + L1
+labeled multimap under `ns = "oci"`, with zero mutable legacy tree path and
+zero `.terrane/used` side file.
 
-## Layout
+## Multimap key layout (`ns = "oci"`)
+
+Four pairwise-disjoint key prefixes (proved injective by `ociKey_injective`
+because `:` never appears in `validRepo` or `validTag` and every valid
+`sha256:<64-hex>` digest has exact length 71):
 
 ```text
-blobs/sha256/<hex>                          one blob; <hex> is its SHA-256
-repos/<key>/manifest-refs/sha256:<hex>      child manifest digests (for an index)
-repos/<key>/manifests/sha256:<hex>          one manifest or image index
-repos/<key>/media-types/sha256:<hex>        persisted Content-Type of the manifest
-repos/<key>/refs/sha256:<hex>               blob hashes referenced by the manifest
-repos/<key>/subjects/sha256:<hex>           optional OCI v1.1 subject digest
-repos/<key>/tags/<tag>                      symlink to ../manifests/sha256:<hex>
+b/<64-hex>                                blob (contentId = Ident.fileId blob, metadata = size)
+m/<repo>:<sha256:hex>                     manifest or image index (metadata = CBOR ManifestMeta)
+t/<repo>:<tag>                            tag ([0] ++ digest live vs [1] tombstone delete)
+r/<repo>:<subjectDigest>:<referrerDigest> OCI v1.1 referrer index entry
 ```
 
-`<key>` is the repository name with every `/` written as `:` (`repoKey`), so
-a repository is one directory entry and no repository's name collides with
-another's directories. `:` does not occur in a repository name, so different
-names have different keys.
+## Key guarantees
 
-A `refs` file holds one line per referenced blob (64 lowercase hex digits); a
-`manifest-refs` file holds one line per referenced child manifest digest
-(`sha256:<64 hex>`). Keeping both reference lists as sibling files makes the
-registry's invariants checkable from the tree alone without parsing manifest
-JSON; 3-rank retention (indexes → child manifests → blobs) and `check` rely on
-that.
-
-## What the gateway does
-
-* Blob `HEAD` and `GET` read `blobs/`. A blob `PUT` is accepted only when
-  the SHA-256 of the bytes is the digest in the request. A chunked upload
-  (`POST`, `PATCH`, `PUT` on an upload session) is staged outside the tree;
-  the tree sees one `Op.putBlob` when the session completes.
-* A manifest `PUT` is refused with `manifestBlobUnknown` unless every blob it
-  references is present, and with `manifestUnknown` unless every child manifest
-  an image index references is a present leaf manifest in that repository. It
-  stores the manifest bytes, its `Content-Type` (`mediaType`), its blob and
-  child-manifest reference lists, its optional OCI v1.1 `subject` digest, and
-  (when addressed by tag) points the tag at it.
-* Manifest `GET` and `HEAD` validate digest syntax via `parseDigest` (returning
-  `digestInvalid` on malformed digests) and return the persisted `mediaType`.
-* A manifest `DELETE` validates digest syntax via `parseDigest`, refuses
-  deletion with `denied` while any other manifest/index in that repository
-  references it (`manifestReferenced`), and otherwise removes the manifest,
-  its media type, its reference lists, its subject entry, and every tag of
-  that repository pointing at it.
-* A tag `DELETE` (`deleteTag`) removes only the tag symlink, leaving the
-  target manifest intact.
-* A blob `DELETE` is refused with `denied` while any manifest in any
-  repository references the blob.
-* A cross-repository mount (`mountBlob`) writes nothing: when the blob exists
-  it returns `mounted` (`201 Created`); when absent it returns
-  `uploadFallback` (`202 Accepted` upload session fallback per OCI v1.1).
-* The OCI v1.1 Referrers API (`referrers`) lists all present manifests in a
-  repository whose `subject` equals the validated subject digest.
-
-## Access
-
-Blobs are not per repository. Anyone who may read one repository of a tree
-may read every blob in that tree, whichever repository pushed it
-(`blob_shared`). Repositories whose readers differ therefore belong in
-different trees, and so on different refs, where the ordinary grants
-separate them.
-
-## Modules
-
-* `Terrane.Cache.Oci.Names`: the layout's names and the grammars.
-* This module: the registry's state and rules (`Registry`, `step`), the tree
-  side (`project`, `apply`), the invariant (`Sound`, `WellFormed`), the reads
-  (`getBlob`, `getManifest`, `tags`, `referrers`), and the requests (`serve`).
-* `Terrane.Cache.Oci.Simulates`: a write to the tree shows a client what the
-  registry's rules say.
-* `Terrane.Cache.Oci.Invariant`: the surface is lawful, the theorems about
-  pulls, tags, indexes, mounts, and deletes, and the executable check.
+* `ociKey_injective`, `ociKey_no_zero`, `ociKey_within_budget`: all four key
+  families are pairwise disjoint, injective, `0x00`-free, and within
+  `Wal.Budget.standard.maxKeyBytes`.
+* `blobs_present`, `index_children_present`, `self_subject_rejected`: every
+  present manifest's referenced blobs and every image index's child leaf
+  manifests exist; self-referential `subject` cycles are always rejected.
+* `putManifest_subject_same_segment`: pushing a manifest with `subject = some s`
+  stages BOTH `m/<repo>:<digest>` and `r/<repo>:<s>:<digest>` into the same
+  `Wal.MicroBatch` segment for atomic visibility.
+* `tags_list_exact`, `referrers_exact`: `tagsList` and `referrersList` run
+  directly over native `Multimap.prefixScan` in `ns = "oci"` and return exact
+  live results (filtering tombstones and absent targets).
+* `deleteTag_preserves_manifest`: `deleteTag` emits a `[1]` tag tombstone
+  leaving every manifest untouched.
+* `ociRetentionPolicy`, `ociRetention_preserves_closures`,
+  `ociRetention_preserves_subject_referrers`, `ociRetention_corrupt_fail_closed`:
+  compaction-driven retention over `Terrane.Multimap.Retention` protecting
+  `live tags → manifests → nested index children + subject referrers → blobs`
+  and failing closed on corrupt or unparseable OCI metadata.
 -/
 
 namespace Terrane.Cache.Oci
 
-open Terrane.Tree (Entries Canonical)
+open Terrane.Ident (ascii)
+open Terrane.Provenance (Variant RecallSet isRecalled)
 
-/-! ## State -/
+/-! ## Namespace, domain tags, and multimap keys -/
 
-/-- What a registry client can observe. Blobs are keyed by hash text;
-repositories by directory name; manifests by digest. -/
-structure Registry where
-  /-- The blob with a hash. -/
-  blob : Bytes → Option Bytes
-  /-- The manifest of a repository with a digest. -/
-  manifest : Bytes → Bytes → Option Bytes
-  /-- The persisted `Content-Type` (`mediaType`) of a manifest. -/
-  mediaType : Bytes → Bytes → Option Bytes
-  /-- The hashes of the blobs a repository's manifest references. -/
-  refs : Bytes → Bytes → List Bytes
-  /-- The digests of child manifests an image index references in the same
-  repository. -/
-  manifestRefs : Bytes → Bytes → List Bytes
-  /-- The optional OCI v1.1 `subject` manifest digest of a manifest. -/
-  subject : Bytes → Bytes → Option Bytes
-  /-- The manifest digest a repository's tag names. -/
-  tag : Bytes → Bytes → Option Bytes
+/-- Multimap namespace for the unified OCI Distribution Spec v1.1 registry. -/
+def ociNamespace : Bytes := ascii "oci"
+
+/-- `ociNamespace` is a valid catalog namespace (`validCatalogNamespace`). -/
+theorem ociNamespace_valid : Wal.validCatalogNamespace ociNamespace = true := by decide
+
+/-- Domain separation tag for OCI blob catalog entries. -/
+def ociBlobDomain : Bytes := ascii "terrane-oci-blob-v1"
+
+/-- Domain separation tag for OCI manifest/index `contentId` digests. -/
+def ociManifestDomain : Bytes := ascii "terrane-oci-manifest-v1"
+
+/-- Domain separation tag for OCI tag `contentId` digests. -/
+def ociTagDomain : Bytes := ascii "terrane-oci-tag-v1"
+
+/-- Domain separation tag for OCI v1.1 referrer index `contentId` digests. -/
+def ociReferrerDomain : Bytes := ascii "terrane-oci-referrer-v1"
+
+/-- Content digest for an OCI blob (`Ident.fileId`). -/
+def ociBlobContentId (bytes : Bytes) : Digest :=
+  Ident.fileId bytes
+
+/-- Domain-separated BLAKE3 digest for an OCI manifest or image index payload. -/
+def ociManifestContentId (bytes : Bytes) : Digest :=
+  ⟨Blake3.hash256 (ociManifestDomain ++ 0x00 :: bytes)⟩
+
+/-- Domain-separated BLAKE3 digest for an OCI tag payload (`[0] ++ digest` or `[1]`). -/
+def ociTagContentId (payload : Bytes) : Digest :=
+  ⟨Blake3.hash256 (ociTagDomain ++ 0x00 :: payload)⟩
+
+/-- Domain-separated BLAKE3 digest for an OCI v1.1 referrer index payload. -/
+def ociReferrerContentId (payload : Bytes) : Digest :=
+  ⟨Blake3.hash256 (ociReferrerDomain ++ 0x00 :: payload)⟩
+
+/-- Key prefix for OCI blobs (`b/`). -/
+def blobKey (hash : Bytes) : Bytes :=
+  ascii "b/" ++ hash
+
+/-- Key prefix for OCI manifests and indexes (`m/<repo>:<digest>`). -/
+def manifestKey (repo digest : Bytes) : Bytes :=
+  ascii "m/" ++ repo ++ [0x3A] ++ digest
+
+/-- Key prefix for OCI tags of `repo` (`t/<repo>:`). -/
+def tagPrefix (repo : Bytes) : Bytes :=
+  ascii "t/" ++ repo ++ [0x3A]
+
+/-- Key for one OCI tag (`t/<repo>:<tag>`). -/
+def tagKey (repo name : Bytes) : Bytes :=
+  tagPrefix repo ++ name
+
+/-- Key prefix for OCI v1.1 referrers of `subject` in `repo` (`r/<repo>:<subject>:`). -/
+def referrerPrefix (repo subject : Bytes) : Bytes :=
+  ascii "r/" ++ repo ++ [0x3A] ++ subject ++ [0x3A]
+
+/-- Key for one OCI v1.1 referrer index entry (`r/<repo>:<subject>:<referrer>`). -/
+def referrerKey (repo subject ref : Bytes) : Bytes :=
+  referrerPrefix repo subject ++ ref
+
+/-- Structured OCI multimap key across the four pairwise-disjoint key families
+in `ns = "oci"`. -/
+inductive OciKey where
+  /-- Blob key `b/<64-hex>`. -/
+  | blob (hash : Bytes)
+  /-- Manifest or image index key `m/<repo>:<sha256:hex>`. -/
+  | manifest (repo digest : Bytes)
+  /-- Tag key `t/<repo>:<tag>`. -/
+  | tag (repo name : Bytes)
+  /-- Referrer index key `r/<repo>:<subject>:<referrer>`. -/
+  | referrer (repo subject ref : Bytes)
+  deriving DecidableEq, Repr
+
+/-- Encodes a structured `OciKey` into its `ns = "oci"` byte key. -/
+def OciKey.encode : OciKey → Bytes
+  | .blob hash => blobKey hash
+  | .manifest repo digest => manifestKey repo digest
+  | .tag repo name => tagKey repo name
+  | .referrer repo subject ref => referrerKey repo subject ref
+
+/-- Syntactic validity predicate for an `OciKey`. -/
+def OciKey.Valid : OciKey → Bool
+  | .blob hash => validHash hash
+  | .manifest repo digest => validRepo repo && (parseDigest digest).isSome
+  | .tag repo name => validRepo repo && validTag name
+  | .referrer repo subject ref =>
+    validRepo repo && (parseDigest subject).isSome && (parseDigest ref).isSome
+
+/-- Splits `bs` at the first `:` (`0x3A`), returning `(before, after)`. -/
+def splitFirstColon : Bytes → Option (Bytes × Bytes)
+  | [] => none
+  | b :: rest =>
+    if b = 0x3A then some ([], rest)
+    else (splitFirstColon rest).map fun (pre, suf) => (b :: pre, suf)
+
+private theorem splitFirstColon_append {a b : Bytes} (hNo : (0x3A : UInt8) ∉ a) :
+    splitFirstColon (a ++ 0x3A :: b) = some (a, b) := by
+  induction a with
+  | nil => simp [splitFirstColon]
+  | cons x xs ih =>
+    have hNe : x ≠ 0x3A := fun h => hNo (h ▸ List.mem_cons_self)
+    have hRest : (0x3A : UInt8) ∉ xs := fun h => hNo (List.mem_cons_of_mem _ h)
+    simp [splitFirstColon, hNe, ih hRest]
+
+/-- Decodes an `ns = "oci"` multimap key into a validated `OciKey`, failing
+closed (`none`) on any malformed prefix, repository, tag, or digest. -/
+def OciKey.decode (key : Bytes) : Option OciKey :=
+  match key with
+  | 0x62 :: 0x2F :: hash =>
+    if validHash hash then some (.blob hash) else none
+  | 0x6D :: 0x2F :: rest =>
+    match splitFirstColon rest with
+    | some (repo, digest) =>
+      if validRepo repo && (parseDigest digest).isSome then some (.manifest repo digest) else none
+    | none => none
+  | 0x74 :: 0x2F :: rest =>
+    match splitFirstColon rest with
+    | some (repo, name) =>
+      if validRepo repo && validTag name then some (.tag repo name) else none
+    | none => none
+  | 0x72 :: 0x2F :: rest =>
+    match splitFirstColon rest with
+    | some (repo, afterRepo) =>
+      if afterRepo.length ≥ 72 && afterRepo[71]? == some 0x3A then
+        let subj := afterRepo.take 71
+        let ref := afterRepo.drop 72
+        if validRepo repo && (parseDigest subj).isSome && (parseDigest ref).isSome then
+          some (.referrer repo subj ref)
+        else none
+      else none
+    | none => none
+  | _ => none
+
+/-- Every valid `OciKey` round-trips cleanly through `OciKey.encode` / `OciKey.decode`. -/
+theorem ociKey_decode_encode {k : OciKey} (hk : k.Valid = true) :
+    OciKey.decode k.encode = some k := by
+  cases k with
+  | blob hash =>
+    simp [OciKey.Valid, OciKey.encode, blobKey, ascii, OciKey.decode] at hk ⊢
+    exact hk
+  | manifest repo digest =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    have hClean := (validRepo_clean hk.1).2.1
+    have hSplit : splitFirstColon (repo ++ 0x3A :: digest) = some (repo, digest) :=
+      splitFirstColon_append hClean
+    have hEnc : OciKey.encode (.manifest repo digest) = 0x6D :: 0x2F :: (repo ++ 0x3A :: digest) := by
+      simp [OciKey.encode, manifestKey, ascii, List.append_assoc]
+    rw [hEnc, OciKey.decode, hSplit]
+    simp [hk.1, hk.2]
+  | tag repo name =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    have hClean := (validRepo_clean hk.1).2.1
+    have hSplit : splitFirstColon (repo ++ 0x3A :: name) = some (repo, name) :=
+      splitFirstColon_append hClean
+    have hEnc : OciKey.encode (.tag repo name) = 0x74 :: 0x2F :: (repo ++ 0x3A :: name) := by
+      simp [OciKey.encode, tagKey, tagPrefix, ascii, List.append_assoc]
+    rw [hEnc, OciKey.decode, hSplit]
+    simp [hk.1, hk.2]
+  | referrer repo subject ref =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    have hClean := (validRepo_clean hk.1.1).2.1
+    cases hS : parseDigest subject with
+    | none => rw [hS] at hk; simp at hk
+    | some sh =>
+      have hSLen : subject.length = 71 := (parseDigest_spec hS).2.2.1
+      have hSplit : splitFirstColon (repo ++ 0x3A :: (subject ++ 0x3A :: ref)) =
+          some (repo, subject ++ 0x3A :: ref) :=
+        splitFirstColon_append hClean
+      have hEnc : OciKey.encode (.referrer repo subject ref) =
+          0x72 :: 0x2F :: (repo ++ 0x3A :: (subject ++ 0x3A :: ref)) := by
+        simp [OciKey.encode, referrerKey, referrerPrefix, ascii, List.append_assoc]
+      have hLenGe : (subject ++ 0x3A :: ref).length ≥ 72 := by
+        simp only [List.length_append, List.length_cons, hSLen]
+        omega
+      have hAt71 : (subject ++ 0x3A :: ref)[71]? = some 0x3A := by
+        rw [List.getElem?_append_right (by omega)]
+        simp [hSLen]
+      have hTake : (subject ++ 0x3A :: ref).take 71 = subject := by
+        rw [← hSLen, List.take_left]
+      have hDrop : (subject ++ 0x3A :: ref).drop 72 = ref := by
+        have h1 : subject ++ 0x3A :: ref = (subject ++ [0x3A]) ++ ref := by
+          simp [List.append_assoc]
+        rw [h1]
+        have hLen72 : (subject ++ [0x3A]).length = 72 := by simp [hSLen]
+        rw [← hLen72, List.drop_left]
+      rw [hEnc, OciKey.decode, hSplit]
+      simp only [hLenGe, decide_true, hAt71, beq_self_eq_true, Bool.and_self, ↓reduceIte,
+        hTake, hDrop, hk.1.1, hk.1.2, hk.2]
+
+/-- **Injectivity and Pairwise Disjointness of All Four OCI Key Families (`ociKey_injective`):**
+Distinct valid `OciKey`s (across `b/`, `m/`, `t/`, and `r/`) ALWAYS encode to
+distinct byte keys in `ns = "oci"`. -/
+theorem ociKey_injective {k₁ k₂ : OciKey} (v₁ : k₁.Valid = true) (v₂ : k₂.Valid = true)
+    (same : k₁.encode = k₂.encode) : k₁ = k₂ := by
+  have h := ociKey_decode_encode v₁
+  rw [same, ociKey_decode_encode v₂] at h
+  exact Option.some.inj h.symm
+
+/-- Every valid `OciKey` encoding contains no NUL (`0x00`) byte. -/
+theorem ociKey_no_zero {k : OciKey} (hk : k.Valid = true) : (0x00 : UInt8) ∉ k.encode := by
+  have validHash_no_zero : ∀ {h : Bytes}, validHash h = true → (0x00 : UInt8) ∉ h := by
+    intro h hv hMem
+    unfold validHash at hv
+    simp only [Bool.and_eq_true, List.all_eq_true] at hv
+    exact (isHex_clean (hv.2 0x00 hMem)).2.1 rfl
+  cases k with
+  | blob hash =>
+    simp only [OciKey.Valid] at hk
+    intro hMem
+    simp only [OciKey.encode, blobKey, List.mem_append] at hMem
+    rcases hMem with hP | hH
+    · revert hP; decide
+    · exact validHash_no_zero hk hH
+  | manifest repo digest =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    cases hD : parseDigest digest with
+    | none => rw [hD] at hk; simp at hk
+    | some _ =>
+      have hR := (validRepo_clean hk.1).2.2
+      have hDig := (parseDigest_spec hD).2.2.2
+      intro hMem
+      simp only [OciKey.encode, manifestKey, List.mem_append, List.mem_singleton] at hMem
+      rcases hMem with ((hP | hInR) | hC) | hInD
+      · revert hP; decide
+      · exact hR hInR
+      · cases hC
+      · exact hDig hInD
+  | tag repo name =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    have hR := (validRepo_clean hk.1).2.2
+    have hT := (validTag_clean hk.2).2.2
+    intro hMem
+    simp only [OciKey.encode, tagKey, tagPrefix, List.mem_append, List.mem_singleton] at hMem
+    rcases hMem with ((hP | hInR) | hC) | hInT
+    · revert hP; decide
+    · exact hR hInR
+    · cases hC
+    · exact hT hInT
+  | referrer repo subj ref =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    cases hS : parseDigest subj with
+    | none => rw [hS] at hk; simp at hk
+    | some _ =>
+      cases hF : parseDigest ref with
+      | none => rw [hF] at hk; simp at hk
+      | some _ =>
+        have hR := (validRepo_clean hk.1.1).2.2
+        have hSD := (parseDigest_spec hS).2.2.2
+        have hFD := (parseDigest_spec hF).2.2.2
+        intro hMem
+        simp only [OciKey.encode, referrerKey, referrerPrefix, List.mem_append,
+          List.mem_singleton] at hMem
+        rcases hMem with ((((hP | hInR) | hC1) | hInS) | hC2) | hInF
+        · revert hP; decide
+        · exact hR hInR
+        · cases hC1
+        · exact hSD hInS
+        · cases hC2
+        · exact hFD hInF
+
+/-- Every valid `OciKey` fits comfortably within `Wal.Budget.standard.maxKeyBytes` (2048 B). -/
+theorem ociKey_within_budget {k : OciKey} (hk : k.Valid = true) :
+    k.encode.length ≤ Wal.Budget.standard.maxKeyBytes := by
+  cases k with
+  | blob hash =>
+    simp only [OciKey.Valid, validHash, Bool.and_eq_true, decide_eq_true_eq] at hk
+    simp only [OciKey.encode, blobKey, List.length_append, hk.1, Wal.Budget.standard]
+    decide
+  | manifest repo digest =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    cases hD : parseDigest digest with
+    | none => rw [hD] at hk; simp at hk
+    | some _ =>
+      have hRLen := (validRepo_clean hk.1).1
+      have hDLen := (parseDigest_spec hD).2.2.1
+      simp only [OciKey.encode, manifestKey, List.length_append, List.length_singleton,
+        hDLen, Wal.Budget.standard]
+      have hPLen : (ascii "m/").length = 2 := by decide
+      omega
+  | tag repo name =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    have hRLen := (validRepo_clean hk.1).1
+    have hTLen := (validTag_clean hk.2).1
+    simp only [OciKey.encode, tagKey, tagPrefix, List.length_append, List.length_singleton,
+      Wal.Budget.standard]
+    have hPLen : (ascii "t/").length = 2 := by decide
+    omega
+  | referrer repo subj ref =>
+    simp only [OciKey.Valid, Bool.and_eq_true] at hk
+    cases hS : parseDigest subj with
+    | none => rw [hS] at hk; simp at hk
+    | some _ =>
+      cases hF : parseDigest ref with
+      | none => rw [hF] at hk; simp at hk
+      | some _ =>
+        have hRLen := (validRepo_clean hk.1.1).1
+        have hSLen := (parseDigest_spec hS).2.2.1
+        have hFLen := (parseDigest_spec hF).2.2.1
+        simp only [OciKey.encode, referrerKey, referrerPrefix, List.length_append,
+          List.length_singleton, hSLen, hFLen, Wal.Budget.standard]
+        have hPLen : (ascii "r/").length = 2 := by decide
+        omega
+
+/-! ## Canonical metadata layouts (`b/`, `m/`, `t/`, `r/`) -/
+
+/-- Persisted metadata stored alongside a manifest or image index under
+`m/<repo>:<digest>`. -/
+structure ManifestMeta where
+  /-- Persisted `Content-Type` (`mediaType`). -/
+  mediaType : Bytes
+  /-- Referenced blob 64-hex hashes. -/
+  blobRefs : List Bytes
+  /-- Referenced child manifest digests (`sha256:<64-hex>`) for image indexes. -/
+  manifestRefs : List Bytes
+  /-- Optional OCI v1.1 `subject` manifest digest. -/
+  subject : Option Bytes
+  deriving DecidableEq, Repr
+
+/-- Canonical CBOR layout for blob size metadata (`uint size`, bounded `< Cbor.limit`). -/
+def blobMetaLayout : Format.Layout Nat where
+  toValue sz := .uint sz
+  fromValue
+    | .uint sz => if sz < Cbor.limit then some sz else none
+    | _ => none
+
+theorem blobMetaLayout_exact : blobMetaLayout.Exact := by
+  intro v sz h
+  cases v <;> simp [blobMetaLayout] at h ⊢
+  · exact h.2.symm
+
+/-- Reads a list of CBOR byte strings, failing closed on any non-bytes element. -/
+def readCborBytesList : List Cbor.Value → Option (List Bytes)
+  | [] => some []
+  | .bytes b :: rest => (readCborBytesList rest).map (b :: ·)
+  | _ :: _ => none
+
+private theorem readCborBytesList_exact :
+    ∀ {xs : List Cbor.Value} {bs : List Bytes},
+      readCborBytesList xs = some bs → bs.map Cbor.Value.bytes = xs
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp [readCborBytesList] at h
+  | .bytes b :: xs, bs, h => by
+    simp only [readCborBytesList, Option.map_eq_some_iff] at h
+    obtain ⟨tail, hTail, rfl⟩ := h
+    simp [readCborBytesList_exact hTail]
+  | .uint _ :: _, _, h | .text _ :: _, _, h | .array _ :: _, _, h | .map _ :: _, _, h => by
+    simp [readCborBytesList] at h
+
+/-- Canonical CBOR layout for `ManifestMeta`:
+`[mediaType, blobRefs, manifestRefs, subjectOpt]`. -/
+def manifestMetaLayout : Format.Layout ManifestMeta where
+  toValue m := .array [
+    .bytes m.mediaType,
+    .array (m.blobRefs.map Cbor.Value.bytes),
+    .array (m.manifestRefs.map Cbor.Value.bytes),
+    match m.subject with
+    | none => .array []
+    | some s => .array [.bytes s]
+  ]
+  fromValue
+    | .array [.bytes mt, .array bvs, .array mvs, .array svs] =>
+      let readSubj : List Cbor.Value → Option (Option Bytes)
+        | [] => some none
+        | [.bytes s] => if (parseDigest s).isSome then some (some s) else none
+        | _ => none
+      (readCborBytesList bvs).bind fun brs =>
+        (readCborBytesList mvs).bind fun mrs =>
+          (readSubj svs).bind fun subj =>
+            if brs.all validHash && mrs.all (fun d => (parseDigest d).isSome) then
+              some ⟨mt, brs, mrs, subj⟩
+            else none
+    | _ => none
+
+theorem manifestMetaLayout_exact : manifestMetaLayout.Exact := by
+  intro v m h
+  simp only [manifestMetaLayout] at h ⊢
+  split at h
+  · rename_i mt bvs mvs svs
+    simp only [Option.bind_eq_some_iff] at h
+    obtain ⟨brs, hBrs, mrs, hMrs, subj, hSubj, hIf⟩ := h
+    split at hIf
+    · cases hIf
+      have hB := readCborBytesList_exact hBrs
+      have hM := readCborBytesList_exact hMrs
+      cases svs with
+      | nil =>
+        cases hSubj
+        simp [hB, hM]
+      | cons s0 srest =>
+        cases srest with
+        | nil =>
+          cases s0 <;> simp at hSubj
+          obtain ⟨_, rfl⟩ := hSubj
+          simp [hB, hM]
+        | cons _ _ => simp at hSubj
+    · cases hIf
+  · cases h
+
+/-- Value stored under `t/<repo>:<tag>`: live binding `[0] ++ digest` or
+tombstone delete `[1]`. -/
+inductive TagValue where
+  /-- Live tag pointing to `digest`. -/
+  | live (digest : Bytes)
+  /-- Deleted tag tombstone (`[1]`). -/
+  | tombstone
+  deriving DecidableEq, Repr
+
+/-- Encodes `TagValue`: `[0] ++ digest` for live, `[1]` for tombstone. -/
+def encodeTagValue : TagValue → Bytes
+  | .live digest => 0x00 :: digest
+  | .tombstone => [0x01]
+
+/-- Decodes `TagValue`, failing closed (`none`) on any other encoding or
+invalid manifest digest. -/
+def decodeTagValue : Bytes → Option TagValue
+  | 0x00 :: digest => if (parseDigest digest).isSome then some (.live digest) else none
+  | [0x01] => some .tombstone
+  | _ => none
+
+theorem decodeTagValue_live {digest : Bytes} (hd : (parseDigest digest).isSome = true) :
+    decodeTagValue (encodeTagValue (.live digest)) = some (.live digest) := by
+  simp [encodeTagValue, decodeTagValue, hd]
+
+theorem decodeTagValue_tombstone :
+    decodeTagValue (encodeTagValue .tombstone) = some .tombstone := rfl
+
+/-- Value stored under `r/<repo>:<subject>:<referrer>`: live descriptor or
+tombstone delete. -/
+inductive ReferrerValue where
+  /-- Live referrer manifest descriptor `(size, mediaType)`. -/
+  | live (size : Nat) (mediaType : Bytes)
+  /-- Tombstoned referrer index entry. -/
+  | tombstone
+  deriving DecidableEq, Repr
+
+/-- Encodes `ReferrerValue`: `[0] ++ seqText size ++ mediaType` for live,
+`[1]` for tombstone. -/
+def encodeReferrerValue : ReferrerValue → Bytes
+  | .live sz mt => 0x00 :: (Format.Keys.seqText sz ++ mt)
+  | .tombstone => [0x01]
+
+/-- Decodes `ReferrerValue`, failing closed (`none`) on any malformed prefix or
+out-of-range size (`≥ Format.Keys.seqLimit`). -/
+def decodeReferrerValue : Bytes → Option ReferrerValue
+  | 0x00 :: rest =>
+    if rest.length ≥ 20 then
+      (Format.Keys.number (rest.take 20)).bind fun sz =>
+        if sz < Format.Keys.seqLimit then some (.live sz (rest.drop 20)) else none
+    else none
+  | [0x01] => some .tombstone
+  | _ => none
+
+theorem decodeReferrerValue_live {sz : Nat} {mt : Bytes} (hSz : sz < Format.Keys.seqLimit) :
+    decodeReferrerValue (encodeReferrerValue (.live sz mt)) = some (.live sz mt) := by
+  have hLen20 : (Format.Keys.seqText sz).length = 20 := by
+    simp [Format.Keys.seqText, Format.Keys.digits_length, Format.Keys.seqWidth]
+  have hGe : (Format.Keys.seqText sz ++ mt).length ≥ 20 := by
+    simp only [List.length_append, hLen20]; omega
+  have hTake : (Format.Keys.seqText sz ++ mt).take 20 = Format.Keys.seqText sz := by
+    rw [← hLen20, List.take_left]
+  have hDrop : (Format.Keys.seqText sz ++ mt).drop 20 = mt := by
+    rw [← hLen20, List.drop_left]
+  have hNum : Format.Keys.number (Format.Keys.seqText sz) = some sz := by
+    unfold Format.Keys.seqText
+    exact Format.Keys.number_digits (Nat.lt_trans hSz Format.Keys.seqLimit_lt_pow)
+  simp only [encodeReferrerValue, decodeReferrerValue, hGe, ↓reduceIte, hTake, hDrop, hNum,
+    Option.bind_some, hSz]
+
+theorem decodeReferrerValue_tombstone :
+    decodeReferrerValue (encodeReferrerValue .tombstone) = some .tombstone := rfl
+
+/-! ## Protocol types -/
 
 /-- How a request names a manifest. -/
 inductive Reference where
@@ -125,24 +543,6 @@ structure Referrer where
   /-- The referrer manifest's persisted `Content-Type`. -/
   mediaType : Bytes
   deriving DecidableEq, Repr
-
-/-- One write. `repo` is a repository's directory name. -/
-inductive Op where
-  /-- Store a blob whose upload completed, under the hash the client
-  stated. -/
-  | putBlob (hash : Bytes) (bytes : Bytes)
-  /-- Store a manifest or image index with its `Content-Type`, blob hashes,
-  child manifest digests, optional OCI v1.1 `subject` digest, and tag
-  binding. -/
-  | putManifest (repo : Bytes) (reference : Reference) (bytes : Bytes) (mediaType : Bytes)
-      (refs : List Bytes) (manifestRefs : List Bytes) (subject : Option Bytes)
-  /-- Remove a manifest and the tags that point at it. Refused while any
-  index in that repository references it. -/
-  | deleteManifest (repo digest : Bytes)
-  /-- Remove a tag symlink without removing its target manifest. -/
-  | deleteTag (repo name : Bytes)
-  /-- Remove a blob. Refused while any manifest references it. -/
-  | deleteBlob (hash : Bytes)
 
 /-- Why a request is refused. The names are the registry's error codes. -/
 inductive Error where
@@ -164,37 +564,6 @@ inductive Error where
   | denied
   deriving DecidableEq, Repr
 
-/-- Why a manifest push is refused, if it is. `blob` is the registry's blob
-store, `manifest` and `manifestRefsOf` read the target repository's manifests
-and child-manifest lists, and `pinnedAsChild` says whether any manifest in
-that repository currently references `digestOf bytes` as a child manifest. -/
-def manifestRefusal (blob : Bytes → Option Bytes) (manifest : Bytes → Option Bytes)
-    (manifestRefsOf : Bytes → List Bytes) (pinnedAsChild : Bool) (repo : Bytes)
-    (reference : Reference) (bytes : Bytes) (refs : List Bytes) (manifestRefs : List Bytes)
-    (subject : Option Bytes) : Option Error :=
-  if validName repo then
-    let named :=
-      match reference with
-      | .tag name => if validTag name then none else some Error.tagInvalid
-      | .digest digest => if digest = digestOf bytes then none else some Error.digestInvalid
-    match named with
-    | some error => some error
-    | none =>
-      if !(subject.all fun s => (parseDigest s).isSome && decide (s ≠ digestOf bytes)) then
-        some .digestInvalid
-      else if !(refs.all fun hash => validHash hash && (blob hash).isSome) then
-        some .manifestBlobUnknown
-      else if !(manifestRefs.all fun child => (parseDigest child).isSome) then
-        some .digestInvalid
-      else if !(manifestRefs.all fun child =>
-          decide (child ≠ digestOf bytes) && (manifest child).isSome &&
-            (manifestRefsOf child).isEmpty) then
-        some .manifestUnknown
-      else if !manifestRefs.isEmpty && pinnedAsChild then
-        some .denied
-      else none
-  else some .nameInvalid
-
 /-- Deterministically parsed manifest metadata extracted from manifest `bytes`. -/
 structure ParsedManifest where
   /-- Blob SHA-256 hex hashes referenced by the manifest. -/
@@ -204,372 +573,6 @@ structure ParsedManifest where
   /-- Optional OCI 1.1 `subject` digest. -/
   subject : Option Bytes
   deriving DecidableEq, Repr
-
-/-- Builds a `putManifest` operation whose `refs`, `manifestRefs`, and `subject`
-are deterministically extracted from `bytes` by `parse` rather than supplied by
-an untrusted caller. -/
-def putManifestParsed (parse : Bytes → Option ParsedManifest) (repo : Bytes)
-    (reference : Reference) (bytes mediaType : Bytes) : Option Op :=
-  (parse bytes).map fun parsed =>
-    .putManifest repo reference bytes mediaType parsed.refs parsed.manifestRefs parsed.subject
-
-/-- Two calls to `putManifestParsed` with the same parser and manifest `bytes`
-produce identical extracted `(refs, manifestRefs, subject)`. -/
-theorem putManifestParsed_deterministic (parse : Bytes → Option ParsedManifest)
-    {repo1 repo2 : Bytes} {ref1 ref2 : Reference} {bytes mt1 mt2 : Bytes}
-    {r1 r2 m1 m2 : List Bytes} {s1 s2 : Option Bytes}
-    (h1 : putManifestParsed parse repo1 ref1 bytes mt1 =
-      some (.putManifest repo1 ref1 bytes mt1 r1 m1 s1))
-    (h2 : putManifestParsed parse repo2 ref2 bytes mt2 =
-      some (.putManifest repo2 ref2 bytes mt2 r2 m2 s2)) :
-    r1 = r2 ∧ m1 = m2 ∧ s1 = s2 := by
-  unfold putManifestParsed at h1 h2
-  cases hp : parse bytes with
-  | none => simp [hp] at h1
-  | some p =>
-    simp only [hp, Option.map_some, Option.some.injEq, Op.putManifest.injEq] at h1 h2
-    exact ⟨h1.2.2.2.2.1.symm.trans h2.2.2.2.2.1,
-      h1.2.2.2.2.2.1.symm.trans h2.2.2.2.2.2.1,
-      h1.2.2.2.2.2.2.symm.trans h2.2.2.2.2.2.2⟩
-
-open Classical in
-/-- The registry's own rules. It is a specification, not a procedure: whether
-a blob or child manifest is referenced is stated over the projection.
-Re-pushing an already-stored manifest digest `d` is immutable: it updates only
-the tag (when addressed by tag) and never overwrites `manifest`, `mediaType`,
-`refs`, `manifestRefs`, or `subject`. -/
-noncomputable def step : Op → Registry → Except Error Registry
-  | .putBlob hash bytes, registry =>
-    if hash = sha256Hex bytes then
-      .ok { registry with blob := assign registry.blob hash (some bytes) }
-    else .error .digestInvalid
-  | .putManifest repo reference bytes mediaType refs manifestRefs subject, registry =>
-    let d := digestOf bytes
-    let pinned := decide (∃ parent, d ∈ registry.manifestRefs repo parent)
-    match manifestRefusal registry.blob (registry.manifest repo) (registry.manifestRefs repo)
-        pinned repo reference bytes refs manifestRefs subject with
-    | some error => .error error
-    | none =>
-      if (registry.manifest repo d).isSome then
-        .ok { registry with
-          tag := fun r t =>
-            if r = repo ∧ reference = .tag t then some d else registry.tag r t }
-      else
-        .ok { registry with
-          manifest := fun r d' => if r = repo ∧ d' = d then some bytes else registry.manifest r d'
-          mediaType := fun r d' => if r = repo ∧ d' = d then some mediaType else registry.mediaType r d'
-          refs := fun r d' => if r = repo ∧ d' = d then refs else registry.refs r d'
-          manifestRefs := fun r d' => if r = repo ∧ d' = d then manifestRefs else registry.manifestRefs r d'
-          subject := fun r d' => if r = repo ∧ d' = d then subject else registry.subject r d'
-          tag := fun r t =>
-            if r = repo ∧ reference = .tag t then some d else registry.tag r t }
-  | .deleteManifest repo digest, registry =>
-    if validName repo then
-      if (parseDigest digest).isSome then
-        match registry.manifest repo digest with
-        | some _ =>
-          if ∃ parent, digest ∈ registry.manifestRefs repo parent then .error .denied
-          else
-            .ok { registry with
-              manifest := fun r d => if r = repo ∧ d = digest then none else registry.manifest r d
-              mediaType := fun r d => if r = repo ∧ d = digest then none else registry.mediaType r d
-              refs := fun r d => if r = repo ∧ d = digest then [] else registry.refs r d
-              manifestRefs := fun r d => if r = repo ∧ d = digest then [] else registry.manifestRefs r d
-              subject := fun r d => if r = repo ∧ d = digest then none else registry.subject r d
-              tag := fun r t =>
-                if r = repo ∧ registry.tag r t = some digest then none else registry.tag r t }
-        | none => .error .manifestUnknown
-      else .error .digestInvalid
-    else .error .nameInvalid
-  | .deleteTag repo name, registry =>
-    if validName repo then
-      if validTag name then
-        match registry.tag repo name with
-        | some _ =>
-          .ok { registry with
-            tag := fun r t => if r = repo ∧ t = name then none else registry.tag r t }
-        | none => .error .manifestUnknown
-      else .error .tagInvalid
-    else .error .nameInvalid
-  | .deleteBlob hash, registry =>
-    match registry.blob hash with
-    | some _ =>
-      if ∃ repo digest, hash ∈ registry.refs repo digest then .error .denied
-      else .ok { registry with blob := assign registry.blob hash none }
-    | none => .error .blobUnknown
-
-/-- A manifest whose `subject` points to its own digest is always refused. -/
-theorem manifestRefusal_self_subject (blob : Bytes → Option Bytes)
-    (manifest : Bytes → Option Bytes) (manifestRefsOf : Bytes → List Bytes)
-    (pinnedAsChild : Bool) (repo : Bytes) (reference : Reference) (bytes : Bytes)
-    (refs manifestRefs : List Bytes) :
-    ∃ err, manifestRefusal blob manifest manifestRefsOf pinnedAsChild repo reference bytes
-      refs manifestRefs (some (digestOf bytes)) = some err := by
-  unfold manifestRefusal
-  by_cases hRepo : validName repo = true
-  · simp only [hRepo, ↓reduceIte]
-    split
-    · next err _ => exact ⟨err, rfl⟩
-    · exact ⟨.digestInvalid, by simp⟩
-  · exact ⟨.nameInvalid, by simp [hRepo]⟩
-
-open Classical in
-/-- `step` refuses every `putManifest` whose `subject` equals its own digest,
-preventing trivial self-referential referrer cycles. -/
-theorem putManifest_rejects_self_subject (repo : Bytes) (reference : Reference)
-    (bytes mediaType : Bytes) (refs manifestRefs : List Bytes) (registry : Registry) :
-    ∃ err, step (.putManifest repo reference bytes mediaType refs manifestRefs
-      (some (digestOf bytes))) registry = .error err := by
-  obtain ⟨err, hRef⟩ := manifestRefusal_self_subject registry.blob (registry.manifest repo)
-    (registry.manifestRefs repo) (decide (∃ parent, digestOf bytes ∈ registry.manifestRefs repo parent))
-    repo reference bytes refs manifestRefs
-  exact ⟨err, by simp [step, hRef]⟩
-
-/-! ## The tree side -/
-
-/-- The lines of a reference file; none when there is no file. -/
-def linesOf : Option Bytes → List Bytes
-  | some bytes => lines bytes
-  | none => []
-
-/-- The manifest digest a tag entry names; none unless the entry is a
-symbolic link of the right shape. -/
-def tagOf : Option Node → Option Bytes
-  | some (.symlink link) => parseTarget link
-  | _ => none
-
-/-- What a client sees of a tree. -/
-def project (contents : Contents) (tree : Node) : Registry where
-  blob hash := fileAt contents tree [blobsDir, sha256Dir, hash]
-  manifest repo digest := fileAt contents tree [reposDir, repo, manifestsDir, digest]
-  mediaType repo digest := fileAt contents tree [reposDir, repo, mediaTypesDir, digest]
-  refs repo digest := linesOf (fileAt contents tree [reposDir, repo, refsDir, digest])
-  manifestRefs repo digest := linesOf (fileAt contents tree [reposDir, repo, manifestRefsDir, digest])
-  subject repo digest := fileAt contents tree [reposDir, repo, subjectsDir, digest]
-  tag repo name := tagOf (Tree.lookup tree [reposDir, repo, tagsDir, name])
-
-/-- The six directories of one repository, in ascending name order. -/
-structure Repo where
-  /-- The entries of `manifest-refs`. -/
-  manifestRefs : Entries
-  /-- The entries of `manifests`. -/
-  manifests : Entries
-  /-- The entries of `media-types`. -/
-  mediaTypes : Entries
-  /-- The entries of `refs`. -/
-  refs : Entries
-  /-- The entries of `subjects`. -/
-  subjects : Entries
-  /-- The entries of `tags`. -/
-  tags : Entries
-
-/-- A repository's directories as they stand in a tree; all empty for a
-repository the tree does not have. -/
-def repoAt (tree : Node) (repo : Bytes) : Repo where
-  manifestRefs := dirAt tree [reposDir, repo, manifestRefsDir]
-  manifests := dirAt tree [reposDir, repo, manifestsDir]
-  mediaTypes := dirAt tree [reposDir, repo, mediaTypesDir]
-  refs := dirAt tree [reposDir, repo, refsDir]
-  subjects := dirAt tree [reposDir, repo, subjectsDir]
-  tags := dirAt tree [reposDir, repo, tagsDir]
-
-/-- A repository's directory node, with entries in strictly ascending byte
-order (`manifest-refs < manifests < media-types < refs < subjects < tags`). -/
-def Repo.node (repo : Repo) : Node :=
-  .dir [
-    (manifestRefsDir, .dir repo.manifestRefs),
-    (manifestsDir, .dir repo.manifests),
-    (mediaTypesDir, .dir repo.mediaTypes),
-    (refsDir, .dir repo.refs),
-    (subjectsDir, .dir repo.subjects),
-    (tagsDir, .dir repo.tags)
-  ]
-
-/-- The tree with one repository's directory replaced. -/
-def setRepo (tree : Node) (repo : Bytes) (new : Repo) : Node :=
-  setEntry tree reposDir repo new.node
-
-/-- The entries of `blobs/sha256`. -/
-def blobEntries (tree : Node) : Entries :=
-  dirAt tree [blobsDir, sha256Dir]
-
-/-- The tree with the entries of `blobs/sha256` replaced. -/
-def setBlobs (tree : Node) (entries : Entries) : Node :=
-  setEntry tree blobsDir sha256Dir (.dir entries)
-
-/-- Whether any blob reference file of any repository lists a blob. -/
-def referenced (contents : Contents) (tree : Node) (hash : Bytes) : Bool :=
-  (dirAt tree [reposDir]).any fun repo =>
-    (dirAt repo.2 [refsDir]).any fun entry =>
-      (linesOf (bytesOf contents (some entry.2))).contains hash
-
-/-- Whether any image index in `repo` references `digest` as a child
-manifest. -/
-def manifestReferenced (contents : Contents) (tree : Node) (repo digest : Bytes) : Bool :=
-  (repoAt tree repo).manifestRefs.any fun entry =>
-    (linesOf (bytesOf contents (some entry.2))).contains digest
-
-/-- What a write does to the tree. -/
-def apply (contents : Contents) : Op → Node → Except Error Node
-  | .putBlob hash bytes, tree =>
-    if hash = sha256Hex bytes then
-      .ok (setBlobs tree (Tree.insert hash (contents.file bytes) (blobEntries tree)))
-    else .error .digestInvalid
-  | .putManifest repo reference bytes mediaType refs manifestRefs subject, tree =>
-    let reg := project contents tree
-    let d := digestOf bytes
-    let pinned := manifestReferenced contents tree repo d
-    match manifestRefusal reg.blob (reg.manifest repo) (reg.manifestRefs repo) pinned
-        repo reference bytes refs manifestRefs subject with
-    | some error => .error error
-    | none =>
-      let old := repoAt tree repo
-      if (reg.manifest repo d).isSome then
-        .ok (setRepo tree repo { old with
-          tags :=
-            match reference with
-            | .tag name => Tree.insert name (.symlink (target d)) old.tags
-            | .digest _ => old.tags })
-      else
-        .ok (setRepo tree repo {
-          manifestRefs :=
-            if manifestRefs.isEmpty then Tree.erase d old.manifestRefs
-            else Tree.insert d (contents.file (unlines manifestRefs)) old.manifestRefs
-          manifests := Tree.insert d (contents.file bytes) old.manifests
-          mediaTypes := Tree.insert d (contents.file mediaType) old.mediaTypes
-          refs := Tree.insert d (contents.file (unlines refs)) old.refs
-          subjects :=
-            match subject with
-            | some s => Tree.insert d (contents.file s) old.subjects
-            | none => Tree.erase d old.subjects
-          tags :=
-            match reference with
-            | .tag name => Tree.insert name (.symlink (target d)) old.tags
-            | .digest _ => old.tags })
-  | .deleteManifest repo digest, tree =>
-    if validName repo then
-      if (parseDigest digest).isSome then
-        match (project contents tree).manifest repo digest with
-        | some _ =>
-          if manifestReferenced contents tree repo digest then .error .denied
-          else
-            let old := repoAt tree repo
-            .ok (setRepo tree repo {
-              manifestRefs := Tree.erase digest old.manifestRefs
-              manifests := Tree.erase digest old.manifests
-              mediaTypes := Tree.erase digest old.mediaTypes
-              refs := Tree.erase digest old.refs
-              subjects := Tree.erase digest old.subjects
-              tags := old.tags.filter fun entry => decide (entry.2 ≠ .symlink (target digest)) })
-        | none => .error .manifestUnknown
-      else .error .digestInvalid
-    else .error .nameInvalid
-  | .deleteTag repo name, tree =>
-    if validName repo then
-      if validTag name then
-        match (project contents tree).tag repo name with
-        | some _ =>
-          let old := repoAt tree repo
-          .ok (setRepo tree repo { old with tags := Tree.erase name old.tags })
-        | none => .error .manifestUnknown
-      else .error .tagInvalid
-    else .error .nameInvalid
-  | .deleteBlob hash, tree =>
-    match (project contents tree).blob hash with
-    | some _ =>
-      if referenced contents tree hash then .error .denied
-      else .ok (setBlobs tree (Tree.erase hash (blobEntries tree)))
-    | none => .error .blobUnknown
-
-/-! ## The invariant -/
-
-/-- A registry state is sound when every blob and manifest is stored under
-its own digest, every tag names a present manifest, every blob a present
-manifest references is present, no absent manifest holds blob/child-manifest
-references, subjects, or media types, every stored subject is a valid digest
-distinct from its own manifest, and every child manifest an image index
-references is a present leaf manifest in that repository. -/
-structure Sound (registry : Registry) : Prop where
-  /-- A blob's name is the SHA-256 of its bytes. -/
-  blobs : ∀ hash bytes, registry.blob hash = some bytes → hash = sha256Hex bytes
-  /-- A manifest's name is the digest of its bytes. -/
-  manifests : ∀ repo digest bytes, registry.manifest repo digest = some bytes →
-    digest = digestOf bytes
-  /-- A tag's manifest exists. -/
-  tags : ∀ repo name digest, registry.tag repo name = some digest →
-    (registry.manifest repo digest).isSome = true
-  /-- A present manifest's referenced blobs exist. -/
-  complete : ∀ repo digest hash, (registry.manifest repo digest).isSome = true →
-    hash ∈ registry.refs repo digest → (registry.blob hash).isSome = true
-  /-- An absent manifest holds no blob references (no orphan `refs/<d>`). -/
-  refsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
-    registry.refs repo digest = []
-  /-- An absent manifest holds no child-manifest references. -/
-  manifestRefsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
-    registry.manifestRefs repo digest = []
-  /-- Every child manifest referenced by a present index exists in that
-  repository and is itself a leaf manifest (no index-of-index cycles). -/
-  manifestComplete : ∀ repo digest child, (registry.manifest repo digest).isSome = true →
-    child ∈ registry.manifestRefs repo digest →
-    (registry.manifest repo child).isSome = true ∧ (registry.manifestRefs repo child).isEmpty = true
-  /-- An absent manifest holds no subject entry (no orphan `subjects/<d>`). -/
-  subjectsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
-    registry.subject repo digest = none
-  /-- Every stored subject is a syntactically valid digest distinct from its own
-  manifest digest (no self-subjects). -/
-  subjectsValid : ∀ repo digest subj, registry.subject repo digest = some subj →
-    (parseDigest subj).isSome = true ∧ subj ≠ digest
-  /-- An absent manifest holds no media type entry (no orphan `media-types/<d>`). -/
-  mediaTypesExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
-    registry.mediaType repo digest = none
-
-/-- The trees the surface presents: canonical, with a sound projection. -/
-def WellFormed (contents : Contents) (tree : Node) : Prop :=
-  Canonical tree ∧ Sound (project contents tree)
-
-/-- The OCI registry as a surface. -/
-noncomputable def surface (contents : Contents) : Surface Registry Op Error where
-  project := project contents
-  apply := apply contents
-  WellFormed := WellFormed contents
-  step := step
-
-/-! ## Reads -/
-
-/-- The blob with a hash. Which repository the request named does not
-matter. -/
-def getBlob (registry : Registry) (hash : Bytes) : Option Bytes :=
-  registry.blob hash
-
-/-- The manifest a reference names in a repository, with its digest and
-persisted `Content-Type` (`defaultMediaType` if absent). -/
-def getManifest (registry : Registry) (repo : Bytes) : Reference → Option (Bytes × Bytes × Bytes)
-  | .tag name =>
-    (registry.tag repo name).bind fun digest =>
-      (registry.manifest repo digest).map fun bytes =>
-        (digest, bytes, (registry.mediaType repo digest).getD defaultMediaType)
-  | .digest digest =>
-    (registry.manifest repo digest).map fun bytes =>
-      (digest, bytes, (registry.mediaType repo digest).getD defaultMediaType)
-
-/-- The tags of a repository that resolve, in byte order. -/
-def tags (tree : Node) (repo : Bytes) : List Bytes :=
-  (repoAt tree repo).tags.filterMap fun entry => (tagOf (some entry.2)).map fun _ => entry.1
-
-/-- The OCI v1.1 Referrers list for `subject` in `repo`: descriptors of all
-present manifests in `repo` whose persisted `subject` equals `subject`, in
-digest order. -/
-def referrers (contents : Contents) (tree : Node) (repo subject : Bytes) : List Referrer :=
-  let reg := project contents tree
-  (repoAt tree repo).manifests.filterMap fun entry =>
-    match bytesOf contents (some entry.2) with
-    | some bytes =>
-      if reg.subject repo entry.1 = some subject then
-        some ⟨entry.1, bytes.length, (reg.mediaType repo entry.1).getD defaultMediaType⟩
-      else none
-    | none => none
-
-/-! ## Requests -/
 
 /-- One request on a repository. Digests are in the registry's text form,
 `sha256:` and 64 hexadecimal digits. -/
@@ -600,6 +603,7 @@ inductive Request where
   | deleteTag (name : Bytes)
   /-- `DELETE` of a blob. -/
   | deleteBlob (digest : Bytes)
+  deriving DecidableEq, Repr
 
 /-- A request and the repository name it is addressed to. -/
 structure Call where
@@ -607,6 +611,7 @@ structure Call where
   repo : Bytes
   /-- The request. -/
   request : Request
+  deriving DecidableEq, Repr
 
 /-- The answer to a request. -/
 inductive Response where
@@ -633,18 +638,799 @@ inductive Response where
   | deleted
   /-- The request was refused. -/
   | refused (error : Error)
+  deriving DecidableEq, Repr
 
-/-- The verb a request's token must grant on the ref the surface serves:
-`read` for the read calls, `commit` for everything else, the mount included. -/
+/-- The verb a request's token must grant: `read` for reads, `commit` for
+writes and cross-repository mounts. -/
 def Request.verb : Request → Authz.Verb
   | .headBlob _ | .getBlob _ | .headManifest _ | .getManifest _ | .listTags | .referrers _ => .read
   | _ => .commit
 
-/-- Applies a write and answers `done` when it is accepted. -/
-def write (contents : Contents) (op : Op) (done : Response) (tree : Node) : Response × Node :=
-  match apply contents op tree with
-  | .ok tree' => (done, tree')
-  | .error error => (.refused error, tree)
+/-! ## Unified Catalog State, WAL Staging, and Multimap Projection -/
+
+/-- Upserts `(k, v)` into an association list, keeping keys unique. -/
+def upsertAssoc {α β : Type} [DecidableEq α] (k : α) (v : β) : List (α × β) → List (α × β)
+  | [] => [(k, v)]
+  | (k', v') :: rest =>
+    if k' = k then (k, v) :: rest else (k', v') :: upsertAssoc k v rest
+
+/-- Removes `k` from an association list. -/
+def eraseAssoc {α β : Type} [DecidableEq α] (k : α) : List (α × β) → List (α × β)
+  | [] => []
+  | (k', v') :: rest =>
+    if k' = k then eraseAssoc k rest else (k', v') :: eraseAssoc k rest
+
+theorem lookup_upsertAssoc {α β : Type} [DecidableEq α] [BEq α] [LawfulBEq α]
+    (k q : α) (v : β) (xs : List (α × β)) :
+    (upsertAssoc k v xs).lookup q = if q = k then some v else xs.lookup q := by
+  induction xs with
+  | nil =>
+    by_cases h : q = k
+    · subst h; simp [upsertAssoc]
+    · have hB : (q == k) = false := beq_false_of_ne h
+      simp [upsertAssoc, List.lookup, h, hB]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [upsertAssoc]
+    by_cases hk : k' = k
+    · subst hk
+      by_cases hq : q = k'
+      · subst hq; simp
+      · have hB : (q == k') = false := beq_false_of_ne hq
+        simp [List.lookup, hq, hB]
+    · simp only [hk, ↓reduceIte, List.lookup]
+      by_cases hq' : q = k'
+      · subst hq'
+        have hNe : q ≠ k := hk
+        simp [hNe]
+      · have hBq' : (q == k') = false := beq_false_of_ne hq'
+        simp only [hBq']
+        exact ih
+
+theorem lookup_eraseAssoc {α β : Type} [DecidableEq α] [BEq α] [LawfulBEq α]
+    (k q : α) (xs : List (α × β)) :
+    (eraseAssoc k xs).lookup q = if q = k then none else xs.lookup q := by
+  induction xs with
+  | nil => simp [eraseAssoc, List.lookup]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [eraseAssoc]
+    by_cases hk : k' = k
+    · subst hk
+      simp only [↓reduceIte, ih]
+      by_cases hq : q = k'
+      · subst hq; simp
+      · have hB : (q == k') = false := beq_false_of_ne hq
+        simp [List.lookup, hq, hB]
+    · simp only [hk, ↓reduceIte, List.lookup]
+      by_cases hq' : q = k'
+      · subst hq'
+        have hNe : q ≠ k := hk
+        simp [hNe]
+      · have hBq' : (q == k') = false := beq_false_of_ne hq'
+        simp only [hBq']
+        exact ih
+
+theorem nodup_keys_upsertAssoc {α β : Type} [DecidableEq α] {k : α} {v : β} {xs : List (α × β)}
+    (hNd : (xs.map Prod.fst).Nodup) : ((upsertAssoc k v xs).map Prod.fst).Nodup := by
+  induction xs with
+  | nil => simp [upsertAssoc]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [List.map_cons, List.nodup_cons] at hNd
+    simp only [upsertAssoc]
+    by_cases hk : k' = k
+    · subst hk
+      simp [hNd.1, hNd.2]
+    · simp only [hk, ↓reduceIte, List.map_cons, List.nodup_cons]
+      refine ⟨?_, ih hNd.2⟩
+      intro hIn
+      have hMem : k' ∈ rest.map Prod.fst ∨ k' = k := by
+        clear hNd ih
+        induction rest with
+        | nil =>
+          simp only [upsertAssoc, List.map_cons, List.map_nil, List.mem_singleton] at hIn
+          exact .inr hIn
+        | cons q qs ih2 =>
+          simp only [upsertAssoc] at hIn
+          split at hIn
+          · simp only [List.map_cons, List.mem_cons] at hIn
+            rcases hIn with rfl | hTl
+            · exact .inr rfl
+            · exact .inl (List.mem_cons_of_mem _ hTl)
+          · simp only [List.map_cons, List.mem_cons] at hIn
+            rcases hIn with rfl | hTl
+            · exact .inl List.mem_cons_self
+            · rcases ih2 hTl with hL | hR
+              · exact .inl (List.mem_cons_of_mem _ hL)
+              · exact .inr hR
+      rcases hMem with hInRest | hEq
+      · exact hNd.1 hInRest
+      · exact hk hEq
+
+theorem nodup_keys_eraseAssoc {α β : Type} [DecidableEq α] (k : α) {xs : List (α × β)}
+    (hNd : (xs.map Prod.fst).Nodup) : ((eraseAssoc k xs).map Prod.fst).Nodup := by
+  induction xs with
+  | nil => simp [eraseAssoc]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [List.map_cons, List.nodup_cons] at hNd
+    simp only [eraseAssoc]
+    split
+    · exact ih hNd.2
+    · simp only [List.map_cons, List.nodup_cons]
+      refine ⟨?_, ih hNd.2⟩
+      intro hIn
+      have hSub : k' ∈ (eraseAssoc k rest).map Prod.fst → k' ∈ rest.map Prod.fst := by
+        clear hNd ih hIn
+        induction rest with
+        | nil => intro ha; simp [eraseAssoc] at ha
+        | cons q qs ih2 =>
+          intro ha
+          simp only [eraseAssoc] at ha
+          split at ha
+          · exact List.mem_cons_of_mem _ (ih2 ha)
+          · simp only [List.map_cons, List.mem_cons] at ha ⊢
+            rcases ha with rfl | hTl
+            · exact .inl rfl
+            · exact .inr (ih2 hTl)
+      exact hNd.1 (hSub hIn)
+
+/-- Deterministic synthetic `variantId` for an OCI multimap key in `ns = "oci"`. -/
+def ociVariantId (key : Bytes) : Digest :=
+  ⟨Blake3.hash256 (ociNamespace ++ 0x00 :: key)⟩
+
+/-- Unified OCI Distribution Spec v1.1 state over `ns = "oci"` + `Wal.MicroBatch`. -/
+structure CatalogState where
+  /-- Live blobs keyed by 64-hex SHA-256 hash (`b/<hash>`). -/
+  blobs : List (Bytes × Bytes) := []
+  /-- Live manifests and image indexes keyed by `(repo, digest)` (`m/<repo>:<digest>`). -/
+  manifests : List ((Bytes × Bytes) × (Bytes × ManifestMeta)) := []
+  /-- Tag records (live or `[1]` tombstones) keyed by `(repo, tag)` (`t/<repo>:<tag>`). -/
+  tags : List ((Bytes × Bytes) × TagValue) := []
+  /-- OCI v1.1 referrer index records keyed by `(repo, subject, referrer)` (`r/<repo>:<subj>:<ref>`). -/
+  referrers : List ((Bytes × Bytes × Bytes) × ReferrerValue) := []
+  /-- Pending WAL micro-batch staging `ns = "oci"` entries before segment flush. -/
+  batch : Wal.MicroBatch := Wal.MicroBatch.empty 256 65536
+  /-- Monotonic gateway timestamp for WAL entry attestation. -/
+  now : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- Empty OCI registry state. -/
+def CatalogState.empty : CatalogState := {}
+
+/-- Builds one `Multimap.Record` in `ns = "oci"`. -/
+def mkOciRecord (key : Bytes) (cid : Digest) (mmeta : Bytes) (attestedAt : Nat) : Multimap.Record where
+  rkey := ⟨ociNamespace, key, ociVariantId key⟩
+  val := {
+    contentId := cid
+    unsignedPayloadHash := cid
+    writerTokenId := ⟨Blake3.hash256 ociNamespace⟩
+    metadata := mmeta
+    originClaims := []
+    attestedAt := attestedAt
+  }
+
+/-- Builds one `Wal.WalEntry` in `ns = "oci"`. -/
+def mkOciWalEntry (key : Bytes) (cid : Digest) (mmeta : Bytes) (now : Nat) : Wal.WalEntry where
+  ns := ociNamespace
+  key := key
+  contentId := cid
+  metadata := mmeta
+  attestedAt := now
+
+/-- Projects a `CatalogState` to its canonical L1+L0 `Multimap.Multimap` in `ns = "oci"`. -/
+def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
+  let blobRecs := st.blobs.map fun (h, bs) =>
+    mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now
+  let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
+    mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now
+  let tagRecs := st.tags.map fun ((repo, t), tv) =>
+    let payload := encodeTagValue tv
+    mkOciRecord (tagKey repo t) (ociTagContentId payload) payload st.now
+  let refRecs := st.referrers.map fun ((repo, subj, ref), rv) =>
+    let payload := encodeReferrerValue rv
+    mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId payload) payload st.now
+  Multimap.normalize (blobRecs ++ manRecs ++ tagRecs ++ refRecs)
+
+/-- `toMultimap` ALWAYS produces a `Multimap.Canonical` multimap. -/
+theorem toMultimap_canonical (st : CatalogState) : Multimap.Canonical st.toMultimap :=
+  Multimap.normalize_canonical _
+
+/-! ## Soundness invariant -/
+
+/-- A `CatalogState` is sound when:
+* all maps have deduplicated keys,
+* every blob is stored under its own SHA-256 hex digest,
+* every manifest is stored under a valid repo and its own `digestOf bytes`,
+  every blob it references exists, every child manifest an index references
+  exists as a leaf manifest in the same repo, and any `subject` is a valid
+  digest distinct from its own digest with a matching live referrer record,
+* every live tag belongs to a valid repo/tag and targets a present manifest,
+* every live referrer record corresponds to a present manifest in the same repo
+  carrying that `subject`, size, and `mediaType`. -/
+structure Sound (st : CatalogState) : Prop where
+  blobsNodup : (st.blobs.map Prod.fst).Nodup
+  manifestsNodup : (st.manifests.map Prod.fst).Nodup
+  tagsNodup : (st.tags.map Prod.fst).Nodup
+  referrersNodup : (st.referrers.map Prod.fst).Nodup
+  blobs : ∀ hash bytes, st.blobs.lookup hash = some bytes → hash = sha256Hex bytes
+  manifests : ∀ repo digest bytes mmeta, st.manifests.lookup (repo, digest) = some (bytes, mmeta) →
+    validRepo repo = true ∧ digest = digestOf bytes ∧
+    (∀ h ∈ mmeta.blobRefs, (st.blobs.lookup h).isSome = true) ∧
+    (∀ c ∈ mmeta.manifestRefs, ∃ cb cmeta,
+      st.manifests.lookup (repo, c) = some (cb, cmeta) ∧ cmeta.manifestRefs = []) ∧
+    (∀ s, mmeta.subject = some s →
+      (parseDigest s).isSome = true ∧ s ≠ digest ∧
+      st.referrers.lookup (repo, s, digest) = some (.live bytes.length mmeta.mediaType))
+  tags : ∀ repo name tv, st.tags.lookup (repo, name) = some tv →
+    validRepo repo = true ∧ validTag name = true ∧
+    (∀ d, tv = .live d → (st.manifests.lookup (repo, d)).isSome = true)
+  referrers : ∀ repo subj ref rv, st.referrers.lookup (repo, subj, ref) = some rv →
+    validRepo repo = true ∧ (parseDigest subj).isSome = true ∧ (parseDigest ref).isSome = true ∧
+    (∀ sz mt, rv = .live sz mt →
+      sz < Format.Keys.seqLimit ∧
+      ∃ bytes mmeta, st.manifests.lookup (repo, ref) = some (bytes, mmeta) ∧
+        mmeta.subject = some subj ∧ bytes.length = sz ∧ mmeta.mediaType = mt)
+
+/-- Empty `CatalogState` is `Sound`. -/
+theorem empty_sound : Sound CatalogState.empty where
+  blobsNodup := List.nodup_nil
+  manifestsNodup := List.nodup_nil
+  tagsNodup := List.nodup_nil
+  referrersNodup := List.nodup_nil
+  blobs _ _ h := by cases h
+  manifests _ _ _ _ h := by cases h
+  tags _ _ _ h := by cases h
+  referrers _ _ _ _ h := by cases h
+
+/-- **Blob Closure Invariant (`blobs_present`):** Every blob referenced by any
+present manifest in a sound registry is present in the registry. -/
+theorem blobs_present {st : CatalogState} (hs : Sound st)
+    {repo digest bytes : Bytes} {mmeta : ManifestMeta} {hash : Bytes}
+    (hMan : st.manifests.lookup (repo, digest) = some (bytes, mmeta))
+    (hRef : hash ∈ mmeta.blobRefs) :
+    (st.blobs.lookup hash).isSome = true :=
+  (hs.manifests repo digest bytes mmeta hMan).2.2.1 hash hRef
+
+/-- **Index Child Closure Invariant (`index_children_present`):** Every child
+manifest referenced by a present image index in a sound registry is a present
+leaf manifest in the same repository. -/
+theorem index_children_present {st : CatalogState} (hs : Sound st)
+    {repo digest bytes : Bytes} {mmeta : ManifestMeta} {child : Bytes}
+    (hMan : st.manifests.lookup (repo, digest) = some (bytes, mmeta))
+    (hChild : child ∈ mmeta.manifestRefs) :
+    ∃ cb cmeta, st.manifests.lookup (repo, child) = some (cb, cmeta) ∧ cmeta.manifestRefs = [] :=
+  (hs.manifests repo digest bytes mmeta hMan).2.2.2.1 child hChild
+
+/-! ## Reads and Native `Multimap.prefixScan` Queries -/
+
+/-- Reads a blob by its 64-hex hash. -/
+def getBlob (st : CatalogState) (hash : Bytes) : Option Bytes :=
+  st.blobs.lookup hash
+
+/-- Reads a live tag target in `repo`. Returns `none` for tombstoned (`[1]`) or
+absent tags. -/
+def getTag (st : CatalogState) (repo name : Bytes) : Option Bytes :=
+  match st.tags.lookup (repo, name) with
+  | some (.live d) => some d
+  | _ => none
+
+/-- Reads a manifest by tag or digest, returning `(digest, bytes, mediaType)`. -/
+def getManifest (st : CatalogState) (repo : Bytes) : Reference → Option (Bytes × Bytes × Bytes)
+  | .tag name =>
+    (getTag st repo name).bind fun digest =>
+      (st.manifests.lookup (repo, digest)).map fun (bytes, mmeta) =>
+        (digest, bytes, mmeta.mediaType)
+  | .digest digest =>
+    (st.manifests.lookup (repo, digest)).map fun (bytes, mmeta) =>
+      (digest, bytes, mmeta.mediaType)
+
+/-- Lists all live tags of `repo` via native `Multimap.prefixScan` over
+`ns = "oci"` with prefix `"t/" ++ repo ++ ":"`, filtering out `[1]` tombstones
+and tags whose target manifest is absent. -/
+def tagsList (st : CatalogState) (repo : Bytes) : List Bytes :=
+  if !validRepo repo then []
+  else
+    let scanned := Multimap.prefixScan st.toMultimap ociNamespace (tagPrefix repo)
+    scanned.filterMap fun rec =>
+      match OciKey.decode rec.rkey.key, decodeTagValue rec.val.metadata with
+      | some (.tag r name), some (.live digest) =>
+        if r == repo && (st.manifests.lookup (repo, digest)).isSome then some name else none
+      | _, _ => none
+
+/-- Lists all OCI v1.1 referrer descriptors for `subject` in `repo` via native
+`Multimap.prefixScan` over `ns = "oci"` with prefix `"r/" ++ repo ++ ":" ++ subject ++ ":"`,
+filtering out tombstones and absent manifests. -/
+def referrersList (st : CatalogState) (repo subject : Bytes) : List Referrer :=
+  if !validRepo repo || !(parseDigest subject).isSome then []
+  else
+    let scanned := Multimap.prefixScan st.toMultimap ociNamespace (referrerPrefix repo subject)
+    scanned.filterMap fun rec =>
+      match OciKey.decode rec.rkey.key, decodeReferrerValue rec.val.metadata with
+      | some (.referrer r subj refDigest), some (.live sz mt) =>
+        if r == repo && subj == subject && (st.manifests.lookup (repo, refDigest)).isSome then
+          some ⟨refDigest, sz, mt⟩
+        else none
+      | _, _ => none
+
+private theorem mem_insert_fresh {x : Multimap.Record} {m : Multimap.Multimap}
+    (hClaims : x.val.originClaims = [])
+    (hFresh : ∀ y ∈ m, y.rkey ≠ x.rkey) :
+    ∀ r, r ∈ Multimap.insert x m ↔ r = x ∨ r ∈ m := by
+  have hEqX : Multimap.Record.mk x.rkey
+      { x.val with originClaims := Multimap.sortLabels x.val.originClaims } = x := by
+    cases x with
+    | mk rk v =>
+      cases v with
+      | mk cid uph wtid md oc att =>
+        dsimp only at hClaims
+        subst hClaims
+        rfl
+  induction m with
+  | nil =>
+    intro r
+    simp [Multimap.insert, hEqX]
+  | cons hd tl ih =>
+    intro r
+    have hNeHd : hd.rkey ≠ x.rkey := hFresh hd List.mem_cons_self
+    have hFreshTl : ∀ y ∈ tl, y.rkey ≠ x.rkey := fun y hy => hFresh y (List.mem_cons_of_mem _ hy)
+    unfold Multimap.insert
+    split
+    · simp only [hEqX, List.mem_cons]
+    · rename_i hNotLt
+      split
+      · simp only [List.mem_cons, ih hFreshTl r]
+        constructor
+        · rintro (rfl | rfl | hTl)
+          · exact .inr (.inl rfl)
+          · exact .inl rfl
+          · exact .inr (.inr hTl)
+        · rintro (rfl | rfl | hTl)
+          · exact .inr (.inl rfl)
+          · exact .inl rfl
+          · exact .inr (.inr hTl)
+      · rename_i hNotGt
+        exfalso
+        rcases Multimap.RecordKey.lt_trichotomy x.rkey hd.rkey with h1 | h2 | h3
+        · exact hNotLt h1
+        · exact hNeHd h2.symm
+        · exact hNotGt h3
+
+private theorem mem_normalize_fresh {xs : List Multimap.Record}
+    (hClaims : ∀ x ∈ xs, x.val.originClaims = [])
+    (hUniq : (xs.map (fun r => r.rkey)).Nodup) :
+    ∀ r, r ∈ Multimap.normalize xs ↔ r ∈ xs := by
+  have step : ∀ (ys : List Multimap.Record) (acc : Multimap.Multimap),
+      (∀ x ∈ ys, x.val.originClaims = []) →
+      (ys.map (fun r => r.rkey)).Nodup →
+      (∀ x ∈ ys, ∀ y ∈ acc, y.rkey ≠ x.rkey) →
+      ∀ r, r ∈ ys.foldl (fun m x => Multimap.insert x m) acc ↔ r ∈ ys ∨ r ∈ acc := by
+    intro ys
+    induction ys with
+    | nil => intro acc _ _ _ r; simp
+    | cons x tl ih =>
+      intro acc hCl hNd hDisj r
+      simp only [List.map_cons, List.nodup_cons] at hNd
+      simp only [List.foldl_cons]
+      have hIns := mem_insert_fresh (hCl x List.mem_cons_self) (hDisj x List.mem_cons_self)
+      have hDisj' : ∀ a ∈ tl, ∀ y ∈ Multimap.insert x acc, y.rkey ≠ a.rkey := by
+        intro a ha y hy
+        rcases (hIns y).mp hy with rfl | hyAcc
+        · intro hEq
+          exact hNd.1 (hEq ▸ List.mem_map_of_mem (f := Multimap.Record.rkey) ha)
+        · exact hDisj a (List.mem_cons_of_mem _ ha) y hyAcc
+      rw [ih (Multimap.insert x acc) (fun a ha => hCl a (List.mem_cons_of_mem _ ha)) hNd.2 hDisj' r, hIns r]
+      simp only [List.mem_cons]
+      constructor
+      · rintro (hTl | rfl | hAcc)
+        · exact .inl (.inr hTl)
+        · exact .inl (.inl rfl)
+        · exact .inr hAcc
+      · rintro ((rfl | hTl) | hAcc)
+        · exact .inr (.inl rfl)
+        · exact .inl hTl
+        · exact .inr (.inr hAcc)
+  intro r
+  unfold Multimap.normalize
+  rw [step xs [] hClaims hUniq (fun _ _ _ h => by cases h) r]
+  simp
+
+private theorem lookup_mem_iff_nodup {α β : Type} [DecidableEq α] [BEq α] [LawfulBEq α]
+    {xs : List (α × β)} (hNd : (xs.map Prod.fst).Nodup) (k : α) (v : β) :
+    xs.lookup k = some v ↔ (k, v) ∈ xs := by
+  induction xs with
+  | nil => simp [List.lookup]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [List.map_cons, List.nodup_cons] at hNd
+    by_cases hEq : k = k'
+    · subst hEq
+      simp only [List.lookup, beq_self_eq_true, Option.some.injEq, List.mem_cons, Prod.mk.injEq,
+        true_and]
+      constructor
+      · intro hv; exact .inl hv.symm
+      · rintro (rfl | hIn)
+        · rfl
+        · exact absurd (List.mem_map_of_mem (f := Prod.fst) hIn) hNd.1
+    · have hB : (k == k') = false := beq_false_of_ne hEq
+      simp only [List.lookup, hB, List.mem_cons, Prod.mk.injEq]
+      rw [ih hNd.2]
+      constructor
+      · intro h; exact .inr h
+      · rintro (⟨h1, _⟩ | h2)
+        · exact absurd h1 hEq
+        · exact h2
+
+private theorem nodup_map_inj {α β : Type} {f : α → β} {xs : List α}
+    (hNd : xs.Nodup) (hInj : ∀ a ∈ xs, ∀ b ∈ xs, f a = f b → a = b) :
+    (xs.map f).Nodup := by
+  induction xs with
+  | nil => exact List.nodup_nil
+  | cons x rest ih =>
+    simp only [List.nodup_cons] at hNd
+    simp only [List.map_cons, List.nodup_cons, List.mem_map]
+    refine ⟨?_, ih hNd.2 (fun a ha b hb => hInj a (List.mem_cons_of_mem _ ha) b (List.mem_cons_of_mem _ hb))⟩
+    rintro ⟨y, hy, hEq⟩
+    have := hInj y (List.mem_cons_of_mem _ hy) x List.mem_cons_self hEq
+    subst this
+    exact hNd.1 hy
+
+private theorem nodup_keys_of_fst {α β : Type} {xs : List (α × β)} (hNd : (xs.map Prod.fst).Nodup) :
+    xs.Nodup := by
+  induction xs with
+  | nil => exact List.nodup_nil
+  | cons x rest ih =>
+    simp only [List.map_cons, List.nodup_cons] at hNd
+    refine List.nodup_cons.mpr ⟨fun hIn => hNd.1 (List.mem_map_of_mem (f := Prod.fst) hIn), ih hNd.2⟩
+
+private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
+    (hs : Sound st) :
+    rec ∈ st.toMultimap ↔
+      (∃ h bs, st.blobs.lookup h = some bs ∧
+        rec = mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now) ∨
+      (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
+        rec = mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now) ∨
+      (∃ repo t tv, st.tags.lookup (repo, t) = some tv ∧
+        rec = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagValue tv)) (encodeTagValue tv) st.now) ∨
+      (∃ repo subj ref rv, st.referrers.lookup (repo, subj, ref) = some rv ∧
+        rec = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerValue rv))
+          (encodeReferrerValue rv) st.now) := by
+  let blobRecs := st.blobs.map fun (h, bs) =>
+    mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now
+  let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
+    mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now
+  let tagRecs := st.tags.map fun ((repo, t), tv) =>
+    let payload := encodeTagValue tv
+    mkOciRecord (tagKey repo t) (ociTagContentId payload) payload st.now
+  let refRecs := st.referrers.map fun ((repo, subj, ref), rv) =>
+    let payload := encodeReferrerValue rv
+    mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId payload) payload st.now
+  let raw := blobRecs ++ manRecs ++ tagRecs ++ refRecs
+  have raw_mem_iff : ∀ r, r ∈ raw ↔
+      (∃ h bs, st.blobs.lookup h = some bs ∧
+        r = mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now) ∨
+      (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
+        r = mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now) ∨
+      (∃ repo t tv, st.tags.lookup (repo, t) = some tv ∧
+        r = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagValue tv)) (encodeTagValue tv) st.now) ∨
+      (∃ repo subj ref rv, st.referrers.lookup (repo, subj, ref) = some rv ∧
+        r = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerValue rv))
+          (encodeReferrerValue rv) st.now) := by
+    intro r
+    simp only [raw, blobRecs, manRecs, tagRecs, refRecs, List.mem_append, List.mem_map, Prod.exists]
+    constructor
+    · rintro (((⟨h, bs, hIn, rfl⟩ | ⟨repo, d, bs, mmeta, hIn, rfl⟩) | ⟨repo, t, tv, hIn, rfl⟩) |
+        ⟨repo, subj, ref, rv, hIn, rfl⟩)
+      · exact .inl ⟨h, bs, (lookup_mem_iff_nodup hs.blobsNodup h bs).mpr hIn, rfl⟩
+      · exact .inr (.inl ⟨repo, d, bs, mmeta,
+          (lookup_mem_iff_nodup hs.manifestsNodup (repo, d) (bs, mmeta)).mpr hIn, rfl⟩)
+      · exact .inr (.inr (.inl ⟨repo, t, tv, (lookup_mem_iff_nodup hs.tagsNodup (repo, t) tv).mpr hIn, rfl⟩))
+      · exact .inr (.inr (.inr ⟨repo, subj, ref, rv,
+          (lookup_mem_iff_nodup hs.referrersNodup (repo, subj, ref) rv).mpr hIn, rfl⟩))
+    · rintro (⟨h, bs, hLk, rfl⟩ | ⟨repo, d, bs, mmeta, hLk, rfl⟩ | ⟨repo, t, tv, hLk, rfl⟩ |
+        ⟨repo, subj, ref, rv, hLk, rfl⟩)
+      · exact .inl (.inl (.inl ⟨h, bs, (lookup_mem_iff_nodup hs.blobsNodup h bs).mp hLk, rfl⟩))
+      · exact .inl (.inl (.inr ⟨repo, d, bs, mmeta,
+          (lookup_mem_iff_nodup hs.manifestsNodup (repo, d) (bs, mmeta)).mp hLk, rfl⟩))
+      · exact .inl (.inr ⟨repo, t, tv, (lookup_mem_iff_nodup hs.tagsNodup (repo, t) tv).mp hLk, rfl⟩)
+      · exact .inr ⟨repo, subj, ref, rv,
+          (lookup_mem_iff_nodup hs.referrersNodup (repo, subj, ref) rv).mp hLk, rfl⟩
+  have hClaims : ∀ x ∈ raw, x.val.originClaims = [] := by
+    intro x hx
+    rcases (raw_mem_iff x).mp hx with ⟨_, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ |
+      ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ <;> rfl
+  have hDisjApp : ∀ {α : Type} {a b : List α}, a.Nodup → b.Nodup →
+      (∀ x ∈ a, x ∉ b) → (a ++ b).Nodup := fun ha hb hd =>
+    List.nodup_append.mpr ⟨ha, hb, fun x hx y hy hEq => hd x hx (hEq ▸ hy)⟩
+  have hBlobKeys : (blobRecs.map Multimap.Record.rkey).Nodup := by
+    rw [List.map_map]
+    refine nodup_map_inj (nodup_keys_of_fst hs.blobsNodup) fun a ha b hb hEq => ?_
+    have hK : blobKey a.1 = blobKey b.1 := congrArg Multimap.RecordKey.key hEq
+    have hA : a.1 = b.1 := List.append_cancel_left hK
+    have hLkA := (lookup_mem_iff_nodup hs.blobsNodup a.1 a.2).mpr ha
+    have hLkB := (lookup_mem_iff_nodup hs.blobsNodup b.1 b.2).mpr hb
+    rw [hA, hLkB] at hLkA
+    exact Prod.ext hA (Option.some.inj hLkA).symm
+  have hManKeys : (manRecs.map Multimap.Record.rkey).Nodup := by
+    rw [List.map_map]
+    refine nodup_map_inj (nodup_keys_of_fst hs.manifestsNodup) fun a ha b hb hEq => ?_
+    have hK : manifestKey a.1.1 a.1.2 = manifestKey b.1.1 b.1.2 := congrArg Multimap.RecordKey.key hEq
+    have hLkA := (lookup_mem_iff_nodup hs.manifestsNodup a.1 a.2).mpr ha
+    have hLkB := (lookup_mem_iff_nodup hs.manifestsNodup b.1 b.2).mpr hb
+    have hMA := hs.manifests a.1.1 a.1.2 a.2.1 a.2.2 hLkA
+    have hMB := hs.manifests b.1.1 b.1.2 b.2.1 b.2.2 hLkB
+    have hva : (OciKey.manifest a.1.1 a.1.2).Valid = true := by
+      simp [OciKey.Valid, hMA.1, hMA.2.1, parseDigest_digestOf]
+    have hvb : (OciKey.manifest b.1.1 b.1.2).Valid = true := by
+      simp [OciKey.Valid, hMB.1, hMB.2.1, parseDigest_digestOf]
+    have hPair := OciKey.manifest.inj (ociKey_injective hva hvb hK)
+    have hA : a.1 = b.1 := Prod.ext hPair.1 hPair.2
+    rw [hA, hLkB] at hLkA
+    exact Prod.ext hA (Option.some.inj hLkA).symm
+  have hTagKeys : (tagRecs.map Multimap.Record.rkey).Nodup := by
+    rw [List.map_map]
+    refine nodup_map_inj (nodup_keys_of_fst hs.tagsNodup) fun a ha b hb hEq => ?_
+    have hK : tagKey a.1.1 a.1.2 = tagKey b.1.1 b.1.2 := congrArg Multimap.RecordKey.key hEq
+    have hLkA := (lookup_mem_iff_nodup hs.tagsNodup a.1 a.2).mpr ha
+    have hLkB := (lookup_mem_iff_nodup hs.tagsNodup b.1 b.2).mpr hb
+    have hTA := hs.tags a.1.1 a.1.2 a.2 hLkA
+    have hTB := hs.tags b.1.1 b.1.2 b.2 hLkB
+    have hva : (OciKey.tag a.1.1 a.1.2).Valid = true := by simp [OciKey.Valid, hTA.1, hTA.2.1]
+    have hvb : (OciKey.tag b.1.1 b.1.2).Valid = true := by simp [OciKey.Valid, hTB.1, hTB.2.1]
+    have hPair := OciKey.tag.inj (ociKey_injective hva hvb hK)
+    have hA : a.1 = b.1 := Prod.ext hPair.1 hPair.2
+    rw [hA, hLkB] at hLkA
+    exact Prod.ext hA (Option.some.inj hLkA).symm
+  have hRefKeys : (refRecs.map Multimap.Record.rkey).Nodup := by
+    rw [List.map_map]
+    refine nodup_map_inj (nodup_keys_of_fst hs.referrersNodup) fun a ha b hb hEq => ?_
+    have hK : referrerKey a.1.1 a.1.2.1 a.1.2.2 = referrerKey b.1.1 b.1.2.1 b.1.2.2 :=
+      congrArg Multimap.RecordKey.key hEq
+    have hLkA := (lookup_mem_iff_nodup hs.referrersNodup a.1 a.2).mpr ha
+    have hLkB := (lookup_mem_iff_nodup hs.referrersNodup b.1 b.2).mpr hb
+    have hRA := hs.referrers a.1.1 a.1.2.1 a.1.2.2 a.2 hLkA
+    have hRB := hs.referrers b.1.1 b.1.2.1 b.1.2.2 b.2 hLkB
+    have hva : (OciKey.referrer a.1.1 a.1.2.1 a.1.2.2).Valid = true := by
+      simp [OciKey.Valid, hRA.1, hRA.2.1, hRA.2.2.1]
+    have hvb : (OciKey.referrer b.1.1 b.1.2.1 b.1.2.2).Valid = true := by
+      simp [OciKey.Valid, hRB.1, hRB.2.1, hRB.2.2.1]
+    obtain ⟨h1, h2, h3⟩ := OciKey.referrer.inj (ociKey_injective hva hvb hK)
+    have hA : a.1 = b.1 := Prod.ext h1 (Prod.ext h2 h3)
+    rw [hA, hLkB] at hLkA
+    exact Prod.ext hA (Option.some.inj hLkA).symm
+  have hHeadByte : ∀ {rk : Multimap.RecordKey},
+      (rk ∈ blobRecs.map Multimap.Record.rkey → rk.key.head? = some 0x62) ∧
+      (rk ∈ manRecs.map Multimap.Record.rkey → rk.key.head? = some 0x6D) ∧
+      (rk ∈ tagRecs.map Multimap.Record.rkey → rk.key.head? = some 0x74) ∧
+      (rk ∈ refRecs.map Multimap.Record.rkey → rk.key.head? = some 0x72) := by
+    intro rk
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro h; simp only [blobRecs, List.map_map, List.mem_map] at h
+      obtain ⟨_, _, rfl⟩ := h; rfl
+    · intro h; simp only [manRecs, List.map_map, List.mem_map] at h
+      obtain ⟨_, _, rfl⟩ := h; rfl
+    · intro h; simp only [tagRecs, List.map_map, List.mem_map] at h
+      obtain ⟨_, _, rfl⟩ := h; rfl
+    · intro h; simp only [refRecs, List.map_map, List.mem_map] at h
+      obtain ⟨_, _, rfl⟩ := h; rfl
+  have hUniq : (raw.map Multimap.Record.rkey).Nodup := by
+    simp only [raw, List.map_append]
+    refine hDisjApp (hDisjApp (hDisjApp hBlobKeys hManKeys ?_) hTagKeys ?_) hRefKeys ?_
+    · intro x hx hIn
+      have h1 := (hHeadByte (rk := x)).1 hx
+      have h2 := (hHeadByte (rk := x)).2.1 hIn
+      rw [h1] at h2; cases h2
+    · intro x hx hIn
+      have hT := (hHeadByte (rk := x)).2.2.1 hIn
+      rcases List.mem_append.mp hx with hB | hM
+      · have h1 := (hHeadByte (rk := x)).1 hB; rw [h1] at hT; cases hT
+      · have h1 := (hHeadByte (rk := x)).2.1 hM; rw [h1] at hT; cases hT
+    · intro x hx hIn
+      have hR := (hHeadByte (rk := x)).2.2.2 hIn
+      rcases List.mem_append.mp hx with hBM | hT
+      · rcases List.mem_append.mp hBM with hB | hM
+        · have h1 := (hHeadByte (rk := x)).1 hB; rw [h1] at hR; cases hR
+        · have h1 := (hHeadByte (rk := x)).2.1 hM; rw [h1] at hR; cases hR
+      · have h1 := (hHeadByte (rk := x)).2.2.1 hT; rw [h1] at hR; cases hR
+  change rec ∈ Multimap.normalize raw ↔ _
+  rw [mem_normalize_fresh hClaims hUniq rec]
+  exact raw_mem_iff rec
+
+/-- **Exactness of Native `Multimap.prefixScan` Tag Listing (`tags_list_exact`):**
+For any sound OCI catalog state and valid `repo`, `name ∈ tagsList st repo` iff
+`st` holds a live (non-tombstoned) tag `(repo, name) ↦ .live d` targeting a
+present manifest `d` in `repo`. -/
+theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
+    (hRepo : validRepo repo = true) :
+    name ∈ tagsList st repo ↔
+      ∃ digest, st.tags.lookup (repo, name) = some (.live digest) ∧
+        (st.manifests.lookup (repo, digest)).isSome = true := by
+  unfold tagsList
+  simp only [hRepo, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_filterMap]
+  constructor
+  · rintro ⟨rec, hScan, hRes⟩
+    have hInMm : rec ∈ st.toMultimap := (List.mem_filter.mp hScan).1
+    cases hDec : OciKey.decode rec.rkey.key with
+    | none => simp [hDec] at hRes
+    | some ok =>
+      cases ok with
+      | blob _ | manifest _ _ | referrer _ _ _ => simp [hDec] at hRes
+      | tag r t =>
+        simp only [hDec] at hRes
+        cases hTv : decodeTagValue rec.val.metadata with
+        | none => simp [hTv] at hRes
+        | some tv =>
+          cases tv with
+          | tombstone => simp [hTv] at hRes
+          | live d =>
+            simp only [hTv] at hRes
+            split at hRes
+            · rename_i hCond
+              simp only [Option.some.injEq] at hRes
+              subst hRes
+              simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+              obtain ⟨rfl, hMan⟩ := hCond
+              rcases (mem_toMultimap_iff st rec hs).mp hInMm with
+                ⟨h, bs, hLk, rfl⟩ | ⟨r', d', bs, mmeta, hLk, rfl⟩ |
+                ⟨r', t', tv', hLk, rfl⟩ | ⟨r', s', f', rv', hLk, rfl⟩
+              · have hv : (OciKey.blob h).Valid = true := by
+                  rw [OciKey.Valid, hs.blobs h bs hLk]; exact validHash_sha256Hex bs
+                have hDE : OciKey.decode (blobKey h) = some (.blob h) := ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec; cases hDec
+              · have hM := hs.manifests r' d' bs mmeta hLk
+                have hv : (OciKey.manifest r' d').Valid = true := by
+                  simp [OciKey.Valid, hM.1, hM.2.1, parseDigest_digestOf]
+                have hDE : OciKey.decode (manifestKey r' d') = some (.manifest r' d') := ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec; cases hDec
+              · have hT := hs.tags r' t' tv' hLk
+                have hv : (OciKey.tag r' t').Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
+                have hDE : OciKey.decode (tagKey r' t') = some (.tag r' t') := ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec
+                cases hDec
+                cases tv' with
+                | tombstone => simp [mkOciRecord, encodeTagValue, decodeTagValue] at hTv
+                | live d' =>
+                  simp only [mkOciRecord, encodeTagValue, decodeTagValue] at hTv
+                  split at hTv
+                  · cases hTv; exact ⟨d, hLk, hMan⟩
+                  · cases hTv
+              · have hR := hs.referrers r' s' f' rv' hLk
+                have hv : (OciKey.referrer r' s' f').Valid = true := by
+                  simp [OciKey.Valid, hR.1, hR.2.1, hR.2.2.1]
+                have hDE : OciKey.decode (referrerKey r' s' f') = some (.referrer r' s' f') :=
+                  ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec; cases hDec
+            · cases hRes
+  · rintro ⟨digest, hTag, hMan⟩
+    have hT := hs.tags repo name (.live digest) hTag
+    cases hMLk : st.manifests.lookup (repo, digest) with
+    | none => rw [hMLk] at hMan; simp at hMan
+    | some pair =>
+      have hMDig : digest = digestOf pair.1 := (hs.manifests repo digest pair.1 pair.2 hMLk).2.1
+      have hDigValid : (parseDigest digest).isSome = true := by
+        rw [hMDig, parseDigest_digestOf]; rfl
+      let r := mkOciRecord (tagKey repo name) (ociTagContentId (encodeTagValue (.live digest)))
+        (encodeTagValue (.live digest)) st.now
+      refine ⟨r, ?_, ?_⟩
+      · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr (.inr (.inr (.inl ⟨repo, name, .live digest, hTag, rfl⟩))), ?_⟩
+        simp only [r, mkOciRecord, tagKey, beq_self_eq_true, Bool.true_and]
+        exact (Store.bytesPrefix_iff _ _).mpr ⟨name, rfl⟩
+      · have hv : (OciKey.tag repo name).Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
+        have hDec : OciKey.decode (tagKey repo name) = some (.tag repo name) := ociKey_decode_encode hv
+        simp [r, mkOciRecord, hDec, decodeTagValue_live hDigValid, hMan]
+
+/-- **Exactness of Native `Multimap.prefixScan` Referrers API (`referrers_exact`):**
+For any sound OCI catalog state, valid `repo`, and valid `subject` digest,
+`ref ∈ referrersList st repo subject` iff `st` holds a live manifest in `repo`
+with digest `ref.digest`, size `ref.size`, `mediaType = ref.mediaType`, and
+`subject = some subject`. -/
+theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Bytes}
+    {ref : Referrer} (hRepo : validRepo repo = true) (hSubj : (parseDigest subject).isSome = true)
+    (hSizeLt : ref.size < Format.Keys.seqLimit) :
+    ref ∈ referrersList st repo subject ↔
+      ∃ bytes mmeta, st.manifests.lookup (repo, ref.digest) = some (bytes, mmeta) ∧
+        mmeta.subject = some subject ∧ bytes.length = ref.size ∧ mmeta.mediaType = ref.mediaType := by
+  unfold referrersList
+  simp only [hRepo, hSubj, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+    List.mem_filterMap]
+  constructor
+  · rintro ⟨rec, hScan, hRes⟩
+    have hInMm : rec ∈ st.toMultimap := (List.mem_filter.mp hScan).1
+    cases hDec : OciKey.decode rec.rkey.key with
+    | none => simp [hDec] at hRes
+    | some ok =>
+      cases ok with
+      | blob _ | manifest _ _ | tag _ _ => simp [hDec] at hRes
+      | referrer r s f =>
+        simp only [hDec] at hRes
+        cases hRv : decodeReferrerValue rec.val.metadata with
+        | none => simp [hRv] at hRes
+        | some rv =>
+          cases rv with
+          | tombstone => simp [hRv] at hRes
+          | live sz mt =>
+            simp only [hRv] at hRes
+            split at hRes
+            · rename_i hCond
+              simp only [Option.some.injEq] at hRes
+              subst hRes
+              simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+              obtain ⟨⟨rfl, rfl⟩, _⟩ := hCond
+              rcases (mem_toMultimap_iff st rec hs).mp hInMm with
+                ⟨h, bs, hLk, rfl⟩ | ⟨r', d', bs, mmeta, hLk, rfl⟩ |
+                ⟨r', t', tv', hLk, rfl⟩ | ⟨r', s', f', rv', hLk, rfl⟩
+              · have hv : (OciKey.blob h).Valid = true := by
+                  rw [OciKey.Valid, hs.blobs h bs hLk]; exact validHash_sha256Hex bs
+                have hDE : OciKey.decode (blobKey h) = some (.blob h) := ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec; cases hDec
+              · have hM := hs.manifests r' d' bs mmeta hLk
+                have hv : (OciKey.manifest r' d').Valid = true := by
+                  simp [OciKey.Valid, hM.1, hM.2.1, parseDigest_digestOf]
+                have hDE : OciKey.decode (manifestKey r' d') = some (.manifest r' d') := ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec; cases hDec
+              · have hT := hs.tags r' t' tv' hLk
+                have hv : (OciKey.tag r' t').Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
+                have hDE : OciKey.decode (tagKey r' t') = some (.tag r' t') := ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec; cases hDec
+              · have hR := hs.referrers r' s' f' rv' hLk
+                have hv : (OciKey.referrer r' s' f').Valid = true := by
+                  simp [OciKey.Valid, hR.1, hR.2.1, hR.2.2.1]
+                have hDE : OciKey.decode (referrerKey r' s' f') = some (.referrer r' s' f') :=
+                  ociKey_decode_encode hv
+                simp only [mkOciRecord] at hDec
+                rw [hDE] at hDec
+                cases hDec
+                cases rv' with
+                | tombstone =>
+                  simp only [mkOciRecord, decodeReferrerValue_tombstone] at hRv
+                  cases hRv
+                | live sz' mt' =>
+                  have hRSpec := hR.2.2.2 sz' mt' rfl
+                  simp only [mkOciRecord, decodeReferrerValue_live hRSpec.1] at hRv
+                  cases hRv
+                  exact hRSpec.2
+            · cases hRes
+  · rintro ⟨bytes, mmeta, hMan, hSubjEq, hLenEq, hMtEq⟩
+    have hM := hs.manifests repo ref.digest bytes mmeta hMan
+    have hRefLk : st.referrers.lookup (repo, subject, ref.digest) =
+        some (.live ref.size ref.mediaType) := by
+      have h := (hM.2.2.2.2 subject hSubjEq).2.2
+      rwa [hLenEq, hMtEq] at h
+    have hRefDigValid : (parseDigest ref.digest).isSome = true := by
+      rw [hM.2.1, parseDigest_digestOf]; rfl
+    let payload := encodeReferrerValue (.live ref.size ref.mediaType)
+    let r := mkOciRecord (referrerKey repo subject ref.digest) (ociReferrerContentId payload)
+      payload st.now
+    refine ⟨r, ?_, ?_⟩
+    · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr
+        (.inr (.inr (.inr ⟨repo, subject, ref.digest, .live ref.size ref.mediaType, hRefLk, rfl⟩))), ?_⟩
+      simp only [r, mkOciRecord, referrerKey, beq_self_eq_true, Bool.true_and]
+      exact (Store.bytesPrefix_iff _ _).mpr ⟨ref.digest, rfl⟩
+    · have hv : (OciKey.referrer repo subject ref.digest).Valid = true := by
+        simp [OciKey.Valid, hRepo, hSubj, hRefDigValid]
+      have hDec : OciKey.decode (referrerKey repo subject ref.digest) =
+          some (.referrer repo subject ref.digest) := ociKey_decode_encode hv
+      have hDecRv : decodeReferrerValue payload = some (.live ref.size ref.mediaType) :=
+        decodeReferrerValue_live hSizeLt
+      simp [r, mkOciRecord, hDec, hDecRv, hMan]
+
+/-! ## Unified Write Operations (WAL Micro-Batching & Atomic Referrer Indexing) -/
+
+/-- Whether any manifest in any repository references blob `hash`. -/
+def blobReferenced (st : CatalogState) (hash : Bytes) : Bool :=
+  st.manifests.any fun entry => entry.2.2.blobRefs.contains hash
+
+/-- Whether any image index in `repo` references `digest` as a child manifest. -/
+def manifestReferenced (st : CatalogState) (repo digest : Bytes) : Bool :=
+  st.manifests.any fun entry => entry.1.1 == repo && entry.2.2.manifestRefs.contains digest
 
 /-- Validates a manifest reference's syntax, returning `tagInvalid` for an
 invalid tag and `digestInvalid` for an invalid digest. -/
@@ -652,117 +1438,665 @@ def manifestRefRefusal : Reference → Option Error
   | .tag name => if validTag name then none else some .tagInvalid
   | .digest d => if (parseDigest d).isSome then none else some .digestInvalid
 
-/-- Validates a manifest reference's syntax (valid tag or valid digest). -/
-def validManifestRef (reference : Reference) : Bool :=
-  (manifestRefRefusal reference).isNone
+/-- Why a `putManifest` write is refused, if it is. -/
+def manifestRefusal (st : CatalogState) (repo : Bytes) (reference : Reference)
+    (bytes : Bytes) (refs manifestRefs : List Bytes) (subject : Option Bytes) : Option Error :=
+  if validRepo repo then
+    let named :=
+      match reference with
+      | .tag name => if validTag name then none else some Error.tagInvalid
+      | .digest digest => if digest = digestOf bytes then none else some Error.digestInvalid
+    match named with
+    | some err => some err
+    | none =>
+      if !(subject.all fun s => (parseDigest s).isSome && decide (s ≠ digestOf bytes)) then
+        some .digestInvalid
+      else if !(refs.all fun hash => validHash hash && (st.blobs.lookup hash).isSome) then
+        some .manifestBlobUnknown
+      else if !(manifestRefs.all fun child => (parseDigest child).isSome) then
+        some .digestInvalid
+      else if !(manifestRefs.all fun child =>
+          decide (child ≠ digestOf bytes) &&
+            match st.manifests.lookup (repo, child) with
+            | some (_, cmeta) => cmeta.manifestRefs.isEmpty
+            | none => false) then
+        some .manifestUnknown
+      else if !manifestRefs.isEmpty && manifestReferenced st repo (digestOf bytes) then
+        some .denied
+      else none
+  else some .nameInvalid
 
-/-- Serves one request: the answer, and the tree afterwards. The repository
-name, every tag reference, and every digest are validated first. -/
-def serve (contents : Contents) (call : Call) (tree : Node) : Response × Node :=
+/-- Stores a blob under `b/<hash>` and stages its `ns = "oci"` `WalEntry`. -/
+def putBlob (hash bytes : Bytes) (st : CatalogState) : Except Error CatalogState :=
+  if hash = sha256Hex bytes then
+    let entry := mkOciWalEntry (blobKey hash) (ociBlobContentId bytes)
+      (blobMetaLayout.encode bytes.length) st.now
+    .ok { st with
+      blobs := upsertAssoc hash bytes st.blobs
+      batch := st.batch.stageEntry entry
+      now := st.now + 1 }
+  else .error .digestInvalid
+
+/-- Stores a manifest or image index under `m/<repo>:<digest>`.
+* Re-pushing an already-present digest is immutable (updates only the tag when
+  addressed by tag).
+* Pushing a new manifest with `subject = some subj` stages BOTH
+  `m/<repo>:<digest>` and `r/<repo>:<subj>:<digest>` into the SAME
+  `Wal.MicroBatch` segment for atomic visibility! -/
+def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
+    (refs manifestRefs : List Bytes) (subject : Option Bytes)
+    (st : CatalogState) : Except Error CatalogState :=
+  match manifestRefusal st repo reference bytes refs manifestRefs subject with
+  | some err => .error err
+  | none =>
+    let d := digestOf bytes
+    let tagPayload := encodeTagValue (.live d)
+    match st.manifests.lookup (repo, d) with
+    | some _ =>
+      let (tags', batch') :=
+        match reference with
+        | .tag name =>
+          let tEntry := mkOciWalEntry (tagKey repo name) (ociTagContentId tagPayload) tagPayload st.now
+          (upsertAssoc (repo, name) (.live d) st.tags, st.batch.stageEntry tEntry)
+        | .digest _ => (st.tags, st.batch)
+      .ok { st with tags := tags', batch := batch', now := st.now + 1 }
+    | none =>
+      let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject⟩
+      let mEntry := mkOciWalEntry (manifestKey repo d) (ociManifestContentId bytes)
+        (manifestMetaLayout.encode mmeta) st.now
+      let batch1 := st.batch.stageEntry mEntry
+      let (refs', batch2) :=
+        match subject with
+        | some subj =>
+          let rv := ReferrerValue.live bytes.length mediaType
+          let rPayload := encodeReferrerValue rv
+          let rEntry := mkOciWalEntry (referrerKey repo subj d)
+            (ociReferrerContentId rPayload) rPayload st.now
+          (upsertAssoc (repo, subj, d) rv st.referrers, batch1.stageEntry rEntry)
+        | none => (st.referrers, batch1)
+      let (tags', batch3) :=
+        match reference with
+        | .tag name =>
+          let tEntry := mkOciWalEntry (tagKey repo name) (ociTagContentId tagPayload) tagPayload st.now
+          (upsertAssoc (repo, name) (.live d) st.tags, batch2.stageEntry tEntry)
+        | .digest _ => (st.tags, batch2)
+      .ok { st with
+        manifests := upsertAssoc (repo, d) (bytes, mmeta) st.manifests
+        referrers := refs'
+        tags := tags'
+        batch := batch3
+        now := st.now + 1 }
+
+/-- Deletes a manifest by digest. Refused with `.denied` while any image index
+in `repo` references it; otherwise removes the manifest, tombstones all tags of
+`repo` pointing at it (`[1]`), and tombstones its `r/` referrer entry if it had
+a `subject`. -/
+def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error CatalogState :=
+  if validRepo repo then
+    if (parseDigest digest).isSome then
+      match st.manifests.lookup (repo, digest) with
+      | none => .error .manifestUnknown
+      | some (_, mmeta) =>
+        if manifestReferenced st repo digest then .error .denied
+        else
+          let tombTag := encodeTagValue .tombstone
+          let tags' := st.tags.map fun entry =>
+            if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry
+          let tagTombs := st.tags.filterMap fun entry =>
+            if entry.1.1 == repo && entry.2 == .live digest then
+              some (mkOciWalEntry (tagKey repo entry.1.2) (ociTagContentId tombTag) tombTag st.now)
+            else none
+          let batch1 := tagTombs.foldl (fun b e => b.stageEntry e) st.batch
+          let (refs', batch2) :=
+            match mmeta.subject with
+            | some subj =>
+              let rPayload := encodeReferrerValue .tombstone
+              let rEntry := mkOciWalEntry (referrerKey repo subj digest)
+                (ociReferrerContentId rPayload) rPayload st.now
+              (upsertAssoc (repo, subj, digest) .tombstone st.referrers, batch1.stageEntry rEntry)
+            | none => (st.referrers, batch1)
+          .ok { st with
+            manifests := eraseAssoc (repo, digest) st.manifests
+            tags := tags'
+            referrers := refs'
+            batch := batch2
+            now := st.now + 1 }
+    else .error .digestInvalid
+  else .error .nameInvalid
+
+/-- Deletes a tag by emitting a `[1]` tombstone (`TagValue.tombstone`) under
+`t/<repo>:<name>` and staging it into `st.batch`, leaving `st.manifests`
+completely untouched. -/
+def deleteTag (repo name : Bytes) (st : CatalogState) : Except Error CatalogState :=
+  if validRepo repo then
+    if validTag name then
+      match getTag st repo name with
+      | some _ =>
+        let payload := encodeTagValue .tombstone
+        let entry := mkOciWalEntry (tagKey repo name) (ociTagContentId payload) payload st.now
+        .ok { st with
+          tags := upsertAssoc (repo, name) .tombstone st.tags
+          batch := st.batch.stageEntry entry
+          now := st.now + 1 }
+      | none => .error .manifestUnknown
+    else .error .tagInvalid
+  else .error .nameInvalid
+
+/-- Deletes a blob. Refused with `.denied` while any manifest in any repository
+references it. -/
+def deleteBlob (hash : Bytes) (st : CatalogState) : Except Error CatalogState :=
+  match st.blobs.lookup hash with
+  | none => .error .blobUnknown
+  | some _ =>
+    if blobReferenced st hash then .error .denied
+    else .ok { st with blobs := eraseAssoc hash st.blobs, now := st.now + 1 }
+
+/-! ## Core Operational Theorems -/
+
+/-- **Self-Subject Rejection (`self_subject_rejected`):**
+`putManifest` ALWAYS refuses any manifest whose `subject` points to its own
+digest (`some (digestOf bytes)`), preventing trivial self-referential cycles. -/
+theorem self_subject_rejected (repo : Bytes) (reference : Reference)
+    (bytes mediaType : Bytes) (refs manifestRefs : List Bytes) (st : CatalogState) :
+    ∃ err, putManifest repo reference bytes mediaType refs manifestRefs
+      (some (digestOf bytes)) st = .error err := by
+  have hRef : ∃ err, manifestRefusal st repo reference bytes refs manifestRefs
+      (some (digestOf bytes)) = some err := by
+    unfold manifestRefusal
+    by_cases hRepo : validRepo repo = true
+    · simp only [hRepo, ↓reduceIte]
+      split
+      · next err _ => exact ⟨err, rfl⟩
+      · exact ⟨.digestInvalid, by simp [Option.all]⟩
+    · exact ⟨.nameInvalid, by simp [hRepo]⟩
+  obtain ⟨err, hErr⟩ := hRef
+  exact ⟨err, by simp [putManifest, hErr]⟩
+
+/-- **Tag Delete Preserves Manifest (`deleteTag_preserves_manifest`):**
+Deleting a tag emits a `[1]` tombstone and leaves `st.manifests` (and therefore
+every `getManifest ... (.digest d)` lookup) completely unchanged. -/
+theorem deleteTag_preserves_manifest {repo name : Bytes} {st st' : CatalogState}
+    (hDel : deleteTag repo name st = .ok st') :
+    st'.manifests = st.manifests ∧
+      ∀ r d, getManifest st' r (.digest d) = getManifest st r (.digest d) := by
+  unfold deleteTag at hDel
+  split at hDel
+  · split at hDel
+    · cases hG : getTag st repo name with
+      | none => rw [hG] at hDel; cases hDel
+      | some d =>
+        rw [hG] at hDel; cases hDel
+        exact ⟨rfl, fun _ _ => rfl⟩
+    · cases hDel
+  · cases hDel
+
+/-- **Atomic Same-Segment Referrer Visibility (`putManifest_subject_same_segment`):**
+When `putManifest` accepts a new manifest with `subject = some subj`, BOTH
+`m/<repo>:<digest>` and `r/<repo>:<subj>:<digest>` are staged into the same
+`st'.batch.entries` WAL segment. -/
+theorem putManifest_subject_same_segment {repo : Bytes} {reference : Reference}
+    {bytes mediaType subj : Bytes} {refs manifestRefs : List Bytes} {st st' : CatalogState}
+    (hFresh : st.manifests.lookup (repo, digestOf bytes) = none)
+    (hPut : putManifest repo reference bytes mediaType refs manifestRefs (some subj) st = .ok st') :
+    (∃ e ∈ st'.batch.entries, e.ns = ociNamespace ∧ e.key = manifestKey repo (digestOf bytes)) ∧
+    (∃ e ∈ st'.batch.entries, e.ns = ociNamespace ∧ e.key = referrerKey repo subj (digestOf bytes)) := by
+  unfold putManifest at hPut
+  split at hPut
+  · cases hPut
+  · simp only [hFresh] at hPut
+    cases reference with
+    | digest _ =>
+      cases hPut
+      simp only [Wal.MicroBatch.stageEntry]
+      refine ⟨⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩,
+        ⟨_, List.mem_append_right _ List.mem_cons_self, rfl, rfl⟩⟩
+    | tag name =>
+      cases hPut
+      simp only [Wal.MicroBatch.stageEntry]
+      refine ⟨⟨_, List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)), rfl, rfl⟩,
+        ⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩⟩
+
+/-- `putBlob` preserves `Sound`. -/
+theorem putBlob_preserves_sound {hash bytes : Bytes} {st st' : CatalogState}
+    (hs : Sound st) (hPut : putBlob hash bytes st = .ok st') : Sound st' := by
+  unfold putBlob at hPut
+  split at hPut
+  · rename_i hEq
+    cases hPut
+    refine {
+      blobsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.blobsNodup
+      manifestsNodup := hs.manifestsNodup
+      tagsNodup := hs.tagsNodup
+      referrersNodup := hs.referrersNodup
+      blobs := fun h bs hLk => by
+        dsimp only at hLk
+        rw [lookup_upsertAssoc] at hLk
+        split at hLk
+        · rename_i hH; cases hLk; exact hH.trans hEq
+        · exact hs.blobs h bs hLk
+      manifests := fun repo d bs mmeta hLk => by
+        have hM := hs.manifests repo d bs mmeta hLk
+        refine ⟨hM.1, hM.2.1, fun h hRef => ?_, hM.2.2.2.1, hM.2.2.2.2⟩
+        dsimp only
+        rw [lookup_upsertAssoc]
+        split
+        · rfl
+        · exact hM.2.2.1 h hRef
+      tags := hs.tags
+      referrers := hs.referrers
+    }
+  · cases hPut
+
+/-- `deleteTag` preserves `Sound`. -/
+theorem deleteTag_preserves_sound {repo name : Bytes} {st st' : CatalogState}
+    (hs : Sound st) (hDel : deleteTag repo name st = .ok st') : Sound st' := by
+  unfold deleteTag at hDel
+  split at hDel
+  · rename_i hRepo
+    split at hDel
+    · rename_i hTag
+      cases hG : getTag st repo name with
+      | none => rw [hG] at hDel; cases hDel
+      | some d =>
+        rw [hG] at hDel; cases hDel
+        refine {
+          blobsNodup := hs.blobsNodup
+          manifestsNodup := hs.manifestsNodup
+          tagsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.tagsNodup
+          referrersNodup := hs.referrersNodup
+          blobs := hs.blobs
+          manifests := hs.manifests
+          tags := fun r t tv hLk => by
+            dsimp only at hLk
+            rw [lookup_upsertAssoc] at hLk
+            split at hLk
+            · rename_i hEq
+              cases hEq; cases hLk
+              exact ⟨hRepo, hTag, fun _ h => by cases h⟩
+            · exact hs.tags r t tv hLk
+          referrers := hs.referrers
+        }
+    · cases hDel
+  · cases hDel
+
+/-! ## Request Serving (`serve` and `serveParsed`) -/
+
+/-- Applies a write and answers `done` when accepted. -/
+def writeResult (res : Except Error CatalogState) (done : Response) (st : CatalogState) :
+    Response × CatalogState :=
+  match res with
+  | .ok st' => (done, st')
+  | .error err => (.refused err, st)
+
+/-- Serves one OCI Distribution Spec v1.1 call against a `CatalogState`. -/
+def serve (call : Call) (st : CatalogState) : Response × CatalogState :=
   if validRepo call.repo then
-    let repo := repoKey call.repo
-    let registry := project contents tree
-    let blobOf := fun (digest : Bytes) (answer : Bytes → Bytes → Response × Node) =>
+    let repo := call.repo
+    let blobOf := fun (digest : Bytes) (answer : Bytes → Bytes → Response × CatalogState) =>
       match parseDigest digest with
       | some hash =>
-        match getBlob registry hash with
+        match getBlob st hash with
         | some bytes => answer hash bytes
-        | none => (.refused .blobUnknown, tree)
-      | none => (.refused .digestInvalid, tree)
+        | none => (.refused .blobUnknown, st)
+      | none => (.refused .digestInvalid, st)
     match call.request with
-    | .headBlob digest => blobOf digest fun _ bytes => (.found bytes.length, tree)
-    | .getBlob digest => blobOf digest fun _ bytes => (.blob bytes, tree)
+    | .headBlob digest => blobOf digest fun _ bytes => (.found bytes.length, st)
+    | .getBlob digest => blobOf digest fun _ bytes => (.blob bytes, st)
     | .mountBlob source digest =>
       if validRepo source then
         match parseDigest digest with
         | some hash =>
-          match getBlob registry hash with
-          | some _ => (.mounted, tree)
-          | none => (.uploadFallback, tree)
-        | none => (.refused .digestInvalid, tree)
-      else (.refused .nameInvalid, tree)
+          match getBlob st hash with
+          | some _ => (.mounted, st)
+          | none => (.uploadFallback, st)
+        | none => (.refused .digestInvalid, st)
+      else (.refused .nameInvalid, st)
     | .putBlob digest bytes =>
       match parseDigest digest with
-      | some hash => write contents (.putBlob hash bytes) (.created digest) tree
-      | none => (.refused .digestInvalid, tree)
+      | some hash => writeResult (putBlob hash bytes st) (.created digest) st
+      | none => (.refused .digestInvalid, st)
     | .headManifest reference =>
       match manifestRefRefusal reference with
-      | some err => (.refused err, tree)
+      | some err => (.refused err, st)
       | none =>
-        match getManifest registry repo reference with
-        | some (digest, bytes, mediaType) => (.manifestHead digest bytes.length mediaType, tree)
-        | none => (.refused .manifestUnknown, tree)
+        match getManifest st repo reference with
+        | some (digest, bytes, mediaType) => (.manifestHead digest bytes.length mediaType, st)
+        | none => (.refused .manifestUnknown, st)
     | .getManifest reference =>
       match manifestRefRefusal reference with
-      | some err => (.refused err, tree)
+      | some err => (.refused err, st)
       | none =>
-        match getManifest registry repo reference with
-        | some (digest, bytes, mediaType) => (.manifest digest bytes mediaType, tree)
-        | none => (.refused .manifestUnknown, tree)
+        match getManifest st repo reference with
+        | some (digest, bytes, mediaType) => (.manifest digest bytes mediaType, st)
+        | none => (.refused .manifestUnknown, st)
     | .putManifest reference bytes mediaType refs manifestRefs subject =>
       match refs.mapM parseDigest with
       | some hashes =>
-        write contents (.putManifest repo reference bytes mediaType hashes manifestRefs subject)
-          (.created (digestOf bytes)) tree
-      | none => (.refused .digestInvalid, tree)
-    | .listTags => (.tags (tags tree repo), tree)
+        writeResult (putManifest repo reference bytes mediaType hashes manifestRefs subject st)
+          (.created (digestOf bytes)) st
+      | none => (.refused .digestInvalid, st)
+    | .listTags => (.tags (tagsList st repo), st)
     | .referrers subject =>
       match parseDigest subject with
-      | some _ => (.referrers (referrers contents tree repo subject), tree)
-      | none => (.refused .digestInvalid, tree)
+      | some _ => (.referrers (referrersList st repo subject), st)
+      | none => (.refused .digestInvalid, st)
     | .deleteManifest digest =>
       match parseDigest digest with
-      | some _ => write contents (.deleteManifest repo digest) .deleted tree
-      | none => (.refused .digestInvalid, tree)
-    | .deleteTag name => write contents (.deleteTag repo name) .deleted tree
+      | some _ => writeResult (deleteManifest repo digest st) .deleted st
+      | none => (.refused .digestInvalid, st)
+    | .deleteTag name => writeResult (deleteTag repo name st) .deleted st
     | .deleteBlob digest =>
       match parseDigest digest with
-      | some hash => write contents (.deleteBlob hash) .deleted tree
-      | none => (.refused .digestInvalid, tree)
-  else (.refused .nameInvalid, tree)
+      | some hash => writeResult (deleteBlob hash st) .deleted st
+      | none => (.refused .digestInvalid, st)
+  else (.refused .nameInvalid, st)
 
-/-- Serves one request while deriving `putManifest`'s `refs`, `manifestRefs`,
-and `subject` deterministically from `bytes` via `parse` instead of trusting
-caller-supplied lists. Manifest reference syntax (`manifestRefRefusal`) is
-validated before parsing `bytes` so invalid tags return `tagInvalid` rather
-than `digestInvalid`; unparseable manifest bytes are refused with
-`digestInvalid` without modifying the tree. -/
-def serveParsed (parse : Bytes → Option ParsedManifest) (contents : Contents)
-    (call : Call) (tree : Node) : Response × Node :=
+/-- Serves one call while extracting `putManifest`'s `(refs, manifestRefs, subject)`
+deterministically from `bytes` via `parse` instead of trusting caller-supplied lists. -/
+def serveParsed (parse : Bytes → Option ParsedManifest) (call : Call) (st : CatalogState) :
+    Response × CatalogState :=
   if validRepo call.repo then
     match call.request with
     | .putManifest reference bytes mediaType _ _ _ =>
       match manifestRefRefusal reference with
-      | some err => (.refused err, tree)
+      | some err => (.refused err, st)
       | none =>
-        match putManifestParsed parse (repoKey call.repo) reference bytes mediaType with
-        | some op => write contents op (.created (digestOf bytes)) tree
-        | none => (.refused .digestInvalid, tree)
-    | _ => serve contents call tree
-  else (.refused .nameInvalid, tree)
+        match parse bytes with
+        | some p =>
+          writeResult (putManifest call.repo reference bytes mediaType p.refs p.manifestRefs p.subject st)
+            (.created (digestOf bytes)) st
+        | none => (.refused .digestInvalid, st)
+    | _ => serve call st
+  else (.refused .nameInvalid, st)
 
-/-- `HEAD` of a manifest with an invalid tag syntax fails with `tagInvalid`
-(rather than `manifestUnknown`) and leaves the tree unchanged. -/
-theorem headManifest_invalid_tag (contents : Contents) {repo name : Bytes} (tree : Node)
+/-- `HEAD` of a manifest with invalid tag syntax fails with `tagInvalid` and
+leaves `st` unchanged. -/
+theorem headManifest_invalid_tag {repo name : Bytes} (st : CatalogState)
     (hRepo : validRepo repo = true) (hTag : validTag name = false) :
-    serve contents ⟨repo, .headManifest (.tag name)⟩ tree = (.refused .tagInvalid, tree) := by
+    serve ⟨repo, .headManifest (.tag name)⟩ st = (.refused .tagInvalid, st) := by
   simp [serve, hRepo, manifestRefRefusal, hTag]
 
-/-- `GET` of a manifest with an invalid tag syntax fails with `tagInvalid`
-(rather than `manifestUnknown`) and leaves the tree unchanged. -/
-theorem getManifest_invalid_tag (contents : Contents) {repo name : Bytes} (tree : Node)
+/-- `GET` of a manifest with invalid tag syntax fails with `tagInvalid` and
+leaves `st` unchanged. -/
+theorem getManifest_invalid_tag {repo name : Bytes} (st : CatalogState)
     (hRepo : validRepo repo = true) (hTag : validTag name = false) :
-    serve contents ⟨repo, .getManifest (.tag name)⟩ tree = (.refused .tagInvalid, tree) := by
+    serve ⟨repo, .getManifest (.tag name)⟩ st = (.refused .tagInvalid, st) := by
   simp [serve, hRepo, manifestRefRefusal, hTag]
 
-/-- `serveParsed` ignores caller-supplied `(refs, manifestRefs, subject)` on
-`putManifest`: two requests with identical `(repo, reference, bytes, mediaType)`
-always yield the exact same response and resulting tree. -/
+/-- `serveParsed` ignores caller-supplied `(refs, manifestRefs, subject)` on `putManifest`. -/
 theorem serveParsed_ignores_caller_refs (parse : Bytes → Option ParsedManifest)
-    (contents : Contents) (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
-    (r1 r2 m1 m2 : List Bytes) (s1 s2 : Option Bytes) (tree : Node) :
-    serveParsed parse contents ⟨repo, .putManifest reference bytes mediaType r1 m1 s1⟩ tree =
-      serveParsed parse contents ⟨repo, .putManifest reference bytes mediaType r2 m2 s2⟩ tree := by
+    (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
+    (r1 r2 m1 m2 : List Bytes) (s1 s2 : Option Bytes) (st : CatalogState) :
+    serveParsed parse ⟨repo, .putManifest reference bytes mediaType r1 m1 s1⟩ st =
+      serveParsed parse ⟨repo, .putManifest reference bytes mediaType r2 m2 s2⟩ st := by
   simp [serveParsed]
+
+/-! ## Compaction-Driven OCI Retention Policy (`ociRetentionPolicy`) -/
+
+/-- Decoded OCI record extracted from a `Provenance.Variant` in `ns = "oci"`. -/
+inductive OciVariantKind where
+  /-- Blob `b/<hash>` with decoded byte size. -/
+  | blob (hash : Bytes) (size : Nat)
+  /-- Manifest or index `m/<repo>:<digest>` with decoded `ManifestMeta`. -/
+  | manifest (repo digest : Bytes) (mmeta : ManifestMeta)
+  /-- Tag `t/<repo>:<name>` with decoded `TagValue`. -/
+  | tag (repo name : Bytes) (tv : TagValue)
+  /-- Referrer index `r/<repo>:<subject>:<referrer>` with decoded `ReferrerValue`. -/
+  | referrer (repo subject refDigest : Bytes) (rv : ReferrerValue)
+  deriving DecidableEq, Repr
+
+/-- Decodes an `ns = "oci"` `Provenance.Variant` into its structured
+`OciVariantKind`, failing closed (`none`) if EITHER the key or metadata is
+corrupt or unparseable. -/
+def parseOciVariant (v : Variant) : Option OciVariantKind :=
+  match OciKey.decode v.key with
+  | some (.blob hash) => (blobMetaLayout.decode v.metadata).map (.blob hash)
+  | some (.manifest repo digest) => (manifestMetaLayout.decode v.metadata).map (.manifest repo digest)
+  | some (.tag repo name) => (decodeTagValue v.metadata).map (.tag repo name)
+  | some (.referrer repo subj ref) => (decodeReferrerValue v.metadata).map (.referrer repo subj ref)
+  | none => none
+
+/-- Dependency protection predicate for OCI compaction retention over `ns = "oci"`:
+* **Fail-closed on corrupt metadata:** if ANY surviving `ns = "oci"` variant in
+  `live` fails `parseOciVariant` (corrupt key or unparseable metadata), EVERY
+  `ns = "oci"` variant is protected (`true`).
+* **Live tags → manifests:** a live (non-tombstoned) tag `t/<repo>:<name>`
+  targeting `digest` protects `m/<repo>:<digest>`.
+* **Live indexes → child manifests:** a live manifest/index `m/<repo>:<idx>`
+  with `child ∈ mmeta.manifestRefs` protects `m/<repo>:<child>`.
+* **Live subjects → referrers:** a live manifest `m/<repo>:<subj>` protects
+  every referrer manifest `m/<repo>:<ref>` with `mmeta.subject = some subj` AND
+  every referrer index entry `r/<repo>:<subj>:<ref>`.
+* **Live manifests → blobs:** a live manifest `m/<repo>:<d>` with
+  `hash ∈ mmeta.blobRefs` protects `b/<hash>`. -/
+def ociProtectedByLive (live : List Variant) (v : Variant) : Bool :=
+  if v.ns != ociNamespace then false
+  else
+    let anyCorrupt := live.any fun u =>
+      u.ns == ociNamespace && (parseOciVariant u).isNone
+    if anyCorrupt then true
+    else
+      match parseOciVariant v with
+      | none => true
+      | some (.tag _ _ _) => false
+      | some (.manifest repo digest mmeta) =>
+        live.any fun u =>
+          u.ns == ociNamespace &&
+            match parseOciVariant u with
+            | some (.tag r _ (.live target)) => r == repo && target == digest
+            | some (.manifest r d pMeta) =>
+              r == repo &&
+                (pMeta.manifestRefs.contains digest || (mmeta.subject == some d))
+            | _ => false
+      | some (.referrer repo subj ref _) =>
+        live.any fun u =>
+          u.ns == ociNamespace &&
+            match parseOciVariant u with
+            | some (.manifest r d mMeta) =>
+              r == repo && (d == subj || (d == ref && mMeta.subject == some subj))
+            | _ => false
+      | some (.blob hash _) =>
+        live.any fun u =>
+          u.ns == ociNamespace &&
+            match parseOciVariant u with
+            | some (.manifest _ _ mMeta) => mMeta.blobRefs.contains hash
+            | _ => false
+
+/-- Unified compaction-driven retention policy for OCI under `ns = "oci"`. -/
+def ociRetentionPolicy (ociRet : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) : Multimap.Retention.RetentionPolicy where
+  byNs := fun ns => if ns == ociNamespace then ociRet else {}
+  sizeOf := sizeOf
+  protectedByLive := ociProtectedByLive
+  nsRank := fun ns => if ns == ociNamespace then 0 else 1
+
+/-- `ociRetentionPolicy`'s protection predicate is monotone in the live set. -/
+theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) :
+    Multimap.Retention.ProtectedMonotone (ociRetentionPolicy ociRet sizeOf) := by
+  intro l1 l2 hSub v hProt
+  unfold ociRetentionPolicy ociProtectedByLive at hProt ⊢
+  dsimp only at hProt ⊢
+  split at hProt
+  · cases hProt
+  · rename_i hNs
+    simp only [hNs]
+    by_cases hC2 : (l2.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = true
+    · simp [hC2]
+    · have hC1 : (l1.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = false := by
+        cases h : l1.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone with
+        | false => rfl
+        | true =>
+          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp h
+          exact absurd (List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩) hC2
+      simp only [hC1, Bool.false_eq_true, ↓reduceIte] at hProt
+      simp only [hC2]
+      cases hPv : parseOciVariant v with
+      | none => rfl
+      | some kind =>
+        rw [hPv] at hProt
+        cases kind with
+        | tag _ _ _ => cases hProt
+        | manifest _ _ _ =>
+          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
+          exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
+        | referrer _ _ _ _ =>
+          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
+          exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
+        | blob _ _ =>
+          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
+          exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
+
+private theorem ociProtected_of_closure {live : List Variant} {parent child : Variant}
+    (hParentIn : parent ∈ live) (hParentNs : parent.ns = ociNamespace)
+    (hChildNs : child.ns = ociNamespace)
+    (hEdge :
+      (∃ repo name digest mmeta,
+        parseOciVariant parent = some (.tag repo name (.live digest)) ∧
+        parseOciVariant child = some (.manifest repo digest mmeta)) ∨
+      (∃ repo idxDigest idxMeta childDigest childMeta,
+        parseOciVariant parent = some (.manifest repo idxDigest idxMeta) ∧
+        childDigest ∈ idxMeta.manifestRefs ∧
+        parseOciVariant child = some (.manifest repo childDigest childMeta)) ∨
+      (∃ repo manDigest manMeta hash sz,
+        parseOciVariant parent = some (.manifest repo manDigest manMeta) ∧
+        hash ∈ manMeta.blobRefs ∧
+        parseOciVariant child = some (.blob hash sz))) :
+    ociProtectedByLive live child = true := by
+  unfold ociProtectedByLive
+  simp only [hChildNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  split
+  · rfl
+  · rcases hEdge with ⟨repo, name, digest, mmeta, hP, hC⟩ |
+      ⟨repo, idxD, idxM, cD, cM, hP, hIn, hC⟩ |
+      ⟨repo, mD, mM, h, sz, hP, hIn, hC⟩
+    · rw [hC]
+      refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
+      simp [hParentNs, hP]
+    · rw [hC]
+      refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
+      simp [hParentNs, hP, hIn]
+    · rw [hC]
+      refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
+      simp [hParentNs, hP, hIn]
+
+/-- **OCI Compaction Retention Preserves Full Closure (`ociRetention_preserves_closures`):**
+For ANY non-recalled OCI variant `child ∈ variants`, if a surviving `parent` in
+`planCompactionRetentionFixpoint (ociRetentionPolicy ...)` (or single-pass
+`planCompactionRetention`) references `child` via:
+1. live tag → target manifest, OR
+2. live image index → child manifest (`childDigest ∈ idxMeta.manifestRefs`), OR
+3. live manifest → referenced blob (`hash ∈ manMeta.blobRefs`),
+then `child` MUST survive! -/
+theorem ociRetention_preserves_closures (ociRet : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) (recalls : RecallSet)
+    (touches : List Multimap.Retention.AccessTouch) (now : Nat) (variants : List Variant)
+    {parent child : Variant}
+    (hChildMem : child ∈ variants) (hNotRec : isRecalled recalls child = false)
+    (hParentNs : parent.ns = ociNamespace) (hChildNs : child.ns = ociNamespace)
+    (hEdge :
+      (∃ repo name digest mmeta,
+        parseOciVariant parent = some (.tag repo name (.live digest)) ∧
+        parseOciVariant child = some (.manifest repo digest mmeta)) ∨
+      (∃ repo idxDigest idxMeta childDigest childMeta,
+        parseOciVariant parent = some (.manifest repo idxDigest idxMeta) ∧
+        childDigest ∈ idxMeta.manifestRefs ∧
+        parseOciVariant child = some (.manifest repo childDigest childMeta)) ∨
+      (∃ repo manDigest manMeta hash sz,
+        parseOciVariant parent = some (.manifest repo manDigest manMeta) ∧
+        hash ∈ manMeta.blobRefs ∧
+        parseOciVariant child = some (.blob hash sz))) :
+    (parent ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants →
+      child ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants) ∧
+    (parent ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants →
+      child ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants) := by
+  refine ⟨fun hP => ?_, fun hP => ?_⟩
+  · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf) hChildMem hNotRec
+      (ociProtected_of_closure hP hParentNs hChildNs hEdge)
+  · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf) hChildMem hNotRec
+      (ociProtected_of_closure hP hParentNs hChildNs hEdge)
+
+/-- **OCI Compaction Retention Preserves `subject` Referrers (`ociRetention_preserves_subject_referrers`):**
+Whenever a subject manifest `subjVar` survives compaction retention, EVERY
+non-recalled referrer manifest `refVar` (whose `mmeta.subject = some subjDigest`)
+AND every non-recalled `r/<repo>:<subjDigest>:<refDigest>` index record in
+`variants` MUST survive (for both single-pass and fixed-point compaction)! -/
+theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) (recalls : RecallSet)
+    (touches : List Multimap.Retention.AccessTouch) (now : Nat) (variants : List Variant)
+    {subjVar refVar : Variant} {repo subjDigest : Bytes} {subjMeta : ManifestMeta}
+    (hRefMem : refVar ∈ variants) (hNotRec : isRecalled recalls refVar = false)
+    (hSubjNs : subjVar.ns = ociNamespace) (hRefNs : refVar.ns = ociNamespace)
+    (hSubjParse : parseOciVariant subjVar = some (.manifest repo subjDigest subjMeta))
+    (hRefKind :
+      (∃ refDigest refMeta,
+        parseOciVariant refVar = some (.manifest repo refDigest refMeta) ∧
+        refMeta.subject = some subjDigest) ∨
+      (∃ refDigest rv,
+        parseOciVariant refVar = some (.referrer repo subjDigest refDigest rv))) :
+    (subjVar ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants →
+      refVar ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants) ∧
+    (subjVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants →
+      refVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants) := by
+  have mkProt : ∀ {live : List Variant}, subjVar ∈ live → ociProtectedByLive live refVar = true := by
+    intro live hSubjIn
+    unfold ociProtectedByLive
+    simp only [hRefNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rfl
+    · rcases hRefKind with ⟨refD, refM, hP, hS⟩ | ⟨refD, rv, hP⟩
+      · rw [hP]
+        refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
+        simp [hSubjNs, hSubjParse, hS]
+      · rw [hP]
+        refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
+        simp [hSubjNs, hSubjParse]
+  refine ⟨fun hS => ?_, fun hS => ?_⟩
+  · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf) hRefMem hNotRec (mkProt hS)
+  · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf) hRefMem hNotRec (mkProt hS)
+
+/-- **OCI Compaction Retention Fails Closed on Corrupt Metadata (`ociRetention_corrupt_fail_closed`):**
+If ANY surviving `ns = "oci"` variant fails `parseOciVariant` (corrupt key or
+unparseable CBOR/tag metadata), then EVERY non-recalled `ns = "oci"` variant in
+`variants` survives (zero risk of deleting live closures due to corrupt metadata)! -/
+theorem ociRetention_corrupt_fail_closed (ociRet : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) (recalls : RecallSet)
+    (touches : List Multimap.Retention.AccessTouch) (now : Nat) (variants : List Variant)
+    {corrupt v : Variant}
+    (hvMem : v ∈ variants) (hvNotRec : isRecalled recalls v = false)
+    (hCorruptNs : corrupt.ns = ociNamespace) (hvNs : v.ns = ociNamespace)
+    (hCorrupt : parseOciVariant corrupt = none) :
+    (corrupt ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants →
+      v ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants) ∧
+    (corrupt ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants →
+      v ∈ (Multimap.Retention.planCompactionRetentionFixpoint (ociRetentionPolicy ociRet sizeOf)
+        recalls touches now variants).survivingVariants) := by
+  have mkProt : ∀ {live : List Variant}, corrupt ∈ live → ociProtectedByLive live v = true := by
+    intro live hIn
+    unfold ociProtectedByLive
+    simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    have hAny : (live.any fun u => u.ns == ociNamespace && (parseOciVariant u).isNone) = true :=
+      List.any_eq_true.mpr ⟨corrupt, hIn, by simp [hCorruptNs, hCorrupt]⟩
+    simp [hAny]
+  refine ⟨fun hC => ?_, fun hC => ?_⟩
+  · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf) hvMem hvNotRec (mkProt hC)
+  · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf) hvMem hvNotRec (mkProt hC)
 
 end Terrane.Cache.Oci

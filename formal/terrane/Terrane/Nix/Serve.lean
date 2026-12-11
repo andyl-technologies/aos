@@ -259,18 +259,23 @@ def Response.status : Response → Nat
   | .refused .absent => 404
   | .refused .referenced => 409
   | .refused (.missingReference _) => 409
+  | .refused .recalled => 410
   | .refused .stagingFull => 429
   | .refused _ => 400
   | .unsupported => 405
 
 /-! ## Unified WAL/L1 Catalog State & Staging -/
 
-/-- Canonical unsigned-payload digest identifying one Nix catalog binding
-`(storePath, narinfo, refs)` for per-path recall targeting without affecting
-other store paths that share the same NAR archive. -/
-def bindingPayloadDigest (sp : StorePath) (narinfo : Bytes)
-    (refs : List (StorePath × Digest)) : Digest :=
-  ⟨Blake3.hash256 (nixBindingMetadataPreimage sp narinfo refs)⟩
+/-- Domain separation tag carried in `WalEntry.metadata` for HTTP `DELETE`
+tombstones in `ns = "nix"`. Unlike permanent `Provenance.RecallEntry`
+quarantines, a tombstone supersedes an earlier live binding while allowing a
+later re-upload of the same store path to succeed cleanly. -/
+def nixTombstoneDomain : Bytes := ascii "terrane-nix-tombstone-v1"
+
+/-- Canonical unsigned-payload digest identifying one Nix catalog `WalEntry`,
+matching `Wal.computeUnsignedPayloadHash` / `Provenance.isRecalled` 1-for-1. -/
+def bindingPayloadDigest (domain : Domains.Domain) (entry : Wal.WalEntry) : Digest :=
+  Wal.computeUnsignedPayloadHash domain entry
 
 /-- One Nix store path binding tracked in the gateway's L1 + L0 WAL catalog view. -/
 structure CatalogEntry where
@@ -286,9 +291,12 @@ structure CatalogEntry where
   narSize : Nat
   /-- Content-pinned references `(refPath, refContentId)`. -/
   refs : List (StorePath × Digest)
-  /-- Payload digests of all emitted WAL variants for this binding (targeted by
-  `RecallEntry` on `DELETE /<hash>.narinfo`). -/
+  /-- `Wal.computeUnsignedPayloadHash` digests of emitted WAL variants for this
+  binding (matched against permanent `Provenance.RecallEntry` records). -/
   payloadHashes : List Digest
+  /-- Whether this binding has been superseded by an HTTP `DELETE` tombstone
+  `WalEntry` (may be superseded again by a later `PUT`). -/
+  deleted : Bool := false
   deriving DecidableEq, Repr
 
 /-- Gateway state for serving a Nix binary cache over the unified WAL/L1 path. -/
@@ -299,7 +307,7 @@ structure State where
   narsByContent : List (Digest × Bytes)
   /-- Exposure WAL micro-batch accumulating canonical `ns = "nix"` `WalEntry` writes. -/
   batch : Wal.MicroBatch
-  /-- Signed recall entries emitted by `DELETE /<hash>.narinfo`. -/
+  /-- Permanent cryptographic recall entries (`Provenance.RecallEntry`). -/
   recalls : List Provenance.RecallEntry
   /-- Bounded gateway-local staged archives `(narHash, nar, stagedAt)`, newest first. -/
   nars : List (Bytes × Bytes × Nat)
@@ -307,10 +315,12 @@ structure State where
   infos : List (Bytes × Nat)
   /-- Gateway clock in seconds as of the last `tick`. -/
   now : Nat
+  /-- Disclosure domain of this Nix exposure (bound into `Wal.computeUnsignedPayloadHash`). -/
+  domain : Domains.Domain := .public
   deriving DecidableEq, Repr
 
 /-- Empty initial Nix serving state. -/
-def State.empty (maxEntries maxBytes : Nat := 256) : State where
+def State.empty (maxEntries maxBytes : Nat := 256) (domain : Domains.Domain := .public) : State where
   entries := []
   narsByContent := []
   batch := Wal.MicroBatch.empty maxEntries maxBytes
@@ -318,8 +328,11 @@ def State.empty (maxEntries maxBytes : Nat := 256) : State where
   nars := []
   infos := []
   now := 0
+  domain := domain
 
-/-- Whether a catalog entry is excluded by any active recall entry (deny-overrides). -/
+/-- Whether a catalog entry is excluded by any active permanent recall entry
+(using `Wal.computeUnsignedPayloadHash` and `contentId`, matching
+`Provenance.isRecalled`). -/
 def isEntryRecalled (recalls : List Provenance.RecallEntry) (e : CatalogEntry) : Bool :=
   recalls.any fun r =>
     match r.target with
@@ -327,9 +340,10 @@ def isEntryRecalled (recalls : List Provenance.RecallEntry) (e : CatalogEntry) :
     | .contentDigest d => e.contentId == d
     | .tokenId _ _ => false
 
-/-- Live (non-recalled) catalog entries visible to reads and reference checks. -/
+/-- Live (non-deleted, non-recalled) catalog entries visible to reads and
+reference checks. -/
 def liveEntries (state : State) : List CatalogEntry :=
-  state.entries.filter fun e => !isEntryRecalled state.recalls e
+  state.entries.filter fun e => !e.deleted && !isEntryRecalled state.recalls e
 
 /-- Finds the live catalog entry for store path hash `hash`. -/
 def findLive (state : State) (hash : Bytes) : Option CatalogEntry :=
@@ -408,19 +422,22 @@ def upsertNar (cid : Digest) (nar : Bytes) : List (Digest × Bytes) → List (Di
     else hd :: upsertNar cid nar tl
 
 /-- Resolves content-pinned references `(refPath, refContentId)` against live
-catalog entries (self-references pin to `selfCid`). -/
+catalog entries: pins genuine self-references (`ref == facts.path`) to
+`selfCid`, resolves present live dependencies to their `contentId`, and omits
+unuploaded dangling references (permitted only when `cfg.allowDangling = true`)
+rather than fabricating a bogus self-pin. -/
 def resolvePinnedRefs (state : State) (facts : Narinfo.Facts) (selfCid : Digest) :
     List (StorePath × Digest) :=
-  facts.references.map fun ref =>
-    if ref.hash == facts.path.hash then (ref, selfCid)
-    else
-      match findLive state ref.hash with
-      | some dep => (ref, dep.contentId)
-      | none => (ref, selfCid)
+  facts.references.filterMap fun ref =>
+    if ref == facts.path then some (ref, selfCid)
+    else (findLive state ref.hash).map fun dep => (ref, dep.contentId)
 
 /-- Commits one validated `(narinfo, nar)` binding into the unified WAL/L1
-state: emits a canonical `ns = "nix"` `WalEntry` into `state.batch`, upserts
-the `CatalogEntry`, and stores `(cid, nar)` in `narsByContent`. -/
+state: checks permanent `state.recalls` upfront (failing closed with `.recalled`
+rather than returning `200 OK` and leaking staged NARs), emits a canonical
+`ns = "nix"` `WalEntry` into `state.batch`, upserts the live `CatalogEntry`
+(cleanly superseding any earlier HTTP `DELETE` tombstone), and stores
+`(cid, nar)` in `narsByContent`. -/
 def commitPut (cfg : Config) (text nar : Bytes) (state : State) : Except Error State :=
   match admit cfg text nar with
   | .error refusal => .error refusal
@@ -433,7 +450,6 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State) : Except Error S
         let cid := narContentId nar
         let refs := resolvePinnedRefs state facts cid
         let meta_ := nixBindingMetadataDigest facts.path text refs
-        let ph := bindingPayloadDigest facts.path text refs
         let walEntry : Wal.WalEntry := {
           ns := nixNamespace
           key := facts.path.hash
@@ -441,6 +457,7 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State) : Except Error S
           metadata := meta_
           attestedAt := state.now
         }
+        let ph := bindingPayloadDigest state.domain walEntry
         let catEntry : CatalogEntry := {
           storePath := facts.path
           narinfo := text
@@ -449,11 +466,14 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State) : Except Error S
           narSize := facts.narSize
           refs := refs
           payloadHashes := [ph]
+          deleted := false
         }
-        .ok { state with
-          entries := upsertEntry catEntry state.entries
-          narsByContent := upsertNar cid nar state.narsByContent
-          batch := state.batch.stageEntry walEntry [] }
+        if isEntryRecalled state.recalls catEntry then .error .recalled
+        else
+          .ok { state with
+            entries := upsertEntry catEntry state.entries
+            narsByContent := upsertNar cid nar state.narsByContent
+            batch := state.batch.stageEntry walEntry [] }
 
 /-- Whether another live store path refers to `hash`. -/
 def referencedLive (cfg : Config) (state : State) (hash : Bytes) : Bool :=
@@ -463,19 +483,28 @@ def referencedLive (cfg : Config) (state : State) (hash : Bytes) : Bool :=
       | .ok (_, facts) => facts.references.any fun ref => ref.hash == hash
       | .error _ => false
 
-/-- Executes `DELETE /<hash>.narinfo` by emitting signed `RecallEntry` records
-targeting `.unsignedPayload` of `hash`'s binding(s). -/
+/-- Executes HTTP `DELETE /<hash>.narinfo` by emitting a superseding tombstone
+`WalEntry` (`ns = "nix"`, `key = hash`, `contentId = Wal.genesisHash`,
+`metadata = nixTombstoneDomain`) into `state.batch` and marking the entry
+`deleted := true`. Permanent cryptographic quarantine remains separate in
+`state.recalls`, so re-uploading the same `(nar, narinfo)` later cleanly
+supersedes the tombstone. -/
 def commitDelete (cfg : Config) (hash : Bytes) (state : State) : Except Error State :=
   match findLive state hash with
   | none => .error .absent
   | some held =>
     if !cfg.allowDangling && referencedLive cfg state hash then .error .referenced
     else
-      let newRecalls := held.payloadHashes.map fun ph =>
-        ({ target := .unsignedPayload ph
-           reason := ascii "nix-delete"
-           recalledAt := state.now } : Provenance.RecallEntry)
-      .ok { state with recalls := state.recalls ++ newRecalls }
+      let tombEntry : Wal.WalEntry := {
+        ns := nixNamespace
+        key := hash
+        contentId := Wal.genesisHash
+        metadata := nixTombstoneDomain
+        attestedAt := state.now
+      }
+      .ok { state with
+        entries := upsertEntry { held with deleted := true } state.entries
+        batch := state.batch.stageEntry tombEntry [] }
 
 /-- Computes new `Sig:` lines from `uploaded` that `held` lacks when both share
 the same signed `Narinfo.fingerprint`. -/
@@ -503,7 +532,6 @@ def commitAddSignatures (cfg : Config) (hash : Bytes) (sigs : List Bytes) (state
       let updatedInfo := sigs.foldl Narinfo.addSignature info
       let newText := updatedInfo.text
       let newMeta := nixBindingMetadataDigest held.storePath newText held.refs
-      let newPh := bindingPayloadDigest held.storePath newText held.refs
       let walEntry : Wal.WalEntry := {
         ns := nixNamespace
         key := held.storePath.hash
@@ -511,14 +539,18 @@ def commitAddSignatures (cfg : Config) (hash : Bytes) (sigs : List Bytes) (state
         metadata := newMeta
         attestedAt := state.now
       }
+      let newPh := bindingPayloadDigest state.domain walEntry
       let updatedEntry : CatalogEntry := {
         held with
         narinfo := newText
         payloadHashes := held.payloadHashes ++ [newPh]
+        deleted := false
       }
-      .ok { state with
-        entries := upsertEntry updatedEntry state.entries
-        batch := state.batch.stageEntry walEntry [] }
+      if isEntryRecalled state.recalls updatedEntry then .error .recalled
+      else
+        .ok { state with
+          entries := upsertEntry updatedEntry state.entries
+          batch := state.batch.stageEntry walEntry [] }
 
 /-! ## Bounded Staging, Settlement & Age Eviction -/
 
@@ -895,33 +927,68 @@ theorem putNarinfo_addSignature_reuses_contentId (cfg : Config) {hash : Bytes}
   dsimp only at hOk
   split at hOk
   · cases hOk
-  · cases hOk
-    exact ⟨rfl, _, rfl, rfl, rfl, rfl⟩
+  · split at hOk
+    · cases hOk
+    · cases hOk
+      exact ⟨rfl, _, rfl, rfl, rfl, rfl⟩
 
-/-- An accepted `DELETE /<hash>.narinfo` appends `RecallEntry` records targeting
-`.unsignedPayload` and immediately removes `hash` from `liveEntries` / `serveNarinfo`. -/
-theorem delete_emits_recall (cfg : Config) {hash : Bytes} {state next : State}
+/-- An accepted HTTP `DELETE /<hash>.narinfo` emits a superseding tombstone
+`WalEntry` (`metadata = nixTombstoneDomain`, `contentId = Wal.genesisHash`)
+into `state.batch` without mutating permanent `state.recalls`, so re-uploading
+the same `(nar, narinfo)` later cleanly supersedes the tombstone. -/
+theorem delete_emits_tombstone (cfg : Config) {hash : Bytes} {state next : State}
     {held : CatalogEntry}
     (hFind : findLive state hash = some held)
-    (hNonEmpty : held.payloadHashes ≠ [])
     (hOk : commitDelete cfg hash state = .ok next) :
-    (∃ r ∈ next.recalls, ∃ d ∈ held.payloadHashes, r.target = .unsignedPayload d) ∧
-      isEntryRecalled next.recalls held = true := by
+    next.recalls = state.recalls ∧
+      (∃ e, next.batch.entries = state.batch.entries ++ [e] ∧
+        e.ns = nixNamespace ∧ e.key = hash ∧
+        e.contentId = Wal.genesisHash ∧ e.metadata = nixTombstoneDomain) ∧
+      { held with deleted := true } ∈ next.entries := by
   unfold commitDelete at hOk
   rw [hFind] at hOk
   dsimp only at hOk
   split at hOk
   · cases hOk
   · cases hOk
-    cases hPh : held.payloadHashes with
-    | nil => exact absurd hPh hNonEmpty
-    | cons d rest =>
-      refine ⟨⟨⟨.unsignedPayload d, ascii "nix-delete", state.now⟩, ?_, d, List.mem_cons_self, rfl⟩, ?_⟩
-      · exact List.mem_append_right _ (List.mem_map.mpr ⟨d, List.mem_cons_self, rfl⟩)
-      · unfold isEntryRecalled
-        refine List.any_eq_true.mpr ⟨⟨.unsignedPayload d, ascii "nix-delete", state.now⟩,
-          List.mem_append_right _ (List.mem_map.mpr ⟨d, List.mem_cons_self, rfl⟩), ?_⟩
-        simp [hPh]
+    refine ⟨rfl, ⟨_, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
+    clear hFind
+    induction state.entries with
+    | nil => simp [upsertEntry]
+    | cons hd tl ih =>
+      unfold upsertEntry
+      split
+      · simp
+      · split
+        · simp
+        · exact List.mem_cons_of_mem _ ih
+
+/-- Permanent recall entries in `state.recalls` fail closed on `commitPut` with
+`.error .recalled` (never silently returning `200 OK` and leaking staged NARs). -/
+theorem commitPut_rejects_recalled (cfg : Config) {text nar : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} {state : State}
+    (hAdmit : admit cfg text nar = .ok (info, facts, lit))
+    (hFresh : holdsLive state facts.path.hash = false)
+    (hMiss : missing cfg (holdsLive state) facts = none)
+    (hRec :
+      let cid := narContentId nar
+      let refs := resolvePinnedRefs state facts cid
+      let walEntry : Wal.WalEntry := {
+        ns := nixNamespace, key := facts.path.hash, contentId := cid,
+        metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now
+      }
+      isEntryRecalled state.recalls {
+        storePath := facts.path, narinfo := text, contentId := cid,
+        narHash := facts.narHash, narSize := facts.narSize, refs := refs,
+        payloadHashes := [bindingPayloadDigest state.domain walEntry], deleted := false
+      } = true) :
+    commitPut cfg text nar state = .error .recalled := by
+  unfold commitPut
+  rw [hAdmit]
+  dsimp only
+  rw [hFresh, hMiss]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  simp [hRec]
 
 private theorem find_upsertNar (cid : Digest) (nar : Bytes) :
     ∀ xs : List (Digest × Bytes), (upsertNar cid nar xs).find? (fun p => p.1 == cid) = some (cid, nar)
@@ -958,15 +1025,6 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
     (hAdmit : admit cfg text nar = .ok (info, facts, lit))
     (hFresh : holdsLive state facts.path.hash = false)
     (hMiss : missing cfg (holdsLive state) facts = none)
-    (hNoRec : isEntryRecalled state.recalls
-      { storePath := facts.path
-        narinfo := text
-        contentId := narContentId nar
-        narHash := facts.narHash
-        narSize := facts.narSize
-        refs := resolvePinnedRefs state facts (narContentId nar)
-        payloadHashes := [bindingPayloadDigest facts.path text
-          (resolvePinnedRefs state facts (narContentId nar))] } = false)
     (hOk : commitPut cfg text nar state = .ok next) :
     (serveNar next facts.narHash).isSome = true := by
   obtain ⟨_, _, hSha, hLen⟩ := admit_ok hAdmit
@@ -974,40 +1032,48 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
   rw [hAdmit] at hOk
   dsimp only at hOk
   rw [hFresh, hMiss] at hOk
-  simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hOk
-  subst hOk
-  let cid := narContentId nar
-  let refs := resolvePinnedRefs state facts cid
-  let catEntry : CatalogEntry := {
-    storePath := facts.path
-    narinfo := text
-    contentId := cid
-    narHash := facts.narHash
-    narSize := facts.narSize
-    refs := refs
-    payloadHashes := [bindingPayloadDigest facts.path text refs]
-  }
-  have hInLive : catEntry ∈ liveEntries { state with
-      entries := upsertEntry catEntry state.entries
-      narsByContent := upsertNar cid nar state.narsByContent
-      batch := state.batch.stageEntry
-        { ns := nixNamespace, key := facts.path.hash, contentId := cid,
-          metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now } [] } := by
-    refine List.mem_filter.mpr ⟨mem_upsertEntry catEntry state.entries, ?_⟩
-    simpa [catEntry, cid, refs] using hNoRec
-  unfold serveNar
-  refine List.findSome?_isSome_iff.mpr ⟨catEntry, hInLive, ?_⟩
-  dsimp only [catEntry, cid]
-  simp only [beq_self_eq_true, ↓reduceIte]
-  rw [find_upsertNar]
-  simp [hSha, hLen]
+  simp only [Bool.false_eq_true, ↓reduceIte] at hOk
+  split at hOk
+  · cases hOk
+  · rename_i hNotRec
+    have hNotRecF := Bool.eq_false_iff.mpr hNotRec
+    cases hOk
+    let cid := narContentId nar
+    let refs := resolvePinnedRefs state facts cid
+    let walEntry : Wal.WalEntry := {
+      ns := nixNamespace, key := facts.path.hash, contentId := cid,
+      metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now
+    }
+    let catEntry : CatalogEntry := {
+      storePath := facts.path
+      narinfo := text
+      contentId := cid
+      narHash := facts.narHash
+      narSize := facts.narSize
+      refs := refs
+      payloadHashes := [bindingPayloadDigest state.domain walEntry]
+      deleted := false
+    }
+    have hInLive : catEntry ∈ liveEntries { state with
+        entries := upsertEntry catEntry state.entries
+        narsByContent := upsertNar cid nar state.narsByContent
+        batch := state.batch.stageEntry walEntry [] } := by
+      refine List.mem_filter.mpr ⟨mem_upsertEntry catEntry state.entries, ?_⟩
+      simpa [catEntry, walEntry, cid, refs] using hNotRecF
+    unfold serveNar
+    refine List.findSome?_isSome_iff.mpr ⟨catEntry, hInLive, ?_⟩
+    dsimp only [catEntry, cid]
+    simp only [beq_self_eq_true, ↓reduceIte]
+    rw [find_upsertNar]
+    simp [hSha, hLen]
 
 /-- **Upload Order Independence (`upload_either_order`):**
-For a new store path starting from clean staging (`state.nars = []`,
-`state.infos = []`) whose archive is not yet served and whose binding is not
-recalled, uploading the uncompressed NAR then the narinfo produces the EXACT
-same gateway state (identical `entries`, `narsByContent`, WAL `batch`,
-`recalls`, and empty staging) as uploading the narinfo then the NAR! -/
+For a new (or previously tombstoned) store path starting from clean staging
+(`state.nars = []`, `state.infos = []`) whose archive is not yet served,
+whenever `commitPut cfg text nar state = .ok committed`, uploading the
+uncompressed NAR then the narinfo produces the EXACT same gateway state
+(identical `entries`, `narsByContent`, WAL `batch`, `recalls`, and empty
+staging) as uploading the narinfo then the NAR! -/
 theorem upload_either_order (cfg : Config) {text nar : Bytes}
     {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} {state committed : State}
     (hNarsEmpty : state.nars = [])
@@ -1019,15 +1085,6 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
     (hFresh : holdsLive state facts.path.hash = false)
     (hUnserved : serveNar state facts.narHash = none)
     (hMiss : missing cfg (holdsLive state) facts = none)
-    (hNoRec : isEntryRecalled state.recalls
-      { storePath := facts.path
-        narinfo := text
-        contentId := narContentId nar
-        narHash := facts.narHash
-        narSize := facts.narSize
-        refs := resolvePinnedRefs state facts (narContentId nar)
-        payloadHashes := [bindingPayloadDigest facts.path text
-          (resolvePinnedRefs state facts (narContentId nar))] } = false)
     (hCommit : commitPut cfg text nar state = .ok committed) :
     let stepNarFirst :=
       let s1 := (handle cfg plainDecompress (.putNar facts.narHash .none nar) state).2
@@ -1045,30 +1102,42 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
     simp [hFindNone]
   have hNewSigsNil : newSignatures cfg state facts.path.hash info = [] := by
     simp [newSignatures, hLiveRecNone]
+  let cid := narContentId nar
+  let refs := resolvePinnedRefs state facts cid
+  let walEntry : Wal.WalEntry := {
+    ns := nixNamespace, key := facts.path.hash, contentId := cid,
+    metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now
+  }
+  let catEntry : CatalogEntry := {
+    storePath := facts.path, narinfo := text, contentId := cid,
+    narHash := facts.narHash, narSize := facts.narSize, refs := refs,
+    payloadHashes := [bindingPayloadDigest state.domain walEntry], deleted := false
+  }
+  have hNotRec : isEntryRecalled state.recalls catEntry = false := by
+    unfold commitPut at hCommit
+    rw [hAdmit] at hCommit; dsimp only at hCommit
+    rw [hFresh, hMiss] at hCommit; simp only [Bool.false_eq_true, ↓reduceIte] at hCommit
+    split at hCommit
+    · cases hCommit
+    · rename_i hF; exact Bool.eq_false_iff.mpr hF
   have hCommittedEq : committed =
       { state with
-        entries := upsertEntry
-          { storePath := facts.path, narinfo := text, contentId := narContentId nar,
-            narHash := facts.narHash, narSize := facts.narSize,
-            refs := resolvePinnedRefs state facts (narContentId nar),
-            payloadHashes := [bindingPayloadDigest facts.path text
-              (resolvePinnedRefs state facts (narContentId nar))] } state.entries
-        narsByContent := upsertNar (narContentId nar) nar state.narsByContent
-        batch := state.batch.stageEntry
-          { ns := nixNamespace, key := facts.path.hash, contentId := narContentId nar,
-            metadata := nixBindingMetadataDigest facts.path text
-              (resolvePinnedRefs state facts (narContentId nar)),
-            attestedAt := state.now } [] } := by
+        entries := upsertEntry catEntry state.entries
+        narsByContent := upsertNar cid nar state.narsByContent
+        batch := state.batch.stageEntry walEntry [] } := by
     unfold commitPut at hCommit
     rw [hAdmit] at hCommit
     dsimp only at hCommit
     rw [hFresh, hMiss] at hCommit
+    simp only [Bool.false_eq_true, ↓reduceIte] at hCommit
+    change (if isEntryRecalled state.recalls catEntry = true then Except.error Error.recalled else _) = _ at hCommit
+    rw [hNotRec] at hCommit
     simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hCommit
     exact hCommit.symm
   have hCommittedStaging : committed.nars = [] ∧ committed.infos = [] := by
     rw [hCommittedEq]; exact ⟨hNarsEmpty, hInfosEmpty⟩
   have hNarServed : (serveNar committed facts.narHash).isSome = true :=
-    serveNar_after_commitPut hAdmit hFresh hMiss hNoRec hCommit
+    serveNar_after_commitPut hAdmit hFresh hMiss hCommit
   have hServeNoneF : (serveNar committed facts.narHash).isNone = false := by
     cases hS : serveNar committed facts.narHash with
     | none => simp [hS] at hNarServed
@@ -1088,6 +1157,9 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       dsimp only
       have hHoldsEq : holdsLive { state with nars := [(facts.narHash, nar, state.now)] } = holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      change (if isEntryRecalled state.recalls catEntry = true then Except.error Error.recalled else _) = _
+      rw [hNotRec]
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
@@ -1125,7 +1197,7 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       hServeNoneF
     simp only [List.filter_cons, hServeP, Bool.false_eq_true, ↓reduceIte, List.filter_nil]
     cases committed with
-    | mk entries nbc batch recalls nars infos now =>
+    | mk entries nbc batch recalls nars infos now domain =>
       simp only at hCommittedStaging
       obtain ⟨rfl, rfl⟩ := hCommittedStaging
       rfl
@@ -1145,6 +1217,9 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       dsimp only
       have hHoldsEq : holdsLive { state with infos := [(text, state.now)] } = holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      change (if isEntryRecalled state.recalls catEntry = true then Except.error Error.recalled else _) = _
+      rw [hNotRec]
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
@@ -1161,7 +1236,7 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
     simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_true, List.nil_append,
       settleStaged, settleStagedLoop, settleStagedPass, List.foldl_nil, prune]
     cases committed with
-    | mk entries nbc batch recalls nars infos now =>
+    | mk entries nbc batch recalls nars infos now domain =>
       simp only at hCommittedStaging
       obtain ⟨rfl, rfl⟩ := hCommittedStaging
       rfl

@@ -57,7 +57,7 @@ same structure from JSON and rejects unknown keys at every object level.
   So must one that follows.
 * **Retention.** A cache surface (REAPI, OCI, GitHub Actions) may name a
   retention age in seconds: `terrane retain` removes entries not used for
-  that long (`Terrane.Cache.Retention`). Without one the cache only grows.
+  that long (`Terrane.Multimap.Retention`). Without one the cache only grows.
   No other surface has entries to expire.
 * **Staging age.** How long the gateway keeps an upload that has not been
   completed (an OCI upload session, a reserved Actions save, a Nix archive

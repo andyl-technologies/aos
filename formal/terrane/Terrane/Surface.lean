@@ -2,27 +2,15 @@ import Terrane.Tree
 import Terrane.Relation
 
 /-!
-# Surfaces and views
+# Views, confinement, and reader/writer modes
 
 A *view* is what a client is shown: one tree, optionally narrowed to a
-subdirectory. A *surface* exposes a view through a foreign interface (a
-mounted filesystem, a binary cache, a registry). A surface is two pure
-functions and a predicate:
-
-* `project` turns a tree into what a reader of the foreign interface sees;
-* `apply` turns one foreign write into a new tree, or refuses it;
-* `WellFormed` says which trees the surface can present at all.
-
-A surface is correct when it is `Lawful`: a write keeps the tree well formed,
-and what a reader sees after a write is what the foreign interface's own
-rules (`step`) say follows from what the reader saw before. A surface never
-keeps state of its own, so everything it shows can be recomputed from the
-tree, and everything it accepts becomes an ordinary commit.
+subdirectory (`View`).
 
 ## Confinement
 
 A view narrowed to a subdirectory reaches nothing outside it. Reads go
-through `resolve`, the only path resolver a surface may use. It starts at the
+through `resolve`, the only path resolver a view may use. It starts at the
 view's root, treats `..` at the root as the root, interprets a symbolic
 link's target as a path inside the view (an absolute target starts again at
 the view's root, not the tree's), and follows at most `maxLinks` links.
@@ -42,8 +30,6 @@ adds no tree operation of its own.
 
 ## Theorems
 
-* `run_simulates`, `run_preserves`: a lawful surface stays lawful over any
-  sequence of writes.
 * `resolve_inside`, `resolve_confined`: every node a resolution reaches lies
   in the view's subdirectory, whatever `..` components and links it meets.
 * `resolve_outside_irrelevant`: a resolution's answer does not depend on
@@ -147,88 +133,6 @@ theorem replace_canonical (view : View) {root : Node} (canonical : Tree.Canonica
   cases done : Tree.put view.tree view.subdir root with
   | none => exact canonical
   | some result => exact Tree.put_canonical canonical rootCanonical done
-
-/-! ## The surface abstraction -/
-
-/-- A surface: how one tree appears through a foreign interface, and what a
-write through that interface does to the tree. `Foreign` is what a reader of
-the interface sees, `Op` is one write, and `Error` is a refusal. -/
-structure _root_.Terrane.Surface (Foreign Op Error : Type) where
-  /-- What a reader sees of a tree. -/
-  project : Node → Foreign
-  /-- The tree after a write, or the refusal. A refused write changes
-  nothing. -/
-  apply : Op → Node → Except Error Node
-  /-- The trees the surface can present. -/
-  WellFormed : Node → Prop
-  /-- The foreign interface's own rule: what a reader sees after a write,
-  given what it saw before. This is the interface's documented behaviour and
-  mentions no tree. -/
-  step : Op → Foreign → Except Error Foreign
-
-variable {Foreign Op Error : Type}
-
-/-- The laws of a surface. -/
-structure Lawful (surface : Surface Foreign Op Error) : Prop where
-  /-- An accepted write leaves a tree the surface can present. -/
-  preserves : ∀ op tree tree', surface.WellFormed tree → surface.apply op tree = .ok tree' →
-    surface.WellFormed tree'
-  /-- A write is accepted exactly when the foreign interface accepts it, and
-  the new tree projects to what the interface says the reader now sees. -/
-  simulates : ∀ op tree, surface.WellFormed tree →
-    (surface.apply op tree).map surface.project = surface.step op (surface.project tree)
-
-/-- A sequence of writes, stopping at the first refusal. -/
-def run (surface : Surface Foreign Op Error) : List Op → Node → Except Error Node
-  | [], tree => .ok tree
-  | op :: ops, tree =>
-    match surface.apply op tree with
-    | .ok next => run surface ops next
-    | .error refusal => .error refusal
-
-/-- The same sequence of writes by the foreign interface's own rules. -/
-def stepAll (surface : Surface Foreign Op Error) : List Op → Foreign → Except Error Foreign
-  | [], seen => .ok seen
-  | op :: ops, seen =>
-    match surface.step op seen with
-    | .ok next => stepAll surface ops next
-    | .error refusal => .error refusal
-
-/-- Every accepted sequence of writes leaves a tree the surface can
-present. -/
-theorem run_preserves {surface : Surface Foreign Op Error} (lawful : Lawful surface) (ops : List Op)
-    {tree tree' : Node} (wellFormed : surface.WellFormed tree) (ran : run surface ops tree = .ok tree') :
-    surface.WellFormed tree' := by
-  induction ops generalizing tree with
-  | nil =>
-    simp only [run, Except.ok.injEq] at ran
-    exact ran ▸ wellFormed
-  | cons op ops ih =>
-    simp only [run] at ran
-    split at ran
-    · next next applied => exact ih (lawful.preserves op tree next wellFormed applied) ran
-    · simp at ran
-
-/-- Over any sequence of writes, a reader of a lawful surface sees exactly
-what the foreign interface's rules produce: the same refusal at the same
-write, or the same final state. -/
-theorem run_simulates {surface : Surface Foreign Op Error} (lawful : Lawful surface) (ops : List Op)
-    {tree : Node} (wellFormed : surface.WellFormed tree) :
-    (run surface ops tree).map surface.project = stepAll surface ops (surface.project tree) := by
-  induction ops generalizing tree with
-  | nil => rfl
-  | cons op ops ih =>
-    have one := lawful.simulates op tree wellFormed
-    simp only [run, stepAll]
-    cases applied : surface.apply op tree with
-    | error refusal =>
-      rw [applied] at one
-      rw [← one]
-      rfl
-    | ok next =>
-      rw [applied] at one
-      rw [← one]
-      exact ih (lawful.preserves op tree next wellFormed applied)
 
 /-! ## Path resolution -/
 

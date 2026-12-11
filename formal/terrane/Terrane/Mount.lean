@@ -1,4 +1,5 @@
 import Terrane.Overlay
+import Terrane.Surface
 
 /-!
 # Mounts

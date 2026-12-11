@@ -4,83 +4,44 @@ import Terrane.Refs
 /-!
 # OCI registry names
 
-The names the registry surface writes into a tree, and the grammars of the
-names a client sends.
+The grammars and digest constructors of the OCI Distribution Spec v1.1 API:
 
-* The directory names of the layout, and the two fixed prefixes: `sha256:`
-  starts every digest and `../manifests/` starts every tag's link target.
-* `digestOf` is a manifest's entry name; `parseDigest` turns a digest a
-  client sent into the hash text a blob is stored under, and refuses any
+* `defaultMediaType`: default manifest `Content-Type`.
+* `digestOf` builds a `sha256:<64-hex>` digest from raw bytes; `parseDigest`
+  validates and extracts the 64 lowercase hexadecimal digits, refusing any
   other algorithm or shape.
 * `validRepo` is the repository name grammar of the distribution
   specification: path components `[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*` joined
-  by `/`, at most 255 bytes. `validTag` is the tag grammar
-  `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}`.
-* `repoKey` is a repository's directory name: its name with every `/`
-  written as `:`. A repository is then one directory entry, and no
-  repository's name collides with another's `manifests`, `refs`, or `tags`
-  directory.
+  by `/`, at most 255 bytes.
+* `validTag` is the tag grammar `[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}`.
 
 ## Theorems
 
-* `parseTarget_target`, `target_of_parseTarget`: a link target and the
-  digest it names determine each other.
-* `repoKey_injective`: different repository names have different directory
-  names.
-* `validName_repoKey`, `validName_of_validTag`, `validName_digestOf`: every
-  name the surface writes is a valid entry name.
+* `parseDigest_digestOf`: every computed digest parses back to its SHA-256 hex.
+* `parseDigest_spec`: every valid digest has exact length 71, starts with
+  `sha256:`, contains no NUL (`0x00`), and holds a valid 64-hex hash.
+* `validRepo_clean`, `validTag_clean`: neither repository names nor tags ever
+  contain `:` (`0x3A`) or NUL (`0x00`), ensuring unambiguous `:`-delimited
+  multimap keys under `ns = "oci"`.
 -/
 
 namespace Terrane.Cache.Oci
 
-open Terrane.Tree (Entries Canonical)
+/-! ## Digests and defaults -/
 
-/-! ## Names -/
-
-/-- `blobs`. -/
-def blobsDir : Bytes := [0x62, 0x6C, 0x6F, 0x62, 0x73]
-
-/-- `sha256`, the one algorithm directory under `blobs`. -/
-def sha256Dir : Bytes := [0x73, 0x68, 0x61, 0x32, 0x35, 0x36]
-
-/-- `repos`. -/
-def reposDir : Bytes := [0x72, 0x65, 0x70, 0x6F, 0x73]
-
-/-- `manifest-refs`: child manifest digests referenced by an image index. -/
-def manifestRefsDir : Bytes := Ident.ascii "manifest-refs"
-
-/-- `manifests`. -/
-def manifestsDir : Bytes := [0x6D, 0x61, 0x6E, 0x69, 0x66, 0x65, 0x73, 0x74, 0x73]
-
-/-- `media-types`: persisted `Content-Type` of each manifest. -/
-def mediaTypesDir : Bytes := Ident.ascii "media-types"
-
-/-- `refs`. -/
-def refsDir : Bytes := [0x72, 0x65, 0x66, 0x73]
-
-/-- `subjects`: optional OCI v1.1 `subject` manifest digest of each manifest. -/
-def subjectsDir : Bytes := Ident.ascii "subjects"
-
-/-- `tags`. -/
-def tagsDir : Bytes := [0x74, 0x61, 0x67, 0x73]
-
-/-- Default manifest `Content-Type` when a tree predates `media-types/`. -/
+/-- Default manifest `Content-Type` when a client omits one. -/
 def defaultMediaType : Bytes := Ident.ascii "application/vnd.oci.image.manifest.v1+json"
 
 /-- `sha256:`, the start of every digest. -/
 def digestPrefix : Bytes := [0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x3A]
 
-/-- `../manifests/`, the start of every tag's link target. -/
-def targetPrefix : Bytes :=
-  [0x2E, 0x2E, 0x2F, 0x6D, 0x61, 0x6E, 0x69, 0x66, 0x65, 0x73, 0x74, 0x73, 0x2F]
-
 /-- The digest of some bytes as the registry writes it: `sha256:` and 64
-hexadecimal digits. A manifest is stored under this name. -/
+hexadecimal digits. -/
 def digestOf (bytes : Bytes) : Bytes :=
   digestPrefix ++ sha256Hex bytes
 
-/-- The hash text of a digest: the digits after `sha256:`. A blob is stored
-under this name. Refuses any other algorithm or shape. -/
+/-- The hash text of a digest: the digits after `sha256:`. Refuses any other
+algorithm or shape. -/
 def parseDigest (digest : Bytes) : Option Bytes :=
   if digestPrefix.isPrefixOf digest && validHash (digest.drop digestPrefix.length) then
     some (digest.drop digestPrefix.length)
@@ -90,45 +51,43 @@ def parseDigest (digest : Bytes) : Option Bytes :=
 theorem parseDigest_digestOf (bytes : Bytes) : parseDigest (digestOf bytes) = some (sha256Hex bytes) := by
   simp [parseDigest, digestOf, validHash_sha256Hex]
 
-/-- A valid digest holds no line feed, so it can be written on one line of a
-`manifest-refs` file. -/
-theorem parseDigest_clean {digest hash : Bytes} (parsed : parseDigest digest = some hash) :
-    0x0A ∉ digest := by
+/-- Structural characterization of `parseDigest`: `digest` equals
+`digestPrefix ++ hash`, `validHash hash = true`, `digest.length = 71`, and
+`0x00 ∉ digest`. -/
+theorem parseDigest_spec {digest hash : Bytes} (parsed : parseDigest digest = some hash) :
+    digest = digestPrefix ++ hash ∧ validHash hash = true ∧ digest.length = 71 ∧
+      (0x00 : UInt8) ∉ digest := by
   unfold parseDigest at parsed
   split at parsed
   · next ok =>
     simp only [Bool.and_eq_true] at ok
     obtain ⟨rest, rfl⟩ := List.isPrefixOf_iff_prefix.mp ok.1
-    simp only [List.drop_left] at ok
+    simp only [List.drop_left, Option.some.injEq] at parsed ok
+    subst parsed
+    have hVal := ok.2
+    have hLen : rest.length = 64 := by
+      unfold validHash at hVal
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hVal
+      exact hVal.1
+    refine ⟨rfl, hVal, by simp [digestPrefix, hLen], ?_⟩
     intro mem
-    rcases List.mem_append.mp mem with inPrefix | inRest
-    · exact absurd inPrefix (by decide : (0x0A : UInt8) ∉ digestPrefix)
-    · exact validHash_clean ok.2 inRest
+    rcases List.mem_append.mp mem with inPrefix | inHash
+    · exact absurd inPrefix (by decide : (0x00 : UInt8) ∉ digestPrefix)
+    · unfold validHash at hVal
+      simp only [Bool.and_eq_true, List.all_eq_true] at hVal
+      exact (isHex_clean (hVal.2 0x00 inHash)).2.1 rfl
   · cases parsed
 
-/-- The link target of a tag that names a manifest digest. -/
-def target (digest : Bytes) : Bytes :=
-  targetPrefix ++ digest
+/-- A valid digest holds no line feed. -/
+theorem parseDigest_clean {digest hash : Bytes} (parsed : parseDigest digest = some hash) :
+    0x0A ∉ digest := by
+  obtain ⟨rfl, hVal, _, _⟩ := parseDigest_spec parsed
+  intro mem
+  rcases List.mem_append.mp mem with inPrefix | inRest
+  · exact absurd inPrefix (by decide : (0x0A : UInt8) ∉ digestPrefix)
+  · exact validHash_clean hVal inRest
 
-/-- The manifest digest a link target names. -/
-def parseTarget (link : Bytes) : Option Bytes :=
-  if targetPrefix.isPrefixOf link then some (link.drop targetPrefix.length) else none
-
-/-- A target reads back as the digest it was made from. -/
-theorem parseTarget_target (digest : Bytes) : parseTarget (target digest) = some digest := by
-  simp [parseTarget, target]
-
-/-- Only the target made from a digest reads as that digest. -/
-theorem target_of_parseTarget {link digest : Bytes} (parsed : parseTarget link = some digest) :
-    link = target digest := by
-  unfold parseTarget at parsed
-  split at parsed
-  · next starts =>
-    obtain ⟨rest, rfl⟩ := List.isPrefixOf_iff_prefix.mp starts
-    simp only [List.drop_left, Option.some.injEq] at parsed
-    rw [← parsed]
-    rfl
-  · cases parsed
+/-! ## Repository and tag grammars -/
 
 /-- A lowercase letter or a digit. -/
 def isLowerAlnum (b : UInt8) : Bool :=
@@ -175,9 +134,7 @@ def validComponent (component : Bytes) : Bool :=
   | _ => false
 
 /-- A repository name of the distribution specification: path components
-joined by `/`, at most 255 bytes in all. The first two checks after the
-length follow from the component grammar; they are stated because they are
-what makes the name's key a valid directory name. -/
+joined by `/`, at most 255 bytes in all. -/
 def validRepo (name : Bytes) : Bool :=
   decide (0 < name.length) && decide (name.length ≤ 255) && name.all isRepoByte &&
     name.head?.any isLowerAlnum && (Refs.split name).all validComponent
@@ -194,109 +151,39 @@ def validTag : Bytes → Bool
     isWord first && decide (rest.length ≤ 127) &&
       rest.all fun b => isWord b || b = 0x2E || b = 0x2D
 
-/-- The directory name of a repository: its name with `/` written as `:`. -/
-def repoKey (name : Bytes) : Bytes :=
-  name.map fun b => if b = 0x2F then 0x3A else b
-
-/-- A repository byte is none of the bytes a key must avoid. -/
+/-- A repository byte is never `:` (`0x3A`) or NUL (`0x00`). -/
 theorem isRepoByte_clean {b : UInt8} (allowed : isRepoByte b = true) : b ≠ 0x3A ∧ b ≠ 0x00 := by
   refine ⟨?_, ?_⟩ <;> rintro rfl <;> revert allowed <;> decide
 
-/-- Different repository names have different directory names. -/
-theorem repoKey_injective {first second : Bytes} (validFirst : validRepo first = true)
-    (validSecond : validRepo second = true) (same : repoKey first = repoKey second) :
-    first = second := by
-  have cleanFirst : ∀ b ∈ first, b ≠ 0x3A := fun b mem => by
-    simp only [validRepo, Bool.and_eq_true, List.all_eq_true] at validFirst
-    exact (isRepoByte_clean (validFirst.1.1.2 b mem)).1
-  have cleanSecond : ∀ b ∈ second, b ≠ 0x3A := fun b mem => by
-    simp only [validRepo, Bool.and_eq_true, List.all_eq_true] at validSecond
-    exact (isRepoByte_clean (validSecond.1.1.2 b mem)).1
-  clear validFirst validSecond
-  induction first generalizing second with
-  | nil =>
-    cases second with
-    | nil => rfl
-    | cons _ _ => simp [repoKey] at same
-  | cons a rest ih =>
-    cases second with
-    | nil => simp [repoKey] at same
-    | cons b rest' =>
-      simp only [repoKey, List.map_cons, List.cons.injEq] at same
-      have notColonA := cleanFirst a List.mem_cons_self
-      have notColonB := cleanSecond b List.mem_cons_self
-      have heads : a = b := by
-        have eq := same.1
-        by_cases slashA : a = 0x2F <;> by_cases slashB : b = 0x2F
-        · rw [slashA, slashB]
-        · simp only [slashA, slashB, ite_true, ite_false] at eq
-          exact absurd eq.symm notColonB
-        · simp only [slashA, slashB, ite_true, ite_false] at eq
-          exact absurd eq notColonA
-        · simpa [slashA, slashB] using eq
-      rw [heads, ih same.2 (fun b mem => cleanFirst b (List.mem_cons_of_mem _ mem))
-        (fun b mem => cleanSecond b (List.mem_cons_of_mem _ mem))]
-
-/-- A repository's directory name is a valid entry name. -/
-theorem validName_repoKey {name : Bytes} (valid : validRepo name = true) :
-    validName (repoKey name) = true := by
+/-- A valid repository name is bounded by 255 bytes and contains neither `:`
+(`0x3A`) nor NUL (`0x00`). -/
+theorem validRepo_clean {repo : Bytes} (valid : validRepo repo = true) :
+    repo.length ≤ 255 ∧ (0x3A : UInt8) ∉ repo ∧ (0x00 : UInt8) ∉ repo := by
   simp only [validRepo, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at valid
-  obtain ⟨⟨⟨⟨nonempty, short⟩, bytes⟩, lead⟩, _⟩ := valid
-  refine validName_of (by simpa [repoKey] using nonempty) (by simpa [repoKey] using short) ?_ ?_
-  · intro b mem
-    simp only [repoKey, List.mem_map] at mem
-    obtain ⟨a, inName, rfl⟩ := mem
-    by_cases slash : a = 0x2F
-    · simp [slash]
-    · simp only [slash, ite_false]
-      exact ⟨slash, (isRepoByte_clean (bytes a inName)).2⟩
-  · cases name with
-    | nil => simp at nonempty
-    | cons a rest =>
-      simp only [List.head?_cons, Option.any_some] at lead
-      simp only [repoKey, List.map_cons, List.head?_cons, ne_eq, Option.some.injEq]
-      by_cases slash : a = 0x2F
-      · simp [slash]
-      · simp only [slash, ite_false]
-        rintro rfl
-        revert lead
-        decide
+  refine ⟨valid.1.1.1.2, ?_, ?_⟩
+  · intro mem; exact (isRepoByte_clean (valid.1.1.2 0x3A mem)).1 rfl
+  · intro mem; exact (isRepoByte_clean (valid.1.1.2 0x00 mem)).2 rfl
 
-/-- A tag is a valid entry name. -/
-theorem validName_of_validTag {tag : Bytes} (valid : validTag tag = true) :
-    validName tag = true := by
+/-- A valid tag is bounded by 128 bytes and contains neither `:` (`0x3A`) nor
+NUL (`0x00`). -/
+theorem validTag_clean {tag : Bytes} (valid : validTag tag = true) :
+    tag.length ≤ 128 ∧ (0x3A : UInt8) ∉ tag ∧ (0x00 : UInt8) ∉ tag := by
   cases tag with
   | nil => cases valid
   | cons first rest =>
     simp only [validTag, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at valid
-    obtain ⟨⟨word, short⟩, tail⟩ := valid
-    have cleanWord : ∀ b : UInt8, (isWord b || b = 0x2E || b = 0x2D) = true →
-        b ≠ 0x2F ∧ b ≠ 0x00 := by
+    have cleanB : ∀ b : UInt8, (isWord b || b = 0x2E || b = 0x2D) = true →
+        b ≠ 0x3A ∧ b ≠ 0x00 := by
       intro b allowed
       refine ⟨?_, ?_⟩ <;> rintro rfl <;> revert allowed <;> decide
-    refine validName_of (by simp) (by simp only [List.length_cons]; omega) ?_ ?_
-    · intro b mem
-      rcases List.mem_cons.mp mem with rfl | inRest
-      · exact cleanWord b (by simp [word])
-      · exact cleanWord b (tail b inRest)
-    · simp only [List.head?_cons, ne_eq, Option.some.injEq]
-      rintro rfl
-      revert word
-      decide
-
-/-- A manifest's digest is a valid entry name. -/
-theorem validName_digestOf (bytes : Bytes) : validName (digestOf bytes) = true := by
-  have valid := validHash_sha256Hex bytes
-  simp only [validHash, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at valid
-  have lead : ∀ b ∈ digestPrefix, b ≠ 0x2F ∧ b ≠ 0x00 := by decide
-  refine validName_of ?_ ?_ ?_ ?_
-  · simp [digestOf, digestPrefix]
-  · simp only [digestOf, List.length_append, valid.1]
-    decide
-  · intro b mem
-    rcases List.mem_append.mp mem with inPrefix | inHash
-    · exact lead b inPrefix
-    · exact ⟨(isHex_clean (valid.2 b inHash)).1, (isHex_clean (valid.2 b inHash)).2.1⟩
-  · simp [digestOf, digestPrefix]
+    refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
+    · intro mem
+      rcases List.mem_cons.mp mem with hEq | hIn
+      · exact (cleanB first (by simp [valid.1.1])).1 hEq.symm
+      · exact (cleanB 0x3A (valid.2 0x3A hIn)).1 rfl
+    · intro mem
+      rcases List.mem_cons.mp mem with hEq | hIn
+      · exact (cleanB first (by simp [valid.1.1])).2 hEq.symm
+      · exact (cleanB 0x00 (valid.2 0x00 hIn)).2 rfl
 
 end Terrane.Cache.Oci
