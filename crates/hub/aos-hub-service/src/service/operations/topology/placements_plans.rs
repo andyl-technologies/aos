@@ -720,6 +720,11 @@ impl RpcService {
                 "an authority-owned placement cannot be deleted".to_string(),
             ));
         }
+        if current.desired_state == "active" {
+            return Err(RpcError::FailedPrecondition(
+                "an active placement cannot be deleted directly; transition it to draining or offline first".to_string(),
+            ));
+        }
         let blockers = self
             .db
             .surface_placement_blockers(current.id)

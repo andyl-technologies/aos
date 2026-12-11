@@ -395,6 +395,63 @@ async fn verify_hybrid_ingress(
     };
     observation.authenticated_body();
 
+    // RUN-14 / LIFE-13: reject envelopes from stale deployment incarnations on
+    // every hybrid request, and refuse mutating hybrid requests while the
+    // database is quarantined pending post-restore reconciliation.
+    if let Some(db) = ingress_db.as_deref() {
+        let current_incarnation = match db.deployment_incarnation().await {
+            Ok(incarnation) => incarnation,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to read durable deployment incarnation for hybrid ingress"
+                );
+                return observation.response(
+                    observed_status_response(StatusCode::UNAUTHORIZED),
+                    "ingress_incarnation_check_failed",
+                );
+            }
+        };
+        if assertion.effective_incarnation() != current_incarnation {
+            tracing::warn!(
+                request_id = %assertion.request_id,
+                envelope_incarnation = assertion.effective_incarnation(),
+                current_incarnation,
+                "rejecting hybrid ingress envelope from mismatched deployment incarnation"
+            );
+            return observation.response(
+                observed_status_response(StatusCode::UNAUTHORIZED),
+                "ingress_incarnation_mismatch",
+            );
+        }
+        if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
+            match db.is_restore_reconciliation_pending().await {
+                Ok(true) => {
+                    tracing::warn!(
+                        request_id = %assertion.request_id,
+                        method = %assertion.method,
+                        "rejecting mutating hybrid ingress request while post-restore quarantine is active"
+                    );
+                    return observation.response(
+                        observed_status_response(StatusCode::SERVICE_UNAVAILABLE),
+                        "restore_quarantine_active",
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to read post-restore quarantine status for hybrid ingress"
+                    );
+                    return observation.response(
+                        observed_status_response(StatusCode::SERVICE_UNAVAILABLE),
+                        "restore_quarantine_check_failed",
+                    );
+                }
+            }
+        }
+    }
+
     if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
         let Some(db) = ingress_db.as_deref() else {
             tracing::warn!("rejecting mutating hybrid ingress request without replay database");
@@ -1431,6 +1488,7 @@ mod hybrid_ingress_tests {
             let assertion = HybridIngressAssertion {
                 version: 1,
                 deployment_id: "deployment-1".into(),
+                deployment_incarnation: None,
                 issued_at: now,
                 expires_at: now + 30,
                 request_id: "bulk-body-refusal".into(),
@@ -1511,6 +1569,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "console-header-request".into(),
@@ -1563,6 +1622,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "canonical-health-request".into(),
@@ -1652,6 +1712,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "request-1".into(),
@@ -1775,6 +1836,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "delivery-request-1".into(),
@@ -1851,6 +1913,7 @@ mod hybrid_ingress_tests {
         let original = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "live-origin-1".into(),
@@ -1942,6 +2005,7 @@ mod hybrid_ingress_tests {
         let post_assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "mutating-req-001".into(),
@@ -1984,7 +2048,7 @@ mod hybrid_ingress_tests {
             method: "GET".into(),
             body_sha256: aos_hub_db::hybrid_ingress::body_sha256(&[]),
             request_id: "safe-get-001".into(),
-            ..post_assertion
+            ..post_assertion.clone()
         };
         let signed_get = key.sign(&get_assertion).unwrap();
         for _ in 0..2 {
@@ -1999,5 +2063,74 @@ mod hybrid_ingress_tests {
                 StatusCode::OK
             );
         }
+
+        // RUN-14 / LIFE-13: after snapshot restore bumps deployment_incarnation
+        // and enters quarantine, pre-restore envelopes (incarnation 0) are
+        // rejected even for fresh request IDs, mutating requests at the new
+        // incarnation are refused with 503 while quarantined, and once
+        // reconciliation completes, new-incarnation requests succeed cleanly.
+        let fenced = db
+            .apply_post_restore_fencing(&aos_hub_db::db::RestoreFencingOptions {
+                restore_now: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(fenced.deployment_incarnation, 1);
+
+        let mut stale_incarnation = post_assertion.clone();
+        stale_incarnation.request_id = "pre-restore-001".into();
+        let stale_signed = key.sign(&stale_incarnation).unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&stale_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut quarantined_new = post_assertion.clone();
+        quarantined_new.request_id = "post-restore-quarantined-001".into();
+        quarantined_new.deployment_incarnation = Some(1);
+        let quarantined_signed = key.sign(&quarantined_new).unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&quarantined_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        db.reconcile_post_restore(&aos_hub_db::db::PostRestoreReconciliationEvidence {
+            expected_incarnation: 1,
+            reconciled_at: now + 1,
+            revocation_log: Some(aos_hub_db::db::RestoreRevocationLog::default()),
+            revoke_all_prerestore_tokens: false,
+            confirmed_open_direct_upload_sessions: vec![],
+            confirmed_open_oci_upload_sessions: vec![],
+            withdrawn_publication_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&quarantined_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        // Replaying the same post-restore envelope is still rejected.
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&quarantined_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

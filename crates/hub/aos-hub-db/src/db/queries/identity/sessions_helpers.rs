@@ -43,6 +43,15 @@ impl Database {
         let created_at: i64 = row.get(4)?;
         let last_seen_at: i64 = row.get(5)?;
         let expires_at: i64 = row.get(3)?;
+        // LIFE-14: sessions created at or before a snapshot restore floor never
+        // survive across a restore even if copied outside the archive filter.
+        let restore_rev = self.restore_revocation_state().await?;
+        if restore_rev
+            .floor_at
+            .is_some_and(|floor| created_at <= floor)
+        {
+            return Ok(None);
+        }
         // Strict inequality matches `Hub.Iam.Session.live`: a session is live
         // iff `now < expires_at && now < last_seen_at + idle && now < created_at + absolute`.
         let dead = now >= expires_at

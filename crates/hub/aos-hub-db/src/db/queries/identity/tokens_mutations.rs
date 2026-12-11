@@ -259,6 +259,13 @@ impl Database {
         if !aos_hub_model::domain::Scope::is_canonical(scope) {
             bail!("invalid stable authorization scope");
         }
+        self.require_not_restore_quarantined().await?;
+        if let Some(horizon) = self.restore_revocation_state().await?.horizon_at
+            && let Some(exp) = expires_at
+            && exp <= horizon
+        {
+            bail!("token expiry must exceed the post-restore revocation horizon");
+        }
         // Capture the owner incarnation before authorization reads. The
         // final INSERT must still observe that exact owner after every await.
         let owner_incarnation = self.ensure_principal_incarnation(owner).await?;
@@ -846,6 +853,7 @@ impl Database {
         if !aos_hub_model::domain::Scope::is_canonical(scope) {
             bail!("invalid stable authorization scope");
         }
+        self.require_not_restore_quarantined().await?;
         let secret = aos_hub_model::auth::device::new_device_code();
         let hash = aos_hub_model::auth::token::sha256_hex(&secret);
         let user_code = aos_hub_model::auth::device::new_user_code();

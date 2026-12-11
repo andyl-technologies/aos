@@ -4,10 +4,10 @@
 //! checks only genuine empty-body Distribution allocation and quota authority.
 
 use super::*;
-use aos_hub_db::hybrid_ingress::body_sha256;
+use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
 use aos_hub_db::hybrid_ingress::HybridIngressAssertion;
 use aos_hub_db::hybrid_ingress::HybridIngressKey;
-use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
+use aos_hub_db::hybrid_ingress::body_sha256;
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
@@ -86,6 +86,7 @@ async fn external_initial_distribution_allocation_checks_actor_without_direct_se
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "fixture-deployment".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: uuid::Uuid::new_v4().simple().to_string(),

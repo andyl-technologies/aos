@@ -51,11 +51,15 @@ impl Database {
         if now < 0 || !(1..=900).contains(&lease_seconds) {
             bail!("worker job claim timing is invalid");
         }
+        self.require_not_restore_quarantined().await?;
+        let incarnation = self.deployment_incarnation().await?;
+        let incarnation_str = incarnation.to_string();
         let lease_expires_at = now
             .checked_add(lease_seconds)
             .ok_or_else(|| anyhow::anyhow!("worker job lease expiry overflowed"))?;
 
-        let claim_token = uuid::Uuid::new_v4().simple().to_string();
+        let raw_nonce = uuid::Uuid::new_v4().simple().to_string();
+        let claim_token = super::format_incarnation_claim_token(incarnation, &raw_nonce)?;
         // Run admission insert and guarded lease transition inside one atomic
         // `checked_batch` transaction so concurrent consumers cannot race
         // across separate statements, leave unverified pending rows, or claim
@@ -81,6 +85,16 @@ impl Database {
                       WHERE operation_id = ?1
                         AND job_kind = ?5
                         AND payload_digest = ?6
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )
+                        AND COALESCE(
+                          (SELECT value FROM instance_config
+                            WHERE config_key = 'deployment_incarnation'),
+                          '0'
+                        ) = ?7
                         AND (state = 'pending'
                              OR (state = 'running' AND lease_expires_at <= ?4))",
                     vals![
@@ -89,7 +103,8 @@ impl Database {
                         lease_expires_at,
                         now,
                         job_kind,
-                        payload_digest
+                        payload_digest,
+                        incarnation_str
                     ],
                 )
                 .expecting(1),
@@ -146,6 +161,110 @@ impl Database {
         }
     }
 
+    /// Verifies that the durable worker-job claim lease is still owned by
+    /// `claim_token`, unexpired at `now`, bound to the current deployment
+    /// incarnation, and not blocked by post-restore quarantine (`RUN-8`,
+    /// `LIFE-16`).
+    ///
+    /// Callers must invoke this fence (or [`Self::renew_worker_job_claim`])
+    /// before performing side effects or enqueueing follow-up work so a slow
+    /// consumer whose lease was taken over cannot execute effects twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs or database failure.
+    pub async fn verify_worker_job_claim(
+        &self,
+        operation_id: &str,
+        claim_token: &str,
+        now: i64,
+    ) -> Result<bool> {
+        validate_hex_identity(operation_id, "worker job operation identity", &[32, 64])?;
+        let incarnation_str = validate_worker_claim_token(claim_token)?.to_string();
+        if now < 0 {
+            bail!("worker job verification time is invalid");
+        }
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM worker_job_executions
+                  WHERE operation_id = ?1
+                    AND state = 'running'
+                    AND claim_token = ?2
+                    AND lease_expires_at > ?3
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?4",
+                &vals![operation_id, claim_token, now, incarnation_str],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Renews a live worker-job claim lease under its exact claim token and
+    /// deployment incarnation (`RUN-8`).
+    ///
+    /// Returns `Ok(true)` if this consumer still owns the unexpired lease and
+    /// extended it, or `Ok(false)` if the claim expired, was taken over, or was
+    /// fenced by a restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs, invalid timing, or database
+    /// failure.
+    pub async fn renew_worker_job_claim(
+        &self,
+        operation_id: &str,
+        claim_token: &str,
+        now: i64,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        validate_hex_identity(operation_id, "worker job operation identity", &[32, 64])?;
+        let incarnation_str = validate_worker_claim_token(claim_token)?.to_string();
+        if now < 0 || !(1..=900).contains(&lease_seconds) {
+            bail!("worker job renewal timing is invalid");
+        }
+        let next_expires_at = now
+            .checked_add(lease_seconds)
+            .ok_or_else(|| anyhow::anyhow!("worker job lease expiry overflowed"))?;
+        let affected = self
+            .backend
+            .execute(
+                "UPDATE worker_job_executions
+                    SET lease_expires_at = ?4, updated_at = ?3
+                  WHERE operation_id = ?1
+                    AND state = 'running'
+                    AND claim_token = ?2
+                    AND lease_expires_at > ?3
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?5",
+                &vals![
+                    operation_id,
+                    claim_token,
+                    now,
+                    next_expires_at,
+                    incarnation_str
+                ],
+            )
+            .await?;
+        Ok(affected == 1)
+    }
+
     /// Commits successful completion under the active claim fence.
     ///
     /// # Errors
@@ -158,7 +277,7 @@ impl Database {
         completed_at: i64,
     ) -> Result<()> {
         validate_hex_identity(operation_id, "worker job operation identity", &[32, 64])?;
-        validate_hex_identity(claim_token, "worker job claim token", &[32])?;
+        let incarnation_str = validate_worker_claim_token(claim_token)?.to_string();
         if completed_at < 0 {
             bail!("worker job completion time is invalid");
         }
@@ -169,8 +288,14 @@ impl Database {
                         lease_expires_at = NULL, last_error = NULL,
                         updated_at = ?3, completed_at = ?3
                   WHERE operation_id = ?1 AND state = 'running'
-                    AND claim_token = ?2",
-                vals![operation_id, claim_token, completed_at],
+                    AND claim_token = ?2
+                    AND lease_expires_at > ?3
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?4",
+                vals![operation_id, claim_token, completed_at, incarnation_str],
                 1,
             )])
             .await
@@ -190,7 +315,7 @@ impl Database {
         now: i64,
     ) -> Result<()> {
         validate_hex_identity(operation_id, "worker job operation identity", &[32, 64])?;
-        validate_hex_identity(claim_token, "worker job claim token", &[32])?;
+        let incarnation_str = validate_worker_claim_token(claim_token)?.to_string();
         if error.is_empty() || error.len() > 8_192 || now < 0 {
             bail!("worker job failure evidence is invalid");
         }
@@ -201,11 +326,28 @@ impl Database {
                         lease_expires_at = NULL, last_error = ?3,
                         updated_at = ?4, completed_at = NULL
                   WHERE operation_id = ?1 AND state = 'running'
-                    AND claim_token = ?2",
-                vals![operation_id, claim_token, error, now],
+                    AND claim_token = ?2
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?5",
+                vals![operation_id, claim_token, error, now, incarnation_str],
                 1,
             )])
             .await
+    }
+}
+
+fn validate_worker_claim_token(claim_token: &str) -> Result<u64> {
+    if let Some((incarnation, nonce)) = super::parse_incarnation_claim_token(claim_token) {
+        validate_hex_identity(nonce, "worker job claim nonce", &[32])?;
+        Ok(incarnation)
+    } else if claim_token.starts_with("inc:") {
+        bail!("worker job claim token is malformed");
+    } else {
+        validate_hex_identity(claim_token, "worker job claim token", &[32])?;
+        Ok(0)
     }
 }
 
@@ -325,5 +467,93 @@ mod tests {
             .collect();
         assert_eq!(winners.len(), 1);
         assert_eq!(busy.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn effect_fence_verify_and_renew_reject_taken_over_expired_and_restored_claims() {
+        let db = Database::open_in_memory().await.unwrap();
+        let operation = "9".repeat(32);
+        let digest = "8".repeat(64);
+
+        let WorkerJobClaim::Acquired {
+            claim_token: first_token,
+            ..
+        } = db
+            .claim_worker_job(&operation, "run_cache_gc", &digest, 1_000, 60)
+            .await
+            .unwrap()
+        else {
+            panic!("expected initial claim");
+        };
+        assert!(first_token.starts_with("inc:0:"));
+        assert!(
+            db.verify_worker_job_claim(&operation, &first_token, 1_059)
+                .await
+                .unwrap()
+        );
+        // Expired lease fails effect verification before side effects run.
+        assert!(
+            !db.verify_worker_job_claim(&operation, &first_token, 1_060)
+                .await
+                .unwrap()
+        );
+        // Renewing a live lease extends its horizon.
+        assert!(
+            db.renew_worker_job_claim(&operation, &first_token, 1_050, 60)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.verify_worker_job_claim(&operation, &first_token, 1_109)
+                .await
+                .unwrap()
+        );
+
+        // Takeover after expiry fences the original consumer's effect verify & renew.
+        let WorkerJobClaim::Acquired {
+            claim_token: second_token,
+            attempt,
+        } = db
+            .claim_worker_job(&operation, "run_cache_gc", &digest, 1_111, 60)
+            .await
+            .unwrap()
+        else {
+            panic!("expected takeover claim");
+        };
+        assert_eq!(attempt, 2);
+        assert!(
+            !db.verify_worker_job_claim(&operation, &first_token, 1_112)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.renew_worker_job_claim(&operation, &first_token, 1_112, 60)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.verify_worker_job_claim(&operation, &second_token, 1_112)
+                .await
+                .unwrap()
+        );
+
+        // Post-restore fencing resets the running job and bumps incarnation,
+        // fencing the pre-restore holder's effect verify, renew, and complete.
+        db.apply_post_restore_fencing(&crate::db::RestoreFencingOptions {
+            restore_now: 1_115,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !db.verify_worker_job_claim(&operation, &second_token, 1_116)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.complete_worker_job(&operation, &second_token, 1_116)
+                .await
+                .is_err()
+        );
     }
 }

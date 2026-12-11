@@ -132,7 +132,7 @@ impl Database {
         let Some(row) = self
             .backend
             .query_opt(
-                "SELECT u.email, s.user_id, s.owner_incarnation
+                "SELECT u.email, s.user_id, s.owner_incarnation, s.created_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.id_hash = ?1
                    AND s.expires_at > ?2
@@ -150,6 +150,14 @@ impl Database {
         };
         let user_id: i64 = row.get(1)?;
         let owner_incarnation: String = row.get(2)?;
+        let created_at: i64 = row.get(3)?;
+        let restore_rev = self.restore_revocation_state().await?;
+        if restore_rev
+            .floor_at
+            .is_some_and(|floor| created_at <= floor)
+        {
+            return Ok(None);
+        }
         if direct_identity::validate_actor_incarnation(
             aos_hub_model::domain::Principal::user(user_id),
             &owner_incarnation,

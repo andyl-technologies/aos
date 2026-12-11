@@ -21,6 +21,7 @@ fn assertion(
     HybridIngressAssertion {
         version: 1,
         deployment_id: "guard-deployment".into(),
+        deployment_incarnation: None,
         issued_at: now,
         expires_at: now + 30,
         request_id: "guard-request".into(),

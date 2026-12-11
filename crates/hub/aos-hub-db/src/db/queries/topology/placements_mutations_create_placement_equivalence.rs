@@ -148,6 +148,14 @@ impl Database {
         lease_seconds: i64,
     ) -> Result<Option<TopologyOperationRecord>> {
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?;
+        let current_incarnation = self.deployment_incarnation().await?;
+        if claim_incarnation != current_incarnation {
+            bail!(
+                "placement scan claim token incarnation {claim_incarnation} does not match deployment incarnation {current_incarnation}"
+            );
+        }
+        self.require_not_restore_quarantined().await?;
         if lease_seconds <= 0 {
             bail!("placement scan claim lease must be positive");
         }
@@ -158,6 +166,7 @@ impl Database {
         let claimed_version = expected_version
             .checked_add(1)
             .context("placement scan claim version overflowed")?;
+        let incarnation_str = claim_incarnation.to_string();
         let result = self
             .backend
             .checked_batch(&[
@@ -170,13 +179,23 @@ impl Database {
                      WHERE operation_id = ?1 AND operation_kind IN
                        ('scan_placement', 'replicate_placement', 'repair_placement')
                        AND resource_version = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM instance_config
+                          WHERE config_key = 'restore_reconciliation_pending'
+                            AND value IN ('1', 'true', 'on')
+                       )
+                       AND COALESCE(
+                         (SELECT value FROM instance_config
+                           WHERE config_key = 'deployment_incarnation'),
+                         '0'
+                       ) = ?4
                        AND (state = 'pending' OR (state = 'running' AND (
                          NOT EXISTS (SELECT 1 FROM placement_scan_claims claim
                            WHERE claim.operation_id = topology_operations.operation_id)
                          OR EXISTS (SELECT 1 FROM placement_scan_claims claim
                            WHERE claim.operation_id = topology_operations.operation_id
                              AND claim.lease_expires_at <= ?3))))",
-                    vals![operation_id, expected_version, now],
+                    vals![operation_id, expected_version, now, incarnation_str],
                 )
                 .expecting(1),
                 Statement::new(
@@ -252,6 +271,7 @@ impl Database {
         lease_seconds: i64,
     ) -> Result<()> {
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if lease_seconds <= 0 {
             bail!("placement scan claim lease must be positive");
         }
@@ -267,6 +287,11 @@ impl Database {
                  SET heartbeat_at = ?4, lease_expires_at = ?5
                  WHERE operation_id = ?1 AND operation_resource_version = ?2
                    AND claim_token = ?3 AND lease_expires_at > ?4
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?6
                    AND EXISTS (SELECT 1 FROM topology_operations operation
                      WHERE operation.operation_id = ?1
                        AND operation.resource_version = ?2
@@ -276,11 +301,62 @@ impl Database {
                     expected_version,
                     claim_token,
                     heartbeat_at,
-                    lease_expires_at
+                    lease_expires_at,
+                    claim_incarnation
                 ],
             )
             .expecting(1)])
             .await
+    }
+
+    /// Checks whether a placement scan claim is still live at `now` and bound
+    /// to the current durable deployment incarnation (`RUN-9`, `RUN-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs or database failure.
+    pub async fn verify_surface_placement_scan_claim(
+        &self,
+        operation_id: &str,
+        expected_version: i64,
+        claim_token: &str,
+        now: i64,
+    ) -> Result<bool> {
+        validate_key_bytes(operation_id, "placement scan operation id", 64)?;
+        validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM placement_scan_claims claim
+                  JOIN topology_operations operation
+                    ON operation.operation_id = claim.operation_id
+                 WHERE claim.operation_id = ?1
+                   AND claim.operation_resource_version = ?2
+                   AND claim.claim_token = ?3
+                   AND claim.lease_expires_at > ?4
+                   AND operation.resource_version = ?2
+                   AND operation.state = 'running'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?5",
+                &vals![
+                    operation_id,
+                    expected_version,
+                    claim_token,
+                    now,
+                    claim_incarnation
+                ],
+            )
+            .await?;
+        Ok(row.is_some())
     }
 
     /// Terminalizes one live physical-placement operation under its exact claim.
@@ -306,6 +382,7 @@ impl Database {
     ) -> Result<bool> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if !matches!((state, error), ("succeeded", None) | ("failed", Some(_))) {
             bail!("placement scan terminal state and error are inconsistent");
         }
@@ -328,6 +405,11 @@ impl Database {
                    AND operation_kind IN
                      ('scan_placement', 'replicate_placement', 'repair_placement')
                    AND state = 'running'
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?10
                    AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                      WHERE claim.operation_id = topology_operations.operation_id
                        AND claim.operation_resource_version = ?2
@@ -342,7 +424,8 @@ impl Database {
                     progress_total,
                     detail_json,
                     error,
-                    finished_at
+                    finished_at,
+                    claim_incarnation
                 ],
             )
             .await?;

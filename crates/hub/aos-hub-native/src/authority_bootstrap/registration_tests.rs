@@ -3,10 +3,10 @@
 //! SQL validation is performed only by the real controller. The TLS producer
 //! supplies controlled replies; these tests do not qualify a physical provider.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
-use super::credential_custody::{custody_client, CustodyFault};
+use super::credential_custody::{CustodyFault, custody_client};
 use super::*;
 
 pub(super) struct ResolverSpy {
@@ -80,8 +80,8 @@ impl Api {
         method: &str,
         value: Value,
     ) -> (axum::http::StatusCode, Value) {
-        use aos_hub_db::hybrid_ingress::HybridIngressAssertion;
         use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
+        use aos_hub_db::hybrid_ingress::HybridIngressAssertion;
 
         let path = format!("/aos.hub.v1.{service}/{method}");
         let body = serde_json::to_vec(&value).unwrap();
@@ -97,6 +97,7 @@ impl Api {
             let assertion = HybridIngressAssertion {
                 version: 1,
                 deployment_id: "qualification-deployment".into(),
+                deployment_incarnation: None,
                 issued_at: now,
                 expires_at: now + 30,
                 request_id: format!(
@@ -195,8 +196,8 @@ pub(super) fn credential_request(binding: &Value, purpose: &str, generation: i64
 }
 
 #[tokio::test]
-async fn hybrid_public_controls_register_stage_validate_retry_adopt_and_rotate_without_native_material(
-) {
+async fn hybrid_public_controls_register_stage_validate_retry_adopt_and_rotate_without_native_material()
+ {
     use aos_hub_native::storage_work::HybridStorageCredentialProbeProvider;
     use aos_hub_service::topology_probe::DomainProbeController;
     use aos_hub_service::topology_probe::DomainTlsProbeVerifier;
@@ -243,10 +244,12 @@ async fn hybrid_public_controls_register_stage_validate_retry_adopt_and_rotate_w
             .await
             .unwrap()
             .unwrap();
-        assert!(client
-            .ensure_remote_binding_snapshot(&fixture.db, &current_binding)
-            .await
-            .is_err());
+        assert!(
+            client
+                .ensure_remote_binding_snapshot(&fixture.db, &current_binding)
+                .await
+                .is_err()
+        );
         let operation = api.reviewed("BindingService", "PlanValidateBindingCredential", "ValidateBindingCredential",
             json!({"bindingId":binding["stableId"], "purpose":purpose, "generation":credential["generation"],
                 "expectedResourceVersion":credential["resourceVersion"]}),
@@ -336,15 +339,18 @@ async fn hybrid_public_controls_register_stage_validate_retry_adopt_and_rotate_w
         )
         .await;
     assert_eq!(rotated["credential"]["validationState"], "unknown");
-    assert!(cold
-        .ensure_remote_binding_snapshot(&fixture.db, &current)
-        .await
-        .is_err());
+    assert!(
+        cold.ensure_remote_binding_snapshot(&fixture.db, &current)
+            .await
+            .is_err()
+    );
     assert!(cold.acknowledged_binding_snapshot(current.id).is_err());
     assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
     server.abort();
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
+    unsafe {
+        std::env::remove_var("SSL_CERT_FILE");
+    }
 }
 
 #[tokio::test]
@@ -364,12 +370,14 @@ async fn native_public_registration_still_resolves_and_checks_provider_bytes() {
         .await;
     assert!(!status.is_success());
     assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
-    assert!(fixture
-        .db
-        .current_binding_credential(fixture.binding_id, "read")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .db
+            .current_binding_credential(fixture.binding_id, "read")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let result = api
         .reviewed(
             "BindingService",
@@ -447,14 +455,18 @@ async fn public_credential_apply_rejects_replaced_binding_identity_after_plannin
         "idempotencyKey":"binding-race-apply"
     })).await;
     assert!(!status.is_success());
-    assert!(fixture
-        .db
-        .current_binding_credential(fixture.binding_id, "read")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .db
+            .current_binding_credential(fixture.binding_id, "read")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
     server.abort();
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::remove_var("SSL_CERT_FILE"); }
+    unsafe {
+        std::env::remove_var("SSL_CERT_FILE");
+    }
 }

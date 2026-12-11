@@ -37,7 +37,10 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
             );
             Ok(None)
         }
-        "password_login" | "caches_public" => {
+        "password_login"
+        | "caches_public"
+        | "restore_reconciliation_pending"
+        | "restore_revocation_sync_pending" => {
             ensure!(
                 matches!(value, "on" | "off" | "true" | "false" | "0" | "1"),
                 "snapshot boolean setting is unknown"
@@ -51,13 +54,27 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
             );
             Ok(None)
         }
-        "session_lifetime_secs" | "max_upload_bytes" => {
+        "session_lifetime_secs"
+        | "max_upload_bytes"
+        | "deployment_incarnation"
+        | "restore_revocation_floor_at"
+        | "restore_revocation_horizon_at" => {
             let integer = value
                 .parse::<i64>()
                 .map_err(|_| anyhow::anyhow!("snapshot numeric setting is invalid"))?;
             ensure!(
                 integer >= 0 && integer.to_string() == value,
                 "snapshot numeric setting is invalid"
+            );
+            Ok(None)
+        }
+        "minimum_serving_generation" => {
+            let integer = value
+                .parse::<usize>()
+                .map_err(|_| anyhow::anyhow!("snapshot minimum serving generation is invalid"))?;
+            ensure!(
+                integer >= 1 && integer.to_string() == value,
+                "snapshot minimum serving generation is invalid"
             );
             Ok(None)
         }
