@@ -41,6 +41,8 @@ impl SingleScheduler {
                 emit_boundary,
             )?;
             let configuration = staged.step_quantum(&decisions)?;
+            let quantum_index = staged.quanta;
+            let committed_control = !decisions.is_empty() || topology_recomputed || clock_advanced;
             if !decisions.is_empty() {
                 staged.configuration = configuration.clone();
                 staged.quanta = staged.quanta.saturating_add(1);
@@ -50,6 +52,18 @@ impl SingleScheduler {
                 staged.yield_to_control_inbox();
             }
             staged.commit_control_applications(control_applications);
+            if committed_control {
+                let committed_ticks = staged.frontier.ticks;
+                let event_count = event_log.entries.len();
+                staged.emit_scheduler_formal_event(|| {
+                    crate::formal_trace::FormalTraceEvent::SchedulerCommit {
+                        quantum_index,
+                        committed_ticks,
+                        worker_count: 0,
+                        event_count,
+                    }
+                });
+            }
             let outcome = QuantumOutcome {
                 configuration,
                 frontier: staged.frontier,
@@ -70,6 +84,21 @@ impl SingleScheduler {
                 outcomes: vec![outcome],
             });
         }
+
+        staged.emit_scheduler_formal_event(|| {
+            let floor_ticks = staged.frontier.ticks;
+            let horizon_ticks = runs
+                .iter()
+                .map(|run| run.plan.projected_target_time.ticks)
+                .max()
+                .unwrap_or(floor_ticks);
+            crate::formal_trace::FormalTraceEvent::SchedulerPick {
+                quantum_index: staged.quanta,
+                floor_ticks,
+                horizon_ticks,
+                node_count: runs.len(),
+            }
+        });
 
         let mut ordered_runs = runs
             .into_iter()
@@ -210,6 +239,7 @@ impl SingleScheduler {
         self.settled_fixed_input_events
             .retain(|event| event.key.consumer() != &selected_node);
         self.frontier = frontier_for(&self.nodes, Some(self.frontier))?;
+        let committed_quantum_index = self.quanta;
         self.quanta = self.quanta.saturating_add(1);
         self.last_advance = Some(NodeAdvance {
             node: selected_node.clone(),
@@ -224,6 +254,16 @@ impl SingleScheduler {
             self.record_run_subdivision(subdivision, run.plan.ceiling.clone());
         }
         self.commit_preemption_applications(run.preemptions);
+        let committed_ticks = self.frontier.ticks;
+        let event_count = event_log.entries.len();
+        self.emit_scheduler_formal_event(|| {
+            crate::formal_trace::FormalTraceEvent::SchedulerCommit {
+                quantum_index: committed_quantum_index,
+                committed_ticks,
+                worker_count: 1,
+                event_count,
+            }
+        });
 
         Ok(QuantumOutcome {
             configuration,
@@ -296,6 +336,9 @@ impl SingleScheduler {
                     emit_boundary,
                 )?;
                 let configuration = self.step_quantum(&decisions)?;
+                let quantum_index = self.quanta;
+                let committed_control =
+                    !decisions.is_empty() || topology_recomputed || clock_advanced;
                 if !decisions.is_empty() {
                     self.configuration = configuration.clone();
                     self.quanta = self.quanta.saturating_add(1);
@@ -306,6 +349,18 @@ impl SingleScheduler {
                     self.yield_to_control_inbox();
                 }
                 self.commit_control_applications(std::mem::take(&mut control_applications));
+                if committed_control {
+                    let committed_ticks = self.frontier.ticks;
+                    let event_count = event_log.entries.len();
+                    self.emit_scheduler_formal_event(|| {
+                        crate::formal_trace::FormalTraceEvent::SchedulerCommit {
+                            quantum_index,
+                            committed_ticks,
+                            worker_count: 0,
+                            event_count,
+                        }
+                    });
+                }
                 return Ok(QuantumOutcome {
                     configuration,
                     frontier: self.frontier,
@@ -328,6 +383,14 @@ impl SingleScheduler {
             let critical_section = SchedulerCriticalSection::enter(self);
             critical_section.advance_plan(candidate)?
         };
+        let quantum_index = self.quanta;
+        let floor_ticks = self.frontier.ticks;
+        self.emit_scheduler_formal_event(|| crate::formal_trace::FormalTraceEvent::SchedulerPick {
+            quantum_index,
+            floor_ticks,
+            horizon_ticks: plan.projected_target_time.ticks,
+            node_count: 1,
+        });
 
         let selected_node = plan.node.clone();
         let before = plan.before;
@@ -383,6 +446,16 @@ impl SingleScheduler {
             self.record_run_subdivision(subdivision, plan.ceiling.clone());
         }
         self.commit_preemption_applications(preemptions);
+        let committed_ticks = self.frontier.ticks;
+        let event_count = event_log.entries.len();
+        self.emit_scheduler_formal_event(|| {
+            crate::formal_trace::FormalTraceEvent::SchedulerCommit {
+                quantum_index,
+                committed_ticks,
+                worker_count: 1,
+                event_count,
+            }
+        });
 
         Ok(QuantumOutcome {
             configuration,

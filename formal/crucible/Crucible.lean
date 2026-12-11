@@ -5,15 +5,28 @@ import Crucible.Core.Relation
 import Crucible.Core.Rng
 import Crucible.Core.Time
 import Crucible.Core.Trace
+import Crucible.Engine.Scheduler.Admission
+import Crucible.Engine.Scheduler.Concurrent
+import Crucible.Engine.Scheduler.HeldStop
+import Crucible.Engine.Scheduler.Horizon
+import Crucible.Engine.Scheduler.RunJournal
 import Crucible.NodeContract
 import Crucible.Programs
+import Crucible.Protocol.Control
+import Crucible.Protocol.Shmem
+import Crucible.Protocol.SpscRing
+import Crucible.Vm.RrBoundary
 
 /-!
 # Crucible formal model
 
 Lean 4 specification of Crucible's deterministic simulation core, universal
-node contract (`WorldActivationBarrier`), trace coverage requirements, and
-nine-program privilege and license boundaries.
+node contract (`WorldActivationBarrier`), host/plugin process boundary
+(`NodeSlot` rendezvous, bounded SPSC ring, `ControlLifecycle`, QEMU 8-state
+`RRCrucibleSimExecState` & fault-active mask), authoritative scheduler spine
+(conservative horizon, concurrent host-worker confluence, sealed RUN admission,
+fail-closed held-stop poisoning, and 8 MiB Run Journal sealing), trace coverage
+policy, and nine-program privilege and license boundaries.
 
 ## Module map
 
@@ -34,5 +47,24 @@ nine-program privilege and license boundaries.
 * `Crucible.NodeContract` — 6-part model of `WorldActivationBarrier` with
   ascending activation, descending rollback/shutdown, safety/reachability
   theorems, and the `skipReverseRollback` counterexample.
+* `Crucible.Protocol.Shmem` — `NodeSlot` shared-memory rendezvous, ceiling
+  non-overrun, idle preservation, lost-wakeup impossibility, and the
+  `clearWakeBeforeCheck` counterexample.
+* `Crucible.Protocol.SpscRing` — bounded lock-free SPSC ring occupancy, exact
+  FIFO preservation, and the `omitCapacityGuard` overwrite counterexample.
+* `Crucible.Protocol.Control` — `ControlLifecycle` state machine, run-phase
+  `ControlFrameDuringRun` separation, and weakened counterexample.
+* `Crucible.Vm.RrBoundary` — exact 8-state `RRCrucibleSimExecState` machine,
+  `qemu_crucible_fault_active_mask` conservativity, deadlock-free completion,
+  and the `skipAbaGenCheck` counterexample.
+* `Crucible.Engine.Scheduler.Horizon` — `ConservativeFloor` ceiling safety and
+  `SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA = 1`.
+* `Crucible.Engine.Scheduler.Concurrent` — `SchedulerConcurrentRunSet` parallel
+  host-worker confluence (`host_worker_confluence`, `parallel_equals_serial`).
+* `Crucible.Engine.Scheduler.Admission` — `PreparedRunAdmission` epoch/context
+  replanning safety and semantic-horizon immutability.
+* `Crucible.Engine.Scheduler.HeldStop` — `HeldHostStop` fail-closed poisoning.
+* `Crucible.Engine.Scheduler.RunJournal` — `RunJournal` 8 MiB size-and-stop-only
+  sealing invariance across checkpoint, pause, fork, wall-clock, and worker count.
 * `Crucible.Programs` — nine-program architectural table and boundary theorems.
 -/

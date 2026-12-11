@@ -72,6 +72,8 @@ pub use node_step_gate::{
 pub use rr_control_boundary_trace::{
     QemuRrControlBoundaryTraceError, QemuRrControlBoundaryTracePhase,
     QemuRrControlBoundaryTraceRecord, parse_qemu_rr_control_boundary_trace,
+    qemu_rr_exec_state_name, to_formal_trace_events as qemu_rr_control_boundary_to_formal_events,
+    to_formal_trace_ndjson as qemu_rr_control_boundary_to_formal_ndjson,
 };
 pub use runtime_determinism_trace::{
     QemuRuntimeDeterminismIdlePhase, QemuRuntimeDeterminismIdleRecord,

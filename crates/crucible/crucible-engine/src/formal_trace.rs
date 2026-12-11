@@ -21,8 +21,9 @@
 
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -876,6 +877,102 @@ pub enum FormalTraceEvent {
         /// `true` if at least one node reported a teardown error.
         had_error: bool,
     },
+
+    /// Snapshot of one node's shared-memory advance-ceiling slot state.
+    ShmemSlotSnapshot {
+        /// Logical identifier of the node owning the slot.
+        node_id: String,
+        /// Published virtual-time advance ceiling in ticks.
+        ceiling_ticks: u64,
+        /// Virtual time reached by the node in ticks.
+        reached_ticks: u64,
+        /// Current shared-memory wake signal sequence.
+        wake_signal: u32,
+        /// Current host-publication signal sequence.
+        host_publication_signal: u32,
+        /// Canonical wire label for the slot status word.
+        status: String,
+    },
+
+    /// One QEMU record/replay control-boundary state transition.
+    RrBoundaryTransition {
+        /// Logical identifier of the QEMU node emitting the boundary transition.
+        node_id: String,
+        /// Prior RR control-boundary state name.
+        from_state: String,
+        /// Resulting RR control-boundary state name.
+        to_state: String,
+        /// Transition reason or protocol phase label.
+        reason: String,
+        /// Virtual time coordinate associated with the transition in ticks.
+        virtual_time_ticks: u64,
+    },
+
+    /// One host-to-QEMU control-channel lifecycle state transition.
+    ControlLifecycleTransition {
+        /// Logical identifier of the supervised node.
+        node_id: String,
+        /// Prior control-plane lifecycle state name.
+        from_state: String,
+        /// Resulting control-plane lifecycle state name.
+        to_state: String,
+        /// Control frame kind driving the transition.
+        frame_kind: String,
+    },
+
+    /// Authoritative scheduler PICK selected a quantum advance window.
+    SchedulerPick {
+        /// Zero-based scheduler quantum index being picked.
+        quantum_index: u64,
+        /// Conservative shared frontier floor before advancing in ticks.
+        floor_ticks: u64,
+        /// Target advance horizon selected for this quantum in ticks.
+        horizon_ticks: u64,
+        /// Number of scheduler nodes selected for execution in this quantum.
+        node_count: usize,
+    },
+
+    /// Authoritative scheduler commit finalized one quantum boundary.
+    SchedulerCommit {
+        /// Zero-based scheduler quantum index that committed.
+        quantum_index: u64,
+        /// Committed shared virtual-time frontier after the quantum in ticks.
+        committed_ticks: u64,
+        /// Number of node workers committed by this boundary.
+        worker_count: usize,
+        /// Number of resolved events and log entries emitted at this boundary.
+        event_count: usize,
+    },
+
+    /// Scheduler replanned an active physical admission window at an input boundary.
+    SchedulerAdmissionReplan {
+        /// Zero-based scheduler quantum index at which replanning occurred.
+        quantum_index: u64,
+        /// Publication epoch or sequence associated with the replanned admission.
+        epoch: u64,
+        /// Canonical reason for replanning the physical admission window.
+        reason: String,
+    },
+
+    /// Scheduler retained or poisoned a held host stop awaiting settlement.
+    SchedulerHeldStop {
+        /// Logical identifier of the node associated with the held stop.
+        node_id: String,
+        /// Canonical reason describing the held stop or poison transition.
+        reason: String,
+        /// `true` when the held host continuation is poisoned fail-closed.
+        poisoned: bool,
+    },
+
+    /// Unified Run Journal sealed a content-addressed segment.
+    SchedulerRunJournalSealed {
+        /// Zero-based index of the newly sealed journal segment.
+        segment_index: u64,
+        /// Encoded byte length of the sealed segment.
+        byte_len: u64,
+        /// Canonical reason triggering the seal (`"size_threshold"` or `"modeled_stop"`).
+        stop_reason: String,
+    },
 }
 
 impl FormalTraceEvent {
@@ -894,6 +991,14 @@ impl FormalTraceEvent {
             | Self::BarrierNodeCheckpointCaptured { .. }
             | Self::BarrierNodeCheckpointRestored { .. }
             | Self::BarrierShutDown { .. } => TraceChannel::BARRIER,
+            Self::ShmemSlotSnapshot { .. }
+            | Self::RrBoundaryTransition { .. }
+            | Self::ControlLifecycleTransition { .. } => TraceChannel::SHMEM_RR,
+            Self::SchedulerPick { .. }
+            | Self::SchedulerCommit { .. }
+            | Self::SchedulerAdmissionReplan { .. }
+            | Self::SchedulerHeldStop { .. }
+            | Self::SchedulerRunJournalSealed { .. } => TraceChannel::SCHEDULER,
         }
     }
 
@@ -912,7 +1017,68 @@ impl FormalTraceEvent {
             Self::BarrierNodeCheckpointCaptured { .. } => "barrier_node_checkpoint_captured",
             Self::BarrierNodeCheckpointRestored { .. } => "barrier_node_checkpoint_restored",
             Self::BarrierShutDown { .. } => "barrier_shut_down",
+            Self::ShmemSlotSnapshot { .. } => "shmem_slot_snapshot",
+            Self::RrBoundaryTransition { .. } => "rr_boundary_transition",
+            Self::ControlLifecycleTransition { .. } => "control_lifecycle_transition",
+            Self::SchedulerPick { .. } => "scheduler_pick",
+            Self::SchedulerCommit { .. } => "scheduler_commit",
+            Self::SchedulerAdmissionReplan { .. } => "scheduler_admission_replan",
+            Self::SchedulerHeldStop { .. } => "scheduler_held_stop",
+            Self::SchedulerRunJournalSealed { .. } => "scheduler_run_journal_sealed",
         }
+    }
+}
+
+/// Cloneable, `Debug`-compatible slot holding an optional [`FormalEventSink`].
+///
+/// Centralizes channel-mask gating and panic isolation (`catch_unwind`) so
+/// engine components incur zero allocation and zero perturbation when no sink
+/// is attached or when the target channel is disabled.
+#[derive(Clone, Default)]
+pub(crate) struct FormalSinkSlot {
+    sink: Option<Arc<dyn FormalEventSink>>,
+}
+
+impl fmt::Debug for FormalSinkSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.sink {
+            Some(sink) => f
+                .debug_struct("FormalSinkSlot")
+                .field("mask", &sink.channel_mask())
+                .finish(),
+            None => f.write_str("FormalSinkSlot(None)"),
+        }
+    }
+}
+
+impl FormalSinkSlot {
+    /// Creates an empty slot with no attached sink.
+    pub(crate) const fn none() -> Self {
+        Self { sink: None }
+    }
+
+    /// Replaces or clears the attached sink.
+    pub(crate) fn set(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.sink = sink;
+    }
+
+    /// Returns a cloned handle to the currently attached sink, if any.
+    pub(crate) fn cloned_sink(&self) -> Option<Arc<dyn FormalEventSink>> {
+        self.sink.as_ref().map(Arc::clone)
+    }
+
+    /// Emits a lazily constructed [`FormalTraceEvent`] if a sink is attached
+    /// and enables `channel`, isolating any sink panic via `catch_unwind`.
+    #[inline]
+    pub(crate) fn emit(&self, channel: TraceChannel, make: impl FnOnce() -> FormalTraceEvent) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        if !sink.channel_mask().contains(channel) {
+            return;
+        }
+        let event = make();
+        let _ = catch_unwind(AssertUnwindSafe(|| sink.record(event)));
     }
 }
 
@@ -1405,5 +1571,149 @@ mod tests {
         assert_eq!(drained, events);
         assert!(sink.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn shmem_rr_and_scheduler_events_roundtrip_and_respect_channel_masks() -> TestResult {
+        let shmem_events = vec![
+            FormalTraceEvent::ShmemSlotSnapshot {
+                node_id: "node-0".to_owned(),
+                ceiling_ticks: 5_000,
+                reached_ticks: 4_950,
+                wake_signal: 3,
+                host_publication_signal: 2,
+                status: "idle".to_owned(),
+            },
+            FormalTraceEvent::RrBoundaryTransition {
+                node_id: "node-0".to_owned(),
+                from_state: "idle".to_owned(),
+                to_state: "idle_wake_pending".to_owned(),
+                reason: "ack".to_owned(),
+                virtual_time_ticks: 5_000,
+            },
+            FormalTraceEvent::ControlLifecycleTransition {
+                node_id: "node-0".to_owned(),
+                from_state: "ready".to_owned(),
+                to_state: "running".to_owned(),
+                frame_kind: "step".to_owned(),
+            },
+        ];
+
+        let scheduler_events = vec![
+            FormalTraceEvent::SchedulerPick {
+                quantum_index: 0,
+                floor_ticks: 0,
+                horizon_ticks: 1_000,
+                node_count: 2,
+            },
+            FormalTraceEvent::SchedulerCommit {
+                quantum_index: 0,
+                committed_ticks: 1_000,
+                worker_count: 2,
+                event_count: 3,
+            },
+            FormalTraceEvent::SchedulerAdmissionReplan {
+                quantum_index: 1,
+                epoch: 7,
+                reason: "physical_input_boundary".to_owned(),
+            },
+            FormalTraceEvent::SchedulerHeldStop {
+                node_id: "node-0".to_owned(),
+                reason: "guest_selectable".to_owned(),
+                poisoned: false,
+            },
+            FormalTraceEvent::SchedulerRunJournalSealed {
+                segment_index: 0,
+                byte_len: 1024,
+                stop_reason: "modeled_stop".to_owned(),
+            },
+        ];
+
+        let shmem_sink = VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask());
+        let sched_sink = VecFormalEventSink::new(TraceChannel::SCHEDULER.mask());
+
+        for event in &shmem_events {
+            assert_eq!(event.channel(), TraceChannel::SHMEM_RR);
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(event.kind_name())
+            );
+            let decoded: FormalTraceEvent = serde_json::from_value(value)?;
+            assert_eq!(&decoded, event);
+
+            shmem_sink.record(event.clone());
+            sched_sink.record(event.clone());
+        }
+
+        for event in &scheduler_events {
+            assert_eq!(event.channel(), TraceChannel::SCHEDULER);
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(event.kind_name())
+            );
+            let decoded: FormalTraceEvent = serde_json::from_value(value)?;
+            assert_eq!(&decoded, event);
+
+            shmem_sink.record(event.clone());
+            sched_sink.record(event.clone());
+        }
+
+        assert_eq!(shmem_sink.snapshot(), shmem_events);
+        assert_eq!(sched_sink.snapshot(), scheduler_events);
+
+        let ndjson = sched_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), scheduler_events.len());
+        for (line, expected) in lines.iter().zip(&scheduler_events) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn formal_sink_slot_gates_channel_and_isolates_panics() {
+        struct PanickingSink;
+        impl FormalEventSink for PanickingSink {
+            fn channel_mask(&self) -> TraceChannelMask {
+                TraceChannel::SCHEDULER.mask()
+            }
+            fn record(&self, _event: FormalTraceEvent) {
+                panic!("observer panic must never escape into simulation");
+            }
+        }
+
+        let mut slot = FormalSinkSlot::none();
+        let mut called = false;
+        slot.emit(TraceChannel::SCHEDULER, || {
+            called = true;
+            FormalTraceEvent::SchedulerHeldStop {
+                node_id: "node-a".to_owned(),
+                reason: "noop".to_owned(),
+                poisoned: false,
+            }
+        });
+        assert!(!called);
+
+        slot.set(Some(Arc::new(PanickingSink)));
+        slot.emit(TraceChannel::BARRIER, || {
+            called = true;
+            FormalTraceEvent::BarrierNodePaused {
+                node_id: "node-a".to_owned(),
+            }
+        });
+        assert!(!called);
+
+        slot.emit(TraceChannel::SCHEDULER, || {
+            called = true;
+            FormalTraceEvent::SchedulerHeldStop {
+                node_id: "node-a".to_owned(),
+                reason: "panic_test".to_owned(),
+                poisoned: true,
+            }
+        });
+        assert!(called);
     }
 }
