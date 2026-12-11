@@ -401,6 +401,7 @@ fn BoundaryRevisionRow(
     let observation = revision.observation.clone().unwrap_or_default();
     let mode = RwSignal::new("overlap".to_string());
     let make_default = RwSignal::new(true);
+    let pin_resolutions = RwSignal::new(Vec::<crate::topology_models::PinResolutionDraft>::new());
     let pending = RwSignal::new(None::<(PendingPlan, BoundaryLifecycleAction)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -408,6 +409,7 @@ fn BoundaryRevisionRow(
         move || {
             let _ = mode.get();
             let _ = make_default.get();
+            let _ = pin_resolutions.get();
         },
         pending,
         error,
@@ -421,19 +423,21 @@ fn BoundaryRevisionRow(
             BoundaryLifecycleAction::Activate => "boundary-activate",
             BoundaryLifecycleAction::Retire => "boundary-retire",
         });
-        let request = aos_hub_api::PlanNetworkPolicyLifecycleRequest {
-            boundary_id: request_revision.boundary_id.clone(),
-            revision: request_revision.revision,
-            activation_mode: if action == BoundaryLifecycleAction::Activate {
-                mode.get_untracked()
-            } else {
-                String::new()
-            },
-            default_for_new_plans: action == BoundaryLifecycleAction::Activate
-                && make_default.get_untracked(),
-            expected_resource_version: lifecycle_version.clone(),
-            idempotency_key: idempotency_key.clone(),
-            pin_resolutions: Vec::new(),
+        let request = match crate::topology_models::plan_network_policy_lifecycle_request(
+            &request_revision.boundary_id,
+            request_revision.revision,
+            action == BoundaryLifecycleAction::Activate,
+            &mode.get_untracked(),
+            make_default.get_untracked(),
+            &lifecycle_version,
+            idempotency_key.clone(),
+            &pin_resolutions.get_untracked(),
+        ) {
+            Ok(request) => request,
+            Err(detail) => {
+                error.set(Some(detail));
+                return;
+            }
         };
         let path = match action {
             BoundaryLifecycleAction::Activate => {
@@ -491,6 +495,7 @@ fn BoundaryRevisionRow(
     });
     let lifecycle_label = crate::topology_models::display_state(&lifecycle.state);
     let observation_label = crate::topology_models::display_state(&observation.state);
+    let is_staged = lifecycle.state == "staged";
     view! {
         <div class="revision-card">
             <div class="compact-list-row">
@@ -504,7 +509,7 @@ fn BoundaryRevisionRow(
             {(!observation.error.is_empty()).then(|| view! { <InlineError detail=observation.error.clone()/> })}
             {(can_manage && matches!(lifecycle.state.as_str(), "staged" | "active" | "retiring")).then(|| view! {
                 <div class="inline-controls">
-                    {(lifecycle.state == "staged").then(|| view! {
+                    {is_staged.then(|| view! {
                         <select prop:value=move || mode.get() on:change=move |event| mode.set(event_target_value(&event))>
                             <option value="overlap">"Overlap"</option>
                             <option value="coordinated">"Coordinated"</option>
@@ -520,8 +525,41 @@ fn BoundaryRevisionRow(
                     })}
                 </div>
             })}
+            {(can_manage && is_staged).then(|| view! {
+                {move || (mode.get() == "coordinated").then(|| view! {
+                    <PinResolutionEditor
+                        drafts=pin_resolutions
+                        heading="Coordinated activation pin resolutions"
+                    />
+                })}
+            })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|(reviewed, _)| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            {move || pending.get().map(|(reviewed, _)| {
+                let pin_impacts = reviewed.plan.pin_impacts.clone();
+                let sync_impacts = pin_impacts.clone();
+                view! {
+                    {(!pin_impacts.is_empty()).then(|| view! {
+                        <PinImpactsList impacts=pin_impacts/>
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                on:click=move |_| {
+                                    pin_resolutions.update(|rows| {
+                                        *rows = crate::topology_models::merge_pin_resolution_drafts_from_impacts(
+                                            rows,
+                                            &sync_impacts,
+                                        );
+                                    });
+                                }
+                            >
+                                "Populate resolutions from plan impacts"
+                            </button>
+                        </div>
+                    })}
+                    <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                }
+            })}
         </div>
     }
 }
@@ -746,18 +784,38 @@ fn BoundaryGrantRow(
     grant: aos_hub_api::ConsumerScopeGrant,
     can_grant: bool,
 ) -> impl IntoView {
+    let pin_resolutions = RwSignal::new(
+        crate::topology_models::pin_resolution_drafts_from_impacts(&grant.live_pin_impacts),
+    );
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = pin_resolutions.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let request_grant = grant.clone();
     let on_plan = move |_| {
+        let built_resolutions =
+            match crate::topology_models::build_pin_resolutions(&pin_resolutions.get_untracked()) {
+                Ok(values) => values,
+                Err(detail) => {
+                    error.set(Some(detail));
+                    return;
+                }
+            };
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("boundary-revoke");
         let request = crate::topology_models::plan_revoke_consumer_grant_request(
             &request_grant,
             idempotency_key.clone(),
+            built_resolutions,
         );
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -769,10 +827,12 @@ fn BoundaryGrantRow(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
@@ -797,23 +857,44 @@ fn BoundaryGrantRow(
         });
     });
     let live_pin_impacts = grant.live_pin_impacts;
+    let has_live_pins = !live_pin_impacts.is_empty();
     view! {
         <div class="compact-list-row">
             <div>
                 <code>{grant.consumer_scope_key}</code>
                 <span>{format!("{} live pins", grant.live_pin_count)}</span>
-                {(!live_pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
+                {has_live_pins.then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
             </div>
             {can_grant.then(|| view! {
                 <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button>
             })}
         </div>
         {can_grant.then(|| view! {
+            <GrantPinResolutionsSection drafts=pin_resolutions expanded_by_default=has_live_pins/>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || pending.get().map(|reviewed| {
                 let pin_impacts = reviewed.plan.pin_impacts.clone();
+                let sync_impacts = pin_impacts.clone();
                 view! {
-                    {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                    {(!pin_impacts.is_empty()).then(|| view! {
+                        <PinImpactsList impacts=pin_impacts/>
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                on:click=move |_| {
+                                    pin_resolutions.update(|rows| {
+                                        *rows = crate::topology_models::merge_pin_resolution_drafts_from_impacts(
+                                            rows,
+                                            &sync_impacts,
+                                        );
+                                    });
+                                }
+                            >
+                                "Populate resolutions from plan impacts"
+                            </button>
+                        </div>
+                    })}
                     <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
                 }
             })}
@@ -832,6 +913,266 @@ pub(super) fn PinImpactsList(impacts: Vec<aos_hub_api::TopologyPinImpact>) -> im
                     <li><code>{crate::topology_models::format_pin_impact_summary(&impact)}</code></li>
                 }).collect_view()}
             </ul>
+        </div>
+    }
+}
+
+/// Renders grant-revocation pin resolution controls expanded automatically when
+/// live pins exist, or collapsed behind an advanced disclosure otherwise.
+#[component]
+pub(super) fn GrantPinResolutionsSection(
+    drafts: RwSignal<Vec<crate::topology_models::PinResolutionDraft>>,
+    expanded_by_default: bool,
+) -> impl IntoView {
+    if expanded_by_default {
+        view! {
+            <PinResolutionEditor
+                drafts=drafts
+                heading="Grant revocation pin resolutions"
+            />
+        }
+        .into_any()
+    } else {
+        view! {
+            <details class="advanced-controls">
+                <summary>"Pin resolutions (optional when 0 live pins)"</summary>
+                <PinResolutionEditor
+                    drafts=drafts
+                    heading="Grant revocation pin resolutions"
+                />
+            </details>
+        }
+        .into_any()
+    }
+}
+
+/// Interactive editor for exact [`aos_hub_api::PinResolution`] entries submitted
+/// during grant revocation and coordinated boundary revision activation.
+#[component]
+pub(super) fn PinResolutionEditor(
+    drafts: RwSignal<Vec<crate::topology_models::PinResolutionDraft>>,
+    #[prop(default = true)] allow_add: bool,
+    #[prop(default = "Pin resolutions")] heading: &'static str,
+) -> impl IntoView {
+    view! {
+        <div class="subworkflow">
+            <div class="compact-list-row">
+                <strong>{heading}</strong>
+                {allow_add.then(|| view! {
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        on:click=move |_| {
+                            drafts.update(|rows| {
+                                rows.push(crate::topology_models::PinResolutionDraft::blank_manual());
+                            });
+                        }
+                    >
+                        "Add pin resolution"
+                    </button>
+                })}
+            </div>
+            {move || {
+                let rows = drafts.get();
+                if rows.is_empty() {
+                    return view! {
+                        <p class="muted">"No pin resolutions configured."</p>
+                    }
+                    .into_any();
+                }
+                view! {
+                    <div class="binding-list">
+                        {rows
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, row)| {
+                                let action_choices = row.available_actions();
+                                let needs_replacement =
+                                    matches!(row.action.as_str(), "move_endpoint" | "replace_route");
+                                let replacement_label = if row.action == "move_endpoint" {
+                                    "Replacement endpoint stable ID"
+                                } else {
+                                    "Replacement route stable ID"
+                                };
+                                let target_summary = if row.target_kind.is_empty() {
+                                    "Manual pin resolution".to_string()
+                                } else {
+                                    format!(
+                                        "{} {}",
+                                        row.target_kind, row.source_target_stable_id
+                                    )
+                                };
+                                view! {
+                                    <article class="revision-card">
+                                        <div class="compact-list-row">
+                                            <strong>{target_summary}</strong>
+                                            <button
+                                                class="table-action"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    drafts.update(|items| {
+                                                        if index < items.len() {
+                                                            items.remove(index);
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                "Remove"
+                                            </button>
+                                        </div>
+                                        <div class="editor-form compact-form">
+                                            <label>
+                                                <span>"Pin ID"</span>
+                                                <input
+                                                    required
+                                                    placeholder="pin:..."
+                                                    prop:value=row.pin_id
+                                                    on:input=move |event| {
+                                                        let value = event_target_value(&event);
+                                                        drafts.update(|items| {
+                                                            if let Some(item) = items.get_mut(index) {
+                                                                item.pin_id = value;
+                                                            }
+                                                        });
+                                                    }
+                                                />
+                                            </label>
+                                            <label>
+                                                <span>"Resolution action"</span>
+                                                <select
+                                                    prop:value=row.action
+                                                    on:change=move |event| {
+                                                        let value = event_target_value(&event);
+                                                        drafts.update(|items| {
+                                                            if let Some(item) = items.get_mut(index) {
+                                                                if value == "move_endpoint"
+                                                                    && item.replacement_stable_id.trim().is_empty()
+                                                                    && !item.source_target_stable_id.is_empty()
+                                                                {
+                                                                    item.replacement_stable_id =
+                                                                        item.source_target_stable_id.clone();
+                                                                }
+                                                                if value == "move_endpoint"
+                                                                    && item
+                                                                        .replacement_expected_resource_version
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                    && !item
+                                                                        .expected_source_resource_version
+                                                                        .is_empty()
+                                                                {
+                                                                    item.replacement_expected_resource_version =
+                                                                        item.expected_source_resource_version.clone();
+                                                                }
+                                                                item.action = value;
+                                                            }
+                                                        });
+                                                    }
+                                                >
+                                                    {action_choices
+                                                        .into_iter()
+                                                        .map(|choice| {
+                                                            let label = match choice {
+                                                                "move_endpoint" => "Move endpoint generation",
+                                                                "replace_route" => "Replace route",
+                                                                _ => "Release pin",
+                                                            };
+                                                            view! { <option value=choice>{label}</option> }
+                                                        })
+                                                        .collect_view()}
+                                                </select>
+                                            </label>
+                                            <label>
+                                                <span>"Expected source version (CAS)"</span>
+                                                <input
+                                                    required
+                                                    placeholder="1"
+                                                    prop:value=row.expected_source_resource_version
+                                                    on:input=move |event| {
+                                                        let value = event_target_value(&event);
+                                                        drafts.update(|items| {
+                                                            if let Some(item) = items.get_mut(index) {
+                                                                item.expected_source_resource_version = value;
+                                                            }
+                                                        });
+                                                    }
+                                                />
+                                            </label>
+                                            {needs_replacement.then(|| view! {
+                                                <label>
+                                                    <span>{replacement_label}</span>
+                                                    <input
+                                                        required
+                                                        prop:value=row.replacement_stable_id
+                                                        on:input=move |event| {
+                                                            let value = event_target_value(&event);
+                                                            drafts.update(|items| {
+                                                                if let Some(item) = items.get_mut(index) {
+                                                                    item.replacement_stable_id = value;
+                                                                }
+                                                            });
+                                                        }
+                                                    />
+                                                </label>
+                                                <label>
+                                                    <span>"Replacement generation"</span>
+                                                    <input
+                                                        type="number"
+                                                        min="1"
+                                                        required
+                                                        prop:value=row.replacement_generation
+                                                        on:input=move |event| {
+                                                            let value = event_target_value(&event);
+                                                            drafts.update(|items| {
+                                                                if let Some(item) = items.get_mut(index) {
+                                                                    item.replacement_generation = value;
+                                                                }
+                                                            });
+                                                        }
+                                                    />
+                                                </label>
+                                                <label>
+                                                    <span>"Replacement configuration digest"</span>
+                                                    <input
+                                                        required
+                                                        placeholder="sha256:..."
+                                                        prop:value=row.replacement_configuration_digest
+                                                        on:input=move |event| {
+                                                            let value = event_target_value(&event);
+                                                            drafts.update(|items| {
+                                                                if let Some(item) = items.get_mut(index) {
+                                                                    item.replacement_configuration_digest = value;
+                                                                }
+                                                            });
+                                                        }
+                                                    />
+                                                </label>
+                                                <label>
+                                                    <span>"Replacement resource version (CAS)"</span>
+                                                    <input
+                                                        required
+                                                        placeholder="1"
+                                                        prop:value=row.replacement_expected_resource_version
+                                                        on:input=move |event| {
+                                                            let value = event_target_value(&event);
+                                                            drafts.update(|items| {
+                                                                if let Some(item) = items.get_mut(index) {
+                                                                    item.replacement_expected_resource_version = value;
+                                                                }
+                                                            });
+                                                        }
+                                                    />
+                                                </label>
+                                            })}
+                                        </div>
+                                    </article>
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                }
+                .into_any()
+            }}
         </div>
     }
 }

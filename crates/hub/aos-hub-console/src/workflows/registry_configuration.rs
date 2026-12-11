@@ -35,13 +35,20 @@ pub(super) fn RegistryConfiguration(
 #[component]
 fn ConfigurationHistory(client: ApiClient, registry_id: String) -> impl IntoView {
     let can_audit = client.allows("audit.read");
+    let can_configure = client.allows("registry.configure");
     view! {
         <div class="workflow-stack">
             <GitHistory client=client.clone() registry_id=registry_id.clone()/>
             <details class="panel advanced-controls"><summary>"Compare two commits"</summary>
                 <GitDiffInspector client=client.clone() registry_id=registry_id.clone()/>
             </details>
-            {can_audit.then(|| view! { <Changesets client=client registry_id=registry_id/> })}
+            {can_audit.then(|| view! { <Changesets client=client.clone() registry_id=registry_id.clone()/> })}
+            {(can_configure || can_audit).then(|| view! {
+                <super::registry_ability_reporters::AbilityDeploymentSection
+                    client=client
+                    registry_id=registry_id
+                />
+            })}
         </div>
     }
 }
