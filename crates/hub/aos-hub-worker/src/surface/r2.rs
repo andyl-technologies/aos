@@ -55,6 +55,66 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
         self.put_with_metadata(key, bytes, &[]).await
     }
 
+    async fn put_conditional(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        use aos_hub_service::surface_write::{
+            ConditionalWriteOutcome, ConditionalWritePrecondition,
+        };
+        use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        let bucket = &self.bucket;
+        let put: Function = Reflect::get(bucket, &JsValue::from_str("put"))
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: method: {e:?}"))?
+            .dyn_into()
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: not a function: {e:?}"))?;
+        let bytes = Uint8Array::from(bytes);
+        let options = Object::new();
+        let only_if = Object::new();
+        match precondition {
+            ConditionalWritePrecondition::IfAbsent => {
+                Reflect::set(
+                    &only_if,
+                    &JsValue::from_str("etagDoesNotMatch"),
+                    &JsValue::from_str("*"),
+                )
+                .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: onlyIf: {e:?}"))?;
+            }
+            ConditionalWritePrecondition::IfMatch(etag) => {
+                let normalized = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
+                // R2's `R2Conditional.etagMatches` accepts the unquoted entity tag
+                // (or quoted ETag); strip surrounding double quotes to match R2's
+                // `R2Object.etag` representation consistently.
+                let bare = normalized.trim_matches('"');
+                Reflect::set(
+                    &only_if,
+                    &JsValue::from_str("etagMatches"),
+                    &JsValue::from_str(bare),
+                )
+                .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: onlyIf: {e:?}"))?;
+            }
+        }
+        Reflect::set(&options, &JsValue::from_str("onlyIf"), &only_if)
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: options.onlyIf: {e:?}"))?;
+        let promise: Promise = put
+            .call3(bucket, &JsValue::from_str(key), bytes.as_ref(), &options)
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: call: {e:?}"))?
+            .dyn_into()
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: not a promise: {e:?}"))?;
+        let written = JsFuture::from(promise)
+            .await
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: {e:?}"))?;
+        if written.is_null() || written.is_undefined() {
+            return Ok(ConditionalWriteOutcome::PreconditionFailed);
+        }
+        Ok(ConditionalWriteOutcome::Written)
+    }
+
     async fn put_with_metadata(
         &self,
         key: &str,
@@ -1550,6 +1610,25 @@ impl SurfaceWrite for R2Write {
             return crate::hybrid_object::put(env, &key, bytes).await;
         }
         self.contract.put(&key, bytes).await
+    }
+
+    fn supports_conditional_write(&self) -> bool {
+        self.guard_env.is_none()
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        let key = keymap::r2_key(&self.prefix, path);
+        if self.guard_env.is_some() {
+            anyhow::bail!("hybrid guarded R2 path does not expose direct conditional writes");
+        }
+        self.contract
+            .put_conditional(&key, bytes, precondition)
+            .await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {

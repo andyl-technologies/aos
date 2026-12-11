@@ -22,35 +22,56 @@ pub async fn sync_due_mirrors(
     work: Option<&Arc<crate::storage_work::RemoteStorageWorkClient>>,
     now: i64,
 ) {
-    let _ = aos_hub_service::maintenance::sync_due_mirrors(db, now, |registry, _source| {
-        let db = Arc::clone(db);
-        let work = work.cloned();
-        async move {
-            let result = match work.as_ref() {
-                Some(work) => crate::mirror::hybrid::sync_full_mirror(&db, work, &registry).await,
-                None => crate::mirror::sync_full_mirror(&db, &registry).await,
-            };
-            match result {
-                Ok(result) => {
-                    tracing::info!(
-                        slug = %registry.slug,
-                        commit = %result.commit,
-                        files = result.files_copied,
-                        "full mirror synced"
-                    );
-                    Ok(())
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        slug = %registry.slug,
-                        error = %format!("{err:#}"),
-                        "full mirror sync failed"
-                    );
-                    Err(())
+    let _ = aos_hub_service::maintenance::sync_due_mirrors(
+        db,
+        now,
+        |registry, _source, lease_token| {
+            let db = Arc::clone(db);
+            let work = work.cloned();
+            async move {
+                let result = match work.as_ref() {
+                    Some(work) => {
+                        crate::mirror::hybrid::sync_full_mirror_with_lease(
+                            &db,
+                            work,
+                            &registry,
+                            &lease_token,
+                            now,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::mirror::sync_full_mirror_with_lease(
+                            &db,
+                            &registry,
+                            &lease_token,
+                            now,
+                        )
+                        .await
+                    }
+                };
+                match result {
+                    Ok(result) => {
+                        tracing::info!(
+                            slug = %registry.slug,
+                            commit = %result.commit,
+                            files = result.files_copied,
+                            "full mirror synced"
+                        );
+                        Ok(())
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            slug = %registry.slug,
+                            error = %format!("{err:#}"),
+                            "full mirror sync failed"
+                        );
+                        Err(())
+                    }
                 }
             }
-        }
-    })
+        },
+    )
     .await;
 }
 
