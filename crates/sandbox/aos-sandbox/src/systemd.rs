@@ -65,8 +65,8 @@ impl SystemdClient {
 
     /// Starts the transient `systemd-nspawn` service for a sandbox, passing
     /// `exec_sock` via `ExtraFileDescriptors` so PID 1 inherits it as FD 3.
-    /// When `config_bind_ro` is `Some(spec)`, mounts the host-layered Nix
-    /// configuration directory read-only at `/run/host/config`.
+    /// When `has_host_config` is `true`, uses the extended 300-second startup
+    /// timeout for first-boot `/run/host/config/modules` convergence.
     ///
     /// # Errors
     /// Returns an error if `StartTransientUnit` or waiting for the start job fails.
@@ -76,20 +76,14 @@ impl SystemdClient {
         spec: &Spec,
         nspawn_bin: &str,
         exec_sock: OwnedFd,
-        config_bind_ro: Option<&str>,
+        has_host_config: bool,
     ) -> Result<(), String> {
         let unit_name = unit(host.id);
         let _ = self.reset_failed_unit(&unit_name).await;
 
         let mut full_argv = Vec::new();
         full_argv.push(nspawn_bin.to_string());
-        let mut rendered = unit_argv(host, spec);
-        if let Some(bind_spec) = config_bind_ro
-            && let Some(sep_idx) = rendered.iter().position(|arg| arg == "--")
-        {
-            rendered.insert(sep_idx, format!("--bind-ro={bind_spec}"));
-        }
-        full_argv.extend(rendered);
+        full_argv.extend(unit_argv(host, spec));
 
         let mut props: Vec<(String, Value<'_>)> = Vec::new();
         let mut device_allow: Vec<(String, String)> = Vec::new();
@@ -150,8 +144,8 @@ impl SystemdClient {
         props.push(("ExtraFileDescriptors".to_string(), Value::from(extra_fds)));
 
         // Allow sufficient startup time for Phase-1/Phase-2 native abilities
-        // activation and optional first-boot `/run/host/config` convergence.
-        let timeout_usec: u64 = if config_bind_ro.is_some() {
+        // activation and optional first-boot `/run/host/config/modules` convergence.
+        let timeout_usec: u64 = if has_host_config {
             300_000_000
         } else {
             180_000_000

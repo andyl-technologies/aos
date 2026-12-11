@@ -22,7 +22,7 @@ use crate::spec::{
 pub const MAX_FRAME: usize = 2_097_152;
 
 /// Every valid request verb (`do` field).
-pub const VERBS: [&str; 36] = [
+pub const VERBS: [&str; 37] = [
     "list",
     "limits",
     "create",
@@ -59,6 +59,7 @@ pub const VERBS: [&str; 36] = [
     "share",
     "cache-clear",
     "repair",
+    "config-sync",
 ];
 
 /// Encodes `payload` with its 4-byte big-endian length prefix.
@@ -326,6 +327,8 @@ pub enum Request {
     CacheClear(u64),
     /// Reconcile/tear down residue on a stopped sandbox.
     Repair(u64),
+    /// Atomically stage and hot-swap host-layered Nix configuration modules.
+    ConfigSync(u64),
 }
 
 /// Authorization dispatch classification for a request (`Sandbox.Wire.Kind`).
@@ -382,6 +385,7 @@ impl Request {
             Self::Share { .. } => "share",
             Self::CacheClear(_) => "cache-clear",
             Self::Repair(_) => "repair",
+            Self::ConfigSync(_) => "config-sync",
         }
     }
 
@@ -415,7 +419,7 @@ impl Request {
             Self::SnapshotDelete { id, .. } | Self::ExportDelete { id, .. } => {
                 RequestKind::Operate(id, Op::Prune)
             }
-            Self::Roots { id, .. } => RequestKind::Operate(id, Op::Update),
+            Self::Roots { id, .. } | Self::ConfigSync(id) => RequestKind::Operate(id, Op::Update),
             Self::Attach { id, .. } => RequestKind::Operate(id, Op::Attach),
             Self::Detach { id, .. } => RequestKind::Operate(id, Op::Detach),
             Self::Export { id, .. } => RequestKind::Operate(id, Op::Export),
@@ -578,6 +582,7 @@ impl Request {
             }
             "cache-clear" => Ok(Self::CacheClear(get_u64(obj, "sandbox")?)),
             "repair" => Ok(Self::Repair(get_u64(obj, "sandbox")?)),
+            "config-sync" => Ok(Self::ConfigSync(get_u64(obj, "sandbox")?)),
             other => Err(field_err("do", &format!("unknown verb {other}"))),
         }
     }

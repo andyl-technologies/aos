@@ -848,6 +848,88 @@ pub const COMMANDS: &[CommandDef] = &[
         flags: &[flag_switch("json")],
         sends: "status",
     },
+    CommandDef {
+        words: &["config", "sync"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[
+            flag_many("config", ValueKind::Path),
+            flag_switch("apply"),
+            flag_switch("clear"),
+            flag_switch("json"),
+        ],
+        sends: "config-sync",
+    },
+    CommandDef {
+        words: &["config", "status"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "list"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "add"],
+        args: &[BOX_ARG, ("file", ValueKind::Path)],
+        rest: false,
+        flags: &[flag_one("name", ValueKind::Free), flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "replace"],
+        args: &[
+            BOX_ARG,
+            ("name", ValueKind::Free),
+            ("file", ValueKind::Path),
+        ],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "remove"],
+        args: &[BOX_ARG, ("name", ValueKind::Free)],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "diff"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "apply"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "rollback"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[
+            flag_one("generation", ValueKind::Number),
+            flag_switch("json"),
+        ],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["config", "discard"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "exec",
+    },
 ];
 
 /// CLI parse error (`Sandbox.Cli.Error`).

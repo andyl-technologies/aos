@@ -494,7 +494,7 @@ in {
           {
             kind = "path";
             predicate = "is-nonempty";
-            path = "/run/host/config";
+            path = "/run/host/config/modules";
             negated = false;
           }
         ];

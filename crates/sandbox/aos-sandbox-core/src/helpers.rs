@@ -64,6 +64,8 @@ pub enum HelperCall {
     },
     /// Empty all private build cache layers.
     RootfsCacheClear(u64),
+    /// Atomically hot-swap the read-only host config staging mount (`/run/aos-sandbox/<id>/config/modules`).
+    RootfsConfigSync(u64),
     /// Unpack a Terrane workspace seed pack into `work/`.
     TreeSeed(u64),
     /// Copy `work/<subpath>` into an immutable sanitized export.
@@ -107,7 +109,8 @@ impl HelperCall {
             | Self::RootfsRestore(..)
             | Self::RootfsSnapshotDelete(..)
             | Self::RootfsFork { .. }
-            | Self::RootfsCacheClear(_) => Program::Rootfs,
+            | Self::RootfsCacheClear(_)
+            | Self::RootfsConfigSync(_) => Program::Rootfs,
             Self::TreeSeed(_)
             | Self::TreeExport(..)
             | Self::TreeExportDelete(..)
@@ -135,6 +138,7 @@ impl HelperCall {
             Self::RootfsSnapshotDelete(..) => "snapshot-delete",
             Self::RootfsFork { .. } => "fork",
             Self::RootfsCacheClear(_) => "cache-clear",
+            Self::RootfsConfigSync(_) => "config-sync",
             Self::TreeSeed(_) => "seed",
             Self::TreeExport(..) => "export",
             Self::TreeExportDelete(..) => "export-delete",
@@ -160,6 +164,7 @@ impl HelperCall {
             | Self::RootfsSnapshotDelete(id, _)
             | Self::RootfsFork { parent: id, .. }
             | Self::RootfsCacheClear(id)
+            | Self::RootfsConfigSync(id)
             | Self::TreeSeed(id)
             | Self::TreeExport(id, _)
             | Self::TreeExportDelete(id, _)

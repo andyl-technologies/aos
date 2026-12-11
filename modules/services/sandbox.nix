@@ -140,6 +140,7 @@
       ++ lib.concatMap (rule: ["--allow" rule]) sbx.allow
       ++ lib.concatMap (pub: ["--publish" pub]) sbx.publish
       ++ lib.concatMap (k: ["--env" "${k}=${sbx.env.${k}}"]) (builtins.attrNames sbx.env)
+      ++ lib.concatMap (k: ["--secret" "${k}=file:${sbx.secretFiles.${k}}"]) (builtins.attrNames sbx.secretFiles)
       ++ lib.concatMap (f: ["--config" (toString f)]) allConfigFiles;
     quotedArgs = lib.concatMapStringsSep " " lib.escapeShellArg commonArgs;
   in ''
@@ -273,6 +274,12 @@
         type = lib.types.attrsOf lib.types.str;
         default = {};
         description = "Default environment variables passed into sandbox sessions.";
+      };
+
+      secretFiles = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        description = "Named host secret file paths injected into `/run/host/credentials/<name>` (and consumable by guest `aos.abilities.credential.operations.deliver` effects).";
       };
 
       configFiles = lib.mkOption {

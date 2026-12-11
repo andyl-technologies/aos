@@ -44,6 +44,7 @@ nothing in the request.
 | `export-delete` | `sandbox`, `name` | prune |
 | `export-view` | `sandbox`, `name` | view |
 | `configure` | `sandbox`, `spec` | configure |
+| `config-sync` | `sandbox`, `config_modules`, `clear` | update |
 | `allow`, `deny` | `sandbox`, `rule` | rules |
 | `share` | `sandbox`, `grants` | (owner only) |
 | `cache-clear` | `sandbox` | cacheClear |
@@ -210,6 +211,7 @@ inductive Request where
   | share (id : Nat) (grants : List Authz.Grant)
   | cacheClear (id : Nat)
   | repair (id : Nat)
+  | configSync (id : Nat)
 
 /-- The value of a request's `do` field. -/
 def Request.verb : Request → Text
@@ -249,6 +251,7 @@ def Request.verb : Request → Text
   | .share .. => t!"share"
   | .cacheClear _ => t!"cache-clear"
   | .repair _ => t!"repair"
+  | .configSync _ => t!"config-sync"
 
 /-- Every verb. -/
 def verbs : List Text :=
@@ -256,7 +259,7 @@ def verbs : List Text :=
    t!"remove", t!"status", t!"access", t!"logs", t!"stats", t!"wait", t!"events", t!"snapshots",
    t!"exports", t!"sessions", t!"exec", t!"job", t!"dial", t!"snapshot", t!"restore", t!"snapshot-delete",
    t!"roots", t!"attach", t!"detach", t!"export", t!"export-delete", t!"export-view",
-   t!"configure", t!"allow", t!"deny", t!"share", t!"cache-clear", t!"repair"]
+   t!"configure", t!"allow", t!"deny", t!"share", t!"cache-clear", t!"repair", t!"config-sync"]
 
 /-- How the daemon decides a request. -/
 inductive Kind where
@@ -288,7 +291,7 @@ def Request.kind : Request → Kind
   | .snapshot id _ => .operate id .snapshot
   | .restore id _ => .operate id .restore
   | .snapshotDelete id _ | .exportDelete id _ => .operate id .prune
-  | .roots id _ _ => .operate id .update
+  | .roots id _ _ | .configSync id => .operate id .update
   | .attach id _ _ => .operate id .attach
   | .detach id _ => .operate id .detach
   | .export id _ _ => .operate id .export
@@ -318,7 +321,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
   rcases mem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact ⟨.list, rfl⟩
   · exact ⟨.limits, rfl⟩
   · exact ⟨.create emptySpec [] false, rfl⟩
@@ -355,6 +358,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
   · exact ⟨.share 0 [], rfl⟩
   · exact ⟨.cacheClear 0, rfl⟩
   · exact ⟨.repair 0, rfl⟩
+  · exact ⟨.configSync 0, rfl⟩
 
 /-- A request that only reads needs no more than the viewer's role. -/
 theorem read_requests (id : Nat) (name : Text) :

@@ -151,6 +151,7 @@ def parseRequest (j : Json) : Except String Wire.Request := do
   | "share" => return .share (← id) (← (items j "grants").mapM parseGrant)
   | "cache-clear" => .cacheClear <$> id
   | "repair" => .repair <$> id
+  | "config-sync" => .configSync <$> id
   | other => throw s!"unknown verb {other}"
 
 def opName : Lifecycle.Op → String

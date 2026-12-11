@@ -406,7 +406,22 @@ def commands : List Command :=
    ⟨[t!"unshare"], [box, (t!"subject", .free)], false, [], t!"share"⟩,
    ⟨[t!"access"], [box], false, [switch t!"json"], t!"access"⟩,
    ⟨[t!"cache", t!"clear"], [box], false, [], t!"cache-clear"⟩,
-   ⟨[t!"cache", t!"status"], [box], false, [switch t!"json"], t!"status"⟩]
+   ⟨[t!"cache", t!"status"], [box], false, [switch t!"json"], t!"status"⟩,
+   ⟨[t!"config", t!"sync"], [box], false,
+      [many t!"config" .path, switch t!"apply", switch t!"clear", switch t!"json"],
+      t!"config-sync"⟩,
+   ⟨[t!"config", t!"status"], [box], false, [switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"list"], [box], false, [switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"add"], [box, (t!"file", .path)], false,
+      [one t!"name" .free, switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"replace"], [box, (t!"name", .free), (t!"file", .path)], false,
+      [switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"remove"], [box, (t!"name", .free)], false, [switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"diff"], [box], false, [switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"apply"], [box], false, [switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"rollback"], [box], false,
+      [one t!"generation" .number, switch t!"json"], t!"exec"⟩,
+   ⟨[t!"config", t!"discard"], [box], false, [switch t!"json"], t!"exec"⟩]
 
 /-- Every command sends a request the daemon knows. -/
 theorem commands_send_known : ∀ command ∈ commands, command.sends ∈ Wire.verbs := by decide

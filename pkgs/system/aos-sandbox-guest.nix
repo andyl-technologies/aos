@@ -1,8 +1,8 @@
 ##! aos-sandbox-guest — Native AOS guest integration package for local sandboxes.
 ##!
 ##! Provides the sandbox guest helper scripts (`aos-sandbox-nix-daemon`,
-##! `sandbox-setup`, `apply-host-config`) and the native AOS package module
-##! (`_aos-sandbox-guest/module.nix`) declaring guest identities, configuration
+##! `sandbox-setup`, `apply-host-config`, `host-config-ctl`) and the native AOS
+##! package module (`_aos-sandbox-guest/module.nix`) declaring guest identities, configuration
 ##! files, container-native systemd units, and bootstrap services through the
 ##! standard AOS abilities/effects layer.
 {
@@ -162,14 +162,29 @@ mkDerivation {
         export NIX_REMOTE="local"
         unset AOS_CONTAINER_READ_ONLY
 
-        config_dir="/run/host/config"
+        config_dir="/run/host/config/modules"
+        if [ ! -d "$config_dir" ]; then
+          config_dir="/run/host/config"
+        fi
         worktree="/var/lib/aos/config/modules.d"
         stamp="/var/lib/apm/sandbox-config-adopted.sha256"
 
         [ -d "$config_dir" ] || exit 0
 
         mapfile -t host_files < <(LC_ALL=C find "$config_dir" -maxdepth 1 -type f -name '*.nix' | LC_ALL=C sort)
-        [ "''${#host_files[@]}" -gt 0 ] || exit 0
+        if [ "''${#host_files[@]}" -eq 0 ]; then
+          removed=0
+          for existing in "$worktree"/00-host-*.nix; do
+            [ -e "$existing" ] || continue
+            apm config remove --worktree "$worktree" "$(basename "$existing")"
+            removed=1
+          done
+          if [ "$removed" -eq 1 ]; then
+            apm config apply --worktree "$worktree"
+          fi
+          rm -f "$stamp"
+          exit 0
+        fi
 
         read -r digest _ < <(
           for f in "''${host_files[@]}"; do
@@ -212,6 +227,87 @@ mkDerivation {
         mv --no-copy -T "$stamp_tmp" "$stamp"
         EOF
         chmod 0755 "$out/libexec/aos-sandbox-guest/apply-host-config"
+
+        cat > "$out/libexec/aos-sandbox-guest/host-config-ctl" << 'EOF'
+        #!${bash}/bin/bash
+        set -euo pipefail
+
+        export PATH="${apm}/bin:${nix}/bin:${coreutils}/bin:/usr/bin:/bin"
+        export AOS_RUNTIME="container"
+        export NIX_REMOTE="local"
+        unset AOS_CONTAINER_READ_ONLY
+
+        worktree="/var/lib/aos/config/modules.d"
+        apm_global=()
+
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --json)
+              apm_global+=(--json)
+              shift
+              ;;
+            *)
+              break
+              ;;
+          esac
+        done
+
+        subcmd="''${1:-}"
+        if [ -z "$subcmd" ]; then
+          echo "host-config-ctl: missing subcommand" >&2
+          exit 2
+        fi
+        shift
+
+        case "$subcmd" in
+          status|list|diff|apply|discard)
+            exec apm "''${apm_global[@]}" config "$subcmd" --worktree "$worktree" "$@"
+            ;;
+          remove)
+            if [ "$#" -lt 1 ]; then
+              echo "host-config-ctl: remove requires <name>" >&2
+              exit 2
+            fi
+            name="$1"
+            shift
+            exec apm "''${apm_global[@]}" config remove --worktree "$worktree" "$name" "$@"
+            ;;
+          rollback)
+            exec apm "''${apm_global[@]}" config rollback "$@"
+            ;;
+          add)
+            if [ "$#" -lt 1 ]; then
+              echo "host-config-ctl: add requires <name>" >&2
+              exit 2
+            fi
+            name="$1"
+            shift
+            mkdir -p "$worktree"
+            tmp="$(mktemp /tmp/aos-host-config-ctl.XXXXXXXXXX)"
+            trap 'rm -f "$tmp"' EXIT
+            cat > "$tmp"
+            apm "''${apm_global[@]}" config add --worktree "$worktree" --name "$name" "$tmp" "$@"
+            ;;
+          replace)
+            if [ "$#" -lt 1 ]; then
+              echo "host-config-ctl: replace requires <name>" >&2
+              exit 2
+            fi
+            name="$1"
+            shift
+            mkdir -p "$worktree"
+            tmp="$(mktemp /tmp/aos-host-config-ctl.XXXXXXXXXX)"
+            trap 'rm -f "$tmp"' EXIT
+            cat > "$tmp"
+            apm "''${apm_global[@]}" config replace --worktree "$worktree" "$name" "$tmp" "$@"
+            ;;
+          *)
+            echo "host-config-ctl: unknown subcommand '$subcmd'" >&2
+            exit 2
+            ;;
+        esac
+        EOF
+        chmod 0755 "$out/libexec/aos-sandbox-guest/host-config-ctl"
       '';
     }
   ];

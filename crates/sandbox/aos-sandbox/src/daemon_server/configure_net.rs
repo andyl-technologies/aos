@@ -27,7 +27,7 @@ use crate::sys::FileLock;
 use crate::xfs::set_project_quota;
 
 use super::DaemonConfig;
-use super::config_modules::{parse_config_modules, write_config_modules};
+use super::config_modules::{list_config_modules, parse_config_modules, write_config_modules};
 use super::context::{LockMode, RequestCtx, owner_refusals, references_valid};
 use super::helpers::{helper_exists, run_helper};
 
@@ -231,6 +231,94 @@ fn handle_configure_dry_run(
             },
         }),
     );
+}
+
+/// Handles a `config-sync` request, atomically staging host-layered Nix
+/// configuration modules and live-swapping `/run/host/config/modules` when the
+/// sandbox is active.
+pub(crate) async fn handle_config_sync(
+    ctx: &RequestCtx<'_>,
+    id: u64,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(auth) = ctx
+        .lock_and_authorize(
+            id,
+            "config-sync",
+            Op::Update,
+            LockMode::Exclusive,
+            true,
+            stream,
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let clear = ctx
+        .raw_req
+        .get("clear")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let modules = if clear {
+        Vec::new()
+    } else {
+        match parse_config_modules(ctx.raw_req.get("config_modules")) {
+            Ok(Some(mods)) => mods,
+            Ok(None) | Err(_) => {
+                ctx.send_simple_audited(stream, "config-sync", Some(id), WireResult::Invalid);
+                return Ok(());
+            }
+        }
+    };
+
+    if !ctx.audit_ok_or_unavailable(stream, "config-sync", Some(id), None, None) {
+        return Ok(());
+    }
+
+    if let Err(err) = write_config_modules(id, &modules) {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "failed",
+                "step": "config-sync",
+                "message": err.to_string(),
+            }),
+        );
+        return Ok(());
+    }
+
+    let is_active = auth.phase.active();
+    if is_active {
+        let job = json!({
+            "slot": auth.sbx.meta.slot,
+            "uidBase": ctx.policy.uid_base,
+        });
+        if let Err(msg) = run_helper(ctx.config, &HelperCall::RootfsConfigSync(id), &job, None) {
+            let _ = write_json_frame(
+                stream,
+                &json!({
+                    "version": 1,
+                    "result": "failed",
+                    "step": "config-sync",
+                    "message": msg,
+                }),
+            );
+            return Ok(());
+        }
+    }
+
+    let _ = write_json_frame(
+        stream,
+        &json!({
+            "version": 1,
+            "result": "ok",
+            "config_modules": list_config_modules(id),
+            "synced": is_active,
+        }),
+    );
+    Ok(())
 }
 
 /// Handles an `allow` request adding an egress rule to sandbox `id`.

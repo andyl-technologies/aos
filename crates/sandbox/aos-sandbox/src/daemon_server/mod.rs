@@ -304,6 +304,9 @@ async fn dispatch_request(
         Request::Configure { id, spec } => {
             configure_net::handle_configure(ctx, id, spec, stream).await?;
         }
+        Request::ConfigSync(id) => {
+            configure_net::handle_config_sync(ctx, id, stream).await?;
+        }
         Request::Roots { id, add, remove } => {
             storage::handle_roots(ctx, id, add, remove, stream).await?;
         }

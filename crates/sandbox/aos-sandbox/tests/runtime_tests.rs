@@ -802,10 +802,30 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
 
     // Extended CLI parsing for PR #7 commands and flags.
     let s = |arr: &[&str]| arr.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
-    assert!(parse_cli(&s(&["create", "dev", "--dry-run", "--profile", "rust", "--json"])).is_ok());
+    assert!(
+        parse_cli(&s(&[
+            "create",
+            "dev",
+            "--dry-run",
+            "--profile",
+            "rust",
+            "--json"
+        ]))
+        .is_ok()
+    );
     assert!(parse_cli(&s(&["configure", "dev", "--disk", "1G", "--dry-run"])).is_ok());
     assert!(parse_cli(&s(&["fork", "dev", "dev2", "--from-snapshot", "snap1"])).is_ok());
-    assert!(parse_cli(&s(&["exec", "dev", "--timeout", "10", "--shell", "echo hi"])).is_ok());
+    assert!(
+        parse_cli(&s(&[
+            "exec",
+            "dev",
+            "--timeout",
+            "10",
+            "--shell",
+            "echo hi"
+        ]))
+        .is_ok()
+    );
     assert!(parse_cli(&s(&["attach", "dev", "data", "/tmp", "--noexec"])).is_ok());
     assert!(parse_cli(&s(&["job", "kill", "dev", "1", "--signal", "TERM"])).is_ok());
     assert!(parse_cli(&s(&["cache", "status", "dev", "--json"])).is_ok());
@@ -813,7 +833,17 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
     assert!(parse_cli(&s(&["inspect-files", "dev", "--json"])).is_ok());
     assert!(parse_cli(&s(&["export", "git-bundle", "dev", "/tmp/out.bundle"])).is_ok());
     assert!(parse_cli(&s(&["store", "install", "dev", "nixpkgs#hello"])).is_ok());
-    assert!(parse_cli(&s(&["events", "dev", "--audit-only", "--json-lines", "--resume-after", "c1"])).is_ok());
+    assert!(
+        parse_cli(&s(&[
+            "events",
+            "dev",
+            "--audit-only",
+            "--json-lines",
+            "--resume-after",
+            "c1"
+        ]))
+        .is_ok()
+    );
 
     // Attachment `noexec` JSON round-trip preserves default omission and explicit true.
     let att = Attachment {
@@ -830,8 +860,14 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
     for shell in ["bash", "fish", "zsh"] {
         let script = generate_completions("aos-sandbox", shell).expect("completions");
         assert!(script.contains("hibernate"), "{shell} missing hibernate");
-        assert!(script.contains("inspect-files"), "{shell} missing inspect-files");
-        assert!(script.contains("completions"), "{shell} missing completions");
+        assert!(
+            script.contains("inspect-files"),
+            "{shell} missing inspect-files"
+        );
+        assert!(
+            script.contains("completions"),
+            "{shell} missing completions"
+        );
     }
 
     // `.git/config` sanitization strips dangerous hooks/exec keys while preserving safe config.
@@ -853,21 +889,38 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
     let clean = sanitize_git_config(hostile_cfg);
     assert!(clean.contains("repositoryformatversion = 0"), "{clean}");
     assert!(clean.contains("https://example.com/repo.git"), "{clean}");
-    for forbidden in ["fsmonitor", "sshCommand", "hooksPath", "credential", "smudge", "!evil"] {
-        assert!(!clean.contains(forbidden), "leaked `{forbidden}` in:\n{clean}");
+    for forbidden in [
+        "fsmonitor",
+        "sshCommand",
+        "hooksPath",
+        "credential",
+        "smudge",
+        "!evil",
+    ] {
+        assert!(
+            !clean.contains(forbidden),
+            "leaked `{forbidden}` in:\n{clean}"
+        );
     }
 
     // `prepare_sanitized_git_seed` strips `.git/hooks/` and sanitizes `.git/config`.
     let tmp = tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git/hooks")).expect("mkdir hooks");
-    fs::write(repo.join(".git/hooks/post-checkout"), b"#!/bin/sh\necho pwn\n").expect("hook");
+    fs::write(
+        repo.join(".git/hooks/post-checkout"),
+        b"#!/bin/sh\necho pwn\n",
+    )
+    .expect("hook");
     fs::write(repo.join(".git/config"), hostile_cfg).expect("config");
     fs::write(repo.join("README.md"), b"hello\n").expect("readme");
 
     let staged = prepare_sanitized_git_seed(&repo).expect("sanitized git seed");
     assert!(staged.join("README.md").is_file());
-    assert!(!staged.join(".git/hooks").exists(), ".git/hooks must be stripped");
+    assert!(
+        !staged.join(".git/hooks").exists(),
+        ".git/hooks must be stripped"
+    );
     let staged_cfg = fs::read_to_string(staged.join(".git/config")).expect("read staged config");
     assert!(!staged_cfg.contains("fsmonitor"));
     assert!(staged_cfg.contains("repositoryformatversion = 0"));
@@ -948,8 +1001,11 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     fs::create_dir_all(src_dir.join("sub")).expect("mkdir src");
     fs::write(src_dir.join("sub/data.txt"), b"v1-payload\n").expect("write data");
     fs::write(src_dir.join("sub/run.sh"), b"#!/bin/sh\necho hi\n").expect("write run.sh");
-    fs::set_permissions(src_dir.join("sub/run.sh"), fs::Permissions::from_mode(0o755))
-        .expect("chmod run.sh");
+    fs::set_permissions(
+        src_dir.join("sub/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod run.sh");
     std::os::unix::fs::symlink("data.txt", src_dir.join("sub/link.txt")).expect("symlink");
 
     // 1. Publish v1 to `heads/artifacts` in `public`.
@@ -974,7 +1030,10 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     let out1 = tmp.path().join("out1");
     let idx1 = tmp.path().join("out1.trnindex");
     materialize_terrane_tree(&resolved1, &out1, Some(&idx1)).expect("materialize v1");
-    assert_eq!(fs::read_to_string(out1.join("data.txt")).expect("read"), "v1-payload\n");
+    assert_eq!(
+        fs::read_to_string(out1.join("data.txt")).expect("read"),
+        "v1-payload\n"
+    );
     assert_eq!(
         fs::read_link(out1.join("link.txt")).expect("readlink"),
         PathBuf::from("data.txt")
@@ -999,7 +1058,10 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
         resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v2");
     let out2 = tmp.path().join("out2");
     materialize_terrane_tree(&resolved2, &out2, None).expect("materialize v2");
-    assert_eq!(fs::read_to_string(out2.join("data.txt")).expect("read"), "v2-payload\n");
+    assert_eq!(
+        fs::read_to_string(out2.join("data.txt")).expect("read"),
+        "v2-payload\n"
+    );
 
     // 4. Verify CLI parsing for new Terrane commands and attachment JSON roundtrip.
     let inv = parse(&[
@@ -1042,10 +1104,14 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
         write: false,
         noexec: true,
     };
-    assert_eq!(Attachment::from_json(&att.to_json()).expect("roundtrip"), att);
+    assert_eq!(
+        Attachment::from_json(&att.to_json()).expect("roundtrip"),
+        att
+    );
 
     // 5. Verify fail-closed issuer trust rejection (`terrane-trust` policy).
-    let fake_issuer = vec!["0000000000000000000000000000000000000000000000000000000000000000".to_string()];
+    let fake_issuer =
+        vec!["0000000000000000000000000000000000000000000000000000000000000000".to_string()];
     let untrusted = resolve_terrane_tree_verified(
         &store_url,
         "public",
@@ -1054,7 +1120,10 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
         &fake_issuer,
         false,
     );
-    assert!(untrusted.is_err(), "commit from untrusted signer must fail closed");
+    assert!(
+        untrusted.is_err(),
+        "commit from untrusted signer must fail closed"
+    );
 
     // 6. Verify canonical Terrane domain syntax (`public` / `private/<name>`) and `refresh` parsing.
     assert!(valid_terrane_domain("public"));
@@ -1138,14 +1207,9 @@ fn guest_identity_resolution_and_login_shell_ux() {
     };
 
     // 1. Named user resolves UID, primary GID, account shell, and supplementary groups.
-    let by_name = resolve_guest_identity_from_root(
-        tmp.path(),
-        &spec,
-        &base_cmd,
-        Some("sandbox"),
-        None,
-    )
-    .expect("resolve sandbox");
+    let by_name =
+        resolve_guest_identity_from_root(tmp.path(), &spec, &base_cmd, Some("sandbox"), None)
+            .expect("resolve sandbox");
     assert_eq!(by_name.uid, 1000);
     assert_eq!(by_name.gid, 1000);
     assert_eq!(by_name.groups, vec![1000, 10, 2000]);
@@ -1369,5 +1433,199 @@ fn first_boot_config_flag_parsing_and_layout() {
     );
 
     // 3. Persistent `Item::Config` path sits beneath the sandbox directory.
-    assert_eq!(Item::Config.path(7), "/var/lib/aos-sandbox/sandboxes/7/config");
+    assert_eq!(
+        Item::Config.path(7),
+        "/var/lib/aos-sandbox/sandboxes/7/config"
+    );
+}
+
+#[test]
+fn live_config_sync_cli_unit_and_helper_contract() {
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::daemon::{ProcedureContext, procedure};
+    use aos_sandbox_core::helpers::HelperCall;
+    use aos_sandbox_core::layout::Runtime;
+    use aos_sandbox_core::lifecycle::Op;
+    use aos_sandbox_core::spec::{Limits, Network, Spec};
+    use aos_sandbox_core::unit::{UnitHost, argv as unit_argv};
+    use aos_sandbox_core::wire::{Request, RequestKind};
+
+    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+    // 1. `config sync` CLI parsing: repeatable `--config`, `--apply`, `--clear`, `--json`.
+    let sync_inv = parse(&s(&[
+        "config", "sync", "dev", "--config", "./a.nix", "--config", "./b.nix", "--apply", "--json",
+    ]))
+    .expect("parse config sync");
+    assert_eq!(sync_inv.command.words, &["config", "sync"]);
+    assert_eq!(sync_inv.command.sends, "config-sync");
+    assert_eq!(sync_inv.args, vec!["dev"]);
+    assert!(
+        sync_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "apply" && v.is_none())
+    );
+    assert!(
+        sync_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "json" && v.is_none())
+    );
+
+    let clear_inv = parse(&s(&["config", "sync", "dev", "--clear", "--apply"]))
+        .expect("parse config sync --clear");
+    assert_eq!(clear_inv.command.sends, "config-sync");
+    assert!(
+        clear_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "clear" && v.is_none())
+    );
+
+    // 2. `config add/replace/remove/apply/rollback/status/list/diff/discard` CLI parsing.
+    let add_inv = parse(&s(&[
+        "config",
+        "add",
+        "dev",
+        "./custom.nix",
+        "--name",
+        "10-custom.nix",
+        "--json",
+    ]))
+    .expect("parse config add");
+    assert_eq!(add_inv.command.words, &["config", "add"]);
+    assert_eq!(add_inv.command.sends, "exec");
+    assert_eq!(add_inv.args, vec!["dev", "./custom.nix"]);
+    assert!(
+        add_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "name" && v.as_deref() == Some("10-custom.nix"))
+    );
+
+    let replace_inv = parse(&s(&[
+        "config",
+        "replace",
+        "dev",
+        "10-custom.nix",
+        "./custom-v2.nix",
+    ]))
+    .expect("parse config replace");
+    assert_eq!(replace_inv.command.words, &["config", "replace"]);
+    assert_eq!(
+        replace_inv.args,
+        vec!["dev", "10-custom.nix", "./custom-v2.nix"]
+    );
+
+    let remove_inv =
+        parse(&s(&["config", "remove", "dev", "10-custom.nix"])).expect("parse config remove");
+    assert_eq!(remove_inv.command.words, &["config", "remove"]);
+    assert_eq!(remove_inv.args, vec!["dev", "10-custom.nix"]);
+
+    let apply_inv = parse(&s(&["config", "apply", "dev", "--json"])).expect("parse config apply");
+    assert_eq!(apply_inv.command.words, &["config", "apply"]);
+    assert_eq!(apply_inv.command.sends, "exec");
+
+    let rollback_inv = parse(&s(&["config", "rollback", "dev", "--generation", "3"]))
+        .expect("parse config rollback");
+    assert_eq!(rollback_inv.command.words, &["config", "rollback"]);
+    assert!(
+        rollback_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "generation" && v.as_deref() == Some("3"))
+    );
+
+    for sub in ["status", "list", "diff", "discard"] {
+        let inv = parse(&s(&["config", sub, "dev", "--json"])).expect("parse config query");
+        assert_eq!(inv.command.words, &["config", sub]);
+        assert_eq!(inv.command.sends, "exec");
+    }
+
+    // 3. `Runtime::Config` mount placement sits unconditionally right after `/mnt`.
+    assert_eq!(Runtime::Config.path(42), "/run/aos-sandbox/42/config");
+    let host = UnitHost {
+        id: 42,
+        slot: 0,
+        uid_base: 1_073_741_824,
+        init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+    };
+    let spec = Spec {
+        version: 1,
+        name: "dev".to_string(),
+        base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sandbox-base".to_string(),
+        roots: Vec::new(),
+        limits: Limits {
+            memory: 512 * 1024 * 1024,
+            cpu: 200,
+            tasks: 256,
+            disk: 256 * 1024 * 1024,
+        },
+        fuse: false,
+        network: Network::default(),
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 0,
+        group: 0,
+        workdir: "/work".to_string(),
+        env: Vec::new(),
+    };
+    let rendered = unit_argv(&host, &spec);
+    let mnt_idx = rendered
+        .iter()
+        .position(|a| a == "--bind-ro=/run/aos-sandbox/42/mnt:/mnt")
+        .expect("mnt bind present");
+    assert_eq!(
+        rendered.get(mnt_idx + 1).map(String::as_str),
+        Some("--bind-ro=/run/aos-sandbox/42/config:/run/host/config")
+    );
+
+    // 4. `HelperCall::RootfsConfigSync` argv and `Request::ConfigSync` procedure.
+    assert_eq!(
+        HelperCall::RootfsConfigSync(42).argv(),
+        vec!["aos-sbx-rootfs", "config-sync", "--id=42"]
+    );
+    let req = Request::from_json(&json!({"version": 1, "do": "config-sync", "sandbox": 42}))
+        .expect("decode config-sync request");
+    assert_eq!(req, Request::ConfigSync(42));
+    assert_eq!(req.kind(), RequestKind::Operate(42, Op::Update));
+
+    let active_effects: Vec<String> = procedure(
+        ProcedureContext {
+            active: true,
+            fresh: 0,
+        },
+        &req,
+    )
+    .into_iter()
+    .map(|e| e.display_text())
+    .collect();
+    assert_eq!(
+        active_effects,
+        vec![
+            "lock 42",
+            "check authorize",
+            "audit",
+            "call aos-sbx-rootfs config-sync --id=42",
+            "reply",
+        ]
+    );
+
+    let stopped_effects: Vec<String> = procedure(
+        ProcedureContext {
+            active: false,
+            fresh: 0,
+        },
+        &req,
+    )
+    .into_iter()
+    .map(|e| e.display_text())
+    .collect();
+    assert_eq!(
+        stopped_effects,
+        vec!["lock 42", "check authorize", "audit", "reply"]
+    );
 }
