@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_hub_db::db::BindingRecord;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciGcPlacementActionClaim;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::storage_authority::external_object::ExternalObjectOutcome;
-use aos_hub_db::storage_work::binding_custody::*;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageFrozenCleanupOperation;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::binding_custody::*;
 use aos_hub_model::storage::FrozenSurfaceAccess;
 use aos_hub_service::surface_write::SurfaceDeleteOutcome;
 use aos_hub_service::surface_write::SurfaceDeletePrecondition;
@@ -142,6 +142,7 @@ impl SurfaceWrite for ExternalCurrentDeleter {
         claim_id: &str,
     ) -> Result<SurfaceDeleteOutcome> {
         self.recheck().await?;
+        let expected_incarnation = expected.expected_incarnation;
         let expected = versioned_precondition(expected)?;
         let plan = self.work.plan_for_placement(
             &self.placement,
@@ -154,6 +155,7 @@ impl SurfaceWrite for ExternalCurrentDeleter {
                 expected_hash: expected.content_hash,
                 expected_provider_version: Some(expected.provider_version),
                 delete_binding_write_revision: Some(self.binding_write_revision),
+                expected_incarnation,
             },
             aos_hub_model::clock::now_unix_secs(),
         )?;
@@ -471,6 +473,7 @@ impl SurfaceWrite for ExternalProbeWriter {
             content_hash: None,
             size: Some(i64::try_from(object.size)?),
             expected_provider_version: object.provider_version,
+            expected_incarnation: None,
         };
         match deleter.delete_if_matches(path, &expected).await? {
             SurfaceDeleteOutcome::ConditionalDeleteAcknowledged { .. }

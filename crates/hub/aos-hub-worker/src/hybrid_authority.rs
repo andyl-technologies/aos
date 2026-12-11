@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result};
 use aos_hub_db::storage_authority::control::MAX_AUTHORITY_CONTROL_BYTES;
 use aos_hub_db::storage_authority::control::StorageAuthorityRequest;
 use aos_hub_db::storage_authority::control::sign_authority_message;
+use aos_hub_db::storage_authority::control::sign_ledger_receipt;
 use aos_hub_db::storage_authority::control::verify_authority_message;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageWorkKey;
@@ -92,7 +93,7 @@ impl DurableObject for HybridAuthorityState {
             storage: self.state.storage(),
             chunked: false,
         };
-        let reply = match ledger::handle(
+        let mut reply = match ledger::handle(
             &mut journal,
             &control,
             &deployment,
@@ -108,6 +109,17 @@ impl DurableObject for HybridAuthorityState {
                 return Response::error("authority control requires reconciliation", 409);
             }
         };
+        if let Some(receipt) = reply.control_receipt.clone() {
+            reply.ledger_receipt = Some(
+                sign_ledger_receipt(
+                    &key,
+                    control.authority_id().clone(),
+                    namespace.clone(),
+                    receipt,
+                )
+                .map_err(storage_error)?,
+            );
+        }
         let bytes = serde_json::to_vec(&reply)?;
         let signature = sign_authority_message(&key, true, &bytes).map_err(storage_error)?;
         let headers = Headers::new();

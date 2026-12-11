@@ -362,6 +362,11 @@ pub enum StorageWorkOperation {
         expected_provider_version: Option<String>,
         /// Reviewed content hash, when the inventory records one.
         expected_hash: Option<String>,
+        /// Optional reviewed guard incarnation (`EFF-6`); when supplied,
+        /// `HybridObjectGuard` refuses deletion if its monotonic incarnation
+        /// counter has moved past this value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
     },
     /// Writes one bounded cache narinfo beside storage.
     PutMetadata {
@@ -1539,6 +1544,7 @@ impl StorageWorkPlan {
                 expected_size,
                 expected_hash,
                 expected_provider_version,
+                expected_incarnation,
                 delete_binding_write_revision,
             } => {
                 if !valid_relative_path(path, false)
@@ -1549,6 +1555,7 @@ impl StorageWorkPlan {
                     })
                     || aos_hub_model::delivery_http::strong_if_match_etag(expected_etag).is_err()
                     || *expected_size > MAX_VERIFY_SOURCE_BYTES
+                    || expected_incarnation.is_some_and(|incarnation| incarnation == 0)
                     || delete_binding_write_revision.is_some_and(|revision| revision <= 0)
                     || (delete_binding_write_revision.is_some()
                         && (!matches!(self.binding_kind.as_str(), "s3" | "r2")
@@ -2006,6 +2013,7 @@ mod tests {
             expected_hash: None,
             expected_provider_version: Some("provider-version".into()),
             delete_binding_write_revision: Some(1),
+            expected_incarnation: None,
         };
         assert!(scoped.validate("deployment-1", 101).is_err());
 
@@ -2808,8 +2816,28 @@ mod tests {
             decoded_version,
             StorageWorkOperation::DeleteIfMatches {
                 expected_provider_version: Some(ref v),
+                expected_incarnation: None,
                 ..
             } if v == "upload-v1"
+        ));
+
+        let with_incarnation = r#"{
+            "kind": "delete_if_matches",
+            "path": "nar/example.nar",
+            "claim_id": "0123456789abcdef0123456789abcdef",
+            "expected_etag": "\"etag-1\"",
+            "expected_size": 128,
+            "expected_provider_version": "upload-v1",
+            "expected_hash": null,
+            "expected_incarnation": 42
+        }"#;
+        let decoded_inc: StorageWorkOperation = serde_json::from_str(with_incarnation).unwrap();
+        assert!(matches!(
+            decoded_inc,
+            StorageWorkOperation::DeleteIfMatches {
+                expected_incarnation: Some(42),
+                ..
+            }
         ));
     }
 

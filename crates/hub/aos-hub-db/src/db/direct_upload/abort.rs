@@ -81,6 +81,7 @@ impl Database {
                    resource_version = resource_version + 1
                  WHERE deployment_id = ?1 AND session_id = ?2 AND resource_version = ?3
                    AND state IN('admitted', 'staged_verified')
+                   AND promotion_state <> 'promoting'
                    AND NOT EXISTS (
                      SELECT 1 FROM direct_upload_baselines b
                      WHERE b.deployment_id = direct_upload_sessions.deployment_id

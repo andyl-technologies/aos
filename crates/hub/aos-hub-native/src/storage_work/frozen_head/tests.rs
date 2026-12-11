@@ -545,19 +545,23 @@ async fn retained_generation_head_succeeds_and_altered_claim_never_reaches_worke
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     let mut altered = fixture.claim.clone();
     altered.object_key = format!("oci/blobs/sha256/{}", "b".repeat(64));
-    assert!(client
-        .frozen_cleanup_head(&fixture.db, &altered)
-        .await
-        .is_err());
+    assert!(
+        client
+            .frozen_cleanup_head(&fixture.db, &altered)
+            .await
+            .is_err()
+    );
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     assert_eq!(secrets.0.load(Ordering::SeqCst), 0);
 
     let mut swapped = fixture.claim.clone();
     swapped.delete_credential_generation = Some(2);
-    assert!(client
-        .frozen_cleanup_head(&fixture.db, &swapped)
-        .await
-        .is_err());
+    assert!(
+        client
+            .frozen_cleanup_head(&fixture.db, &swapped)
+            .await
+            .is_err()
+    );
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     assert_eq!(secrets.0.load(Ordering::SeqCst), 0);
     task.abort();
@@ -577,9 +581,11 @@ async fn operator_recovers_only_exact_held_generation_and_refuses_a_hold_removed
         if matches!(reply, Reply::Absent) {
             let receipt = result.unwrap();
             assert_eq!(receipt.request.snapshot.credentials[0].generation, 1);
-            assert!(!String::from_utf8(serde_json::to_vec(&receipt).unwrap())
-                .unwrap()
-                .contains("value_base64"));
+            assert!(
+                !String::from_utf8(serde_json::to_vec(&receipt).unwrap())
+                    .unwrap()
+                    .contains("value_base64")
+            );
             assert_eq!(
                 client
                     .frozen_cleanup_head(&fixture.db, &fixture.claim)
@@ -736,10 +742,12 @@ async fn revoked_retained_credential_fails_before_resolution_and_worker_io() {
     .await
     .unwrap();
 
-    assert!(client
-        .frozen_cleanup_head(&fixture.db, &fixture.claim)
-        .await
-        .is_err());
+    assert!(
+        client
+            .frozen_cleanup_head(&fixture.db, &fixture.claim)
+            .await
+            .is_err()
+    );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     assert_eq!(secrets.0.load(Ordering::SeqCst), 0);
     task.abort();
@@ -767,10 +775,12 @@ async fn claimed_opener_authorizes_only_its_real_claim_key() {
 
     let mut changed = access;
     changed.placement_prefix = "different-placement".into();
-    assert!(provider
-        .claimed_placement_fetcher(&changed, &fixture.claim)
-        .await
-        .is_err());
+    assert!(
+        provider
+            .claimed_placement_fetcher(&changed, &fixture.claim)
+            .await
+            .is_err()
+    );
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     task.abort();
 }
@@ -801,6 +811,7 @@ async fn versioned_delete_uses_the_reviewed_frozen_claim_and_rejects_changed_rec
             content_hash: Some(fixture.claim.expected_hash.to_string()),
             size: Some(i64::try_from(fixture.claim.expected_size).unwrap()),
             expected_provider_version: fixture.claim.expected_provider_version.clone(),
+            expected_incarnation: None,
         };
         let result = deleter
             .delete_if_matches_claimed(
@@ -823,14 +834,16 @@ async fn versioned_delete_uses_the_reviewed_frozen_claim_and_rejects_changed_rec
         assert!(deleter.delete(&fixture.claim.object_key).await.is_err());
         let mut changed = expected;
         changed.expected_provider_version = Some("replacement".into());
-        assert!(deleter
-            .delete_if_matches_claimed(
-                &fixture.claim.object_key,
-                &changed,
-                &fixture.claim.action_id
-            )
-            .await
-            .is_err());
+        assert!(
+            deleter
+                .delete_if_matches_claimed(
+                    &fixture.claim.object_key,
+                    &changed,
+                    &fixture.claim.action_id
+                )
+                .await
+                .is_err()
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         task.abort();
     }

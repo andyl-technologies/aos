@@ -241,13 +241,15 @@ async fn control(
     let mut reply = StorageAuthorityResponse {
         version: 1,
         request_digest: canonical_digest(&request).unwrap(),
-        nonce: request.nonce,
+        nonce: request.nonce.clone(),
         deployment_id: request.deployment_id,
         guard_namespace_id: request.guard_namespace_id,
         issued_at: now,
         expires_at: request.expires_at,
         watermark: ledger.watermark.clone(),
         control_receipt: receipt,
+        watermark_nonce: Some(request.nonce),
+        ledger_receipt: None,
     };
     if matches!(ledger.fault, Fault::WrongNonce) {
         reply.nonce = "0".repeat(64);
@@ -550,5 +552,96 @@ async fn reviewed_operator_adoption_reconciles_restored_db_behind_ledger_and_cle
         Some(second.digest.as_str())
     );
     assert_eq!(acknowledged(&snapshot), Some(3));
+    server.abort();
+}
+
+#[tokio::test]
+async fn nonce_bound_watermark_rejects_replay_and_restarted_reconciler() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("hub.db");
+    let db = database(&db_path).await;
+    let first = db
+        .storage_authority_publication(&authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap();
+
+    let mut ledger = Ledger::default();
+    ledger.watermark = Some(StorageAuthorityRemoteWatermark {
+        authority_id: first.authority.authority_id.clone(),
+        guard_namespace_id: NAMESPACE.into(),
+        generation: 2,
+        digest: "b".repeat(64),
+    });
+    let state = Arc::new(Mutex::new(ledger));
+    let (client, server) = client(Mock {
+        ledger: state,
+        db: db.clone(),
+    })
+    .await;
+
+    let adopt_plan_id = "adopt-plan-nonce-test";
+    db.create_topology_plan(&NewTopologyPlan {
+        plan_id: adopt_plan_id.into(),
+        plan_kind: "set_storage_authority_admission".into(),
+        actor_kind: "user".into(),
+        actor_id: Some(7),
+        actor_incarnation: None,
+        actor_label: "reviewed operator".into(),
+        scope: "instance".into(),
+        input_versions_json: "{}".into(),
+        effects_json: "[]".into(),
+        warnings_json: "[]".into(),
+        confirmation_hash: Some("a".repeat(64)),
+        request_idempotency_key: Some(adopt_plan_id.into()),
+        expires_at: aos_hub_model::clock::now_unix_secs() + 300,
+    })
+    .await
+    .unwrap();
+
+    let bound = client
+        .fresh_nonce_bound_storage_authority_watermark(
+            authority_id(),
+            NAMESPACE.into(),
+            aos_hub_db::storage_authority::control::WatermarkChallengePurpose::Adopt,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let now = aos_hub_model::clock::now_unix_secs();
+
+    // A restarted reconciler has a fresh empty nonce tracker and MUST refuse
+    // a watermark captured before the crash (`crash_voids_watermarks`).
+    let restarted_nonces = aos_hub_db::storage_authority::control::WatermarkNonceTracker::new();
+    assert!(
+        db.adopt_storage_authority_from_ledger_with_nonce(
+            &bound,
+            &restarted_nonces,
+            adopt_plan_id,
+            now,
+        )
+        .await
+        .is_err()
+    );
+
+    // Consuming on the live reconciler succeeds once, then refuses replay
+    // (`consumed_watermark_refused`).
+    db.adopt_storage_authority_from_ledger_with_nonce(
+        &bound,
+        client.watermark_nonces(),
+        adopt_plan_id,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.adopt_storage_authority_from_ledger_with_nonce(
+            &bound,
+            client.watermark_nonces(),
+            adopt_plan_id,
+            now,
+        )
+        .await
+        .is_err()
+    );
     server.abort();
 }

@@ -35,6 +35,7 @@ impl Recording {
             renewal_key_file: directory.path().join("renewal"),
             signing_seed_file: directory.path().join("seed"),
             signing_key_id: "fixture-authority-signing-v1".into(),
+            ledger_receipt_key_file: None,
             tls: None,
         };
         let selected = LocalIssuerObservationConfiguration {
@@ -69,6 +70,7 @@ impl Recording {
                 cohort: cohort(&publication()),
                 requested_not_after: integer(130),
             },
+            ledger_receipt: None,
         }
     }
 

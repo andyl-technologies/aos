@@ -206,17 +206,31 @@ impl NativeDirectUpload {
             if state.destinations[index].final_object.is_some() {
                 continue;
             }
-            let provider = self
-                .provider_for_settlement(&state.original.placements[index], "write")
-                .await?;
+            let pin = state.original.placements[index].clone();
             let final_path = state.original.path.clone();
+            // Serialize concurrent standalone final-key writes/aborts for the
+            // same `(binding_id, placement_id, final_path)` (`UP-13`).
+            let _final_key_guard = self
+                .final_key_guards
+                .lock(pin.binding_id, pin.placement_id, &final_path)
+                .await;
+            let provider = self.provider_for_settlement(&pin, "write").await?;
             let parts = state.manifest(index)?;
             if state.original.intent.byte_size.get() == 0 {
                 let prior = self
-                    .provider_for_settlement(&state.original.placements[index], "read")
+                    .provider_for_settlement(&pin, "read")
                     .await?
                     .head(&final_path, aos_hub_model::clock::now_unix_secs())
                     .await?;
+                let attempt = NativeFinalKeyGuards::next_attempt(
+                    &self.db,
+                    pin.binding_id,
+                    pin.placement_id,
+                    &final_path,
+                )
+                .await?;
+                state.destinations[index].final_attempt = Some(attempt);
+                state.pending_attempt = Some(attempt);
                 self.before_settlement_write(
                     &mut record,
                     &mut state,
@@ -224,9 +238,10 @@ impl NativeDirectUpload {
                 )
                 .await?;
                 match provider
-                    .empty(
+                    .empty_with_attempt(
                         &final_path,
                         prior.as_ref().map(|object| object.etag.as_str()),
+                        Some(attempt),
                         aos_hub_model::clock::now_unix_secs(),
                     )
                     .await
@@ -235,6 +250,7 @@ impl NativeDirectUpload {
                         state.destinations[index].final_object = Some(object);
                         state.pending = None;
                         state.pending_dispatched_at = None;
+                        state.pending_attempt = None;
                     }
                     Err(error) => {
                         self.unknown(&mut record, &mut state).await?;
@@ -244,6 +260,15 @@ impl NativeDirectUpload {
                 self.save(&mut record, &state, Vec::new()).await?;
             } else {
                 if state.destinations[index].final_upload.is_none() {
+                    let attempt = NativeFinalKeyGuards::next_attempt(
+                        &self.db,
+                        pin.binding_id,
+                        pin.placement_id,
+                        &final_path,
+                    )
+                    .await?;
+                    state.destinations[index].final_attempt = Some(attempt);
+                    state.pending_attempt = Some(attempt);
                     self.before_settlement_write(
                         &mut record,
                         &mut state,
@@ -251,13 +276,18 @@ impl NativeDirectUpload {
                     )
                     .await?;
                     match provider
-                        .create(&final_path, aos_hub_model::clock::now_unix_secs())
+                        .create_with_attempt(
+                            &final_path,
+                            Some(attempt),
+                            aos_hub_model::clock::now_unix_secs(),
+                        )
                         .await
                     {
                         Ok(upload) => {
                             state.destinations[index].final_upload = Some(upload);
                             state.pending = None;
                             state.pending_dispatched_at = None;
+                            state.pending_attempt = None;
                         }
                         Err(error) => {
                             self.unknown(&mut record, &mut state).await?;
@@ -309,6 +339,7 @@ impl NativeDirectUpload {
                     }
                     self.save(&mut record, &state, Vec::new()).await?;
                 }
+                state.pending_attempt = state.destinations[index].final_attempt;
                 self.before_settlement_write(
                     &mut record,
                     &mut state,
@@ -334,6 +365,7 @@ impl NativeDirectUpload {
                         state.destinations[index].final_object = Some(object);
                         state.pending = None;
                         state.pending_dispatched_at = None;
+                        state.pending_attempt = None;
                     }
                     Err(error) => {
                         self.unknown(&mut record, &mut state).await?;
@@ -702,6 +734,9 @@ pub(crate) async fn settle_native_upload_unknown_with_lag(
             if index >= state.destinations.len() {
                 return Ok(false);
             }
+            let expected_attempt = state
+                .pending_attempt
+                .or(state.destinations[index].final_attempt);
             let final_path = state.original.path.clone();
             let provider = resolve_settlement_provider(db, credentials, http, &pin, "read").await?;
             let Some(head) = provider.head(&final_path, now).await? else {
@@ -710,35 +745,45 @@ pub(crate) async fn settle_native_upload_unknown_with_lag(
                 }
                 state.pending = None;
                 state.pending_dispatched_at = None;
+                state.pending_attempt = None;
                 state.state = DirectSessionState::Promoting;
                 persist_native_upload_state(db, record, state).await?;
                 return Ok(true);
             };
-            if provider
+            let verified_bytes = provider
                 .verify(&final_path, &head, &state.original.intent, false, now)
                 .await
-                .is_ok()
-            {
-                state.destinations[index].final_object = Some(head);
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::Promoting;
-                persist_native_upload_state(db, record, state).await?;
-                return Ok(true);
+                .is_ok();
+            let baseline_matches = state
+                .baseline
+                .as_ref()
+                .is_some_and(|baseline| baseline.etag == head.etag);
+            match classify_final_readback(
+                expected_attempt,
+                head.guard_attempt,
+                verified_bytes,
+                baseline_matches,
+                lag_elapsed,
+            ) {
+                FinalReadbackDecision::Performed => {
+                    state.destinations[index].final_object = Some(head);
+                    state.pending = None;
+                    state.pending_dispatched_at = None;
+                    state.pending_attempt = None;
+                    state.state = DirectSessionState::Promoting;
+                    persist_native_upload_state(db, record, state).await?;
+                    return Ok(true);
+                }
+                FinalReadbackDecision::NotPerformed => {
+                    state.pending = None;
+                    state.pending_dispatched_at = None;
+                    state.pending_attempt = None;
+                    state.state = DirectSessionState::Promoting;
+                    persist_native_upload_state(db, record, state).await?;
+                    return Ok(true);
+                }
+                FinalReadbackDecision::StillUnknown => return Ok(false),
             }
-            if lag_elapsed
-                && state
-                    .baseline
-                    .as_ref()
-                    .is_some_and(|baseline| baseline.etag == head.etag)
-            {
-                state.pending = None;
-                state.pending_dispatched_at = None;
-                state.state = DirectSessionState::Promoting;
-                persist_native_upload_state(db, record, state).await?;
-                return Ok(true);
-            }
-            Ok(false)
         }
         NativePendingOperation::CreateFinal(index) => {
             if !lag_elapsed {
@@ -752,6 +797,7 @@ pub(crate) async fn settle_native_upload_unknown_with_lag(
             }
             state.pending = None;
             state.pending_dispatched_at = None;
+            state.pending_attempt = None;
             state.state = DirectSessionState::Promoting;
             persist_native_upload_state(db, record, state).await?;
             Ok(true)
@@ -902,6 +948,49 @@ pub(crate) fn parse_pending_operation(pending: &str) -> Option<NativePendingOper
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalReadbackDecision {
+    Performed,
+    NotPerformed,
+    StillUnknown,
+}
+
+/// Classifies a final-key read-back observation using the monotonic
+/// `x-amz-meta-aos-guard-attempt` stamp (`EFF-3` / `UP-27`) when present so
+/// identical-byte writes from an earlier attempt or sibling writer are never
+/// falsely attributed to the pending attempt.
+fn classify_final_readback(
+    expected_attempt: Option<u64>,
+    observed_attempt: Option<u64>,
+    verified_bytes: bool,
+    baseline_matches: bool,
+    lag_elapsed: bool,
+) -> FinalReadbackDecision {
+    match expected_attempt {
+        Some(expected) => {
+            if observed_attempt == Some(expected) && verified_bytes {
+                return FinalReadbackDecision::Performed;
+            }
+            if lag_elapsed
+                && (observed_attempt.is_some_and(|observed| observed != expected)
+                    || baseline_matches)
+            {
+                return FinalReadbackDecision::NotPerformed;
+            }
+            FinalReadbackDecision::StillUnknown
+        }
+        None => {
+            if verified_bytes {
+                FinalReadbackDecision::Performed
+            } else if lag_elapsed && baseline_matches {
+                FinalReadbackDecision::NotPerformed
+            } else {
+                FinalReadbackDecision::StillUnknown
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,5 +1030,75 @@ mod tests {
         );
         assert_eq!(parse_pending_operation("no-prefix"), None);
         assert_eq!(parse_pending_operation("proc-1:unknown-0"), None);
+    }
+
+    #[test]
+    fn classify_final_readback_disambiguates_identical_bytes_by_attempt_stamp() {
+        // Identical bytes from an earlier attempt (stamp 1) must NOT settle
+        // pending attempt 2 as performed.
+        assert_eq!(
+            classify_final_readback(Some(2), Some(1), true, false, false),
+            FinalReadbackDecision::StillUnknown
+        );
+        assert_eq!(
+            classify_final_readback(Some(2), Some(1), true, false, true),
+            FinalReadbackDecision::NotPerformed
+        );
+        // Unstamped object with identical bytes also fails closed when an
+        // attempt stamp was expected and does not match baseline.
+        assert_eq!(
+            classify_final_readback(Some(2), None, true, false, true),
+            FinalReadbackDecision::StillUnknown
+        );
+        // Exact attempt stamp + verified bytes settles as performed.
+        assert_eq!(
+            classify_final_readback(Some(2), Some(2), true, false, false),
+            FinalReadbackDecision::Performed
+        );
+    }
+
+    #[tokio::test]
+    async fn native_final_key_guard_serializes_same_key_and_allocates_monotonic_attempts() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let guards = Arc::new(NativeFinalKeyGuards::default());
+
+        let first_lock = guards.lock(10, 20, "nar/abc").await;
+        let a1 = NativeFinalKeyGuards::next_attempt(&db, 10, 20, "nar/abc")
+            .await
+            .unwrap();
+        assert_eq!(a1, 1);
+
+        // Concurrent waiter on the same key must block until first_lock drops.
+        let guards_clone = Arc::clone(&guards);
+        let db_clone = Arc::clone(&db);
+        let waiter = tokio::spawn(async move {
+            let _second_lock = guards_clone.lock(10, 20, "nar/abc").await;
+            NativeFinalKeyGuards::next_attempt(&db_clone, 10, 20, "nar/abc")
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        // Different key proceeds without blocking.
+        let _other = guards.lock(10, 20, "nar/other").await;
+        assert_eq!(
+            NativeFinalKeyGuards::next_attempt(&db, 10, 20, "nar/other")
+                .await
+                .unwrap(),
+            1
+        );
+
+        drop(first_lock);
+        let a2 = waiter.await.unwrap();
+        assert_eq!(a2, 2);
+
+        // Durable counter survives a fresh guard instance (simulated restart).
+        let restarted = NativeFinalKeyGuards::default();
+        let _restarted_lock = restarted.lock(10, 20, "nar/abc").await;
+        let a3 = NativeFinalKeyGuards::next_attempt(&db, 10, 20, "nar/abc")
+            .await
+            .unwrap();
+        assert_eq!(a3, 3);
     }
 }

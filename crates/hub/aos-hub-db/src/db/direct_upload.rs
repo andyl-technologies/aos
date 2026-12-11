@@ -41,7 +41,13 @@ pub use baseline::DirectBaselineRetention;
 pub use commit::DirectCommit;
 use commit::validate_final_guards;
 pub use inline::*;
-pub use reaper::{ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE};
+pub use reaper::{
+    DEFAULT_REAP_LEASE_SECONDS, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE,
+};
+
+/// Default promotion deadline window (5 minutes) stored on a `promoting`
+/// direct upload session when baselines are latched.
+pub const DEFAULT_PROMOTION_DEADLINE_SECS: i64 = 300;
 
 /// Canonical SQL owner resolved by current target authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +92,8 @@ pub struct DirectUploadSessionRecord {
     pub completion_evidence: Option<DirectCompletionEvidence>,
     /// Exact independently verified final reservations and receipts at commit.
     pub final_guards: Vec<DirectFinalGuardRecord>,
+    /// Promotion deadline recorded when the session transitions to `promoting`.
+    pub promotion_deadline: Option<i64>,
 }
 
 impl DirectUploadSessionRecord {
@@ -293,6 +301,7 @@ impl Database {
             stage_evidence: None,
             completion_evidence: None,
             final_guards: Vec::new(),
+            promotion_deadline: None,
         };
         statements.push(current_guard(&record, now)?);
         statements.extend(authority_statements.clone());
@@ -446,8 +455,10 @@ impl Database {
             .context("direct positive recovery session absent")?;
         validate_complete(&record.admission, intent, deployment)?;
         ensure!(
-            record.state == DirectSessionState::StagedVerified
-                && record.complete_intent.as_ref() == Some(intent)
+            matches!(
+                record.state,
+                DirectSessionState::Promoting | DirectSessionState::StagedVerified
+            ) && record.complete_intent.as_ref() == Some(intent)
                 && record.stage_evidence.is_some()
                 && record.baselines.len() == record.admission.placements.len(),
             "direct positive recovery original absent or changed"

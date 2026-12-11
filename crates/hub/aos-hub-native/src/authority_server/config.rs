@@ -59,6 +59,12 @@ pub struct AuthorityConfiguration {
     pub signing_seed_file: PathBuf,
     /// Externally pinned issuer signing identity.
     pub signing_key_id: String,
+    /// Optional dedicated authority ledger receipt key file (`AUTH-11`).
+    ///
+    /// When configured, `Publish` and `Deny` ledger receipts are verified
+    /// against this key rather than the publisher HMAC key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_receipt_key_file: Option<PathBuf>,
     /// Optional Native TLS certificate/key/SNI coordinates.
     pub tls: Option<AuthorityTlsConfiguration>,
 }
@@ -143,6 +149,18 @@ impl AuthorityConfiguration {
                 && self.renewal_key_file != self.signing_seed_file,
             "authority credentials must use distinct files"
         );
+        if let Some(ledger_key) = &self.ledger_receipt_key_file {
+            ensure!(
+                ledger_key.is_absolute(),
+                "authority ledger receipt key path must be explicit and absolute"
+            );
+            ensure!(
+                ledger_key != &self.publisher_key_file
+                    && ledger_key != &self.renewal_key_file
+                    && ledger_key != &self.signing_seed_file,
+                "authority ledger receipt key must use a distinct file"
+            );
+        }
         ensure!(
             self.tls.is_some() || self.listen.ip().is_loopback(),
             "non-loopback authority listener requires explicit Native TLS"

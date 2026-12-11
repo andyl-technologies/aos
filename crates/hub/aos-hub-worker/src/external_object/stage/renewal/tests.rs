@@ -101,10 +101,10 @@ async fn issuer_clock_wait_refuses_offsets_rollback_expiry_and_a_stopped_clock()
 
 #[test]
 fn issuer_request_accepts_qualified_clock_offsets_with_a_shorter_expiry() {
+    use aos_hub_db::storage_authority::lease::LeaseInteger;
     use aos_hub_db::storage_authority::lease::control::IssuerInstallation;
     use aos_hub_db::storage_authority::lease::control::IssuerOperation;
     use aos_hub_db::storage_authority::lease::control::IssuerRequest;
-    use aos_hub_db::storage_authority::lease::LeaseInteger;
 
     let installation: IssuerInstallation = serde_json::from_value(serde_json::json!({
         "format_version": 1,
@@ -131,6 +131,7 @@ fn issuer_request_accepts_qualified_clock_offsets_with_a_shorter_expiry() {
         issued_at: LeaseInteger::new(window.issued_at).unwrap(),
         expires_at: LeaseInteger::new(window.expires_at).unwrap(),
         operation: IssuerOperation::Current,
+        ledger_receipt: None,
     };
 
     // Bounded +5s forward skew is accepted on issuer requests; +6s is refused.
@@ -144,17 +145,21 @@ fn issuer_request_accepts_qualified_clock_offsets_with_a_shorter_expiry() {
         bounded.validate(&installation, issuer_now).unwrap();
     }
     assert!(bounded.validate(&installation, 90).is_err());
-    assert!(bounded
-        .validate(&installation, authentication.expires_at)
-        .is_err());
+    assert!(
+        bounded
+            .validate(&installation, authentication.expires_at)
+            .is_err()
+    );
     assert!(authentication.expires_at <= original.expires_at);
     assert!(authentication.expires_at - authentication.issued_at <= REQUEST_SECONDS);
-    assert!(authentication
-        .check(LeaseClock {
-            observed_at: 124,
-            uncertainty: 2,
-        })
-        .is_err());
+    assert!(
+        authentication
+            .check(LeaseClock {
+                observed_at: 124,
+                uncertainty: 2,
+            })
+            .is_err()
+    );
 }
 
 #[test]
@@ -168,12 +173,14 @@ fn issuer_request_refuses_unqualified_or_exhausted_clock_windows() {
     assert!(window.for_issuer(4, 3).is_err());
     assert!(window.for_issuer(15, 15).is_err());
     assert!(window.for_issuer(i64::MAX, i64::MAX).is_err());
-    assert!(Window {
-        issued_at: 3,
-        expires_at: 33,
-    }
-    .for_issuer(1, 3)
-    .is_err());
+    assert!(
+        Window {
+            issued_at: 3,
+            expires_at: 33,
+        }
+        .for_issuer(1, 3)
+        .is_err()
+    );
 }
 
 #[test]
@@ -206,9 +213,11 @@ async fn concurrent_same_cohort_has_one_owner_and_verified_result() {
     let results = futures_util::future::join_all(requests).await;
 
     assert_eq!(calls.get(), 1);
-    assert!(results
-        .into_iter()
-        .all(|value| value.unwrap() == "verified-original"));
+    assert!(
+        results
+            .into_iter()
+            .all(|value| value.unwrap() == "verified-original")
+    );
     assert!(pool.flights.borrow().is_empty());
     let cached = pool
         .acquire(
@@ -262,9 +271,11 @@ async fn new_bulk_reads_share_fresh_issuance_instead_of_the_uploads_cached_lease
     let results = futures_util::future::join_all(requests).await;
 
     assert_eq!(calls.get(), 1);
-    assert!(results
-        .into_iter()
-        .all(|result| result.unwrap() == "read-lease"));
+    assert!(
+        results
+            .into_iter()
+            .all(|result| result.unwrap() == "read-lease")
+    );
     assert!(pool.flights.borrow().is_empty());
     let metadata = pool
         .acquire(
@@ -302,8 +313,8 @@ async fn all_32_cohorts_progress_independently_and_the_next_slot_refuses() {
         assert!(poll_once(request.as_mut()).is_pending());
     }
     assert_eq!(calls.get(), MAX_COHORTS);
-    assert!(pool
-        .acquire(
+    assert!(
+        pool.acquire(
             "overflow".into(),
             true,
             || Ok(clock(now.get())),
@@ -311,7 +322,8 @@ async fn all_32_cohorts_progress_independently_and_the_next_slot_refuses() {
             |_| async { panic!("full pool dispatched") }
         )
         .await
-        .is_err());
+        .is_err()
+    );
     drop(requests);
     assert_eq!(pool.flights.borrow().len(), MAX_COHORTS);
 
@@ -357,8 +369,8 @@ async fn cancelled_owner_refuses_followers_and_new_attempts_until_original_expir
 
     drop(owner);
     assert!(follower.await.is_err());
-    assert!(pool
-        .acquire(
+    assert!(
+        pool.acquire(
             "cohort".into(),
             true,
             || Ok(clock(now.get())),
@@ -366,7 +378,8 @@ async fn cancelled_owner_refuses_followers_and_new_attempts_until_original_expir
             |_| async { panic!("cancelled flight retried") }
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert_eq!(calls.get(), 1);
     assert_eq!(pool.flights.borrow().len(), 1);
 
@@ -474,9 +487,11 @@ fn followers_keep_the_owner_deadline_and_exact_admission_bound() {
     let followers = (0..MAX_FOLLOWERS)
         .map(|_| pool.join("cohort", clock(110)).unwrap())
         .collect::<Vec<_>>();
-    assert!(followers
-        .iter()
-        .all(|ticket| ticket.expires_at == 130 && !ticket.owner));
+    assert!(
+        followers
+            .iter()
+            .all(|ticket| ticket.expires_at == 130 && !ticket.owner)
+    );
     assert!(pool.join("cohort", clock(110)).is_err());
     drop(owner);
     assert!(matches!(
@@ -522,8 +537,8 @@ async fn rollback_or_stale_token_refuses_before_reuse_or_dispatch() {
     )
     .await
     .unwrap();
-    assert!(pool
-        .acquire(
+    assert!(
+        pool.acquire(
             "cohort".into(),
             true,
             || Ok(clock(99)),
@@ -531,9 +546,10 @@ async fn rollback_or_stale_token_refuses_before_reuse_or_dispatch() {
             |_| async { panic!("rollback dispatched") }
         )
         .await
-        .is_err());
-    assert!(pool
-        .acquire(
+        .is_err()
+    );
+    assert!(
+        pool.acquire(
             "other".into(),
             true,
             || Ok(clock(101)),
@@ -541,9 +557,10 @@ async fn rollback_or_stale_token_refuses_before_reuse_or_dispatch() {
             |_| async { Ok(lease("stale-positive", 10)) }
         )
         .await
-        .is_err());
-    assert!(pool
-        .acquire(
+        .is_err()
+    );
+    assert!(
+        pool.acquire(
             "overflow".into(),
             true,
             || Ok(clock(i64::MAX)),
@@ -551,7 +568,8 @@ async fn rollback_or_stale_token_refuses_before_reuse_or_dispatch() {
             |_| async { panic!("overflow dispatched") }
         )
         .await
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]

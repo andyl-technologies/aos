@@ -99,10 +99,17 @@ static GENERATION30_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+static GENERATION31_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION30_CONTRACT.as_str(),
         include_str!("schema-v31-delta.tsv"),
+    ]
+    .concat()
+});
+static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION31_CONTRACT.as_str(),
+        include_str!("schema-v32-delta.tsv"),
     ]
     .concat()
 });
@@ -251,9 +258,15 @@ static GENERATION30_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::n
     digests
 });
 
-static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+static GENERATION31_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut digests = GENERATION30_MIGRATION_DIGESTS.clone();
     digests.push("6921af3ecb40ebbf31dd0642eb18e995a71df7d5abdf15fdde7d95966be66e3b");
+    digests
+});
+
+static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut digests = GENERATION31_MIGRATION_DIGESTS.clone();
+    digests.push("df8b569b9a21b0a0d3f129bf6968128d06531141290424460a13cf021d722eb8");
     digests
 });
 
@@ -657,7 +670,11 @@ fn generation_contract(version: usize) -> Result<(&'static str, &'static [&'stat
             GENERATION30_CONTRACT.as_str(),
             GENERATION30_MIGRATION_DIGESTS.as_slice(),
         )),
-        31 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
+        31 => Ok((
+            GENERATION31_CONTRACT.as_str(),
+            GENERATION31_MIGRATION_DIGESTS.as_slice(),
+        )),
+        32 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
         _ => anyhow::bail!("snapshot generation is unsupported"),
     }
 }

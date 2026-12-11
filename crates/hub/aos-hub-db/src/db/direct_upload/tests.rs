@@ -54,10 +54,11 @@ async fn original_complete_survives_stage_progress_and_changed_intents_cannot_re
 
     let mut changed = intent;
     changed.expected_resource_version = replay.resource_version;
-    assert!(db
-        .retain_direct_complete("deployment", &admitted.admission.session_id, &changed, 14)
-        .await
-        .is_err());
+    assert!(
+        db.retain_direct_complete("deployment", &admitted.admission.session_id, &changed, 14)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -96,15 +97,17 @@ async fn abort_unknown_retains_original_cas_and_requires_positive_terminal_evide
     assert_eq!(unknown.resource_version, WireInteger::new(3));
 
     outcome.outcome = DirectAbortOutcome::Pending;
-    assert!(db
-        .report_direct_abort("deployment", &unknown, &outcome, 14)
-        .await
-        .is_err());
+    assert!(
+        db.report_direct_abort("deployment", &unknown, &outcome, 14)
+            .await
+            .is_err()
+    );
     outcome.outcome = DirectAbortOutcome::Aborted;
-    assert!(db
-        .report_direct_abort("deployment", &unknown, &outcome, 14)
-        .await
-        .is_err());
+    assert!(
+        db.report_direct_abort("deployment", &unknown, &outcome, 14)
+            .await
+            .is_err()
+    );
     outcome.receipt_digest = Some("4".repeat(64));
     db.report_direct_abort("deployment", &unknown, &outcome, 101)
         .await
@@ -115,16 +118,17 @@ async fn abort_unknown_retains_original_cas_and_requires_positive_terminal_evide
         .unwrap();
     assert_eq!(aborted.state, DirectSessionState::Aborted);
     assert_eq!(aborted.abort_intent, Some(intent));
-    assert!(db
-        .backend
-        .query_opt(
-            "SELECT ticket_id FROM cache_write_tickets WHERE ticket_id = ?1
+    assert!(
+        db.backend
+            .query_opt(
+                "SELECT ticket_id FROM cache_write_tickets WHERE ticket_id = ?1
         AND active_cache_slot = 1",
-            &vals!["cache-single-pre"]
-        )
-        .await
-        .unwrap()
-        .is_some());
+                &vals!["cache-single-pre"]
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -267,11 +271,13 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
                     &stale,
                     &evidence,
                     &[guard.clone()],
-                    vec![Statement::new(
-                        "UPDATE org_usage SET used_bytes = 99 WHERE org_id = 1",
-                        vec![],
-                    )
-                    .expecting(1)],
+                    vec![
+                        Statement::new(
+                            "UPDATE org_usage SET used_bytes = 99 WHERE org_id = 1",
+                            vec![],
+                        )
+                        .expecting(1),
+                    ],
                     13,
                 )
                 .await;
@@ -295,7 +301,7 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after.state, DirectSessionState::StagedVerified);
+    assert_eq!(after.state, DirectSessionState::Promoting);
     assert!(after.completion_evidence.is_none());
 
     let guard_reference = DirectFinalGuardRef::from_record(&guard).unwrap();
@@ -313,35 +319,41 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
     );
     let mut forged_reference = guard_reference.clone();
     forged_reference.record_digest = "f".repeat(64);
-    assert!(forged_reference
-        .expand(
-            &record.admission,
-            record.complete_intent.as_ref().unwrap(),
-            &evidence,
-            &record.baselines,
-            "deployment",
-        )
-        .is_err());
-    assert!(guard_reference
-        .expand(
-            &record.admission,
-            record.complete_intent.as_ref().unwrap(),
-            &evidence,
-            &[],
-            "deployment",
-        )
-        .is_err());
+    assert!(
+        forged_reference
+            .expand(
+                &record.admission,
+                record.complete_intent.as_ref().unwrap(),
+                &evidence,
+                &record.baselines,
+                "deployment",
+            )
+            .is_err()
+    );
+    assert!(
+        guard_reference
+            .expand(
+                &record.admission,
+                record.complete_intent.as_ref().unwrap(),
+                &evidence,
+                &[],
+                "deployment",
+            )
+            .is_err()
+    );
     let mut changed_destination = evidence.clone();
     changed_destination.placements[0].final_etag = "\"another-final-etag\"".into();
-    assert!(guard_reference
-        .expand(
-            &record.admission,
-            record.complete_intent.as_ref().unwrap(),
-            &changed_destination,
-            &record.baselines,
-            "deployment",
-        )
-        .is_err());
+    assert!(
+        guard_reference
+            .expand(
+                &record.admission,
+                record.complete_intent.as_ref().unwrap(),
+                &changed_destination,
+                &record.baselines,
+                "deployment",
+            )
+            .is_err()
+    );
 
     let settlement =
         Database::complete_cache_write_ticket_statements("cache-single-pre", 2, 14).unwrap();
@@ -355,11 +367,13 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
                     record: &stale,
                     evidence: &evidence,
                     final_guards: &guards,
-                    target_statements: vec![Statement::new(
-                        "UPDATE org_usage SET used_bytes = 99 WHERE org_id = 1",
-                        vec![],
-                    )
-                    .expecting(1)],
+                    target_statements: vec![
+                        Statement::new(
+                            "UPDATE org_usage SET used_bytes = 99 WHERE org_id = 1",
+                            vec![],
+                        )
+                        .expecting(1),
+                    ],
                 },
                 DirectCommit {
                     record: &record,
@@ -484,10 +498,11 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
             .execute(&sql, &vals![invalid, committed.admission.session_id])
             .await
             .unwrap();
-        assert!(db
-            .direct_upload_session("deployment", &committed.admission.session_id)
-            .await
-            .is_err());
+        assert!(
+            db.direct_upload_session("deployment", &committed.admission.session_id)
+                .await
+                .is_err()
+        );
 
         db.backend
             .execute(&sql, &vals![valid, committed.admission.session_id])
@@ -506,15 +521,16 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
 async fn overdue_abort_and_target_release_are_atomic_without_renewing_admission() {
     let db = Database::open_in_memory().await.unwrap();
     let admitted = original(&db).await;
-    assert!(db
-        .retain_direct_complete(
+    assert!(
+        db.retain_direct_complete(
             "deployment",
             &admitted.admission.session_id,
             &complete(&admitted),
             101
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let activation = Database::activate_cache_write_ticket_statements(
         "cache-single-pre",
         1,
@@ -533,30 +549,35 @@ async fn overdue_abort_and_target_release_are_atomic_without_renewing_admission(
         .unwrap()
         .unwrap();
     assert_eq!(ticket.state, "active");
-    assert!(!db
-        .list_expired_cache_write_tickets(1, 101, i64::MIN, "", 256)
-        .await
-        .unwrap()
-        .iter()
-        .any(|item| item.ticket_id == ticket.ticket_id));
-    assert!(!db
-        .list_expired_cache_write_tickets_global(101, i64::MIN, "", 256)
-        .await
-        .unwrap()
-        .iter()
-        .any(|item| item.ticket_id == ticket.ticket_id));
-    assert!(db
-        .abort_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, "aborted", 101)
-        .await
-        .is_err());
-    assert!(db
-        .recover_expired_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, 101)
-        .await
-        .is_err());
-    assert!(db
-        .mark_cache_write_ticket_uncertain(&ticket.ticket_id, ticket.resource_version, 101)
-        .await
-        .is_err());
+    assert!(
+        !db.list_expired_cache_write_tickets(1, 101, i64::MIN, "", 256)
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.ticket_id == ticket.ticket_id)
+    );
+    assert!(
+        !db.list_expired_cache_write_tickets_global(101, i64::MIN, "", 256)
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.ticket_id == ticket.ticket_id)
+    );
+    assert!(
+        db.abort_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, "aborted", 101)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.recover_expired_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, 101)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.mark_cache_write_ticket_uncertain(&ticket.ticket_id, ticket.resource_version, 101)
+            .await
+            .is_err()
+    );
 
     let intent = DirectAbortRequest {
         session: complete(&admitted).session,
@@ -594,10 +615,11 @@ async fn overdue_abort_and_target_release_are_atomic_without_renewing_admission(
         )
         .expecting(1),
     );
-    assert!(db
-        .report_direct_abort_checked("deployment", &pending, &evidence, failed, 102)
-        .await
-        .is_err());
+    assert!(
+        db.report_direct_abort_checked("deployment", &pending, &evidence, failed, 102)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.cache_write_ticket(&ticket.ticket_id)
             .await
@@ -645,8 +667,8 @@ async fn overdue_abort_and_target_release_are_atomic_without_renewing_admission(
 }
 
 #[tokio::test]
-async fn complete_and_baseline_retention_advance_version_and_latch_promotion_against_abort_and_reaper(
-) {
+async fn complete_and_baseline_retention_advance_version_and_latch_promotion_against_abort_and_reaper()
+ {
     let db = Database::open_in_memory().await.unwrap();
     let admitted = original(&db).await;
     assert_eq!(admitted.resource_version, WireInteger::new(1));
@@ -665,10 +687,11 @@ async fn complete_and_baseline_retention_advance_version_and_latch_promotion_aga
         operation_id: "3".repeat(64),
         expected_resource_version: admitted.resource_version,
     };
-    assert!(db
-        .retain_direct_abort("deployment", &stale_abort, 11)
-        .await
-        .is_err());
+    assert!(
+        db.retain_direct_abort("deployment", &stale_abort, 11)
+            .await
+            .is_err()
+    );
 
     // Stage verification advances resource_version 2 -> 3.
     let stage_proof = stage(&retained, &intent);
@@ -701,6 +724,8 @@ async fn complete_and_baseline_retention_advance_version_and_latch_promotion_aga
         expires_at: staged.admission.expires_at.get() as i64,
         resource_version: staged.resource_version.get() as i64,
         existing_abort_operation_id: None,
+        reaper_owner: None,
+        reaper_lease_expires_at: None,
     };
 
     // UP-1 & UP-2: retaining baselines advances resource_version 3 -> 4 and
@@ -769,19 +794,21 @@ async fn complete_and_baseline_retention_advance_version_and_latch_promotion_aga
         operation_id: "4".repeat(64),
         expected_resource_version: staged.resource_version,
     };
-    assert!(db
-        .retain_direct_abort("deployment", &pre_baseline_abort, 13)
-        .await
-        .is_err());
+    assert!(
+        db.retain_direct_abort("deployment", &pre_baseline_abort, 13)
+            .await
+            .is_err()
+    );
     let post_baseline_abort = DirectAbortRequest {
         session: intent.session.clone(),
         operation_id: "5".repeat(64),
         expected_resource_version: latched.resource_version,
     };
-    assert!(db
-        .retain_direct_abort("deployment", &post_baseline_abort, 13)
-        .await
-        .is_err());
+    assert!(
+        db.retain_direct_abort("deployment", &post_baseline_abort, 13)
+            .await
+            .is_err()
+    );
 
     // Even past expiry, the reaper excludes promotion-latched sessions from
     // listing, claiming, and reaping.
@@ -796,27 +823,35 @@ async fn complete_and_baseline_retention_advance_version_and_latch_promotion_aga
         resource_version: latched.resource_version.get() as i64,
         ..stale_reaper_candidate.clone()
     };
-    assert!(db
-        .claim_expired_direct_upload_session_for_abort(&stale_reaper_candidate, cutoff, cutoff + 10)
+    assert!(
+        db.claim_expired_direct_upload_session_for_abort(
+            &stale_reaper_candidate,
+            cutoff,
+            cutoff + 10
+        )
         .await
         .unwrap()
-        .is_none());
-    assert!(db
-        .claim_expired_direct_upload_session_for_abort(&current_candidate, cutoff, cutoff + 10)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(!db
-        .reap_expired_direct_upload_session(&current_candidate, cutoff, cutoff + 10)
-        .await
-        .unwrap());
+        .is_none()
+    );
+    assert!(
+        db.claim_expired_direct_upload_session_for_abort(&current_candidate, cutoff, cutoff + 10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !db.reap_expired_direct_upload_session(&current_candidate, cutoff, cutoff + 10)
+            .await
+            .unwrap()
+    );
 
     let still_latched = db
         .direct_upload_session("deployment", &admitted.admission.session_id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(still_latched.state, DirectSessionState::StagedVerified);
+    assert_eq!(still_latched.state, DirectSessionState::Promoting);
+    assert!(still_latched.promotion_deadline.is_some());
     assert_eq!(still_latched.resource_version, WireInteger::new(4));
     assert_eq!(
         db.cache_write_ticket("cache-single-pre")
@@ -880,30 +915,40 @@ async fn reaper_never_lists_claims_or_reaps_abort_unknown_sessions() {
         expires_at: cutoff,
         resource_version: unknown.resource_version.get() as i64,
         existing_abort_operation_id: Some(abort_intent.operation_id.clone()),
+        reaper_owner: None,
+        reaper_lease_expires_at: None,
     };
-    assert!(db
-        .claim_expired_direct_upload_session_for_abort(&unknown_candidate, cutoff, cutoff + 10)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(!db
-        .reap_expired_direct_upload_session(&unknown_candidate, cutoff, cutoff + 10)
-        .await
-        .unwrap());
+    assert!(
+        db.claim_expired_direct_upload_session_for_abort(&unknown_candidate, cutoff, cutoff + 10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !db.reap_expired_direct_upload_session(&unknown_candidate, cutoff, cutoff + 10)
+            .await
+            .unwrap()
+    );
 
     let stale_state_candidate = ExpiredDirectUploadSession {
         state: "abort_pending".into(),
         ..unknown_candidate
     };
-    assert!(db
-        .claim_expired_direct_upload_session_for_abort(&stale_state_candidate, cutoff, cutoff + 10)
+    assert!(
+        db.claim_expired_direct_upload_session_for_abort(
+            &stale_state_candidate,
+            cutoff,
+            cutoff + 10
+        )
         .await
         .unwrap()
-        .is_none());
-    assert!(!db
-        .reap_expired_direct_upload_session(&stale_state_candidate, cutoff, cutoff + 10)
-        .await
-        .unwrap());
+        .is_none()
+    );
+    assert!(
+        !db.reap_expired_direct_upload_session(&stale_state_candidate, cutoff, cutoff + 10)
+            .await
+            .unwrap()
+    );
 
     // Session remains `abort_unknown` and its cache slot remains held.
     let reloaded = db
@@ -913,14 +958,136 @@ async fn reaper_never_lists_claims_or_reaps_abort_unknown_sessions() {
         .unwrap();
     assert_eq!(reloaded.state, DirectSessionState::BlockedUnknown);
     assert_eq!(reloaded.resource_version, unknown.resource_version);
-    assert!(db
-        .backend
-        .query_opt(
-            "SELECT ticket_id FROM cache_write_tickets
+    assert!(
+        db.backend
+            .query_opt(
+                "SELECT ticket_id FROM cache_write_tickets
              WHERE ticket_id = 'cache-single-pre' AND active_cache_slot = 1",
-            &[],
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn reaper_claim_lease_fences_sibling_owner_until_expiry_and_records_real_receipt() {
+    let db = Database::open_in_memory().await.unwrap();
+    let admitted = original(&db).await;
+    let cutoff = admitted.admission.expires_at.get() as i64;
+    let listed = db
+        .list_expired_direct_upload_sessions(cutoff, 0, "", 16)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    let candidate = &listed[0];
+
+    // Owner A claims with a 60-second lease at t = cutoff + 10 (expires at cutoff + 70).
+    let claimed_a = db
+        .claim_expired_direct_upload_session_for_abort_leased(
+            candidate,
+            cutoff,
+            cutoff + 10,
+            "reaper-a",
+            60,
         )
         .await
         .unwrap()
-        .is_some());
+        .expect("owner A should win initial claim");
+    assert_eq!(claimed_a.reaper_owner.as_deref(), Some("reaper-a"));
+    assert_eq!(claimed_a.reaper_lease_expires_at, Some(cutoff + 70));
+
+    // Owner B cannot steal the active lease at t = cutoff + 20, nor finalize it.
+    assert!(
+        db.claim_expired_direct_upload_session_for_abort_leased(
+            &claimed_a,
+            cutoff,
+            cutoff + 20,
+            "reaper-b",
+            60,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        !db.reap_expired_direct_upload_session_with_evidence(
+            &claimed_a,
+            cutoff,
+            cutoff + 20,
+            Some("reaper-b"),
+            Some(&"e".repeat(64)),
+        )
+        .await
+        .unwrap()
+    );
+
+    // Once the lease expires at t = cutoff + 70, Owner B can take over and
+    // finalize with a verified receipt digest; Owner A's stale claim fails.
+    let claimed_b = db
+        .claim_expired_direct_upload_session_for_abort_leased(
+            &claimed_a,
+            cutoff,
+            cutoff + 70,
+            "reaper-b",
+            60,
+        )
+        .await
+        .unwrap()
+        .expect("owner B should take over expired lease");
+    assert_eq!(claimed_b.reaper_owner.as_deref(), Some("reaper-b"));
+
+    assert!(
+        !db.reap_expired_direct_upload_session_with_evidence(
+            &claimed_a,
+            cutoff,
+            cutoff + 75,
+            Some("reaper-a"),
+            Some(&"a".repeat(64)),
+        )
+        .await
+        .unwrap()
+    );
+
+    let real_receipt = "b".repeat(64);
+    assert!(
+        db.reap_expired_direct_upload_session_with_evidence(
+            &claimed_b,
+            cutoff,
+            cutoff + 75,
+            Some("reaper-b"),
+            Some(&real_receipt),
+        )
+        .await
+        .unwrap()
+    );
+
+    let stored_receipt: String = db
+        .backend
+        .query_opt(
+            "SELECT terminal_receipt_digest FROM direct_upload_abort_intents
+             WHERE deployment_id = ?1 AND session_id = ?2",
+            &vals!["deployment", &admitted.admission.session_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(stored_receipt, real_receipt);
+
+    // Terminal settlement clears lease columns.
+    let lease_row = db
+        .backend
+        .query_opt(
+            "SELECT reaper_owner, reaper_lease_expires_at FROM direct_upload_sessions
+             WHERE deployment_id = ?1 AND session_id = ?2",
+            &vals!["deployment", &admitted.admission.session_id],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease_row.get::<Option<String>>(0).unwrap(), None);
+    assert_eq!(lease_row.get::<Option<i64>>(1).unwrap(), None);
 }

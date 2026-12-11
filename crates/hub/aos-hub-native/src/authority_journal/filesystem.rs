@@ -19,6 +19,10 @@ pub(super) const REBIND_SUFFIX: &str = ".rebind";
 /// so `Install` refuses a reused authority namespace even at generation 1 (`AUTH-5`).
 pub(super) const NAMESPACE_USED_SUFFIX: &str = ".namespace-used";
 
+/// Suffix of the durable append-only ledger-receipt journal persisted alongside
+/// the private issuer SQLite database (`AUTH-11`).
+pub(super) const LEDGER_RECEIPTS_SUFFIX: &str = ".ledger-receipts";
+
 /// Pinned open-file identity; no journal contents or current head are cached.
 #[derive(Debug, Clone)]
 pub(super) struct PrivateFile {
@@ -96,6 +100,82 @@ impl PrivateFile {
             let _ = dir.sync_all();
         }
         Self::capture(path)
+    }
+
+    /// Loads all durably retained signed ledger receipts from the owner-private
+    /// `.ledger-receipts` sidecar, or returns an empty map when absent (`AUTH-11`).
+    pub(super) fn load_ledger_receipts(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            i64,
+            aos_hub_db::storage_authority::control::SignedLedgerReceipt,
+        >,
+    > {
+        self.validate_current()?;
+        let path = ledger_receipts_path(&self.path);
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(std::collections::BTreeMap::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        private_regular_file(&file.metadata()?)?;
+        let bytes = std::io::read_to_string(file)?;
+        if bytes.trim().is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let receipts: std::collections::BTreeMap<
+            i64,
+            aos_hub_db::storage_authority::control::SignedLedgerReceipt,
+        > = serde_json::from_str(&bytes).context("decoding durable issuer ledger receipts")?;
+        Ok(receipts)
+    }
+
+    /// Durably appends and fsyncs one verified [`SignedLedgerReceipt`] into the
+    /// owner-private `.ledger-receipts` sidecar (`AUTH-11`), refusing any
+    /// conflicting receipt for the same generation.
+    pub(super) fn record_ledger_receipt(
+        &self,
+        receipt: &aos_hub_db::storage_authority::control::SignedLedgerReceipt,
+    ) -> Result<String> {
+        let mut receipts = self.load_ledger_receipts()?;
+        let generation = receipt.receipt.generation;
+        if let Some(existing) = receipts.get(&generation) {
+            ensure!(
+                existing == receipt,
+                "durable ledger receipt for generation {generation} conflicts with previously recorded receipt"
+            );
+            return aos_hub_db::storage_authority::canonical_digest(existing);
+        }
+        receipts.insert(generation, receipt.clone());
+        let encoded = serde_json::to_vec(&receipts)?;
+        let path = ledger_receipts_path(&self.path);
+        let existed = fs::symlink_metadata(&path).is_ok();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .context("opening durable issuer ledger receipts sidecar")?;
+        private_regular_file(&file.metadata()?)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        if !existed
+            && let Some(parent) = self.path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        aos_hub_db::storage_authority::canonical_digest(receipt)
     }
 
     pub(super) fn existing(path: &Path, boundary: &HubDataBoundary) -> Result<Self> {
@@ -328,6 +408,12 @@ fn namespace_used_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub(super) fn ledger_receipts_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(LEDGER_RECEIPTS_SUFFIX);
+    PathBuf::from(name)
+}
+
 fn validate_sidecars(path: &Path, initializing: bool) -> Result<()> {
     for suffix in [
         "-journal",
@@ -336,6 +422,7 @@ fn validate_sidecars(path: &Path, initializing: bool) -> Result<()> {
         CLEAN_SHUTDOWN_SUFFIX,
         REBIND_SUFFIX,
         NAMESPACE_USED_SUFFIX,
+        LEDGER_RECEIPTS_SUFFIX,
     ] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -367,6 +454,7 @@ fn validate_namespace(path: &Path, initializing: bool) -> Result<()> {
         CLEAN_SHUTDOWN_SUFFIX,
         REBIND_SUFFIX,
         NAMESPACE_USED_SUFFIX,
+        LEDGER_RECEIPTS_SUFFIX,
     ]
     .into_iter()
     .map(|suffix| {
