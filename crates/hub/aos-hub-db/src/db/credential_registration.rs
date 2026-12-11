@@ -48,6 +48,41 @@ impl Database {
             credential_fingerprint,
             actor,
             Some(binding),
+            super::unix_now(),
+            None,
+        )
+        .await
+    }
+
+    /// Registers unvalidated metadata under the reviewed original binding CAS
+    /// and atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_binding_credential_revision_checked`],
+    /// plus control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_binding_credential_revision_checked_with_plan(
+        &self,
+        binding: &BindingRecord,
+        purpose: &str,
+        secret_version_ref: &str,
+        expected_current_generation: i64,
+        credential_fingerprint: &str,
+        actor: &str,
+        now: i64,
+        plan_commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<BindingCredentialRevisionRecord> {
+        self.set_binding_credential_revision_inner(
+            binding.id,
+            purpose,
+            secret_version_ref,
+            expected_current_generation,
+            credential_fingerprint,
+            actor,
+            Some(binding),
+            now,
+            Some(plan_commit),
         )
         .await
     }

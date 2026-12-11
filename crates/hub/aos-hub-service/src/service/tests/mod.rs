@@ -1099,3 +1099,242 @@ async fn ctl2_ctl5_atomic_control_plan_apply_enforces_expiry_incarnation_and_sta
     );
     assert_eq!(db.org_by_id(org_id).await.unwrap().unwrap().name, "Winner");
 }
+
+#[tokio::test]
+async fn ctl2_ctl3_ctl5_ctl13_secondary_plan_families_replay_atomic_commit_and_audit() {
+    let (service, db, _, auth) = injected_service(vec![], vec![]).await;
+    let owner_id = db
+        .user_by_email("writer@example.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let org_id = db.create_org("sec-ctl-org", "Secondary CTL").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+
+    // 1. Instance settings plan + atomic apply with in-transaction audit (`CTL-2`, `CTL-3`, `CTL-13`).
+    let initial_settings = service
+        .get_instance_settings(Some(&auth), pb::GetInstanceSettingsRequest {})
+        .await
+        .unwrap();
+    let cfg_req = pb::PlanSetInstanceSettingsRequest {
+        values: std::collections::HashMap::from([(
+            "site_title".to_string(),
+            "Wave 5 Hub".to_string(),
+        )]),
+        clear: Vec::new(),
+        expected_resource_version: initial_settings.resource_version,
+        idempotency_key: "sec-cfg-plan-1".into(),
+    };
+    let cfg_plan = service
+        .plan_set_instance_settings(Some(&auth), cfg_req.clone())
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+
+    // Also create a project plan and a network-policy plan before revoking permissions.
+    let proj_req = pb::PlanCreateProjectRequest {
+        org_slug: "sec-ctl-org".into(),
+        path: "sec-proj".into(),
+        name: "Secondary Project".into(),
+        expected_resource_version: String::new(),
+        idempotency_key: "sec-proj-plan-1".into(),
+    };
+    let proj_plan = service
+        .plan_create_project(Some(&auth), proj_req.clone())
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+
+    let np_req = pb::PlanNetworkPolicyMutationRequest {
+        stable_id: "netpol:sec-ctl".into(),
+        owner_scope_key: org_scope.clone(),
+        name: "Secondary Boundary".into(),
+        kind: "source_allowlist".into(),
+        identity: Some(pb::NetworkPolicyIdentity {
+            identity: Some(pb::network_policy_identity::Identity::SourceAllowlistId(
+                "allowlist-sec-1".into(),
+            )),
+        }),
+        initial_revision: Some(pb::NetworkPolicyRevisionSpec {
+            protected_transport_required: true,
+            trusted_ingress: Some(pb::TrustedIngressConfiguration {
+                configuration: Some(pb::trusted_ingress_configuration::Configuration::None(true)),
+            }),
+            source_allowlist_cidrs: vec!["203.0.113.0/24".into()],
+            probe_location_configuration_ref: "probe:default".into(),
+        }),
+        expected_resource_version: String::new(),
+        idempotency_key: "sec-np-plan-1".into(),
+    };
+    let np_auth = {
+        let jwt_keys = JwtKeys::from_secret(b"injected-write-flow-test-key");
+        let np_authority = crate::service::authentication::provisioned_test_auth(
+            &db,
+            Principal::user(owner_id),
+            Scope::root(),
+            &[Permission::NetworkPolicyManage],
+        )
+        .await;
+        format!("Bearer {}", jwt_keys.mint(&np_authority, 3600).unwrap())
+    };
+    let np_plan = service
+        .plan_create_network_policy(Some(&np_auth), np_req.clone())
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+
+    // Add a second instance owner so we can revoke `owner_id`'s membership.
+    let backup_owner = db
+        .create_user("backup-owner@example.test", None)
+        .await
+        .unwrap();
+    db.grant_membership("user", backup_owner, "instance", "owner")
+        .await
+        .unwrap();
+
+    // Revoke root permission: exact plan retries across all three secondary
+    // families must still replay their reviewed plan (`CTL-3`).
+    db.revoke_membership("user", owner_id, "instance")
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .plan_set_instance_settings(Some(&auth), cfg_req)
+            .await
+            .unwrap()
+            .plan
+            .unwrap()
+            .plan_id,
+        cfg_plan.plan_id
+    );
+    assert_eq!(
+        service
+            .plan_create_project(Some(&auth), proj_req)
+            .await
+            .unwrap()
+            .plan
+            .unwrap()
+            .plan_id,
+        proj_plan.plan_id
+    );
+    assert_eq!(
+        service
+            .plan_create_network_policy(Some(&np_auth), np_req)
+            .await
+            .unwrap()
+            .plan
+            .unwrap()
+            .plan_id,
+        np_plan.plan_id
+    );
+
+    // Denied apply does NOT strand apply_idempotency_key or write an audit row.
+    assert!(
+        service
+            .apply_set_instance_settings(
+                Some(&auth),
+                pb::ApplyTopologyPlanRequest {
+                    plan_id: cfg_plan.plan_id.clone(),
+                    confirmation_hash: cfg_plan.confirmation_hash.clone(),
+                    idempotency_key: "sec-cfg-apply-denied".into(),
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        db.topology_plan(&cfg_plan.plan_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .apply_idempotency_key
+            .is_none()
+    );
+    assert!(
+        db.list_audit("instance")
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.action != "instance.settings")
+    );
+
+    // Restore root permission and apply all three plans atomically.
+    db.grant_membership("user", owner_id, "instance", "owner")
+        .await
+        .unwrap();
+
+    let cfg_applied = service
+        .apply_set_instance_settings(
+            Some(&auth),
+            pb::ApplyTopologyPlanRequest {
+                plan_id: cfg_plan.plan_id.clone(),
+                confirmation_hash: cfg_plan.confirmation_hash.clone(),
+                idempotency_key: "sec-cfg-apply-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cfg_applied.settings.as_ref().unwrap().site_title,
+        "Wave 5 Hub"
+    );
+    assert!(
+        db.list_audit("instance")
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.action == "instance.settings"),
+        "instance.settings audit row must commit atomically with instance_config update"
+    );
+
+    let proj_applied = service
+        .apply_create_project(
+            Some(&auth),
+            pb::ApplyProjectMutationRequest {
+                plan_id: proj_plan.plan_id.clone(),
+                confirmation_hash: proj_plan.confirmation_hash.clone(),
+                idempotency_key: "sec-proj-apply-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let proj_replayed = service
+        .apply_create_project(
+            Some(&auth),
+            pb::ApplyProjectMutationRequest {
+                plan_id: proj_plan.plan_id.clone(),
+                confirmation_hash: proj_plan.confirmation_hash.clone(),
+                idempotency_key: "sec-proj-apply-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(proj_replayed, proj_applied);
+
+    let np_applied = service
+        .create_network_policy(
+            Some(&np_auth),
+            pb::ApplyNetworkPolicyMutationRequest {
+                plan_id: np_plan.plan_id.clone(),
+                confirmation_hash: np_plan.confirmation_hash.clone(),
+                idempotency_key: "sec-np-apply-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let np_replayed = service
+        .create_network_policy(
+            Some(&np_auth),
+            pb::ApplyNetworkPolicyMutationRequest {
+                plan_id: np_plan.plan_id.clone(),
+                confirmation_hash: np_plan.confirmation_hash.clone(),
+                idempotency_key: "sec-np-apply-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(np_replayed, np_applied);
+}

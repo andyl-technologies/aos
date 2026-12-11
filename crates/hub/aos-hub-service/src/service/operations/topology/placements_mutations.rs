@@ -27,7 +27,7 @@ impl RpcService {
         let response = pb::PlacementPolicyResponse {
             policy: Some(self.placement_policy_message(identity).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -56,7 +56,7 @@ impl RpcService {
         let response = pb::PlacementPolicyRevisionResponse {
             revision: Some(self.placement_policy_revision_message(revision).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -176,14 +176,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "confirm_placement_equivalence",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, PlacementEquivalencePlanInput) = self
             .load_control_plan(
                 auth,
@@ -200,6 +192,8 @@ impl RpcService {
                 "equivalence plan belongs to another surface".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
         if let Some(record) = self
             .db
             .placement_equivalence(&input.stable_id)
@@ -216,8 +210,19 @@ impl RpcService {
             let response = pb::PlacementEquivalenceResponse {
                 equivalence: Some(self.placement_equivalence_message(record).await?),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+            )?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             return Ok(response);
         }
         let a = self
@@ -258,10 +263,17 @@ impl RpcService {
                 "placement evidence changed after equivalence planning".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
         let record = self
             .db
-            .create_placement_equivalence(
+            .create_placement_equivalence_with_plan(
                 &input.stable_id,
                 &plan.plan_id,
                 input.placement_a_id,
@@ -273,13 +285,14 @@ impl RpcService {
                 &input.physical_identity_fingerprint,
                 &input.evidence_digest,
                 &claims.sub,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         let response = pb::PlacementEquivalenceResponse {
             equivalence: Some(self.placement_equivalence_message(record).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -302,14 +315,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_placement_equivalence",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, PlacementEquivalenceDeletePlanInput) = self
             .load_control_plan(
                 auth,
@@ -318,13 +323,29 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
+        let claims = self.require_claims(auth)?;
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
         match self
             .db
             .placement_equivalence(&input.stable_id)
             .await
             .map_err(RpcError::internal)?
         {
-            None => {}
+            None => {
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            }
             Some(record) => {
                 let surface_ref = Some(self.route_surface_message(record.surface).await?);
                 let (surface, _) = self.writable_topology_surface(auth, surface_ref).await?;
@@ -335,21 +356,16 @@ impl RpcService {
                         "placement equivalence changed after deletion planning".to_string(),
                     ));
                 }
-                if !self
-                    .db
-                    .delete_placement_equivalence(&input.stable_id, input.baseline_resource_version)
+                self.db
+                    .delete_placement_equivalence_with_plan(
+                        &input.stable_id,
+                        input.baseline_resource_version,
+                        &commit,
+                    )
                     .await
-                    .map_err(RpcError::internal)?
-                {
-                    return Err(RpcError::FailedPrecondition(
-                        "placement equivalence changed during deletion".to_string(),
-                    ));
-                }
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             }
         }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -375,14 +391,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_placement",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, PlacementCreatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -405,6 +413,8 @@ impl RpcService {
                 "placement plan inputs changed after review".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
         if let Some(existing) = self
             .db
             .list_surface_placements(surface)
@@ -417,8 +427,19 @@ impl RpcService {
                 let response = pb::PlacementResponse {
                     placement: Some(self.placement_message(existing).await?),
                 };
-                self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                    .await?;
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
+                    &req.idempotency_key,
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    now,
+                )?;
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
                 return Ok(response);
             }
             return Err(RpcError::AlreadyExists(
@@ -431,26 +452,37 @@ impl RpcService {
                 end: i64::from(range.end),
             }
         });
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
         let placement = self
             .db
-            .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
-                surface,
-                name: input.request.name.clone(),
-                binding_id: input.binding_db_id,
-                prefix: input.request.prefix.clone(),
-                kind: input.request.kind.clone(),
-                desired_state: input.request.desired_state.clone(),
-                hash_range,
-                desired_read_enabled: input.request.desired_read_enabled.unwrap_or(false),
-                read_order: input.request.read_order.unwrap_or_default(),
-                requires_conditional_writes: input.request.requires_conditional_writes,
-            })
+            .create_surface_placement_with_plan(
+                &aos_hub_db::db::NewSurfacePlacementSpec {
+                    surface,
+                    name: input.request.name.clone(),
+                    binding_id: input.binding_db_id,
+                    prefix: input.request.prefix.clone(),
+                    kind: input.request.kind.clone(),
+                    desired_state: input.request.desired_state.clone(),
+                    hash_range,
+                    desired_read_enabled: input.request.desired_read_enabled.unwrap_or(false),
+                    read_order: input.request.read_order.unwrap_or_default(),
+                    requires_conditional_writes: input.request.requires_conditional_writes,
+                },
+                &pending_commit,
+            )
             .await
             .map_err(Self::placement_create_error)?;
         let response = pb::PlacementResponse {
             placement: Some(self.placement_message(placement).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -477,14 +509,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "update_placement",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, PlacementUpdatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -509,35 +533,62 @@ impl RpcService {
                 "placement identity changed after planning".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
         let exact_outcome = current.resource_version == input.baseline_resource_version + 1
             && current.desired_state == input.request.desired_state
             && current.desired_read_enabled == input.request.desired_read_enabled.unwrap_or(false)
             && current.read_order == input.request.read_order.unwrap_or_default();
-        let placement = if exact_outcome {
-            current
-        } else {
-            if current.resource_version != input.baseline_resource_version {
-                return Err(RpcError::FailedPrecondition(
-                    "placement resource version changed after planning".to_string(),
-                ));
-            }
+        if exact_outcome {
+            let response = pb::PlacementResponse {
+                placement: Some(self.placement_message(current).await?),
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+            )?;
             self.db
-                .update_surface_placement(
-                    current.id,
-                    &aos_hub_db::db::UpdateSurfacePlacementSpec {
-                        expected_version: input.baseline_resource_version,
-                        desired_state: input.request.desired_state.clone(),
-                        desired_read_enabled: input.request.desired_read_enabled.unwrap_or(false),
-                        read_order: input.request.read_order.unwrap_or_default(),
-                    },
-                )
+                .commit_topology_plan_only(&commit, None)
                 .await
-                .map_err(Self::authority_mutation_error)?
-        };
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            return Ok(response);
+        }
+        if current.resource_version != input.baseline_resource_version {
+            return Err(RpcError::FailedPrecondition(
+                "placement resource version changed after planning".to_string(),
+            ));
+        }
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
+        let placement = self
+            .db
+            .update_surface_placement_with_plan(
+                current.id,
+                &aos_hub_db::db::UpdateSurfacePlacementSpec {
+                    expected_version: input.baseline_resource_version,
+                    desired_state: input.request.desired_state.clone(),
+                    desired_read_enabled: input.request.desired_read_enabled.unwrap_or(false),
+                    read_order: input.request.read_order.unwrap_or_default(),
+                },
+                &pending_commit,
+            )
+            .await
+            .map_err(Self::authority_mutation_error)?;
         let response = pb::PlacementResponse {
             placement: Some(self.placement_message(placement).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -573,14 +624,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "promote_placement",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, PlacementPromotionPlanInput) = self
             .load_control_plan(
                 auth,
@@ -598,6 +641,7 @@ impl RpcService {
                 "the promotion plan belongs to another surface".to_string(),
             ));
         }
+        let now = clock::now_unix_secs();
         let expected_desired_generation = input
             .authority_desired_generation
             .map_or(1, |generation| generation + 1);
@@ -617,8 +661,19 @@ impl RpcService {
                 let response = pb::GetWriteAuthorityResponse {
                     authority: Some(self.write_authority_message(authority.clone()).await?),
                 };
-                self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                    .await?;
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
+                    &req.idempotency_key,
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    now,
+                )?;
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
                 return Ok(response);
             }
         }
@@ -639,6 +694,26 @@ impl RpcService {
                 && authority.desired_binding_write_revision
                     == input.candidate_binding_write_revision
         });
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id: Some(claims.owner_id),
+            actor_label: &claims.sub,
+            action: "topology.placement.promote",
+            scope: &plan.scope,
+            change_id: None,
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&input.candidate_placement_name),
+            created_at: now,
+        };
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
         let authority = match (
             input.authority_id,
             input.authority_resource_version,
@@ -646,15 +721,20 @@ impl RpcService {
         ) {
             (Some(authority_id), Some(authority_version), Some(_)) if retry_failed_same_tuple => {
                 // PUB-A3: Re-promoting the exact failed desired tuple invokes
-                // `retry_surface_write_authority` to advance generation and
-                // re-enter `pending`.
+                // `retry_surface_write_authority_with_plan` to advance generation
+                // and re-enter `pending` atomically with audit and plan commit.
                 self.db
-                    .retry_surface_write_authority(authority_id, authority_version)
+                    .retry_surface_write_authority_with_plan(
+                        authority_id,
+                        authority_version,
+                        &audit,
+                        &pending_commit,
+                    )
                     .await
             }
             (Some(authority_id), Some(authority_version), Some(observed_id)) => {
                 self.db
-                    .request_surface_write_promotion(
+                    .request_surface_write_promotion_with_plan(
                         authority_id,
                         &input.authority_incarnation_id,
                         authority_version,
@@ -662,18 +742,22 @@ impl RpcService {
                         input.candidate_placement_id,
                         input.candidate_write_spec_version,
                         input.candidate_binding_write_revision,
+                        &audit,
+                        &pending_commit,
                     )
                     .await
             }
             (None, None, None) => {
                 self.db
-                    .create_surface_write_authority(
+                    .create_surface_write_authority_with_plan(
                         surface,
                         &input.authority_incarnation_id,
                         input.candidate_placement_id,
                         input.candidate_resource_version,
                         input.candidate_write_spec_version,
                         input.candidate_binding_write_revision,
+                        &audit,
+                        &pending_commit,
                     )
                     .await
             }
@@ -684,27 +768,10 @@ impl RpcService {
             }
         }
         .map_err(Self::authority_mutation_error)?;
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                Some(claims.owner_id),
-                &claims.sub,
-                "topology.placement.promote",
-                &plan.scope,
-                None,
-                None,
-                None,
-                Some(&input.candidate_placement_name),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), "recording placement promotion audit");
-        }
         let response = pb::GetWriteAuthorityResponse {
             authority: Some(self.write_authority_message(authority).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         if let Err(error) = self.topology_probes.wake_controller().await {
             tracing::warn!(error = %format!("{error:#}"), "waking write-authority controller");
@@ -730,14 +797,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "cancel_placement_promotion",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, CancelPlacementPromotionPlanInput) = self
             .load_control_plan(
                 auth,
@@ -762,36 +821,66 @@ impl RpcService {
             .ok_or_else(|| {
                 RpcError::FailedPrecondition("write authority disappeared".to_string())
             })?;
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
         let resulting_generation = input.desired_generation + 1;
-        let authority = if authority.incarnation_id == input.authority_incarnation_id
+        if authority.incarnation_id == input.authority_incarnation_id
             && authority.desired_placement_id == input.observed_placement_id
             && authority.desired_generation == resulting_generation
         {
-            authority
-        } else {
-            if authority.id != input.authority_id
-                || authority.incarnation_id != input.authority_incarnation_id
-                || authority.resource_version != input.authority_resource_version
-                || authority.desired_generation != input.desired_generation
-                || authority.desired_placement_id != input.desired_placement_id
-                || authority.observed_placement_id != Some(input.observed_placement_id)
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "write authority changed after cancellation was planned".to_string(),
-                ));
-            }
+            let response = pb::GetWriteAuthorityResponse {
+                authority: Some(self.write_authority_message(authority).await?),
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+            )?;
             self.db
-                .cancel_surface_write_promotion(
-                    input.authority_id,
-                    input.authority_resource_version,
-                )
+                .commit_topology_plan_only(&commit, None)
                 .await
-                .map_err(Self::authority_mutation_error)?
-        };
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            if let Err(error) = self.topology_probes.wake_controller().await {
+                tracing::warn!(error = %format!("{error:#}"), "waking write-authority controller");
+            }
+            return Ok(response);
+        }
+        if authority.id != input.authority_id
+            || authority.incarnation_id != input.authority_incarnation_id
+            || authority.resource_version != input.authority_resource_version
+            || authority.desired_generation != input.desired_generation
+            || authority.desired_placement_id != input.desired_placement_id
+            || authority.observed_placement_id != Some(input.observed_placement_id)
+        {
+            return Err(RpcError::FailedPrecondition(
+                "write authority changed after cancellation was planned".to_string(),
+            ));
+        }
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
+        let authority = self
+            .db
+            .cancel_surface_write_promotion_with_plan(
+                input.authority_id,
+                input.authority_resource_version,
+                &pending_commit,
+            )
+            .await
+            .map_err(Self::authority_mutation_error)?;
         let response = pb::GetWriteAuthorityResponse {
             authority: Some(self.write_authority_message(authority).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         if let Err(error) = self.topology_probes.wake_controller().await {
             tracing::warn!(error = %format!("{error:#}"), "waking write-authority controller");
@@ -817,39 +906,12 @@ impl RpcService {
         {
             return Ok(response);
         }
-        let (plan, placement) = self
+        let (plan, _, operation) = self
             .apply_placement_lifecycle(auth, req.clone(), "drain_placement")
             .await?;
-        let operation_id = hex::encode(Sha256::digest(
-            format!("drain-placement-v1\0{}", plan.plan_id).as_bytes(),
-        ));
-        let operation = match self
-            .db
-            .topology_operation(&operation_id)
-            .await
-            .map_err(RpcError::internal)?
-        {
-            Some(operation) => operation,
-            None => self
-                .db
-                .create_topology_operation(&aos_hub_db::db::NewTopologyOperation {
-                    operation_id,
-                    operation_kind: "drain_placement".to_string(),
-                    control_permission: Permission::StorageManage,
-                    targets: vec![aos_hub_db::db::NewTopologyOperationTarget {
-                        role: "primary".to_string(),
-                        target: aos_hub_db::db::NewTopologyOperationTargetRef::Placement(
-                            placement.id,
-                        ),
-                        generation_key: placement.resource_version,
-                        configuration_digest: String::new(),
-                    }],
-                    detail_json: serde_json::json!({"phase":"draining"}).to_string(),
-                    progress_total: None,
-                })
-                .await
-                .map_err(RpcError::internal)?,
-        };
+        let operation = operation.ok_or_else(|| {
+            RpcError::internal(anyhow::anyhow!("drain lifecycle returned no operation"))
+        })?;
         let response = pb::OperationResponse {
             operation: Some(pb::OperationRef {
                 operation_id: operation.operation_id,
@@ -858,7 +920,7 @@ impl RpcService {
                 created_at: operation.created_at,
             }),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -881,13 +943,13 @@ impl RpcService {
         {
             return Ok(response);
         }
-        let (plan, placement) = self
+        let (plan, placement, _) = self
             .apply_placement_lifecycle(auth, req.clone(), "cancel_placement_drain")
             .await?;
         let response = pb::PlacementResponse {
             placement: Some(self.placement_message(placement).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -915,14 +977,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_placement",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, PlacementDeletePlanInput) = self
             .load_control_plan(
                 auth,
@@ -939,15 +993,27 @@ impl RpcService {
                 "placement plan belongs to another surface".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
         let Some(current) = self
             .db
             .surface_placement(input.placement_id)
             .await
             .map_err(RpcError::internal)?
         else {
-            let response = pb::DeleteTopologyResourceResponse { deleted: true };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             return Ok(response);
         };
         if current.registry_id != input.registry_id
@@ -977,22 +1043,27 @@ impl RpcService {
         }
         let deleted = if matches!(surface, SurfaceTarget::Registry(_)) {
             self.db
-                .delete_registry_surface_placement(current.id, input.baseline_resource_version)
+                .delete_registry_surface_placement_with_plan(
+                    current.id,
+                    input.baseline_resource_version,
+                    &commit,
+                )
                 .await
         } else {
             self.db
-                .delete_surface_placement(current.id, input.baseline_resource_version)
+                .delete_surface_placement_with_plan(
+                    current.id,
+                    input.baseline_resource_version,
+                    &commit,
+                )
                 .await
         }
-        .map_err(RpcError::internal)?;
+        .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         if !deleted {
             return Err(RpcError::FailedPrecondition(
                 "placement changed while deletion was applied".to_string(),
             ));
         }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -1014,15 +1085,7 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "placement_eviction",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
-        let (_, planned): (_, pb::PlanRunPlacementEvictionRequest) = self
+        let (plan, planned): (_, pb::PlanRunPlacementEvictionRequest) = self
             .load_control_plan(
                 auth,
                 &req.plan_id,
@@ -1045,6 +1108,7 @@ impl RpcService {
         let cache = self.binary_cache_or_not_found(cache_slug).await?;
         self.require_cache_permission(auth, &cache, Permission::CacheGcExecute)
             .await?;
+        let claims = self.require_claims(auth)?;
         let placement = self
             .db
             .list_surface_placements(SurfaceTarget::BinaryCache(cache.id))
@@ -1060,9 +1124,27 @@ impl RpcService {
             .map(|value| parse_resource_version(value, placement.resource_version))
             .transpose()?
             .unwrap_or(placement.resource_version);
-        let updated = self
+        let now = clock::now_unix_secs();
+        let mutation_id = uuid::Uuid::new_v4().to_string();
+        let cache_gc_advance = self
             .db
-            .update_surface_placement(
+            .cache_gc_topology_state(cache.id)
+            .await
+            .map_err(RpcError::internal)?
+            .map(|state| (cache.id, state.epoch, mutation_id.as_str()));
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+            &cache.scope_key,
+            Permission::CacheGcExecute,
+        )?;
+        let operation = self
+            .db
+            .evict_cache_placement_with_plan(
                 placement_id,
                 &aos_hub_db::db::UpdateSurfacePlacementSpec {
                     expected_version,
@@ -1070,58 +1152,41 @@ impl RpcService {
                     desired_read_enabled: false,
                     read_order: placement.read_order,
                 },
+                cache_gc_advance,
+                &aos_hub_db::db::NewTopologyOperation {
+                    operation_id: hex::encode(Sha256::digest(
+                        format!("evict:{}:{}", req.plan_id, req.idempotency_key).as_bytes(),
+                    )),
+                    operation_kind: "placement_eviction".to_string(),
+                    control_permission: Permission::CacheGcExecute,
+                    targets: vec![
+                        aos_hub_db::db::NewTopologyOperationTarget {
+                            role: "primary".to_string(),
+                            target: aos_hub_db::db::NewTopologyOperationTargetRef::BinaryCache(
+                                cache.id,
+                            ),
+                            generation_key: 0,
+                            configuration_digest: String::new(),
+                        },
+                        aos_hub_db::db::NewTopologyOperationTarget {
+                            role: "placement".to_string(),
+                            target: aos_hub_db::db::NewTopologyOperationTargetRef::Placement(
+                                placement_id,
+                            ),
+                            generation_key: expected_version + 1,
+                            configuration_digest: String::new(),
+                        },
+                    ],
+                    detail_json: serde_json::json!({
+                        "placementName": planned.placement_name,
+                        "desiredState": "draining"
+                    })
+                    .to_string(),
+                    progress_total: None,
+                },
+                now,
+                &pending_commit,
             )
-            .await
-            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        if let Some(state) = self
-            .db
-            .cache_gc_topology_state(cache.id)
-            .await
-            .map_err(RpcError::internal)?
-        {
-            self.db
-                .advance_cache_gc_topology_generation(
-                    cache.id,
-                    state.epoch,
-                    &uuid::Uuid::new_v4().to_string(),
-                    clock::now_unix_secs(),
-                )
-                .await
-                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        }
-        let operation = self
-            .db
-            .create_topology_operation(&aos_hub_db::db::NewTopologyOperation {
-                operation_id: hex::encode(Sha256::digest(
-                    format!("evict:{}:{}", req.plan_id, req.idempotency_key).as_bytes(),
-                )),
-                operation_kind: "placement_eviction".to_string(),
-                control_permission: Permission::CacheGcExecute,
-                targets: vec![
-                    aos_hub_db::db::NewTopologyOperationTarget {
-                        role: "primary".to_string(),
-                        target: aos_hub_db::db::NewTopologyOperationTargetRef::BinaryCache(
-                            cache.id,
-                        ),
-                        generation_key: 0,
-                        configuration_digest: String::new(),
-                    },
-                    aos_hub_db::db::NewTopologyOperationTarget {
-                        role: "placement".to_string(),
-                        target: aos_hub_db::db::NewTopologyOperationTargetRef::Placement(
-                            placement_id,
-                        ),
-                        generation_key: updated.resource_version,
-                        configuration_digest: String::new(),
-                    },
-                ],
-                detail_json: serde_json::json!({
-                    "placementName": planned.placement_name,
-                    "desiredState": "draining"
-                })
-                .to_string(),
-                progress_total: None,
-            })
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         let response = pb::OperationResponse {
@@ -1132,7 +1197,7 @@ impl RpcService {
                 created_at: operation.created_at,
             }),
         };
-        self.complete_control_plan(&req.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }

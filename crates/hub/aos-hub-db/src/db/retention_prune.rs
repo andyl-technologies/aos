@@ -394,7 +394,8 @@ impl Database {
     /// Prunes up to `limit` expired, idle-dead, or absolute-lifetime-dead rows
     /// from `sessions`, leaving a clock-skew grace margin of
     /// [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now` per
-    /// `Hub.Iam.Session.prunable_dead`.
+    /// `Hub.Iam.Session.prunable_dead`, and atomically removes any WebAuthn
+    /// challenges bound to those pruned sessions (`IAM-33`).
     ///
     /// # Errors
     ///
@@ -406,27 +407,52 @@ impl Database {
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         let idle_cutoff = cutoff.saturating_sub(IDLE_TIMEOUT_SECS);
         let absolute_cutoff = cutoff.saturating_sub(ABSOLUTE_LIFETIME_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM sessions
-                 WHERE id_hash IN (
-                   SELECT id_hash FROM (
-                     SELECT id_hash FROM sessions
-                     WHERE expires_at < ?1
-                        OR last_seen_at < ?2
-                        OR created_at < ?3
-                     ORDER BY expires_at, id_hash
-                     LIMIT ?4
-                   ) AS expired_sessions
-                 )",
+        let rows = self
+            .backend
+            .query(
+                "SELECT id_hash FROM sessions
+                  WHERE expires_at < ?1
+                     OR last_seen_at < ?2
+                     OR created_at < ?3
+                  ORDER BY expires_at, id_hash
+                  LIMIT ?4",
                 &vals![cutoff, idle_cutoff, absolute_cutoff, limit],
             )
-            .await
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len() * 2);
+        let mut pruned = 0_u64;
+        for row in rows {
+            let id_hash: String = row.get(0)?;
+            statements.push(
+                Statement::new(
+                    "DELETE FROM webauthn_challenges WHERE session_id_hash = ?1",
+                    vals![id_hash],
+                )
+                .unchecked(),
+            );
+            statements.push(
+                Statement::new(
+                    "DELETE FROM sessions
+                      WHERE id_hash = ?1
+                        AND (expires_at < ?2 OR last_seen_at < ?3 OR created_at < ?4)",
+                    vals![id_hash, cutoff, idle_cutoff, absolute_cutoff],
+                )
+                .unchecked(),
+            );
+            pruned += 1;
+        }
+        self.backend.checked_batch(&statements).await?;
+        Ok(pruned)
     }
 
     /// Prunes up to `limit` expired rows from `device_codes`, leaving a
     /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
-    /// `now`.
+    /// `now`, and atomically revokes any uncollected backing `tokens` (and
+    /// their `refresh_token_families`) belonging to expired uncollected grants
+    /// (`IAM-33`).
     ///
     /// # Errors
     ///
@@ -434,20 +460,70 @@ impl Database {
     pub async fn prune_expired_device_codes(&self, now: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM device_codes
-                 WHERE device_code_hash IN (
-                   SELECT device_code_hash FROM (
-                     SELECT device_code_hash FROM device_codes
-                     WHERE expires_at <= ?1
-                     ORDER BY expires_at, device_code_hash
-                     LIMIT ?2
-                   ) AS expired_device_codes
-                 )",
+        let rows = self
+            .backend
+            .query(
+                "SELECT device_code_hash, delivered_at, issued_token_id
+                   FROM device_codes
+                  WHERE expires_at <= ?1
+                  ORDER BY expires_at, device_code_hash
+                  LIMIT ?2",
                 &vals![cutoff, limit],
             )
-            .await
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len() * 3);
+        let mut pruned = 0_u64;
+        for row in rows {
+            let code_hash: String = row.get(0)?;
+            let delivered_at: Option<i64> = row.get(1)?;
+            let issued_token_id: Option<String> = row.get(2)?;
+            if delivered_at.is_none()
+                && let Some(token_id) = issued_token_id
+            {
+                statements.push(
+                    Statement::new(
+                        "UPDATE refresh_token_families SET revoked_at = ?2
+                          WHERE token_id = ?1 AND revoked_at IS NULL
+                            AND EXISTS (
+                              SELECT 1 FROM device_codes dc
+                               WHERE dc.device_code_hash = ?3
+                                 AND dc.delivered_at IS NULL
+                                 AND dc.expires_at <= ?4
+                            )",
+                        vals![token_id, now, code_hash, cutoff],
+                    )
+                    .unchecked(),
+                );
+                statements.push(
+                    Statement::new(
+                        "UPDATE tokens SET revoked_at = ?2
+                          WHERE id = ?1 AND revoked_at IS NULL
+                            AND EXISTS (
+                              SELECT 1 FROM device_codes dc
+                               WHERE dc.device_code_hash = ?3
+                                 AND dc.delivered_at IS NULL
+                                 AND dc.expires_at <= ?4
+                            )",
+                        vals![token_id, now, code_hash, cutoff],
+                    )
+                    .unchecked(),
+                );
+            }
+            statements.push(
+                Statement::new(
+                    "DELETE FROM device_codes
+                      WHERE device_code_hash = ?1 AND expires_at <= ?2",
+                    vals![code_hash, cutoff],
+                )
+                .unchecked(),
+            );
+            pruned += 1;
+        }
+        self.backend.checked_batch(&statements).await?;
+        Ok(pruned)
     }
 
     /// Prunes up to `limit` expired rows from `magic_links`, leaving a
@@ -529,32 +605,71 @@ impl Database {
         let rotation_cutoff = cutoff.saturating_sub(super::ROTATION_GRACE_SECS);
 
         // Delete dead refresh families first (child `refresh_tokens` cascade on
-        // delete). A family is prunable only when it cannot authorize on any
-        // replica within the skew bound: revoked past skew, absolute-expired
-        // past skew, or idle-expired with no live unconsumed refresh token.
-        let families = self
+        // delete) and atomically revoke their backing `tokens` row when no
+        // surviving refresh family still uses that token (`IAM-33`). A family
+        // is prunable only when it cannot authorize on any replica within the
+        // skew bound: revoked past skew, absolute-expired past skew, or
+        // idle-expired with no live unconsumed refresh token.
+        let dead_family_rows = self
             .backend
-            .execute(
-                "DELETE FROM refresh_token_families
-                 WHERE id IN (
-                   SELECT id FROM (
-                     SELECT f.id FROM refresh_token_families f
-                     WHERE (f.revoked_at IS NOT NULL AND f.revoked_at < ?1)
-                        OR f.absolute_expires_at < ?1
-                        OR (f.last_used_at < ?2
-                            AND NOT EXISTS (
-                              SELECT 1 FROM refresh_tokens rt
-                              WHERE rt.family_id = f.id
-                                AND rt.consumed_at IS NULL
-                                AND rt.expires_at >= ?1
-                            ))
-                     ORDER BY COALESCE(f.revoked_at, f.absolute_expires_at), f.id
-                     LIMIT ?3
-                   ) AS expired_refresh_families
-                 )",
+            .query(
+                "SELECT f.id, f.token_id FROM refresh_token_families f
+                  WHERE (f.revoked_at IS NOT NULL AND f.revoked_at < ?1)
+                     OR f.absolute_expires_at < ?1
+                     OR (f.last_used_at < ?2
+                         AND NOT EXISTS (
+                           SELECT 1 FROM refresh_tokens rt
+                            WHERE rt.family_id = f.id
+                              AND rt.consumed_at IS NULL
+                              AND rt.expires_at >= ?1
+                         ))
+                  ORDER BY COALESCE(f.revoked_at, f.absolute_expires_at), f.id
+                  LIMIT ?3",
                 &vals![cutoff, idle_cutoff, limit],
             )
             .await?;
+        let families = if dead_family_rows.is_empty() {
+            0
+        } else {
+            let mut statements = Vec::with_capacity(dead_family_rows.len() * 2);
+            let mut count = 0_u64;
+            for row in dead_family_rows {
+                let family_id: String = row.get(0)?;
+                let token_id: String = row.get(1)?;
+                statements.push(
+                    Statement::new(
+                        "DELETE FROM refresh_token_families
+                          WHERE id = ?1
+                            AND ((revoked_at IS NOT NULL AND revoked_at < ?2)
+                              OR absolute_expires_at < ?2
+                              OR (last_used_at < ?3
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM refresh_tokens rt
+                                     WHERE rt.family_id = refresh_token_families.id
+                                       AND rt.consumed_at IS NULL
+                                       AND rt.expires_at >= ?2
+                                  )))",
+                        vals![family_id, cutoff, idle_cutoff],
+                    )
+                    .unchecked(),
+                );
+                statements.push(
+                    Statement::new(
+                        "UPDATE tokens SET revoked_at = ?2
+                          WHERE id = ?1 AND revoked_at IS NULL
+                            AND NOT EXISTS (
+                              SELECT 1 FROM refresh_token_families f
+                               WHERE f.token_id = ?1
+                            )",
+                        vals![token_id, now],
+                    )
+                    .unchecked(),
+                );
+                count += 1;
+            }
+            self.backend.checked_batch(&statements).await?;
+            count
+        };
 
         // Delete dead parent tokens only after child refresh families are gone
         // and no live uncollected device code still points at the token.

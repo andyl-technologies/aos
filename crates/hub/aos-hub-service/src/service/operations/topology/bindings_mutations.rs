@@ -25,14 +25,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_binding",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, BindingMutationPlanInput) = self
             .load_control_plan(
                 auth,
@@ -50,6 +42,8 @@ impl RpcService {
                 "binding owner changed after planning".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
         if let Some(existing) = self
             .db
             .binding_by_stable_id(&input.request.stable_id)
@@ -66,8 +60,19 @@ impl RpcService {
                 let response = pb::BindingResponse {
                     binding: Some(self.binding_message(existing).await?),
                 };
-                self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                    .await?;
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
+                    &req.idempotency_key,
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    now,
+                )?;
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
                 return Ok(response);
             }
             return Err(RpcError::AlreadyExists(
@@ -120,8 +125,16 @@ impl RpcService {
                     )));
                 }
             };
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
         self.db
-            .create_topology_binding(
+            .create_topology_binding_with_plan(
                 input.org_id,
                 &input.request.stable_id,
                 &input.request.owner_scope_key,
@@ -136,6 +149,7 @@ impl RpcService {
                 port,
                 signing_region,
                 access_mode,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -154,7 +168,7 @@ impl RpcService {
         let response = pb::BindingResponse {
             binding: Some(self.binding_message(record).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -216,23 +230,27 @@ impl RpcService {
                 "binding lifetime changed after deletion planning".into(),
             ));
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_binding",
+        let claims = self.require_claims(auth)?;
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
         let Some(binding) = self
             .db
             .binding_by_stable_id(&input.stable_id)
             .await
             .map_err(RpcError::internal)?
         else {
-            let response = pb::DeleteTopologyResourceResponse { deleted: true };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             return Ok(response);
         };
         if binding.id != input.binding_db_id
@@ -256,21 +274,19 @@ impl RpcService {
         }
         if !self
             .db
-            .delete_topology_binding_checked(
+            .delete_topology_binding_checked_with_plan(
                 &binding,
                 original_reservation,
                 input.baseline_resource_version,
+                &commit,
             )
             .await
-            .map_err(RpcError::internal)?
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?
         {
             return Err(RpcError::FailedPrecondition(
                 "binding changed while deletion was applied".to_string(),
             ));
         }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 

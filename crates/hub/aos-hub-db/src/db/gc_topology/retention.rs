@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::Statement;
-use crate::db::Database;
+use crate::db::{AtomicPlanCommit, Database};
 use crate::value::Row;
 
 use super::types::{
@@ -36,6 +36,42 @@ impl Database {
     pub async fn set_cache_retention_subscription_topology(
         &self,
         input: &SetCacheRetentionSubscriptionTopology,
+    ) -> Result<CacheRetentionSubscriptionRecord> {
+        self.set_cache_retention_subscription_topology_inner(input, None, None)
+            .await
+    }
+
+    /// Replaces or creates a cache/registry retention subscription and
+    /// atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// When creating a new subscription (`expected_resource_version.is_none()`),
+    /// `new_subscription_id` supplies the explicit relational id so the caller
+    /// can serialize the replayable response before the committing batch runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as
+    /// [`Self::set_cache_retention_subscription_topology`], plus control-plan
+    /// commit failures.
+    pub async fn set_cache_retention_subscription_topology_with_plan(
+        &self,
+        input: &SetCacheRetentionSubscriptionTopology,
+        new_subscription_id: Option<i64>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<CacheRetentionSubscriptionRecord> {
+        self.set_cache_retention_subscription_topology_inner(
+            input,
+            new_subscription_id,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn set_cache_retention_subscription_topology_inner(
+        &self,
+        input: &SetCacheRetentionSubscriptionTopology,
+        new_subscription_id: Option<i64>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
     ) -> Result<CacheRetentionSubscriptionRecord> {
         validate_stable_key(&input.mutation_id, "retention subscription mutation id")?;
         if input.removal_grace_secs < 0 || input.expected_cache_epoch < 0 {
@@ -83,6 +119,35 @@ impl Database {
                     .expecting(1),
                     expected_version + 1,
                 )
+            } else if let Some(explicit_id) = new_subscription_id {
+                (
+                    Statement::new(
+                        "INSERT INTO cache_retention_subscriptions
+                     (id, cache_id, registry_id, selector_json, selector_digest,
+                      removal_grace_secs, exposure_acknowledged_at, enabled,
+                      refresh_state, retired_at, resource_version,
+                      created_at, updated_at)
+                     SELECT ?9, cache.id, registry.id, ?3, ?4, ?5, ?6, ?7,
+                            'stale', CASE WHEN ?7 = 1 THEN NULL ELSE ?8 END,
+                            1, ?8, ?8
+                     FROM binary_caches cache CROSS JOIN registries registry
+                     WHERE cache.id = ?1 AND registry.id = ?2
+                       AND cache.deleted_at IS NULL",
+                        vals![
+                            input.cache_id,
+                            input.registry_id,
+                            input.selector_json,
+                            input.selector_digest,
+                            input.removal_grace_secs,
+                            input.exposure_acknowledged_at,
+                            input.enabled,
+                            input.now,
+                            explicit_id
+                        ],
+                    )
+                    .expecting(1),
+                    1,
+                )
             } else {
                 (
                     Statement::new(
@@ -112,7 +177,11 @@ impl Database {
                     1,
                 )
             };
-        let statements = vec![
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             subscription,
             epoch_update_statement(
                 input.cache_id,
@@ -131,7 +200,7 @@ impl Database {
                     input.cache_id, input.registry_id, resulting_version
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await?;
         self.cache_retention_subscription_topology(input.cache_id, input.registry_id)
             .await?
@@ -235,8 +304,66 @@ impl Database {
         mutation_id: &str,
         retired_at: i64,
     ) -> Result<()> {
+        self.retire_cache_retention_subscription_topology_inner(
+            subscription_id,
+            cache_id,
+            expected_resource_version,
+            expected_cache_epoch,
+            mutation_id,
+            retired_at,
+            None,
+        )
+        .await
+    }
+
+    /// Retires a retention subscription and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as
+    /// [`Self::retire_cache_retention_subscription_topology`], plus control-plan
+    /// commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retire_cache_retention_subscription_topology_with_plan(
+        &self,
+        subscription_id: i64,
+        cache_id: i64,
+        expected_resource_version: i64,
+        expected_cache_epoch: i64,
+        mutation_id: &str,
+        retired_at: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.retire_cache_retention_subscription_topology_inner(
+            subscription_id,
+            cache_id,
+            expected_resource_version,
+            expected_cache_epoch,
+            mutation_id,
+            retired_at,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retire_cache_retention_subscription_topology_inner(
+        &self,
+        subscription_id: i64,
+        cache_id: i64,
+        expected_resource_version: i64,
+        expected_cache_epoch: i64,
+        mutation_id: &str,
+        retired_at: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         validate_stable_key(mutation_id, "retention subscription retirement id")?;
-        let statements = vec![
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             Statement::new(
                 "UPDATE cache_retention_subscriptions
                  SET enabled = 0, retired_at = ?4, refresh_state = 'stale',
@@ -269,7 +396,7 @@ impl Database {
                     subscription_id, cache_id, retired_at
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await
     }
 
@@ -731,6 +858,32 @@ impl Database {
         &self,
         input: &CreateManualRetentionRoot,
     ) -> Result<ManualRetentionRootRecord> {
+        self.create_manual_retention_root_topology_inner(input, None)
+            .await
+    }
+
+    /// Creates a manual retention root and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as
+    /// [`Self::create_manual_retention_root_topology`], plus control-plan
+    /// commit failures.
+    pub async fn create_manual_retention_root_topology_with_plan(
+        &self,
+        input: &CreateManualRetentionRoot,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<ManualRetentionRootRecord> {
+        self.create_manual_retention_root_topology_inner(input, Some(plan_commit))
+            .await
+    }
+
+    async fn create_manual_retention_root_topology_inner(
+        &self,
+        input: &CreateManualRetentionRoot,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<ManualRetentionRootRecord> {
         validate_stable_key(&input.root_id, "manual retention root id")?;
         validate_stable_key(&input.reason_id, "manual retention reason id")?;
         validate_stable_key(&input.mutation_id, "root mutation id")?;
@@ -769,12 +922,16 @@ impl Database {
         } else {
             "manual"
         };
-        let mut statements = vec![epoch_update_statement(
+        let mut statements = Vec::with_capacity(7);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(epoch_update_statement(
             input.cache_id,
             input.expected_epoch,
             &input.mutation_id,
             "root_generation = root_generation + 1",
-        )];
+        ));
         statements.push(
             Statement::new(
                 "INSERT INTO manual_retention_roots
@@ -903,6 +1060,30 @@ impl Database {
         &self,
         input: &RenewRetentionLease,
     ) -> Result<RetentionLeaseRecord> {
+        self.renew_retention_lease_topology_inner(input, None).await
+    }
+
+    /// Renews the exact current retention lease and atomically commits its
+    /// reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::renew_retention_lease_topology`],
+    /// plus control-plan commit failures.
+    pub async fn renew_retention_lease_topology_with_plan(
+        &self,
+        input: &RenewRetentionLease,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<RetentionLeaseRecord> {
+        self.renew_retention_lease_topology_inner(input, Some(plan_commit))
+            .await
+    }
+
+    async fn renew_retention_lease_topology_inner(
+        &self,
+        input: &RenewRetentionLease,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<RetentionLeaseRecord> {
         validate_stable_key(&input.root_id, "manual retention root id")?;
         validate_stable_key(&input.lease_id, "retention lease id")?;
         validate_stable_key(&input.reason_id, "retention reason id")?;
@@ -914,7 +1095,11 @@ impl Database {
             bail!("lease renewal requires an actor and a future expiry");
         }
         let resulting_epoch = input.expected_epoch + 1;
-        let statements = vec![
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             epoch_update_statement(
                 input.cache_id,
                 input.expected_epoch,
@@ -1032,7 +1217,7 @@ impl Database {
                     sql_literal(&input.reason_id)
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await?;
         self.retention_lease(&input.lease_id)
             .await?
@@ -1056,12 +1241,73 @@ impl Database {
         actor: &str,
         now: i64,
     ) -> Result<RetentionLeaseRecord> {
+        self.revoke_retention_lease_topology_inner(
+            cache_id,
+            lease_id,
+            expected_root_version,
+            expected_epoch,
+            mutation_id,
+            actor,
+            now,
+            None,
+        )
+        .await
+    }
+
+    /// Revokes the exact current retention lease head and atomically commits
+    /// its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::revoke_retention_lease_topology`],
+    /// plus control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn revoke_retention_lease_topology_with_plan(
+        &self,
+        cache_id: i64,
+        lease_id: &str,
+        expected_root_version: i64,
+        expected_epoch: i64,
+        mutation_id: &str,
+        actor: &str,
+        now: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<RetentionLeaseRecord> {
+        self.revoke_retention_lease_topology_inner(
+            cache_id,
+            lease_id,
+            expected_root_version,
+            expected_epoch,
+            mutation_id,
+            actor,
+            now,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn revoke_retention_lease_topology_inner(
+        &self,
+        cache_id: i64,
+        lease_id: &str,
+        expected_root_version: i64,
+        expected_epoch: i64,
+        mutation_id: &str,
+        actor: &str,
+        now: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<RetentionLeaseRecord> {
         validate_stable_key(lease_id, "retention lease id")?;
         validate_stable_key(mutation_id, "lease mutation id")?;
         if expected_root_version <= 0 || expected_epoch < 0 || actor.trim().is_empty() {
             bail!("lease revocation requires valid expected versions and actor");
         }
-        let statements = vec![
+        let mut statements = Vec::with_capacity(6);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             epoch_update_statement(
                 cache_id,
                 expected_epoch,
@@ -1113,7 +1359,7 @@ impl Database {
                     cache_id
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await?;
         self.retention_lease(lease_id)
             .await?
@@ -1137,12 +1383,74 @@ impl Database {
         actor: &str,
         now: i64,
     ) -> Result<()> {
+        self.delete_manual_retention_root_topology_inner(
+            cache_id,
+            root_id,
+            expected_root_version,
+            expected_epoch,
+            mutation_id,
+            actor,
+            now,
+            None,
+        )
+        .await
+    }
+
+    /// Logically deletes a manual retention root and atomically commits its
+    /// reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as
+    /// [`Self::delete_manual_retention_root_topology`], plus control-plan
+    /// commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_manual_retention_root_topology_with_plan(
+        &self,
+        cache_id: i64,
+        root_id: &str,
+        expected_root_version: i64,
+        expected_epoch: i64,
+        mutation_id: &str,
+        actor: &str,
+        now: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.delete_manual_retention_root_topology_inner(
+            cache_id,
+            root_id,
+            expected_root_version,
+            expected_epoch,
+            mutation_id,
+            actor,
+            now,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_manual_retention_root_topology_inner(
+        &self,
+        cache_id: i64,
+        root_id: &str,
+        expected_root_version: i64,
+        expected_epoch: i64,
+        mutation_id: &str,
+        actor: &str,
+        now: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         validate_stable_key(root_id, "manual retention root id")?;
         validate_stable_key(mutation_id, "root mutation id")?;
         if expected_root_version <= 0 || expected_epoch < 0 || actor.trim().is_empty() {
             bail!("root deletion requires valid expected versions and actor");
         }
-        let statements = vec![
+        let mut statements = Vec::with_capacity(6);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             epoch_update_statement(
                 cache_id,
                 expected_epoch,
@@ -1189,7 +1497,7 @@ impl Database {
                     now
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await
     }
 

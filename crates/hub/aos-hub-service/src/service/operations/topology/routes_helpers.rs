@@ -618,6 +618,58 @@ impl RpcService {
         predecessor_route_id: Option<String>,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if predecessor_route_id.is_none() {
+            let plan_kind = if update {
+                "update_route"
+            } else {
+                "create_route"
+            };
+            if let Some((plan, existing)) = self
+                .try_replayed_control_plan_input::<RouteMutationPlanInput>(
+                    &claims,
+                    plan_kind,
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                let matches = if update {
+                    existing.request.stable_id == req.stable_id
+                        && existing.request.expected_resource_version
+                            == req.expected_resource_version
+                        && existing.request.update_mask == req.update_mask
+                        && match (&existing.request.spec, &req.spec) {
+                            (Some(a), Some(b)) => {
+                                a.surface == b.surface
+                                    && a.endpoint_id == b.endpoint_id
+                                    && Self::normalize_route_base_path(&a.base_path).ok()
+                                        == Self::normalize_route_base_path(&b.base_path).ok()
+                                    && req.update_mask.iter().all(|field| match field.as_str() {
+                                        "spec.endpoint_generation" => {
+                                            a.endpoint_generation == b.endpoint_generation
+                                        }
+                                        "spec.target" => a.target == b.target,
+                                        "spec.access_policy" => a.access_policy == b.access_policy,
+                                        "spec.capabilities" => a.capabilities == b.capabilities,
+                                        "spec.enabled" => a.enabled == b.enabled,
+                                        _ => false,
+                                    })
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        }
+                } else {
+                    let mut normalized = req.clone();
+                    normalized.idempotency_key.clear();
+                    existing.request == normalized
+                };
+                if matches {
+                    return Self::control_plan_response(plan);
+                }
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".to_string(),
+                ));
+            }
+        }
         let (surface, owner_scope_key, expected_resource_version) = if update {
             let current = self
                 .authorized_route(auth, &req.stable_id, Permission::RouteManage)
@@ -807,34 +859,8 @@ impl RpcService {
             .await?;
         let surface = Self::route_surface_from_plan(&input.surface)?;
         let owner_scope_key = self.route_surface_owner_scope(surface).await?;
-        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_delivery_scope(auth, &owner_scope_key, Permission::RouteManage)
             .await?;
-        if let Err(error) = self
-            .begin_control_plan_apply(
-                auth,
-                &req.plan_id,
-                plan_kind,
-                &req.idempotency_key,
-                Some(&req.confirmation_hash),
-            )
-            .await
-        {
-            if let Some(response) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    plan_kind,
-                    Some(&req.confirmation_hash),
-                    &req.idempotency_key,
-                )
-                .await?
-            {
-                self.wake_route_probe_controller().await;
-                return Ok(response);
-            }
-            return Err(error);
-        }
         let (spec, canonical_url, endpoint) = self
             .route_spec(
                 surface,
@@ -852,9 +878,19 @@ impl RpcService {
             ));
         }
         let claims = self.require_claims(auth)?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &owner_scope_key,
+            Permission::RouteManage,
+        )?;
         let record = if plan_kind == "update_route" {
             self.db
-                .update_route(
+                .update_route_with_plan(
                     &input.request.stable_id,
                     &spec,
                     &canonical_url,
@@ -862,6 +898,7 @@ impl RpcService {
                         RpcError::internal(anyhow::anyhow!("route update plan has no version"))
                     })?,
                     &claims.sub,
+                    &pending_commit,
                 )
                 .await
         } else {
@@ -904,7 +941,7 @@ impl RpcService {
                 }
             };
             self.db
-                .create_route(
+                .create_route_with_plan(
                     &input.request.stable_id,
                     surface,
                     &spec,
@@ -914,6 +951,7 @@ impl RpcService {
                     &candidates,
                     predecessor,
                     &claims.sub,
+                    &pending_commit,
                 )
                 .await
         }
@@ -921,7 +959,7 @@ impl RpcService {
         let response = pb::RouteResponse {
             route: Some(self.route_message(record).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         self.wake_route_probe_controller().await;
         Ok(response)
@@ -946,6 +984,24 @@ impl RpcService {
         operation: &str,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = format!("{operation}_route");
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RouteLifecyclePlanInput>(
+                &claims,
+                &plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let route = self
             .authorized_route(auth, &req.stable_id, Permission::RouteManage)
             .await?;
@@ -1022,71 +1078,42 @@ impl RpcService {
         let (plan, input): (_, RouteLifecyclePlanInput) = self
             .load_control_plan(auth, &req.plan_id, &plan_kind, Some(&req.confirmation_hash))
             .await?;
-        // Authorize before reserving the plan so a denied retry cannot strand it.
         let route = self
             .authorized_route(auth, &input.request.stable_id, Permission::RouteManage)
             .await?;
-        if let Err(error) = self
-            .begin_control_plan_apply(
-                auth,
-                &req.plan_id,
-                &plan_kind,
+        let owner_scope_key = self.route_surface_owner_scope(route.surface).await?;
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
+        if operation == "delete" {
+            let response = pb::DeleteTopologyResourceResponse { deleted: true };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
                 &req.idempotency_key,
                 Some(&req.confirmation_hash),
-            )
-            .await
-        {
-            if operation == "delete" {
-                if let Some(response) = self
-                    .replayed_control_result::<pb::DeleteTopologyResourceResponse>(
-                        auth,
-                        &req.plan_id,
-                        &plan_kind,
-                        Some(&req.confirmation_hash),
-                        &req.idempotency_key,
-                    )
-                    .await?
-                {
-                    return Ok(Err(response));
-                }
-            } else if let Some(response) = self
-                .replayed_control_result::<pb::RouteResponse>(
-                    auth,
-                    &req.plan_id,
-                    &plan_kind,
-                    Some(&req.confirmation_hash),
-                    &req.idempotency_key,
-                )
-                .await?
-            {
-                if operation == "enable" {
-                    self.wake_route_probe_controller().await;
-                }
-                return Ok(Ok(response));
-            }
-            return Err(error);
-        }
-        if operation == "delete" {
-            let claims = self.require_claims(auth)?;
+                &result_json,
+                now,
+                &owner_scope_key,
+                Permission::RouteManage,
+            )?;
             let deleted = self
                 .db
-                .delete_route(
+                .delete_route_with_plan(
                     &route.id,
                     input.expected_resource_version,
                     &claims.owner_kind,
                     Some(claims.owner_id),
                     &claims.sub,
+                    &commit,
                 )
                 .await
-                .map_err(RpcError::internal)?;
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             if !deleted {
                 return Err(RpcError::FailedPrecondition(
                     "route is stale, enabled, canonical, pinned, or referenced".to_string(),
                 ));
             }
-            let response = pb::DeleteTopologyResourceResponse { deleted: true };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
             Ok(Err(response))
         } else {
             let mut snapshot = self
@@ -1096,22 +1123,32 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::not_found("route configuration"))?;
             snapshot.spec.enabled = operation == "enable";
-            let claims = self.require_claims(auth)?;
+            let pending_commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+                now,
+                &owner_scope_key,
+                Permission::RouteManage,
+            )?;
             let updated = self
                 .db
-                .update_route(
+                .update_route_with_plan(
                     &route.id,
                     &snapshot.spec,
                     &snapshot.canonical_url,
                     input.expected_resource_version,
                     &claims.sub,
+                    &pending_commit,
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             let response = pb::RouteResponse {
                 route: Some(self.route_message(updated).await?),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+            self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
                 .await?;
             self.wake_route_probe_controller().await;
             Ok(Ok(response))

@@ -270,6 +270,200 @@ impl Database {
         Ok(affected == 1)
     }
 
+    /// Loads one schedule by `(registry_id, name)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on SQL or decoding failure.
+    pub async fn get_assessment_schedule_by_name(
+        &self,
+        registry_id: i64,
+        name: &str,
+    ) -> Result<Option<AssessmentScheduleRecord>> {
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
+                        service_account_id, next_due_at, last_run_at, last_scan_id, revision,
+                        created_by, updated_at
+                 FROM assessment_schedules
+                 WHERE registry_id = ?1 AND name = ?2",
+                &vals![registry_id, name],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_schedule_row(&row)?))
+    }
+
+    /// Loads one schedule by `(registry_id, schedule_id)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on SQL or decoding failure.
+    pub async fn get_assessment_schedule(
+        &self,
+        registry_id: i64,
+        schedule_id: &str,
+    ) -> Result<Option<AssessmentScheduleRecord>> {
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
+                        service_account_id, next_due_at, last_run_at, last_scan_id, revision,
+                        created_by, updated_at
+                 FROM assessment_schedules
+                 WHERE registry_id = ?1 AND schedule_id = ?2",
+                &vals![registry_id, schedule_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_schedule_row(&row)?))
+    }
+
+    /// Atomically creates or CAS-updates a named recurring schedule, appends
+    /// its `audit_log` row, and commits its `topology_plans` row in one checked
+    /// SQL batch (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails, the CAS revision is stale, plan
+    /// commit predicates fail, or SQL execution fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_assessment_schedule_with_plan(
+        &self,
+        existing: Option<&AssessmentScheduleRecord>,
+        schedule_id: &str,
+        registry_id: i64,
+        name: &str,
+        profiles: &[AssessmentProfile],
+        interval_seconds: i64,
+        enabled: bool,
+        service_account_id: Option<i64>,
+        actor: &str,
+        now: i64,
+        audit: &crate::db::NewAuditLogEntry<'_>,
+        commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            bail!("schedule name must be 1..=128 non-control bytes");
+        }
+        if profiles.is_empty() {
+            bail!("schedule requires at least one profile");
+        }
+        if !(300..=2_592_000).contains(&interval_seconds) {
+            bail!("schedule interval_seconds must be between 300 and 2592000");
+        }
+        let sorted_profiles: Vec<AssessmentProfile> = profiles
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let profiles_json =
+            serde_json::to_string(&sorted_profiles).context("serializing schedule profiles")?;
+        let next_due_at = now.saturating_add(interval_seconds);
+        let enabled_int = if enabled { 1_i64 } else { 0_i64 };
+
+        let mutation = if let Some(existing) = existing {
+            let next_rev = existing.revision + 1;
+            Statement::new(
+                "UPDATE assessment_schedules
+                 SET profiles_json = ?1, interval_seconds = ?2, enabled = ?3,
+                     service_account_id = ?4, next_due_at = ?5, revision = ?6,
+                     created_by = ?7, updated_at = ?8
+                 WHERE schedule_id = ?9 AND revision = ?10
+                   AND (CAST(?4 AS BIGINT) IS NULL OR EXISTS (
+                     SELECT 1 FROM service_accounts sa
+                     JOIN registries r ON r.id = assessment_schedules.registry_id
+                     JOIN orgs o ON o.id = r.org_id
+                     WHERE sa.id = ?4 AND sa.org_id = r.org_id AND o.deleted_at IS NULL
+                   ))",
+                vals![
+                    profiles_json,
+                    interval_seconds,
+                    enabled_int,
+                    service_account_id,
+                    next_due_at,
+                    next_rev,
+                    actor,
+                    now,
+                    existing.schedule_id,
+                    existing.revision
+                ],
+            )
+            .expecting(1)
+        } else {
+            Statement::new(
+                "INSERT INTO assessment_schedules
+                    (schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
+                     service_account_id, next_due_at, revision, created_by, updated_at)
+                 SELECT ?1, r.id, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10
+                   FROM registries r
+                  WHERE r.id = ?2
+                    AND (CAST(?7 AS BIGINT) IS NULL OR EXISTS (
+                      SELECT 1 FROM service_accounts sa
+                      JOIN orgs o ON o.id = r.org_id
+                      WHERE sa.id = ?7 AND sa.org_id = r.org_id AND o.deleted_at IS NULL
+                    ))",
+                vals![
+                    schedule_id,
+                    registry_id,
+                    name,
+                    profiles_json,
+                    interval_seconds,
+                    enabled_int,
+                    service_account_id,
+                    next_due_at,
+                    actor,
+                    now
+                ],
+            )
+            .expecting(1)
+        };
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(commit)?,
+                mutation,
+                Self::audit_log_statement(audit),
+            ])
+            .await
+    }
+
+    /// Atomically deletes (or records absence of) one recurring schedule,
+    /// appends its `audit_log` row, and commits its `topology_plans` row in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plan commit predicates fail, the presence
+    /// expectation changed concurrently, or SQL execution fails.
+    pub async fn delete_assessment_schedule_with_plan(
+        &self,
+        registry_id: i64,
+        schedule_id: &str,
+        expect_present: bool,
+        audit: &crate::db::NewAuditLogEntry<'_>,
+        commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let mut statements = Vec::with_capacity(3);
+        statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        if expect_present {
+            statements.push(
+                Statement::new(
+                    "DELETE FROM assessment_schedules WHERE registry_id = ?1 AND schedule_id = ?2",
+                    vals![registry_id, schedule_id],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(Self::audit_log_statement(audit));
+        self.backend.checked_batch(&statements).await
+    }
+
     /// Returns up to `limit` enabled schedules whose `next_due_at <= now`.
     ///
     /// # Errors

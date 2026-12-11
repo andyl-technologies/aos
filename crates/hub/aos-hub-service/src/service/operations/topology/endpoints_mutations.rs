@@ -155,14 +155,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, EndpointMutationPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -226,9 +218,19 @@ impl RpcService {
             })
             .collect::<Vec<_>>();
         let revision = Self::endpoint_revision_spec(input.request.revision)?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &endpoint.owner_scope_key,
+            Permission::EndpointManage,
+        )?;
         let staged = self
             .db
-            .stage_endpoint_generation(
+            .stage_endpoint_generation_with_plan(
                 &endpoint.id,
                 &revision,
                 &owner,
@@ -238,6 +240,7 @@ impl RpcService {
                 input.expected_resource_version.ok_or_else(|| {
                     RpcError::internal(anyhow::anyhow!("stage plan has no resource version"))
                 })?,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -250,7 +253,7 @@ impl RpcService {
         let response = pb::EndpointGenerationResponse {
             generation: Some(self.endpoint_generation_message(&endpoint, staged).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -274,14 +277,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, EndpointActivationPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -316,9 +311,19 @@ impl RpcService {
             ));
         }
         let claims = self.require_claims(auth)?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &endpoint.owner_scope_key,
+            Permission::EndpointManage,
+        )?;
         let updated = self
             .db
-            .activate_staged_endpoint_generation(
+            .activate_staged_endpoint_generation_with_plan(
                 &input.endpoint_id,
                 input.target_generation,
                 input.expected_resource_version,
@@ -326,13 +331,14 @@ impl RpcService {
                 &claims.owner_kind,
                 Some(claims.owner_id),
                 &claims.sub,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         let response = pb::EndpointResponse {
             endpoint: Some(self.endpoint_message(updated).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -373,14 +379,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_endpoint",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, EndpointDeletePlanInput) = self
             .load_control_plan(
                 auth,
@@ -398,19 +396,29 @@ impl RpcService {
             ));
         }
         let claims = self.require_claims(auth)?;
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+            &endpoint.owner_scope_key,
+            Permission::EndpointManage,
+        )?;
         self.db
-            .delete_endpoint(
+            .delete_endpoint_with_plan(
                 &endpoint.id,
                 input.expected_resource_version,
                 &claims.owner_kind,
                 Some(claims.owner_id),
                 &claims.sub,
+                &commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 }
