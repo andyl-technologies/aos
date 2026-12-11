@@ -613,6 +613,7 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         hotcache := some (hc, hcShards)
         wals := walSlots
         recalls := catRecalls
+        cacheFresh := fieldOr Bool cj "cacheFresh" true
       }
   return { packs, tombstones, catalog, walPacks, walTombstones }
 

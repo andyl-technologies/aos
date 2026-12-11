@@ -28,9 +28,10 @@ Every WAL-publishing procedure has the same four phases (`Steps`):
      carrying a multi-parent `WalOp` (`advance commitId parents` / `delete supersedes`),
    - `appendCatalogWal` for cross-domain promotion (`promote`),
    - `putEndorsement` for immutable provenance endorsements (`endorse`),
-   - `putSnapshot` for signed recall-set snapshots (`recall`), or
-   - `putShard`* + `putManifest` for compaction (`compact`, which never deletes
-     WALs or old packs).
+   - `putRecall` for immutable domain/global recall records (`recall`, using the
+     caller's admin token rather than `terrane-compact`'s Snapshot signing key), or
+   - `putShard`* + `putManifest` + `putSnapshot` + `putTimestamp` for compaction
+     (`compact`, which never deletes WALs or old packs).
 
 Because every delta pack and its index are written strictly before `appendWal`
 or `appendCatalogWal`, crashing at any point before the terminal WAL append
@@ -56,7 +57,8 @@ Theorems:
   procedure's effects, either no WAL segment was appended yet or every delta
   pack and index was already uploaded before the WAL append.
 * `compact_never_deletes`: compaction uploads L1 shards followed by one
-  manifest and never deletes WALs or packs.
+  manifest, one epoch-keyed Snapshot, and one Timestamp refresh, and never
+  deletes WALs or packs.
 * `procedure_reads_before_has`: no ref is read after the first `has`.
 * `procedure_uploads_asked`: every uploaded object was in the `has` batch.
 * `fork_effects`, `init_effects`: exact effect lists for `fork` and `init`.
