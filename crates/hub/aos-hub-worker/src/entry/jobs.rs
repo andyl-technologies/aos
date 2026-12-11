@@ -198,8 +198,26 @@ async fn deliver_webhook(
         })?;
         return Ok(());
     }
+    let now_secs = now_for_worker();
+    // Enforce the per-item claim-expiry posting guard (`CTL-15`:
+    // `now + postTimeout + margin <= claim_expires_at`) before starting the POST.
+    let required_budget = crate::consoleports::WEBHOOK_POST_TIMEOUT_SECS.saturating_add(10);
+    if now_secs < 0
+        || delivery.claim_expires_at <= 0
+        || (now_secs as u64).saturating_add(required_budget) > delivery.claim_expires_at as u64
+    {
+        return Ok(());
+    }
+    let timestamp = u64::try_from(now_secs).unwrap_or(0);
+    let timestamp_header = timestamp.to_string();
     let signature =
         aos_hub_model::webhook::sign_body_bytes(secret.expose_bytes(), delivery.payload.as_bytes());
+    let signature_v1 = aos_hub_model::webhook::sign_delivery_bytes(
+        secret.expose_bytes(),
+        &delivery.delivery_id,
+        timestamp,
+        delivery.payload.as_bytes(),
+    );
     drop(secret);
     let egress = match worker_egress(env) {
         Ok(egress) => egress,
@@ -215,6 +233,8 @@ async fn deliver_webhook(
             &delivery.event,
             &signature,
             &delivery.delivery_id,
+            &timestamp_header,
+            &signature_v1,
         )
         .await
     {

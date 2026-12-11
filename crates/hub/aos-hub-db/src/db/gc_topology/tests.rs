@@ -2,11 +2,11 @@
 
 use sha2::Digest as _;
 
-use crate::backend::Statement;
-use crate::db::Database;
 use super::plans::cache_gc_plan_apply_prefix_statements;
 use super::types::{digest_text, quota_reservation_statements};
 use super::write_tickets::require_same_part_body;
+use crate::backend::Statement;
+use crate::db::Database;
 use crate::db::fixtures::cache_gc::{
     deletion_fixture, stage_test_inventory_candidate_with_version,
 };
@@ -48,21 +48,24 @@ async fn do_e2e_fixture_has_distinct_flat_and_nested_surface_identities() {
     let head_updated_at: i64 = head.get(1).unwrap();
     assert_eq!(head_resource_version, 1);
     assert_eq!(head_updated_at, 1);
-    assert!(db
-        .binary_cache_by_slug("failure/cache")
-        .await
-        .unwrap()
-        .is_some());
-    assert!(db
-        .registry_by_slug("flat-registry")
-        .await
-        .unwrap()
-        .is_some());
-    assert!(db
-        .registry_by_slug("failure/registry")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.binary_cache_by_slug("failure/cache")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.registry_by_slug("flat-registry")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.registry_by_slug("failure/registry")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -101,8 +104,8 @@ async fn reusable_cache_write_ticket_requires_exact_live_request_and_writer() {
         .unwrap()
         .unwrap();
     assert_eq!(single.ticket_id, "cache-single-pre");
-    assert!(db
-        .reusable_cache_write_ticket(
+    assert!(
+        db.reusable_cache_write_ticket(
             1,
             "single-pre",
             2,
@@ -117,9 +120,10 @@ async fn reusable_cache_write_ticket_requires_exact_live_request_and_writer() {
         )
         .await
         .unwrap()
-        .is_none());
-    assert!(db
-        .reusable_cache_write_ticket(
+        .is_none()
+    );
+    assert!(
+        db.reusable_cache_write_ticket(
             1,
             "single-pre",
             1,
@@ -134,7 +138,8 @@ async fn reusable_cache_write_ticket_requires_exact_live_request_and_writer() {
         )
         .await
         .unwrap()
-        .is_none());
+        .is_none()
+    );
 
     db.backend
         .checked_batch(&[Statement::new(
@@ -277,18 +282,21 @@ async fn multipart_parts_admit_and_confirm_independently_under_concurrency() {
     db.confirm_cache_write_part("cache-multipart-post", 1, 1, "etag-1")
         .await
         .unwrap();
-    assert!(db
-        .confirm_cache_write_part("cache-multipart-post", 1, 1, "different-etag")
-        .await
-        .is_err());
-    assert!(db
-        .admit_cache_write_part("cache-multipart-post", 1, 3, 1, &"4".repeat(64),)
-        .await
-        .is_err());
-    assert!(db
-        .admit_cache_write_part("cache-multipart-post", 1, 1, 4, &"3".repeat(64),)
-        .await
-        .is_err());
+    assert!(
+        db.confirm_cache_write_part("cache-multipart-post", 1, 1, "different-etag")
+            .await
+            .is_err()
+    );
+    assert!(
+        db.admit_cache_write_part("cache-multipart-post", 1, 3, 1, &"4".repeat(64),)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.admit_cache_write_part("cache-multipart-post", 1, 1, 4, &"3".repeat(64),)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -434,14 +442,16 @@ async fn cache_creation_initializes_fail_closed_gc_topology() {
 #[tokio::test]
 async fn expired_write_ticket_scans_require_bounded_pages() {
     let db = Database::open_in_memory().await.unwrap();
-    assert!(db
-        .list_expired_cache_write_tickets(1, 10, i64::MIN, "", 257)
-        .await
-        .is_err());
-    assert!(db
-        .list_expired_cache_write_tickets_global(10, i64::MIN, "", 257)
-        .await
-        .is_err());
+    assert!(
+        db.list_expired_cache_write_tickets(1, 10, i64::MIN, "", 257)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.list_expired_cache_write_tickets_global(10, i64::MIN, "", 257)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -464,10 +474,11 @@ async fn cache_write_recovery_cursor_is_durable_and_cas_guarded() {
         (42, "ticket-42".to_string(), 2)
     );
 
-    assert!(db
-        .advance_cache_write_recovery_cursor(1, 43, "stale-ticket", 101)
-        .await
-        .is_err());
+    assert!(
+        db.advance_cache_write_recovery_cursor(1, 43, "stale-ticket", 101)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.cache_write_recovery_cursor().await.unwrap(),
         (42, "ticket-42".to_string(), 2)
@@ -524,11 +535,12 @@ async fn quota_reservation_rolls_back_with_failed_ticket_batch() {
     assert_eq!(usage.get::<i64>(0).unwrap(), 0);
     assert_eq!(usage.get::<i64>(1).unwrap(), 0);
 
-    assert!(db
-        .backend
-        .checked_batch(&quota_reservation_statements(Some(1), 101, 1, 3))
-        .await
-        .is_err());
+    assert!(
+        db.backend
+            .checked_batch(&quota_reservation_statements(Some(1), 101, 1, 3))
+            .await
+            .is_err()
+    );
     let usage = db
         .backend
         .query_opt(
@@ -544,7 +556,7 @@ async fn quota_reservation_rolls_back_with_failed_ticket_batch() {
 
 async fn stage_cache_fixture(db: &Database, stage_id: &str, root_hash: Option<&str>) -> i64 {
     use aos_registry_format::staging::{
-        inventory_digest, StageObject, StageRevision, STAGE_SCHEMA,
+        STAGE_SCHEMA, StageObject, StageRevision, inventory_digest,
     };
 
     let registry_id = db
@@ -796,8 +808,8 @@ async fn assert_stage_admission_invalidates_plan(inventory_only: bool) {
         .unwrap();
     assert!(current.get::<i64>(0).unwrap() > plan.expected_epoch);
     assert!(current.get::<i64>(1).unwrap() > plan.root_generation);
-    assert!(db
-        .apply_cache_gc_plan_topology(&ApplyCacheGcPlan {
+    assert!(
+        db.apply_cache_gc_plan_topology(&ApplyCacheGcPlan {
             plan_id: plan.plan_id,
             claim_id: "stale-stage-claim".into(),
             operation_id: "stale-stage-operation".into(),
@@ -806,7 +818,8 @@ async fn assert_stage_admission_invalidates_plan(inventory_only: bool) {
             now: 4020,
         })
         .await
-        .is_err());
+        .is_err()
+    );
     let active = db
         .backend
         .query_opt(
@@ -827,14 +840,8 @@ async fn stage_test_inventory_candidate(
     placement_id: i64,
     narinfo_hash: &str,
 ) {
-    stage_test_inventory_candidate_with_version(
-        db,
-        generation,
-        placement_id,
-        narinfo_hash,
-        None,
-    )
-    .await;
+    stage_test_inventory_candidate_with_version(db, generation, placement_id, narinfo_hash, None)
+        .await;
 }
 
 #[tokio::test]
@@ -889,8 +896,8 @@ async fn inventory_publication_waits_for_a_write_admitted_during_scan() {
         .await
         .unwrap();
 
-    assert!(db
-        .publish_cache_inventory_topology(
+    assert!(
+        db.publish_cache_inventory_topology(
             1,
             2,
             "inventory-owner",
@@ -900,7 +907,8 @@ async fn inventory_publication_waits_for_a_write_admitted_during_scan() {
             21,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
     assert_eq!(state.inventory_generation, 1);
 
@@ -948,8 +956,8 @@ async fn inventory_publication_failure_leaks_no_objects_and_corrected_retry_succ
         .await
         .unwrap();
     stage_test_inventory_candidate(&db, 2, 1, "new-identity").await;
-    assert!(db
-        .publish_cache_inventory_topology(
+    assert!(
+        db.publish_cache_inventory_topology(
             1,
             2,
             "inventory-owner",
@@ -959,7 +967,8 @@ async fn inventory_publication_failure_leaks_no_objects_and_corrected_retry_succ
             20,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     let visible: i64 = db
         .backend
@@ -976,11 +985,12 @@ async fn inventory_publication_failure_leaks_no_objects_and_corrected_retry_succ
         visible, 1,
         "failed publication must not materialize the staged NAR"
     );
-    assert!(db
-        .normalized_cache_object(1, "abc123")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.normalized_cache_object(1, "abc123")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     db.fail_cache_inventory_topology(1, 2, "inventory-owner")
         .await
@@ -1022,11 +1032,12 @@ async fn inventory_publication_failure_leaks_no_objects_and_corrected_retry_succ
     .await
     .unwrap();
 
-    assert!(db
-        .normalized_cache_object(1, "abc123")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.normalized_cache_object(1, "abc123")
+            .await
+            .unwrap()
+            .is_some()
+    );
     let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
     assert_eq!(state.inventory_generation, 2);
     assert_eq!(state.object_graph_generation, 1);
@@ -1040,38 +1051,33 @@ async fn inventory_lease_fences_live_owner_and_recovers_abandoned_generation() {
     db.begin_cache_inventory_topology(1, 2, 0, "owner-a", 10, 20)
         .await
         .unwrap();
-    db.stage_cache_surface_object_identity(
-        1,
-        2,
-        1,
-        "owner-a",
-        "nar/a.nar.zst",
-        &"a".repeat(64),
-        1,
-    )
-    .await
-    .unwrap();
-
-    assert!(db
-        .begin_cache_inventory_topology(1, 2, 0, "owner-b", 19, 30)
+    db.stage_cache_surface_object_identity(1, 2, 1, "owner-a", "nar/a.nar.zst", &"a".repeat(64), 1)
         .await
-        .is_err());
+        .unwrap();
+
+    assert!(
+        db.begin_cache_inventory_topology(1, 2, 0, "owner-b", 19, 30)
+            .await
+            .is_err()
+    );
     db.heartbeat_cache_inventory_topology(1, 2, "owner-a", 19, 29)
         .await
         .unwrap();
-    assert!(db
-        .heartbeat_cache_inventory_topology(1, 2, "owner-a", 19, 28)
-        .await
-        .is_err());
-    assert!(db
-        .begin_cache_inventory_topology(1, 2, 0, "owner-b", 28, 40)
-        .await
-        .is_err());
+    assert!(
+        db.heartbeat_cache_inventory_topology(1, 2, "owner-a", 19, 28)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.begin_cache_inventory_topology(1, 2, 0, "owner-b", 28, 40)
+            .await
+            .is_err()
+    );
     db.stage_cache_inventory_manifest(1, 2, 1, "owner-a", "owner-a-manifest", 1, 28)
         .await
         .unwrap();
-    assert!(db
-        .publish_cache_inventory_topology(
+    assert!(
+        db.publish_cache_inventory_topology(
             1,
             2,
             "owner-a",
@@ -1081,13 +1087,14 @@ async fn inventory_lease_fences_live_owner_and_recovers_abandoned_generation() {
             29,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     db.begin_cache_inventory_topology(1, 2, 0, "owner-b", 29, 40)
         .await
         .unwrap();
-    assert!(db
-        .stage_cache_surface_object_identity(
+    assert!(
+        db.stage_cache_surface_object_identity(
             1,
             2,
             1,
@@ -1097,12 +1104,14 @@ async fn inventory_lease_fences_live_owner_and_recovers_abandoned_generation() {
             1,
         )
         .await
-        .is_err());
-    assert!(db
-        .cache_staged_surface_object_identity(1, 2, 1, "owner-b", "nar/a.nar.zst",)
-        .await
-        .unwrap()
-        .is_none());
+        .is_err()
+    );
+    assert!(
+        db.cache_staged_surface_object_identity(1, 2, 1, "owner-b", "nar/a.nar.zst",)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     db.fail_cache_inventory_topology(1, 2, "owner-a")
         .await
@@ -1113,10 +1122,11 @@ async fn inventory_lease_fences_live_owner_and_recovers_abandoned_generation() {
     db.fail_cache_inventory_topology(1, 2, "owner-b")
         .await
         .unwrap();
-    assert!(db
-        .heartbeat_cache_inventory_topology(1, 2, "owner-b", 31, 42)
-        .await
-        .is_err());
+    assert!(
+        db.heartbeat_cache_inventory_topology(1, 2, "owner-b", 31, 42)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1142,8 +1152,8 @@ async fn inventory_publication_rejects_cross_placement_identity_drift() {
         .unwrap();
     stage_test_inventory_candidate(&db, 2, 1, "first-identity").await;
     stage_test_inventory_candidate(&db, 2, 2, "second-identity").await;
-    assert!(db
-        .publish_cache_inventory_topology(
+    assert!(
+        db.publish_cache_inventory_topology(
             1,
             2,
             "inventory-owner",
@@ -1153,12 +1163,14 @@ async fn inventory_publication_rejects_cross_placement_identity_drift() {
             20,
         )
         .await
-        .is_err());
-    assert!(db
-        .normalized_cache_object(1, "abc123")
-        .await
-        .unwrap()
-        .is_none());
+        .is_err()
+    );
+    assert!(
+        db.normalized_cache_object(1, "abc123")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let visible: i64 = db
         .backend
         .query_opt(
@@ -1195,11 +1207,12 @@ async fn inventory_publication_rejects_cross_placement_identity_drift() {
     .await
     .unwrap();
 
-    assert!(db
-        .normalized_cache_object(1, "abc123")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.normalized_cache_object(1, "abc123")
+            .await
+            .unwrap()
+            .is_some()
+    );
     let placements: i64 = db
         .backend
         .query_opt(
@@ -1288,11 +1301,12 @@ async fn inventory_stages_explicit_missing_for_new_cross_placement_objects() {
         .get(0)
         .unwrap();
     assert_eq!(missing, 1);
-    assert!(db
-        .surface_object_named(SurfaceTarget::BinaryCache(1), "nar/only-on-primary.nar.zst",)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.surface_object_named(SurfaceTarget::BinaryCache(1), "nar/only-on-primary.nar.zst",)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1414,11 +1428,12 @@ async fn stale_root_epoch_rolls_back_the_entire_batch() {
         })
         .await;
     assert!(stale.is_err());
-    assert!(db
-        .manual_retention_root(1, "root-stale")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.manual_retention_root(1, "root-stale")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch,
         1
@@ -1474,11 +1489,12 @@ async fn renewal_and_revocation_preserve_history_but_remove_active_reason() {
         db.retention_lease("lease-2").await.unwrap().unwrap().state,
         "revoked"
     );
-    assert!(db
-        .active_cache_root_reasons(1, 171)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.active_cache_root_reasons(1, 171)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let historical: i64 = db
         .backend
         .query_opt(
@@ -1524,10 +1540,11 @@ async fn incomplete_closure_cannot_publish_or_change_the_mark_head() {
     .await
     .unwrap();
 
-    assert!(db
-        .complete_cache_gc_generation(1, "generation-incomplete", 111)
-        .await
-        .is_err());
+    assert!(
+        db.complete_cache_gc_generation(1, "generation-incomplete", 111)
+            .await
+            .is_err()
+    );
     let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
     assert_eq!(state.current_mark_generation_id, None);
     let generation_state: String = db
@@ -1609,9 +1626,11 @@ async fn gc_plan_reports_a_retained_root_missing_from_inventory() {
         .await
         .unwrap_err();
 
-    assert!(error
-        .to_string()
-        .contains("retained root 'missing123' is absent from the active cache inventory"));
+    assert!(
+        error
+            .to_string()
+            .contains("retained root 'missing123' is absent from the active cache inventory")
+    );
 }
 
 #[tokio::test]
@@ -1666,10 +1685,11 @@ async fn placement_change_cannot_cross_a_mark_generation() {
         .await
         .unwrap();
 
-    assert!(db
-        .complete_cache_gc_generation(1, "placement-snapshot", 12)
-        .await
-        .is_err());
+    assert!(
+        db.complete_cache_gc_generation(1, "placement-snapshot", 12)
+            .await
+            .is_err()
+    );
     let state: String = db
         .backend
         .query_opt(
@@ -1726,7 +1746,7 @@ async fn completing_retention_refresh_uses_captured_subscription_and_index() {
         .await
         .unwrap();
 
-    let selector_json = "{}".to_string();
+    let selector_json = "{\"currentCatalog\":true}".to_string();
     let selector_digest = digest_text(&selector_json);
     let subscription = db
         .set_cache_retention_subscription_topology(&SetCacheRetentionSubscriptionTopology {
@@ -1815,7 +1835,7 @@ async fn disabling_a_subscription_preserves_its_removal_grace() {
         )
         .await
         .unwrap();
-    let selector_json = "{}".to_string();
+    let selector_json = "{\"currentCatalog\":true}".to_string();
     let selector_digest = digest_text(&selector_json);
     let subscription = db
         .set_cache_retention_subscription_topology(&SetCacheRetentionSubscriptionTopology {
@@ -1885,11 +1905,12 @@ async fn disabling_a_subscription_preserves_its_removal_grace() {
     .await
     .unwrap();
     assert_eq!(db.active_cache_root_reasons(1, 250).await.unwrap().len(), 1);
-    assert!(db
-        .active_cache_root_reasons(1, 300)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.active_cache_root_reasons(1, 300)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1954,12 +1975,13 @@ async fn tombstone_reap_preserves_unresolved_edges_for_possible_reactivation() {
         .await
         .unwrap();
 
-    assert!(db
-        .backend
-        .query_opt("SELECT 1 FROM cache_objects WHERE id = 201", &[])
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.backend
+            .query_opt("SELECT 1 FROM cache_objects WHERE id = 201", &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
     let edge = db
         .backend
         .query_opt(
@@ -2020,8 +2042,7 @@ async fn repeated_inventory_publications_prune_superseded_staging_rows() {
         )
         .await
         .unwrap();
-        stage_test_inventory_candidate_with_version(&db, generation, 1, "same-hash", None)
-            .await;
+        stage_test_inventory_candidate_with_version(&db, generation, 1, "same-hash", None).await;
         db.publish_cache_inventory_topology(
             1,
             generation,
@@ -2288,14 +2309,18 @@ fn apply_cache_gc_plan_locks_gc_state_before_reading_write_tickets() {
         claim_stmt.statement.sql
     );
     assert!(claim_stmt.statement.sql.contains("cache_write_tickets"));
-    assert!(claim_stmt
-        .statement
-        .sql
-        .contains("state.epoch = plan.expected_epoch + 1"));
-    assert!(claim_stmt
-        .statement
-        .sql
-        .contains("state.object_graph_generation = generation.object_graph_generation + 1"));
+    assert!(
+        claim_stmt
+            .statement
+            .sql
+            .contains("state.epoch = plan.expected_epoch + 1")
+    );
+    assert!(
+        claim_stmt
+            .statement
+            .sql
+            .contains("state.object_graph_generation = generation.object_graph_generation + 1")
+    );
     assert_eq!(claim_stmt.expected_rows, Some(1));
 }
 
@@ -2523,10 +2548,11 @@ async fn deletion_job_success_reclaims_org_usage_once_without_double_decrement_o
 async fn inventory_begin_blocked_by_active_deletion_job_and_claim_blocked_by_building_inventory() {
     let db = deletion_fixture().await;
     // Active deletion job (active_slot = 1) must block beginning a new inventory.
-    assert!(db
-        .begin_cache_inventory_topology(1, 2, 0, "inv-owner-blocked", 20, 120)
-        .await
-        .is_err());
+    assert!(
+        db.begin_cache_inventory_topology(1, 2, 0, "inv-owner-blocked", 20, 120)
+            .await
+            .is_err()
+    );
 
     // Conversely, while a live building inventory generation exists, deletion
     // jobs must neither be listed as runnable nor claimed.
@@ -2539,15 +2565,17 @@ async fn inventory_begin_blocked_by_active_deletion_job_and_claim_blocked_by_bui
         )
         .await
         .unwrap();
-    assert!(db
-        .list_runnable_object_deletion_jobs(20, 10)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(db
-        .claim_cache_gc_deletion_job(1, "delete-job", 1, "blocked-by-inv", 20)
-        .await
-        .is_err());
+    assert!(
+        db.list_runnable_object_deletion_jobs(20, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.claim_cache_gc_deletion_job(1, "delete-job", 1, "blocked-by-inv", 20)
+            .await
+            .is_err()
+    );
 
     // Once the building inventory's lease expires, claiming is allowed again.
     let claimed = db
@@ -2885,8 +2913,8 @@ async fn gc_plan_orders_narinfo_deletions_referrer_first_and_cascades_blocked_pr
     assert_eq!(dep_nar_job.state, "blocked");
 
     // Target's narinfo cannot be claimed while referrer's narinfo is still live.
-    assert!(db
-        .claim_cache_gc_deletion_job(
+    assert!(
+        db.claim_cache_gc_deletion_job(
             1,
             &dep_narinfo_job.job_id,
             dep_narinfo_job.resource_version,
@@ -2894,7 +2922,8 @@ async fn gc_plan_orders_narinfo_deletions_referrer_first_and_cascades_blocked_pr
             102,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // Abandoning referrer's narinfo must transitively cascade dependency_abandoned
     // to BOTH dep.narinfo and dep.nar (CACHE-24).
@@ -3709,4 +3738,90 @@ async fn replication_write_ticket_fails_closed_enforces_observed_quota_and_skips
         120,
         "overwriting an already-present destination object must not double-charge org_usage"
     );
+}
+
+#[tokio::test]
+async fn set_cache_retention_subscription_rejects_invalid_and_non_canonical_selectors() {
+    let db = gc_fixture().await;
+    db.backend
+        .execute(
+            "INSERT INTO authorization_scopes
+             (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+             VALUES ('registry:00000000000000000000000000000008', 'registry',
+                     NULL, 'instance', 'registry:00000000000000000000000000000008', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO authorization_scope_ancestors
+             (descendant_scope_key, ancestor_scope_key, depth)
+             VALUES
+               ('registry:00000000000000000000000000000008',
+                'registry:00000000000000000000000000000008', 0),
+               ('registry:00000000000000000000000000000008', 'instance', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO registries
+             (id, stable_id, slug, created_at, scope_key, owner_scope_key)
+             VALUES (8, 'registry:00000000000000000000000000000008', 'sel-check', 1,
+                     'registry:00000000000000000000000000000008', 'instance')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    for bad_selector in [
+        "{}",
+        r#"{"semver":{"requirement":""}}"#,
+        r#"{"semver":{"requirement":"^1.2.0"}}"#,
+        r#"{"semver":{"requirement":">=1.2.0 , <2.0.0"}}"#,
+        r#"{"releaseTags":["2.0.0","1.0.0"]}"#,
+        r#"{"recentReleases":{"count":0}}"#,
+    ] {
+        let digest = digest_text(bad_selector);
+        assert!(
+            db.set_cache_retention_subscription_topology(&SetCacheRetentionSubscriptionTopology {
+                cache_id: 1,
+                registry_id: 8,
+                selector_json: bad_selector.to_string(),
+                selector_digest: digest,
+                removal_grace_secs: 60,
+                exposure_acknowledged_at: None,
+                enabled: true,
+                expected_resource_version: None,
+                expected_cache_epoch: 0,
+                mutation_id: "bad-selector".into(),
+                now: 10,
+            })
+            .await
+            .is_err(),
+            "DB boundary must reject invalid/non-canonical selector: {bad_selector}"
+        );
+    }
+
+    let good = r#"{"semver":{"requirement":"<2.0.0,>=1.2.0"}}"#;
+    let good_digest = digest_text(good);
+    let saved = db
+        .set_cache_retention_subscription_topology(&SetCacheRetentionSubscriptionTopology {
+            cache_id: 1,
+            registry_id: 8,
+            selector_json: good.to_string(),
+            selector_digest: good_digest,
+            removal_grace_secs: 60,
+            exposure_acknowledged_at: None,
+            enabled: true,
+            expected_resource_version: None,
+            expected_cache_epoch: 0,
+            mutation_id: "good-selector".into(),
+            now: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.selector_json, good);
 }

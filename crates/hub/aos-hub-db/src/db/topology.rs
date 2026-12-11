@@ -996,6 +996,70 @@ impl Database {
             == 1)
     }
 
+    /// Atomically changes a binary cache's visibility and disables every
+    /// enabled route that the new visibility does not admit
+    /// (`Hub.Delivery.Access.lockDown`, `KER-4`).
+    ///
+    /// Compare-and-swaps `binary_caches.resource_version` first inside the
+    /// single `checked_batch` so any concurrent route enable/update that
+    /// observed the prior visibility is serialized against the lockdown.
+    /// Returns `Ok(true)` when applied, or `Ok(false)` when the cache is
+    /// missing, soft-deleted, or `expected_version` is stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid visibility value or database failure.
+    pub async fn lock_down_cache_visibility(
+        &self,
+        cache_id: i64,
+        expected_version: i64,
+        visibility: &str,
+    ) -> Result<bool> {
+        if !matches!(visibility, "public" | "internal" | "private") {
+            bail!("invalid binary-cache visibility");
+        }
+        let now = unix_now();
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE binary_caches
+                    SET visibility = ?3,
+                        resource_version = resource_version + 1,
+                        updated_at = ?4
+                  WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL",
+                vals![cache_id, expected_version, visibility, now],
+            )
+            .expecting(1),
+        ];
+        if visibility != "public" {
+            statements.push(
+                Statement::new(
+                    "UPDATE routes
+                        SET enabled = 0,
+                            resource_version = resource_version + 1,
+                            updated_at = ?2
+                      WHERE cache_id = ?1 AND enabled = 1
+                        AND (access_policy_kind = 'public'
+                          OR (?3 = 'private'
+                            AND access_policy_kind IN ('external_provider', 'private_network')
+                            AND access_policy_json NOT LIKE '%\"restricted\":true%'))",
+                    vals![cache_id, now, visibility],
+                )
+                .unchecked(),
+            );
+        }
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if self
+                .binary_cache_by_id(cache_id)
+                .await?
+                .is_none_or(|record| record.resource_version != expected_version)
+            {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// Returns whether a registry or binary-cache surface currently has
     /// `public` visibility.
     ///

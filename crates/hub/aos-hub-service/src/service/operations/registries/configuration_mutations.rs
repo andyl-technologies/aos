@@ -3,6 +3,58 @@
 use super::*;
 
 impl RpcService {
+    /// Atomically narrows a registry's visibility and disables every broad
+    /// enabled route (including public `instance_oci_routes`) in one
+    /// transaction (`Hub.Delivery.Access.lockDown`, `KER-4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Unauthenticated`], [`RpcError::PermissionDenied`],
+    /// [`RpcError::NotFound`], [`RpcError::InvalidArgument`] for an invalid
+    /// visibility, [`RpcError::FailedPrecondition`] for a stale resource
+    /// version, or [`RpcError::Internal`] on database failure.
+    pub async fn lock_down_registry_visibility(
+        &self,
+        auth: Option<&str>,
+        registry_slug: &str,
+        visibility: &str,
+        expected_resource_version: i64,
+    ) -> Result<aos_hub_db::db::RegistryRecord, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if !matches!(visibility, "public" | "internal" | "private") {
+            return Err(RpcError::invalid(
+                "visibility must be public, internal, or private",
+            ));
+        }
+        let registry = self
+            .db
+            .registry_by_slug(registry_slug)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("registry"))?;
+        self.require_permission(
+            &claims,
+            Permission::RegistryConfigure,
+            &Scope::parse(&registry.scope_key),
+        )
+        .await?;
+        let applied = self
+            .db
+            .lock_down_registry_visibility(registry.id, expected_resource_version, visibility)
+            .await
+            .map_err(RpcError::internal)?;
+        if !applied {
+            return Err(RpcError::FailedPrecondition(
+                "registry resource version is stale".to_string(),
+            ));
+        }
+        self.db
+            .registry_by_id(registry.id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("registry"))
+    }
+
     /// Applies a managed-registry creation plan exactly once.
     ///
     /// # Errors

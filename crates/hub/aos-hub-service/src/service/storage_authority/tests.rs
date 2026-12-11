@@ -420,10 +420,25 @@ async fn authority_operator_rejects_expired_unreserved_plan_and_preserves_begun_
         .unwrap()
         .apply_idempotency_key
         .is_none());
+    // Direct DB reservation also refuses an already-expired plan (CTL-4).
+    assert!(
+        service
+            .db
+            .begin_topology_plan_apply(&request.plan_id, &request.idempotency_key)
+            .await
+            .is_err()
+    );
     // Seed the reservation retained by an attempt begun before plan expiry.
     service
         .db
-        .begin_topology_plan_apply(&request.plan_id, &request.idempotency_key)
+        .fixture_backend()
+        .execute(
+            "UPDATE topology_plans SET apply_idempotency_key = ?2 WHERE plan_id = ?1",
+            &[
+                aos_hub_db::value::Value::Text(request.plan_id.clone()),
+                aos_hub_db::value::Value::Text(request.idempotency_key.clone()),
+            ],
+        )
         .await
         .unwrap();
     let response = service

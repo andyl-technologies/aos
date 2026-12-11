@@ -283,11 +283,12 @@ async fn failed_forward_migration_rolls_back_schema_and_marker() {
         ),
     ];
 
-    assert!(db
-        .backend
-        .migration_batch(current, current + 1, &statements)
-        .await
-        .is_err());
+    assert!(
+        db.backend
+            .migration_batch(current, current + 1, &statements)
+            .await
+            .is_err()
+    );
 
     let version: i64 = db
         .backend
@@ -576,11 +577,12 @@ async fn closure_resolution_resolves_refs_and_reverse_deps() {
         vec![("curl".to_string(), "8.5.0".to_string())]
     );
     // Nothing references a hash that appears in no closure.
-    assert!(db
-        .reverse_dependencies(id, "nope")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.reverse_dependencies(id, "nope")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // primary_store_hash prefers the named platform and falls back.
     assert_eq!(
@@ -851,10 +853,11 @@ async fn device_flow_full_path_with_scope_clamping() {
     ));
 
     // Approve as the maintainer.
-    assert!(db
-        .approve_device(&user_code, Principal::user(approver), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(approver), &grants)
+            .await
+            .unwrap()
+    );
 
     // Simulate the client's advertised five-second polling interval.
     db.backend
@@ -883,11 +886,12 @@ async fn device_flow_full_path_with_scope_clamping() {
     // Refresh credentials rotate once. Reuse revokes the complete family and
     // its backing access token so existing access JWTs fail live provenance
     // checks immediately.
-    assert!(db
-        .revalidate_token(&grant.auth.token_id)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let rotated = db.rotate_refresh_token(&grant.refresh_token).await.unwrap();
     let RefreshTokenResult::Rotated(next) = rotated else {
         panic!("expected refresh rotation, got {rotated:?}");
@@ -926,24 +930,27 @@ async fn explicit_refresh_revocation_revokes_backing_token() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
         panic!("expected approved device grant");
     };
-    assert!(db
-        .revalidate_token(&grant.auth.token_id)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(db.revoke_refresh_token(&grant.refresh_token).await.unwrap());
-    assert!(db
-        .revalidate_token(&grant.auth.token_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -961,10 +968,11 @@ async fn device_flow_deny_and_unknown() {
     ));
 
     // An unknown user_code cannot be approved or denied.
-    assert!(!db
-        .approve_device("ZZZZ-9999", aos_hub_model::domain::Principal::user(1), &[])
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device("ZZZZ-9999", aos_hub_model::domain::Principal::user(1), &[])
+            .await
+            .unwrap()
+    );
     assert!(!db.deny_device("ZZZZ-9999").await.unwrap());
     // An unknown device_code is terminal rather than polling forever.
     assert!(matches!(
@@ -989,10 +997,11 @@ async fn device_flow_expiry_blocks_approval() {
         )
         .await
         .unwrap();
-    assert!(!db
-        .approve_device(&user_code, aos_hub_model::domain::Principal::user(1), &[])
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device(&user_code, aos_hub_model::domain::Principal::user(1), &[])
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1010,10 +1019,11 @@ async fn approve_device_after_deny_mints_nothing() {
         .await
         .unwrap();
     assert!(db.deny_device(&user_code).await.unwrap());
-    assert!(!db
-        .approve_device(&user_code, principal, &grants)
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device(&user_code, principal, &grants)
+            .await
+            .unwrap()
+    );
     assert!(
         db.list_tokens_for(principal).await.unwrap().is_empty(),
         "a denied grant mints no token"
@@ -1126,7 +1136,11 @@ async fn root_crawl_policy_and_overrides_round_trip() {
 #[tokio::test]
 async fn soft_delete_excludes_from_serving_then_restore() {
     let db = Database::open_in_memory().await.unwrap();
-    let org = db.create_org("acme", "Acme").await.unwrap();
+    let owner = db.create_user("owner@acme.com", None).await.unwrap();
+    let org = db
+        .create_org_with_owner("acme", "Acme", owner)
+        .await
+        .unwrap();
     db.register_owned(org, "acme/cdn").await;
     assert!(db.org_by_slug("acme").await.unwrap().is_some());
     assert_eq!(db.list_orgs().await.unwrap().len(), 1);
@@ -1139,11 +1153,12 @@ async fn soft_delete_excludes_from_serving_then_restore() {
     assert!(db.list_registries().await.unwrap().is_empty());
     assert!(!db.org_is_active(org).await.unwrap());
     // ...but still visible to the admin/restore path.
-    assert!(db
-        .org_by_slug_including_deleted("acme")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.org_by_slug_including_deleted("acme")
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     assert!(db.restore_org(org).await.unwrap());
     assert!(db.org_by_slug("acme").await.unwrap().is_some());
@@ -1168,24 +1183,28 @@ async fn mirror_creation_rejects_unsafe_targets() {
         .unwrap();
 
     // A file:// or loopback mirror upstream is rejected at creation.
-    assert!(db
-        .create_mirror_source(reg, "file:///srv/secret", "full", true, 3600)
-        .await
-        .is_err());
-    assert!(db
-        .create_mirror_source(reg, "http://127.0.0.1/", "full", true, 3600)
-        .await
-        .is_err());
-    assert!(db
-        .create_mirror_source(reg, "http://169.254.169.254/", "full", true, 3600)
-        .await
-        .is_err());
+    assert!(
+        db.create_mirror_source(reg, "file:///srv/secret", "full", true, 3600)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.create_mirror_source(reg, "http://127.0.0.1/", "full", true, 3600)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.create_mirror_source(reg, "http://169.254.169.254/", "full", true, 3600)
+            .await
+            .is_err()
+    );
 
     // A public literal mirror passes creation (no DNS needed).
-    assert!(db
-        .create_mirror_source(reg, "https://93.184.216.34/", "full", true, 3600)
-        .await
-        .is_ok());
+    assert!(
+        db.create_mirror_source(reg, "https://93.184.216.34/", "full", true, 3600)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1261,11 +1280,12 @@ async fn purge_only_after_grace_window() {
     let purgeable = db.list_purgeable_orgs(now + 200).await.unwrap();
     assert_eq!(purgeable.len(), 1);
     assert!(db.hard_purge_org(org, now + 200).await.unwrap());
-    assert!(db
-        .org_by_slug_including_deleted("acme")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.org_by_slug_including_deleted("acme")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let pin_count: i64 = db
         .backend
         .query_opt(
@@ -1308,11 +1328,12 @@ async fn purge_only_after_grace_window() {
         .unwrap();
     assert_eq!(revoke_events, 1);
     assert!(db.validate_token(&old_secret).await.unwrap().is_none());
-    assert!(db
-        .list_memberships_for("user", user)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_memberships_for("user", user)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let recreated = db.create_org("acme", "Acme Recreated").await.unwrap();
     let recreated_scope = db.org_by_id(recreated).await.unwrap().unwrap().stable_id;
     assert_ne!(original_scope, recreated_scope);
@@ -1526,10 +1547,11 @@ async fn deny_device_withdraws_uncollected_approval_and_revokes_token() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let token_id: String = db
         .backend
         .query_opt(
@@ -1556,10 +1578,11 @@ async fn deny_device_withdraws_uncollected_approval_and_revokes_token() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code2, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code2, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     assert!(matches!(
         db.poll_device(&device_code2).await.unwrap(),
         DevicePollResult::Approved(_)
@@ -1572,7 +1595,10 @@ async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_fami
     use aos_hub_model::domain::{Permission, Principal, Role, Scope};
 
     let db = Database::open_in_memory().await.unwrap();
-    let user = db.create_user("revoked-order@acme.test", None).await.unwrap();
+    let user = db
+        .create_user("revoked-order@acme.test", None)
+        .await
+        .unwrap();
     db.grant_membership("user", user, Scope::root().as_str(), Role::Admin.as_str())
         .await
         .unwrap();
@@ -1581,19 +1607,18 @@ async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_fami
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
         panic!("expected approved device grant");
     };
 
     // Consume generation 0 by rotating to generation 1, then explicitly revoke the family.
-    let RefreshTokenResult::Rotated(next) = db
-        .rotate_refresh_token(&grant.refresh_token)
-        .await
-        .unwrap()
+    let RefreshTokenResult::Rotated(next) =
+        db.rotate_refresh_token(&grant.refresh_token).await.unwrap()
     else {
         panic!("expected refresh rotation");
     };

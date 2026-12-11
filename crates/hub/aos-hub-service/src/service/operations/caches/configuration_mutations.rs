@@ -3,6 +3,47 @@
 use super::*;
 
 impl RpcService {
+    /// Atomically narrows a binary cache's visibility and disables every broad
+    /// enabled route in one transaction (`Hub.Delivery.Access.lockDown`,
+    /// `KER-4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Unauthenticated`], [`RpcError::PermissionDenied`],
+    /// [`RpcError::NotFound`], [`RpcError::InvalidArgument`] for an invalid
+    /// visibility, [`RpcError::FailedPrecondition`] for a stale resource
+    /// version, or [`RpcError::Internal`] on database failure.
+    pub async fn lock_down_cache_visibility(
+        &self,
+        auth: Option<&str>,
+        cache_ref: &str,
+        visibility: &str,
+        expected_resource_version: i64,
+    ) -> Result<aos_hub_db::db::BinaryCache, RpcError> {
+        if !matches!(visibility, "public" | "internal" | "private") {
+            return Err(RpcError::invalid(
+                "visibility must be public, internal, or private",
+            ));
+        }
+        let cache = self.binary_cache_or_not_found(cache_ref).await?;
+        self.require_cache_admin(auth, &cache).await?;
+        let applied = self
+            .db
+            .lock_down_cache_visibility(cache.id, expected_resource_version, visibility)
+            .await
+            .map_err(RpcError::internal)?;
+        if !applied {
+            return Err(RpcError::FailedPrecondition(
+                "binary cache resource version is stale".to_string(),
+            ));
+        }
+        self.db
+            .binary_cache_by_id(cache.id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("binary cache"))
+    }
+
     /// Invalidates the cached instance settings (call after a settings save).
     pub async fn invalidate_instance_settings_cache(&self) {
         if let Some(kv) = &self.kv {

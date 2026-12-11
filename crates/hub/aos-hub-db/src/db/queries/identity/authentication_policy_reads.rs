@@ -94,6 +94,52 @@ impl Database {
             .context("checking instance owner recovery authority")?
             .is_some())
     }
+
+    /// Reports whether a live user holds the `owner` role on every live
+    /// organization listed in `org_ids`.
+    ///
+    /// Used by the SSO magic-link recovery exemption
+    /// (`Hub.Iam.Signup.owner_can_always_recover`): an owner of the capturing
+    /// (enforcing) organization can recover access via magic link if the IdP
+    /// breaks, while owning an unrelated organization never bypasses another
+    /// organization's enforcement (`unrelated_owner_not_exempt`). Returns
+    /// `Ok(false)` when `org_ids` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn user_owns_all_orgs(&self, user_id: i64, org_ids: &[i64]) -> Result<bool> {
+        if org_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut unique_ids = org_ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        for org_id in unique_ids {
+            let is_owner = self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM orgs o
+                       JOIN memberships m
+                         ON m.scope_key = o.stable_id
+                        AND m.principal_kind = 'user'
+                        AND m.principal_id = ?1
+                        AND m.role = 'owner'
+                       JOIN users u ON u.id = m.principal_id
+                      WHERE o.id = ?2
+                        AND o.deleted_at IS NULL
+                        AND u.deleted_at IS NULL",
+                    &vals![user_id, org_id],
+                )
+                .await
+                .context("checking organization owner recovery authority")?
+                .is_some();
+            if !is_owner {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +173,30 @@ mod tests {
             .await
             .unwrap();
         assert!(db.user_is_instance_owner(user_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn sqlite_user_owns_all_orgs_matches_capturing_owner_invariant() {
+        let db = Database::open_in_memory().await.unwrap();
+        let owner_1 = db.find_or_create_user("owner1@example.test").await.unwrap();
+        let owner_2 = db.find_or_create_user("owner2@example.test").await.unwrap();
+        let org_1 = db
+            .create_org_with_owner("cap-org-1", "Cap Org 1", owner_1)
+            .await
+            .unwrap();
+        let org_2 = db
+            .create_org_with_owner("cap-org-2", "Cap Org 2", owner_2)
+            .await
+            .unwrap();
+
+        assert!(!db.user_owns_all_orgs(owner_1, &[]).await.unwrap());
+        assert!(db.user_owns_all_orgs(owner_1, &[org_1]).await.unwrap());
+        assert!(!db.user_owns_all_orgs(owner_2, &[org_1]).await.unwrap());
+        assert!(
+            !db.user_owns_all_orgs(owner_1, &[org_1, org_2])
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
