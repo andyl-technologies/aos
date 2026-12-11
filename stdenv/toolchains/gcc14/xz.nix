@@ -11,9 +11,11 @@
   buildPlatform,
   hostPlatform,
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://github.com/tukaani-project/xz/releases/download/v5.6.4/xz-5.6.4.tar.gz";
-    sha256 = "0m3a18rpv93z6qwxqgiad1a5xrchv9ssx2j3kqd5igxanlg9k6kc";
+    hash = "sha256-Jp4/LlEsvTMUhJmCAU3BmaeyFIz1yRztxttims314Js=";
   };
 in
   builtins.derivation {
@@ -34,7 +36,10 @@ in
         export PATH="$TMPDIR/ccwrap:$PATH"
 
         cd "$TMPDIR"
-        mkdir xz-5.6.4 && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd xz-5.6.4 && ${prev.tar}/bin/tar xf -)
+        ${unpack {
+          src = src;
+          dest = "xz-5.6.4";
+        }}
         cd xz-5.6.4
         chmod -R u+w .
 

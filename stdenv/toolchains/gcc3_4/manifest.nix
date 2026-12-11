@@ -57,7 +57,7 @@ in {
     pname = "tar";
     version = "1.14";
     url = "https://mirrors.kernel.org/gnu/tar/tar-1.14.tar.gz";
-    hash = "1mz6wp9isz9qbc255x0xd6s5g4flpqyj2wdkdsffm0qhiq92yh1r";
+    hash = "sha256-wXMMqSPBK47YfoV3rpQLD02E1fL0SWZ6c6uDJCvXh8c=";
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU tar archiving utility, version 1.14" "https://www.gnu.org/software/tar/" "GPL-2.0-or-later";
   };
@@ -66,7 +66,7 @@ in {
     pname = "gzip";
     version = "1.3.5";
     url = "https://alpha.gnu.org/gnu/gzip/gzip-1.3.5.tar.gz";
-    hash = "1pkqayhb6rs3aj858wxyga4q3nha8x9y7bn5lbqad4985y5a0hm7";
+    hash = "sha256-Yxgg5WY1Pq/EvcDZ2CIcJsfva10QolR4Pb6bysiMqgc=";
     meta = gnuMeta "GNU gzip compression utility, version 1.3.5" "https://www.gnu.org/software/gzip/" "GPL-2.0-or-later";
   };
 
@@ -74,7 +74,7 @@ in {
     pname = "bash";
     version = "3.0";
     url = "https://mirrors.kernel.org/gnu/bash/bash-3.0.tar.gz";
-    hash = "1i4brapyyivim7mrrrd9iii4a5yilb2wzh9k6zgcwxh0ycpxrbw7";
+    hash = "sha256-ctP52A+0Yi557lAZMUZot71nRxgvoJKMh0IAK3VoWG8=";
     configureFlags =
       tripletNoNls
       ++ [
@@ -93,7 +93,7 @@ in {
     pname = "coreutils";
     version = "5.2.1";
     url = "https://mirrors.kernel.org/gnu/coreutils/coreutils-5.2.1.tar.bz2";
-    hash = "1m4gaqhwhpaba4n2qwsdy4spdrqx6aszrl4r8z7av4jdlyq3qckl";
+    hash = "sha256-TrEk6ZeaOrGqrC+8fDxVZmtlMNLjFX3AYYeCkIyyrx4=";
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU core utilities (ls, cat, cp, mv, etc.), version 5.2.1" "https://www.gnu.org/software/coreutils/" "GPL-2.0-or-later";
   };
@@ -102,7 +102,7 @@ in {
     pname = "gnumake";
     version = "3.80";
     url = "https://mirrors.kernel.org/gnu/make/make-3.80.tar.bz2";
-    hash = "050qpdwd85y7f9lhkj0i19av2nybn248m26zkl2as47wp2y1daki";
+    hash = "sha256-qZs557BMMzck9Iw4/t5wlIHPtp+v5+Mq5Chbf635Lxs=";
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU Make build automation tool, version 3.80" "https://www.gnu.org/software/make/" "GPL-2.0-or-later";
   };
@@ -111,7 +111,7 @@ in {
     pname = "sed";
     version = "4.1.2";
     url = "https://mirrors.kernel.org/gnu/sed/sed-4.1.2.tar.gz";
-    hash = "11rkzxnqjz226ifblx3y003y06kaqnw45ph6jxq2d3dpyliavq2h";
+    hash = "sha256-Y46De6dl1doKMMmLV8KVPOzqloJ4gvWUYSrKzpPO7qs=";
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU stream editor, version 4.1.2" "https://www.gnu.org/software/sed/" "GPL-2.0-or-later";
   };
@@ -120,7 +120,7 @@ in {
     pname = "grep";
     version = "2.5.1";
     url = "https://mirrors.kernel.org/gnu/grep/grep-2.5.1.tar.bz2";
-    hash = "0in49mhmxsl52jyzp0qwz31xz8yvyfxsjxx17x1az01d5kvkk11l";
+    hash = "sha256-/KBTKktYAhhjtmc9xlsnXz40yv07Mn3PR9omWvNZd4o=";
     configureFlags =
       tripletNoNls
       ++ [
@@ -133,7 +133,7 @@ in {
     pname = "gawk";
     version = "3.1.3";
     url = "https://mirrors.kernel.org/gnu/gawk/gawk-3.1.3.tar.bz2";
-    hash = "1yhi1nzpwl206jxfm3jxyk377bmyj9lkhiyiwphfmcrg1fyzzrlz";
+    hash = "sha256-yAH/509blKxaQe6RdMJhVgd2RpZKkGJ8SwW2/y0qEmc=";
     configureFlags = tripletNoNls;
     postInstall = ''
       test -f "$out/bin/gawk" && test ! -f "$out/bin/awk" && ln -sf gawk "$out/bin/awk"
@@ -145,7 +145,7 @@ in {
     pname = "findutils";
     version = "4.1.20";
     url = "https://mirrors.kernel.org/gnu/findutils/findutils-4.1.20.tar.gz";
-    hash = "1msh5bxc96jmry8gn1zm36ic87fjn8r7ffagzaq70vxavr00l5w8";
+    hash = "sha256-jF3VClylQ2f6GG9ilLgex6Nl421nDZ/qxiIny1E+Y6s=";
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU find, xargs, and locate utilities, version 4.1.20" "https://www.gnu.org/software/findutils/" "GPL-2.0-or-later";
   };
@@ -154,7 +154,7 @@ in {
     pname = "diffutils";
     version = "2.8.1";
     url = "https://mirrors.kernel.org/gnu/diffutils/diffutils-2.8.1.tar.gz";
-    hash = "198ja157yardrjq27pr5whbv73mn6hld0s9dfv1lkwdisd7y0k37";
+    hash = "sha256-xQAXSLBpIk3Zi/G7nuh3Mhx96LMyyKrVrz4qc3LSP1o=";
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU file comparison utilities (diff, cmp, sdiff, diff3), version 2.8.1" "https://www.gnu.org/software/diffutils/" "GPL-2.0-or-later";
   };
@@ -163,7 +163,7 @@ in {
     pname = "patch";
     version = "2.5.4";
     url = "https://mirrors.kernel.org/gnu/patch/patch-2.5.4.tar.gz";
-    hash = "0wrlwv5qz02ln3m90yxmwrnv7mgdp2yidarrih1ah9ig5lcdjhmg";
+    hash = "sha256-3S/Fp0W/ylRQ0T1wMv3EerECUUquPvs/4zSm7/h995k=";
     meta = gnuMeta "GNU patch file patching utility, version 2.5.4" "https://www.gnu.org/software/patch/" "GPL-2.0-or-later";
   };
 }

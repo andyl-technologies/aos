@@ -24,7 +24,7 @@
   targetPlatform,
 }: let
   # Create prev from bootstrap — all keys that bootstrap provides.
-  prev = {
+  bootstrapPrev = {
     gcc = bootstrap.gcc;
     glibc = bootstrap.glibc;
     binutils = bootstrap.binutils;
@@ -40,6 +40,14 @@
     tar = bootstrap.tar;
     gzip = bootstrap.gzip;
   };
+
+  # Phase 0: bzip2 built with bootstrap tools (needed to unpack .tar.bz2 sources).
+  bzip2Phase0 = import ./bzip2.nix {
+    prev = bootstrapPrev;
+    inherit buildPlatform hostPlatform;
+  };
+
+  prev = bootstrapPrev // {bzip2 = bzip2Phase0;};
 
   lib = import ../../../lib {
     system = buildPlatform.system;
@@ -73,12 +81,14 @@
       // overrides
     );
 
+  # Phase 4 builds tar 1.14 with bootstrap tar 1.12; Phase 5 uses tar 1.14
+  # (which strips setgid directory bits in the sandbox, needed for gzip 1.3.5).
   phase4ToolNames = [
     "tar"
-    "gzip"
   ];
 
   phase5ToolNames = [
+    "gzip"
     "bash"
     "coreutils"
     "gnumake"
@@ -126,6 +136,7 @@
           findutils
           tar
           gzip
+          bzip2
           diffutils
           patch
           ;
@@ -135,7 +146,7 @@
 
     phase5Stdenv = mkTierStdenv {
       tc = {
-        inherit (this) gcc binutils glibc tar gzip;
+        inherit (this) gcc binutils glibc tar;
         inherit
           (prev)
           bash
@@ -145,11 +156,17 @@
           grep
           gawk
           findutils
+          gzip
+          bzip2
           diffutils
           patch
           ;
       };
       staticDefault = true;
+    };
+
+    bzip2 = callPackage ./bzip2.nix {
+      inherit (this) gcc binutils glibc;
     };
 
     mkPhase4Tool = import ../lib/mk-autotools-tool.nix {
@@ -197,5 +214,6 @@ in
     directory = ./.;
     gccVersion = "3.4.6";
     manifestNames = phase4ToolNames ++ phase5ToolNames;
+    extraToolNames = ["bzip2"];
     inherit buildPlatform hostPlatform targetPlatform;
   }

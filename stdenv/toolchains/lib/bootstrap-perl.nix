@@ -19,9 +19,10 @@
     '';
 
   version = "5.10.1";
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  src = fetchSrc {
     url = "https://www.cpan.org/src/5.0/perl-${version}.tar.bz2";
-    sha256 = "0wfch7jkcwmi5xmsrb7j18fn63hs7qvl958gzy6mfgxar6hj88dk";
+    hash = "sha256-k4XyyMLKix3Ep8MZA/H43I8rqGfcKp5ckwEu1rVk6CY=";
   };
   shell = "${targetTools.bash}/bin/bash";
   path = builtins.concatStringsSep ":" (map (tool: "${tool}/bin") [
@@ -36,6 +37,7 @@
     buildTools.findutils
     buildTools.tar
     buildTools.gzip
+    buildTools.bzip2
     buildTools.diffutils
     buildTools.patch
   ]);
@@ -53,8 +55,8 @@ in
         export SHELL="$CONFIG_SHELL"
 
         cd "$TMPDIR"
-        mkdir source
-        (cd ${src} && tar cf - .) | (cd source && tar xf -)
+        bzip2 -dc ${src} | tar xf -
+        mv perl-${version} source
         cd source
         chmod -R u+w .
 

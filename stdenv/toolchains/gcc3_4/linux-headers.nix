@@ -11,9 +11,11 @@
   this,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v2.6/linux-2.6.9.tar.bz2";
-    sha256 = "1hrnvjlgr4alcs1xcvc98c4vx3bmnc42idp3bav8jnvd0n4kwmq2";
+    hash = "sha256-9dumNm6H6RI00bAGnP6mVbCkyzfql/iZIm8WmY5qufE=";
   };
 
   # Linux 2.6.9 uses include/asm-<arch> directory names
@@ -34,11 +36,14 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${this.gcc}/bin:${this.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
+        export PATH="${prev.coreutils}/bin:${this.gcc}/bin:${this.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         # Copy source tree to writable location
-        cp -r ${src} "$TMPDIR/linux-2.6.9"
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/linux-2.6.9";
+        }}
         chmod -R u+w "$TMPDIR/linux-2.6.9"
 
         # Pin source helpers that configure or make can execute directly.

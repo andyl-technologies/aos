@@ -19,24 +19,13 @@
     then value
     else "";
 
-  source =
-    if (spec.fetchMode or "tarball") == "url"
-    then
-      builtins.derivation {
-        name = spec.srcName or (builtins.baseNameOf spec.url);
-        system = buildPlatform.system;
-        builder = "builtin:fetchurl";
-        inherit (spec) url;
-        outputHash = spec.hash;
-        outputHashMode = "flat";
-        outputHashAlgo = "sha256";
-        preferLocalBuild = true;
-      }
-    else
-      builtins.fetchTarball {
-        inherit (spec) url;
-        sha256 = spec.hash;
-      };
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+
+  source = fetchSrc {
+    name = spec.srcName or (builtins.baseNameOf spec.url);
+    inherit (spec) url;
+    hash = spec.hash;
+  };
 
   name = spec.name or "${spec.pname}-${spec.version}";
   makeInfo = spec.makeInfo or "true";
@@ -248,14 +237,17 @@
     inherit unpackMode freezeAutotoolsTimestamps;
   };
 
-  withPostUnpack =
-    if postUnpack != ""
-    then
-      addPhaseAfter basePhases "unpack" {
-        name = "post-unpack";
-        script = postUnpack;
-      }
-    else basePhases;
+  # Ensure unpacked release archives (such as Perl, whose tarballs carry 0444
+  # files) are writable before postUnpack patches, timestamp freezes, and
+  # runtime-scripts.sh edits.
+  effectivePostUnpack =
+    "chmod -R u+w .\n"
+    + postUnpack;
+
+  withPostUnpack = addPhaseAfter basePhases "unpack" {
+    name = "post-unpack";
+    script = effectivePostUnpack;
+  };
 
   withPostFreeze =
     if postFreeze != ""

@@ -7,14 +7,15 @@
   hostPlatform,
   targetPlatform,
 }: let
-  gccSrc = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  gccSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-4.1.2/gcc-core-4.1.2.tar.bz2";
-    sha256 = "0fzi14bjj39lx9s8ppkrlarbmga8j51p7f4qnm3w4rh13z6gnz87";
+    hash = "sha256-e+nF34AArjXQko8KJUv7XoR4ytXl5X/QeCBTDAOzcR0=";
   };
 
-  linuxSrc = builtins.fetchTarball {
+  linuxSrc = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v2.6/linux-2.6.18.tar.bz2";
-    sha256 = "0ad6d97c1z5z79gafbxsd9d9wq4f21hmvp52s91dysqk24fkbdbx";
+    hash = "sha256-yVKA/2xdKhd4j3zFgtI66Kmnuj8gLsbkI46q3858Fj0=";
   };
 
   asmDirMap = {
@@ -89,9 +90,10 @@ in
       rm -f "$out/${targetPlatform.config}/sys-include/linux" \
             "$out/${targetPlatform.config}/sys-include/asm" \
             "$out/${targetPlatform.config}/sys-include/asm-generic"
-      cp -r ${linuxSrc}/include/linux "$out/${targetPlatform.config}/sys-include/"
-      cp -r ${linuxSrc}/include/${asmDir} "$out/${targetPlatform.config}/sys-include/asm"
-      cp -r ${linuxSrc}/include/asm-generic "$out/${targetPlatform.config}/sys-include/"
+      aos_unpack_archive ${linuxSrc} "$TMPDIR/linux-2.6.18"
+      cp -r "$TMPDIR/linux-2.6.18/include/linux" "$out/${targetPlatform.config}/sys-include/"
+      cp -r "$TMPDIR/linux-2.6.18/include/${asmDir}" "$out/${targetPlatform.config}/sys-include/asm"
+      cp -r "$TMPDIR/linux-2.6.18/include/asm-generic" "$out/${targetPlatform.config}/sys-include/"
       ln -sf "$out/${targetPlatform.config}/sys-include" "$out/${targetPlatform.config}/include"
     '';
     makeFlags = [

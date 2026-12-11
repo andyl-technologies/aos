@@ -7,7 +7,7 @@
   pname = "perl";
   version = "5.10.1";
   url = "https://www.cpan.org/src/5.0/perl-5.10.1.tar.bz2";
-  hash = "0wfch7jkcwmi5xmsrb7j18fn63hs7qvl958gzy6mfgxar6hj88dk";
+  hash = "sha256-k4XyyMLKix3Ep8MZA/H43I8rqGfcKp5ckwEu1rVk6CY=";
   freezeAutotoolsTimestamps = false;
 
   configureScript = ''

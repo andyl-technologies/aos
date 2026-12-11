@@ -12,24 +12,26 @@
   hostPlatform,
   ...
 }: let
-  gccSrc = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  gccSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-4.8.5/gcc-4.8.5.tar.bz2";
-    sha256 = "0d9dzzhp8v0wbiiyy13jymq0dh23qdk8zkh1i3kfqjqb5b96rjf6";
+    hash = "sha256-Ivsefg9opjzuYx2FsgRh0epr2hYvAwljUOOMjUJ+zyM=";
   };
 
-  gmpSrc = builtins.fetchTarball {
+  gmpSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gmp/gmp-5.1.3.tar.bz2";
-    sha256 = "1ywxm99myn8qny788sb7b2vq7kvmqhmc808na2a0v08nvz5sfx97";
+    hash = "sha256-dSB5UgtGkFMRcdD0Uy5A8IYAIV/u/t5wsk+r3G8asWA=";
   };
 
-  mpfrSrc = builtins.fetchTarball {
+  mpfrSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/mpfr/mpfr-3.1.2.tar.bz2";
-    sha256 = "1rk77zyqykqh6m425ig547lc8b1wd5z3jsb1046g5mpmv7904gr3";
+    hash = "sha256-ecc/YK8BCjClwnqVWh0tAboJW3JTfasOyq1X9ae7G2s=";
   };
 
-  mpcSrc = builtins.fetchTarball {
+  mpcSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/mpc/mpc-1.0.3.tar.gz";
-    sha256 = "1scdw4gm8hfgkxpnhh33wvgcvh26zzkhza37wxilwwl8kkhn867p";
+    hash = "sha256-YX3sxuoJiJ+wjt4zCRegCxaAm424jCnDG/u0nL+I7MM=";
   };
 in
   builtins.derivation {
@@ -44,19 +46,27 @@ in
         export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${crossBinutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.texinfo}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
-        mkdir -p "$TMPDIR/gcc-4.8.5"
-        (cd ${gccSrc} && tar cf - .) | (cd "$TMPDIR/gcc-4.8.5" && tar xf -)
+        ${unpack {
+          src = gccSrc;
+          dest = "$TMPDIR/gcc-4.8.5";
+        }}
         chmod -R u+w "$TMPDIR/gcc-4.8.5"
 
         # In-tree GMP, MPFR, MPC
-        mkdir -p "$TMPDIR/gcc-4.8.5/gmp"
-        (cd ${gmpSrc} && tar cf - .) | (cd "$TMPDIR/gcc-4.8.5/gmp" && tar xf -)
+        ${unpack {
+          src = gmpSrc;
+          dest = "$TMPDIR/gcc-4.8.5/gmp";
+        }}
         chmod -R u+w "$TMPDIR/gcc-4.8.5/gmp"
-        mkdir -p "$TMPDIR/gcc-4.8.5/mpfr"
-        (cd ${mpfrSrc} && tar cf - .) | (cd "$TMPDIR/gcc-4.8.5/mpfr" && tar xf -)
+        ${unpack {
+          src = mpfrSrc;
+          dest = "$TMPDIR/gcc-4.8.5/mpfr";
+        }}
         chmod -R u+w "$TMPDIR/gcc-4.8.5/mpfr"
-        mkdir -p "$TMPDIR/gcc-4.8.5/mpc"
-        (cd ${mpcSrc} && tar cf - .) | (cd "$TMPDIR/gcc-4.8.5/mpc" && tar xf -)
+        ${unpack {
+          src = mpcSrc;
+          dest = "$TMPDIR/gcc-4.8.5/mpc";
+        }}
         chmod -R u+w "$TMPDIR/gcc-4.8.5/mpc"
 
         # Pin source helpers that configure or make can execute directly.
