@@ -15,22 +15,22 @@
   bootstrapTools,
   patchelf,
 }: let
-  # Use the same sources as the gcc16 tier (builtins.fetchTarball)
-  gcc-src = builtins.fetchTarball {
+  # Use the same source archives as the gcc16 tier (build-time fetchurl FODs).
+  gcc-src = stdenv.fetchurl {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz";
-    sha256 = "18mx8x4as86ngqxk9r91fppm8kkkdydn9jgvhih06245z7cjrplj";
+    hash = "sha256-5nOOKVl/czJwcxqpBgDzf/3ARQed/CfsfoGSzIEIXD4=";
   };
-  gmp-src = builtins.fetchTarball {
+  gmp-src = stdenv.fetchurl {
     url = "https://mirrors.kernel.org/gnu/gmp/gmp-6.3.0.tar.xz";
-    sha256 = "1kc3dy4jxand0y118yb9715g9xy1fnzqgkwxy02vd57y2fhg2pcw";
+    hash = "sha256-o8K4AgG4nmhhb0rTC8Zq7kknw85Q4zkpyoGdXENTiJg=";
   };
-  mpfr-src = builtins.fetchTarball {
+  mpfr-src = stdenv.fetchurl {
     url = "https://mirrors.kernel.org/gnu/mpfr/mpfr-4.2.1.tar.xz";
-    sha256 = "1irpgc9aqyhgkwqk7cvib1dgr5v5hf4m0vaaknssyfpkjmab9ydq";
+    hash = "sha256-J3gHNTpnJpeJlpRa8T5Sgp46vXqaW3+yeTiU4Y8fy7I=";
   };
-  mpc-src = builtins.fetchTarball {
+  mpc-src = stdenv.fetchurl {
     url = "https://mirrors.kernel.org/gnu/mpc/mpc-1.3.1.tar.gz";
-    sha256 = "1b6layaybj039fajx8dpy2zvcfy7s02y3y4lficz16vac0fsd0jk";
+    hash = "sha256-q2QkkvXPiCt0qgy3MM1BCoHtzb7IlRg86TDnBsHHWbg=";
   };
 
   # Pull derivations (not just paths) from cc-wrapper's passthru so we
@@ -72,7 +72,7 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=16.2.0";
 
-    # No fetchurl source — we use builtins.fetchTarball inline
+    # Multi-archive build unpacked directly from gcc-src/gmp-src/mpfr-src/mpc-src.
     src = null;
 
     buildDeps = [patchelf];
@@ -95,18 +95,18 @@ in
 
           cd "$TMPDIR"
 
-          # Copy GCC source (tar pipe to avoid cp -r fchmodat bug)
-          mkdir gcc-16.2.0 && (cd ${gcc-src} && tar cf - .) | (cd gcc-16.2.0 && tar xf -)
+          # Unpack GCC source archive
+          mkdir gcc-16.2.0 && tar xJf ${gcc-src} --strip-components=1 -C gcc-16.2.0
           cd gcc-16.2.0
           chmod -R u+w .
           patch -p1 < ${../../stdenv/linux-cross/gcc-16-gawk-5.4.patch}
 
           # In-tree GMP/MPFR/MPC
-          mkdir gmp && (cd ${gmp-src} && tar cf - .) | (cd gmp && tar xf -)
+          mkdir gmp && tar xJf ${gmp-src} --strip-components=1 -C gmp
           chmod -R u+w gmp
-          mkdir mpfr && (cd ${mpfr-src} && tar cf - .) | (cd mpfr && tar xf -)
+          mkdir mpfr && tar xJf ${mpfr-src} --strip-components=1 -C mpfr
           chmod -R u+w mpfr
-          mkdir mpc && (cd ${mpc-src} && tar cf - .) | (cd mpc && tar xf -)
+          mkdir mpc && tar xzf ${mpc-src} --strip-components=1 -C mpc
           chmod -R u+w mpc
 
           # Touch autotools timestamps to prevent regeneration.
