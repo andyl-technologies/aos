@@ -138,12 +138,12 @@ pub async fn read_body_capped_observed(
     while let Some(chunk) = response.chunk().await? {
         on_chunk(&chunk);
 
-        let next = (body.len() as u64)
-            .checked_add(chunk.len() as u64)
-            .ok_or(BodyReadError::Oversized {
+        let next = (body.len() as u64).checked_add(chunk.len() as u64).ok_or(
+            BodyReadError::Oversized {
                 limit: max_bytes,
                 declared: None,
-            })?;
+            },
+        )?;
         if next > max_bytes {
             return Err(BodyReadError::Oversized {
                 limit: max_bytes,
@@ -227,12 +227,12 @@ pub async fn read_body_capped_cancellable(
             break;
         };
 
-        let next = (body.len() as u64)
-            .checked_add(chunk.len() as u64)
-            .ok_or(BodyReadError::Oversized {
+        let next = (body.len() as u64).checked_add(chunk.len() as u64).ok_or(
+            BodyReadError::Oversized {
                 limit: max_bytes,
                 declared: None,
-            })?;
+            },
+        )?;
         if next > max_bytes {
             return Err(BodyReadError::Oversized {
                 limit: max_bytes,
@@ -322,27 +322,10 @@ pub async fn read_json_capped<T: DeserializeOwned>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-
     use crate::client::{HttpClientConfig, build_client};
+    use crate::test_server::{TestHttpServer, TestResponse};
 
     use super::*;
-
-    async fn serve_raw(raw_response: Vec<u8>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let mut buf = [0_u8; 1024];
-            let _ = stream.read(&mut buf).await;
-            let _ = stream.write_all(&raw_response).await;
-            let _ = stream.shutdown().await;
-        });
-        format!("http://{addr}/")
-    }
 
     fn loopback_client() -> reqwest::Client {
         build_client(&HttpClientConfig::default().with_no_proxy(true)).unwrap()
@@ -353,19 +336,17 @@ mod tests {
         let client = loopback_client();
 
         // Exact fit with Content-Length.
-        let url = serve_raw(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
-        )
-        .await;
-        let resp = client.get(&url).send().await.unwrap();
+        let server = TestHttpServer::serve_raw_once(TestResponse::ok_text("hello").into_bytes())
+            .await
+            .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         assert_eq!(read_body_capped(resp, 5).await.unwrap(), b"hello");
 
         // Declared Content-Length exceeds cap.
-        let url = serve_raw(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello!".to_vec(),
-        )
-        .await;
-        let resp = client.get(&url).send().await.unwrap();
+        let server = TestHttpServer::serve_raw_once(TestResponse::ok_text("hello!").into_bytes())
+            .await
+            .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         assert!(matches!(
             read_body_capped(resp, 5).await,
             Err(BodyReadError::Oversized {
@@ -375,12 +356,12 @@ mod tests {
         ));
 
         // Chunked transfer without Content-Length exceeds cap.
-        let url = serve_raw(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n"
-                .to_vec(),
+        let server = TestHttpServer::serve_raw_once(
+            TestResponse::chunked(200, &[b"abc", b"def"]).into_bytes(),
         )
-        .await;
-        let resp = client.get(&url).send().await.unwrap();
+        .await
+        .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         assert!(matches!(
             read_body_capped(resp, 5).await,
             Err(BodyReadError::Oversized {
@@ -393,12 +374,12 @@ mod tests {
     #[tokio::test]
     async fn read_body_capped_observed_exposes_overflow_chunk_before_refusal() {
         let client = loopback_client();
-        let url = serve_raw(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n"
-                .to_vec(),
+        let server = TestHttpServer::serve_raw_once(
+            TestResponse::chunked(200, &[b"abc", b"defg"]).into_bytes(),
         )
-        .await;
-        let resp = client.get(&url).send().await.unwrap();
+        .await
+        .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         let mut observed = 0_usize;
         let err = read_body_capped_observed(resp, 5, |chunk| observed += chunk.len())
             .await
@@ -410,11 +391,10 @@ mod tests {
     #[tokio::test]
     async fn read_body_capped_cancellable_aborts_when_cancelled() {
         let client = loopback_client();
-        let url = serve_raw(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec(),
-        )
-        .await;
-        let resp = client.get(&url).send().await.unwrap();
+        let server = TestHttpServer::serve_raw_once(TestResponse::ok_text("hello").into_bytes())
+            .await
+            .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         let token = CancellationToken::new();
         token.cancel();
         assert!(matches!(
@@ -428,42 +408,45 @@ mod tests {
         let client = loopback_client();
 
         // Valid UTF-8.
-        let url = serve_raw(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest".to_vec(),
-        )
-        .await;
-        let resp = client.get(&url).send().await.unwrap();
+        let server = TestHttpServer::serve_raw_once(TestResponse::ok_text("test").into_bytes())
+            .await
+            .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         assert_eq!(read_utf8_capped(resp, 16).await.unwrap(), "test");
 
         // Invalid UTF-8 rejected by read_utf8_capped.
-        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n".to_vec();
-        raw.extend_from_slice(&[0xff, 0xfe]);
-        let url = serve_raw(raw).await;
-        let resp = client.get(&url).send().await.unwrap();
+        let server = TestHttpServer::serve_raw_once(
+            TestResponse::status(200, "OK", vec![0xff, 0xfe]).into_bytes(),
+        )
+        .await
+        .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         assert!(matches!(
             read_utf8_capped(resp, 16).await,
             Err(BodyReadError::InvalidUtf8(_))
         ));
 
         // read_error_body_capped truncates cleanly on char boundaries even when invalid UTF-8 expands.
-        let mut raw = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec();
-        raw.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
-        let url = serve_raw(raw).await;
-        let resp = client.get(&url).send().await.unwrap();
+        let server = TestHttpServer::serve_raw_once(
+            TestResponse::status(500, "Internal Server Error", vec![0xff, 0xfe, 0xfd, 0xfc])
+                .into_bytes(),
+        )
+        .await
+        .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         let rendered = read_error_body_capped(resp, 4).await;
         assert!(rendered.len() <= 4);
         assert_eq!(rendered, "\u{fffd}");
 
         // read_json_capped decodes JSON within limit.
-        let body = b"{\"ok\":true}";
-        let mut raw = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+        let server = TestHttpServer::serve_raw_once(
+            TestResponse::json(200, &serde_json::json!({ "ok": true }))
+                .unwrap()
+                .into_bytes(),
         )
-        .into_bytes();
-        raw.extend_from_slice(body);
-        let url = serve_raw(raw).await;
-        let resp = client.get(&url).send().await.unwrap();
+        .await
+        .unwrap();
+        let resp = client.get(server.url("/")).send().await.unwrap();
         let value: serde_json::Value = read_json_capped(resp, 64).await.unwrap();
         assert_eq!(value["ok"], serde_json::json!(true));
     }

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Registry authoring, signed release transactions, staging, and static publication"
 
 [features]
-test-support = ["aos-registry-client/test-support"]
+test-support = ["aos-http/test-support", "aos-registry-client/test-support"]
 
 [dependencies]
 aos-hub-api.workspace = true
@@ -50,6 +50,7 @@ flate2 = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
+aos-http = { workspace = true, features = ["test-support"] }
 aos-registry-authoring = { path = ".", features = ["test-support"] }
 aos-registry-client = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }

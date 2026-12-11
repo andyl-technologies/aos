@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aos_http::test_server::{TestHttpServer, TestResponse};
 use aos_hub_api::direct_upload::*;
 use aos_hub_client::DirectUploadOptions;
 use aos_oci::{PushOptions, RegistryClient, RegistryReference};
@@ -15,10 +16,8 @@ use aos_registry_authoring::registry::container_stage::{
     capture_layout_objects, graph_objects, prepare_container_stage,
     upload_container_stage_with_client,
 };
-use aos_registry_format::staging::{inventory_digest, StageRevision, STAGE_SCHEMA};
+use aos_registry_format::staging::{STAGE_SCHEMA, StageRevision, inventory_digest};
 use aos_transfer::direct_upload::{DirectClientError, DirectControlKind, DirectTransferMetrics};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
 
 // Reuse the actual closed signed OCI graph fixture instead of a reduced graph
 // that bypasses the staging helper's inventory and source checks.
@@ -28,82 +27,46 @@ mod support;
 struct Server {
     origin: String,
     requests: Arc<Mutex<Vec<String>>>,
-    task: tokio::task::JoinHandle<()>,
+    _server: TestHttpServer,
 }
 
 impl Server {
     async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}/", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&requests);
-        let task = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let request = loop {
-                    let mut buffer = [0; 4096];
-                    let count = stream.read(&mut buffer).await.unwrap();
-                    assert!(count > 0);
-                    bytes.extend_from_slice(&buffer[..count]);
-                    assert!(bytes.len() <= MAX_DIRECT_CONTROL_BYTES + 8192);
-                    let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
-                        continue;
-                    };
-                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .map(|value| value.parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if bytes.len() >= end + 4 + length {
-                        break headers.lines().next().unwrap().to_string();
-                    }
-                };
-                observed.lock().unwrap().push(request.clone());
+        let server = TestHttpServer::serve_handler(move |req| {
+            let line = req.request_line();
+            observed.lock().unwrap().push(line.clone());
 
-                let (status, headers, body) = if request.starts_with("HEAD ") {
-                    (
-                        404,
-                        "Aos-Direct-Upload: 1\r\nAos-Registry-Id: registry\r\n",
-                        Vec::new(),
-                    )
-                } else if request
-                    .starts_with("POST /aos.hub.v1.DirectUploadService/GetCapabilities ")
-                {
-                    (200, "", serde_json::to_vec(&capabilities()).unwrap())
-                } else {
-                    assert!(request.starts_with("POST /v2/aos/blobs/uploads/?"));
-                    // Stop after journal admission; this fixture never grants a
-                    // provider transfer or reports a completed publication.
-                    (409, "", Vec::new())
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
-                    body.len(),
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
+            if req.method == "HEAD" {
+                TestResponse::status(404, "Fixture", Vec::new())
+                    .with_header("Content-Type", "application/json")
+                    .with_header("Aos-Direct-Upload", "1")
+                    .with_header("Aos-Registry-Id", "registry")
+            } else if req.method == "POST"
+                && req.target == "/aos.hub.v1.DirectUploadService/GetCapabilities"
+            {
+                TestResponse::json(200, &capabilities()).unwrap()
+            } else {
+                assert!(line.starts_with("POST /v2/aos/blobs/uploads/?"));
+                // Stop after journal admission; this fixture never grants a
+                // provider transfer or reports a completed publication.
+                TestResponse::status(409, "Fixture", Vec::new())
+                    .with_header("Content-Type", "application/json")
             }
-        });
+        })
+        .await
+        .unwrap();
+        let origin = server.url("/");
         Self {
             origin,
             requests,
-            task,
+            _server: server,
         }
     }
 
     fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 

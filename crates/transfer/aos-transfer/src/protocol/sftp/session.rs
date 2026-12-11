@@ -7,8 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use digest::Digest as _;
-use sha2::Sha256;
 use ssh2::Session;
 
 use crate::auth::Credential;
@@ -88,33 +86,35 @@ fn resolve_user(username: Option<&str>, auth: Option<&Credential>) -> String {
 }
 
 fn credential_fingerprint(auth: Option<&Credential>) -> String {
-    let mut hasher = Sha256::new();
+    let mut payload = Vec::new();
     match auth {
-        None => hasher.update(b"none"),
+        None => payload.extend_from_slice(b"none"),
         Some(Credential::SshKey {
             key_path,
             password,
             use_agent,
         }) => {
-            hasher.update(b"ssh_key\0");
+            payload.extend_from_slice(b"ssh_key\0");
             if let Some(path) = key_path {
-                hasher.update(path.to_string_lossy().as_bytes());
+                payload.extend_from_slice(path.to_string_lossy().as_bytes());
             }
-            hasher.update(b"\0");
+            payload.push(0);
             if let Some(pw) = password {
-                hasher.update(pw.as_bytes());
+                payload.extend_from_slice(pw.as_bytes());
             }
-            hasher.update([u8::from(*use_agent)]);
+            payload.push(u8::from(*use_agent));
         }
         Some(Credential::SshPassword { username, password }) => {
-            hasher.update(b"ssh_password\0");
-            hasher.update(username.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(password.as_bytes());
+            payload.extend_from_slice(b"ssh_password\0");
+            payload.extend_from_slice(username.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(password.as_bytes());
         }
-        Some(_) => hasher.update(b"other"),
+        Some(_) => payload.extend_from_slice(b"other"),
     }
-    hex::encode(hasher.finalize())
+    let digest = aos_core::digest::sha256_hex(&payload);
+    zeroize::Zeroize::zeroize(&mut payload);
+    digest
 }
 
 pub(super) fn session_key(

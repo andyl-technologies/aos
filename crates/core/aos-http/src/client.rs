@@ -326,7 +326,11 @@ impl HttpClientConfig {
 
     /// Pins DNS resolution for `domain` to the explicit socket addresses.
     #[must_use]
-    pub fn with_resolve_to_addrs(mut self, domain: impl Into<String>, addrs: &[SocketAddr]) -> Self {
+    pub fn with_resolve_to_addrs(
+        mut self,
+        domain: impl Into<String>,
+        addrs: &[SocketAddr],
+    ) -> Self {
         self.resolve_overrides.push((domain.into(), addrs.to_vec()));
         self
     }
@@ -535,27 +539,9 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
+    use crate::test_server::{TestHttpServer, TestResponse};
 
     use super::*;
-
-    async fn spawn_http_sequence(responses: Vec<String>) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            for response in responses {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut req_buf = [0_u8; 1024];
-                let _ = stream.read(&mut req_buf).await;
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        addr
-    }
 
     #[test]
     fn default_root_cert_store_is_populated() {
@@ -593,11 +579,12 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_policy_none_stops_on_302() {
-        let addr = spawn_http_sequence(vec![
-            "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_string(),
-        ])
-        .await;
+        let (server, _captured) =
+            TestHttpServer::serve_sequence([
+                TestResponse::status(302, "Found", Vec::new()).with_header("Location", "/next")
+            ])
+            .await
+            .unwrap();
 
         let client = build_client(
             &HttpClientConfig::default()
@@ -606,24 +593,23 @@ mod tests {
         )
         .unwrap();
 
-        let resp = client.get(format!("http://{addr}/start")).send().await.unwrap();
+        let resp = client.get(server.url("/start")).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
     }
 
     #[tokio::test]
     async fn redirect_policy_same_origin_follows_same_origin_and_stops_cross_origin() {
-        let other = spawn_http_sequence(vec![
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother".to_string(),
+        let (other, _other_captured) =
+            TestHttpServer::serve_sequence([TestResponse::ok_text("other")])
+                .await
+                .unwrap();
+        let (server, _captured) = TestHttpServer::serve_sequence([
+            TestResponse::status(302, "Found", Vec::new()).with_header("Location", "/step2"),
+            TestResponse::status(302, "Found", Vec::new())
+                .with_header("Location", other.url("/escape")),
         ])
-        .await;
-        let addr = spawn_http_sequence(vec![
-            "HTTP/1.1 302 Found\r\nLocation: /step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_string(),
-            format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://{other}/escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            ),
-        ])
-        .await;
+        .await
+        .unwrap();
 
         let client = build_client(
             &HttpClientConfig::default()
@@ -632,7 +618,7 @@ mod tests {
         )
         .unwrap();
 
-        let resp = client.get(format!("http://{addr}/start")).send().await.unwrap();
+        let resp = client.get(server.url("/start")).send().await.unwrap();
         // Followed /step2 on same origin, then stopped on redirect to `other` port.
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         assert_eq!(resp.url().path(), "/step2");
@@ -640,11 +626,11 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_policy_allowlisted_https_rejects_http_and_unlisted_hosts() {
-        let addr = spawn_http_sequence(vec![
-            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_string(),
-        ])
-        .await;
+        let (server, _captured) =
+            TestHttpServer::serve_sequence([TestResponse::status(302, "Found", Vec::new())
+                .with_header("Location", "http://127.0.0.1/next")])
+            .await
+            .unwrap();
 
         // Strict AllowlistedHttps must reject even loopback HTTP redirects.
         let strict = build_client(
@@ -654,19 +640,19 @@ mod tests {
         )
         .unwrap();
         let err = strict
-            .get(format!("http://{addr}/start"))
+            .get(server.url("/start"))
             .send()
             .await
             .expect_err("strict AllowlistedHttps must reject HTTP redirect");
         assert!(err.is_redirect());
 
         // AllowlistedHttpsOrLoopback allows loopback HTTP to listed host, but rejects unlisted hosts.
-        let addr2 = spawn_http_sequence(vec![
-            "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_string(),
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+        let (server2, _captured2) = TestHttpServer::serve_sequence([
+            TestResponse::status(302, "Found", Vec::new()).with_header("Location", "/ok"),
+            TestResponse::ok_text("ok"),
         ])
-        .await;
+        .await
+        .unwrap();
         let loopback = build_client(
             &HttpClientConfig::default()
                 .with_no_proxy(true)
@@ -676,11 +662,7 @@ mod tests {
                 )),
         )
         .unwrap();
-        let ok = loopback
-            .get(format!("http://{addr2}/start"))
-            .send()
-            .await
-            .unwrap();
+        let ok = loopback.get(server2.url("/start")).send().await.unwrap();
         assert_eq!(ok.status(), reqwest::StatusCode::OK);
     }
 }

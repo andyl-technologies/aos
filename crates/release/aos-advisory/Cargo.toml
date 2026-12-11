@@ -32,6 +32,7 @@ toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+aos-http = { workspace = true, features = ["test-support"] }
 aos-release-format = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

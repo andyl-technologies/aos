@@ -27,7 +27,6 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use sha2::{Digest as _, Sha256};
 
 use crate::types::TransferResult;
 
@@ -140,7 +139,7 @@ impl WritePrecondition {
 /// );
 /// ```
 pub fn content_version(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    aos_core::digest::sha256_hex(bytes)
 }
 
 /// Returns the name of the exclusive lock file that guards conditional

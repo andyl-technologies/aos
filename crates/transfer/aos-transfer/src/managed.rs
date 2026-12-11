@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
@@ -727,29 +727,23 @@ mod tests {
 
     #[tokio::test]
     async fn managed_http_download_resumes_a_digest_bound_partial() {
-        use std::io::{Read as _, Write as _};
+        use aos_http::test_server::{TestHttpServer, TestResponse};
 
         const HELLO_WORLD_SHA256: &str =
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 4096];
-            let read = socket.read(&mut request).unwrap();
-            let request = std::str::from_utf8(&request[..read]).unwrap();
-            assert!(request.to_ascii_lowercase().contains("range: bytes=6-\r\n"));
-            socket
-                .write_all(
-                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 6-10/11\r\nConnection: close\r\n\r\nworld",
-                )
-                .unwrap();
-        });
+        let (server, captured) = TestHttpServer::serve_sequence([TestResponse::status(
+            206,
+            "Partial Content",
+            b"world",
+        )
+        .with_header("Content-Range", "bytes 6-10/11")])
+        .await
+        .unwrap();
         let directory = tempfile::TempDir::new().unwrap();
         let destination = directory.path().join("destination");
         let partial = sibling_path(&destination, ".aos-part").unwrap();
         let checkpoint = sibling_path(&destination, ".aos-part.json").unwrap();
-        let request = DownloadRequest::new(format!("http://{address}/object"), &destination)
+        let request = DownloadRequest::new(server.url("/object"), &destination)
             .with_expected_size(11)
             .with_hash(HashAlgorithm::Sha256, HELLO_WORLD_SHA256);
         prepare_partial(&request, &partial, &checkpoint)
@@ -759,8 +753,10 @@ mod tests {
         let manager = TransferEngine::new(TransferEngineConfig::default());
 
         let result = manager.download(request).await.unwrap();
-        server.join().unwrap();
+        let requests = captured.await.unwrap();
 
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("range"), Some("bytes=6-"));
         assert_eq!(result.resumed_bytes, 6);
         assert_eq!(std::fs::read(destination).unwrap(), b"hello world");
         assert!(!checkpoint.exists());

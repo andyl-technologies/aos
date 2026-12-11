@@ -1,113 +1,17 @@
 //! Unit tests for advisory scanning, live queries, and reporting.
 
-use std::sync::Arc;
-
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use aos_http::test_server::{TestHttpServer, TestResponse};
 
 use super::*;
 
-struct MockHttpResponse {
-    status: u16,
-    body: String,
-}
-
-async fn spawn_mock_advisory_server<F>(
-    handler: F,
-) -> Result<(String, tokio::task::JoinHandle<()>)>
-where
-    F: Fn(&str, &str, &str, &str) -> MockHttpResponse + Send + Sync + 'static,
-{
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let base_url = format!("http://{addr}");
-    let handler = Arc::new(handler);
-
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let handler = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut tmp = [0_u8; 4096];
-                let mut header_end = None;
-                let mut content_length = 0usize;
-
-                loop {
-                    let Ok(n) = stream.read(&mut tmp).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none()
-                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        header_end = Some(pos + 4);
-                        let headers = String::from_utf8_lossy(&buf[..pos]);
-                        for line in headers.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.eq_ignore_ascii_case("content-length")
-                            {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end
-                        && buf.len() >= end + content_length
-                    {
-                        break;
-                    }
-                }
-
-                let Some(end) = header_end else {
-                    return;
-                };
-                let head = String::from_utf8_lossy(&buf[..end]).to_string();
-                let body = String::from_utf8_lossy(&buf[end..]).to_string();
-                let mut lines = head.lines();
-                let first = lines.next().unwrap_or("");
-                let mut parts = first.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let path = parts.next().unwrap_or("/");
-                let auth = lines
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("authorization")
-                            .then(|| v.trim().to_string())
-                    })
-                    .unwrap_or_default();
-
-                let resp = handler(method, path, &auth, &body);
-                let reason = match resp.status {
-                    200 => "OK",
-                    404 => "Not Found",
-                    _ => "Error",
-                };
-                let raw = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp.status,
-                    reason,
-                    resp.body.len(),
-                    resp.body
-                );
-                let _ = stream.write_all(raw.as_bytes()).await;
-            });
-        }
-    });
-
-    Ok((base_url, handle))
-}
-
 #[tokio::test]
 async fn live_osv_batch_detail_and_exception_matching_work_end_to_end() -> Result<()> {
-    let (osv_base, server) = spawn_mock_advisory_server(|method, path, _auth, body| {
-        if method == "POST" && path == "/v1/querybatch" {
-            let req: serde_json::Value =
-                serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
-            let queries = req
+    let server = TestHttpServer::serve_handler(|req| {
+        if req.method == "POST" && req.target == "/v1/querybatch" {
+            let parsed: serde_json::Value = req
+                .body_json()
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let queries = parsed
                 .get("queries")
                 .and_then(serde_json::Value::as_array)
                 .cloned()
@@ -130,15 +34,12 @@ async fn live_osv_batch_detail_and_exception_matching_work_end_to_end() -> Resul
                     }
                 })
                 .collect::<Vec<_>>();
-            return MockHttpResponse {
-                status: 200,
-                body: serde_json::json!({ "results": results }).to_string(),
-            };
+            return TestResponse::json(200, &serde_json::json!({ "results": results })).unwrap();
         }
-        if method == "GET" && path == "/v1/vulns/RUSTSEC-2023-0071" {
-            return MockHttpResponse {
-                status: 200,
-                body: serde_json::json!({
+        if req.method == "GET" && req.target == "/v1/vulns/RUSTSEC-2023-0071" {
+            return TestResponse::json(
+                200,
+                &serde_json::json!({
                     "id": "RUSTSEC-2023-0071",
                     "aliases": ["CVE-2023-49092", "GHSA-c38w-74pg-36hr"],
                     "summary": "Marvin Attack: potential key recovery through timing sidechannels",
@@ -147,14 +48,14 @@ async fn live_osv_batch_detail_and_exception_matching_work_end_to_end() -> Resul
                         "package": {"name": "rsa", "ecosystem": "crates.io"},
                         "ranges": [{"events": [{"introduced": "0"}]}]
                     }]
-                })
-                .to_string(),
-            };
+                }),
+            )
+            .unwrap();
         }
-        if method == "GET" && path == "/v1/vulns/OSV-2026-9999" {
-            return MockHttpResponse {
-                status: 200,
-                body: serde_json::json!({
+        if req.method == "GET" && req.target == "/v1/vulns/OSV-2026-9999" {
+            return TestResponse::json(
+                200,
+                &serde_json::json!({
                     "id": "OSV-2026-9999",
                     "aliases": ["CVE-2026-4242"],
                     "summary": "Synthetic OpenSSL parser issue",
@@ -163,16 +64,15 @@ async fn live_osv_batch_detail_and_exception_matching_work_end_to_end() -> Resul
                         "package": {"name": "openssl", "ecosystem": "OSS-Fuzz"},
                         "ranges": [{"events": [{"introduced": "4.0.0"}, {"fixed": "4.0.4"}]}]
                     }]
-                })
-                .to_string(),
-            };
+                }),
+            )
+            .unwrap();
         }
-        MockHttpResponse {
-            status: 404,
-            body: "{}".to_string(),
-        }
+        TestResponse::status(404, "Not Found", b"{}")
+            .with_header("Content-Type", "application/json")
     })
     .await?;
+    let osv_base = server.base_url();
 
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -309,31 +209,26 @@ async fn live_osv_batch_detail_and_exception_matching_work_end_to_end() -> Resul
     );
     assert!(!expired_rsa.resolved_by_exception);
 
-    server.abort();
+    drop(server);
     Ok(())
 }
 
 #[tokio::test]
 async fn live_ghsa_query_merges_findings_and_extracts_patched_version() -> Result<()> {
-    let (osv_base, osv_server) = spawn_mock_advisory_server(|method, path, _auth, _body| {
-        if method == "POST" && path == "/v1/querybatch" {
-            return MockHttpResponse {
-                status: 200,
-                body: serde_json::json!({ "results": [{}] }).to_string(),
-            };
+    let osv_server = TestHttpServer::serve_handler(|req| {
+        if req.method == "POST" && req.target == "/v1/querybatch" {
+            return TestResponse::json(200, &serde_json::json!({ "results": [{}] })).unwrap();
         }
-        MockHttpResponse {
-            status: 404,
-            body: "{}".to_string(),
-        }
+        TestResponse::status(404, "Not Found", b"{}")
+            .with_header("Content-Type", "application/json")
     })
     .await?;
 
-    let (ghsa_base, ghsa_server) = spawn_mock_advisory_server(|method, path, _auth, _body| {
-        if method == "GET" && path.starts_with("/advisories") {
-            return MockHttpResponse {
-                status: 200,
-                body: serde_json::json!([{
+    let ghsa_server = TestHttpServer::serve_handler(|req| {
+        if req.method == "GET" && req.target.starts_with("/advisories") {
+            return TestResponse::json(
+                200,
+                &serde_json::json!([{
                     "ghsa_id": "GHSA-test-1234-5678",
                     "cve_id": "CVE-2026-7777",
                     "summary": "Synthetic GHSA issue",
@@ -342,14 +237,12 @@ async fn live_ghsa_query_merges_findings_and_extracts_patched_version() -> Resul
                         "package": {"ecosystem": "rust", "name": "example"},
                         "first_patched_version": "1.0.1"
                     }]
-                }])
-                .to_string(),
-            };
+                }]),
+            )
+            .unwrap();
         }
-        MockHttpResponse {
-            status: 404,
-            body: "[]".to_string(),
-        }
+        TestResponse::status(404, "Not Found", b"[]")
+            .with_header("Content-Type", "application/json")
     })
     .await?;
 
@@ -360,6 +253,8 @@ async fn live_ghsa_query_merges_findings_and_extracts_patched_version() -> Resul
         purl: Some("pkg:cargo/example@1.0.0".to_string()),
         cpe: None,
     }];
+    let osv_base = osv_server.base_url();
+    let ghsa_base = ghsa_server.base_url();
     let config = LiveQueryConfig::new(
         Some(&osv_base),
         true,
@@ -383,7 +278,5 @@ async fn live_ghsa_query_merges_findings_and_extracts_patched_version() -> Resul
         Some("CRITICAL")
     );
 
-    osv_server.abort();
-    ghsa_server.abort();
     Ok(())
 }
