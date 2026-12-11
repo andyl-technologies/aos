@@ -1445,6 +1445,10 @@ async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed(
         vec![
             // Case 1: uninitialized (no backend_upload_id -> writer fetched, abort_multipart skipped)
             WriteBehavior::Success,
+            // Case 1b: in-flight create before expiry+skew (refuses early confirm)
+            WriteBehavior::Success,
+            // Case 1b retry: after create expiry+skew (confirms aborted cleanly)
+            WriteBehavior::Success,
             // Case 2: PossiblyCompleted -> Missing
             WriteBehavior::AbortPossiblyCompleted,
             // Case 3: PossiblyCompleted -> matching bytes
@@ -1658,6 +1662,96 @@ async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed(
     ));
     assert_eq!(
         db.cache_write_ticket("cache-mp-uninit")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // Case 1b (CACHE-38 / CACHE-39): uninitialized ticket with an in-flight
+    // `create_multipart` request enters `aborting` and waits until signed-create
+    // expiry + clock skew before confirming `aborted`.
+    seed_ticket("cache-mp-creating", "nar/creating.nar.zst", None, 0).await;
+    let now = aos_hub_model::clock::now_unix_secs();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO cache_multipart_uploads
+               (ticket_id, cache_id, placement_id, object_key, state,
+                create_token, create_dispatched_at, create_expires_at,
+                declared_size, created_at)
+             VALUES ('cache-mp-creating', ?1, ?2, 'nar/creating.nar.zst', 'creating',
+                     'tok-create', ?3, ?4, ?5, ?3)",
+            &[
+                aos_hub_db::value::Value::Int(cache_id),
+                aos_hub_db::value::Value::Int(placement.id),
+                aos_hub_db::value::Value::Int(now),
+                aos_hub_db::value::Value::Int(now + 120),
+                aos_hub_db::value::Value::Int(payload_size),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/creating.nar.zst",
+                "cache-mp-creating"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::NotWritable(_)
+    ));
+    assert_eq!(
+        db.cache_multipart_upload("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborting"
+    );
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+    // Once create_expires_at + clock skew has elapsed, abort confirms cleanly.
+    db.fixture_backend()
+        .execute(
+            "UPDATE cache_multipart_uploads
+             SET create_expires_at = ?1
+             WHERE ticket_id = 'cache-mp-creating'",
+            &[aos_hub_db::value::Value::Int(
+                now - aos_hub_db::db::CACHE_GC_CLOCK_SKEW_SECS - 1,
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/creating.nar.zst",
+                "cache-mp-creating"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::Created
+    ));
+    assert_eq!(
+        db.cache_multipart_upload("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-creating")
             .await
             .unwrap()
             .unwrap()

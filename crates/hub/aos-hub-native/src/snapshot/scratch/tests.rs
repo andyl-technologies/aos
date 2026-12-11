@@ -8,7 +8,7 @@ use aos_hub_db::snapshot::archive::root::ArchiveSignerTrust;
 use aos_hub_db::snapshot::archive::root::ArchiveSigningKey;
 use aos_hub_db::snapshot::archive::root::ArchiveWrappingKey;
 use aos_hub_db::snapshot::archive::root::ArchiveWrappingKeys;
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 
 use super::budget::TestControls;
 use super::fixture::*;
@@ -74,7 +74,7 @@ async fn valid_capture_enforces_child_before_parent_and_preserves_private_origin
     let fixture = fixture().await;
     let result = scratch(&fixture).await.unwrap();
     assert_eq!(result.records().counts(), &fixture.output.counts);
-    assert_eq!(result.checked_tables(), 292);
+    assert_eq!(result.checked_tables(), 295);
     assert_eq!(result.synthetic_lineage_rows(), 2);
     assert!(result.records().counts().private_cells >= 2);
     assert!(!format!("{result:?}").contains("private-credential"));
@@ -775,9 +775,11 @@ async fn generation7_private_delete_history_requires_exact_confirmation_and_perm
     let legacy_raw = serde_json::to_string(&legacy).unwrap();
     sqlx::query("UPDATE topology_plans SET input_versions_json=?1,confirmation_hash=?2 WHERE plan_id='binding-history'")
         .bind(&legacy_raw).bind(hex::encode(Sha256::digest(legacy_raw.as_bytes()))).execute(&pool).await.unwrap();
-    assert!(scratch(&capture_path(&path, options()).await)
-        .await
-        .is_err());
+    assert!(
+        scratch(&capture_path(&path, options()).await)
+            .await
+            .is_err()
+    );
 
     sqlx::query("UPDATE topology_plans SET input_versions_json=?1,confirmation_hash=?2 WHERE plan_id='binding-history'")
         .bind(&original).bind(&confirmation).execute(&pool).await.unwrap();
@@ -786,9 +788,11 @@ async fn generation7_private_delete_history_requires_exact_confirmation_and_perm
         .execute(&pool)
         .await
         .unwrap();
-    assert!(scratch(&capture_path(&path, options()).await)
-        .await
-        .is_err());
+    assert!(
+        scratch(&capture_path(&path, options()).await)
+            .await
+            .is_err()
+    );
     pool.close().await;
 }
 

@@ -845,10 +845,30 @@ async fn stage_test_inventory_candidate(
 }
 
 #[tokio::test]
-async fn inventory_publication_waits_for_a_write_admitted_during_scan() {
+async fn inventory_publication_carries_over_writes_admitted_during_scan() {
     let db = gc_fixture().await;
-    install_inventory_placement(&db).await;
+    install_writable_gc_placement(&db, "000108").await;
 
+    db.backend
+        .execute(
+            "INSERT INTO cache_write_tickets
+             (ticket_id, cache_id, object_key, declared_size, upload_kind,
+              placement_id, placement_resource_version,
+              placement_write_spec_version, binding_id,
+              binding_resource_version, binding_write_revision,
+              write_credential_purpose, write_credential_generation,
+              starting_inventory_generation, state, active_cache_slot,
+              expires_at, created_at, finished_at)
+             VALUES ('pre-scan-completed', 1, 'nar/pre.nar', 1, 'single',
+               1, 1, 1, 1, 1, 1, 'write', 1, 1, 'completed', NULL, 100, 5, 9)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // CACHE-19: inventory begin and publish succeed even while active write
+    // tickets are in flight; pre-scan completed tickets are covered and
+    // concurrent or post-scan tickets carry over to the next generation.
     db.begin_cache_inventory_topology(1, 2, 0, "inventory-owner", 10, 100)
         .await
         .unwrap();
@@ -856,30 +876,8 @@ async fn inventory_publication_waits_for_a_write_admitted_during_scan() {
         .await
         .unwrap();
     db.backend
-        .checked_batch(&[
-            Statement::new(
-                "INSERT INTO binding_credential_revisions
-                 (binding_id, purpose, generation, secret_version_ref,
-                  validation_state, validated_at, credential_fingerprint,
-                  created_by, created_at)
-                 VALUES (1, 'write', 1, 'write-secret', 'valid', 1,
-                   'write-fingerprint', 'test', 1)",
-                vec![],
-            )
-            .expecting(1),
-            Statement::new(
-                "INSERT INTO binding_write_revisions
-                 (binding_id, revision, write_credential_version_ref,
-                  writes_supported, conditional_writes_supported,
-                  revision_fingerprint, capability_fingerprint, created_at,
-                  write_credential_purpose, write_credential_generation)
-                 VALUES (1, 1, 'write-secret', 1, 1,
-                   'write-revision', 'write-capability', 1, 'write', 1)",
-                vec![],
-            )
-            .expecting(1),
-            Statement::new(
-                "INSERT INTO cache_write_tickets
+        .execute(
+            "INSERT INTO cache_write_tickets
              (ticket_id, cache_id, object_key, declared_size, upload_kind,
               placement_id, placement_resource_version,
               placement_write_spec_version, binding_id,
@@ -888,52 +886,77 @@ async fn inventory_publication_waits_for_a_write_admitted_during_scan() {
               starting_inventory_generation, state, active_cache_slot,
               expires_at, created_at)
              VALUES ('concurrent-upload', 1, 'nar/new.nar', 1, 'single',
-               1, 1, 1, 1, 1, 1, 'write', 1, 1, 'observing', 1, 100, 20)",
-                vec![],
-            )
-            .expecting(1),
-        ])
-        .await
-        .unwrap();
-
-    assert!(
-        db.publish_cache_inventory_topology(
-            1,
-            2,
-            "inventory-owner",
-            "empty-inventory",
-            0,
-            "inventory-with-upload",
-            21,
-        )
-        .await
-        .is_err()
-    );
-    let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
-    assert_eq!(state.inventory_generation, 1);
-
-    db.backend
-        .execute(
-            "UPDATE cache_write_tickets
-             SET state = 'failed', active_cache_slot = NULL, finished_at = 22
-             WHERE ticket_id = 'concurrent-upload'",
+               1, 1, 1, 1, 1, 1, 'write', 1, 1, 'active', 1, 100, 20)",
             &[],
         )
         .await
         .unwrap();
+
     db.publish_cache_inventory_topology(
         1,
         2,
         "inventory-owner",
         "empty-inventory",
         0,
-        "inventory-after-upload",
-        23,
+        "inventory-with-upload",
+        21,
     )
     .await
     .unwrap();
     let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
     assert_eq!(state.inventory_generation, 2);
+
+    let pre = db
+        .cache_write_ticket("pre-scan-completed")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pre.covered_inventory_generation, Some(2));
+    let concurrent = db
+        .cache_write_ticket("concurrent-upload")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(concurrent.state, "active");
+    assert_eq!(concurrent.covered_inventory_generation, None);
+
+    // The active ticket can still complete after gen 2 published, and a new
+    // scan (gen 3) can begin even while another write is active.
+    db.complete_cache_write_ticket("concurrent-upload", concurrent.resource_version, 25)
+        .await
+        .unwrap();
+    let after_complete = db
+        .cache_write_ticket("concurrent-upload")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_complete.state, "completed");
+    assert_eq!(after_complete.covered_inventory_generation, None);
+
+    let epoch_before_gen3 = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(1, 3, epoch_before_gen3, "inventory-owner-3", 30, 130)
+        .await
+        .unwrap();
+    db.stage_cache_inventory_manifest(1, 3, 1, "inventory-owner-3", "empty", 0, 31)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(
+        1,
+        3,
+        "inventory-owner-3",
+        "empty-inventory-3",
+        epoch_before_gen3,
+        "inventory-gen3",
+        32,
+    )
+    .await
+    .unwrap();
+    let covered_by_gen3 = db
+        .cache_write_ticket("concurrent-upload")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(covered_by_gen3.covered_inventory_generation, Some(3));
 }
 
 #[tokio::test]
@@ -2602,7 +2625,9 @@ async fn stale_running_deletion_job_lease_is_reclaimed_and_releases_capacity() {
     assert_eq!(early, 0);
 
     // At the lease timeout, the stale running job returns to pending,
-    // running_count returns to 0, and the dangling receipt is finalized.
+    // running_count returns to 0, lease columns clear, and the open receipt
+    // is preserved so the next claim re-dispatches the same request without
+    // burning attempt_count (CACHE-7 / CO-14).
     let reclaim_at = 20 + CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
     let reclaimed = db
         .reclaim_stale_cache_gc_deletion_jobs(reclaim_at, 10)
@@ -2617,6 +2642,10 @@ async fn stale_running_deletion_job_lease_is_reclaimed_and_releases_capacity() {
         .unwrap();
     assert_eq!(job.state, "pending");
     assert_eq!(job.error_class.as_deref(), Some("lease_expired"));
+    assert_eq!(job.lease_owner, None);
+    assert_eq!(job.lease_expires_at, None);
+    assert_eq!(job.attempt_count, 1);
+    assert_eq!(job.claim_epoch, 1);
     let running_count: i64 = db
         .backend
         .query_opt(
@@ -2634,22 +2663,32 @@ async fn stale_running_deletion_job_lease_is_reclaimed_and_releases_capacity() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(receipt.state, "finalized");
-    assert_eq!(receipt.error_class.as_deref(), Some("lease_expired"));
+    assert_eq!(receipt.state, "requested");
 
-    // Another controller can now reclaim the job cleanly.
+    // Another controller can now reclaim the job cleanly: claim_epoch advances
+    // to fence the dead owner, while attempt_count and request_id stay stable.
     let reclaimed_claim = db
-        .claim_cache_gc_deletion_job(
+        .claim_cache_gc_deletion_job_owned(
             1,
             "delete-job",
             job.resource_version,
             "stale-lease-req-2",
+            "worker-b",
+            reclaim_at + 1 + CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS,
             reclaim_at + 1,
         )
         .await
         .unwrap();
     assert_eq!(reclaimed_claim.state, "running");
-    assert_eq!(reclaimed_claim.attempt_count, 2);
+    assert_eq!(reclaimed_claim.attempt_count, 1);
+    assert_eq!(reclaimed_claim.claim_epoch, 2);
+    assert_eq!(reclaimed_claim.lease_owner.as_deref(), Some("worker-b"));
+    let active_receipt = db
+        .current_object_deletion_attempt_receipt(1, "delete-job")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_receipt.request_id, "stale-lease-req-1");
 }
 
 #[tokio::test]
@@ -3492,29 +3531,49 @@ async fn apply_cache_gc_plan_refuses_while_inventory_scan_is_building_and_exhaus
     .await
     .unwrap();
 
-    // NEW-CACHE-3: claim the prerequisite narinfo job (max_attempts = 1) and
-    // let its lease expire -> reclaim must mark it `blocked` AND cascade
-    // `blocked` with `dependency_blocked` to the dependent nar job.
+    // CACHE-7: cycle the prerequisite narinfo job across `max_claims` lease
+    // expiries -> intermediate reclaims return to `pending` without burning
+    // attempt_count, and the final claim expiry marks it `blocked`, writes a
+    // durable leak entry, and cascades `blocked` (`dependency_blocked`) to the
+    // dependent nar job.
     let jobs = db
         .list_cache_gc_deletion_jobs_topology(1, Some("op-after-scan"))
         .await
         .unwrap();
     let narinfo_job = jobs.iter().find(|j| j.phase == "narinfo").unwrap();
     let nar_job = jobs.iter().find(|j| j.phase == "nar").unwrap();
-    db.claim_cache_gc_deletion_job(
-        1,
-        &narinfo_job.job_id,
-        narinfo_job.resource_version,
-        "req-exhaust",
-        50,
-    )
-    .await
-    .unwrap();
-    let reclaimed = db
-        .reclaim_stale_cache_gc_deletion_jobs(50 + CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS, 10)
-        .await
-        .unwrap();
-    assert_eq!(reclaimed, 1);
+    let mut now = 50_i64;
+    let mut version = narinfo_job.resource_version;
+    for round in 0..narinfo_job.max_claims {
+        let claimed = db
+            .claim_cache_gc_deletion_job(
+                1,
+                &narinfo_job.job_id,
+                version,
+                &format!("req-exhaust-{round}"),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.attempt_count, 1);
+        assert_eq!(claimed.claim_epoch, round + 1);
+        now += CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
+        let reclaimed = db
+            .reclaim_stale_cache_gc_deletion_jobs(now, 10)
+            .await
+            .unwrap();
+        assert_eq!(reclaimed, 1);
+        let after_round = db
+            .object_deletion_job(1, &narinfo_job.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        version = after_round.resource_version;
+        if round + 1 < narinfo_job.max_claims {
+            assert_eq!(after_round.state, "pending");
+        }
+        now += 1;
+    }
 
     let narinfo_after = db
         .object_deletion_job(1, &narinfo_job.job_id)
@@ -3529,6 +3588,7 @@ async fn apply_cache_gc_plan_refuses_while_inventory_scan_is_building_and_exhaus
     assert_eq!(narinfo_after.state, "blocked");
     assert_eq!(nar_after.state, "blocked");
     assert_eq!(nar_after.error_class.as_deref(), Some("dependency_blocked"));
+    assert_eq!(db.list_cache_gc_leaks(1).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -4542,22 +4602,33 @@ async fn cross_plan_referrer_blocks_claim_and_dead_cascade_unblocks_inventory() 
     );
 
     // Exhaust R's narinfo job (max_attempts = 1) via lease expiry -> blocked.
-    db.claim_cache_gc_deletion_job(
-        1,
-        &ref_narinfo_job.job_id,
-        ref_narinfo_job.resource_version,
-        "req-ref-exhaust",
-        50,
-    )
-    .await
-    .unwrap();
-    let reclaim_at = 50 + CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
-    assert_eq!(
-        db.reclaim_stale_cache_gc_deletion_jobs(reclaim_at, 10)
+    let mut reclaim_at = 50_i64;
+    let mut version = ref_narinfo_job.resource_version;
+    for round in 0..ref_narinfo_job.max_claims {
+        db.claim_cache_gc_deletion_job(
+            1,
+            &ref_narinfo_job.job_id,
+            version,
+            &format!("req-ref-exhaust-{round}"),
+            reclaim_at,
+        )
+        .await
+        .unwrap();
+        reclaim_at += CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
+        assert_eq!(
+            db.reclaim_stale_cache_gc_deletion_jobs(reclaim_at, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        version = db
+            .object_deletion_job(1, &ref_narinfo_job.job_id)
             .await
-            .unwrap(),
-        1
-    );
+            .unwrap()
+            .unwrap()
+            .resource_version;
+        reclaim_at += 1;
+    }
 
     // Inventory begin is still blocked while dead jobs retain active_slot = 1.
     let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
@@ -4575,12 +4646,14 @@ async fn cross_plan_referrer_blocks_claim_and_dead_cascade_unblocks_inventory() 
     );
 
     // CACHE-8 / CACHE-24: dead-prerequisite cascade abandons R.narinfo, R.nar, D.narinfo, and D.nar,
-    // clearing active_slot so future inventory begins cleanly.
+    // clearing active_slot and writing durable leak rows so future inventory begins cleanly once
+    // the in-flight delete settlement window elapses (CACHE-2).
     let cascaded = db
         .abandon_blocked_cache_gc_dependents(reclaim_at + 2, 100)
         .await
         .unwrap();
     assert_eq!(cascaded, 4);
+    assert_eq!(db.list_cache_gc_leaks(1).await.unwrap().len(), 4);
     assert_eq!(
         db.object_deletion_job(1, &dep_narinfo_job.job_id)
             .await
@@ -4597,16 +4670,28 @@ async fn cross_plan_referrer_blocks_claim_and_dead_cascade_unblocks_inventory() 
             .state,
         "abandoned"
     );
-    db.begin_cache_inventory_topology(
-        1,
-        3,
-        epoch,
-        "inv-after-dead",
-        reclaim_at + 3,
-        reclaim_at + 200,
-    )
-    .await
-    .unwrap();
+    // CACHE-2: while the exhausted delete receipt is still inside its arrival-bound
+    // settlement wait, inventory begin refuses; once the settlement wait elapses,
+    // inventory begin succeeds.
+    assert!(
+        db.begin_cache_inventory_topology(
+            1,
+            3,
+            epoch,
+            "inv-too-early",
+            reclaim_at + 3,
+            reclaim_at + 200,
+        )
+        .await
+        .is_err()
+    );
+    let settled_at = reclaim_at + CACHE_GC_DELETE_SETTLEMENT_WAIT_SECS + 5;
+    db.settle_expired_object_deletion_receipts(Some(1), settled_at, 100)
+        .await
+        .unwrap();
+    db.begin_cache_inventory_topology(1, 3, epoch, "inv-after-dead", settled_at, settled_at + 200)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -5234,4 +5319,1087 @@ async fn set_cache_retention_subscription_rejects_invalid_and_non_canonical_sele
         .await
         .unwrap();
     assert_eq!(saved.selector_json, good);
+}
+
+#[tokio::test]
+async fn deletion_lease_heartbeat_owner_fencing_and_running_abandon() {
+    let db = deletion_fixture().await;
+
+    let claimed_a = db
+        .claim_cache_gc_deletion_job_owned(1, "delete-job", 1, "req-owner-a", "worker-a", 200, 20)
+        .await
+        .unwrap();
+    assert_eq!(claimed_a.state, "running");
+    assert_eq!(claimed_a.lease_owner.as_deref(), Some("worker-a"));
+    assert_eq!(claimed_a.lease_expires_at, Some(200));
+    assert_eq!(claimed_a.claim_epoch, 1);
+    assert_eq!(claimed_a.attempt_count, 1);
+
+    // Wrong owner or stale claim_epoch cannot heartbeat.
+    assert!(
+        db.heartbeat_cache_gc_deletion_job(
+            1,
+            "delete-job",
+            claimed_a.resource_version,
+            "worker-b",
+            1,
+            150,
+            350,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.heartbeat_cache_gc_deletion_job(
+            1,
+            "delete-job",
+            claimed_a.resource_version,
+            "worker-a",
+            2,
+            150,
+            350,
+        )
+        .await
+        .is_err()
+    );
+
+    // Legitimate owner extends the lease past the original deadline.
+    let renewed = db
+        .heartbeat_cache_gc_deletion_job(
+            1,
+            "delete-job",
+            claimed_a.resource_version,
+            "worker-a",
+            1,
+            150,
+            350,
+        )
+        .await
+        .unwrap();
+    assert_eq!(renewed.lease_expires_at, Some(350));
+    assert_eq!(
+        db.reclaim_stale_cache_gc_deletion_jobs(250, 10)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Once the renewed lease expires, reclaim preserves attempt_count and the
+    // open receipt while clearing owner/lease so worker-b can take over.
+    assert_eq!(
+        db.reclaim_stale_cache_gc_deletion_jobs(350, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    let pending = db
+        .object_deletion_job(1, "delete-job")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.lease_owner, None);
+    assert_eq!(pending.lease_expires_at, None);
+    assert_eq!(pending.attempt_count, 1);
+
+    let claimed_b = db
+        .claim_cache_gc_deletion_job_owned(
+            1,
+            "delete-job",
+            pending.resource_version,
+            "req-owner-b-unused",
+            "worker-b",
+            531,
+            351,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed_b.claim_epoch, 2);
+    assert_eq!(claimed_b.attempt_count, 1);
+    assert_eq!(claimed_b.lease_owner.as_deref(), Some("worker-b"));
+    let active_receipt = db
+        .current_object_deletion_attempt_receipt(1, "delete-job")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active_receipt.request_id, "req-owner-a");
+
+    // Stale worker-a is fenced from recording a response, succeeding, or failing.
+    assert!(
+        db.record_object_deletion_attempt_response_owned(
+            &RecordObjectDeletionAttemptResponse {
+                request_id: "req-owner-a".into(),
+                cache_id: 1,
+                job_id: "delete-job".into(),
+                outcome: "deleted".into(),
+                response_etag: Some("\"etag-1\"".into()),
+                response_hash: Some("a".repeat(64)),
+                response_size: Some(12),
+                error_class: None,
+                response_detail: None,
+                responded_at: 352,
+            },
+            "worker-a",
+            1,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.fail_cache_gc_deletion_job_owned(
+            1,
+            "delete-job",
+            claimed_b.resource_version,
+            "worker-a",
+            1,
+            "req-owner-a",
+            "backend_error",
+            "stale failure",
+            400,
+            353,
+        )
+        .await
+        .is_err()
+    );
+
+    // Operator abandon supports running jobs, releases running_count, records
+    // a durable leak, and arms the arrival-bound settlement wait on the receipt.
+    let abandoned = db
+        .abandon_cache_gc_deletion_job(1, "delete-job", claimed_b.resource_version, 360)
+        .await
+        .unwrap();
+    assert_eq!(abandoned.state, "abandoned");
+    assert_eq!(abandoned.lease_owner, None);
+    assert_eq!(abandoned.lease_expires_at, None);
+    let running_count: i64 = db
+        .backend
+        .query_opt(
+            "SELECT running_count FROM cache_gc_deletion_capacity WHERE cache_id = 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(running_count, 0);
+    let receipt = db
+        .object_deletion_attempt_receipt("req-owner-a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "finalized");
+    assert_eq!(
+        receipt.settlement_expires_at,
+        Some(360 + CACHE_GC_DELETE_SETTLEMENT_WAIT_SECS)
+    );
+    assert_eq!(receipt.settled_at, None);
+    let leaks = db.list_cache_gc_leaks(1).await.unwrap();
+    assert_eq!(leaks.len(), 1);
+    assert_eq!(leaks[0].object_key, "nar/object.nar");
+    assert_eq!(leaks[0].leaked_bytes, 12);
+}
+
+#[tokio::test]
+async fn in_flight_delete_settlement_wait_gates_inventory_and_write_admission() {
+    let db = gc_fixture().await;
+    install_writable_gc_placement(&db, "000107").await;
+    let key = "nar/old.nar";
+    db.backend
+        .checked_batch(&[
+            Statement::new(
+                "INSERT INTO surface_objects
+                 (id, cache_id, object_key, object_kind, partition_key, content_hash,
+                  size, created_at, updated_at)
+                 VALUES (700, 1, ?1, 'immutable', ?2, 'hash-old', 32, 10, 10)",
+                vals![key, sha2::Sha256::digest(key.as_bytes()).to_vec()],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO object_placements
+                 (surface_object_id, cache_id, placement_id, state,
+                  observed_hash, observed_size, etag,
+                  observed_inventory_generation, observed_at)
+                 VALUES (700, 1, 1, 'deleting', 'hash-old', 32, '\"e0\"', 1, 10)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO topology_operations
+                 (operation_id, operation_kind, authorization_scope_key,
+                  control_permission, primary_target_kind, primary_target_stable_id,
+                  state, progress_total, created_at)
+                 VALUES ('op-settle', 'cache_gc', 'instance',
+                   'cache.gc.execute', 'binary_cache',
+                   'cache:00000000000000000000000000000001', 'pending', 1, 10)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO object_deletion_jobs
+                 (job_id, cache_id, originating_operation_id,
+                  operation_target_kind, operation_target_stable_id,
+                  surface_object_id, placement_id, phase, expected_etag,
+                  expected_hash, expected_size, expected_inventory_generation,
+                  binding_id, binding_resource_version,
+                  delete_credential_generation, state, active_slot, max_attempts, created_at)
+                 VALUES ('delete-job', 1, 'op-settle', 'binary_cache',
+                   'cache:00000000000000000000000000000001', 700, 1, 'nar',
+                   '\"e0\"', 'hash-old', 32, 1, 1, 1, 1, 'pending', 1, 5, 10)",
+                vec![],
+            )
+            .expecting(1),
+        ])
+        .await
+        .unwrap();
+
+    let claimed = db
+        .claim_cache_gc_deletion_job_owned(1, "delete-job", 1, "req-settle", "worker-1", 230, 50)
+        .await
+        .unwrap();
+    db.abandon_cache_gc_deletion_job(1, "delete-job", claimed.resource_version, 100)
+        .await
+        .unwrap();
+
+    let settle_at = 100 + CACHE_GC_DELETE_SETTLEMENT_WAIT_SECS;
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+
+    // Before settlement_expires_at, inventory begin and same-key write admission
+    // both refuse while an unrelated key can still be admitted.
+    assert!(
+        db.begin_cache_inventory_topology(
+            1,
+            2,
+            epoch,
+            "scan-early",
+            settle_at - 1,
+            settle_at + 100
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.begin_cache_write_ticket(
+            "t-same-key-early",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/old.nar",
+            32,
+            "single",
+            None,
+            0,
+            0,
+            settle_at + 500,
+            settle_at - 1,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .is_err()
+    );
+    db.begin_cache_write_ticket(
+        "t-other-key",
+        1,
+        1,
+        1,
+        1,
+        1,
+        "nar/unrelated.nar",
+        32,
+        "single",
+        None,
+        0,
+        0,
+        settle_at + 500,
+        settle_at - 1,
+        None,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.settle_expired_object_deletion_receipts(Some(1), settle_at - 1, 100)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // At settlement_expires_at, receipts settle and both same-key write
+    // admission and inventory scan begin succeed.
+    assert_eq!(
+        db.settle_expired_object_deletion_receipts(Some(1), settle_at, 100)
+            .await
+            .unwrap(),
+        1
+    );
+    let receipt = db
+        .object_deletion_attempt_receipt("req-settle")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.settled_at, Some(settle_at));
+
+    let same_key = db
+        .begin_cache_write_ticket(
+            "t-same-key-after-settle",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/old.nar",
+            32,
+            "single",
+            None,
+            0,
+            0,
+            settle_at + 500,
+            settle_at,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_key.object_key, "nar/old.nar");
+
+    let epoch_now = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(
+        1,
+        2,
+        epoch_now,
+        "scan-after-settle",
+        settle_at,
+        settle_at + 100,
+    )
+    .await
+    .unwrap();
+}
+
+async fn org_writable_gc_fixture(scope_suffix: &str) -> Database {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_scope = format!("org:00000000000000000000000000{scope_suffix}");
+    let cache_scope = "cache:00000000000000000000000000000001";
+    db.backend
+        .checked_batch(&[
+            Statement::new(
+                "INSERT INTO orgs (id, stable_id, slug, name, created_at)
+                 VALUES (1, ?1, ?2, 'Quota Org', 1)",
+                vals![org_scope.as_str(), format!("quota-{scope_suffix}")],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
+                 VALUES (1, 0, 0, 1)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'organization', 1, 'instance', ?1, 1)",
+                vals![org_scope.as_str()],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'binary_cache', 1, ?2, ?1, 1)",
+                vals![cache_scope, org_scope.as_str()],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 VALUES (?1, ?1, 0), (?1, ?2, 1), (?1, 'instance', 2)",
+                vals![cache_scope, org_scope.as_str()],
+            )
+            .expecting(3),
+            Statement::new(
+                "INSERT INTO binary_caches
+                 (id, stable_id, org_id, slug, name, visibility, created_at,
+                  scope_key, owner_scope_key)
+                 VALUES (1, ?1, 1, 'test/org-cache', 'Org Cache', 'private', 1, ?1, ?2)",
+                vals![cache_scope, org_scope.as_str()],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_inventory_generations
+                 (cache_id, generation, owner_token, lease_expires_at,
+                  state, content_digest, published_at, created_at)
+                 VALUES (1, 1, 'bootstrap', 2, 'published', 'inventory-1', 1, 1)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_policies
+                 (cache_id, unreferenced_grace_secs, deletion_concurrency,
+                  retry_initial_secs, retry_max_secs, retry_max_attempts,
+                  tombstone_retention_secs)
+                 VALUES (1, 0, 2, 5, 300, 5, 86400)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_deletion_capacity (cache_id, running_count)
+                 VALUES (1, 0)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_state
+                 (cache_id, epoch, epoch_owner_token, inventory_generation, destructive_enabled)
+                 VALUES (1, 0, 'bootstrap', 1, 1)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_heads (cache_id, resource_version, updated_at)
+                 VALUES (1, 1, 1)",
+                vec![],
+            )
+            .expecting(1),
+        ])
+        .await
+        .unwrap();
+    install_inventory_placement(&db).await;
+    db.backend
+        .execute(
+            "UPDATE bindings
+             SET kind = 's3', is_instance_default = 0, instance_default_key = NULL,
+                 org_id = 1, owner_scope_key = ?1,
+                 local_root_path = NULL, object_bucket = 'quota-bucket',
+                 object_prefix = '', endpoint_scheme = 'https',
+                 endpoint_host_kind = 'dns',
+                 endpoint_host_bytes = X'73332e6578616d706c65',
+                 endpoint_port = 443, signing_region = 'us-east-1',
+                 access_mode = 'private'
+             WHERE id = 1",
+            &vals![org_scope.as_str()],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE surface_placements
+             SET kind = 'complete', desired_state = 'active',
+                 requires_conditional_writes = 1
+             WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES
+               (1, 'write', 1, 'secret://write', 'valid', 1, 'write-fp', 'test', 1),
+               (1, 'presign', 1, 'secret://presign', 'valid', 1, 'presign-fp', 'test', 1),
+               (1, 'delete', 1, 'secret://delete', 'valid', 1, 'delete-fp', 'test', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_heads
+             (binding_id, purpose, current_generation, updated_at)
+             VALUES (1, 'write', 1, 1), (1, 'presign', 1, 1), (1, 'delete', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .create_binding_write_revision(&crate::db::NewBindingWriteRevision {
+            binding_id: 1,
+            write_credential_generation: 1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "rev-fp".into(),
+            capability_fingerprint: "cap-fp".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(1, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let ws = db.binding_write_state(1).await.unwrap().unwrap();
+    db.set_current_binding_write_revision(1, rev.revision, ws.resource_version)
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_placement_write_capabilities
+             (placement_id, placement_write_spec_version, binding_id,
+              binding_write_revision, created_at)
+             VALUES (1, 1, 1, 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_write_authorities
+             (incarnation_id, cache_id, desired_placement_id, desired_write_spec_version,
+              desired_binding_write_revision, desired_generation, observed_placement_id,
+              observed_write_spec_version, observed_binding_write_revision,
+              observed_generation, reconciliation_state, created_at, updated_at)
+             VALUES (?1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 'ready', 1, 1)",
+            &vals![format!("auth-{scope_suffix}")],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_placement_observations
+             (placement_id, state, completeness, observed_at, observation_version)
+             VALUES (1, 'ready', 'complete', 1, 1)
+             ON CONFLICT(placement_id) DO UPDATE SET
+               state = 'ready',
+               completeness = 'complete',
+               observed_at = 1,
+               observation_version = observation_version + 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn per_location_quota_charge_and_leak_ledger_reconcile_across_deletion_inventory_and_write_off()
+ {
+    let db = org_writable_gc_fixture("000109").await;
+
+    // Write and complete nar/one.nar (512 bytes) -> quota charge & org_usage both 512.
+    let t1 = db
+        .begin_cache_write_ticket(
+            "t-quota-1",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/one.nar",
+            512,
+            "single",
+            Some(1),
+            0,
+            0,
+            500,
+            10,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let t1 = db
+        .activate_cache_write_ticket(
+            &t1.ticket_id,
+            t1.resource_version,
+            Some(1),
+            512,
+            1,
+            None,
+            None,
+            11,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_write_ticket(&t1.ticket_id, t1.resource_version, 12)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.cache_location_quota_charge(1, 1, "nar/one.nar")
+            .await
+            .unwrap()
+            .unwrap()
+            .charged_bytes,
+        512
+    );
+    assert_eq!(db.cache_location_quota_total(1).await.unwrap(), 512);
+    assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 512);
+
+    // Overwrite nar/one.nar with 256 bytes -> replaced per-location charge = 256.
+    let t2 = db
+        .begin_cache_write_ticket(
+            "t-quota-overwrite",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/one.nar",
+            256,
+            "single",
+            Some(1),
+            0,
+            0,
+            500,
+            13,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let t2 = db
+        .activate_cache_write_ticket(
+            &t2.ticket_id,
+            t2.resource_version,
+            Some(1),
+            0,
+            0,
+            None,
+            None,
+            14,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_write_ticket(&t2.ticket_id, t2.resource_version, 15)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.cache_location_quota_charge(1, 1, "nar/one.nar")
+            .await
+            .unwrap()
+            .unwrap()
+            .charged_bytes,
+        256
+    );
+    // Align org_usage to 256 to match overwrite replacement accounting before leak test.
+    db.backend
+        .execute(
+            "UPDATE org_usage SET used_bytes = 256 WHERE org_id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Insert a surface_object + abandoned deletion job for nar/one.nar so a leak is recorded.
+    let key = "nar/one.nar";
+    db.backend
+        .checked_batch(&[
+            Statement::new(
+                "INSERT INTO surface_objects
+                 (id, cache_id, object_key, object_kind, partition_key, content_hash,
+                  size, created_at, updated_at)
+                 VALUES (701, 1, ?1, 'immutable', ?2, 'hash-one', 256, 10, 15)",
+                vals![key, sha2::Sha256::digest(key.as_bytes()).to_vec()],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO object_placements
+                 (surface_object_id, cache_id, placement_id, state,
+                  observed_hash, observed_size, etag,
+                  observed_inventory_generation, observed_at)
+                 VALUES (701, 1, 1, 'deleting', 'hash-one', 256, '\"e1\"', 1, 15)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO topology_operations
+                 (operation_id, operation_kind, authorization_scope_key,
+                  control_permission, primary_target_kind, primary_target_stable_id,
+                  state, progress_total, created_at)
+                 VALUES ('op-leak-1', 'cache_gc', 'instance',
+                   'cache.gc.execute', 'binary_cache',
+                   'cache:00000000000000000000000000000001', 'pending', 1, 16)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO object_deletion_jobs
+                 (job_id, cache_id, originating_operation_id,
+                  operation_target_kind, operation_target_stable_id,
+                  surface_object_id, placement_id, phase, expected_etag,
+                  expected_hash, expected_size, expected_inventory_generation,
+                  binding_id, binding_resource_version,
+                  delete_credential_generation, state, active_slot, max_attempts, created_at)
+                 VALUES ('job-leak-1', 1, 'op-leak-1', 'binary_cache',
+                   'cache:00000000000000000000000000000001', 701, 1, 'nar',
+                   '\"e1\"', 'hash-one', 256, 1, 1, 1, 1, 'pending', 1, 5, 16)",
+                vec![],
+            )
+            .expecting(1),
+        ])
+        .await
+        .unwrap();
+
+    db.abandon_cache_gc_deletion_job(1, "job-leak-1", 1, 20)
+        .await
+        .unwrap();
+    // Pruning the terminal deletion job MUST NOT delete the durable leak record (CACHE-26).
+    let pruned_jobs = db
+        .prune_terminal_object_deletion_jobs(100, 100)
+        .await
+        .unwrap();
+    assert_eq!(pruned_jobs, 1);
+    let leaks = db.list_cache_gc_leaks(1).await.unwrap();
+    assert_eq!(leaks.len(), 1);
+    assert_eq!(leaks[0].object_key, "nar/one.nar");
+    assert_eq!(leaks[0].leaked_bytes, 256);
+    assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 256);
+
+    // Operator write-off refuses unless the location was positively observed empty.
+    assert!(
+        db.write_off_cache_gc_leak(1, 1, "nar/one.nar", false, 30)
+            .await
+            .is_err()
+    );
+    let refunded = db
+        .write_off_cache_gc_leak(1, 1, "nar/one.nar", true, 31)
+        .await
+        .unwrap();
+    assert_eq!(refunded.leaked_bytes, 256);
+    assert!(db.list_cache_gc_leaks(1).await.unwrap().is_empty());
+    assert!(
+        db.cache_location_quota_charge(1, 1, "nar/one.nar")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 0);
+
+    // Now verify empty inventory publication settles an open leak and refunds
+    // quota exactly once.
+    let key2 = "nar/two.nar";
+    db.backend
+        .checked_batch(&[
+            Statement::new(
+                "UPDATE org_usage SET used_bytes = 400 WHERE org_id = 1",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO surface_objects
+                 (id, cache_id, object_key, object_kind, partition_key, content_hash,
+                  size, created_at, updated_at)
+                 VALUES (702, 1, ?1, 'immutable', ?2, 'hash-two', 400, 35, 35)",
+                vals![key2, sha2::Sha256::digest(key2.as_bytes()).to_vec()],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO object_placements
+                 (surface_object_id, cache_id, placement_id, state,
+                  observed_hash, observed_size, etag,
+                  observed_inventory_generation, observed_at)
+                 VALUES (702, 1, 1, 'present', 'hash-two', 400, '\"e2\"', 1, 35)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_location_quota_charges
+                 (cache_id, placement_id, object_key, org_id, charged_bytes, updated_at)
+                 VALUES (1, 1, 'nar/two.nar', 1, 400, 35)",
+                vec![],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_leaks
+                 (cache_id, placement_id, object_key, org_id, job_id,
+                  leaked_bytes, reason, recorded_at)
+                 VALUES (1, 1, 'nar/two.nar', 1, 'job-two', 400, 'backend_error', 36)",
+                vec![],
+            )
+            .expecting(1),
+        ])
+        .await
+        .unwrap();
+
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(1, 2, epoch, "scan-settle-leak", 40, 200)
+        .await
+        .unwrap();
+    db.stage_missing_cache_inventory_observations(1, 2, 1, "scan-settle-leak", 41)
+        .await
+        .unwrap();
+    db.stage_cache_inventory_manifest(1, 2, 1, "scan-settle-leak", "empty-2", 0, 41)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(
+        1,
+        2,
+        "scan-settle-leak",
+        "agg-empty-2",
+        epoch,
+        "pub-settle-leak",
+        42,
+    )
+    .await
+    .unwrap();
+    assert!(db.list_cache_gc_leaks(1).await.unwrap().is_empty());
+    assert!(
+        db.cache_location_quota_charge(1, 1, "nar/two.nar")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 0);
+}
+
+#[tokio::test]
+async fn multipart_upload_row_fences_ticket_recovery_and_enforces_create_expiry_on_uninitialized_abort()
+ {
+    let db = org_writable_gc_fixture("000110").await;
+
+    // 1. Multipart ticket creates a 1:1 `cache_multipart_uploads` row.
+    let ticket = db
+        .begin_cache_write_ticket(
+            "t-mp-1",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/mp-1.nar",
+            1024,
+            "multipart",
+            Some(1),
+            0,
+            0,
+            150,
+            100,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let mp = db
+        .cache_multipart_upload(&ticket.ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mp.state, "creating");
+    assert_eq!(mp.create_dispatched_at, None);
+    assert_eq!(mp.declared_size, 1024);
+
+    let ticket = db
+        .activate_cache_write_ticket(
+            &ticket.ticket_id,
+            ticket.resource_version,
+            Some(1),
+            1024,
+            1,
+            None,
+            None,
+            101,
+        )
+        .await
+        .unwrap();
+    // Claim backend creation with create_expires_at = 200.
+    let ticket = db
+        .claim_cache_write_backend_creation(
+            &ticket.ticket_id,
+            ticket.resource_version,
+            "create-tok-1",
+            200,
+            102,
+        )
+        .await
+        .unwrap();
+    let mp = db
+        .cache_multipart_upload(&ticket.ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mp.create_dispatched_at, Some(102));
+    assert_eq!(mp.create_expires_at, Some(200));
+
+    // CACHE-38: ticket recovery / uncertain / abort refuse while multipart upload is unsettled.
+    assert!(
+        db.recover_expired_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, 160)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.mark_cache_write_ticket_uncertain(&ticket.ticket_id, ticket.resource_version, 160)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.abort_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, "aborted", 160)
+            .await
+            .is_err()
+    );
+
+    // CACHE-39: uninitialized upload with dispatched create enters `aborting`,
+    // refuses confirm before create_expires_at + skew (205), then confirms cleanly at 205.
+    let aborting = db
+        .begin_cache_multipart_abort(&ticket.ticket_id)
+        .await
+        .unwrap();
+    assert_eq!(aborting.state, "aborting");
+    let settle_at = 200 + CACHE_GC_CLOCK_SKEW_SECS;
+    assert!(
+        db.confirm_cache_multipart_abort(
+            &ticket.ticket_id,
+            ticket.resource_version,
+            "aborted",
+            settle_at - 1,
+        )
+        .await
+        .is_err()
+    );
+    db.confirm_cache_multipart_abort(
+        &ticket.ticket_id,
+        ticket.resource_version,
+        "aborted",
+        settle_at,
+    )
+    .await
+    .unwrap();
+    let mp_after = db
+        .cache_multipart_upload(&ticket.ticket_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mp_after.state, "aborted");
+    assert_eq!(mp_after.create_closed_at, Some(settle_at));
+    assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 0);
+
+    // 2. Uninitialized upload where create was never dispatched aborts immediately.
+    let t_never = db
+        .begin_cache_write_ticket(
+            "t-mp-never",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/mp-never.nar",
+            512,
+            "multipart",
+            Some(1),
+            0,
+            0,
+            300,
+            210,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let t_never = db
+        .activate_cache_write_ticket(
+            &t_never.ticket_id,
+            t_never.resource_version,
+            Some(1),
+            512,
+            1,
+            None,
+            None,
+            211,
+        )
+        .await
+        .unwrap();
+    db.confirm_cache_multipart_abort(&t_never.ticket_id, t_never.resource_version, "aborted", 212)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.cache_multipart_upload(&t_never.ticket_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // 3. Give-up on expired multipart upload whose abort cannot be confirmed
+    // records a durable leak and holds quota against `cache_location_quota_charges`.
+    let t_leak = db
+        .begin_cache_write_ticket(
+            "t-mp-leak",
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/mp-leak.nar",
+            768,
+            "multipart",
+            Some(1),
+            0,
+            0,
+            350,
+            220,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let t_leak = db
+        .activate_cache_write_ticket(
+            &t_leak.ticket_id,
+            t_leak.resource_version,
+            Some(1),
+            768,
+            1,
+            None,
+            None,
+            221,
+        )
+        .await
+        .unwrap();
+    let t_leak = db
+        .claim_cache_write_backend_creation(
+            &t_leak.ticket_id,
+            t_leak.resource_version,
+            "create-tok-leak",
+            360,
+            222,
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.give_up_cache_multipart_upload(
+            &t_leak.ticket_id,
+            t_leak.resource_version,
+            360 + CACHE_GC_CLOCK_SKEW_SECS - 1,
+        )
+        .await
+        .is_err()
+    );
+    let leaked_mp = db
+        .give_up_cache_multipart_upload(
+            &t_leak.ticket_id,
+            t_leak.resource_version,
+            360 + CACHE_GC_CLOCK_SKEW_SECS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(leaked_mp.state, "leaked");
+    assert_eq!(leaked_mp.leaked_bytes, 768);
+    assert_eq!(db.org_usage(1).await.unwrap().used_bytes, 768);
+    assert_eq!(
+        db.cache_location_quota_charge(1, 1, "nar/mp-leak.nar")
+            .await
+            .unwrap()
+            .unwrap()
+            .charged_bytes,
+        768
+    );
+    let leaks = db.list_cache_gc_leaks(1).await.unwrap();
+    assert_eq!(leaks.len(), 1);
+    assert_eq!(leaks[0].object_key, "nar/mp-leak.nar");
+    assert_eq!(leaks[0].reason, "multipart_abort_unconfirmed");
 }

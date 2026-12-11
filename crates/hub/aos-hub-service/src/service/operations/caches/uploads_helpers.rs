@@ -300,6 +300,23 @@ impl RpcService {
                 "publication multipart upload is not abortable".into(),
             ));
         }
+        let create_window_secs = CACHE_MULTIPART_CREATE_LEASE_SECS
+            .saturating_add(aos_hub_db::db::CACHE_GC_CLOCK_SKEW_SECS);
+        if self
+            .db
+            .registry_publication_multipart_creating_in_flight(
+                &upload.upload_id,
+                clock::now_unix_secs(),
+                create_window_secs,
+            )
+            .await
+            .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "publication multipart backend creation is still in flight; retry abort after signed-create expiry"
+                    .into(),
+            ));
+        }
 
         let backends = self
             .db
@@ -768,15 +785,27 @@ impl RpcService {
                         aos_hub_model::storage::MultipartAbortOutcome::Aborted
                         | aos_hub_model::storage::MultipartAbortOutcome::Absent,
                     ) => {
-                        let _ = self
+                        if self
                             .db
-                            .abort_cache_write_ticket(
+                            .confirm_cache_multipart_abort(
                                 &current.ticket_id,
                                 current.resource_version,
                                 "failed",
                                 attach_now,
                             )
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            let _ = self
+                                .db
+                                .abort_cache_write_ticket(
+                                    &current.ticket_id,
+                                    current.resource_version,
+                                    "failed",
+                                    attach_now,
+                                )
+                                .await;
+                        }
                     }
                     Ok(aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted)
                     | Err(_) => {
