@@ -190,7 +190,7 @@ Sharded one subdirectory per first letter of the package name (`first_letter`,
 `crates/registry/aos-registry-client/src/registry/parse.rs`). The on-disk shape
 is the **nested** `PackageToml`
 (`crates/registry/aos-registry-format/src/manifest/mod.rs`); the consumer flattens
-it into `PackageMeta` (`consumer.rs` in the same crate) in memory.
+it into `PackageMeta` (`consumer/` in the same crate) in memory.
 
 ```toml
 [package]

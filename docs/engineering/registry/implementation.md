@@ -16,9 +16,9 @@ and [`nix-cache.md`](nix-cache.md).
 
 | Crate | Role |
 |---|---|
-| `crates/registry/aos-registry-format` | Wasm-clean, I/O-free wire contracts (`manifest.rs`, `stack.rs`, `consumer.rs`, `keymap.rs`, TUF, tag verification). |
-| `crates/registry/aos-registry-client` | Consumer sync (`registry/git/`), pure-Rust dumb-HTTP reader (`registry/dumb_http.rs`), libgit2 repo access (`registry/repo.rs`), object store (`registry/objectstore.rs`), pack/delta fetch (`registry/fetch.rs`), key store and SSHSIG verification (`security.rs`, `registry/keys.rs`), and dry-run barrier (`dry_run.rs`). |
-| `crates/registry/aos-registry-authoring` | Producer (`apr`): command parser (`commands.rs`), handlers (`registry_ops/`), pack/thinpack builders (`registry/pack.rs`, `registry/thinpack.rs`), static Nix cache generator (`registry/nixcache/`), and ordered static uploader (`registry/static_upload.rs`). |
+| `crates/registry/aos-registry-format` | Wasm-clean, I/O-free wire contracts (`manifest/`, `stack.rs`, `consumer/`, `keymap.rs`, TUF, tag verification). |
+| `crates/registry/aos-registry-client` | Consumer sync (`registry/git/`), pure-Rust dumb-HTTP reader (`registry/dumb_http.rs`), libgit2 repo access (`registry/repo/`), object store (`registry/objectstore.rs`), pack/delta fetch (`registry/fetch.rs`), key store and SSHSIG verification (`security.rs`, `registry/keys.rs`), and dry-run barrier (`dry_run.rs`). |
+| `crates/registry/aos-registry-authoring` | Producer (`apr`): command parser (`commands.rs`), handlers (`registry_ops/`), pack/thinpack builders (`registry/pack.rs`, `registry/thinpack.rs`), static Nix cache generator (`registry/nixcache/`), and ordered static uploader (`registry/static_upload/`). |
 | `crates/packages/aos-package-manager` | Host package installation, narinfo-driven NAR download (`download/`), `store/` verification (`verify.rs`), and `apm` subcommands (`lib.rs`). |
 | `crates/artifacts/aos-nar` | Shared `NarInfo` parser/formatter (`info.rs`) and static cache rendering / `NarInfoSigner` (`cache.rs`). |
 | `crates/packages/aos-nix-cache` | Static object upload/download backends (`fs`, `http`, `s3`, `sftp`). |
@@ -48,7 +48,7 @@ All handlers live under `crates/registry/aos-registry-authoring/src/registry_ops
 | `apr create` | `lifecycle.rs` |
 | `apr keys ...`, `apr trust ...` | `trust.rs` |
 | `apr publish` | `publish.rs` |
-| `apr commit`, `apr push` | `workflow.rs` |
+| `apr commit`, `apr push` | `workflow/` |
 | `apr store ...` | `store_commands.rs` |
 | `apr tag`, `apr sign` | `tags.rs` |
 | `apr channel ...` | `channels.rs` |

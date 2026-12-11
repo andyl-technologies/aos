@@ -156,7 +156,7 @@ decompress, and complete them with local libgit2 pack indexing
 Mutable pointer/index paths are small and separated from immutable bulk
 payloads. `cache_control` in `crates/registry/aos-registry-format/src/keymap.rs`
 assigns every path one of two `Cache-Control` values, applied by
-`crates/registry/aos-registry-authoring/src/registry/static_upload.rs`:
+`crates/registry/aos-registry-authoring/src/registry/static_upload/`:
 
 | Class | `Cache-Control` |
 |---|---|

@@ -89,9 +89,6 @@
   etc' = lib.filter (e: e.enable) (lib.attrValues config.environment.etc);
   etcHardlinks =
     lib.filter (e: e.mode != "symlink" && e.mode != "direct-symlink") etc';
-
-  makeBinPath = pkgsList: builtins.concatStringsSep ":" (builtins.map (p: "${builtins.toString p}/bin") pkgsList);
-  makeSbinPath = pkgsList: builtins.concatStringsSep ":" (builtins.map (p: "${builtins.toString p}/sbin") pkgsList);
 in {
   imports = [./_filesystem-tree-options.nix];
 
@@ -561,9 +558,9 @@ in {
       system.build.bootArtifactContract = bootArtifactContract;
       system.build.systemPath =
         "/run/wrappers/bin:"
-        + makeBinPath config.environment.systemPackages
+        + lib.makeBinPath config.environment.systemPackages
         + ":"
-        + makeSbinPath config.environment.systemPackages;
+        + lib.makeSearchPath "sbin" config.environment.systemPackages;
 
       environment.etc."profile".text = import ../../pkgs/system/_aos-host-policy/profile-text.nix {
         inherit lib;

@@ -69,7 +69,7 @@ Neither `apr` nor `apm` invokes `git` or `ssh-keygen`:
 - **Verification:** `verify_commit_signature` and `verify_tag_signature` in
   [`crates/registry/aos-registry-client/src/security.rs`](../../../crates/registry/aos-registry-client/src/security.rs)
   extract the signed payload via
-  [`crates/registry/aos-registry-client/src/registry/repo.rs`](../../../crates/registry/aos-registry-client/src/registry/repo.rs)
+  [`crates/registry/aos-registry-client/src/registry/repo/`](../../../crates/registry/aos-registry-client/src/registry/repo/)
   and verify the `git` SSHSIG namespace against `trusted_keys: &[String]`
   (`verify_sshsig_any`), passing if **any** active trusted key matches. An
   empty key set is always an error; revoked keys fail closed.

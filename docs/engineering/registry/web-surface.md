@@ -13,7 +13,7 @@ static surface.
 
 | Component | Location | Role |
 |---|---|---|
-| Generator | `crates/registry/aos-registry-authoring/src/registry/webgen.rs` | Turns the committed `registry.toml` and package TOMLs into HTML pages and JSON snapshots. |
+| Generator | `crates/registry/aos-registry-authoring/src/registry/webgen/` | Turns the committed `registry.toml` and package TOMLs into HTML pages and JSON snapshots. |
 | CLI | `apr web generate` (`crates/registry/aos-registry-authoring/src/commands.rs`) | Writes the surface to an output directory, optionally staging a built SPA dist. |
 | SPA (single-page application) | `crates/registry/aos-registry-web` | Leptos client-side-rendered app compiled to `wasm32-unknown-unknown` with `trunk`. |
 | Shared reader | `crates/registry/aos-registry-format` | The wasm-clean git object, tag, ref, and SSHSIG (OpenSSH signature) reader used by the SPA, the Hub indexer, and `apm`. |
