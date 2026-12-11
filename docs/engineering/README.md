@@ -294,6 +294,9 @@ Foundations:
   checkpoint graph.
 - [Scheduling](crucible/scheduling.md) covers the single authoritative
   scheduler.
+- [Formal model](crucible/formal-model.md) covers the Lean 4 specification in
+  `formal/crucible/`, its axiom audit, nine-program boundaries, conformance
+  vectors, and `crucible.formal-oracle.v1` oracle protocol.
 
 QEMU integration and transport:
 

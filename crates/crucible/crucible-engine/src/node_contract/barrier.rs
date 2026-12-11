@@ -2,8 +2,12 @@
 //! and quantized [`SimulationNode`] instances with fail-closed rollback.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use crucible_node_format::{Id, NodeId as ContractNodeId, Position, U64};
+
+use crate::formal_trace::{FormalEventSink, FormalTraceEvent, TraceChannel};
 
 use super::node::{NodeCheckpoint, NodeContractError, NodeStepOutcome, SimulationNode};
 
@@ -74,6 +78,7 @@ pub struct WorldActivationBarrier {
     barrier_epoch: U64,
     state: BarrierState,
     nodes: BTreeMap<ContractNodeId, Box<dyn SimulationNode>>,
+    formal_sink: Option<Arc<dyn FormalEventSink>>,
 }
 
 impl WorldActivationBarrier {
@@ -85,7 +90,21 @@ impl WorldActivationBarrier {
             barrier_epoch,
             state: BarrierState::Pending,
             nodes: BTreeMap::new(),
+            formal_sink: None,
         }
+    }
+
+    /// Attaches an observational [`FormalEventSink`] to this barrier.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.formal_sink = Some(sink);
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`] attached to
+    /// this barrier.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink = sink;
     }
 
     /// Returns the world identifier bound to this barrier.
@@ -124,7 +143,14 @@ impl WorldActivationBarrier {
         if self.nodes.contains_key(&node_id) {
             return Err(NodeContractError::DuplicateNode { node_id });
         }
-        self.nodes.insert(node_id, node);
+        let is_exact = node.capabilities().is_exact();
+        self.nodes.insert(node_id.clone(), node);
+        self.emit_barrier(|| FormalTraceEvent::BarrierNodeRegistered {
+            world_id: self.world_id.as_str().to_owned(),
+            barrier_epoch: self.barrier_epoch.get(),
+            node_id: node_id.as_str().to_owned(),
+            is_exact,
+        });
         Ok(())
     }
 
@@ -190,6 +216,16 @@ impl WorldActivationBarrier {
         }
 
         let ordered_ids: Vec<ContractNodeId> = self.nodes.keys().cloned().collect();
+        self.emit_barrier(|| FormalTraceEvent::BarrierActivationStarted {
+            world_id: self.world_id.as_str().to_owned(),
+            barrier_epoch: self.barrier_epoch.get(),
+            time_ps: initial_position.time_ps.get(),
+            node_order: ordered_ids
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+        });
+
         let mut activated_order: Vec<ContractNodeId> = Vec::with_capacity(ordered_ids.len());
         let mut active_positions = BTreeMap::new();
 
@@ -214,10 +250,18 @@ impl WorldActivationBarrier {
 
             match outcome {
                 Ok(pos) => {
+                    self.emit_barrier(|| FormalTraceEvent::BarrierNodeActivated {
+                        node_id: node_id.as_str().to_owned(),
+                        time_ps: pos.time_ps.get(),
+                    });
                     activated_order.push(node_id.clone());
                     active_positions.insert(node_id, pos);
                 }
                 Err(cause) => {
+                    self.emit_barrier(|| FormalTraceEvent::BarrierNodeActivationFailed {
+                        node_id: node_id.as_str().to_owned(),
+                        reason: cause.to_string(),
+                    });
                     let mut rolled_back_nodes = Vec::with_capacity(activated_order.len());
                     let mut rollback_errors = Vec::new();
                     for prev_id in activated_order.into_iter().rev() {
@@ -229,6 +273,13 @@ impl WorldActivationBarrier {
                         }
                     }
                     self.state = BarrierState::RolledBack;
+                    self.emit_barrier(|| FormalTraceEvent::BarrierRollbackCompleted {
+                        rolled_back_nodes: rolled_back_nodes
+                            .iter()
+                            .map(|id| id.as_str().to_owned())
+                            .collect(),
+                        error_count: rollback_errors.len(),
+                    });
                     return Err(Box::new(WorldActivationFailure {
                         failed_node: node_id,
                         cause,
@@ -240,6 +291,11 @@ impl WorldActivationBarrier {
         }
 
         self.state = BarrierState::Active;
+        self.emit_barrier(|| FormalTraceEvent::BarrierActivated {
+            world_id: self.world_id.as_str().to_owned(),
+            barrier_epoch: self.barrier_epoch.get(),
+            node_count: active_positions.len(),
+        });
         Ok(WorldActivationReceipt {
             world_id: self.world_id.clone(),
             barrier_epoch: self.barrier_epoch,
@@ -261,15 +317,23 @@ impl WorldActivationBarrier {
         target_ceiling: Position,
     ) -> Result<NodeStepOutcome, NodeContractError> {
         self.require_active()?;
-        let node = self.node_mut(node_id)?;
-        node.capabilities()
-            .timing()
-            .verify_ceiling(target_ceiling.time_ps)
-            .map_err(|err| NodeContractError::TimingViolation {
-                node_id: node_id.clone(),
-                reason: err.to_string(),
-            })?;
-        node.step_to(target_ceiling)
+        let outcome = {
+            let node = self.node_mut(node_id)?;
+            node.capabilities()
+                .timing()
+                .verify_ceiling(target_ceiling.time_ps)
+                .map_err(|err| NodeContractError::TimingViolation {
+                    node_id: node_id.clone(),
+                    reason: err.to_string(),
+                })?;
+            node.step_to(target_ceiling)?
+        };
+        self.emit_barrier(|| FormalTraceEvent::BarrierNodeStepped {
+            node_id: node_id.as_str().to_owned(),
+            ceiling_ps: target_ceiling.time_ps.get(),
+            reached_ps: outcome.reached.time_ps.get(),
+        });
+        Ok(outcome)
     }
 
     /// Pauses one node in an active world.
@@ -279,7 +343,11 @@ impl WorldActivationBarrier {
     /// Fails closed if the barrier is not active or pausing fails.
     pub fn pause_node(&mut self, node_id: &ContractNodeId) -> Result<Position, NodeContractError> {
         self.require_active()?;
-        self.node_mut(node_id)?.pause()
+        let position = self.node_mut(node_id)?.pause()?;
+        self.emit_barrier(|| FormalTraceEvent::BarrierNodePaused {
+            node_id: node_id.as_str().to_owned(),
+        });
+        Ok(position)
     }
 
     /// Captures a checkpoint for one node in an active world.
@@ -293,7 +361,11 @@ impl WorldActivationBarrier {
         checkpoint_id: &Id,
     ) -> Result<NodeCheckpoint, NodeContractError> {
         self.require_active()?;
-        self.node_mut(node_id)?.capture_checkpoint(checkpoint_id)
+        let checkpoint = self.node_mut(node_id)?.capture_checkpoint(checkpoint_id)?;
+        self.emit_barrier(|| FormalTraceEvent::BarrierNodeCheckpointCaptured {
+            node_id: node_id.as_str().to_owned(),
+        });
+        Ok(checkpoint)
     }
 
     /// Restores a checkpoint on one node in an active world.
@@ -306,8 +378,13 @@ impl WorldActivationBarrier {
         checkpoint: &NodeCheckpoint,
     ) -> Result<Position, NodeContractError> {
         self.require_active()?;
-        self.node_mut(&checkpoint.node_id)?
-            .restore_checkpoint(checkpoint)
+        let position = self
+            .node_mut(&checkpoint.node_id)?
+            .restore_checkpoint(checkpoint)?;
+        self.emit_barrier(|| FormalTraceEvent::BarrierNodeCheckpointRestored {
+            node_id: checkpoint.node_id.as_str().to_owned(),
+        });
+        Ok(position)
     }
 
     /// Shuts down every node in reverse deterministic `NodeId` order.
@@ -318,20 +395,41 @@ impl WorldActivationBarrier {
     /// shut down every remaining node.
     pub fn shutdown_all(&mut self) -> Result<(), NodeContractError> {
         let ordered_ids: Vec<ContractNodeId> = self.nodes.keys().cloned().rev().collect();
+        let mut shutdown_order = Vec::with_capacity(ordered_ids.len());
         let mut first_error = None;
         for node_id in ordered_ids {
-            if let Some(node) = self.nodes.get_mut(&node_id)
-                && let Err(err) = node.shutdown()
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            if let Some(node) = self.nodes.get_mut(&node_id) {
+                if let Err(err) = node.shutdown()
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
+                }
+                shutdown_order.push(node_id);
             }
         }
         self.state = BarrierState::ShutDown;
+        self.emit_barrier(|| FormalTraceEvent::BarrierShutDown {
+            shutdown_order: shutdown_order
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect(),
+            had_error: first_error.is_some(),
+        });
         match first_error {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    fn emit_barrier(&self, make: impl FnOnce() -> FormalTraceEvent) {
+        let Some(sink) = &self.formal_sink else {
+            return;
+        };
+        if !sink.channel_mask().contains(TraceChannel::BARRIER) {
+            return;
+        }
+        let event = make();
+        let _ = catch_unwind(AssertUnwindSafe(|| sink.record(event)));
     }
 
     fn require_active(&self) -> Result<(), NodeContractError> {

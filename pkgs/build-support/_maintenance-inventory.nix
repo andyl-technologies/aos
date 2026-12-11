@@ -45,6 +45,7 @@
     "crucible-controller"
     "crucible-fixtures"
     "crucible-guest"
+    "crucible-model"
     "crucible-qemu-plugin"
     "crucible-qemu-trace-plugin"
     "desired-config-test"
