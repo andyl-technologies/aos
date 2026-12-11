@@ -17,6 +17,10 @@ use aos_hub_service::surface_write::SurfaceDeletePrecondition;
 /// Cloudflare's maximum number of parts in one R2 multipart completion.
 pub const MAX_R2_MULTIPART_PARTS: usize = 10_000;
 
+/// R2 custom metadata key stamping the guard's monotonic attempt number on
+/// guarded writes (`EFF-3`).
+pub const GUARD_ATTEMPT_METADATA_KEY: &str = "x-aos-guard-attempt";
+
 /// One raw R2 listing response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct R2ListPage {
@@ -48,6 +52,9 @@ pub struct R2HeadObject {
     pub etag: String,
     /// Opaque identity of this particular upload at the key.
     pub version: String,
+    /// Monotonic guard attempt stamp from `x-aos-guard-attempt` custom metadata,
+    /// when written under `HybridObjectGuard`.
+    pub guard_attempt: Option<u64>,
 }
 
 /// Narrow raw operations implemented by the real `worker::Bucket` adapter.
@@ -55,6 +62,15 @@ pub struct R2HeadObject {
 pub trait R2BucketAdapter {
     /// Atomically writes one object.
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<()>;
+    /// Atomically writes one object with custom provider metadata.
+    async fn put_with_metadata(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        _custom_metadata: &[(&str, &str)],
+    ) -> Result<()> {
+        self.put(key, bytes).await
+    }
     /// Idempotently deletes one object.
     async fn delete(&self, key: &str) -> Result<()>;
     /// Lists one backend page.
@@ -65,6 +81,14 @@ pub trait R2BucketAdapter {
     async fn read(&self, key: &str) -> Result<Option<Vec<u8>>>;
     /// Creates an upload and returns its opaque id.
     async fn create_multipart(&self, key: &str) -> Result<String>;
+    /// Creates a multipart upload whose completed object carries custom metadata.
+    async fn create_multipart_with_metadata(
+        &self,
+        key: &str,
+        _custom_metadata: &[(&str, &str)],
+    ) -> Result<String> {
+        self.create_multipart(key).await
+    }
     /// Uploads one part against a resumable `(key, upload_id)` identity.
     async fn upload_part(
         &self,
@@ -105,6 +129,20 @@ where
     /// Returns an error if the underlying R2 bucket write fails.
     pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
         self.adapter.put(key, bytes).await
+    }
+
+    /// Atomically writes one object stamped with the guard's monotonic
+    /// `x-aos-guard-attempt` custom metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `attempt == 0` or the underlying R2 bucket write fails.
+    pub async fn put_with_attempt(&self, key: &str, bytes: &[u8], attempt: u64) -> Result<()> {
+        anyhow::ensure!(attempt > 0, "guard attempt stamp must be positive");
+        let stamp = attempt.to_string();
+        self.adapter
+            .put_with_metadata(key, bytes, &[(GUARD_ATTEMPT_METADATA_KEY, stamp.as_str())])
+            .await
     }
 
     /// Idempotently deletes one object.
@@ -268,6 +306,21 @@ where
         self.adapter.create_multipart(key).await
     }
 
+    /// Creates one multipart upload stamped with the guard's monotonic
+    /// `x-aos-guard-attempt` custom metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `attempt == 0` or the underlying R2 multipart
+    /// creation fails.
+    pub async fn create_multipart_with_attempt(&self, key: &str, attempt: u64) -> Result<String> {
+        anyhow::ensure!(attempt > 0, "guard attempt stamp must be positive");
+        let stamp = attempt.to_string();
+        self.adapter
+            .create_multipart_with_metadata(key, &[(GUARD_ATTEMPT_METADATA_KEY, stamp.as_str())])
+            .await
+    }
+
     /// Resumes an upload by exact key/id and writes one valid part.
     ///
     /// # Errors
@@ -388,12 +441,24 @@ mod tests {
                 cursor: Some("next".into()),
             })
         }
+        async fn put_with_metadata(
+            &self,
+            key: &str,
+            _bytes: &[u8],
+            custom_metadata: &[(&str, &str)],
+        ) -> Result<()> {
+            self.calls
+                .borrow_mut()
+                .push(format!("put:{key}:{custom_metadata:?}"));
+            Ok(())
+        }
         async fn head(&self, key: &str) -> Result<Option<R2HeadObject>> {
             self.calls.borrow_mut().push(format!("head:{key}"));
             Ok(self.size.map(|size| R2HeadObject {
                 size,
                 etag: "fixture-etag".into(),
                 version: "fixture-upload-version".into(),
+                guard_attempt: None,
             }))
         }
         async fn read(&self, key: &str) -> Result<Option<Vec<u8>>> {

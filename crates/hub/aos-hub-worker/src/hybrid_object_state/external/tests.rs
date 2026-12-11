@@ -519,6 +519,8 @@ async fn conditional_delete_is_disabled_but_terminal_replay_needs_no_new_dispatc
         ExternalReceipt {
             mutation: deletion.clone(),
             outcome: ExternalOutcome::NotFound,
+            attempt: None,
+            incarnation: None,
         },
     );
     assert_eq!(
@@ -553,6 +555,8 @@ fn durable_metadata_contains_no_credentials_provider_urls_or_request_bodies() {
     let encoded = serde_json::to_value(ExternalReceipt {
         mutation,
         outcome: ExternalOutcome::PutAcknowledged,
+        attempt: None,
+        incarnation: None,
     })
     .unwrap();
     let fields = encoded["mutation"].as_object().unwrap();
@@ -711,6 +715,8 @@ async fn stale_pending_with_existing_receipt_is_repaired_on_entry_to_other_opera
         .write_receipt(&ExternalReceipt {
             mutation: first.clone(),
             outcome: ExternalOutcome::PutAcknowledged,
+            attempt: None,
+            incarnation: None,
         })
         .await
         .unwrap();

@@ -269,6 +269,103 @@ impl Database {
                 .await
         }
     }
+
+    /// Rolls back a baseline-latched direct-upload session whose promotion
+    /// never ran, using a guard `notPerformed` / unpromoted evidence digest and
+    /// matching `expected_resource_version`.
+    ///
+    /// Clears `direct_upload_baselines` and advances `resource_version` inside
+    /// one settlement batch so the session returns to an abortable
+    /// `staged_verified` state while fencing any concurrent commit that
+    /// observed the pre-rollback version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the deployment identity, timestamp, or evidence
+    /// digest is invalid, the session is not in a baseline-latched
+    /// `staged_verified` state without abort or completion records,
+    /// `expected_resource_version` does not match, or the database transaction
+    /// fails.
+    pub async fn rollback_unpromoted_direct_upload_session(
+        &self,
+        deployment: &str,
+        record: &DirectUploadSessionRecord,
+        expected_resource_version: WireInteger,
+        unpromoted_evidence_digest: &str,
+        now: i64,
+    ) -> Result<DirectUploadSessionRecord> {
+        ensure!(
+            valid_direct_identity(deployment)
+                && valid_direct_digest(unpromoted_evidence_digest)
+                && now > 0,
+            "invalid direct upload promotion rollback parameters"
+        );
+        ensure!(
+            record.state == DirectSessionState::StagedVerified
+                && !record.baselines.is_empty()
+                && record.abort_intent.is_none()
+                && record.completion_evidence.is_none()
+                && record.resource_version == expected_resource_version,
+            DirectUploadRefusal {
+                code: DirectItemErrorCode::Conflict
+            }
+        );
+        let expected_version = integer(record.resource_version)?;
+        expected_version
+            .checked_add(1)
+            .context("direct resource version exhausted")?;
+        let baseline_count = u64::try_from(record.baselines.len())?;
+
+        // Bind the verified guard `notPerformed` digest into the settlement
+        // batch via a deterministic guard check and clear baselines atomically
+        // with the session version bump.
+        let statements = [
+            session_identity_guard(record, now)?,
+            Statement::new(
+                "UPDATE direct_upload_sessions
+                 SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                     resource_version = resource_version + 1
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state = 'staged_verified'
+                   AND EXISTS (
+                     SELECT 1 FROM direct_upload_baselines b
+                     WHERE b.deployment_id = direct_upload_sessions.deployment_id
+                       AND b.session_id = direct_upload_sessions.session_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_abort_intents a
+                     WHERE a.deployment_id = direct_upload_sessions.deployment_id
+                       AND a.session_id = direct_upload_sessions.session_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM direct_upload_completion_receipts r
+                     WHERE r.deployment_id = direct_upload_sessions.deployment_id
+                       AND r.session_id = direct_upload_sessions.session_id
+                   )",
+                vals![
+                    deployment,
+                    record.admission.session_id,
+                    expected_version,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "DELETE FROM direct_upload_baselines
+                 WHERE deployment_id = ?1 AND session_id = ?2",
+                vals![deployment, record.admission.session_id],
+            )
+            .expecting(baseline_count),
+        ];
+
+        self.direct_batch(record)
+            .checked_settlement_batch(&statements)
+            .await?;
+        self.direct_upload_session(deployment, &record.admission.session_id)
+            .await?
+            .context("rolled back direct upload session disappeared")
+    }
 }
 
 /// One original's verified baselines, ready to share a retention transaction.

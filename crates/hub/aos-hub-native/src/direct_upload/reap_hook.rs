@@ -21,6 +21,7 @@ use aos_hub_service::surface_write::SurfaceWriteProvider;
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 
+use super::native::completion::{DEFAULT_DISPATCH_LAG_SECS, settle_native_upload_unknown_with_lag};
 use super::native_provider::NativeS3Upload;
 use super::native_state::NativeUploadState;
 use super::native_targets::NativePlacementPin;
@@ -137,6 +138,37 @@ impl NativeDirectUploadReapHook {
         let surface = S3Surface::from_binding(&binding, "", Some(material.secret()?))?
             .context("expired direct session binding cannot sign S3 cleanup")?;
         Ok(Some(NativeS3Upload::new(surface, self.http.clone())))
+    }
+
+    /// Scans up to `limit` `blocked_unknown` native direct uploads and drives
+    /// read-back settlement for any rows past [`DEFAULT_DISPATCH_LAG_SECS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if listing `blocked_unknown` rows from the database
+    /// fails. Individual settlement errors are logged and skipped so one bad
+    /// row cannot stall other sessions.
+    pub async fn settle_blocked_unknown_native_uploads(&self, now: i64, limit: u32) -> Result<u64> {
+        let rows = self
+            .db
+            .list_blocked_unknown_native_direct_uploads("", limit)
+            .await?;
+        let mut settled = 0u64;
+        for row in &rows {
+            match self.on_blocked_unknown_native_upload(row, now).await {
+                Ok(true) => settled = settled.saturating_add(1),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        deployment_id = %row.deployment_id,
+                        session_id = %row.session_id,
+                        error = %format!("{error:#}"),
+                        "background blocked_unknown native upload settlement failed"
+                    );
+                }
+            }
+        }
+        Ok(settled)
     }
 }
 
@@ -313,6 +345,49 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
             }
         }
         Ok(())
+    }
+
+    async fn confirm_abort_unknown_direct_session(
+        &self,
+        session: &ExpiredDirectUploadSession,
+        now: i64,
+    ) -> Result<Option<String>> {
+        // Drive full provider, staging, and hybrid DO journal/guard disposal;
+        // any failure fails closed so the session remains in `abort_unknown`.
+        self.on_expired_direct_session(session, now).await?;
+        let Some(abort_op_id) = session.existing_abort_operation_id.as_deref() else {
+            return Ok(None);
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"aos.direct-upload.abort-unknown-confirmed.v1\0");
+        hasher.update(session.deployment_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(session.session_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(abort_op_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(session.resource_version.to_be_bytes());
+        Ok(Some(hex::encode(hasher.finalize())))
+    }
+
+    async fn on_blocked_unknown_native_upload(
+        &self,
+        upload: &NativeDirectUploadRecord,
+        now: i64,
+    ) -> Result<bool> {
+        let mut record = upload.clone();
+        let mut state: NativeUploadState = serde_json::from_str(&record.state_json)
+            .context("decoding blocked_unknown native direct upload state")?;
+        settle_native_upload_unknown_with_lag(
+            &self.db,
+            &self.credentials,
+            &self.http,
+            &mut record,
+            &mut state,
+            DEFAULT_DISPATCH_LAG_SECS,
+            now,
+        )
+        .await
     }
 }
 

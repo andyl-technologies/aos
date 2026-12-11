@@ -52,7 +52,16 @@ pub(super) fn r2_object_version(object: &wasm_bindgen::JsValue, key: &str) -> Re
 #[async_trait(?Send)]
 impl R2BucketAdapter for WorkerR2BucketAdapter {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        use js_sys::{Function, Promise, Reflect, Uint8Array};
+        self.put_with_metadata(key, bytes, &[]).await
+    }
+
+    async fn put_with_metadata(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        custom_metadata: &[(&str, &str)],
+    ) -> Result<()> {
+        use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
         use wasm_bindgen::{JsCast, JsValue};
         use wasm_bindgen_futures::JsFuture;
         let bucket = &self.bucket;
@@ -61,11 +70,22 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
             .dyn_into()
             .map_err(|e| anyhow::anyhow!("R2 put {key}: not a function: {e:?}"))?;
         let bytes = Uint8Array::from(bytes);
-        let promise: Promise = put
-            .call2(bucket, &JsValue::from_str(key), bytes.as_ref())
-            .map_err(|e| anyhow::anyhow!("R2 put {key}: call: {e:?}"))?
-            .dyn_into()
-            .map_err(|e| anyhow::anyhow!("R2 put {key}: not a promise: {e:?}"))?;
+        let promise: Promise = if custom_metadata.is_empty() {
+            put.call2(bucket, &JsValue::from_str(key), bytes.as_ref())
+        } else {
+            let options = Object::new();
+            let metadata = Object::new();
+            for (k, v) in custom_metadata {
+                Reflect::set(&metadata, &JsValue::from_str(k), &JsValue::from_str(v))
+                    .map_err(|e| anyhow::anyhow!("R2 put {key}: customMetadata.{k}: {e:?}"))?;
+            }
+            Reflect::set(&options, &JsValue::from_str("customMetadata"), &metadata)
+                .map_err(|e| anyhow::anyhow!("R2 put {key}: customMetadata: {e:?}"))?;
+            put.call3(bucket, &JsValue::from_str(key), bytes.as_ref(), &options)
+        }
+        .map_err(|e| anyhow::anyhow!("R2 put {key}: call: {e:?}"))?
+        .dyn_into()
+        .map_err(|e| anyhow::anyhow!("R2 put {key}: not a promise: {e:?}"))?;
         JsFuture::from(promise)
             .await
             .map_err(|e| anyhow::anyhow!("R2 put {key}: {e:?}"))?;
@@ -204,10 +224,24 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
             .map_err(|e| anyhow::anyhow!("R2 head {key}: etag: {e:?}"))?
             .as_string()
             .context("R2 HEAD object has no string etag")?;
+        let guard_attempt = js_sys::Reflect::get(&object, &JsValue::from_str("customMetadata"))
+            .ok()
+            .filter(|meta| !meta.is_null() && !meta.is_undefined())
+            .and_then(|meta| {
+                js_sys::Reflect::get(
+                    &meta,
+                    &JsValue::from_str(crate::r2_adapter::GUARD_ATTEMPT_METADATA_KEY),
+                )
+                .ok()
+            })
+            .and_then(|value| value.as_string())
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&attempt| attempt > 0);
         Ok(Some(R2HeadObject {
             size: size as u64,
             etag,
             version: r2_object_version(&object, key)?,
+            guard_attempt,
         }))
     }
 
@@ -234,18 +268,40 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
     }
 
     async fn create_multipart(&self, key: &str) -> Result<String> {
+        self.create_multipart_with_metadata(key, &[]).await
+    }
+
+    async fn create_multipart_with_metadata(
+        &self,
+        key: &str,
+        custom_metadata: &[(&str, &str)],
+    ) -> Result<String> {
+        use js_sys::{Object, Reflect};
         use wasm_bindgen::JsValue;
         use wasm_bindgen_futures::JsFuture;
         let bucket = &self.bucket;
-        let promise = js_promise(
-            js_method(bucket, "createMultipartUpload")?.call1(bucket, &JsValue::from_str(key)),
-            key,
-            "createMultipartUpload",
-        )?;
+        let call = if custom_metadata.is_empty() {
+            js_method(bucket, "createMultipartUpload")?.call1(bucket, &JsValue::from_str(key))
+        } else {
+            let options = Object::new();
+            let metadata = Object::new();
+            for (k, v) in custom_metadata {
+                Reflect::set(&metadata, &JsValue::from_str(k), &JsValue::from_str(v))
+                    .map_err(|e| anyhow::anyhow!("R2 create {key}: customMetadata.{k}: {e:?}"))?;
+            }
+            Reflect::set(&options, &JsValue::from_str("customMetadata"), &metadata)
+                .map_err(|e| anyhow::anyhow!("R2 create {key}: customMetadata: {e:?}"))?;
+            js_method(bucket, "createMultipartUpload")?.call2(
+                bucket,
+                &JsValue::from_str(key),
+                &options,
+            )
+        };
+        let promise = js_promise(call, key, "createMultipartUpload")?;
         let upload = JsFuture::from(promise)
             .await
             .map_err(|e| anyhow::anyhow!("R2 create {key}: {e:?}"))?;
-        js_sys::Reflect::get(&upload, &JsValue::from_str("uploadId"))
+        Reflect::get(&upload, &JsValue::from_str("uploadId"))
             .ok()
             .and_then(|v| v.as_string())
             .context("R2 multipart create returned no upload id")
@@ -798,6 +854,20 @@ pub(crate) async fn hybrid_r2_put(bucket: Bucket, object_key: &str, bytes: &[u8]
         bucket: bucket.as_ref().clone(),
     });
     contract.put(object_key, bytes).await
+}
+
+/// Writes an object stamped with the guard's monotonic `x-aos-guard-attempt`
+/// metadata so unknown-outcome read-back can disambiguate identical-byte writes.
+pub(crate) async fn hybrid_r2_put_with_attempt(
+    bucket: Bucket,
+    object_key: &str,
+    bytes: &[u8],
+    attempt: u64,
+) -> Result<()> {
+    let contract = R2Contract::new(WorkerR2BucketAdapter {
+        bucket: bucket.as_ref().clone(),
+    });
+    contract.put_with_attempt(object_key, bytes, attempt).await
 }
 
 /// Stages an object body before the guard makes the multipart object visible.
@@ -1544,6 +1614,7 @@ impl SurfaceWrite for R2Write {
                 expected_size: size,
                 expected_hash: expected.content_hash.clone(),
                 expected_provider_version: Some(version.to_owned()),
+                expected_incarnation: None,
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &key, &claim).await?;
             return match outcome {

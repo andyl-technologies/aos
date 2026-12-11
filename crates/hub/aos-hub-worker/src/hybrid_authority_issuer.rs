@@ -196,11 +196,16 @@ impl HybridAuthorityIssuer {
                                 matches!(control.operation, IssuerOperation::Install(_)),
                                 "missing retained issuer journal"
                             );
-                            EpochLeaseIssuerJournal::initialize_fresh_namespace(
+                            let namespace_used =
+                                crate::authority_issuer_storage::read(&storage, NAMESPACE_USED_KEY)
+                                    .await?
+                                    .is_some();
+                            EpochLeaseIssuerJournal::initialize_fresh_namespace_checked(
                                 publication,
                                 &config.executor,
                                 config.policy.clone(),
                                 clock.observe()?,
+                                namespace_used,
                             )?
                         }
                     };
@@ -450,6 +455,10 @@ async fn persist_lease(
         .context("durable issuer lease CAS")
 }
 
+/// Durable never-pruned marker set on first initialization so `Install`
+/// refuses a reused authority namespace even at generation 1 (`AUTH-5`).
+const NAMESPACE_USED_KEY: &str = "namespace-used-v1";
+
 async fn persist_publication(
     storage: &Storage,
     expected: Option<IssuerLiveState>,
@@ -470,6 +479,18 @@ async fn persist_publication(
                 if actual != expected {
                     return Err(error("live publication CAS refused"));
                 }
+                if expected.is_none()
+                    && crate::authority_issuer_storage::read_optional_transaction(
+                        &transaction,
+                        NAMESPACE_USED_KEY,
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Err(error(
+                        "cannot install fresh issuer journal into an already-used namespace",
+                    ));
+                }
                 let key = receipt_key(&receipt);
                 if crate::authority_issuer_storage::read_optional_transaction(&transaction, &key)
                     .await?
@@ -477,6 +498,7 @@ async fn persist_publication(
                 {
                     return Err(error("issuer receipt already exists"));
                 }
+                transaction.put(NAMESPACE_USED_KEY, "1").await?;
                 transaction
                     .put(&key, serde_json::to_string(&receipt).map_err(error)?)
                     .await?;
