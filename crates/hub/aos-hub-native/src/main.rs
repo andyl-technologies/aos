@@ -26,7 +26,6 @@ use aos_hub_native::db::Database;
 mod database_input;
 mod indexing;
 mod logging;
-mod mirror_live_install;
 mod password_input;
 mod serve_helpers;
 mod signing_input;
@@ -63,68 +62,6 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Snapshot(_) => anyhow::bail!("snapshot dispatch failed"),
-        Command::AuthorityControlSync {
-            authority_id,
-            guard_namespace_id,
-            executor_identity,
-            worker_url,
-            deployment_id,
-            storage_work_key_file,
-            issuer_url,
-            issuer_installation_file,
-            issuer_publisher_key_file,
-            issuer_key_id,
-            issuer_public_key_file,
-            issuer_clock_uncertainty_secs,
-        } => {
-            let authority =
-                aos_hub_db::storage_authority::PhysicalStorageAuthorityId::parse(&authority_id)?;
-            let db = open_db(&cli.root, &cli.target, cli.database_url.as_deref()).await?;
-            let key = aos_hub_native::auth::seal::read_secret_file(&storage_work_key_file)?;
-            let client = aos_hub_native::storage_work::RemoteStorageWorkClient::new(
-                &worker_url,
-                deployment_id,
-                &key,
-            )?;
-            let result = if let Some(endpoint) = issuer_url {
-                let installation_file = issuer_installation_file
-                    .context("issuer installation file is required when --issuer-url is set")?;
-                let publisher_key_file = issuer_publisher_key_file
-                    .context("issuer publisher key file is required when --issuer-url is set")?;
-                let key_id =
-                    issuer_key_id.context("issuer key ID is required when --issuer-url is set")?;
-                let public_key_file = issuer_public_key_file
-                    .context("issuer public key file is required when --issuer-url is set")?;
-                let issuer =
-                    aos_hub_native::storage_work::StorageAuthorityIssuerTarget::from_files(
-                        endpoint,
-                        &installation_file,
-                        &publisher_key_file,
-                        key_id,
-                        &public_key_file,
-                        issuer_clock_uncertainty_secs,
-                    )?;
-                client
-                    .synchronize_storage_authority_with_issuer(
-                        &db,
-                        &authority,
-                        &guard_namespace_id,
-                        &executor_identity,
-                        &issuer,
-                    )
-                    .await?
-            } else {
-                client
-                    .synchronize_storage_authority(
-                        &db,
-                        &authority,
-                        &guard_namespace_id,
-                        &executor_identity,
-                    )
-                    .await?
-            };
-            println!("{}", serde_json::to_string(&result)?);
-        }
         Command::Serve(args) => {
             serve_cmd::run_serve(cli.root, cli.database_url, *args).await?;
         }
@@ -355,62 +292,6 @@ mod production_vm_coverage {
     use clap::{Command as ClapCommand, CommandFactory as _, Parser as _};
 
     use super::{Cli, Command, WorkerCommand};
-
-    fn mirror_activation_arguments() -> Vec<&'static str> {
-        vec![
-            "aos-hub",
-            "worker",
-            "activate-hybrid-mirror",
-            "--name",
-            "storage-executor",
-            "--bucket",
-            "registry-private",
-            "--deployment-id",
-            "deployment-1",
-            "--external-url",
-            "https://hub.example.test",
-            "--native-origin-url",
-            "https://native.example.test",
-            "--direct-upload-guard-key-file",
-            "guard.key",
-            "--mirror-acceptance-file",
-            "reviewed-mirror.json",
-            "--mirror-qualification-public-key-file",
-            "reviewer.pub",
-            "--mirror-acceptance-namespace-id",
-            "mirror-review-registry",
-        ]
-    }
-
-    #[test]
-    fn mirror_activation_selects_reviewed_files_and_optional_pack_purpose() {
-        let mut arguments = mirror_activation_arguments();
-        arguments.extend(["--mirror-pack-acceptance-file", "reviewed-pack.json"]);
-
-        let parsed = Cli::try_parse_from(arguments).unwrap();
-        let Command::Worker {
-            command: WorkerCommand::ActivateHybridMirror(args),
-        } = parsed.command
-        else {
-            panic!("expected explicit mirror activation");
-        };
-        assert_eq!(
-            args.mirror_acceptance_file,
-            Path::new("reviewed-mirror.json")
-        );
-        assert_eq!(
-            args.mirror_pack_acceptance_file.as_deref(),
-            Some(Path::new("reviewed-pack.json"))
-        );
-        assert_eq!(args.direct_upload_guard_key_file, Path::new("guard.key"));
-    }
-
-    #[test]
-    fn mirror_trust_selection_requires_both_public_key_and_namespace() {
-        let mut arguments = mirror_activation_arguments();
-        arguments.truncate(arguments.len() - 2);
-        assert!(Cli::try_parse_from(arguments).is_err());
-    }
 
     fn parsed_container_capabilities(arguments: &[&str]) -> [bool; 5] {
         match Cli::try_parse_from(arguments).unwrap().command {

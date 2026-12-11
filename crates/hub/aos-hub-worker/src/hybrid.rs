@@ -146,110 +146,11 @@ fn origin_fetch_timeout(env: &Env) -> Duration {
 /// object-store operation.
 pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let path = request.url()?.path().to_owned();
-    if path == aos_hub_db::storage_authority::external_object::oci::cleanup::OCI_CLEANUP_PATH {
-        return crate::external_object::fetch_oci_cleanup(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::source::OCI_SOURCE_PATH {
-        return crate::external_object::fetch_oci_source(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::control::EXTERNAL_OCI_PATH {
-        return crate::external_object::fetch_oci(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_PATH {
-        return crate::external_object::fetch_stage(request, env).await;
-    }
-    if path == crate::external_object::PATH {
-        return crate::external_object::fetch(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::copy::control::EXTERNAL_COPY_PATH {
-        return crate::external_object::fetch_copy(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::copy::metadata::EXTERNAL_COPY_METADATA_PATH {
-        return crate::external_object::fetch_copy_metadata(request, env).await;
-    }
-    if path == "/__hub/lease-scale-acquire" {
-        #[cfg(feature = "do-e2e")]
-        return crate::external_object::fetch_lease_scale(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
     if path == STORAGE_WORK_PATH {
         return execute_storage_work(request, env, context).await;
     }
-    if path == aos_hub_db::oci_projection::guard::OCI_PROJECTION_PATH {
-        return crate::oci_projection::fetch(request, env).await;
-    }
-    if path == aos_hub_db::oci_cleanup::MANAGED_OCI_CLEANUP_PATH {
-        return crate::oci_cleanup::fetch(request, env).await;
-    }
-    if path == aos_hub_db::hybrid_ingress::live::candidate::query::LIVE_QUERY_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_live::candidate::query::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::hybrid_ingress::live::candidate::LIVE_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_live::candidate::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_candidate::MIRROR_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::candidate::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_candidate::query::MIRROR_CANDIDATE_QUERY_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::membership::candidate_fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::fetch(request, env, false).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_BATCH_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, false).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_GUARD_LOOKUP_PATH {
-        return crate::mirror_import::guard_proof::fetch(request, env, false).await;
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_GUARD_BATCH_LOOKUP_PATH {
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, false).await;
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_CANDIDATE_GUARD_BATCH_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, true).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_CANDIDATE_GUARD_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::fetch(request, env, true).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
     if path == STORAGE_CAPABILITIES_PATH {
         return storage_capabilities(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH {
-        return crate::hybrid_authority::control(request, env).await;
     }
     if path == STORAGE_BINDING_CONTROL_PATH {
         return control_storage_binding(request, env).await;
@@ -267,15 +168,6 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
         || path == aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
     {
         return crate::direct_guard::fetch(request, env).await;
-    }
-    if path == crate::direct_upload::conformance::PATH {
-        return crate::direct_upload::conformance::fetch(request, env).await;
-    }
-    if path == crate::direct_upload::qualification::QUALIFICATION_PATH {
-        return crate::direct_upload::qualification::fetch(request, env).await;
-    }
-    if path == aos_hub_db::direct_upload::DIRECT_WORKER_DEPLOYMENT_PATH {
-        return crate::direct_upload::deployment::fetch(request, env).await;
     }
     if path.starts_with("/_internal/storage/") {
         return Response::error("not found", 404);
@@ -337,7 +229,7 @@ fn is_oci_manifest(path: &str) -> bool {
 async fn put_oci_manifest(
     mut request: Request,
     env: &Env,
-    context: &worker::Context,
+    _context: &worker::Context,
 ) -> Result<Response> {
     let _permit = acquire_upload_permit().await;
     let mut completion_url = request.url()?;
@@ -352,27 +244,17 @@ async fn put_oci_manifest(
     if authorization.status_code() != 204 {
         return Ok(authorization);
     }
-    let external_writer = match authorization
+    match authorization
         .headers()
         .get("x-aos-oci-writer-kind")?
         .as_deref()
     {
-        Some("external") => true,
-        Some("managed") => false,
+        Some("managed") => {}
+        Some("external") => {
+            return Response::error("external manifest storage is unavailable", 501);
+        }
         _ => return Response::error("manifest writer selection is invalid", 502),
-    };
-    // Managed SDK promises retain this shared memory admission until settlement.
-    // External has at most two bounded document ingress gates and its physical
-    // producer independently owns the sole 8 MiB part admission.
-    let memory = if external_writer {
-        None
-    } else {
-        Some(std::rc::Rc::new(
-            crate::mirror_import::buffers::acquire(false, || Ok(()))
-                .await
-                .map_err(|error| worker::Error::RustError(error.to_string()))?,
-        ))
-    };
+    }
     let bytes = match read_bounded_body(&mut request, MAX_HYBRID_OCI_MANIFEST_BYTES).await? {
         Some(bytes) => bytes,
         None => return Response::error("manifest body exceeds the 4 MiB limit", 413),
@@ -403,23 +285,6 @@ async fn put_oci_manifest(
     {
         return Response::error("manifest semantic projection is invalid", 400);
     }
-    let qualified = if external_writer {
-        None
-    } else {
-        let qualified = match crate::oci_sdk_emulation::OciProviderConfig::load(env).await {
-            Ok(qualified) => qualified,
-            Err(_) => {
-                return Response::error("manifest provider qualification is unavailable", 503);
-            }
-        };
-        if qualified.verify_anchor(env, None).await.is_err() {
-            return Response::error(
-                "manifest managed provider qualification is unavailable",
-                503,
-            );
-        }
-        Some(qualified)
-    };
     let mut sha256_state = aos_hub_db::db::OciSha256State::initial();
     sha256_state
         .update(&bytes)
@@ -428,11 +293,7 @@ async fn put_oci_manifest(
     let preflight = serde_json::to_vec(&HybridOciManifestPreflight {
         media_type,
         sha256_state,
-        managed_effect: qualified
-            .as_ref()
-            .map(|qualified| qualified.effect(env))
-            .transpose()
-            .map_err(|error| worker::Error::RustError(error.to_string()))?,
+        managed_effect: None,
     })
     .map_err(|error| worker::Error::RustError(format!("manifest preflight JSON: {error}")))?;
     let preflight_request = upload_phase_request(&request, &preflight)?;
@@ -476,104 +337,21 @@ async fn put_oci_manifest(
     {
         return Response::error("manifest admission identity is invalid", 502);
     }
-    if external_writer != admission.external.is_some()
-        || (external_writer && admission.managed_effect.is_some())
-    {
-        return Response::error("manifest writer selection changed during admission", 502);
+    if admission.external.is_some() {
+        return Response::error("external manifest storage is unavailable", 501);
     }
-    if let Some(permit) = &admission.external {
-        if permit.validate_shape().is_err()
-            || permit.request.original.upload.upload_id != admission.upload_id
-            || permit.request.original.writer.placement_prefix != admission.placement_prefix
-            || permit.request.original.scope.full_key
-                != aos_hub_model::keymap::r2_key(
-                    &aos_hub_model::keymap::r2_key(
-                        &permit.request.original.writer.binding_prefix,
-                        &admission.placement_prefix,
-                    ),
-                    &admission.staging_object_key,
-                )
-            || permit.request.original.object
-                != (aos_hub_db::storage_authority::external_object::oci::OciObjectOriginal::Chunk {
-                    ordinal: 0,
-                    offset: 0,
-                    maximum_bytes: admission.byte_size,
-                    prior_sha256: aos_hub_db::db::OciSha256State::initial(),
-                    expected: Some(
-                        aos_hub_db::storage_authority::external_object::oci::OciBytes {
-                            sha256: admission.sha256.clone(),
-                            size: admission.byte_size,
-                        },
-                    ),
-                })
-        {
-            return Response::error(
-                "external manifest admission differs from exact original bytes",
-                502,
-            );
-        }
-        let control = serde_json::to_vec(&permit.request).map_err(|_| {
-            worker::Error::RustError("external OCI control encoding refused".into())
-        })?;
-        // Only the already bounded 4 MiB manifest uses this native body source.
-        // Public blob chunks retain their streaming ingress path separately.
-        let mut bytes = bytes;
-        let source = worker::web_sys::Response::new_with_opt_u8_array(Some(bytes.as_mut_slice()))?
-            .body()
-            .ok_or_else(|| {
-                worker::Error::RustError("external OCI manifest stream absent".into())
-            })?;
-        drop(bytes);
-        match crate::external_object::stage_oci(env, source, &control, &permit.signature).await {
-            Ok(reply)
-                if reply.pending_effect_digest.is_none()
-                    && reply.closed.as_ref().is_some_and(|closed| {
-                        closed.bytes.size == admission.byte_size
-                            && closed.bytes.sha256 == admission.sha256
-                    }) => {}
-            _ => return Response::error("external manifest stage is unsettled", 503),
-        }
-    } else {
-        let qualified = qualified
-            .as_ref()
-            .ok_or_else(|| worker::Error::RustError("Managed OCI qualification absent".into()))?;
-        let memory = memory.ok_or_else(|| {
-            worker::Error::RustError("Managed OCI memory admission absent".into())
-        })?;
-        let object_key = aos_hub_model::keymap::r2_key(
-            &admission.placement_prefix,
-            &admission.staging_object_key,
-        );
-        if !valid_r2_key(&object_key) {
-            return Response::error("manifest placement key is invalid", 502);
-        }
-        let Some(effect) = admission.managed_effect.as_ref() else {
-            return Response::error("manifest effect original is absent", 502);
-        };
-        if qualified.check_effect(env, effect).is_err() {
-            return Response::error(
-                "manifest provider qualification expired before storage dispatch",
-                503,
-            );
-        }
-        if let Err(error) = crate::hybrid_object::put_oci_document(
-            env,
-            &object_key,
-            &bytes,
-            &qualified,
-            effect,
-            context,
-            memory,
-        )
-        .await
-        {
-            worker::console_error!("hybrid_manifest_put_failed: {error:#}");
-            return Response::error("manifest storage write failed", 503);
-        }
-        // The Managed SDK owner has settled; External has handed off its bounded
-        // native source and released its Rust bytes before the physical stage wait.
-        drop(bytes);
+    let object_key = aos_hub_model::keymap::r2_key(
+        &admission.placement_prefix,
+        &admission.staging_object_key,
+    );
+    if !valid_r2_key(&object_key) {
+        return Response::error("manifest placement key is invalid", 502);
     }
+    if let Err(error) = crate::hybrid_object::put(env, &object_key, &bytes).await {
+        worker::console_error!("hybrid_manifest_put_failed: {error:#}");
+        return Response::error("manifest storage write failed", 503);
+    }
+    drop(bytes);
 
     completion_url
         .query_pairs_mut()
@@ -648,73 +426,8 @@ async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> Result<Resp
         return Response::error("OCI chunk placement key is invalid", 502);
     }
 
-    if let Some(permit) = &admission.external {
-        use aos_hub_db::storage_authority::external_object::oci::OciObjectOriginal;
-        if permit.validate_shape().is_err()
-            || permit.request.original.upload.upload_id != upload_id
-            || permit.request.original.upload.resource_version.get()
-                != admission.upload_resource_version
-            || permit.request.original.writer.placement_id.get() != admission.placement_id
-            || permit
-                .request
-                .original
-                .writer
-                .placement_resource_version
-                .get()
-                != admission.placement_resource_version
-            || permit.request.original.writer.binding_id.get() != admission.binding_id
-            || permit.request.original.writer.binding_write_revision.get()
-                != admission.binding_write_revision
-            || permit.request.original.writer.placement_prefix != admission.placement_prefix
-            || permit.request.original.scope.full_key
-                != aos_hub_model::keymap::r2_key(
-                    &permit.request.original.writer.binding_prefix,
-                    &object_key,
-                )
-            || permit.request.original.object
-                != (OciObjectOriginal::Chunk {
-                    ordinal: admission.ordinal,
-                    offset: admission.offset,
-                    maximum_bytes: admission.maximum_chunk_bytes,
-                    prior_sha256: admission.sha256_state.clone(),
-                    expected: None,
-                })
-        {
-            return Response::error("external OCI chunk admission differs from its upload", 502);
-        }
-        let source = request
-            .inner()
-            .body()
-            .ok_or_else(|| worker::Error::RustError("OCI chunk stream is absent".into()))?;
-        let control = serde_json::to_vec(&permit.request).map_err(|_| {
-            worker::Error::RustError("external OCI control encoding refused".into())
-        })?;
-        let reply =
-            match crate::external_object::stage_oci(env, source, &control, &permit.signature).await
-            {
-                Ok(reply) if reply.pending_effect_digest.is_none() => reply,
-                _ => return Response::error("external OCI chunk stage is unsettled", 503),
-            };
-        let Some(closed) = reply.closed else {
-            return Response::error("external OCI chunk lacks positive closure", 503);
-        };
-        let requested_range = request.headers().get("content-range")?;
-        let length = usize::try_from(closed.bytes.size)
-            .map_err(|_| worker::Error::RustError("OCI counted chunk size overflows".into()))?;
-        if !oci_chunk_range_matches(requested_range.as_deref(), admission.offset, length) {
-            return Response::error("OCI counted chunk range is not contiguous", 416);
-        }
-        let completion = HybridOciChunkCompletionRequest {
-            admission,
-            byte_size: closed.bytes.size,
-            chunk_sha256: closed.bytes.sha256,
-            next_sha256_state: reply.upload_sha256,
-        };
-        let bytes = serde_json::to_vec(&completion)
-            .map_err(|_| worker::Error::RustError("OCI completion encoding refused".into()))?;
-        let completion_request =
-            upload_phase_request_with_method(&request, &bytes, worker::Method::Patch)?;
-        return proxy_with_upload_phase(completion_request, env, Some("complete")).await;
+    if admission.external.is_some() {
+        return Response::error("external OCI chunk storage is unavailable", 501);
     }
 
     let Some(bytes) =
@@ -791,17 +504,7 @@ async fn finalize_oci_upload(mut request: Request, env: &Env) -> Result<Response
     }
 
     if admission.external {
-        let patch = oci_final::patch(&request)
-            .await
-            .map_err(|_| worker::Error::RustError("OCI final body stream refused".into()))?;
-        if let Some(patch) = patch {
-            let appended = append_oci_upload_chunk(patch, env).await?;
-            if appended.status_code() != 202 {
-                return Ok(appended);
-            }
-        }
-        let completion = upload_phase_request_with_method(&request, &[], worker::Method::Put)?;
-        return proxy_control(completion, env).await;
+        return Response::error("external OCI final storage is unavailable", 501);
     }
 
     let Some(final_bytes) = read_bounded_body(&mut request, MAX_HYBRID_OCI_CHUNK_BYTES).await?
@@ -1422,14 +1125,6 @@ async fn storage_capabilities(mut request: Request, env: &Env) -> Result<Respons
         r2_gc_incarnation_v1: true,
         console_asset_version: Some(aos_hub_service::web::assets::asset_version().into()),
         operations: vec![
-            "inspect_mirror_pack_v1".into(),
-            "inspect_mirror_live_metadata_v1".into(),
-            aos_hub_db::storage_work::live_metadata_batch::OPERATION.into(),
-            "inspect_mirror_tree_inventory_v1".into(),
-            "mirror_transfer_batch_v1".into(),
-            "inspect_stored_git_pack_v1".into(),
-            "filter_stored_git_pack_tree_v1".into(),
-            "mirror_transfer".into(),
             "head".into(),
             "list_page".into(),
             "inspect_sha256".into(),
@@ -1490,9 +1185,6 @@ async fn probe_storage_credential(mut request: Request, env: &Env) -> Result<Res
     let now = aos_hub_model::clock::now_unix_secs();
     if probe.validate(&deployment_id, now).is_err() {
         return Response::error("credential probe is not authorized", 400);
-    }
-    if crate::external_object::deny_legacy(env, &probe.publication.snapshot).is_err() {
-        return Response::error("managed external credential probe unavailable", 409);
     }
     let credential = &probe.publication.snapshot.credentials[0];
     let selector = aos_hub_db::storage_work::StorageCredentialSelector {
@@ -1613,9 +1305,6 @@ async fn frozen_cleanup_head(mut request: Request, env: &Env) -> Result<Response
         Err(_) => return Response::error("frozen cleanup HEAD is not authorized", 401),
     };
 
-    if crate::external_object::deny_legacy(env, grant.snapshot()).is_err() {
-        return Response::error("managed external cleanup HEAD unavailable", 409);
-    }
     // This retained credential must never enter monotonic binding publication.
     // HEAD cannot alter provider state or leave an ambiguous mutation receipt.
     // Redirects cannot establish absence for the exact claimed key.
@@ -1697,80 +1386,9 @@ async fn execute_storage_work(
     }
     let operation_kind = plan.operation.kind();
 
-    let guarded_pack = if plan.binding_kind != "deployment_r2"
-        && matches!(
-            plan.operation,
-            aos_hub_db::storage_work::StorageWorkOperation::InspectStoredGitPack { .. }
-                | aos_hub_db::storage_work::StorageWorkOperation::FilterStoredGitPackTree { .. }
-        ) {
-        let publication = match crate::hybrid_binding::resolve_for_plan(env, &plan).await {
-            Ok(publication) => publication,
-            Err(_) => return Response::error("binding snapshot is unavailable", 409),
-        };
-        match crate::external_object::execute_inspection(
-            env,
-            &plan,
-            &publication,
-            &request.inner().signal(),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => return Response::error("protected pair inspection refused", 409),
-        }
-    } else {
-        None
-    };
     let execution = if let Some(control) = control {
         crate::surface::prepared_control::execute(env, &plan, control, &request.inner().signal())
             .await
-    } else if let Some(result) = guarded_pack {
-        Ok(result)
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
-    ) {
-        crate::mirror_live::batch::inspect(env, &plan).await
-    } else if matches!(
-        &plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorLiveMetadata { .. }
-    ) {
-        crate::mirror_live::inspect_metadata(env, &plan).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorMembership { .. }
-    ) {
-        crate::mirror_import::membership::dispatch(env, &plan, &body, &signature).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorTreeInventory { .. }
-    ) {
-        crate::mirror_import::inventory::dispatch(env, &plan, &body, &signature).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::MirrorTransferBatch { .. }
-    ) {
-        crate::mirror_import::batch::execute(env, &plan, &body, &signature, false).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorPack { .. }
-            | aos_hub_db::storage_work::StorageWorkOperation::InspectStoredGitPack { .. }
-            | aos_hub_db::storage_work::StorageWorkOperation::FilterStoredGitPackTree { .. }
-    ) {
-        crate::mirror_import::inspection::execute(env, &plan).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::MirrorTransfer { .. }
-    ) {
-        crate::mirror_import::runtime::dispatch(env, &plan, &body, &signature)
-            .await
-            .map(|(progress, source_bytes)| {
-                crate::surface::storage_work_result(
-                    &plan,
-                    aos_hub_db::storage_work::StorageWorkOutcome::MirrorProgress { progress },
-                    source_bytes,
-                )
-            })
     } else if plan.binding_kind == "deployment_r2" {
         crate::surface::execute_r2_storage_work(env, &plan, context).await
     } else {
@@ -2029,29 +1647,6 @@ pub(crate) async fn proxy_origin(
     }
     headers.delete("x-aos-hybrid-origin")?;
     let status = response.status_code();
-    if let Some(compact) =
-        headers.get(aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER)?
-    {
-        if status != 200 || headers.has(HYBRID_DELIVERY_HEADER)? {
-            worker::console_error!("hybrid_origin_response_rejected reason=live_delivery_shape");
-            return Response::error("invalid live delivery response", 502);
-        }
-        if requested_range.is_some() {
-            return Response::error("fresh upstream range delivery is unsupported", 501);
-        }
-        return match crate::mirror_live::deliver(
-            env,
-            &key,
-            &compact,
-            &assertion,
-            request.inner().signal(),
-        )
-        .await
-        {
-            Ok(response) => Ok(response),
-            Err(_) => Response::error("fresh upstream delivery is unavailable", 503),
-        };
-    }
     if let Some(compact) = headers.get(HYBRID_DELIVERY_HEADER)? {
         if status != 200 || !matches!(request.method(), worker::Method::Get | worker::Method::Head)
         {

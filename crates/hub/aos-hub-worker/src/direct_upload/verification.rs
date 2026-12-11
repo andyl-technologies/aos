@@ -9,9 +9,6 @@ use std::cell::Cell;
 
 use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageResult;
 use futures_util::StreamExt as _;
 use futures_util::future::LocalBoxFuture;
@@ -21,23 +18,13 @@ use worker::{Env, MessageExt as _};
 use super::{
     config::QualifiedConfig,
     journal, managed,
-    qualification_attempt::{self, Attempt, Phase},
-    qualification_failure::{self, Diagnostics, EnqueuePhase},
     storage::{self, Operation, Reply},
 };
 
 use super::verification_capacity::Capacity;
 
-pub(crate) use super::verification_capacity::{ObjectObservation, object_observation};
-
 pub(crate) const BULK_QUEUE: &str = "HUB_DIRECT_VERIFY_BULK";
 pub(crate) const METADATA_QUEUE: &str = "HUB_DIRECT_VERIFY_METADATA";
-
-/// Longest provider-slot wait that may still use a read lease prepared before it.
-///
-/// Borrowed leases keep at least five seconds before their refresh margin, so
-/// a prepared read survives a short wait. A longer wait prepares it again.
-const PREPARED_READ_SLOT_WAIT_MILLIS: u64 = 1_000;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -236,100 +223,9 @@ pub(crate) async fn close_checked_with_signal<F: Fn() -> Result<()>>(
             .await?;
             Ok(ClosedStage::Managed { object })
         }
-        (DirectPhysicalContext::External { .. }, CreatedStage::External { result }) => {
-            let upload_id = match &result.outcome {
-                ExternalStageOutcome::EmptyClosed { .. } => {
-                    return Ok(ClosedStage::External {
-                        result: result.clone(),
-                    });
-                }
-                ExternalStageOutcome::Created { upload_id } => upload_id,
-                _ => anyhow::bail!("direct external stage create receipt differs"),
-            };
-            for chunk in parts.chunks(32) {
-                let first = chunk
-                    .first()
-                    .ok_or_else(|| anyhow::anyhow!("direct manifest chunk absent"))?
-                    .part
-                    .part_number;
-                let operation = ExternalStageOperation::FreezeParts {
-                    upload_id: upload_id.clone(),
-                    manifest: manifest.clone(),
-                    first_part: first,
-                    parts: chunk.to_vec(),
-                };
-                let work = crate::external_object::prepare_stage_request_with_cutoff(
-                    env,
-                    admission,
-                    placement_id,
-                    step_id(
-                        admission,
-                        placement_id,
-                        &complete.operation_id,
-                        &format!("freeze-stage:{first}"),
-                    )?,
-                    operation,
-                    expires_at,
-                )
-                .await?;
-                before_dispatch()?;
-                crate::external_object::execute_stage(env, &work).await?;
-            }
-            // Closing a multipart stage opens a durable mutation turn. The
-            // executor owns provider capacity before that Begin, so a
-            // scheduling wait cannot strand the turn before Fetch starts.
-            // The journal lookup stays off the slot; short-lived leases are
-            // borrowed only once the slot is owned.
-            let policy = super::provider_capacity::policy::installed(env)?;
-            let current = || {
-                ensure!(
-                    !signal.as_ref().is_some_and(|signal| signal.aborted()),
-                    "direct stage closure canceled"
-                );
-                before_dispatch()
-            };
-            let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
-                Box::pin(crate::external_object::prepare_stage_request_with_cutoff(
-                    env,
-                    admission,
-                    placement_id,
-                    operation_id.clone(),
-                    ExternalStageOperation::CompleteStage {
-                        upload_id: upload_id.clone(),
-                        manifest: manifest.clone(),
-                    },
-                    expires_at,
-                ))
-            };
-            current()?;
-            let work = crate::external_object::prepare_stage_identity_with_cutoff(
-                env,
-                admission,
-                placement_id,
-                operation_id.clone(),
-                ExternalStageOperation::CompleteStage {
-                    upload_id: upload_id.clone(),
-                    manifest: manifest.clone(),
-                },
-                expires_at,
-            )
-            .await?;
-            before_dispatch()?;
-            let capacity = crate::external_object::BeginCapacity {
-                policy: policy.as_ref(),
-                class: super::provider_capacity::Class::Foreground,
-                fresh: &current,
-                prepare: &prepare,
-            };
-            Ok(ClosedStage::External {
-                result: crate::external_object::execute_stage_reserving_before_begin(
-                    env,
-                    &work,
-                    signal.clone(),
-                    capacity,
-                )
-                .await?,
-            })
+        (DirectPhysicalContext::External { .. }, CreatedStage::External { .. }) => {
+            let _ = (expires_at, signal);
+            anyhow::bail!("external direct upload storage is unavailable")
         }
         _ => anyhow::bail!("direct stage receipt physical kind differs"),
     }
@@ -346,7 +242,9 @@ pub(crate) async fn enqueue(env: &Env, job: &VerificationJob) -> Result<()> {
     {
         return Ok(());
     }
-    admit_read(env, job).await?;
+    if matches!(&job.closed, ClosedStage::External { .. }) {
+        anyhow::bail!("external direct upload storage is unavailable");
+    }
     let binding = if job.admission.intent.dependency_phase == DirectDependencyPhase::Content {
         BULK_QUEUE
     } else {
@@ -355,158 +253,6 @@ pub(crate) async fn enqueue(env: &Env, job: &VerificationJob) -> Result<()> {
     let queue = env.queue(binding)?;
     queue.send(job.clone()).await?;
     Ok(())
-}
-
-/// Admits the exact original immutable read before either accepted or fixture enqueue.
-pub(crate) async fn admit_read(env: &Env, job: &VerificationJob) -> Result<()> {
-    admit_read_observed(env, job, None).await
-}
-
-/// Admits the original immutable read, resuming an exact retained admission.
-///
-/// While the original is still eligible, a fresh admission comes first: its
-/// Begin admits the read, resumes an identical retained pending read or
-/// replays its terminal receipt. Probing for a retained read before that would
-/// cost two journal turns that every first enqueue refuses. After eligibility
-/// ends, or when the fresh admission is refused, only the exact read admitted
-/// under the original guard can be resumed.
-///
-/// # Errors
-///
-/// Returns the fresh-admission error when neither path admits the read.
-pub(crate) async fn admit_read_observed(
-    env: &Env,
-    job: &VerificationJob,
-    diagnostics: Option<&Diagnostics>,
-) -> Result<()> {
-    let ClosedStage::External { result } = &job.closed else {
-        return Ok(());
-    };
-    if let Some(diagnostics) = diagnostics {
-        diagnostics.begin_recovery();
-    }
-    let operation_id = step_id(
-        &job.admission,
-        job.placement_id,
-        &job.complete.operation_id,
-        "verify-stage",
-    )?;
-    let operation = external_verification_operation(result)?;
-    let admit_fresh = || {
-        admit_fresh_read(
-            env,
-            job,
-            operation_id.clone(),
-            operation.clone(),
-            diagnostics,
-        )
-    };
-
-    // The guard repeats this eligibility check under its CAS; this local
-    // reading only selects which admission to try first.
-    let eligible =
-        aos_hub_model::clock::now_unix_secs() < i64::try_from(job.admission.expires_at.get())?;
-    let fresh = if eligible {
-        match admit_fresh().await {
-            Ok(()) => return Ok(()),
-            Err(error) => Some(error),
-        }
-    } else {
-        None
-    };
-
-    let recovery = crate::external_object::prepare_stage_read_recovery(
-        env,
-        &job.admission,
-        job.placement_id,
-        operation_id.clone(),
-        operation.clone(),
-        diagnostics,
-    )
-    .await;
-    let needs_fresh = qualification_failure::needs_fresh(diagnostics, &recovery);
-    drop(recovery);
-    match (needs_fresh, fresh) {
-        (false, _) => Ok(()),
-        (true, Some(error)) => Err(error),
-        (true, None) => admit_fresh().await,
-    }
-}
-
-/// Prepares and begins a fresh admission of the original immutable read.
-///
-/// Queue delay never creates a new post-expiry read admission: an expired
-/// original prepares no lease, and the guard refuses its Begin.
-async fn admit_fresh_read(
-    env: &Env,
-    job: &VerificationJob,
-    operation_id: String,
-    operation: ExternalStageOperation,
-    diagnostics: Option<&Diagnostics>,
-) -> Result<()> {
-    qualification_failure::enter(diagnostics, EnqueuePhase::FallbackPreparation);
-    let work = crate::external_object::prepare_stage_request(
-        env,
-        &job.admission,
-        job.placement_id,
-        operation_id,
-        operation,
-    )
-    .await?;
-    qualification_failure::enter(diagnostics, EnqueuePhase::FallbackBegin);
-    crate::external_object::admit_stage_read(env, &work).await
-}
-
-/// Uses the same source integrity and capacity path for an isolated admitted fixture.
-pub(crate) async fn run_fixture(
-    env: &Env,
-    job: &VerificationJob,
-    authority: &dyn super::authority::StageAuthority,
-    maximum_objects: u32,
-    attempt: Option<&Attempt>,
-) -> Result<(VerifiedPlacement, ObjectObservation, bool)> {
-    qualification_attempt::enter(attempt, Phase::CurrentMaterial);
-    let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-    job.admission.validate(&deployment)?;
-    let placement = storage::placement(&job.admission, job.placement_id)?;
-    authority.protected_material(env, placement).await?;
-    ensure!(
-        job.version == 1
-            && job.admission.intent.byte_size.get() <= authority.maximum_object_bytes(),
-        "qualification immutable read exceeds candidate ceiling"
-    );
-    let _capacity =
-        Capacity::acquire_waiting(job.admission.intent.dependency_phase, maximum_objects).await?;
-    authority.protected_material(env, placement).await?;
-    let observed = object_observation();
-    let operation_id = step_id(
-        &job.admission,
-        job.placement_id,
-        &job.complete.operation_id,
-        "verify-stage",
-    )?;
-    let replayed = Cell::new(true);
-    let source_dispatch = || replayed.set(false);
-    qualification_attempt::enter(attempt, Phase::ImmutableIntegrityRead);
-    let proof = storage::effect_for_side(
-        env,
-        &job.admission,
-        operation_id.clone(),
-        job,
-        true,
-        journal::EffectSide::Completion,
-        || async {
-            let proof =
-                verify_with_attempt(env, job, &operation_id, &source_dispatch, attempt).await?;
-            qualification_attempt::enter(attempt, Phase::RetainedProof);
-            Ok(proof)
-        },
-    )
-    .await?;
-
-    // A retained replay may skip source consumption altogether.
-    qualification_attempt::enter(attempt, Phase::RetainedProof);
-    Ok((proof, observed, replayed.get()))
 }
 
 pub(crate) async fn run(env: &Env, job: &VerificationJob) -> Result<VerifiedPlacement> {
@@ -572,17 +318,6 @@ async fn verify_observed(
     operation_id: &str,
     source_dispatch: &dyn Fn(),
 ) -> Result<VerifiedPlacement> {
-    verify_with_attempt(env, job, operation_id, source_dispatch, None).await
-}
-
-async fn verify_with_attempt(
-    env: &Env,
-    job: &VerificationJob,
-    operation_id: &str,
-    source_dispatch: &dyn Fn(),
-    attempt: Option<&Attempt>,
-) -> Result<VerifiedPlacement> {
-    qualification_attempt::enter(attempt, Phase::ImmutableParts);
     let class = if job.admission.intent.dependency_phase == DirectDependencyPhase::Content {
         super::provider_capacity::Class::Bulk
     } else {
@@ -613,7 +348,6 @@ async fn verify_with_attempt(
             .await?;
             let projection = if matches!(&job.admission.intent.target, DirectUploadTarget::CacheObject { path, .. } if path.ends_with(".narinfo"))
             {
-                qualification_attempt::enter(attempt, Phase::SemanticBodyIntegrity);
                 let bytes = managed::read_metadata_class(
                     env,
                     &stage_key,
@@ -622,7 +356,6 @@ async fn verify_with_attempt(
                     class,
                 )
                 .await?;
-                qualification_attempt::enter(attempt, Phase::SemanticProjection);
                 let projection =
                     aos_hub_db::hybrid_ingress::projection::HybridNarinfoProjection::from_bytes(
                         &bytes,
@@ -641,125 +374,8 @@ async fn verify_with_attempt(
                 projection,
             )
         }
-        ClosedStage::External { result } => {
-            let stamp = match &result.outcome {
-                ExternalStageOutcome::Closed { guard_stamp, .. } => guard_stamp.clone(),
-                ExternalStageOutcome::EmptyClosed { guard_stamp, .. } => guard_stamp.clone(),
-                _ => anyhow::bail!("direct external stage positive close absent"),
-            };
-            let operation = external_verification_operation(result)?;
-            let verified = {
-                // Preparation only looks up the stage journal and borrows a
-                // read lease; Begin repeats eligibility under the guard's CAS.
-                // Keep those Durable Object turns off the shared provider slot.
-                // The slot then covers Begin, dispatch and the integrity read.
-                qualification_attempt::enter(attempt, Phase::ImmutableStagePreparation);
-                let prepare = || {
-                    crate::external_object::prepare_stage_read_recovery(
-                        env,
-                        &job.admission,
-                        job.placement_id,
-                        operation_id.into(),
-                        operation.clone(),
-                        None,
-                    )
-                };
-                let prepared = prepare().await?;
-                let waiting = super::provider_capacity::now_millis();
-                let _capacity = super::provider_capacity::acquire_class(1, class).await?;
-
-                // A long slot wait can consume most of the borrowed lease.
-                // Prepare again while owning the slot, as before this split.
-                let waited = super::provider_capacity::now_millis().saturating_sub(waiting);
-                let work = if waited > PREPARED_READ_SLOT_WAIT_MILLIS {
-                    prepare().await?
-                } else {
-                    prepared
-                };
-                #[cfg(feature = "do-e2e")]
-                let fault_observation = super::verification_observation::configured(env, &work)
-                    .and_then(|selection| {
-                        let projection = super::verification_observation::Projection {
-                            version: 1,
-                            attempt_id: uuid::Uuid::new_v4().simple().to_string(),
-                            selection,
-                            job: super::verification_observation::JobProjection {
-                                canonical_job_sha256: super::verification_observation::bytes_digest(
-                                    &serde_json::to_vec(job).ok()?,
-                                ),
-                                admission: job.admission.clone(),
-                                complete: job.complete.clone(),
-                                placement_id: job.placement_id,
-                                closed_result: result.clone(),
-                            },
-                            work: work.clone(),
-                        };
-                        crate::external_object::VerificationFaultAttempt::new(projection).ok()
-                    });
-                qualification_attempt::enter(attempt, Phase::ImmutableStageDispatch);
-                #[cfg(feature = "do-e2e")]
-                let result = crate::external_object::execute_stage_observed_with_fault(
-                    env,
-                    &work,
-                    source_dispatch,
-                    fault_observation.as_ref(),
-                    _capacity,
-                )
-                .await;
-                #[cfg(not(feature = "do-e2e"))]
-                let result = crate::external_object::execute_stage_observed(
-                    env,
-                    &work,
-                    source_dispatch,
-                    _capacity,
-                )
-                .await;
-                #[cfg(feature = "do-e2e")]
-                if let Some(observation) = fault_observation.as_ref() {
-                    observation.finish(&result);
-                }
-                #[cfg(feature = "do-e2e")]
-                if let Err(error) = &result {
-                    super::qualification_attempt::record_read_failure(error);
-                }
-                result?
-            };
-            ensure!(
-                matches!(&verified.outcome, ExternalStageOutcome::Verified { sha256, byte_size, .. } if sha256 == &job.admission.intent.expected_sha256 && byte_size == &job.admission.intent.byte_size),
-                "direct external integrity receipt differs"
-            );
-            let projection = if matches!(&job.admission.intent.target,
-                DirectUploadTarget::CacheObject { path, .. } if path.ends_with(".narinfo"))
-            {
-                qualification_attempt::enter(attempt, Phase::SemanticCapacity);
-                let bytes = {
-                    let _capacity = super::provider_capacity::acquire_class(1, class).await?;
-                    crate::external_object::read_stage_metadata(
-                        env,
-                        &job.admission,
-                        job.placement_id,
-                        result,
-                        &verified,
-                        512 * 1024,
-                        &_capacity,
-                        attempt,
-                    )
-                    .await?
-                };
-                qualification_attempt::enter(attempt, Phase::SemanticProjection);
-                Some(aos_hub_db::hybrid_ingress::HybridObjectProjection::Narinfo(
-                    aos_hub_db::hybrid_ingress::projection::HybridNarinfoProjection::from_bytes(
-                        &bytes,
-                    )?,
-                ))
-            } else {
-                None
-            };
-            (
-                DirectObjectIncarnation::GuardStamp { stamp },
-                Some(verified),
-                projection,
-            )
+        ClosedStage::External { .. } => {
+            anyhow::bail!("external direct upload storage is unavailable")
         }
     };
     Ok(VerifiedPlacement {
@@ -774,18 +390,6 @@ async fn verify_with_attempt(
         sha256: job.admission.intent.expected_sha256.clone(),
         byte_size: job.admission.intent.byte_size,
         projection,
-    })
-}
-
-fn external_verification_operation(result: &ExternalStageResult) -> Result<ExternalStageOperation> {
-    let upload_id = match &result.outcome {
-        ExternalStageOutcome::Closed { upload_id, .. } => Some(upload_id.clone()),
-        ExternalStageOutcome::EmptyClosed { .. } => None,
-        _ => anyhow::bail!("direct external stage positive close absent"),
-    };
-    Ok(ExternalStageOperation::VerifyClosedStage {
-        upload_id,
-        close_receipt_digest: result.receipt_digest.clone(),
     })
 }
 
@@ -818,26 +422,10 @@ pub(crate) async fn retained(
 pub(crate) async fn consume<T>(batch: &worker::MessageBatch<T>, env: &Env) -> worker::Result<()> {
     let expected = batch.queue();
     ensure_queue(&expected, env)?;
-    // Fixture deliveries have their own exact signed original and reserved
-    // namespace. Ordinary jobs still require the full independent acceptance.
-    let qualified = QualifiedConfig::load(env).await.ok();
-    let maximum_objects = if let Some(qualified) = &qualified {
-        qualified.runtime.maximum_parallel_objects.get()
-    } else if super::config::qualification_limits(env)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        super::config::integer(env, "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS")
-            .map_err(|_| {
-                worker::Error::RustError("qualification queue object bound absent".into())
-            })?
-            .get()
-    } else {
-        return Err(worker::Error::RustError(
-            "direct queue measured acceptance unavailable".into(),
-        ));
-    };
+    let qualified = QualifiedConfig::load(env).await.map_err(|_| {
+        worker::Error::RustError("direct upload runtime configuration unavailable".into())
+    })?;
+    let maximum_objects = qualified.runtime.maximum_parallel_objects.get();
     if !(2..=32).contains(&maximum_objects) {
         return Err(worker::Error::RustError(
             "direct queue object bound invalid".into(),
@@ -848,33 +436,11 @@ pub(crate) async fn consume<T>(batch: &worker::MessageBatch<T>, env: &Env) -> wo
     } else {
         maximum_objects
     };
-    // Object admission and actual provider requests have independent bounds.
-    // A queued object waiting for an SDK slot still occupies its class slot.
     let parallel = parallel as usize;
     let qualified = &qualified;
     let expected = &expected;
     futures_util::stream::iter(batch.raw_iter())
         .map(|message| async move {
-            if let Some(outcome) = super::qualification::consume_message(
-                message.body(),
-                env,
-                expected,
-                message.id(),
-                message.timestamp().as_millis(),
-            )
-            .await
-            {
-                if outcome.is_ok() {
-                    message.ack();
-                } else {
-                    message.retry();
-                }
-                return Ok::<_, worker::Error>(());
-            }
-            let Some(qualified) = qualified.as_ref() else {
-                message.retry();
-                return Ok(());
-            };
             let job: VerificationJob = match serde_wasm_bindgen::from_value(message.body()) {
                 Ok(job) => job,
                 Err(_) => {

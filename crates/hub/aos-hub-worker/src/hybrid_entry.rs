@@ -1,10 +1,10 @@
 //! Lean Cloudflare Workers entry points for the `hybrid` topology build.
 //!
 //! This entry module is compiled when the `worker-only` feature is disabled. It
-//! wires only the hybrid ingress/storage-work router, the `authority_issuer`
-//! role, and the direct-upload verification queue consumer, omitting `HubDb`,
-//! the request execution shards, `CoordinatorObject`, and `aos-hub-service`'s
-//! full Connect/Web/Auth/Indexer runtime.
+//! wires only the hybrid ingress/storage-work router and the direct-upload
+//! verification queue consumer, omitting `HubDb`, the request execution shards,
+//! `CoordinatorObject`, and `aos-hub-service`'s full Connect/Web/Auth/Indexer
+//! runtime.
 
 use worker::{Context, Env, Method, Request, Response, Result, ScheduleContext, ScheduledEvent};
 
@@ -32,25 +32,6 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     // This precedes every Native/service/bucket binding lookup.
     if crate::private_namespace::contains_private_namespace(req.url()?.path()) {
         return Response::error("not found", 404);
-    }
-
-    match env
-        .var("HUB_RUNTIME_ROLE")
-        .ok()
-        .map(|role| role.to_string())
-        .as_deref()
-    {
-        Some("authority_issuer") => return crate::hybrid_authority_issuer::fetch(req, &env).await,
-        None | Some("hub_executor") => {}
-        Some(_) => return Response::error("unknown runtime role", 503),
-    }
-    if env.secret("HUB_AUTHORITY_ISSUER_SEED").is_ok()
-        || env.secret("HUB_AUTHORITY_PUBLISHER_KEY").is_ok()
-    {
-        return Response::error("ordinary executor contains issuer capability", 503);
-    }
-    if req.url()?.path() == aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH {
-        return crate::hybrid_authority_issuer::forward(req, &env).await;
     }
 
     require_hybrid_topology(&env)?;

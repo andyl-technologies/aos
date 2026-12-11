@@ -405,8 +405,8 @@ async fn accepted_profile_without_actual_sql_authority_cannot_qualify_stored_rea
     )
     .unwrap();
     let work = super::super::RemoteStorageWorkClient::new(ORIGIN, "deployment-1".into(), &[11; 32])
-        .unwrap()
-        .with_mirror_profiles(accepted);
+        .unwrap();
+    let _ = accepted;
     // This private acknowledgement fixture establishes no SQL publication.
     work.published_bindings
         .write()
@@ -418,58 +418,7 @@ async fn accepted_profile_without_actual_sql_authority_cannot_qualify_stored_rea
         binding,
         work: Arc::new(work),
     };
-    let error = fetch.stored_inspection_profile().await.unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("physical authority does not exist"));
-}
-
-#[tokio::test]
-async fn external_mirror_shape_still_requires_actual_destination_acceptance() {
-    let (db, binding, _, _) = fixture().await;
-    let mut plan = plan(&binding);
-    let index = format!("objects/pack/pack-{}.idx", "a".repeat(64));
-    plan.operation = StorageWorkOperation::InspectStoredGitPack {
-        index_path: index.clone(),
-        selections: Vec::new(),
-        protected_profile_digest: "b".repeat(64),
-    };
-    plan.validate(&plan.deployment_id, plan.issued_at).unwrap();
-    plan.operation = StorageWorkOperation::FilterStoredGitPackTree {
-        query: MirrorPackTreeQuery {
-            index_path: index.clone(),
-            oid: "c".repeat(64),
-            names: vec!["entry".into()],
-            cursor: None,
-            protected_profile_digest: "b".repeat(64),
-        },
-    };
-    plan.validate(&plan.deployment_id, plan.issued_at).unwrap();
-    plan.operation = StorageWorkOperation::InspectMirrorPack {
-        inspection: aos_hub_db::mirror_inspection::MirrorPackInspection {
-            registry_id: 1,
-            registry_resource_version: 1,
-            mirror_resource_version: 1,
-            upstream_base: "https://upstream.example.invalid".into(),
-            index_path: index,
-            protected_profile_digest: "b".repeat(64),
-            selections: Vec::new(),
-        },
-    };
-    plan.validate(&plan.deployment_id, plan.issued_at).unwrap();
-
-    // Shape admission supplies no profile authority. Normal upstream inspection
-    // invokes this real destination selector before creating or dispatching its
-    // storage plan; an unqualified client cannot reach a provider exchange.
-    let work = super::super::RemoteStorageWorkClient::new(ORIGIN, "deployment-1".into(), &[11; 32])
-        .unwrap();
-    let error = work
-        .mirror_destination_profile_digest(&db, &binding)
-        .await
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("mirror requires independently accepted External provider evidence"));
+    assert!(fetch.stored_inspection_profile().await.is_err());
 }
 
 #[tokio::test]

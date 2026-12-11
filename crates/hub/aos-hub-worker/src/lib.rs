@@ -143,8 +143,6 @@ mod bridge_dispatch;
 #[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 mod maintenance;
 
-#[cfg(target_arch = "wasm32")]
-mod authority_issuer_storage;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod binding_custody;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -163,69 +161,29 @@ pub(crate) mod direct_digest;
 mod direct_guard;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod direct_upload;
-#[cfg(target_arch = "wasm32")]
-mod oci_cleanup;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "oci_cleanup/permission.rs"]
-mod oci_cleanup_permission_tests;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod oci_cleanup_state;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod oci_document_effect;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod oci_manifest_ingress;
-#[cfg(target_arch = "wasm32")]
-mod oci_projection;
-#[cfg(test)]
-#[path = "oci_projection/lifetime.rs"]
-mod oci_projection_lifetime;
-#[cfg(target_arch = "wasm32")]
-mod oci_sdk_emulation;
 #[cfg(target_arch = "wasm32")]
 pub use direct_upload::HybridDirectUpload;
 #[cfg(all(target_arch = "wasm32", feature = "do-e2e"))]
 mod e2e_surface;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod edgeratelimit;
-#[cfg(any(test, target_arch = "wasm32"))]
-pub mod external_object;
 #[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 mod frozen_surface_access;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod handlers;
 #[cfg(target_arch = "wasm32")]
 mod hybrid;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "external_object/request_capacity/progress.rs"]
-mod provider_response_progress_tests;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod runtime_gate;
-
-#[cfg(target_arch = "wasm32")]
-mod mirror_live;
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "mirror_live/batch.rs"]
-mod mirror_live_batch_tests;
 
 #[cfg(target_arch = "wasm32")]
 mod digest;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod documentation_projection;
 
-#[cfg(target_arch = "wasm32")]
-pub mod hybrid_authority;
-#[cfg(target_arch = "wasm32")]
-pub mod hybrid_authority_issuer;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod hybrid_authority_issuer_clock;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod hybrid_authority_issuer_deadline;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod hybrid_authority_not_before;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod hybrid_authority_state;
 #[cfg(target_arch = "wasm32")]
 pub mod hybrid_binding;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -243,7 +201,6 @@ mod validated_cache;
 // Pure (no `worker`/wasm dependency) DO-SQLite placeholder translation, so it
 // is unit-tested on the native target too — see [`placeholder`].
 mod hybrid_front;
-mod mirror_import;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub(crate) mod pitr;
 #[cfg(feature = "worker-only")]
@@ -251,10 +208,6 @@ pub mod placeholder;
 mod private_namespace;
 pub(crate) mod r2_adapter;
 
-#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
-mod oci_inventory_plan;
-#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
-mod oci_inventory_surface;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 mod remotebackend;
 #[cfg(feature = "worker-only")]

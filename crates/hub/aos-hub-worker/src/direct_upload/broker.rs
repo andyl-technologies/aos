@@ -134,7 +134,6 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
             response.errors = reply.errors.clone();
             let outcomes = bounded(
                 reply.admissions.iter().map(|admission| async {
-                    let diagnostics = super::qualification_failure::Diagnostics::for_begin();
                     let result = async {
                         begin_with_signal(
                             env,
@@ -142,7 +141,6 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                             admission,
                             &context,
                             Some(request.inner().signal()),
-                            Some(&diagnostics),
                         )
                         .await?;
                         let state = reply
@@ -158,11 +156,7 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                     }
                     .await;
                     if result.is_err() {
-                        // Fixed phases preserve diagnostics without provider error payloads.
-                        let refusal = super::qualification_failure::refused(Some(&diagnostics));
-                        if let Ok(message) = serde_json::to_string(&refusal) {
-                            worker::console_error!("direct_upload_begin_refused {}", message);
-                        }
+                        worker::console_error!("direct_upload_begin_refused");
                     }
                     (&admission.intent.client_operation_id, result)
                 }),
@@ -984,13 +978,7 @@ async fn capabilities_inner(
     } else {
         (None, None, None)
     };
-    let profiles =
-        crate::external_object::resolve_external_profiles(env, &challenge.external_selectors)
-            .await?;
-    let external_profiles = profiles
-        .into_iter()
-        .map(|profile| DirectProtectedExternalProfile::new(profile, qualified.runtime.clone()))
-        .collect::<Result<Vec<_>>>()?;
+    let external_profiles = Vec::new();
     challenge.validate(&deployment, &origin, qualified.latest_now()?)?;
     sign_direct_storage_capabilities_reply(
         key,

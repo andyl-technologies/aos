@@ -119,19 +119,6 @@ impl DurableObject for HybridDirectUpload {
     }
 
     async fn fetch(&self, mut request: Request) -> worker::Result<Response> {
-        if request.url()?.path() == "/qualification" {
-            let _gate = self.gate.lock().await;
-            return super::qualification::physical(&mut request, &self.env, &self.state).await;
-        }
-        if request.url()?.path() == "/qualification-queue" {
-            let _gate = self.gate.lock().await;
-            return super::qualification::queue_physical(&mut request, &self.env, &self.state)
-                .await;
-        }
-        if request.url()?.path() == "/conformance" {
-            let _gate = self.gate.lock().await;
-            return super::conformance::physical(&mut request, &self.env, &self.state).await;
-        }
         match self.handle(&mut request).await {
             Ok(reply) => Response::from_json(&reply),
             Err(error) => {

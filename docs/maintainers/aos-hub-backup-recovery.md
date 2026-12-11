@@ -11,7 +11,7 @@ a full backup; the complete recovery procedure below is optional for staging.
 Database resets and destructive rebuilds still require explicit approval.
 
 All three deployment modes share the relational schema identity
-`aos-hub/canonical-serving/27` (`27` ordered migrations in
+`aos-hub/canonical-serving/29` (`29` ordered migrations in
 `crates/hub/aos-hub-db/src/db/mod.rs`). Verify the active schema identity
 matches the target binary before restoring state.
 
@@ -26,7 +26,7 @@ than a Cloudflare Durable Object:
   (or managed cloud PostgreSQL automated PITR snapshots) together with
   `secret.key` / `HUB_SEAL_KEY`, `HUB_JWT_SECRET`, and an object-storage
   inventory. Restore into an empty database with `pg_restore --clean --if-exists --dbname="$DATABASE_URL" hub-*.dump`,
-  start the matching `aos-hub` binary, and verify with `curl -fsS .../health`
+  start the matching `aos-hub` binary, and verify with `curl -fsS .../-/health`
   and `aos hub doctor`.
 - **SQLite (`hub.db`)**: stop `aos-hub.service` (or use SQLite's online backup
   API so WAL state is captured consistently) and archive `hub.db`, any

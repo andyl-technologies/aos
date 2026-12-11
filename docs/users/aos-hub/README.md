@@ -53,14 +53,8 @@ Use these as reference once the Hub is running:
   patterns.
 - [Set up a delivery destination](delivery.md) connects existing CDN and storage
   infrastructure through reviewed setup, verification, and activation.
-- [Qualify and activate hybrid direct uploads](direct-upload.md) covers the
-  Native + Workers Hybrid deployment, direct-upload qualification, and
-  activation.
-- [Review direct-upload qualification evidence](direct-upload-review.md) covers
-  preparing and signing independent direct-upload qualification artifacts.
-- [Bootstrap external authority qualification](authority-bootstrap.md) exports
-  reviewed SQL metadata and hydrates current binding credentials through the
-  protected Worker control interface.
+- [Configure hybrid direct uploads](direct-upload.md) covers managed R2
+  direct-upload configuration, verification queues, and runtime safeguards.
 - [Serve OCI containers](oci-containers.md) covers Docker, Podman, nerdctl, and
   ORAS workflows, rollout gates, and pull and push behavior; the
   [OCI GC runbook](oci-gc.md) covers container administration and garbage

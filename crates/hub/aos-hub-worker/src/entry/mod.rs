@@ -413,24 +413,6 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         return Response::error("not found", 404);
     }
 
-    match env
-        .var("HUB_RUNTIME_ROLE")
-        .ok()
-        .map(|role| role.to_string())
-        .as_deref()
-    {
-        Some("authority_issuer") => return crate::hybrid_authority_issuer::fetch(req, &env).await,
-        None | Some("hub_executor") => {}
-        Some(_) => return Response::error("unknown runtime role", 503),
-    }
-    if env.secret("HUB_AUTHORITY_ISSUER_SEED").is_ok()
-        || env.secret("HUB_AUTHORITY_PUBLISHER_KEY").is_ok()
-    {
-        return Response::error("ordinary executor contains issuer capability", 503);
-    }
-    if req.url()?.path() == aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH {
-        return crate::hybrid_authority_issuer::forward(req, &env).await;
-    }
     let hybrid = hybrid_mode(&env)?;
     if hybrid && req.url()?.path() == DEPLOYMENT_ID_PATH {
         if !matches!(req.method(), Method::Get | Method::Head) {
@@ -493,11 +475,6 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
             Response::ok(deployment_id)?
         };
         return Ok(response.with_headers(headers));
-    }
-
-    #[cfg(feature = "do-e2e")]
-    if req.method() == Method::Post && req.url()?.path() == "/_e2e/external-copy-stream" {
-        return crate::external_object::copy_conformance_fetch(req, &env).await;
     }
 
     #[cfg(feature = "do-e2e")]

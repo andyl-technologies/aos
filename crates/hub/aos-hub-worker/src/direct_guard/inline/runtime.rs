@@ -47,7 +47,6 @@ pub(crate) async fn physical_fetch(
 async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<InlineReply> {
     let turn = authenticate(request, env).await?;
     let storage = state.storage();
-    crate::mirror_import::runtime::deny_other_owner(&storage).await?;
 
     let qualified = QualifiedConfig::load(env).await?;
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
