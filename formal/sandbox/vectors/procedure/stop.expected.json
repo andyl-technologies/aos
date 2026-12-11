@@ -5,7 +5,6 @@
   "thaw 42",
   "stop sandbox 42",
   "stop sockets 42",
-  "stop proxy 42",
   "unstage 42",
   "stop publish 42",
   "call aos-sbx-bind down --id=42",

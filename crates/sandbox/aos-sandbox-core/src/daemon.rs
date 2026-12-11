@@ -65,8 +65,6 @@ pub enum FileWrite {
 pub enum UnitGroup {
     /// Main sandbox unit `aos-sandbox-<ID>.service`.
     Sandbox,
-    /// Nix proxy unit `aos-sandbox-<ID>-nix.service`.
-    Proxy,
     /// Forwarded socket `.socket`/`.service` pairs.
     Sockets,
     /// Published port `.socket`/`.service` pairs.
@@ -79,7 +77,6 @@ impl UnitGroup {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Sandbox => "sandbox",
-            Self::Proxy => "proxy",
             Self::Sockets => "sockets",
             Self::Publish => "publish",
         }
@@ -156,7 +153,6 @@ pub fn raise(id: u64, part: Part) -> Vec<Effect> {
         Part::Publish => vec![Effect::Start(UnitGroup::Publish, id)],
         Part::Unit => vec![
             Effect::Stage(id),
-            Effect::Start(UnitGroup::Proxy, id),
             Effect::Start(UnitGroup::Sockets, id),
             Effect::Start(UnitGroup::Sandbox, id),
             Effect::Unstage(id),
@@ -172,7 +168,6 @@ pub fn lower(id: u64, part: Part) -> Vec<Effect> {
             Effect::Thaw(id),
             Effect::Stop(UnitGroup::Sandbox, id),
             Effect::Stop(UnitGroup::Sockets, id),
-            Effect::Stop(UnitGroup::Proxy, id),
             Effect::Unstage(id),
         ],
         Part::Publish => vec![Effect::Stop(UnitGroup::Publish, id)],

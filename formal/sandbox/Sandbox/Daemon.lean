@@ -97,8 +97,6 @@ inductive File where
 inductive Units where
   /-- `Layout.unit`: the sandbox itself. -/
   | sandbox
-  /-- `Layout.proxyUnit`. -/
-  | proxy
   /-- One socket and service pair per forwarded socket. -/
   | sockets
   /-- One socket and service pair per published port. -/
@@ -149,12 +147,12 @@ def raise (id : Nat) : Part → List Effect
   | .store => [.call (.storeSync id)]
   | .binds => [.call (.bindSync id)]
   | .publish => [.start .publish id]
-  | .unit => [.stage id, .start .proxy id, .start .sockets id, .start .sandbox id, .unstage id]
+  | .unit => [.stage id, .start .sockets id, .start .sandbox id, .unstage id]
 
 /-- What destroys a part. Stopping the unit thaws it first: a frozen unit
 cannot act on its stop signal. -/
 def lower (id : Nat) : Part → List Effect
-  | .unit => [.thaw id, .stop .sandbox id, .stop .sockets id, .stop .proxy id, .unstage id]
+  | .unit => [.thaw id, .stop .sandbox id, .stop .sockets id, .unstage id]
   | .publish => [.stop .publish id]
   | .binds => [.call (.bindDown id)]
   | .store => [.call (.storeDown id)]

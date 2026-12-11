@@ -6,7 +6,7 @@ import Reference.Schema
 Each command reads one JSON input and answers with the definitions an
 implementation must reproduce exactly: spec validation and policy, the unit's
 properties and arguments, firewall text and verdicts, the command line, the
-daemon's procedures, framing, PID 1's replies, the Nix proxy's table, tree
+daemon's procedures, framing, PID 1's replies, tree
 copying, names and places, admission, command environments, value parsing,
 and audit records. Each namespace documents its input and output.
 -/
@@ -227,7 +227,6 @@ def checkName : Check → String
 
 def unitsName : Units → String
   | .sandbox => "sandbox"
-  | .proxy => "proxy"
   | .sockets => "sockets"
   | .publish => "publish"
 
