@@ -14,6 +14,8 @@ public/  |  private/<name>/        everything one domain owns (domainPrefix)
 <domain>/packs/                    every pack and index       (packsPrefix)
 gc/trash/                          every main-store tombstone (trashPrefix)
 gc/trash-wal/                      every WAL delta tombstone  (walTrashPrefix)
+gc/trash-meta/                     every metadata tombstone   (metaTrashPrefix)
+gc/quarantine-wal/                 every WAL quarantine       (walQuarantinePrefix)
 ```
 
 A prefix always ends in `/`, so it matches whole components only:
@@ -28,8 +30,8 @@ prefix, so listing or copying a domain never returns the collector's state.
   components begin with that prefix's components.
 * `list_domain`: a domain's prefix holds exactly that domain's packs and
   indexes.
-* `list_packs`, `list_trash`, `list_walTrash`: what each collector listing
-  returns.
+* `list_packs`, `list_trash`, `list_walTrash`, `list_metaTrash`,
+  `list_walQuarantine`: what each collector listing returns.
 * `list_domain_catalog`, `list_manifests`, `list_hotcache`, `list_shards`,
   `list_packDir`, `list_snapshots`, `list_endorsements`, `list_leases`: what
   each catalog and provenance listing returns.
@@ -120,6 +122,8 @@ theorem split_domain {key : Key} {d : Domain} {tail : List Bytes}
   | lease => exact absurd parts (outside (by decide) (by decide))
   | tombstone d' id nonce => exact absurd parts (outside (by decide) (by decide))
   | walTombstone d' writer id nonce => exact absurd parts (outside (by decide) (by decide))
+  | metaTombstone d' id => exact absurd parts (outside (by decide) (by decide))
+  | walQuarantine d' writer seq => exact absurd parts (outside (by decide) (by decide))
   | pack d' id nonce =>
     obtain ⟨rfl, rfl⟩ := domainParts_append_inj parts
     exact .inl ⟨id, nonce, rfl, rfl⟩
@@ -176,6 +180,8 @@ theorem list_trash {key : Key} (valid : key.valid = true) :
     | lease => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | tombstone d id nonce => exact ⟨d, id, nonce, rfl⟩
     | walTombstone _ _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | metaTombstone _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | walQuarantine _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | pack d id nonce => exact absurd parts (inDomain d _)
     | index d id nonce => exact absurd parts (inDomain d _)
   · rintro ⟨d, id, nonce, rfl⟩
@@ -206,10 +212,76 @@ theorem list_walTrash {key : Key} (valid : key.valid = true) :
     | lease => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | tombstone _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | walTombstone d writer id nonce => exact ⟨d, writer, id, nonce, rfl⟩
+    | metaTombstone _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | walQuarantine _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
     | pack d id nonce => exact absurd parts (inDomain d _)
     | index d id nonce => exact absurd parts (inDomain d _)
   · rintro ⟨d, writer, id, nonce, rfl⟩
     exact ⟨domainParts d ++ [writer, packStem id nonce], by simp, rfl⟩
+
+/-- `gc/trash-meta/`: prefix for two-phase catalog metadata tombstones
+(`hotcache`, `shards`, `pack-dir`). -/
+def metaTrashPrefix : Bytes :=
+  listPrefix [gcPart, trashMetaPart]
+
+/-- Listing with `gc/trash-meta/` returns exactly the catalog metadata
+tombstones. -/
+theorem list_metaTrash {key : Key} (valid : key.valid = true) :
+    metaTrashPrefix <+: render key ↔ ∃ d id, key = .metaTombstone d id := by
+  have clean : NoSlash [gcPart, trashMetaPart] := .cons (by decide) (.cons (by decide) .nil)
+  rw [metaTrashPrefix, listed_iff valid (List.cons_ne_nil _ _) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    have notPublic : gcPart ≠ publicPart := by decide
+    have notPrivate : gcPart ≠ privatePart := by decide
+    have inDomain : ∀ (d : Domain) (rest : List Bytes),
+        domainParts d ++ rest ≠ [gcPart, trashMetaPart] ++ back := by
+      intro d rest same
+      exact (domainParts_head same.symm).elim notPublic notPrivate
+    cases key with
+    | store => exact absurd (List.cons.inj parts).1 (by decide)
+    | probe nonce => exact absurd (List.cons.inj parts).1 (by decide)
+    | lease => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | tombstone _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | walTombstone _ _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | metaTombstone d id => exact ⟨d, id, rfl⟩
+    | walQuarantine _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | pack d id nonce => exact absurd parts (inDomain d _)
+    | index d id nonce => exact absurd parts (inDomain d _)
+  · rintro ⟨d, id, rfl⟩
+    exact ⟨domainParts d ++ [hexId id], by simp, rfl⟩
+
+/-- `gc/quarantine-wal/`: prefix for quarantined stuck/corrupt WAL segment
+markers. -/
+def walQuarantinePrefix : Bytes :=
+  listPrefix [gcPart, quarantineWalPart]
+
+/-- Listing with `gc/quarantine-wal/` returns exactly the WAL quarantine
+markers. -/
+theorem list_walQuarantine {key : Key} (valid : key.valid = true) :
+    walQuarantinePrefix <+: render key ↔ ∃ d writer seq, key = .walQuarantine d writer seq := by
+  have clean : NoSlash [gcPart, quarantineWalPart] := .cons (by decide) (.cons (by decide) .nil)
+  rw [walQuarantinePrefix, listed_iff valid (List.cons_ne_nil _ _) clean]
+  constructor
+  · rintro ⟨back, -, parts⟩
+    have notPublic : gcPart ≠ publicPart := by decide
+    have notPrivate : gcPart ≠ privatePart := by decide
+    have inDomain : ∀ (d : Domain) (rest : List Bytes),
+        domainParts d ++ rest ≠ [gcPart, quarantineWalPart] ++ back := by
+      intro d rest same
+      exact (domainParts_head same.symm).elim notPublic notPrivate
+    cases key with
+    | store => exact absurd (List.cons.inj parts).1 (by decide)
+    | probe nonce => exact absurd (List.cons.inj parts).1 (by decide)
+    | lease => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | tombstone _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | walTombstone _ _ _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | metaTombstone _ _ => exact absurd (List.cons.inj (List.cons.inj parts).2).1 (by decide)
+    | walQuarantine d writer seq => exact ⟨d, writer, seq, rfl⟩
+    | pack d id nonce => exact absurd parts (inDomain d _)
+    | index d id nonce => exact absurd parts (inDomain d _)
+  · rintro ⟨d, writer, seq, rfl⟩
+    exact ⟨domainParts d ++ [writer, seqText seq], by simp, rfl⟩
 
 /-! ## Catalog, Provenance & Per-Domain Lease Listing Prefixes -/
 
@@ -574,7 +646,8 @@ theorem catalog_prefixes_disjoint_format_key {k : Key} {d : Domain} {target : Di
     have clean : NoSlash [provenancePart, recallsPart] := .cons (by decide) (.cons (by decide) .nil)
     obtain ⟨back, -, parts⟩ := (listed_iff valid (by simp) clean).mp hPref
     cases k with
-    | store | probe _ | lease | tombstone _ _ _ | walTombstone _ _ _ _ =>
+    | store | probe _ | lease | tombstone _ _ _ | walTombstone _ _ _ _
+    | metaTombstone _ _ | walQuarantine _ _ _ =>
       simp only [Key.parts, List.cons_append, List.nil_append, List.cons.injEq] at parts
       exact absurd parts.1 (by decide)
     | pack dom _ _ | index dom _ _ =>
@@ -592,13 +665,15 @@ theorem catalog_prefixes_disjoint_format_key {k : Key} {d : Domain} {target : Di
   · exact check leasesPart [] (by decide) (by decide) .nil
 
 /-- Reverse prefix-disjointness direction: none of the main-store listing
-prefixes (`packsPrefix`, `trashPrefix`, `walTrashPrefix`) ever match any valid
-`CatalogKey`. -/
+prefixes (`packsPrefix`, `trashPrefix`, `walTrashPrefix`, `metaTrashPrefix`,
+`walQuarantinePrefix`) ever match any valid `CatalogKey`. -/
 theorem format_prefixes_disjoint_catalog_key {ck : CatalogKey} {d : Domain}
     (valid : ck.valid = true) (named : domainValid d = true) :
     ¬ (packsPrefix d <+: ck.render) ∧
     ¬ (trashPrefix <+: ck.render) ∧
-    ¬ (walTrashPrefix <+: ck.render) := by
+    ¬ (walTrashPrefix <+: ck.render) ∧
+    ¬ (metaTrashPrefix <+: ck.render) ∧
+    ¬ (walQuarantinePrefix <+: ck.render) := by
   have checkDom : ∀ (sub : Bytes) (rest : List Bytes),
       sub ≠ manifestsPart → sub ≠ catalogPart → sub ≠ provenancePart → sub ≠ leasesPart →
       (0x2F : UInt8) ∉ sub → NoSlash rest →
@@ -636,10 +711,12 @@ theorem format_prefixes_disjoint_catalog_key {ck : CatalogKey} {d : Domain}
     | «recall» _ _ | compactLease _ =>
       simp only [CatalogKey.parts, CatalogKey.domain?] at parts
       exact (domainParts_head parts.symm).elim (by decide) (by decide)
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · exact checkDom packsPart [] (by decide) (by decide) (by decide) (by decide) (by decide) .nil
   · exact checkGc trashPart (by decide)
   · exact checkGc trashWalPart (by decide)
+  · exact checkGc trashMetaPart (by decide)
+  · exact checkGc quarantineWalPart (by decide)
 
 /-- Unified `<domain>/` partition across `Format.Keys.Key` and `CatalogKey`:
 a valid key in either family lies under `domainPrefix d` iff it belongs to

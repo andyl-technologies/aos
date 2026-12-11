@@ -98,7 +98,7 @@ commit its tree and parents, a node its children, a manifest its chunks).
 * `ScopedStore.probePrefix_faithful`: a faithful `readWrite` prefix passes the prefix probe when `<prefix_>PROBE/<nonce>` resolves to the same route as `prefix_`.
 * `ScopedStore.probePrefix_createOnly_faithful`: a faithful `createOnly` prefix passes the prefix probe without needing `swap` or `delete` permissions.
 * `ScopedStore.probePrefix_rejects_unconditional`: an unconditional bucket backend that ignores conditional headers fails the prefix probe under every route mode.
-* `ScopedStore.probePrefix_clean`: the prefix probe leaves every key in every physical bucket unchanged (except the per-invocation `PROBE/<nonce>` key on `createOnly` prefixes).
+* `ScopedStore.probePrefix_clean`: the prefix probe leaves every key in every physical bucket unchanged (except the per-invocation `PROBE/<nonce>` key on `createOnly` and `createSwap` prefixes).
 * `readOnly_only_reads`: a read-only store is never changed.
 * `probeStore_clean`: the probe leaves every key in the bucket unchanged, whether or not the probe key was vacant.
 * `Resolvable.readable`: what `has` reports can be read.
@@ -1028,7 +1028,7 @@ structure Route (credId bucketId : Type) where
   cred : credId
   /-- Physical bucket identifier addressed by this route. -/
   bucket : bucketId
-  /-- Whether this credential permits `readWrite`, `createOnly`, or `readOnly`. -/
+  /-- Whether this credential permits `readWrite`, `createSwap`, `createOnly`, or `readOnly`. -/
   mode : Mode
   deriving DecidableEq, Repr
 
@@ -1164,9 +1164,9 @@ namespace ScopedStore
 variable {credId bucketId ν : Type}
 
 /-- Applies a request through longest-prefix routing while enforcing the
-matched route's `Mode` (`readWrite`, `createOnly`, or `readOnly`) on the
-route's physical bucket. Returns `none` (leaving every bucket unchanged) when
-no route matches or the matched credential forbids the request. -/
+matched route's `Mode` (`readWrite`, `createSwap`, `createOnly`, or `readOnly`)
+on the route's physical bucket. Returns `none` (leaving every bucket unchanged)
+when no route matches or the matched credential forbids the request. -/
 def applyWith [DecidableEq bucketId] (applyBucket : Bucket Bytes ν → Request Bytes ν → Answer ν × Bucket Bytes ν)
     (store : ScopedStore credId bucketId ν) (req : Request Bytes ν) :
     Option (Answer ν) × ScopedStore credId bucketId ν :=
@@ -1223,14 +1223,14 @@ theorem shared_bucket_read_after_write [DecidableEq bucketId]
     (store : ScopedStore credId bucketId ν) {key : Bytes} {val : ν}
     {wRoute rRoute : Route credId bucketId}
     (hW : matchRoute store.routes key = some wRoute)
-    (hWritable : wRoute.mode = .readWrite ∨ wRoute.mode = .createOnly)
+    (hWritable : wRoute.mode = .readWrite ∨ wRoute.mode = .createSwap ∨ wRoute.mode = .createOnly)
     (hVacant : (store.backend wRoute.bucket).entries key = none)
     (hSameBucket : rRoute.bucket = wRoute.bucket) :
     let (_, store') := store.apply (.create key val)
     (store'.backend rRoute.bucket).entries key =
       some ⟨val, (store.backend wRoute.bucket).nextTag,
         (store.backend wRoute.bucket).now, (store.backend wRoute.bucket).now⟩ := by
-  rcases hWritable with hMode | hMode <;>
+  rcases hWritable with hMode | hMode | hMode <;>
     simp [apply, applyWith, Request.key, hW, hMode, Mode.allows, Bucket.apply, Bucket.write,
       hVacant, hSameBucket]
 
@@ -1361,6 +1361,8 @@ def probeCreateSwap {σ : Type} [DecidableEq ν] (run : σ → Request Bytes ν 
     (s : σ) (key : Bytes) (a b : ν) : Bool × σ :=
   if a = b then (false, s)
   else
+    let (r₀, s) := run s (.swap key 0 b)
+    let (r₀', s) := run s (.get key)
     let (r₁, s) := run s (.create key a)
     match r₁ with
     | .created t =>
@@ -1373,7 +1375,8 @@ def probeCreateSwap {σ : Type} [DecidableEq ν] (run : σ → Request Bytes ν 
       let passed :=
         match r₅ with
         | .swapped u =>
-          u != t && r₂ = .taken && r₃ = .found a t && r₄ = .mismatch &&
+          r₀ = .mismatch && r₀' = .absent &&
+            u != t && r₂ = .taken && r₃ = .found a t && r₄ = .mismatch &&
             r₆ = .mismatch && r₇ = .found b u
         | _ => false
       (passed, s)
@@ -1389,8 +1392,10 @@ theorem probeCreateSwap_no_delete {σ : Type} [DecidableEq ν]
   by_cases hEq : a = b
   · simp [hEq]
   · simp only [hEq, ite_false]
-    rw [hAgree s (.create key a) (by intro _ h; cases h)]
-    cases hR1 : (run₂ s (.create key a)).1 with
+    rw [hAgree s (.swap key 0 b) (by intro _ h; cases h)]
+    rw [hAgree _ (.get key) (by intro _ h; cases h)]
+    rw [hAgree _ (.create key a) (by intro _ h; cases h)]
+    cases hR1 : (run₂ (run₂ (run₂ s (.swap key 0 b)).2 (.get key)).2 (.create key a)).1 with
     | created t =>
       dsimp only
       rw [hAgree _ (.create key b) (by intro _ h; cases h)]
@@ -1414,7 +1419,8 @@ theorem probeCreateSwap_rejects_no_swap {σ : Type} [DecidableEq ν]
     split
     · rename_i t _
       dsimp only
-      cases h5 : (run (run (run (run (run s (.create key a)).2 (.create key b)).2 (.get key)).2
+      cases h5 : (run (run (run (run (run (run (run s (.swap key 0 b)).2 (.get key)).2
+          (.create key a)).2 (.create key b)).2 (.get key)).2
           (.swap key (t + 1) b)).2 (.swap key t b)).1 with
       | swapped u => exact absurd h5 (hNoSwap _ t b u)
       | _ => rfl
@@ -1616,9 +1622,19 @@ theorem probePrefix_clean [DecidableEq credId] [DecidableEq bucketId] [Decidable
             · simp [hMode, probeCreateSwap, eq]
             · cases hExist : (store.backend route.bucket).entries (prefixProbeKey prefix_ hexNonce) with
               | some e =>
-                simp only [probeCreateSwap, eq, ite_false, applyWith, hm, hMode, Mode.allows, Request.key,
-                  ite_true, Bucket.apply, hExist]
-                split <;> simp_all
+                by_cases hTag : e.tag = 0
+                · by_cases hb : bkt = route.bucket
+                  · subst hb
+                    simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows,
+                      Request.key, Bucket.apply, Bucket.write, hExist, hTag, hk]
+                  · simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows,
+                      Request.key, Bucket.apply, Bucket.write, hExist, hTag, hb]
+                · by_cases hb : bkt = route.bucket
+                  · subst hb
+                    simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows,
+                      Request.key, Bucket.apply, hExist, hTag]
+                  · simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows,
+                      Request.key, Bucket.apply, hExist, hTag, hb]
               | none =>
                 by_cases hb : bkt = route.bucket
                 · subst hb

@@ -1,0 +1,8 @@
+{
+  "encode": {
+    "type": "wal_quarantine",
+    "epoch": 7,
+    "quarantinedAt": 400,
+    "reason": "corrupt"
+  }
+}

@@ -124,7 +124,7 @@ reproduce, the user it runs as, and what it must never hold.
 | Program | Role |
 | --- | --- |
 | `terrane` | Command line: commit, checkout, fork, merge, fold, diff, log, blame, tag, delete, promote, endorse, recall, push, pull, mount, token, compact, gc. |
-| `terraned` | Gateway: the 13-route HTTP protocol in front of a store, authorization, and the protocol surfaces. |
+| `terraned` | Gateway: the 15-route HTTP protocol in front of a store, authorization, and the protocol surfaces. |
 | `terrane-gc` | The unified catalog collector. |
 | `terrane-compact` | Optional maintenance/compaction daemon: compacts WAL segments into immutable L1 manifests and refreshes short-TTL snapshot Timestamps; never deletes WALs or old packs. |
 | `terrane-cached` | Host cache: verified chunks and sealed files on one machine, leases, eviction, quota. |
@@ -363,6 +363,8 @@ def allDomainTags : List Bytes :=
   , Multimap.manifestDomain
   , Multimap.shardDomain
   , Multimap.hotcacheDomain
+  , Multimap.packDirShardDomain
+  , Multimap.packDirRootDomain
   , Provenance.endorsementDomain
   , Provenance.recallDomain
   , Provenance.snapshotDomain
@@ -379,7 +381,7 @@ def allDomainTags : List Bytes :=
   , Refs.refOpMetaDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 36 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 38 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

@@ -246,8 +246,9 @@ structure Shelf where
   /-- Writer-scoped WAL delta packs: `(writer, packId, nonce)` and stored index. -/
   walPacks : List ((Bytes × Digest × Bytes) × Pack.Index) := []
   /-- Tombstones on writer-scoped WAL delta packs: `(writer, packId, nonce, tombstoneTime)`.
-  Filters out tombstoned uploads from dedup, reads, and WAL segment references,
-  closing the dedup-vs-GC TOCTOU on `walPackPut`. -/
+  Filters tombstoned uploads out of `has`, `walPackPut` dedup, and new WAL
+  segment references (closing the dedup-vs-GC TOCTOU) while keeping them
+  readable via `packGet` / `index` / `presign` until phase-2 deletion. -/
   walTombstones : List (Bytes × Digest × Bytes × Nat) := []
   deriving DecidableEq, Repr
 

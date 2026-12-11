@@ -1,6 +1,7 @@
 import Terrane.Authz
 import Terrane.Blake3
 import Terrane.Cache.Oci.Names
+import Terrane.Format.Manifest
 import Terrane.Format.Node
 import Terrane.Multimap.Core
 import Terrane.Multimap.Retention
@@ -365,9 +366,9 @@ structure BlobMeta where
   contentRef : ContentRef
   deriving DecidableEq, Repr
 
-/-- Default inline-chunk `BlobMeta` for `bytes` (`Ident.id .chunk bytes`). -/
+/-- Canonical `TRNPACK` `BlobMeta` for `bytes` using `Format.Manifest.store`. -/
 def inlineBlobMeta (bytes : Bytes) : BlobMeta :=
-  ⟨bytes.length, .inline (Ident.id .chunk bytes)⟩
+  ⟨bytes.length, (Format.Manifest.store bytes).1⟩
 
 /-- Persisted metadata stored alongside a manifest or image index under
 `m/<repo>:<digest>`. -/
@@ -381,7 +382,7 @@ structure ManifestMeta where
   /-- Optional OCI v1.1 `subject` manifest digest. -/
   subject : Option Bytes
   /-- `TRNPACK` `ContentRef` storing the manifest JSON bytes. -/
-  contentRef : ContentRef := .inline Wal.genesisHash
+  contentRef : ContentRef
   deriving DecidableEq, Repr
 
 /-- Canonical CBOR layout for `BlobMeta`: `[uint size, contentValue contentRef]`. -/
@@ -1714,7 +1715,7 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
         | .digest _ => (st.tags, st.attributions, st.batch)
       .ok { st with tags := tags', attributions := attrs', batch := batch', now := st.now + 1 }
     | none =>
-      let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject, .inline (Ident.id .chunk bytes)⟩
+      let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject, (Format.Manifest.store bytes).1⟩
       let mk := manifestKey repo d
       let mEntry := mkOciWalEntry mk (ociManifestContentId bytes)
         (manifestMetaLayout.encode mmeta) st.now
@@ -2193,7 +2194,7 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                                 have hDigValid : (parseDigest (digestOf bytes)).isSome = true := by
                                   rw [parseDigest_digestOf]; rfl
                                 refine ⟨hRepo, hSValid, hDigValid, hLen, bytes,
-                                  ⟨mediaType, refs, manifestRefs, some subj, .inline (Ident.id .chunk bytes)⟩,
+                                  ⟨mediaType, refs, manifestRefs, some subj, (Format.Manifest.store bytes).1⟩,
                                   ?_, rfl, rfl, rfl⟩
                                 dsimp only
                                 rw [lookup_upsertAssoc]

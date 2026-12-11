@@ -7,7 +7,10 @@ import Terrane.Collect.Catalog
 import Terrane.Domains.CatalogPromote
 import Terrane.Provenance.Router
 import Terrane.Nix.Catalog
+import Terrane.Nix.Serve
 import Terrane.Cache.Reapi
+import Terrane.Cache.Oci
+import Terrane.Cache.Actions
 
 /-!
 # Reference executable commands for WAL, Multimap, Provenance, and Catalog projections
@@ -1977,6 +1980,57 @@ private def runMultimap (j : Json) : Except String Json := do
       ("evicted", Json.arr (plan.evictedVariants.map fun v => Json.str (toText v.metadata)).toArray),
       ("fixpointSurviving", Json.arr (fpPlan.survivingVariants.map fun v => Json.str (toText v.metadata)).toArray)
     ]
+  | "packDir" =>
+    let entriesJson ← j.getObjValAs? (List Json) "entries"
+    let rawEntries : Multimap.PackDir ← entriesJson.mapM fun ej => do
+      let objId := mkDigest (← ej.getObjValAs? String "object")
+      let dom ← parseDomainStr (← optFieldAs? (α := String) ej "domain" "public")
+      let packId := mkDigest (← ej.getObjValAs? String "pack")
+      let nonce := utf8 (← optFieldAs? (α := String) ej "nonce" "0123456789abcdef")
+      let offset ← ej.getObjValAs? Nat "offset"
+      let length ← ej.getObjValAs? Nat "length"
+      let entry : Multimap.PackDirEntry := ⟨.main dom packId nonce, offset, length⟩
+      pure (objId, entry)
+    let dir := Multimap.normalizePackDir rawEntries
+    let shards := Multimap.prollyPackDirShards dir
+    let root := Multimap.packDirTreeRoot dir
+    let metas : List Multimap.PackDirShardMeta := shards.map fun (sm, _) => sm
+    let fetchShard (sid : Digest) : Option Multimap.PackDir :=
+      (shards.find? fun p => p.1.shardId == sid).map Prod.snd
+    let indexEnc := Multimap.packDirIndexLayout.encode metas
+    let indexRt := Multimap.packDirIndexLayout.decode indexEnc == some metas
+    let shardsRt := shards.all fun (_, es) =>
+      Multimap.packDirShardLayout.decode (Multimap.packDirShardLayout.encode es) == some es
+    let man : Multimap.Manifest := {
+      catalogId := defaultCatalogId, domain := .public, seq := 1,
+      treeRoot := Multimap.multimapRoot [], packDirRoot := root,
+      watermarks := [], recallRoot := (Provenance.RecallSet.mk []).root,
+      compactorEpoch := 1, createdAt := 100
+    }
+    let badMan : Multimap.Manifest := { man with packDirRoot := mkDigest "forged-packdir-root" }
+    let queryHit := mkDigest (← j.getObjValAs? String "queryHit")
+    let queryMiss := mkDigest (← j.getObjValAs? String "queryMiss")
+    let hitRes := Multimap.lookupPackDirShard root metas fetchShard queryHit
+    let missRes := Multimap.lookupPackDirShard root metas fetchShard queryMiss
+    let forgedShardRes := match shards with
+      | [] => true
+      | (sm, es) :: rest =>
+        let tampered : List (Multimap.PackDirShardMeta × Multimap.PackDir) :=
+          ({ sm with shardId := mkDigest "tampered-shard" }, es) :: rest
+        Multimap.packDirIndexRootWith Blake3.hash256 (tampered.map Prod.fst) != root
+    return Json.mkObj [
+      ("entryCount", toJson dir.length),
+      ("canonical", Json.bool (Multimap.packDirCanonical dir)),
+      ("shardCount", toJson shards.length),
+      ("indexRoundTrip", Json.bool indexRt),
+      ("shardsRoundTrip", Json.bool shardsRt),
+      ("manifestMatches", Json.bool (man.packDirMatches dir)),
+      ("forgedManifestRejected", Json.bool (!badMan.packDirMatches dir)),
+      ("forgedShardChangesRoot", Json.bool forgedShardRes),
+      ("hitFound", Json.bool hitRes.isSome),
+      ("hitMatchesDirect", Json.bool (hitRes == dir.lookup queryHit)),
+      ("missAbsent", Json.bool missRes.isNone)
+    ]
   | other => throw s!"unknown multimap op {other}"
 
 /-! ## `provenance` command -/
@@ -3147,6 +3201,106 @@ private def runCatalog (j : Json) : Except String Json := do
       ("ociBlobGcPinsInline", Json.bool (ociBlobObjs == [ociBlobDig])),
       ("ociManifestGcPinsChunked", Json.bool (ociManObjs == [ociManDig])),
       ("actionsGcPinsInline", Json.bool (actObjs == [actDig]))
+    ]
+  | "surfaceContentRefEmission" =>
+    -- Exercise ACTUAL surface writers (Nix.Serve, Cache.Reapi, Cache.Oci, Cache.Actions)
+    -- and verify their emitted WalEntry.metadata feeds straight into
+    -- Collect.Catalog.catalogVariantObjects to produce non-empty TRNPACK GC roots.
+    let entryToVariant (e : Wal.WalEntry) : Provenance.Variant :=
+      ⟨e.ns, e.key, mkDigest (toText e.ns ++ ":" ++ toText e.key),
+       e.contentId, e.contentId, mkDigest "tok-surface", [], [], e.attestedAt, e.metadata, e.kind⟩
+    -- 1. Nix.Serve.commitPut
+    let storeDir := utf8 "/nix/store"
+    let sp : Nix.StorePath := { hash := utf8 "00000000000000000000000000000001", name := utf8 "hello-1.0" }
+    let narBytes := mkSingleFileNar "surface-hello-nar"
+    let info := mkValidNarinfo storeDir sp narBytes []
+    let nixCfg : Nix.Catalog.Config := { storeDir := storeDir, priority := 40, allowDangling := false }
+    let nixTokId := mkDigest "nix-writer-tok"
+    let nixState0 : Nix.Serve.State := Nix.Serve.State.empty 100
+    let (nixEntryOk, nixGcCount, nixGcPinsNar, nixMetaMatches) :=
+      match Nix.Serve.commitPut nixCfg info narBytes nixState0 nixTokId with
+      | .ok nextSt =>
+        match nextSt.batch.entries with
+        | [walEntry] =>
+          let objs := Collect.Catalog.catalogVariantObjects (entryToVariant walEntry)
+          let narObjId := Format.Node.contentId (Format.Manifest.store narBytes).1
+          (true, objs.length, objs.contains narObjId,
+           Nix.Catalog.metadataDigestOf walEntry.metadata == Nix.Catalog.nixBindingMetadataDigest sp info [])
+        | _ => (false, 0, false, false)
+      | .error _ => (false, 0, false, false)
+    -- 2. Cache.Reapi.writeBlob + updateActionResult
+    let reapiSt0 : Cache.Reapi.CatalogState := Cache.Reapi.CatalogState.empty 100
+    let blobBytes := utf8 "reapi-blob-payload"
+    let blobDig := Cache.Reapi.digestOf .blake3 blobBytes
+    let (reapiBlobNonEmpty, reapiBlobExact) :=
+      match Cache.Reapi.writeBlob reapiSt0 blobDig blobBytes with
+      | .ok nextSt =>
+        match nextSt.batch.entries with
+        | [walEntry] =>
+          let objs := Collect.Catalog.catalogVariantObjects (entryToVariant walEntry)
+          let expected := [Format.Node.contentId (Format.Manifest.store blobBytes).1]
+          (!objs.isEmpty, objs == expected)
+        | _ => (false, false)
+      | .error _ => (false, false)
+    let actionDig := Cache.Reapi.digestOf .blake3 (utf8 "reapi-action-1")
+    let actionBytes := utf8 "reapi-action-result-bytes"
+    let (reapiActNonEmpty, reapiActExact) :=
+      match Cache.Reapi.updateActionResult reapiSt0 actionDig actionBytes with
+      | .ok nextSt =>
+        match nextSt.batch.entries with
+        | [walEntry] =>
+          let objs := Collect.Catalog.catalogVariantObjects (entryToVariant walEntry)
+          let expected := [Format.Node.contentId (Format.Manifest.store actionBytes).1]
+          (!objs.isEmpty, objs == expected)
+        | _ => (false, false)
+      | .error _ => (false, false)
+    -- 3. Cache.Oci.putBlob + putManifest
+    let ociSt0 : Cache.Oci.CatalogState := Cache.Oci.CatalogState.empty
+    let ociBlobBytes := utf8 "oci-layer-bytes"
+    let ociBlobHex := Ident.hexEncode (Sha256.hash ociBlobBytes)
+    let (ociBlobNonEmpty, ociBlobExact) :=
+      match Cache.Oci.putBlob ociBlobHex ociBlobBytes ociSt0 with
+      | .ok nextSt =>
+        match nextSt.batch.entries with
+        | [walEntry] =>
+          let objs := Collect.Catalog.catalogVariantObjects (entryToVariant walEntry)
+          let expected := [Format.Node.contentId (Format.Manifest.store ociBlobBytes).1]
+          (!objs.isEmpty, objs == expected)
+        | _ => (false, false)
+      | .error _ => (false, false)
+    let ociManBytes := utf8 "{\"schemaVersion\":2,\"layers\":[]}"
+    let ociManRef : Cache.Oci.Reference := .digest (Cache.Oci.digestOf ociManBytes)
+    let (ociManNonEmpty, ociManExact) :=
+      match Cache.Oci.putManifest (utf8 "app/img") ociManRef ociManBytes
+          (utf8 "application/vnd.oci.image.manifest.v1+json") [] [] none ociSt0 with
+      | .ok nextSt =>
+        match nextSt.batch.entries with
+        | [walEntry] =>
+          let objs := Collect.Catalog.catalogVariantObjects (entryToVariant walEntry)
+          let expected := [Format.Node.contentId (Format.Manifest.store ociManBytes).1]
+          (!objs.isEmpty, objs == expected)
+        | _ => (false, false)
+      | .error _ => (false, false)
+    -- 4. Cache.Actions.mkActionsWalEntry
+    let actBytes := utf8 "actions-cache-archive-payload"
+    let actWal := Cache.Actions.mkActionsWalEntry (utf8 "build-key-1") (utf8 "v1") actBytes 100
+    let actObjs := Collect.Catalog.catalogVariantObjects (entryToVariant actWal)
+    let actExpected := [Format.Node.contentId (Format.Manifest.store actBytes).1]
+    return Json.mkObj [
+      ("nixCommitOk", Json.bool nixEntryOk),
+      ("nixGcObjectsCount", toJson nixGcCount),
+      ("nixGcPinsNar", Json.bool nixGcPinsNar),
+      ("nixMetaDigestMatches", Json.bool nixMetaMatches),
+      ("reapiBlobGcNonEmpty", Json.bool reapiBlobNonEmpty),
+      ("reapiBlobGcExact", Json.bool reapiBlobExact),
+      ("reapiActionGcNonEmpty", Json.bool reapiActNonEmpty),
+      ("reapiActionGcExact", Json.bool reapiActExact),
+      ("ociBlobGcNonEmpty", Json.bool ociBlobNonEmpty),
+      ("ociBlobGcExact", Json.bool ociBlobExact),
+      ("ociManifestGcNonEmpty", Json.bool ociManNonEmpty),
+      ("ociManifestGcExact", Json.bool ociManExact),
+      ("actionsGcNonEmpty", Json.bool (!actObjs.isEmpty)),
+      ("actionsGcExact", Json.bool (actObjs == actExpected))
     ]
   | other => throw s!"unknown catalog op {other}"
 

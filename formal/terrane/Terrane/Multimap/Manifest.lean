@@ -164,6 +164,11 @@ def Manifest.wellFormed (m : Manifest) : Bool :=
 def manifestHash (m : Manifest) : Digest :=
   ⟨Blake3.hash256 (manifestDomain ++ 0x00 :: Cbor.encode (manifestValue m))⟩
 
+/-- Whether `m.packDirRoot` commits to the canonical Prolly `pack-dir` table `pd`
+(`packDirTreeRoot pd`). -/
+def Manifest.packDirMatches (m : Manifest) (pd : PackDir) : Bool :=
+  m.packDirRoot == packDirTreeRoot pd
+
 private theorem manifestWellFormed_prevSeq_lt {m : Manifest} (hWf : m.wellFormed = true) :
     m.prevSeq < m.seq := by
   simp only [Manifest.wellFormed, manifestPrevLinkValid, Bool.and_eq_true, decide_eq_true_eq,
@@ -2997,9 +3002,10 @@ theorem manifestKey_disjoint_format_keys {d₁ : Domain} {epoch seq : Nat} {k : 
   | store | lease | probe _ =>
     cases d₁ <;> intro hEq <;> simp [manifestKey_tag_form, Format.Keys.render, Format.Keys.Key.parts,
       domainParts, SlashPath.join, storePart, gcPart, leasePart, probePart, publicPart, privatePart, ascii] at hEq
-  | tombstone d₂ _ _ | walTombstone d₂ _ _ _ =>
+  | tombstone d₂ _ _ | walTombstone d₂ _ _ _ | metaTombstone d₂ _ | walQuarantine d₂ _ _ =>
     cases d₁ <;> cases d₂ <;> intro hEq <;> simp [manifestKey_tag_form, Format.Keys.render, Format.Keys.Key.parts,
-      domainParts, SlashPath.join, gcPart, trashPart, trashWalPart, publicPart, privatePart, ascii] at hEq
+      domainParts, SlashPath.join, gcPart, trashPart, trashWalPart, trashMetaPart, quarantineWalPart,
+      publicPart, privatePart, ascii] at hEq
   | pack d₂ id nonce | index d₂ id nonce =>
     have hvd₂ := vd₂ d₂ rfl
     rw [manifestKey_tag_form]

@@ -474,7 +474,7 @@ theorem selectorLayout_exact : selectorLayout.Exact := by
 
 /-- Maximum allowed byte length of an encoded `Terrane-Selector` header payload
 (4 KiB), preventing oversized CBOR selector allocations before decoding. -/
-def maxSelectorBytes : Nat := 4096
+def maxSelectorBytes : Nat := Format.Token.maxSelectorBytes
 
 /-- Canonical CBOR encoding of a `Provenance.Selector`. -/
 def encodeSelector (sel : Provenance.Selector) : Bytes :=
@@ -484,6 +484,29 @@ def encodeSelector (sel : Provenance.Selector) : Bytes :=
 `maxSelectorBytes` pre-decode size bound. -/
 def decodeSelector (bs : Bytes) : Option Provenance.Selector :=
   if bs.length ≤ maxSelectorBytes then selectorLayout.decode bs else none
+
+/-- Encodes a `Provenance.Selector` into its full unpadded base64url
+`Terrane-Selector` HTTP header value. -/
+def encodeSelectorHeader (sel : Provenance.Selector) : Bytes :=
+  Format.Token.selectorHeader (encodeSelector sel)
+
+/-- Parses an unpadded base64url `Terrane-Selector` HTTP header value directly
+into a canonical `Provenance.Selector` (enforcing `maxSelectorBytes` before
+CBOR decoding). -/
+def parseSelectorHeaderValue (headerVal : Bytes) : Option Provenance.Selector :=
+  (Format.Token.parseSelectorHeader headerVal).bind decodeSelector
+
+/-- Every valid `Provenance.Selector` whose canonical CBOR encoding fits within
+`maxSelectorBytes` round-trips cleanly through `encodeSelectorHeader` /
+`parseSelectorHeaderValue`. -/
+theorem parseSelectorHeaderValue_encode {sel : Provenance.Selector}
+    (hVal : selectorLayout.Valid sel)
+    (hLen : (encodeSelector sel).length ≤ maxSelectorBytes) :
+    parseSelectorHeaderValue (encodeSelectorHeader sel) = some sel := by
+  unfold parseSelectorHeaderValue encodeSelectorHeader
+  rw [Format.Token.parseSelectorHeader_selectorHeader hLen]
+  simp only [Option.bind_some, decodeSelector, hLen, ↓reduceIte]
+  exact selectorLayout.decode_encode hVal
 
 /-- Every successfully decoded selector respects `maxSelectorBytes`. -/
 theorem decodeSelector_within_limit {bs : Bytes} {sel : Provenance.Selector}

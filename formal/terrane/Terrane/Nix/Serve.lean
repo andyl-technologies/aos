@@ -1,4 +1,5 @@
 import Terrane.Authz
+import Terrane.Format.Manifest
 import Terrane.Nix.Catalog
 
 /-!
@@ -286,6 +287,8 @@ structure CatalogEntry where
   narinfo : Bytes
   /-- Domain-separated BLAKE3 `narContentId nar`. -/
   contentId : Digest
+  /-- `TRNPACK` `ContentRef` (inline chunk or chunked manifest) of the NAR bytes. -/
+  narContentRef : ContentRef
   /-- SHA-256 nix-base32 `NarHash` committed by the narinfo. -/
   narHash : Bytes
   /-- Uncompressed NAR byte size. -/
@@ -440,12 +443,23 @@ def resolvePinnedRefs (state : State) (facts : Narinfo.Facts) (selfCid : Digest)
     if ref == facts.path then some (ref, selfCid)
     else (findLive state ref.hash).map fun dep => (ref, dep.contentId)
 
+/-- Encodes the canonical `NixBindingWalMeta` bytes carried in `WalEntry.metadata`
+for a Nix realization: binds `payloadContentRef` (the `TRNPACK` `ContentRef` of
+`nixBindingPayloadLayout.encode ⟨storePath, narinfo, refs, narRef⟩`),
+`narContentRef`, and the 32-byte `nixBindingMetadataDigest`. -/
+def mkNixWalMeta (storePath : StorePath) (narinfo : Bytes)
+    (refs : List (StorePath × Digest)) (narRef : ContentRef) : Bytes :=
+  let payload : NixBindingPayload := ⟨storePath, narinfo, refs, narRef⟩
+  let payloadRef := (Format.Manifest.store (nixBindingPayloadLayout.encode payload)).1
+  let metaDigest := nixBindingMetadataDigest storePath narinfo refs
+  nixBindingWalMetaLayout.encode ⟨payloadRef, narRef, metaDigest⟩
+
 /-- Commits one validated `(narinfo, nar)` binding into the unified WAL/L1
 state: checks permanent `state.recalls` upfront (failing closed with `.recalled`
 rather than returning `200 OK` and leaking staged NARs), emits a canonical
-`ns = "nix"` `WalEntry` into `state.batch`, upserts the live `CatalogEntry`
-(cleanly superseding any earlier HTTP `DELETE` tombstone), and stores
-`(cid, nar)` in `narsByContent`. -/
+`ns = "nix"` `WalEntry` carrying `mkNixWalMeta` into `state.batch`, upserts the
+live `CatalogEntry` (cleanly superseding any earlier HTTP `DELETE` tombstone),
+and stores `(cid, nar)` in `narsByContent`. -/
 def commitPut (cfg : Config) (text nar : Bytes) (state : State)
     (writerTokenId : Digest := Wal.genesisHash) : Except Error State :=
   match admit cfg text nar with
@@ -457,8 +471,9 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State)
       | some base => .error (.missingReference base)
       | none =>
         let cid := narContentId nar
+        let narRef := (Format.Manifest.store nar).1
         let refs := resolvePinnedRefs state facts cid
-        let meta_ := nixBindingMetadataDigest facts.path text refs
+        let meta_ := mkNixWalMeta facts.path text refs narRef
         let walEntry : Wal.WalEntry := {
           ns := nixNamespace
           key := facts.path.hash
@@ -471,6 +486,7 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State)
           storePath := facts.path
           narinfo := text
           contentId := cid
+          narContentRef := narRef
           narHash := facts.narHash
           narSize := facts.narSize
           refs := refs
@@ -547,7 +563,7 @@ def commitAddSignatures (cfg : Config) (hash : Bytes) (sigs : List Bytes) (state
     else
       let updatedInfo := sigs.foldl Narinfo.addSignature info
       let newText := updatedInfo.text
-      let newMeta := nixBindingMetadataDigest held.storePath newText held.refs
+      let newMeta := mkNixWalMeta held.storePath newText held.refs held.narContentRef
       let walEntry : Wal.WalEntry := {
         ns := nixNamespace
         key := held.storePath.hash
@@ -1004,13 +1020,15 @@ theorem commitPut_rejects_recalled (cfg : Config) {text nar : Bytes}
     (hMiss : missing cfg (holdsLive state) facts = none)
     (hRec :
       let cid := narContentId nar
+      let narRef := (Format.Manifest.store nar).1
       let refs := resolvePinnedRefs state facts cid
       let walEntry : Wal.WalEntry := {
         ns := nixNamespace, key := facts.path.hash, contentId := cid,
-        metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now
+        metadata := mkNixWalMeta facts.path text refs narRef, attestedAt := state.now
       }
       isEntryRecalled state.recalls {
         storePath := facts.path, narinfo := text, contentId := cid,
+        narContentRef := narRef,
         narHash := facts.narHash, narSize := facts.narSize, refs := refs,
         payloadHashes := [bindingPayloadDigest state.domain walEntry], deleted := false
       } = true) :
@@ -1058,13 +1076,15 @@ theorem nix_serve_honors_token_recall (state : State) {r : Provenance.RecallEntr
       storePath := facts.path
       narinfo := text
       contentId := narContentId nar
+      narContentRef := (Format.Manifest.store nar).1
       narHash := facts.narHash
       narSize := facts.narSize
       refs := resolvePinnedRefs state facts (narContentId nar)
       payloadHashes := [bindingPayloadDigest state.domain {
         ns := nixNamespace, key := facts.path.hash, contentId := narContentId nar,
-        metadata := nixBindingMetadataDigest facts.path text
-          (resolvePinnedRefs state facts (narContentId nar)),
+        metadata := mkNixWalMeta facts.path text
+          (resolvePinnedRefs state facts (narContentId nar))
+          (Format.Manifest.store nar).1,
         attestedAt := state.now
       }]
       writerTokenId := tokId
@@ -1154,15 +1174,17 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
     have hNotRecF := Bool.eq_false_iff.mpr hNotRec
     cases hOk
     let cid := narContentId nar
+    let narRef := (Format.Manifest.store nar).1
     let refs := resolvePinnedRefs state facts cid
     let walEntry : Wal.WalEntry := {
       ns := nixNamespace, key := facts.path.hash, contentId := cid,
-      metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now
+      metadata := mkNixWalMeta facts.path text refs narRef, attestedAt := state.now
     }
     let catEntry : CatalogEntry := {
       storePath := facts.path
       narinfo := text
       contentId := cid
+      narContentRef := narRef
       narHash := facts.narHash
       narSize := facts.narSize
       refs := refs
@@ -1175,7 +1197,7 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
         narsByContent := upsertNar cid nar state.narsByContent
         batch := state.batch.stageEntry walEntry [] } := by
       refine List.mem_filter.mpr ⟨mem_upsertEntry catEntry state.entries, ?_⟩
-      simpa [catEntry, walEntry, cid, refs] using hNotRecF
+      simpa [catEntry, walEntry, cid, narRef, refs] using hNotRecF
     unfold serveNar
     refine List.findSome?_isSome_iff.mpr ⟨catEntry, hInLive, ?_⟩
     dsimp only [catEntry, cid]
@@ -1221,13 +1243,15 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
   have hNewSigsNil : newSignatures cfg state facts.path.hash info = [] := by
     simp [newSignatures, hLiveRecNone]
   let cid := narContentId nar
+  let narRef := (Format.Manifest.store nar).1
   let refs := resolvePinnedRefs state facts cid
   let walEntry : Wal.WalEntry := {
     ns := nixNamespace, key := facts.path.hash, contentId := cid,
-    metadata := nixBindingMetadataDigest facts.path text refs, attestedAt := state.now
+    metadata := mkNixWalMeta facts.path text refs narRef, attestedAt := state.now
   }
   let catEntry : CatalogEntry := {
     storePath := facts.path, narinfo := text, contentId := cid,
+    narContentRef := narRef,
     narHash := facts.narHash, narSize := facts.narSize, refs := refs,
     payloadHashes := [bindingPayloadDigest state.domain walEntry],
     writerTokenId := tokInfo, deleted := false

@@ -1212,6 +1212,44 @@ theorem Proof.parse_header {proof : Proof} (wf : proof.wellFormed = true) :
   simp only [Proof.value]
   simp [wf]
 
+/-- The HTTP header name carrying an explicit canonical CBOR
+`Provenance.Selector` (unpadded base64url). -/
+def selectorHeaderName : Bytes :=
+  Ident.ascii "Terrane-Selector"
+
+/-- Maximum allowed byte length of a decoded canonical CBOR `Terrane-Selector`
+payload (4 KiB), preventing oversized CBOR allocations before decoding. -/
+def maxSelectorBytes : Nat := 4096
+
+/-- Encodes canonical CBOR `Provenance.Selector` bytes into the unpadded
+base64url `Terrane-Selector` HTTP header value. -/
+def selectorHeader (selectorCborBytes : Bytes) : Bytes :=
+  Base64.encode selectorCborBytes
+
+/-- Decodes a `Terrane-Selector` HTTP header value (unpadded base64url,
+rejecting padding, non-canonical trailing bits, and payloads exceeding
+`maxSelectorBytes`). -/
+def parseSelectorHeader (headerVal : Bytes) : Option Bytes :=
+  (Base64.decode headerVal).bind fun bs =>
+    if bs.length ≤ maxSelectorBytes then some bs else none
+
+/-- Every canonical CBOR selector payload within `maxSelectorBytes` round-trips
+exactly through `selectorHeader` and `parseSelectorHeader`. -/
+theorem parseSelectorHeader_selectorHeader {bs : Bytes} (hLen : bs.length ≤ maxSelectorBytes) :
+    parseSelectorHeader (selectorHeader bs) = some bs := by
+  simp [parseSelectorHeader, selectorHeader, Base64.decode_encode, hLen]
+
+/-- Every decoded `Terrane-Selector` header payload respects `maxSelectorBytes`. -/
+theorem parseSelectorHeader_within_limit {headerVal bs : Bytes}
+    (h : parseSelectorHeader headerVal = some bs) :
+    bs.length ≤ maxSelectorBytes := by
+  unfold parseSelectorHeader at h
+  rw [Option.bind_eq_some_iff] at h
+  obtain ⟨raw, _, hIf⟩ := h
+  split at hIf
+  · cases hIf; assumption
+  · cases hIf
+
 /-- The envelope of a received request: its method, its target, the hash of
 its body, the timestamp and nonce of its proof, and the optional BLAKE3 digest
 of any explicit canonical CBOR `Provenance.Selector` bytes. -/

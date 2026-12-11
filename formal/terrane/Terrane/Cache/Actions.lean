@@ -2,6 +2,7 @@ import Terrane.Authz
 import Terrane.Blake3
 import Terrane.Cache.Actions.Key
 import Terrane.Cache.Actions.Order
+import Terrane.Format.Manifest
 import Terrane.Format.Node
 import Terrane.Multimap.Core
 import Terrane.Multimap.Retention
@@ -197,17 +198,20 @@ theorem actionsMetaLayout_exact : actionsMetaLayout.Exact := by
     simp [actionsMetaLayout, Format.Node.contentValue_of_readContent refV ref h]
   · cases h
 
-/-- Builds one `Wal.WalEntry` in `ns = "actions"`. -/
+/-- Builds one `Wal.WalEntry` in `ns = "actions"`, encoding the archive's
+`TRNPACK` `ContentRef` via `actionsMetaLayout` so catalog GC pins every live
+Actions archive object. -/
 def mkActionsWalEntry (version normKey archive : Bytes) (attestedAt : Nat) : Wal.WalEntry where
   ns := actionsNamespace
   key := actionsKey version normKey
   contentId := actionsArchiveContentId archive
-  metadata := []
+  metadata := actionsMetaLayout.encode (Format.Manifest.store archive).1
   attestedAt := attestedAt
 
 /-- Builds one canonical `Multimap.Record` in `ns = "actions"` matching
 `Multimap.recordOfAttributed` (`Wal.computeVariantId`, `Wal.computeUnsignedPayloadHash`,
-real `writerTokenId`, canonicalized `originClaims`, and per-entry `attestedAt`). -/
+real `writerTokenId`, canonicalized `originClaims`, `actionsMetaLayout`-encoded
+`ContentRef` metadata, and per-entry `attestedAt`). -/
 def mkActionsRecord (domain : Domains.Domain) (version normKey archive : Bytes)
     (attestedAt : Nat) (attr : ActionsAttribution := {}) : Multimap.Record :=
   let e := mkActionsWalEntry version normKey archive attestedAt
@@ -218,7 +222,7 @@ def mkActionsRecord (domain : Domains.Domain) (version normKey archive : Bytes)
       contentId := e.contentId
       unsignedPayloadHash := uph
       writerTokenId := attr.writerTokenId
-      metadata := []
+      metadata := e.metadata
       originClaims := Multimap.sortLabels attr.originClaims
       attestedAt := attestedAt
     } }

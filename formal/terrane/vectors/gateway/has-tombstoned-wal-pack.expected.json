@@ -1,0 +1,18 @@
+{
+  "status": 200,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "has-twp-1"
+    }
+  ],
+  "outcome": "ok",
+  "effects": [],
+  "detail": null,
+  "bytes": "4100",
+  "body": {
+    "present": [
+      false
+    ]
+  }
+}

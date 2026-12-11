@@ -141,6 +141,36 @@ def tokenJson (token : Authz.Token) : Json :=
       ("holder", Json.str (hex link.block.holder)),
       ("signature", Json.str (hex link.signature))]).toArray)])
 
+def parseScopedLabelJson (row : Json) : Except String Provenance.ScopedLabel := do
+  let scope ← match fieldOr String row "scope" "origin" with
+    | "origin" => pure .origin
+    | "endorsed" => pure .endorsed
+    | "local" | "localPolicy" => pure .localPolicy
+    | other => throw s!"unknown trust scope {other}"
+  return ⟨scope, bytes (← row.getObjValAs? String "key"), bytes (← row.getObjValAs? String "value")⟩
+
+def parseSelectorJson (j : Json) : Except String Provenance.Selector := do
+  let tiers ← (fieldOr (List Json) j "tiers" []).mapM fun tj => do
+    let req ← (fieldOr (List Json) tj "requiredLabels" []).mapM parseScopedLabelJson
+    return ({
+      name := bytes (fieldOr String tj "name" "tier")
+      priority := fieldOr Nat tj "priority" 10
+      requiredLabels := req
+      allowFallbackOnMiss := fieldOr Bool tj "allowFallbackOnMiss" false
+      allowFallbackOnRecall := fieldOr Bool tj "allowFallbackOnRecall" false
+    } : Provenance.Tier)
+  let reqLocal ← (fieldOr (List Json) j "requiredLocal" []).mapM parseScopedLabelJson
+  let freshness ← match j.getObjVal? "freshness" with
+    | .ok (.str "monotonic") | .error _ => pure .monotonic
+    | .ok (.obj fj) => do
+      match fieldOr String (.obj fj) "mode" "monotonic" with
+      | "monotonic" => pure .monotonic
+      | "strict" => pure (.strict (← Json.getObjValAs? (.obj fj) Nat "maxAge"))
+      | other => throw s!"unknown freshness mode {other}"
+    | _ => throw "invalid freshness selector"
+  let localFloorSeq := fieldOr Nat j "localFloorSeq" 0
+  return ⟨tiers, reqLocal, freshness, localFloorSeq⟩
+
 /-! ## `token`: bytes, headers, signed bytes, freshness -/
 
 namespace Token
@@ -218,6 +248,29 @@ def run (j : Json) : Except String Json := do
       ("header", Json.str (text proof.header))]
   if let .ok value := j.getObjValAs? String "proofHeader" then
     return Json.mkObj [("proof", orNull proofJson (Proof.parse (bytes value)))]
+  if let .ok selObj := j.getObjVal? "selectorHeader" then
+    let sel ← parseSelectorJson selObj
+    let encoded := Terrane.Wire.encodeSelectorHeader sel
+    let rawCbor := Terrane.Wire.selectorLayout.encode sel
+    let parsedBack := Terrane.Wire.parseSelectorHeaderValue encoded
+    let parsedRaw := parseSelectorHeader encoded
+    let oversized := selectorHeader (List.replicate (maxSelectorBytes + 1) 0x00)
+    let oversizedRejected := (parseSelectorHeader oversized).isNone
+    let paddedRejected := (parseSelectorHeader (encoded ++ [0x3D])).isNone
+    let proof : Proof := ⟨1000, List.replicate 16 0x01, []⟩
+    let envWithSel := Envelope.of (bytes "GET") (bytes "/v1/public/catalog/nix/abc") [] proof rawCbor
+    let envNoSel := Envelope.of (bytes "GET") (bytes "/v1/public/catalog/nix/abc") [] proof []
+    return Json.mkObj [
+      ("headerName", Json.str (text selectorHeaderName)),
+      ("encoded", Json.str (text encoded)),
+      ("cborBytesLen", toJson rawCbor.length),
+      ("rawRoundTrip", Json.bool (parsedRaw == some rawCbor)),
+      ("selectorRoundTrip", Json.bool (parsedBack == some sel)),
+      ("oversizedRejected", Json.bool oversizedRejected),
+      ("paddedRejected", Json.bool paddedRejected),
+      ("selectorHashBindsEnvelope", Json.bool (envWithSel.selectorHash != envNoSel.selectorHash)),
+      ("selectorHashIsBlake3OfCbor", Json.bool (envWithSel.selectorHash == Blake3.hash256 rawCbor))
+    ]
   freshnessRun (← j.getObjVal? "freshness")
 
 end Token
@@ -408,36 +461,6 @@ def parseRecallEntryJson (row : Json) : Except String Provenance.RecallEntry := 
   let reason := bytes (fieldOr String row "reason" "recalled")
   let recalledAt := fieldOr Nat row "recalledAt" 0
   return ⟨target, reason, recalledAt⟩
-
-def parseScopedLabelJson (row : Json) : Except String Provenance.ScopedLabel := do
-  let scope ← match fieldOr String row "scope" "origin" with
-    | "origin" => pure .origin
-    | "endorsed" => pure .endorsed
-    | "local" | "localPolicy" => pure .localPolicy
-    | other => throw s!"unknown trust scope {other}"
-  return ⟨scope, bytes (← row.getObjValAs? String "key"), bytes (← row.getObjValAs? String "value")⟩
-
-def parseSelectorJson (j : Json) : Except String Provenance.Selector := do
-  let tiers ← (fieldOr (List Json) j "tiers" []).mapM fun tj => do
-    let req ← (fieldOr (List Json) tj "requiredLabels" []).mapM parseScopedLabelJson
-    return ({
-      name := bytes (fieldOr String tj "name" "tier")
-      priority := fieldOr Nat tj "priority" 10
-      requiredLabels := req
-      allowFallbackOnMiss := fieldOr Bool tj "allowFallbackOnMiss" false
-      allowFallbackOnRecall := fieldOr Bool tj "allowFallbackOnRecall" false
-    } : Provenance.Tier)
-  let reqLocal ← (fieldOr (List Json) j "requiredLocal" []).mapM parseScopedLabelJson
-  let freshness ← match j.getObjVal? "freshness" with
-    | .ok (.str "monotonic") | .error _ => pure .monotonic
-    | .ok (.obj fj) => do
-      match fieldOr String (.obj fj) "mode" "monotonic" with
-      | "monotonic" => pure .monotonic
-      | "strict" => pure (.strict (← Json.getObjValAs? (.obj fj) Nat "maxAge"))
-      | other => throw s!"unknown freshness mode {other}"
-    | _ => throw "invalid freshness selector"
-  let localFloorSeq := fieldOr Nat j "localFloorSeq" 0
-  return ⟨tiers, reqLocal, freshness, localFloorSeq⟩
 
 def parsePolicyJson (row : Json) : Except String Provenance.QuorumPolicy := do
   let endorsers := (fieldOr (List String) row "authorizedEndorsers" []).map symbolicKey

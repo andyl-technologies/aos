@@ -785,6 +785,13 @@ def metadataDigestOf (metaBytes : Bytes) : Bytes :=
   | some wm => wm.metadataDigest
   | none => metaBytes
 
+/-- On any valid `NixBindingWalMeta`, `metadataDigestOf` recovers the exact
+committed `wm.metadataDigest`. -/
+theorem metadataDigestOf_encode_nixBindingWalMeta {wm : NixBindingWalMeta}
+    (hVal : nixBindingWalMetaLayout.Valid wm) :
+    metadataDigestOf (nixBindingWalMetaLayout.encode wm) = wm.metadataDigest := by
+  simp [metadataDigestOf, nixBindingWalMetaLayout.decode_encode hVal]
+
 /-- Well-formedness check run BEFORE tier selection: checks store-path validity,
 variant/namespace/key/contentId/metadata-digest consistency (supporting both
 `nixBindingWalMetaLayout` and raw `nixBindingMetadataDigest`), CBOR

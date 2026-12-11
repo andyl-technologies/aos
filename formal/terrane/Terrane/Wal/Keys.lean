@@ -416,6 +416,12 @@ theorem disjoint_from_main_store {wk : WalKey} {mk : Format.Keys.Key}
   | walTombstone _ _ _ _ =>
     simp only [Format.Keys.Key.parts] at hParts
     cases hD : wk.domain <;> simp [hD, domainParts] at hParts <;> exact absurd hParts.1 (by decide)
+  | metaTombstone _ _ =>
+    simp only [Format.Keys.Key.parts] at hParts
+    cases hD : wk.domain <;> simp [hD, domainParts] at hParts <;> exact absurd hParts.1 (by decide)
+  | walQuarantine _ _ _ =>
+    simp only [Format.Keys.Key.parts] at hParts
+    cases hD : wk.domain <;> simp [hD, domainParts] at hParts <;> exact absurd hParts.1 (by decide)
   | pack d _ _ =>
     simp only [Format.Keys.Key.parts] at hParts
     have ⟨_, hTail⟩ := domainParts_append_inj hParts

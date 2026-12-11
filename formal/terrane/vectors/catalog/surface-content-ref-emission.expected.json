@@ -1,0 +1,16 @@
+{
+  "reapiBlobGcNonEmpty": true,
+  "reapiBlobGcExact": true,
+  "reapiActionGcNonEmpty": true,
+  "reapiActionGcExact": true,
+  "ociManifestGcNonEmpty": true,
+  "ociManifestGcExact": true,
+  "ociBlobGcNonEmpty": true,
+  "ociBlobGcExact": true,
+  "nixMetaDigestMatches": true,
+  "nixGcPinsNar": true,
+  "nixGcObjectsCount": 2,
+  "nixCommitOk": true,
+  "actionsGcNonEmpty": true,
+  "actionsGcExact": true
+}
