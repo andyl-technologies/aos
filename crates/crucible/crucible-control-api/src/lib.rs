@@ -50,14 +50,16 @@ pub use lifecycle::{
 };
 pub mod open_set;
 pub use open_set::{
-    OPEN_SET_BREAKPOINT_KIND_PREFIX, OPEN_SET_CAPABILITY_CATEGORIES, OPEN_SET_COMMAND_KIND_PREFIX,
-    OPEN_SET_EVENT_KIND_PREFIX, OpenSetAttributeValue, OpenSetCapabilities, OpenSetEventEnvelope,
-    OpenSetEventSource, OpenSetEventTime, OpenSetKindSchema, OpenSetPayload,
-    OpenSetPayloadCategory, OpenSetPayloadError, ReceivedOpenSetEventPayload,
-    current_open_set_capabilities, open_set_breakpoint_kind, open_set_command_kind,
+    FORMAL_VIOLATION_EVENT_KIND, FormalViolationEventPayload, OPEN_SET_BREAKPOINT_KIND_PREFIX,
+    OPEN_SET_CAPABILITY_CATEGORIES, OPEN_SET_COMMAND_KIND_PREFIX, OPEN_SET_EVENT_KIND_PREFIX,
+    OpenSetAttributeValue, OpenSetCapabilities, OpenSetEventEnvelope, OpenSetEventSource,
+    OpenSetEventTime, OpenSetKindSchema, OpenSetPayload, OpenSetPayloadCategory,
+    OpenSetPayloadError, ReceivedOpenSetEventPayload, current_open_set_capabilities,
+    formal_violation_streaming_event_frame, open_set_breakpoint_kind, open_set_command_kind,
     open_set_event_envelope_from_entry, open_set_payload_for_breakpoint,
-    open_set_payload_from_event_payload, receive_open_set_event_payload,
-    session_command_for_open_set_command_kind, validate_open_set_send_payload,
+    open_set_payload_from_event_payload, parse_formal_violation_streaming_event_frame,
+    receive_open_set_event_payload, session_command_for_open_set_command_kind,
+    validate_open_set_send_payload,
 };
 pub mod rpc_abi;
 pub use rpc_abi::{

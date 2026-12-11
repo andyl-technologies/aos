@@ -641,7 +641,8 @@ fn session_error_rejection_kind(error: &SessionError) -> CommandRejectionKind {
         | SessionError::ControlReplayInitialConfigurationMismatch { .. }
         | SessionError::ControlReplayRecordInvalid { .. }
         | SessionError::ControlReplayTerminalSamplingCleanup { .. }
-        | SessionError::DebugRuntimeRepositionMismatch(_) => CommandRejectionKind::Internal,
+        | SessionError::DebugRuntimeRepositionMismatch(_)
+        | SessionError::FormalOracle(_) => CommandRejectionKind::Internal,
     }
 }
 

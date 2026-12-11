@@ -22,6 +22,7 @@ pub(crate) fn plan_run_invocation(
     args: &RunArgs,
     store_root: &Path,
 ) -> Result<RunInvocationPlan, CliError> {
+    args.formal_oracle.validate_static()?;
     let scenario = resolve_run_scenario(args.scenario.as_deref(), store_root)?;
     if args.max_quanta == Some(0) {
         return Err(usage_error("--max-quanta must be greater than zero"));
@@ -194,6 +195,7 @@ pub(crate) fn plan_save_invocation(
         interactive: false,
         save_on: RunSaveOnArg::Never,
         watch: false,
+        formal_oracle: FormalOracleArgs::default(),
         #[cfg(any(test, feature = "test-double"))]
         emit_mock_failure_artifact: false,
     };

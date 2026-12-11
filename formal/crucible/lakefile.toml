@@ -4,7 +4,7 @@
 # the build before the axiom audit runs.
 name = "crucible"
 version = "0.1.0"
-defaultTargets = ["Crucible", "CrucibleAudit", "crucible-model"]
+defaultTargets = ["Crucible", "CrucibleAudit", "crucible-model", "spatial-pacing-oracle"]
 
 [leanOptions]
 autoImplicit = false
@@ -29,3 +29,9 @@ name = "Reference"
 [[lean_exe]]
 name = "crucible-model"
 root = "Main"
+
+# Pilot user-authored workload oracle built directly on the `Crucible.Workload`
+# SDK (`Crucible.Workload.SpatialPacing` + `Crucible.Workload.serveMain`).
+[[lean_exe]]
+name = "spatial-pacing-oracle"
+root = "SpatialPacingMain"

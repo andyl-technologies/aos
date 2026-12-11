@@ -66,8 +66,10 @@ in
           cat build.log
           grep -E '^info: .*audited [0-9]+ Crucible declarations$' build.log
 
-          # Verify every bundled conformance vector before installing.
+          # Verify every bundled conformance vector and the pilot workload oracle
+          # before installing.
           .lake/build/bin/crucible-model replay vectors
+          .lake/build/bin/spatial-pacing-oracle --help > /dev/null
         '';
       }
       {
@@ -78,7 +80,11 @@ in
 
           install -m755 project/.lake/build/bin/crucible-model \
             "$out/bin/crucible-model"
+          install -m755 project/.lake/build/bin/spatial-pacing-oracle \
+            "$out/bin/spatial-pacing-oracle"
 
+          # Install the complete zero-dependency Lean 4 formal library, including
+          # the `Crucible.Workload` User SDK sources and conformance vectors.
           cp -R "$src"/. "$out/share/crucible/formal/"
           chmod -R u+w "$out/share/crucible/formal"
 
@@ -91,6 +97,8 @@ in
           component_license=Apache-2.0
           build_system=lake
           oracle_protocol=crucible.formal-oracle.v1
+          workload_sdk_dir=share/crucible/formal
+          spatial_pacing_oracle=bin/spatial-pacing-oracle
           INFO
         '';
       }

@@ -503,6 +503,67 @@ impl<L> Engine<L> {
         Ok(())
     }
 
+    pub(crate) fn evaluate_formal_oracles(&mut self) -> Result<(), SessionError>
+    where
+        L: QuantumLoop,
+    {
+        let drained = self.formal_trace_sink.drain();
+        if matches!(self.state, EngineState::Stopped { .. }) || self.formal_oracles.is_empty() {
+            return Ok(());
+        }
+
+        let quantum_index = self.quanta;
+        let coverage_fingerprint = self.configuration.id();
+
+        let mut break_violation: Option<FormalOracleViolation> = None;
+        let mut fail_closed_violation: Option<FormalOracleViolation> = None;
+
+        for oracle in &mut self.formal_oracles {
+            let subscribed = oracle_subscribed_mask(oracle.capabilities());
+            let verdict = if subscribed.is_empty() {
+                oracle.on_quantum_boundary(quantum_index, &drained)?
+            } else {
+                let filtered: Vec<crucible_engine::FormalTraceEvent> = drained
+                    .iter()
+                    .filter(|event| subscribed.contains(event.channel()))
+                    .cloned()
+                    .collect();
+                oracle.on_quantum_boundary(quantum_index, &filtered)?
+            };
+
+            if let OracleStepVerdict::Violation(violation) = verdict {
+                let signature = violation.to_failure_signature(coverage_fingerprint);
+                self.formal_oracle_violations.push(violation.clone());
+                self.formal_oracle_signatures.push(signature);
+
+                match oracle.mode() {
+                    FormalOracleMode::Observe => {}
+                    FormalOracleMode::Break => {
+                        break_violation = Some(violation);
+                        break;
+                    }
+                    FormalOracleMode::FailClosed => {
+                        fail_closed_violation = Some(violation);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(violation) = fail_closed_violation {
+            self.pending_control.clear();
+            self.active_step = None;
+            self.enter_stopped(TerminalCause::Failed(vec![violation.canonical_label()]))?;
+        } else if let Some(violation) = break_violation {
+            self.active_step = None;
+            self.state = EngineState::Paused {
+                reason: PauseReason::OracleViolation(Box::new(violation)),
+            };
+        }
+
+        Ok(())
+    }
+
     pub(crate) fn pending_control_len(&self) -> usize {
         self.pending_control.len()
     }

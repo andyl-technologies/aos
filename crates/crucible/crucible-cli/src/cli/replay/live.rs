@@ -10,6 +10,7 @@ pub(crate) fn replay_reproduction_artifact(
     cli: &Cli,
     args: &ReplayArgs,
 ) -> Result<ReplayArtifactReport, CliError> {
+    args.formal_oracle.validate_static()?;
     let bytes = fs::read(&args.artifact)?;
     let artifact = validate_replayable_reproduction_artifact(cli, &bytes)?;
     let seed = artifact.seed;

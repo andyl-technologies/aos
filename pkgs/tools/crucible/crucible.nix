@@ -281,6 +281,7 @@
           EOF
           chmod +x "$out/bin/crucible"
           ln -s ${crucible-model}/bin/crucible-model "$out/bin/crucible-model"
+          ln -s ${crucible-model}/bin/spatial-pacing-oracle "$out/bin/spatial-pacing-oracle"
           ln -s ${crucible-model}/share/crucible/formal "$out/share/crucible/formal"
           ln -s ${gdb}/bin/gdb "$out/bin/gdb"
           ln -s ${gdb}/bin/gdbserver "$out/bin/gdbserver"
@@ -343,6 +344,7 @@
           controller_license=Apache-2.0
           model_package=crucible-model
           model_path=${crucible-model}/bin/crucible-model
+          spatial_pacing_oracle_path=${crucible-model}/bin/spatial-pacing-oracle
           model_license=Apache-2.0
           model_formal_dir=${crucible-model}/share/crucible/formal
           qemu_package=qemu-crucible

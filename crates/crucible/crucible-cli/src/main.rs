@@ -306,11 +306,14 @@ mod cli_args_campaign_ops;
 mod cli_args_commands;
 #[path = "cli_args/dispatch_plan.rs"]
 mod cli_args_dispatch_plan;
+#[path = "cli_args/formal_oracle.rs"]
+mod cli_args_formal_oracle;
 
 use cli_args_campaign::*;
 use cli_args_campaign_ops::*;
 use cli_args_commands::*;
 use cli_args_dispatch_plan::*;
+use cli_args_formal_oracle::*;
 
 #[path = "cli/artifact.rs"]
 mod cli_artifact;

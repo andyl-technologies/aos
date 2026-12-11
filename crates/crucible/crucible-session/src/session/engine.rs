@@ -78,6 +78,11 @@ pub struct Engine<L> {
     pub(super) next_breakpoint_firing_sequence: u64,
     pub(super) white_box_policies: BTreeMap<NodeId, WhiteBoxPolicy>,
     pub(super) breakpoint_host_metadata: BreakpointHostMetadata,
+    pub(super) formal_trace_config: crucible_engine::TraceConfig,
+    pub(super) formal_trace_sink: Arc<SessionFormalTraceSink>,
+    pub(super) formal_oracles: Vec<Box<dyn FormalOracleHook>>,
+    pub(super) formal_oracle_violations: Vec<FormalOracleViolation>,
+    pub(super) formal_oracle_signatures: Vec<crucible_engine::FailureSignature>,
 }
 
 impl<L> Engine<L> {
@@ -118,7 +123,122 @@ impl<L> Engine<L> {
             next_breakpoint_firing_sequence: 0,
             white_box_policies: BTreeMap::new(),
             breakpoint_host_metadata: BreakpointHostMetadata::new(),
+            formal_trace_config: crucible_engine::TraceConfig::default(),
+            formal_trace_sink: Arc::new(SessionFormalTraceSink::default()),
+            formal_oracles: Vec::new(),
+            formal_oracle_violations: Vec::new(),
+            formal_oracle_signatures: Vec::new(),
         }
+    }
+
+    /// Configures the active formal trace channel mask and payload prefix caps
+    /// for this session engine.
+    #[must_use]
+    pub fn with_formal_trace_config(mut self, config: crucible_engine::TraceConfig) -> Self {
+        self.formal_trace_config = config;
+        self.formal_trace_sink.set_mask(config.mask);
+        self
+    }
+
+    /// Attaches a formal oracle hook after validating its required capabilities
+    /// against the engine's current [`crucible_engine::TraceConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::CapabilityMismatch`] if the engine's
+    /// configured trace channels or payload prefix caps do not satisfy the
+    /// oracle's declared requirements.
+    pub fn attach_formal_oracle(
+        &mut self,
+        hook: Box<dyn FormalOracleHook>,
+    ) -> Result<(), FormalOracleError> {
+        self.formal_trace_config
+            .validate_against_oracle(hook.capabilities())?;
+        self.formal_oracles.push(hook);
+        Ok(())
+    }
+
+    /// Attaches a formal oracle hook using [`crucible_engine::TraceProfile::Auto`]
+    /// semantics, expanding the engine's [`crucible_engine::TraceConfig`] to the
+    /// minimal union required across all attached oracles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::CapabilityMismatch`] if the oracle declares
+    /// an unsatisfiable capability requirement (such as a non-zero payload cap
+    /// on a non-payload channel).
+    pub fn attach_formal_oracle_auto(
+        &mut self,
+        hook: Box<dyn FormalOracleHook>,
+    ) -> Result<(), FormalOracleError> {
+        let mut all_caps: Vec<crucible_engine::OracleHelloCapabilities> = self
+            .formal_oracles
+            .iter()
+            .map(|existing| existing.capabilities().clone())
+            .collect();
+        all_caps.push(hook.capabilities().clone());
+        let auto_config = crucible_engine::TraceConfig::for_auto_oracles(&all_caps);
+        for caps in &all_caps {
+            auto_config.validate_against_oracle(caps)?;
+        }
+        self.formal_trace_config = auto_config;
+        self.formal_trace_sink.set_mask(auto_config.mask);
+        self.formal_oracles.push(hook);
+        Ok(())
+    }
+
+    /// Builder variant of [`Self::attach_formal_oracle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::CapabilityMismatch`] if capability
+    /// validation fails.
+    pub fn with_formal_oracle(
+        mut self,
+        hook: Box<dyn FormalOracleHook>,
+    ) -> Result<Self, FormalOracleError> {
+        self.attach_formal_oracle(hook)?;
+        Ok(self)
+    }
+
+    /// Builder variant of [`Self::attach_formal_oracle_auto`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::CapabilityMismatch`] if capability
+    /// validation fails.
+    pub fn with_formal_oracle_auto(
+        mut self,
+        hook: Box<dyn FormalOracleHook>,
+    ) -> Result<Self, FormalOracleError> {
+        self.attach_formal_oracle_auto(hook)?;
+        Ok(self)
+    }
+
+    /// Returns the active formal trace configuration.
+    #[must_use]
+    pub const fn formal_trace_config(&self) -> crucible_engine::TraceConfig {
+        self.formal_trace_config
+    }
+
+    /// Returns the session-owned formal trace sink that feeds attached oracles
+    /// at every quantum boundary.
+    #[must_use]
+    pub fn formal_trace_sink(&self) -> Arc<SessionFormalTraceSink> {
+        Arc::clone(&self.formal_trace_sink)
+    }
+
+    /// Returns all formal oracle violations observed during this session.
+    #[must_use]
+    pub fn formal_oracle_violations(&self) -> &[FormalOracleViolation] {
+        &self.formal_oracle_violations
+    }
+
+    /// Returns deterministic [`crucible_engine::FailureSignature`] values minted
+    /// for formal oracle violations during this session.
+    #[must_use]
+    pub fn formal_oracle_signatures(&self) -> &[crucible_engine::FailureSignature] {
+        &self.formal_oracle_signatures
     }
 
     /// Adds authoritative white-box opt-in policies for guest-marker breakpoints.
@@ -185,6 +305,11 @@ impl<L> Engine<L> {
             next_breakpoint_firing_sequence: 0,
             white_box_policies: BTreeMap::new(),
             breakpoint_host_metadata: BreakpointHostMetadata::new(),
+            formal_trace_config: crucible_engine::TraceConfig::default(),
+            formal_trace_sink: Arc::new(SessionFormalTraceSink::default()),
+            formal_oracles: Vec::new(),
+            formal_oracle_violations: Vec::new(),
+            formal_oracle_signatures: Vec::new(),
         }
     }
 

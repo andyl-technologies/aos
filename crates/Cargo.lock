@@ -3556,6 +3556,8 @@ version = "0.1.0"
 dependencies = [
  "crucible-engine",
  "crucible-qemu-protocol",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
 ]
