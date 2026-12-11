@@ -251,6 +251,13 @@ pub(crate) async fn start_sandbox_locked(
             .map_err(|e| ("publish", e))?;
     }
 
+    // Bind per-sandbox attenuated child daemon socket BEFORE starting the
+    // container unit so `--bind=<child.sock>:/run/host/sandbox.sock` succeeds.
+    if sbx.spec.nesting.max_depth > 0 {
+        super::child_listeners::start_child_listener(config, systemd, id)
+            .map_err(|e| ("child-socket", e))?;
+    }
+
     // 6. unit: stage secrets -> start sockets -> start sandbox -> unstage secrets
     stage_secrets(
         policy,
@@ -407,6 +414,9 @@ pub(crate) async fn stop_sandbox_locked(
     if helper_exists(config, "aos-sbx-store") {
         let _ = run_helper(config, &HelperCall::StoreDown(id), &json!({}), None);
     }
+
+    // Stop any per-sandbox attenuated child daemon socket before tearing down runtime dirs.
+    super::child_listeners::stop_child_listener(id);
 
     // 5. net
     if helper_exists(config, "aos-sbx-net")

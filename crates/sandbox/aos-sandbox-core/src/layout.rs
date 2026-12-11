@@ -28,6 +28,14 @@ pub const fn take_id(next: u64) -> Option<(u64, u64)> {
 /// Slice holding every sandbox service unit.
 pub const SLICE: &str = "aos-sandbox.slice";
 
+/// Returns the nested systemd cgroupv2 slice name placing children of sandbox
+/// `parent_id` directly beneath [`SLICE`] (`aos-sandbox-sbx-<P>.slice`),
+/// hard-capping descendant RAM/CPU/tasks inside `parent_id`'s slice.
+#[must_use]
+pub fn child_slice(parent_id: u64) -> String {
+    format!("aos-sandbox-sbx-{parent_id}.slice")
+}
+
 /// Interface name inside every sandbox's network namespace.
 pub const GUEST_INTERFACE: &str = "host0";
 
@@ -115,6 +123,9 @@ pub enum Runtime<'a> {
     Socket(&'a str),
     /// Generated `/etc/resolv.conf` bind-mounted read-only.
     ResolvConf,
+    /// Per-sandbox attenuated daemon socket bind-mounted at `/run/host/sandbox.sock`
+    /// when `spec.nesting.max_depth > 0`.
+    ChildSocket,
 }
 
 impl Runtime<'_> {
@@ -133,6 +144,7 @@ impl Runtime<'_> {
             Self::Sockets => "sockets".to_string(),
             Self::Socket(name) => format!("sockets/{name}"),
             Self::ResolvConf => "resolv.conf".to_string(),
+            Self::ChildSocket => "child.sock".to_string(),
         }
     }
 

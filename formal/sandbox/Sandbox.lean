@@ -34,6 +34,7 @@ import Sandbox.Init
 import Sandbox.Daemon
 import Sandbox.Report
 import Sandbox.Disclosure
+import Sandbox.Nesting
 import Sandbox.Programs
 
 /-!

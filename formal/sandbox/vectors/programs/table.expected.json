@@ -16,6 +16,7 @@
     "ids",
     "layers",
     "layout",
+    "nesting",
     "netsteps",
     "network",
     "ports",
@@ -55,6 +56,7 @@
     "Sandbox.Layout",
     "Sandbox.Lifecycle",
     "Sandbox.Limits",
+    "Sandbox.Nesting",
     "Sandbox.Net",
     "Sandbox.Observe",
     "Sandbox.Policy",
@@ -129,7 +131,8 @@
         "Sandbox.Alloc",
         "Sandbox.Layout",
         "Sandbox.Helpers",
-        "Sandbox.Confine"
+        "Sandbox.Confine",
+        "Sandbox.Nesting"
       ],
       "name": "aos-sandboxd",
       "role": "Socket-activated daemon: authenticates peers via SO_PEERCRED, checks specs and host policy, allocates slots/quotas/IDs, audits requests, manages units, and invokes helpers.",
@@ -150,7 +153,8 @@
         "disclosure",
         "report",
         "layout",
-        "confine"
+        "confine",
+        "nesting"
       ]
     },
     {

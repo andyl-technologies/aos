@@ -4,6 +4,7 @@
 //! delegates activation/teardown to [`super::activation`], and polls unit state
 //! for blocking `wait` clients.
 
+use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -204,6 +205,23 @@ async fn handle_stop_or_repair(
         return Ok(());
     }
 
+    // Cascade stop bottom-up across any nested descendants while holding the
+    // parent's exclusive lock (strict top-down lock acquisition order: parent
+    // before child, preventing deadlocks).
+    let all = list_sandboxes().unwrap_or_default();
+    let parents: BTreeMap<u64, Option<u64>> = all
+        .iter()
+        .map(|(&sid, s)| (sid, s.spec.nesting.parent))
+        .collect();
+    let order = aos_sandbox_core::nesting::cascade_teardown_order(&parents, id);
+    for child_id in order.into_iter().filter(|&cid| cid != id) {
+        if let Ok(_child_lock) = FileLock::lock_exclusive(Path::new(
+            &aos_sandbox_core::layout::Item::Lock.path(child_id),
+        )) {
+            let _ = stop_sandbox_locked(ctx.config, ctx.systemd, Some(ctx.policy), child_id).await;
+        }
+    }
+
     let reply = match stop_sandbox_locked(ctx.config, ctx.systemd, Some(ctx.policy), id).await {
         Ok(()) => json!({"version": 1, "result": "ok"}),
         Err((step, message)) => {
@@ -305,6 +323,30 @@ pub(crate) async fn handle_remove(
 
     if !ctx.audit_ok_or_unavailable(stream, "remove", Some(id), None, None) {
         return Ok(());
+    }
+
+    // Cascade stop + destroy bottom-up across any nested descendants (children
+    // first, then `id`), acquiring locks strictly top-down.
+    let parents: BTreeMap<u64, Option<u64>> = all
+        .iter()
+        .map(|(&sid, s)| (sid, s.spec.nesting.parent))
+        .collect();
+    let teardown_order = aos_sandbox_core::nesting::cascade_teardown_order(&parents, id);
+    for child_id in teardown_order.into_iter().filter(|&cid| cid != id) {
+        if let Ok(_child_lock) = FileLock::lock_exclusive(Path::new(
+            &aos_sandbox_core::layout::Item::Lock.path(child_id),
+        )) && let Some(child_sbx) = all.get(&child_id)
+        {
+            let child_proj = project_id(ctx.policy.project_base, child_sbx.meta.slot);
+            let _ = stop_sandbox_locked(ctx.config, ctx.systemd, Some(ctx.policy), child_id).await;
+            cleanup_sandbox_views(child_id);
+            let _ = run_helper(
+                ctx.config,
+                &HelperCall::RootfsDestroy(child_id),
+                &json!({"project": child_proj}),
+                None,
+            );
+        }
     }
 
     let proj = project_id(ctx.policy.project_base, auth.sbx.meta.slot);

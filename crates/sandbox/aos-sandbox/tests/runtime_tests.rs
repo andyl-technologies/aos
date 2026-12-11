@@ -1194,6 +1194,7 @@ fn guest_identity_resolution_and_login_shell_ux() {
         workdir: "/work".to_string(),
         env: Vec::new(),
         init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     };
 
     let base_cmd = ExecCommand {
@@ -1363,6 +1364,7 @@ fn multi_user_sessions_and_host_side_guest_mapping() {
             workdir: "/work".to_string(),
             env: Vec::new(),
             init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+            nesting: aos_sandbox_core::nesting::NestingSpec::default(),
         },
         access: vec![
             Grant {
@@ -1575,6 +1577,7 @@ fn live_config_sync_cli_unit_and_helper_contract() {
         workdir: "/work".to_string(),
         env: Vec::new(),
         init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     };
     let rendered = unit_argv(&host, &spec);
     let mnt_idx = rendered
@@ -1676,6 +1679,7 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
         workdir: "/work".to_string(),
         env: Vec::new(),
         init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     };
 
     // 1. Default non-login `exec` PATH places per-user/root profile before
@@ -2061,6 +2065,7 @@ fn phase3_ephemeral_init_mode_and_offline_netns_contract() {
         workdir: "/work".to_string(),
         env: Vec::new(),
         init_mode: InitMode::Ephemeral,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     };
 
     assert!(spec.network.is_offline());
