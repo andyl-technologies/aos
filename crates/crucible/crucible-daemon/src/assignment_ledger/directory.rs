@@ -229,11 +229,7 @@ fn visit_directory_attempt_states_with_authority(
         let shard_name = shard_name
             .to_str()
             .ok_or_else(|| corrupt("attempt-root-shard-name"))?;
-        if shard_name.len() != 2
-            || !shard_name
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !aos_core::digest::is_lower_hex_len(shard_name, 2) {
             return Err(corrupt("attempt-root-shard-name"));
         }
         let shard_path = attempts.join(shard_name);
@@ -258,11 +254,7 @@ fn visit_directory_attempt_states_with_authority(
                 }
                 return Err(corrupt("attempt-root-unknown-hidden-entry"));
             }
-            if name.len() != 64
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
+            if !aos_core::digest::is_lower_hex_len(name, 64) {
                 return Err(corrupt("attempt-root-record-name"));
             }
             if visited >= maximum {
@@ -642,18 +634,17 @@ fn create_directory_durable(path: &Path) -> Result<(), AssignmentLedgerError> {
 }
 
 fn sync_directory(path: &Path) -> Result<(), AssignmentLedgerError> {
-    crate::anchored_fs::sync_directory(path)
-        .map_err(|source| io_error("sync-directory", path, source))
+    aos_fs::sync_directory(path).map_err(|error| {
+        io_error(
+            "sync-directory",
+            path,
+            crate::anchored_fs::fs_error_to_io(error),
+        )
+    })
 }
 
 pub(super) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    encoded
+    aos_core::digest::encode_hex(bytes)
 }
 
 pub(super) fn corrupt(reason: &'static str) -> AssignmentLedgerError {

@@ -118,7 +118,7 @@ fn object_path(root: &Path, identity: ContentHash) -> PathBuf {
 }
 
 fn sync_directory(path: &Path) -> Result<(), SchedulerError> {
-    crate::anchored_fs::sync_directory(path).map_err(|error| {
+    aos_fs::sync_directory(path).map_err(|error| {
         store_error(format!(
             "flush checkpoint directory {}: {error}",
             path.display()
@@ -133,13 +133,7 @@ fn store_error(message: impl Into<String>) -> SchedulerError {
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
+    aos_core::digest::encode_hex(bytes)
 }
 
 #[cfg(test)]

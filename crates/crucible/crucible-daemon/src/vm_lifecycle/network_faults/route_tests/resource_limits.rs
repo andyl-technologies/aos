@@ -138,24 +138,28 @@ fn pending_network_output_admission_uses_frame_and_pending_limits() {
     apply_network_frame_action_with_limits(
         &mut payload,
         &mut effects,
-        &duplicate,
-        &opportunity,
-        ContentHash::from_bytes(b"duplicate-resource-limit"),
-        &crucible_engine::model::WorldFaultTopology::default(),
         &mut state,
-        limits,
+        FrameActionContext {
+            action: &duplicate,
+            opportunity: &opportunity,
+            scenario_seed: ContentHash::from_bytes(b"duplicate-resource-limit"),
+            topology: &crucible_engine::model::WorldFaultTopology::default(),
+            resource_limits: limits,
+        },
     )
     .unwrap_or_else(|error| panic!("first duplicate contribution should fit: {error}"));
     assert!(matches!(
         apply_network_frame_action_with_limits(
             &mut payload,
             &mut effects,
-            &duplicate,
-            &opportunity,
-            ContentHash::from_bytes(b"duplicate-resource-limit"),
-            &crucible_engine::model::WorldFaultTopology::default(),
             &mut state,
-            limits,
+            FrameActionContext {
+                action: &duplicate,
+                opportunity: &opportunity,
+                scenario_seed: ContentHash::from_bytes(b"duplicate-resource-limit"),
+                topology: &crucible_engine::model::WorldFaultTopology::default(),
+                resource_limits: limits,
+            },
         ),
         Err(SchedulerError::ResourceLimit {
             field: "network_duplicates_per_frame_per_hop",
@@ -190,12 +194,14 @@ fn pending_network_output_admission_uses_frame_and_pending_limits() {
         apply_network_frame_action_with_limits(
             &mut payload,
             &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
-            &retry,
-            &opportunity,
-            ContentHash::from_bytes(b"retry-resource-limit"),
-            &crucible_engine::model::WorldFaultTopology::default(),
             &mut state,
-            limits,
+            FrameActionContext {
+                action: &retry,
+                opportunity: &opportunity,
+                scenario_seed: ContentHash::from_bytes(b"retry-resource-limit"),
+                topology: &crucible_engine::model::WorldFaultTopology::default(),
+                resource_limits: limits,
+            },
         ),
         Err(SchedulerError::ResourceLimit {
             field: "network_retries_per_frame_per_hop",
@@ -346,42 +352,52 @@ fn shared_medium_and_custody_admission_share_the_authored_queue_budget() {
     let mut state = NetworkEffectRuntimeState::default();
     let mut pending = Vec::new();
     let mut typed_response = None;
+    let custody_policy = id("custody-policy");
+    let contact_plan = id("contact-plan");
     apply_network_custody_queue_with_limits(
         &[1],
-        &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
-        &mut state,
-        &mut pending,
+        CustodyQueueRuntime {
+            effects: &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
+            state: &mut state,
+            pending_outputs: &mut pending,
+            typed_response: &mut typed_response,
+        },
         &topology,
         &action,
         &opportunity_at(1, 0),
-        2,
-        2,
-        8_000,
-        &id("custody-policy"),
-        &id("contact-plan"),
-        crucible_engine::model::NetworkBundlePriority::Normal,
-        8,
-        &mut typed_response,
+        CustodyQueuePolicy {
+            capacity_bytes: 2,
+            capacity_bundles: 2,
+            expiry_duration: 8_000,
+            custody_policy: &custody_policy,
+            route_contact_plan: &contact_plan,
+            priority: crucible_engine::model::NetworkBundlePriority::Normal,
+            max_visited_hops: 8,
+        },
         limits,
     )
     .unwrap_or_else(|error| panic!("first custody reservation should fit: {error}"));
     let error = scheduler_error(
         apply_network_custody_queue_with_limits(
             &[2],
-            &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
-            &mut state,
-            &mut pending,
+            CustodyQueueRuntime {
+                effects: &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
+                state: &mut state,
+                pending_outputs: &mut pending,
+                typed_response: &mut typed_response,
+            },
             &topology,
             &action,
             &opportunity_at(2, 0),
-            2,
-            2,
-            8_000,
-            &id("custody-policy"),
-            &id("contact-plan"),
-            crucible_engine::model::NetworkBundlePriority::Normal,
-            8,
-            &mut typed_response,
+            CustodyQueuePolicy {
+                capacity_bytes: 2,
+                capacity_bundles: 2,
+                expiry_duration: 8_000,
+                custody_policy: &custody_policy,
+                route_contact_plan: &contact_plan,
+                priority: crucible_engine::model::NetworkBundlePriority::Normal,
+                max_visited_hops: 8,
+            },
             limits,
         ),
         "the second custody owner must exceed its authored bundle budget",
@@ -417,17 +433,22 @@ fn contact_and_restore_admission_use_authored_aggregate_coordinates() {
         network_contact_entries: 1,
         ..FaultResourceLimits::default()
     };
+    let contact_plan = id("contact-plan");
+    let sender = id("sender");
+    let receiver = id("receiver");
     let error = scheduler_error(
         reserve_network_contact_service(
             &mut state,
             &topology,
-            &id("contact-plan"),
-            &intervals[0],
-            &id("sender"),
-            &id("receiver"),
-            110_000,
-            1,
-            ContentHash::from_bytes(b"resource-contact"),
+            ContactServiceRequest {
+                plan: &contact_plan,
+                interval: &intervals[0],
+                producer: &sender,
+                destination: &receiver,
+                now: 110_000,
+                payload_bytes: 1,
+                opportunity: ContentHash::from_bytes(b"resource-contact"),
+            },
             &custody_action(),
             limits,
         ),

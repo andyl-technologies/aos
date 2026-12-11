@@ -102,12 +102,7 @@ fn store_immutable_digest(stat: FileStatFingerprint, digests: CachedImmutableDig
 }
 
 fn format_sha256_hex(digest: &[u8]) -> String {
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    aos_core::digest::encode_hex(digest)
 }
 
 impl FileStatFingerprint {
@@ -998,12 +993,9 @@ mod tests {
             (File::open(&paths[2])?, &paths[2]),
             (File::open(&paths[3])?, &paths[3]),
         )?;
-        let digests = paths.each_ref().map(|path| {
-            Sha256::digest(std::fs::read(path).unwrap())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        });
+        let digests = paths
+            .each_ref()
+            .map(|path| format_sha256_hex(&Sha256::digest(std::fs::read(path).unwrap())));
         let mut members = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             let metadata = std::fs::metadata(path)?;

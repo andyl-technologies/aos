@@ -531,7 +531,7 @@ mod tests {
         )
         .expect("request");
         assert_eq!(
-            encode_hex(&request.canonical_bytes()),
+            aos_core::digest::encode_hex(&request.canonical_bytes()),
             "00000001000000086f70657261746f720000000863616d706169676e000000162f72756e2f616f732f6578656375746f722e736f636b"
         );
         assert_eq!(
@@ -545,18 +545,8 @@ mod tests {
         )
         .expect("response");
         assert_eq!(
-            encode_hex(&response.canonical_bytes()),
+            aos_core::digest::encode_hex(&response.canonical_bytes()),
             "00000001548c88863176613006848e15eb8dc94b7a647aea954f188646ef27bf8028af370000000863616d706169676e0100000007"
         );
-    }
-
-    fn encode_hex(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut output = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            output.push(char::from(HEX[usize::from(byte >> 4)]));
-            output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        output
     }
 }

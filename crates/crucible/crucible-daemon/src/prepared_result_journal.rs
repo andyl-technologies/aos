@@ -1366,10 +1366,7 @@ fn is_current_temporary_name(name: &str, stable: &str) -> bool {
 }
 
 fn is_lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex_len(value, length)
 }
 
 fn io_error(operation: &'static str, path: &Path, source: io::Error) -> PreparedResultJournalError {
@@ -1381,13 +1378,7 @@ fn io_error(operation: &'static str, path: &Path, source: io::Error) -> Prepared
 }
 
 fn hex(bytes: [u8; 32]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(64);
-    for byte in bytes {
-        encoded.push(char::from(DIGITS[(byte >> 4) as usize]));
-        encoded.push(char::from(DIGITS[(byte & 0x0f) as usize]));
-    }
-    encoded
+    aos_core::digest::encode_hex(&bytes)
 }
 
 #[cfg(test)]

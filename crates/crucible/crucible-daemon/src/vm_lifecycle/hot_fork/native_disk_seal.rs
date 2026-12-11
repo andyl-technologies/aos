@@ -817,10 +817,8 @@ mod tests {
         {
             let contents = std::fs::read(path)?;
             graph.members[index].file_size = contents.len() as u64;
-            graph.members[index].file_sha256 = Sha256::digest(&contents)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            graph.members[index].file_sha256 =
+                aos_core::digest::encode_hex(&Sha256::digest(&contents));
         }
 
         // Freezing retires the writable disposition, while the original seal,

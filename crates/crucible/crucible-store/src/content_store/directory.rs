@@ -27,7 +27,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -318,7 +318,8 @@ impl ImmutableBlobBackend for DirectoryBlobBackend {
             }
             // Complete a prior publisher's interrupted link-before-sync window
             // before returning a durable receipt for the existing object.
-            sync_directory(directory)?;
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
             return Ok(directory_receipt(&self.name, id, source.logical_length()));
         }
 
@@ -350,7 +351,8 @@ impl ImmutableBlobBackend for DirectoryBlobBackend {
                     });
                 }
             }
-            sync_directory(directory)?;
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
             Ok(authenticated_length)
         })();
 
@@ -476,7 +478,8 @@ impl ImmutableBlobBackend for DirectoryBlobBackend {
         }
 
         for directory in &dirs_to_sync {
-            sync_directory(directory)?;
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
         }
 
         Ok(objects
@@ -555,7 +558,8 @@ impl BlobInventoryFence for DirectoryBlobInventoryFence<'_> {
         let directory = path.parent().ok_or(StoreError::InvalidComposition {
             reason: "planned loose-object candidate has no parent directory",
         })?;
-        sync_directory(directory)?;
+        aos_fs::sync_directory(directory)
+            .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
         Ok(PlannedDeleteDisposition::Deleted)
     }
 
@@ -577,7 +581,8 @@ impl BlobInventoryFence for DirectoryBlobInventoryFence<'_> {
             self.backend
                 .read_handle(id, None)?
                 .copy_to(&mut io::sink())?;
-            sync_directory(directory)?;
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
             return Ok(directory_receipt(
                 &self.backend.name,
                 id,
@@ -598,7 +603,8 @@ impl BlobInventoryFence for DirectoryBlobInventoryFence<'_> {
                 path: path.clone(),
                 source,
             })?;
-            sync_directory(directory)?;
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
             Ok(authenticated_length)
         })();
         let remove_result = fs::remove_file(&staging_path);
@@ -1000,7 +1006,7 @@ fn invalid_object_data() -> io::Error {
 mod refs;
 
 pub use refs::DirectoryRefBackend;
-pub(super) use refs::{create_dir_all_durable, directory_receipt, sync_directory};
+pub(super) use refs::{create_dir_all_durable, directory_receipt};
 use refs::{encode_digest, open_pinned_object};
 
 #[cfg(test)]

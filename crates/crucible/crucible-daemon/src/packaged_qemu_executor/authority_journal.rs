@@ -623,15 +623,8 @@ fn reconcile_legacy_native_run_states<R: RunAuthorityReconciler>(
 }
 
 fn legacy_quarantine_run_id(path: &Path) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = blake3::derive_key(LEGACY_RUN_ID_DOMAIN, path.as_os_str().as_bytes());
-    let mut run_id = String::with_capacity("legacy-".len() + 32);
-    run_id.push_str("legacy-");
-    for byte in &digest[..16] {
-        run_id.push(HEX[(byte >> 4) as usize] as char);
-        run_id.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    run_id
+    format!("legacy-{}", aos_core::digest::encode_hex(&digest[..16]))
 }
 
 fn validate_run_id(run_id: &str) -> Result<(), RunAuthorityJournalError> {
@@ -706,13 +699,15 @@ fn decode_authority_record(
 }
 
 fn sync_directory(path: &Path) -> Result<(), RunAuthorityJournalError> {
-    crate::anchored_fs::sync_directory_if_exists(path).map_err(|source| {
-        RunAuthorityJournalError::Io {
+    match aos_fs::sync_directory(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(RunAuthorityJournalError::Io {
             operation: "synchronize directory",
             path: path.to_path_buf(),
-            source,
-        }
-    })
+            source: crate::anchored_fs::fs_error_to_io(error),
+        }),
+    }
 }
 
 #[cfg(test)]

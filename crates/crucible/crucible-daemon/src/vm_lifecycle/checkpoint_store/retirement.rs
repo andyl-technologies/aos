@@ -120,10 +120,10 @@ impl RetirementFilesystem for ProductionRetirementFilesystem {
     }
 
     fn sync_parent(&self, path: &Path) -> std::io::Result<()> {
-        match File::open(path) {
-            Ok(directory) => directory.sync_all(),
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(source),
+        match aos_fs::sync_directory(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(crate::anchored_fs::fs_error_to_io(error)),
         }
     }
 }

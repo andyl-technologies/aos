@@ -151,8 +151,13 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), CampaignTransferJournalE
             io::Error::other("injected directory sync failure"),
         ));
     }
-    anchored_fs::sync_directory(path)
-        .map_err(|source| io_error("sync-transfer-directory", path, source))
+    aos_fs::sync_directory(path).map_err(|error| {
+        io_error(
+            "sync-transfer-directory",
+            path,
+            anchored_fs::fs_error_to_io(error),
+        )
+    })
 }
 
 #[cfg(test)]

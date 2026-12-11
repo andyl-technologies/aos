@@ -170,12 +170,10 @@ fn published_checkpoint_count(parent: &Path) -> Result<u64, SchedulerError> {
                 "inspect published checkpoint closure type: {error}"
             ))
         })?;
-        let is_identity = entry.file_name().to_str().is_some_and(|name| {
-            name.len() == 64
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        });
+        let is_identity = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| aos_core::digest::is_lower_hex_len(name, 64));
         if kind.is_dir() && is_identity {
             count = count
                 .checked_add(1)

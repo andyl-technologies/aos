@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex};
 
 use aos_fs::{
     AtomicWriteOptions, Durability, FileLock, FsError, LockMode, OverwritePolicy, StagedFile,
-    sync_directory as fs_sync_directory,
 };
 
 use super::directory::create_dir_all_durable;
@@ -228,7 +227,9 @@ impl WriteBackJournal {
                 .map_err(|source| io_error("initialize write-back journal", &path, source))?;
             log.sync_all()
                 .map_err(|source| io_error("sync write-back journal", &path, source))?;
-            sync_directory(&self.root)?;
+            aos_fs::sync_directory(&self.root).map_err(|error| {
+                fs_io_error("sync write-back journal directory", &self.root, error)
+            })?;
         }
         drop(log);
         let mut cache = self.cache.lock().map_err(|_| StoreError::Poisoned {
@@ -881,11 +882,6 @@ fn truncate_torn_tail(log: &mut File, path: &Path, offset: u64) -> Result<(), St
         .map_err(|source| io_error("truncate torn write-back journal", path, source))?;
     log.sync_all()
         .map_err(|source| io_error("sync truncated write-back journal", path, source))
-}
-
-fn sync_directory(path: &Path) -> Result<(), StoreError> {
-    fs_sync_directory(path)
-        .map_err(|error| fs_io_error("sync write-back journal directory", path, error))
 }
 
 fn fs_io_error(operation: &'static str, path: &Path, error: FsError) -> StoreError {

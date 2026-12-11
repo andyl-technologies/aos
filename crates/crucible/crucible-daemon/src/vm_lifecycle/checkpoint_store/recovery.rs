@@ -113,24 +113,9 @@ pub(in crate::vm_lifecycle) fn reconcile_indeterminate_publication(
 }
 
 fn parse_content_hash(value: &str) -> Option<ContentHash> {
-    if value.len() != 64 {
-        return None;
-    }
-    let mut bytes = [0_u8; 32];
-    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let high = hex_nibble(pair[0])?;
-        let low = hex_nibble(pair[1])?;
-        bytes[index] = (high << 4) | low;
-    }
-    Some(ContentHash { bytes })
-}
-
-const fn hex_nibble(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        _ => None,
-    }
+    aos_core::digest::decode_lower_hex_array::<32>(value)
+        .ok()
+        .map(|bytes| ContentHash { bytes })
 }
 
 fn scheduler_api_error(error: SchedulerError) -> LifecycleApiError {

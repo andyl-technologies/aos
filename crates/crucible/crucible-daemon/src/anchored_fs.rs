@@ -860,17 +860,26 @@ pub(crate) enum BoundedReadFileError {
     TooLarge,
 }
 
+/// Converts an [`aos_fs::FsError`] into [`std::io::Error`], preserving raw OS
+/// error codes when available.
+pub(crate) fn fs_error_to_io(error: aos_fs::FsError) -> std::io::Error {
+    match error {
+        aos_fs::FsError::Io { source, .. } => source,
+        other => std::io::Error::other(other),
+    }
+}
+
 /// Opens a directory by path and flushes its entries to durable storage.
 pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
+    aos_fs::sync_directory(path).map_err(fs_error_to_io)
 }
 
 /// Flushes a directory by path when it exists, ignoring `NotFound`.
 pub(crate) fn sync_directory_if_exists(path: &Path) -> std::io::Result<()> {
-    match File::open(path) {
-        Ok(directory) => directory.sync_all(),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(source),
+    match aos_fs::sync_directory(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(fs_error_to_io(error)),
     }
 }
 
