@@ -183,6 +183,74 @@ impl Database {
         unreachable!("checked_batch returned Err above")
     }
 
+    /// Renews an already-held publication lease without re-acquiring a lost or
+    /// expired lease (`PUB-X1` / `PUB-P6`).
+    ///
+    /// Returns `Ok(true)` only when `publish_leases` currently names
+    /// `(registry_id, token_id)` with `deadline > now`, extending `deadline` to
+    /// at least `now + LEASE_TTL_SECS`. Returns `Ok(false)` if the lease was
+    /// lost, expired, or released.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, deadline overflow, or database
+    /// failure.
+    pub async fn renew_publish_lease(
+        &self,
+        registry_id: i64,
+        token_id: &str,
+        now: i64,
+    ) -> Result<bool> {
+        if registry_id <= 0 || now < 0 {
+            bail!("invalid publication lease registry or time");
+        }
+        validate_key_bytes(token_id, "publication lease token", 128)?;
+        let deadline = now
+            .checked_add(LEASE_TTL_SECS)
+            .context("publication lease deadline overflowed")?;
+        let affected = self
+            .backend
+            .execute(
+                "UPDATE publish_leases
+                    SET deadline = CASE WHEN deadline > ?3 THEN deadline ELSE ?3 END
+                  WHERE registry_id = ?1
+                    AND holder_token_id = ?2
+                    AND deadline > ?4",
+                &vals![registry_id, token_id, deadline, now],
+            )
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Reports whether `token_id` currently holds an unexpired publication
+    /// lease for `registry_id` at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs or database failure.
+    pub async fn verify_publish_lease(
+        &self,
+        registry_id: i64,
+        token_id: &str,
+        now: i64,
+    ) -> Result<bool> {
+        if registry_id <= 0 || now < 0 {
+            bail!("invalid publication lease registry or time");
+        }
+        validate_key_bytes(token_id, "publication lease token", 128)?;
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM publish_leases
+                  WHERE registry_id = ?1
+                    AND holder_token_id = ?2
+                    AND deadline > ?3",
+                &vals![registry_id, token_id, now],
+            )
+            .await?
+            .is_some())
+    }
+
     /// Releases a registry's publication lease only for its current holder.
     ///
     /// # Errors
@@ -705,6 +773,95 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_and_verify_publish_lease_never_reacquire_expired_or_taken_over_lease() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("mirror-lease-renew", &[], false)
+            .await
+            .unwrap();
+
+        // Renewal before initial acquisition fails closed.
+        assert!(
+            !db.verify_publish_lease(registry_id, "worker-1", 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.renew_publish_lease(registry_id, "worker-1", 100)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            db.acquire_publish_lease(registry_id, "worker-1", 100)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            db.verify_publish_lease(registry_id, "worker-1", 150)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.verify_publish_lease(registry_id, "worker-2", 150)
+                .await
+                .unwrap()
+        );
+
+        // Active holder can renew before deadline (100 + 300 = 400).
+        assert!(
+            db.renew_publish_lease(registry_id, "worker-1", 350)
+                .await
+                .unwrap()
+        );
+        // Renewing extended deadline to 350 + 300 = 650.
+        assert!(
+            db.verify_publish_lease(registry_id, "worker-1", 649)
+                .await
+                .unwrap()
+        );
+
+        // Past deadline (650), renew MUST return false rather than silently re-acquiring.
+        assert!(
+            !db.verify_publish_lease(registry_id, "worker-1", 650)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.renew_publish_lease(registry_id, "worker-1", 650)
+                .await
+                .unwrap()
+        );
+
+        // Peer worker can take over expired lease, fencing worker-1 even after release.
+        assert_eq!(
+            db.acquire_publish_lease(registry_id, "worker-2", 650)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            db.verify_publish_lease(registry_id, "worker-2", 651)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.renew_publish_lease(registry_id, "worker-1", 651)
+                .await
+                .unwrap()
+        );
+        db.release_publish_lease(registry_id, "worker-2")
+            .await
+            .unwrap();
+        assert!(
+            !db.renew_publish_lease(registry_id, "worker-1", 652)
+                .await
+                .unwrap()
         );
     }
 }

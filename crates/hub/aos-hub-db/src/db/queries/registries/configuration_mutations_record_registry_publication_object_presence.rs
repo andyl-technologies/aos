@@ -589,7 +589,18 @@ impl Database {
                            ON pp.publication_id = pub.publication_id AND pp.placement_id = p.id
                          WHERE p.id = ?2 AND p.resource_version = ?3
                            AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
-                           AND pp.state = 'preparing')",
+                           AND pp.state = 'preparing'
+                           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                             WHERE auth.registry_id = p.registry_id
+                               AND (auth.reconciliation_state <> 'ready'
+                                 OR auth.observed_generation IS NULL
+                                 OR auth.observed_generation <> auth.desired_generation
+                                 OR auth.observed_placement_id <> auth.desired_placement_id))
+                           AND NOT EXISTS (SELECT 1 FROM registry_publication_state ps
+                             WHERE ps.registry_id = p.registry_id
+                               AND NOT ((ps.current_publication_id IS NULL
+                                   AND pub.parent_publication_id IS NULL)
+                                 OR ps.current_publication_id = pub.parent_publication_id)))",
                     vals![
                         publication_id,
                         placement_id,
@@ -685,6 +696,17 @@ impl Database {
                          JOIN registry_publications pub ON pub.registry_id = p.registry_id
                          WHERE p.id = ?2 AND p.resource_version = ?3
                        AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
+                       AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                         WHERE auth.registry_id = p.registry_id
+                           AND (auth.reconciliation_state <> 'ready'
+                             OR auth.observed_generation IS NULL
+                             OR auth.observed_generation <> auth.desired_generation
+                             OR auth.observed_placement_id <> auth.desired_placement_id))
+                       AND NOT EXISTS (SELECT 1 FROM registry_publication_state ps
+                         WHERE ps.registry_id = p.registry_id
+                           AND NOT ((ps.current_publication_id IS NULL
+                               AND pub.parent_publication_id IS NULL)
+                             OR ps.current_publication_id = pub.parent_publication_id))
                        AND EXISTS (SELECT 1 FROM registry_publication_placements pp
                          WHERE pp.publication_id = ?1 AND pp.placement_id = ?2
                            AND pp.state IN ('writing_pointers', 'ready'))

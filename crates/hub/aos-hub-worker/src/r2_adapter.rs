@@ -62,6 +62,16 @@ pub struct R2HeadObject {
 pub trait R2BucketAdapter {
     /// Atomically writes one object.
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<()>;
+    /// Atomically writes one object only when the R2 precondition holds (`PUB-P6`).
+    async fn put_conditional(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        let _ = (key, bytes, precondition);
+        anyhow::bail!("conditional R2 PUT is not supported by this adapter")
+    }
     /// Atomically writes one object with custom provider metadata.
     async fn put_with_metadata(
         &self,
@@ -129,6 +139,21 @@ where
     /// Returns an error if the underlying R2 bucket write fails.
     pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
         self.adapter.put(key, bytes).await
+    }
+
+    /// Atomically writes one object only when `precondition` holds (`PUB-P6`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying R2 bucket does not support
+    /// conditional writes or the write fails.
+    pub async fn put_conditional(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        self.adapter.put_conditional(key, bytes, precondition).await
     }
 
     /// Atomically writes one object stamped with the guard's monotonic

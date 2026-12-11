@@ -1367,6 +1367,10 @@ impl RpcService {
                 0,
                 &req.publication_id,
             );
+            if let Some(parent_id) = publication.parent_publication_id.as_deref() {
+                self.cleanup_pointer_restore_backups(&req.publication_id, parent_id)
+                    .await;
+            }
             self.lease.release(registry.id, &req.publication_id).await;
             publication_observation::completed(
                 &req.publication_id,
@@ -1448,6 +1452,17 @@ impl RpcService {
             ));
         }
         if publication.state == "failed" {
+            if let Err(error) = self
+                .restore_previous_publication_pointers(registry.id, &req.publication_id)
+                .await
+            {
+                tracing::warn!(
+                    registry_id = registry.id,
+                    publication_id = %req.publication_id,
+                    error = %error.message(),
+                    "restoring previous head pointers during idempotent abort failed"
+                );
+            }
             self.lease.release(registry.id, &req.publication_id).await;
             return self
                 .registry_publication_response(&req.publication_id, true)
@@ -1458,6 +1473,7 @@ impl RpcService {
                 "only an incomplete publication can be aborted".into(),
             ));
         }
+        let entered_pointer_phase = publication.state == "writing_pointers";
         for upload in self
             .db
             .active_registry_publication_multipart_uploads(&req.publication_id)
@@ -1471,8 +1487,306 @@ impl RpcService {
             .fail_registry_publication(&req.publication_id, clock::now_unix_secs())
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+        // PUB-P2: Before releasing the publish lease, restore the previous
+        // committed publication's pointer objects on any placement that entered
+        // pointer mutation so failed publications do not leave half-written
+        // pointers installed.
+        if entered_pointer_phase {
+            if let Err(error) = self
+                .restore_previous_publication_pointers(registry.id, &req.publication_id)
+                .await
+            {
+                tracing::warn!(
+                    registry_id = registry.id,
+                    publication_id = %req.publication_id,
+                    error = %error.message(),
+                    "restoring previous head pointers after failed publication failed; placements remain fail-closed"
+                );
+            }
+        }
         self.lease.release(registry.id, &req.publication_id).await;
         self.registry_publication_response(&req.publication_id, true)
             .await
+    }
+
+    /// Restores the previous committed publication's mutable pointers on every
+    /// placement affected by `failed_publication_id` and reinstates their
+    /// watermarks once read-after-write verification succeeds (`PUB-P2`).
+    ///
+    /// When `registry_publication_state.current_publication_id` is `None` (the
+    /// failed publication was the registry's first publication), removes any
+    /// half-written pointer keys declared by `failed_publication_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal or unavailable error if loading publication metadata
+    /// or restoring/verifying pointer bytes on a placement fails.
+    pub async fn restore_previous_publication_pointers(
+        &self,
+        registry_id: i64,
+        failed_publication_id: &str,
+    ) -> Result<usize, RpcError> {
+        let state = self
+            .db
+            .registry_publication_state(registry_id)
+            .await
+            .map_err(RpcError::internal)?;
+        let prev_pub_id = state.and_then(|record| record.current_publication_id);
+        let failed_pointers: Vec<_> = self
+            .db
+            .registry_publication_upload_objects(failed_publication_id)
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .filter(|object| object.object_kind == "mutable_pointer")
+            .collect();
+        let placement_progress = self
+            .db
+            .registry_publication_placement_records(failed_publication_id)
+            .await
+            .map_err(RpcError::internal)?;
+        let max_bytes = self.effective_complete_upload_bytes().await;
+
+        let Some(prev_id) = prev_pub_id else {
+            // No prior committed head: delete any partially written pointer
+            // keys from the failed initial publication.
+            for progress in placement_progress {
+                let Some(placement) = self
+                    .db
+                    .surface_placement(progress.placement_id)
+                    .await
+                    .map_err(RpcError::internal)?
+                else {
+                    continue;
+                };
+                let writer = self
+                    .surface_write
+                    .placement_writer(&placement)
+                    .await
+                    .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                for pointer in &failed_pointers {
+                    writer
+                        .delete(&pointer.object_key)
+                        .await
+                        .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                }
+            }
+            return Ok(0);
+        };
+
+        let prev_pointers: Vec<_> = self
+            .db
+            .registry_publication_upload_objects(&prev_id)
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .filter(|object| object.object_kind == "mutable_pointer")
+            .collect();
+        let prev_keys: std::collections::BTreeSet<&str> = prev_pointers
+            .iter()
+            .map(|object| object.object_key.as_str())
+            .collect();
+
+        // Collect sibling placements currently serving `prev_id` as fallback
+        // byte sources in case a backup object was not yet stashed on the
+        // target placement.
+        let sibling_placements: Vec<_> = self
+            .db
+            .list_surface_placements(aos_hub_db::db::SurfaceTarget::Registry(registry_id))
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .filter(|placement| {
+                placement.mutable_publication_id.as_deref() == Some(prev_id.as_str())
+            })
+            .collect();
+
+        let mut restored_placements = 0usize;
+        for progress in placement_progress {
+            let Some(placement) = self
+                .db
+                .surface_placement(progress.placement_id)
+                .await
+                .map_err(RpcError::internal)?
+            else {
+                continue;
+            };
+            if placement.mutable_publication_id.as_deref() == Some(prev_id.as_str())
+                && placement.watermark_pending_publication_id.is_none()
+            {
+                continue;
+            }
+            let writer = self
+                .surface_write
+                .placement_writer(&placement)
+                .await
+                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+            let fetch = self
+                .surface
+                .placement_fetcher(&placement)
+                .await
+                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+
+            // Remove any brand-new pointer keys written by the failed
+            // publication that did not exist in the previous committed head.
+            for pointer in &failed_pointers {
+                if !prev_keys.contains(pointer.object_key.as_str()) {
+                    writer
+                        .delete(&pointer.object_key)
+                        .await
+                        .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                }
+            }
+
+            let mut all_restored = true;
+            for ptr in &prev_pointers {
+                let current = fetch
+                    .inventory_evidence(&ptr.object_key)
+                    .await
+                    .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                let already_exact = current.as_ref().is_some_and(|evidence| {
+                    evidence.size == ptr.expected_size
+                        && hex::encode(evidence.sha256) == ptr.expected_hash
+                });
+                if !already_exact {
+                    let backup_path = pointer_restore_backup_path(&prev_id, &ptr.object_key);
+                    let mut source_bytes = match fetch
+                        .fetch_bounded(&backup_path, max_bytes)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(bytes)
+                            if i64::try_from(bytes.len()).ok() == Some(ptr.expected_size)
+                                && hex::encode(Sha256::digest(&bytes)) == ptr.expected_hash =>
+                        {
+                            Some(bytes)
+                        }
+                        _ => None,
+                    };
+                    if source_bytes.is_none() {
+                        for sibling in &sibling_placements {
+                            if sibling.id == placement.id {
+                                continue;
+                            }
+                            if let Ok(sibling_fetch) = self.surface.placement_fetcher(sibling).await
+                                && let Ok(Some(bytes)) = sibling_fetch
+                                    .fetch_bounded(&ptr.object_key, max_bytes)
+                                    .await
+                                && i64::try_from(bytes.len()).ok() == Some(ptr.expected_size)
+                                && hex::encode(Sha256::digest(&bytes)) == ptr.expected_hash
+                            {
+                                source_bytes = Some(bytes);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(restored_bytes) = source_bytes else {
+                        all_restored = false;
+                        break;
+                    };
+                    if writer.supports_conditional_write() {
+                        let precondition = match current
+                            .as_ref()
+                            .and_then(|e| e.strong_etag.clone())
+                        {
+                            Some(etag) => {
+                                crate::surface_write::ConditionalWritePrecondition::IfMatch(etag)
+                            }
+                            None => crate::surface_write::ConditionalWritePrecondition::IfAbsent,
+                        };
+                        let outcome = writer
+                            .write_conditional(&ptr.object_key, &restored_bytes, &precondition)
+                            .await
+                            .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                        if outcome
+                            == crate::surface_write::ConditionalWriteOutcome::PreconditionFailed
+                        {
+                            all_restored = false;
+                            break;
+                        }
+                    } else {
+                        writer
+                            .write(&ptr.object_key, &restored_bytes)
+                            .await
+                            .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                    }
+                }
+
+                let verified = fetch
+                    .inventory_evidence(&ptr.object_key)
+                    .await
+                    .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                let Some(evidence) = verified.filter(|evidence| {
+                    evidence.size == ptr.expected_size
+                        && hex::encode(evidence.sha256) == ptr.expected_hash
+                }) else {
+                    all_restored = false;
+                    break;
+                };
+                self.db
+                    .record_restored_publication_pointer_presence(
+                        &prev_id,
+                        ptr.surface_object_id,
+                        placement.id,
+                        &ptr.expected_hash,
+                        evidence.size,
+                        evidence.strong_etag.as_deref(),
+                        clock::now_unix_secs(),
+                    )
+                    .await
+                    .map_err(RpcError::internal)?;
+            }
+
+            if all_restored
+                && self
+                    .db
+                    .restore_registry_placement_watermark(
+                        registry_id,
+                        placement.id,
+                        failed_publication_id,
+                        &prev_id,
+                        clock::now_unix_secs(),
+                    )
+                    .await
+                    .map_err(RpcError::internal)?
+            {
+                restored_placements += 1;
+                for ptr in &prev_pointers {
+                    let backup_path = pointer_restore_backup_path(&prev_id, &ptr.object_key);
+                    let _ = writer.delete(&backup_path).await;
+                }
+            }
+        }
+        Ok(restored_placements)
+    }
+
+    async fn cleanup_pointer_restore_backups(&self, publication_id: &str, parent_id: &str) {
+        let Ok(parent_pointers) = self.db.registry_publication_upload_objects(parent_id).await
+        else {
+            return;
+        };
+        let Ok(placements) = self
+            .db
+            .registry_publication_placement_records(publication_id)
+            .await
+        else {
+            return;
+        };
+        for progress in placements {
+            let Ok(Some(placement)) = self.db.surface_placement(progress.placement_id).await else {
+                continue;
+            };
+            let Ok(writer) = self.surface_write.placement_writer(&placement).await else {
+                continue;
+            };
+            for ptr in parent_pointers
+                .iter()
+                .filter(|object| object.object_kind == "mutable_pointer")
+            {
+                let backup_path = pointer_restore_backup_path(parent_id, &ptr.object_key);
+                let _ = writer.delete(&backup_path).await;
+            }
+        }
     }
 }

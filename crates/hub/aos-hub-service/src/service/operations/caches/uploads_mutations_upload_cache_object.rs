@@ -1063,6 +1063,16 @@ impl RpcService {
         bytes: &[u8],
         uploads: &mut [RegistryPublicationUploadPlacement],
     ) -> Result<(), RpcError> {
+        if object.object_kind == "mutable_pointer" {
+            return self
+                .write_and_record_registry_publication_pointer(
+                    publication_id,
+                    object,
+                    bytes,
+                    uploads,
+                )
+                .await;
+        }
         for upload in uploads.iter_mut() {
             upload
                 .writer
@@ -1070,6 +1080,214 @@ impl RpcService {
                 .await
                 .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
         }
+
+        for upload in uploads.iter_mut() {
+            let fetch = self
+                .surface
+                .placement_fetcher(&upload.placement)
+                .await
+                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+            let evidence = fetch
+                .inventory_evidence(&object.object_key)
+                .await
+                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?
+                .ok_or_else(|| {
+                    RpcError::Unavailable("uploaded object is absent after write".into())
+                })?;
+            let observed_hash = hex::encode(evidence.sha256);
+            if evidence.size != object.expected_size || observed_hash != object.expected_hash {
+                return Err(RpcError::Unavailable(
+                    "uploaded object failed exact read-after-write verification".into(),
+                ));
+            }
+            self.db
+                .record_registry_publication_object_presence(
+                    publication_id,
+                    object.surface_object_id,
+                    upload.placement.id,
+                    &observed_hash,
+                    evidence.size,
+                    evidence.strong_etag.as_deref(),
+                    clock::now_unix_secs(),
+                )
+                .await
+                .map_err(RpcError::internal)?;
+        }
+        Ok(())
+    }
+
+    /// Writes and records one `mutable_pointer` publication object under full
+    /// `PUB-P6` ordering fencing (DB lease + parent-head + authority check +
+    /// storage-side conditional write) and `PUB-P2` pre-overwrite backup stash.
+    async fn write_and_record_registry_publication_pointer(
+        &self,
+        publication_id: &str,
+        object: &aos_hub_db::db::RegistryPublicationUploadObjectRecord,
+        bytes: &[u8],
+        uploads: &mut [RegistryPublicationUploadPlacement],
+    ) -> Result<(), RpcError> {
+        let publication = self
+            .db
+            .registry_publication(publication_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("registry publication"))?;
+        let db_lease_token = self.lease.is_database_backed().then_some(publication_id);
+        self.db
+            .verify_registry_publication_pointer_fence(
+                publication_id,
+                publication.registry_id,
+                db_lease_token,
+                clock::now_unix_secs(),
+            )
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+
+        let parent_pointer = if let Some(parent_id) = publication.parent_publication_id.as_deref() {
+            self.db
+                .registry_publication_upload_objects(parent_id)
+                .await
+                .map_err(RpcError::internal)?
+                .into_iter()
+                .find(|entry| {
+                    entry.object_kind == "mutable_pointer" && entry.object_key == object.object_key
+                })
+        } else {
+            None
+        };
+        let max_backup_bytes = self.effective_complete_upload_bytes().await;
+
+        for upload in uploads.iter_mut() {
+            let fetch = self
+                .surface
+                .placement_fetcher(&upload.placement)
+                .await
+                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+            let current = fetch
+                .inventory_evidence(&object.object_key)
+                .await
+                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+
+            let precondition = match current {
+                Some(evidence) => {
+                    let current_hash = hex::encode(evidence.sha256);
+                    if evidence.size == object.expected_size && current_hash == object.expected_hash
+                    {
+                        // Idempotent retry: the target pointer already holds
+                        // the exact bytes for this publication.
+                        continue;
+                    }
+                    if let (Some(parent_id), Some(parent_ptr)) = (
+                        publication.parent_publication_id.as_deref(),
+                        parent_pointer.as_ref(),
+                    ) {
+                        if evidence.size != parent_ptr.expected_size
+                            || current_hash != parent_ptr.expected_hash
+                        {
+                            return Err(RpcError::FailedPrecondition(format!(
+                                "pointer '{}' on placement {} no longer matches publication parent head",
+                                object.object_key, upload.placement.id
+                            )));
+                        }
+                        // PUB-P2: Stash the previous committed pointer bytes
+                        // under a non-serving restore prefix before overwriting
+                        // so abort/failure can reinstate the previous head even
+                        // on a single-placement registry.
+                        let backup_path =
+                            pointer_restore_backup_path(parent_id, &object.object_key);
+                        let backup_exists = fetch
+                            .inventory_evidence(&backup_path)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|existing| {
+                                existing.size == parent_ptr.expected_size
+                                    && hex::encode(existing.sha256) == parent_ptr.expected_hash
+                            });
+                        if !backup_exists
+                            && let Some(prev_bytes) = fetch
+                                .fetch_bounded(&object.object_key, max_backup_bytes)
+                                .await
+                                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?
+                            && i64::try_from(prev_bytes.len()).ok()
+                                == Some(parent_ptr.expected_size)
+                            && hex::encode(Sha256::digest(&prev_bytes)) == parent_ptr.expected_hash
+                        {
+                            upload
+                                .writer
+                                .write(&backup_path, &prev_bytes)
+                                .await
+                                .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                        }
+                    }
+                    evidence
+                        .strong_etag
+                        .map(crate::surface_write::ConditionalWritePrecondition::IfMatch)
+                }
+                None => Some(crate::surface_write::ConditionalWritePrecondition::IfAbsent),
+            };
+
+            // PUB-P6: Re-verify the DB publication/lease/authority fence right
+            // before issuing the physical pointer overwrite.
+            self.db
+                .verify_registry_publication_pointer_fence(
+                    publication_id,
+                    publication.registry_id,
+                    db_lease_token,
+                    clock::now_unix_secs(),
+                )
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+
+            if upload.writer.supports_conditional_write() {
+                if let Some(precondition) = precondition {
+                    let outcome = upload
+                        .writer
+                        .write_conditional(&object.object_key, bytes, &precondition)
+                        .await
+                        .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                    if outcome == crate::surface_write::ConditionalWriteOutcome::PreconditionFailed
+                    {
+                        return Err(RpcError::FailedPrecondition(format!(
+                            "pointer '{}' changed concurrently on placement {}",
+                            object.object_key, upload.placement.id
+                        )));
+                    }
+                } else if upload.placement.requires_conditional_writes {
+                    return Err(RpcError::FailedPrecondition(
+                        "placement requires conditional pointer writes with a strong ETag".into(),
+                    ));
+                } else {
+                    upload
+                        .writer
+                        .write(&object.object_key, bytes)
+                        .await
+                        .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                }
+            } else if upload.placement.requires_conditional_writes {
+                return Err(RpcError::FailedPrecondition(
+                    "placement requires conditional pointer writes".into(),
+                ));
+            } else {
+                upload
+                    .writer
+                    .write(&object.object_key, bytes)
+                    .await
+                    .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+            }
+        }
+
+        // Re-verify fence before recording presence so a superseded publication
+        // never records pointer presence after losing its lease or head.
+        self.db
+            .verify_registry_publication_pointer_fence(
+                publication_id,
+                publication.registry_id,
+                db_lease_token,
+                clock::now_unix_secs(),
+            )
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
 
         for upload in uploads.iter_mut() {
             let fetch = self

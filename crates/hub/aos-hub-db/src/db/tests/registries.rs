@@ -1726,3 +1726,252 @@ async fn prune_abandoned_staged_releases_fails_bound_preparing_publication_and_d
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn pointer_fence_and_watermark_restore_enforce_head_lease_and_verified_presence() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("pointer-fence-restore", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/var/lib/aos-hub/pointer-fence"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "primary".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Commit pub-1 with mutable pointer `HEAD`.
+    let hash1 = "1".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-1".into(),
+        registry_id,
+        generation: "gen-1".into(),
+        manifest_digest: hash1.clone(),
+        refs_digest: "a".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-1",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash1.clone(),
+            expected_size: 10,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-1".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 10,
+    })
+    .await
+    .unwrap();
+    let head_obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_registry_publication_object_presence(
+        "pub-1",
+        head_obj.id,
+        placement.id,
+        &hash1,
+        10,
+        Some("\"etag-1\""),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.advance_registry_publication("pub-1", "preparing", "writing_pointers", 11)
+            .await
+            .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let p = db
+        .begin_registry_pointer_advance(
+            "pub-1",
+            p.id,
+            p.resource_version,
+            p.watermark_resource_version.unwrap(),
+            12,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        "pub-1",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        13,
+    )
+    .await
+    .unwrap();
+    let st = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, "pub-1", st.resource_version, 14)
+        .await
+        .unwrap();
+
+    // Start pub-2 on parent pub-1 and enter `writing_pointers` under a live lease.
+    let hash2 = "2".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-2".into(),
+        registry_id,
+        generation: "gen-2".into(),
+        manifest_digest: hash2.clone(),
+        refs_digest: "b".repeat(64),
+        default_commit: None,
+        parent_publication_id: Some("pub-1".into()),
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-2",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash2.clone(),
+            expected_size: 12,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-2".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 20,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.acquire_publish_lease(registry_id, "pub-2", 20)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        db.advance_registry_publication_fenced(
+            "pub-2",
+            "preparing",
+            "writing_pointers",
+            21,
+            Some("pub-2"),
+        )
+        .await
+        .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    db.begin_registry_pointer_advance(
+        "pub-2",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        22,
+    )
+    .await
+    .unwrap();
+
+    // PUB-P6: Fence succeeds for active holder and refuses wrong/expired lease.
+    db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("pub-2"), 23)
+        .await
+        .unwrap();
+    assert!(
+        db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("other"), 23)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("pub-2"), 1000)
+            .await
+            .is_err()
+    );
+
+    // Record overwritten pointer presence for pub-2, then fail pub-2.
+    db.record_registry_publication_object_presence(
+        "pub-2",
+        head_obj.id,
+        placement.id,
+        &hash2,
+        12,
+        Some("\"etag-2\""),
+        24,
+    )
+    .await
+    .unwrap();
+    db.fail_registry_publication("pub-2", 25).await.unwrap();
+    // Fence must now fail closed because pub-2 is no longer in `writing_pointers`.
+    assert!(
+        db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("pub-2"), 26)
+            .await
+            .is_err()
+    );
+
+    // PUB-P2: Watermark restoration refuses while `object_placements` still has pub-2's hash.
+    assert!(
+        !db.restore_registry_placement_watermark(registry_id, placement.id, "pub-2", "pub-1", 27)
+            .await
+            .unwrap(),
+        "watermark cannot be reinstated until pub-1 pointer presence is verified"
+    );
+
+    // Record verified restored presence of pub-1's pointer, then reinstate watermark.
+    db.record_restored_publication_pointer_presence(
+        "pub-1",
+        head_obj.id,
+        placement.id,
+        &hash1,
+        10,
+        Some("\"etag-1-restored\""),
+        28,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.restore_registry_placement_watermark(registry_id, placement.id, "pub-2", "pub-1", 29)
+            .await
+            .unwrap()
+    );
+    let restored_placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+    assert_eq!(
+        restored_placement.mutable_publication_id.as_deref(),
+        Some("pub-1")
+    );
+    assert!(
+        restored_placement
+            .watermark_pending_publication_id
+            .is_none()
+    );
+}
