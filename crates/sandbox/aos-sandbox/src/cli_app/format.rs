@@ -23,21 +23,79 @@ pub(super) fn format_owner(id: &Value, name: Option<&str>) -> String {
     }
 }
 
-/// Prints a human-readable sandbox table for `list`.
-pub(super) fn print_list_human(reply: &Value) {
-    if let Some(arr) = reply.get("sandboxes").and_then(Value::as_array) {
-        for s in arr {
-            let owner = format_owner(&s["owner"], s.get("ownerName").and_then(Value::as_str));
-            println!(
-                "{}\t{}\t{}\towner={}\tslot={}",
-                s["id"],
-                s["name"].as_str().unwrap_or(""),
-                s["phase"].as_str().unwrap_or(""),
-                owner,
-                s["slot"],
-            );
+/// Formats a column-aligned sandbox table for `list`.
+pub(super) fn format_list_human(reply: &Value) -> String {
+    use std::fmt::Write;
+
+    let Some(arr) = reply.get("sandboxes").and_then(Value::as_array) else {
+        return String::new();
+    };
+    if arr.is_empty() {
+        return "(no sandboxes)\n".to_string();
+    }
+
+    let rows: Vec<[String; 5]> = arr
+        .iter()
+        .map(|s| {
+            [
+                s["id"].to_string(),
+                s["name"].as_str().unwrap_or("").to_string(),
+                s["phase"].as_str().unwrap_or("").to_string(),
+                format_owner(&s["owner"], s.get("ownerName").and_then(Value::as_str)),
+                s["slot"].to_string(),
+            ]
+        })
+        .collect();
+
+    const HEADERS: [&str; 5] = ["ID", "NAME", "PHASE", "OWNER", "SLOT"];
+    let mut widths = [
+        HEADERS[0].len(),
+        HEADERS[1].len(),
+        HEADERS[2].len(),
+        HEADERS[3].len(),
+        HEADERS[4].len(),
+    ];
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
         }
     }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}",
+        HEADERS[0],
+        HEADERS[1],
+        HEADERS[2],
+        HEADERS[3],
+        HEADERS[4],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+    );
+    for row in &rows {
+        let _ = writeln!(
+            out,
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+        );
+    }
+    out
+}
+
+/// Prints a human-readable sandbox table for `list`.
+pub(super) fn print_list_human(reply: &Value) {
+    print!("{}", format_list_human(reply));
 }
 
 /// Prints a newline-separated list from a reply array field (such as `names` or `roots`).
@@ -297,8 +355,28 @@ pub(super) fn print_dry_run_plan(reply: &Value, json_output: bool) -> i32 {
 mod tests {
     use serde_json::json;
 
-    use super::{format_owner, print_dry_run_plan};
+    use super::{format_list_human, format_owner, print_dry_run_plan};
     use crate::cli_app::CliRunOptions;
+
+    #[test]
+    fn format_list_human_renders_aligned_table_and_empty_placeholder() {
+        assert_eq!(
+            format_list_human(&json!({"sandboxes": []})),
+            "(no sandboxes)\n"
+        );
+
+        let table = format_list_human(&json!({
+            "sandboxes": [
+                {"id": 1, "name": "dev", "phase": "running", "owner": 1000, "ownerName": "alice", "slot": 0},
+                {"id": 12, "name": "ci-worker", "phase": "stopped", "owner": 0, "slot": 3}
+            ]
+        }));
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "ID  NAME       PHASE    OWNER        SLOT");
+        assert_eq!(lines[1], "1   dev        running  alice(1000)  0");
+        assert_eq!(lines[2], "12  ci-worker  stopped  0            3");
+    }
 
     #[test]
     fn format_owner_includes_name_when_non_empty() {

@@ -33,7 +33,10 @@ mod transfer;
 
 use std::path::PathBuf;
 
-use aos_sandbox_core::cli::{Invocation, generate_completions, parse as parse_cli, render_help};
+use aos_sandbox_core::cli::{
+    COMMANDS, Invocation, generate_completions, parse as parse_cli, render_command_help,
+    render_help, resolve as resolve_word,
+};
 use aos_sandbox_core::layout::daemon_socket;
 
 use rpc::{CliClient, has_flag};
@@ -61,15 +64,178 @@ pub fn run_cli_with_name(program: &str, args: &[String]) -> i32 {
     run_cli_with_options(program, args, CliRunOptions::default())
 }
 
+fn normalize_command_alias(word: &str) -> &str {
+    match word {
+        "rm" => "remove",
+        "ls" | "ps" => "list",
+        other => other,
+    }
+}
+
+/// Detects per-command help invocations (`help <cmd> [sub]` or
+/// `<cmd> [sub] --help|-h`) without intercepting `-h`/`--help` tokens that
+/// appear after `--` or inside a trailing guest command for `rest` commands
+/// like `exec` or `store install`.
+fn extract_help_words(normalized_args: &[String]) -> Option<Vec<&str>> {
+    let first = normalized_args.first()?.as_str();
+    if first == "help" {
+        let rest: Vec<&str> = normalized_args[1..]
+            .iter()
+            .take_while(|tok| !tok.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        return Some(rest);
+    }
+
+    if first == "completions" {
+        if normalized_args[1..]
+            .iter()
+            .take_while(|tok| tok.as_str() != "--")
+            .any(|tok| matches!(tok.as_str(), "-h" | "--help"))
+        {
+            return Some(vec!["completions"]);
+        }
+        return None;
+    }
+
+    let top_words: Vec<&str> = COMMANDS
+        .iter()
+        .filter_map(|cmd| cmd.words.first().copied())
+        .collect();
+    let resolved_first = resolve_word(&top_words, first).ok()?;
+    let group: Vec<_> = COMMANDS
+        .iter()
+        .filter(|cmd| cmd.words.first().copied() == Some(resolved_first))
+        .collect();
+
+    if let Some(cmd) = group.iter().find(|cmd| cmd.words.len() == 1) {
+        let mut positional_seen = 0usize;
+        let mut skip_next_flag_value = false;
+        for tok in &normalized_args[1..] {
+            if skip_next_flag_value {
+                skip_next_flag_value = false;
+                continue;
+            }
+            if tok == "--" {
+                break;
+            }
+            if matches!(tok.as_str(), "-h" | "--help") {
+                return Some(vec![resolved_first]);
+            }
+            if let Some(flag_body) = tok.strip_prefix("--") {
+                if !flag_body.contains('=')
+                    && cmd
+                        .flags
+                        .iter()
+                        .any(|f| f.long == flag_body && f.value.is_some())
+                {
+                    skip_next_flag_value = true;
+                }
+                continue;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                continue;
+            }
+            positional_seen += 1;
+            if cmd.rest && positional_seen >= cmd.args.len() {
+                break;
+            }
+        }
+        return None;
+    }
+
+    // Two-word command group: check `<group> --help` and `<group> <sub> --help`.
+    let second = normalized_args.get(1)?.as_str();
+    if matches!(second, "-h" | "--help") {
+        return Some(vec![resolved_first]);
+    }
+    if second == "--" || second.starts_with('-') {
+        return None;
+    }
+    let sub_words: Vec<&str> = group
+        .iter()
+        .filter_map(|cmd| cmd.words.get(1).copied())
+        .collect();
+    let resolved_second = resolve_word(&sub_words, second).ok()?;
+    let cmd = group
+        .iter()
+        .find(|cmd| cmd.words == [resolved_first, resolved_second])?;
+
+    let mut positional_seen = 0usize;
+    let mut skip_next_flag_value = false;
+    for tok in &normalized_args[2..] {
+        if skip_next_flag_value {
+            skip_next_flag_value = false;
+            continue;
+        }
+        if tok == "--" {
+            break;
+        }
+        if matches!(tok.as_str(), "-h" | "--help") {
+            return Some(vec![resolved_first, resolved_second]);
+        }
+        if let Some(flag_body) = tok.strip_prefix("--") {
+            if !flag_body.contains('=')
+                && cmd
+                    .flags
+                    .iter()
+                    .any(|f| f.long == flag_body && f.value.is_some())
+            {
+                skip_next_flag_value = true;
+            }
+            continue;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            continue;
+        }
+        positional_seen += 1;
+        if cmd.rest && positional_seen >= cmd.args.len() {
+            break;
+        }
+    }
+    None
+}
+
 /// Runs the sandbox CLI with an explicit display program name and caller options.
 #[must_use]
 pub fn run_cli_with_options(program: &str, args: &[String], options: CliRunOptions) -> i32 {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() || (args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help" | "help"))
+    {
         print!("{}", render_help(program));
         return 0;
     }
-    if args[0] == "completions" {
-        let Some(shell) = args.get(1).map(String::as_str) else {
+
+    let mut normalized_args: Vec<String> = args.to_vec();
+    if let Some(first) = normalized_args.first_mut() {
+        let replacement = normalize_command_alias(first);
+        if replacement != first.as_str() {
+            *first = replacement.to_string();
+        }
+    }
+    if normalized_args.first().map(String::as_str) == Some("help")
+        && let Some(second) = normalized_args.get_mut(1)
+    {
+        let replacement = normalize_command_alias(second);
+        if replacement != second.as_str() {
+            *second = replacement.to_string();
+        }
+    }
+
+    if let Some(help_words) = extract_help_words(&normalized_args) {
+        if help_words.is_empty() {
+            print!("{}", render_help(program));
+            return 0;
+        }
+        if let Some(text) = render_command_help(program, &help_words) {
+            print!("{text}");
+            return 0;
+        }
+        eprintln!("{program}: unknownCommand: {}", help_words.join(" "));
+        return 2;
+    }
+
+    if normalized_args[0] == "completions" {
+        let Some(shell) = normalized_args.get(1).map(String::as_str) else {
             eprintln!("{program}: usage: {program} completions <bash|fish|zsh>");
             return 2;
         };
@@ -79,15 +245,6 @@ pub fn run_cli_with_options(program: &str, args: &[String], options: CliRunOptio
         }
         eprintln!("{program}: unsupported shell `{shell}` (expected bash, fish, or zsh)");
         return 2;
-    }
-
-    let mut normalized_args: Vec<String> = args.to_vec();
-    if let Some(first) = normalized_args.first_mut() {
-        match first.as_str() {
-            "rm" => *first = "remove".to_string(),
-            "ls" | "ps" => *first = "list".to_string(),
-            _ => {}
-        }
     }
 
     let invocation = match parse_cli(&normalized_args) {
@@ -179,5 +336,56 @@ fn execute_invocation(client: &CliClient<'_>, inv: &Invocation) -> Result<i32, (
         ["config", sub] => config::cmd_config_ctl(client, inv, sub),
 
         _ => Err((2, format!("unhandled command `{}`", words.join(" ")))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_help_words;
+
+    fn owned(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn extract_help_words_detects_subcommand_help_without_stealing_exec_args() {
+        assert_eq!(
+            extract_help_words(&owned(&["create", "--help"])),
+            Some(vec!["create"])
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["config", "-h"])),
+            Some(vec!["config"])
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["config", "sync", "--help"])),
+            Some(vec!["config", "sync"])
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["help", "snapshot", "publish"])),
+            Some(vec!["snapshot", "publish"])
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["exec", "--help"])),
+            Some(vec!["exec"])
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["exec", "--user", "sandbox", "-h"])),
+            Some(vec!["exec"])
+        );
+
+        // Trailing guest command flags and `--` separators must pass through untouched.
+        assert_eq!(
+            extract_help_words(&owned(&["exec", "dev", "ls", "--help"])),
+            None
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["exec", "dev", "--", "--help"])),
+            None
+        );
+        assert_eq!(
+            extract_help_words(&owned(&["store", "install", "dev", "ripgrep", "--help"])),
+            None
+        );
     }
 }

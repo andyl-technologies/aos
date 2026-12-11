@@ -353,14 +353,15 @@ def commands : List Command :=
                      switch t!"dry-run", switch t!"json"])
       t!"create",
    cmd [t!"configure"] [box] false (specFlags ++ [switch t!"dry-run", switch t!"json"]) t!"configure",
-   cmd [t!"fork"] [box, (t!"name", .name)] false [one t!"from-snapshot" .name] t!"fork",
+   cmd [t!"fork"] [box, (t!"name", .name)] false
+      [one t!"from-snapshot" .name, switch t!"json"] t!"fork",
    cmd [t!"start"] [box] false [many t!"secret" .secret] t!"start",
    cmd [t!"stop"] [box] false [] t!"stop",
    cmd [t!"freeze"] [box] false [] t!"freeze",
    cmd [t!"thaw"] [box] false [] t!"thaw",
-   cmd [t!"hibernate"] [box] false [one t!"snapshot" .name] t!"stop",
+   cmd [t!"hibernate"] [box] false [one t!"snapshot" .name, switch t!"json"] t!"stop",
    cmd [t!"remove"] [box] false [] t!"remove",
-   cmd [t!"repair"] [box] false [switch t!"dry-run"] t!"repair",
+   cmd [t!"repair"] [box] false [switch t!"dry-run", switch t!"json"] t!"repair",
    cmd [t!"list"] [] false [switch t!"all", switch t!"json"] t!"list",
    cmd [t!"limits"] [] false [switch t!"json"] t!"limits",
    cmd [t!"status"] [box] false [switch t!"json"] t!"status",
@@ -371,7 +372,8 @@ def commands : List Command :=
       [switch t!"follow", one t!"since" .free, switch t!"audit-only",
        one t!"resume-after" .free, switch t!"json", switch t!"json-lines"] t!"events",
    cmd [t!"stats"] [box] false [switch t!"json"] t!"stats",
-   cmd [t!"wait"] [box] false [one t!"for" .phase, one t!"timeout" .number] t!"wait",
+   cmd [t!"wait"] [box] false
+      [one t!"for" .phase, one t!"timeout" .number, switch t!"json"] t!"wait",
    cmd [t!"exec"] [box] true runFlags t!"exec",
    cmd [t!"shell"] [box] false
       [one t!"user" .user, one t!"group" .user, one t!"workdir" .free,
@@ -407,7 +409,7 @@ def commands : List Command :=
       [one t!"subpath" .free, switch t!"freeze"] t!"export",
    cmd [t!"export", t!"list"] [box] false [switch t!"json"] t!"exports",
    cmd [t!"export", t!"delete"] [box, (t!"name", .name)] false [] t!"export-delete",
-   cmd [t!"export", t!"path"] [box, (t!"name", .name)] false [] t!"export-view",
+   cmd [t!"export", t!"path"] [box, (t!"name", .name)] false [switch t!"json"] t!"export-view",
    cmd [t!"export", t!"git-bundle"] [box, (t!"output", .path)] false
       [one t!"ref" .free] t!"exec",
    cmd [t!"export", t!"terrane"] [box, (t!"ref", .free)] false
