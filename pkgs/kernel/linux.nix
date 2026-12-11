@@ -27,6 +27,9 @@
   extraConfig ? "",
   # Fixture kernels may intentionally omit the general system runtime contract.
   enforceRequiredConfig ? true,
+  # Fixture kernels may build directly from architecture defconfig + extraConfig
+  # without pulling in bare-metal/server deployment fragments.
+  mergeDefaultConfigFragments ? true,
 }: let
   archMap = {
     "x86_64-linux" = {
@@ -152,17 +155,23 @@ in
           # Start with a default config for the target architecture
           make ${kernelMakeFlags} defconfig
 
-          # Merge our config fragments on top
-          for frag in $configDir/*.config; do
-            scripts/kconfig/merge_config.sh -m .config "$frag"
-          done
+          ${
+            if mergeDefaultConfigFragments
+            then ''
+              # Merge our config fragments on top
+              for frag in $configDir/*.config; do
+                scripts/kconfig/merge_config.sh -m .config "$frag"
+              done
 
-          # Architecture-specific fragments (e.g. x86 IBT, arm64 PAC) live in
-          # a per-arch subdirectory keyed by the kernel's ARCH name.
-          for frag in "$configDir/${kernelArch.karch}"/*.config; do
-            [ -e "$frag" ] || continue
-            scripts/kconfig/merge_config.sh -m .config "$frag"
-          done
+              # Architecture-specific fragments (e.g. x86 IBT, arm64 PAC) live in
+              # a per-arch subdirectory keyed by the kernel's ARCH name.
+              for frag in "$configDir/${kernelArch.karch}"/*.config; do
+                [ -e "$frag" ] || continue
+                scripts/kconfig/merge_config.sh -m .config "$frag"
+              done
+            ''
+            else ""
+          }
 
           # Merge extra config from the system profile. Written via a
           # heredoc (not builtins.toFile, which rejects fragments that

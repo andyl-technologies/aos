@@ -195,12 +195,15 @@ The workspace has 122 member packages. Packages inherit the workspace
 | `crucible-device` | [crucible/crucible-device](../../crates/crucible/crucible-device/Cargo.toml) | Deterministic device and I/O sub-node models |
 | `crucible-engine` | [crucible/crucible-engine](../../crates/crucible/crucible-engine/Cargo.toml) | Execution graphs, checkpoints, replay, and deterministic engine state |
 | `crucible-guest` | [crucible/crucible-guest](../../crates/crucible/crucible-guest/Cargo.toml) | Optional guest observation and assertion instrumentation |
+| `crucible-node-format` | [crucible/crucible-node-format](../../crates/crucible/crucible-node-format/Cargo.toml) | Portable CNP/1 scalar values, RFC 8785 JCS canonicalization, BLAKE3 identities, and timing schemas |
+| `crucible-node-transport` | [crucible/crucible-node-transport](../../crates/crucible/crucible-node-transport/Cargo.toml) | CNP/1 `SOCK_STREAM` Unix socket framing, `SO_PEERCRED`, blob streaming, and `gem5 + DMTCP` / opt-in KVM providers |
 | `crucible-qemu-debug-gateway` | [crucible/crucible-qemu-debug-gateway](../../crates/crucible/crucible-qemu-debug-gateway/Cargo.toml) | Separate debugger process using QEMU private interfaces (`GPL-2.0-only`) |
 | `crucible-qemu-host` | [crucible/crucible-qemu-host](../../crates/crucible/crucible-qemu-host/Cargo.toml) | Host-side QEMU launch, control, and observation integration |
 | `crucible-qemu-plugin` | [crucible/crucible-qemu-plugin](../../crates/crucible/crucible-qemu-plugin/Cargo.toml) | QEMU instrumentation plugin and boundary publication (`GPL-2.0-only`) |
 | `crucible-qemu-protocol` | [crucible/crucible-qemu-protocol](../../crates/crucible/crucible-qemu-protocol/Cargo.toml) | Versioned control messages across the QEMU process boundary (`MIT OR Apache-2.0`) |
 | `crucible-qemu-shmem` | [crucible/crucible-qemu-shmem](../../crates/crucible/crucible-qemu-shmem/Cargo.toml) | Shared-memory layouts, checked offsets, and observation transport (`MIT OR Apache-2.0`) |
 | `crucible-session` | [crucible/crucible-session](../../crates/crucible/crucible-session/Cargo.toml) | Live session actor and deterministic execution dispatch |
+| `crucible-sqlite-heap` | [crucible/crucible-sqlite-heap](../../crates/crucible/crucible-sqlite-heap/Cargo.toml) | Safe integer-only controls for the linked native SQLite allocator |
 | `crucible-store` | [crucible/crucible-store](../../crates/crucible/crucible-store/Cargo.toml) | Content-addressed storage primitives |
 | `crucible-store-s3` | [crucible/crucible-store-s3](../../crates/crucible/crucible-store-s3/Cargo.toml) | AWS SDK transport for the S3-compatible immutable-store leaf |
 | `crucible-test-support` | [crucible/crucible-test-support](../../crates/crucible/crucible-test-support/Cargo.toml) | Cross-crate test infrastructure, gate vocabulary, and architecture checks |

@@ -3240,6 +3240,7 @@ name = "crucible-campaign"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crucible-sqlite-heap",
  "crucible-store",
  "crucible-test-support",
  "ed25519-dalek",
@@ -3369,6 +3370,7 @@ dependencies = [
  "crucible-qemu-host",
  "crucible-qemu-protocol",
  "crucible-qemu-shmem",
+ "crucible-ram",
  "crucible-session",
  "crucible-store",
  "crucible-store-s3",
@@ -3389,6 +3391,7 @@ dependencies = [
 name = "crucible-determinism"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "thiserror 2.0.18",
 ]
 
@@ -3413,6 +3416,7 @@ dependencies = [
  "crucible-campaign",
  "crucible-determinism",
  "crucible-device",
+ "crucible-node-format",
  "crucible-qemu-protocol",
  "crucible-qemu-shmem",
  "crucible-store",
@@ -3436,6 +3440,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-node-format"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "crucible-node-transport"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "crucible-node-format",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "crucible-qemu-debug-gateway"
 version = "0.1.0"
 dependencies = [
@@ -3454,6 +3484,8 @@ dependencies = [
  "ciborium",
  "crucible-device",
  "crucible-engine",
+ "crucible-node-format",
+ "crucible-node-transport",
  "crucible-qemu-protocol",
  "crucible-qemu-shmem",
  "crucible-test-support",
@@ -3508,6 +3540,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-ram"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "crucible-session"
 version = "0.1.0"
 dependencies = [
@@ -3518,11 +3560,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-sqlite-heap"
+version = "0.1.0"
+dependencies = [
+ "libsqlite3-sys",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "crucible-store"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "blake3",
+ "crucible-ram",
+ "crucible-sqlite-heap",
  "rusqlite",
  "rustix",
  "tempfile",
