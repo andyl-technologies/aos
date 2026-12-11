@@ -1315,14 +1315,38 @@ theorem open_reply {index : Index} (valid : Format.Index.Valid index) (config : 
     (nonempty : size ≠ 0) (obtained : env.obtain config.lease (index.sealing content) = some descriptor) :
     step index config env state (.openFile ino false) =
       if config.passthrough then
-        let acquired := state.acquireBacking ino descriptor
-        ((acquired.1.allocate (.file ino descriptor true)).1, .opened state.nextHandle (some acquired.2))
+        let effDesc := match state.backings.lookup ino with
+          | some existing => existing.descriptor
+          | none => descriptor
+        let acquired := state.acquireBacking ino effDesc
+        ((acquired.1.allocate (.file ino effDesc true)).1, .opened state.nextHandle (some acquired.2))
       else
         ((state.allocate (.file ino descriptor false)).1, .opened state.nextHandle none) := by
-  cases pass : config.passthrough <;>
-    simp [step, alive, stepLive, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr,
-      nonempty, Format.Index.referenceOf, obtained, pass, State.allocate, State.acquireBacking]
-  cases state.backings.lookup ino <;> rfl
+  cases pass : config.passthrough
+  · simp [step, alive, stepLive, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr,
+      nonempty, Format.Index.referenceOf, obtained, pass, State.allocate]
+  · cases hBack : state.backings.lookup ino <;>
+      simp [step, alive, stepLive, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr,
+        nonempty, Format.Index.referenceOf, obtained, pass, hBack, State.allocate, State.acquireBacking]
+
+/-- When passthrough is enabled and `state.backings.lookup ino` already holds a
+registered backing descriptor, `openFile` reuses `existing.descriptor` and
+`existing.backingId` without calling `env.obtain` at all (even if `env.obtain`
+would fail). -/
+theorem open_passthrough_reuses_without_obtain {index : Index} (valid : Format.Index.Valid index)
+    (config : Config) (env : Env) {state : State} (alive : state.destroyed = false)
+    (pass : config.passthrough = true)
+    {ino : Nat} {existing : Backing} {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    (named : state.path ino = some path)
+    (here : Tree.lookup index.tree path = some (.file executable size content))
+    (nonempty : size ≠ 0)
+    (active : state.backings.lookup ino = some existing) :
+    let acquired := state.acquireBacking ino existing.descriptor
+    step index config env state (.openFile ino false) =
+      ((acquired.1.allocate (.file ino existing.descriptor true)).1,
+        .opened state.nextHandle (some existing.backingId)) := by
+  simp [step, alive, stepLive, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr,
+    nonempty, Format.Index.referenceOf, pass, active, State.acquireBacking, State.allocate]
 
 /-- First passthrough open on an inode (`0 -> 1`): registers a fresh backing
 id (`state.nextBackingId`) with `opens = 1` and advances `nextBackingId`. -/
@@ -1546,7 +1570,9 @@ theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Val
     (here : Tree.lookup index.tree path = some (.file executable size content))
     (hasAttr : attrAt index path = some attr)
     (pos : 0 < attr.size)
-    (obtained : env.obtain config.lease (index.sealing content) = some descriptor) :
+    (obtained : env.obtain config.lease (index.sealing content) = some descriptor)
+    (hBack : ∀ b, state.backings.lookup ino = some b →
+      env.fs.sealed (index.sealing content) = some b.descriptor) :
     let opened := step index config env state (.openFile ino false)
     ∃ bytes,
       bytes.length = attr.size ∧
@@ -1597,11 +1623,20 @@ theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Val
       exact read_reply index config env hAlive' hPath hHandle
     · have hHandle : (step index config env state (.openFile ino false)).1.handles.lookup state.nextHandle =
           some (.file ino descriptor true) := by
+        have hEffDesc : (match state.backings.lookup ino with
+            | some existing => existing.descriptor
+            | none => descriptor) = descriptor := by
+          cases hB : state.backings.lookup ino with
+          | none => rfl
+          | some b =>
+            have hbSealed := hBack b hB
+            rw [hSealed] at hbSealed
+            exact (Option.some.inj hbSealed).symm
         have hNext : (state.acquireBacking ino descriptor).1.nextHandle = state.nextHandle := by
           unfold State.acquireBacking
           cases state.backings.lookup ino <;> rfl
         rw [hOpen, hPass]
-        simp only [↓reduceIte, State.allocate, hNext, List.lookup, beq_self_eq_true]
+        simp only [↓reduceIte, hEffDesc, State.allocate, hNext, List.lookup, beq_self_eq_true]
       exact read_reply index config env hAlive' hPath hHandle
   refine ⟨f.content, hLenEq.symm, fun len hGe => ?_, fun offset len hOff => ?_⟩
   · rw [hReadAt 0 len]

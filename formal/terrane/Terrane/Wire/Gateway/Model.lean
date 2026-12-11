@@ -134,24 +134,42 @@ def maxListedWalObj : List Wal.ListedWalObject → Option Wal.ListedWalObject
     | none => some o
     | some best => if best.keySeq < o.keySeq then some o else some best
 
+/-- Walks contiguous L0 WAL segments from `curSeq` for `steps` slots, verifying
+each slot exists, parses cleanly, matches `curSeq`, and links its `prevWalHash`
+to the previous slot's `Wal.segmentHash` (returning `none` on any gap, corrupt
+slot, or broken hash chain). -/
+private def walkWalChain (objs : List Wal.ListedWalObject) :
+    Nat → Nat → Digest → Option (Nat × Digest)
+  | 0, nextSeq, prevHash => some (nextSeq, prevHash)
+  | steps + 1, curSeq, expectedPrev =>
+    match objs.find? fun o => o.keySeq == curSeq with
+    | some obj =>
+      match obj.parsed with
+      | some ps =>
+        if ps.segment.header.seq == curSeq &&
+           ps.segment.header.prevWalHash == expectedPrev then
+          walkWalChain objs steps (curSeq + 1) (Wal.segmentHash ps.segment)
+        else none
+      | none => none
+    | none => none
+
 /-- Expected `(nextSeq, expectedPrevWalHash)` for the next contiguous append
-by `writer` in `catalog`. Returns `none` when the writer's highest listed L0
-slot is corrupt/unparseable (blocking further appends past a corrupt link). -/
+by `writer` in `catalog`. Walks contiguously from `wm.seq + 1` up to `top.keySeq`
+and returns `none` if ANY gap, unparseable slot, or broken `prevWalHash` link
+exists anywhere below `top.keySeq` (blocking appends on top of a broken chain). -/
 def DomainCatalog.walNextExpected (catalog : DomainCatalog) (writer : Bytes) :
     Option (Nat × Digest) :=
   let wm := catalog.writerWatermarkEntry writer
+  let startHash := if 0 < wm.seq then wm.walHash else Wal.genesisHash
   let objs := (catalog.wals.lookup writer).getD []
   match maxListedWalObj objs with
   | some top =>
     if wm.seq < top.keySeq then
-      top.parsed.map fun ps => (top.keySeq + 1, Wal.segmentHash ps.segment)
-    else if 0 < wm.seq then
-      some (wm.seq + 1, wm.walHash)
+      walkWalChain objs (top.keySeq - wm.seq) (wm.seq + 1) startHash
     else
-      some (1, Wal.genesisHash)
+      some (wm.seq + 1, startHash)
   | none =>
-    if 0 < wm.seq then some (wm.seq + 1, wm.walHash)
-    else some (1, Wal.genesisHash)
+    some (wm.seq + 1, startHash)
 
 /-- Canonical constant placeholder `Manifest` carrying ONLY `writer`'s own
 compacted watermark `wm` (zero global manifest metadata: constant `catalogId`,
@@ -576,8 +594,11 @@ inductive Effect where
       (bytes : Bytes) (index : Pack.Index)
   /-- Persist a verified signed provenance endorsement. -/
   | putEndorsement (domain : Domain) (endorsement : Endorsement)
-  /-- Persist a permanent recall entry (admin-only). -/
+  /-- Persist a domain-scoped permanent recall entry (admin-only). -/
   | putRecall (domain : Domain) (entry : RecallEntry)
+  /-- Persist a store-wide global permanent recall entry under
+  `provenance/recalls/<id64>.cbor` (admin-only on `.public`). -/
+  | putGlobalRecall (entry : RecallEntry)
   deriving DecidableEq, Repr
 
 /-- One request to the object store. Every gateway write is an immutable
@@ -602,11 +623,12 @@ def Operation.allowed : Operation → Bool
   | .createWal key _ => key.keyClass == some .immutable && key.valid
   | .createCatalog key _ => key.keyClass == .immutable && key.valid
 
-/-- The domain an operation belongs to. -/
+/-- The domain an operation belongs to (`none` for store-wide keys such as
+`CatalogKey.globalRecall`). -/
 def Operation.domain? : Operation → Option Domain
   | .create key _ => key.domain?
   | .createWal key _ => some key.domain
-  | .createCatalog key _ => some key.domain
+  | .createCatalog key _ => key.domain?
 
 /-- The requests an effect sends, in order. A pack is written before its
 index, so an index is never visible without its pack. -/
@@ -625,11 +647,15 @@ def Effect.operations : Effect → List Operation
   | .putRecall domain r =>
     let bytes := encodeRecallEntry r
     [.createCatalog (.recall domain ⟨Blake3.hash256 bytes⟩) bytes]
+  | .putGlobalRecall r =>
+    let bytes := encodeRecallEntry r
+    [.createCatalog (.globalRecall ⟨Blake3.hash256 bytes⟩) bytes]
 
-/-- The domain an effect changes. -/
-def Effect.domain : Effect → Domain
+/-- The domain an effect changes (`none` for store-wide `putGlobalRecall`). -/
+def Effect.domain? : Effect → Option Domain
   | .putPack domain _ _ _ _ | .putWal domain _ _ _ _ | .putWalPack domain _ _ _ _ _
-  | .putEndorsement domain _ | .putRecall domain _ => domain
+  | .putEndorsement domain _ | .putRecall domain _ => some domain
+  | .putGlobalRecall _ => none
 
 /-- The store with one domain replaced. -/
 def update (shelves : Domain → Shelf) (domain : Domain) (shelf : Shelf) : Domain → Shelf :=
@@ -659,6 +685,7 @@ def apply (now : Nat) (shelves : Domain → Shelf) : Effect → Domain → Shelf
       { shelves domain with
         catalog := { (shelves domain).catalog with
           recalls := ⟨r :: (shelves domain).catalog.recalls.entries⟩ } }
+  | .putGlobalRecall _ => shelves
 
 /-- What `handle` returns. -/
 structure Result where
@@ -994,7 +1021,8 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
     serveCatalogScan reader shelves backing now token proof request domain ns pre limit after
   | .catalogManifest domain =>
     serveCatalogManifest reader shelves backing now request domain
-  | .packPut _ _ | .walAppend _ _ | .walPackPut _ _ _ | .endorse _ | .recall _ => absent
+  | .packPut _ _ | .walAppend _ _ | .walPackPut _ _ _ | .endorse _ | .recall _ | .globalRecall =>
+    absent
 
 /-! ## Write Handlers -/
 
@@ -1026,7 +1054,7 @@ def servePackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat) (re
 `deltaPacks` presence, and `domain ∪ public` closure resolution (when
 `config.closureOf` returns `some`). -/
 def walAppendChecksOk (config : Config) (shelves : Domain → Shelf) (now : Nat)
-    (token : Authz.Token) (proof : Proof) (request : Request)
+    (_token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (writer : Bytes) (seg : Wal.Segment) : Bool :=
   let authScheme := Format.Token.scheme config.verify (request.envelope proof)
   let chainOk : Bool :=
@@ -1044,7 +1072,7 @@ def walAppendChecksOk (config : Config) (shelves : Domain → Shelf) (now : Nat)
         match config.closureOf r with
         | none => true
         | some root =>
-          config.ask token.readable (view true shelves) (.publish domain root) ==
+          config.ask [domain, .public] (view true shelves) (.publish domain root) ==
             .accepted true
       else true
   chainOk && deltaPacksOk && closureOk
@@ -1162,6 +1190,34 @@ def serveRecall (config : Config) (now : Nat) (proof : Proof) (request : Request
         (⟨.created, .none⟩, [.putRecall domain r])
       else (⟨.invalid, .none⟩, [])
 
+/-- Handles `POST /v1/provenance/recall` (admin-only on `.public` via HTTP
+`Terrane-Proof` per `Route.required`), enforcing the exact same canonical CBOR
+`recallRequestLayout`, symmetric clock skew, and `.tokenId` root-block expiry
+verification as `serveRecall`, and emitting `.putGlobalRecall r` (persisting
+`CatalogKey.globalRecall` under `provenance/recalls/<id64>.cbor`). -/
+def serveGlobalRecall (config : Config) (now : Nat) (proof : Proof) (request : Request) :
+    Response × List Effect :=
+  if !config.writable then (⟨.readOnly, .none⟩, [])
+  else if config.room < request.body.length then (⟨.quota, .none⟩, [])
+  else
+    match decodeRecallRequest request.body with
+    | none => (⟨.invalid, .none⟩, [])
+    | some (r, root?) =>
+      let rootOk := match r.target with
+        | .tokenId _ _ =>
+          match root? with
+          | none => false
+          | some root =>
+            let authScheme := Format.Token.scheme config.verify (request.envelope proof)
+            tokenRecallCoversRootBool config.hash authScheme root r
+        | _ => true
+      if r.wellFormed &&
+         decide (now ≤ r.recalledAt + Wal.maxAttestSkew) &&
+         decide (r.recalledAt ≤ now + Wal.maxAttestSkew) &&
+         rootOk then
+        (⟨.created, .none⟩, [.putGlobalRecall r])
+      else (⟨.invalid, .none⟩, [])
+
 /-- Handles an accepted request. -/
 def serve (config : Config) (readable : List Domain) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
@@ -1173,6 +1229,7 @@ def serve (config : Config) (readable : List Domain) (shelves : Domain → Shelf
   | .walPackPut domain writer pack => serveWalPackPut config shelves now token request domain writer pack
   | .endorse domain => serveEndorse config now request domain
   | .recall domain => serveRecall config now proof request domain
+  | .globalRecall => serveGlobalRecall config now proof request
   | route => (serveRead config.toReader readable shelves backing now token proof request route, [])
 
 /-- The result of a refused request: `absent`, no write, the replay state

@@ -1,0 +1,83 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ],
+    "policies": [
+      {
+        "labelKey": "qa",
+        "labelValue": "passed",
+        "threshold": 1,
+        "authorizedEndorsers": [
+          "endorser-1"
+        ]
+      }
+    ]
+  },
+  "store": [],
+  "backing": [],
+  "now": 100,
+  "request": {
+    "method": "POST",
+    "url": "/v1/public/provenance/endorse",
+    "selector": {
+      "tiers": [
+        {
+          "name": "trusted",
+          "priority": 10,
+          "requiredLabels": [
+            {
+              "scope": "endorsed",
+              "key": "qa",
+              "value": "passed"
+            }
+          ],
+          "allowFallbackOnMiss": false,
+          "allowFallbackOnRecall": false
+        }
+      ],
+      "requiredLocal": [],
+      "freshness": {
+        "mode": "monotonic"
+      },
+      "localFloorSeq": 0
+    },
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "provenance/**",
+          "verbs": [
+            "commit"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "n-endorse-ok",
+      "signature": {
+        "key": "client-key"
+      }
+    },
+    "body": {
+      "endorsement": {
+        "domain": "public",
+        "ns": "nix",
+        "key": "pkg-1",
+        "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+        "labelKey": "qa",
+        "labelValue": "passed",
+        "endorserKey": "endorser-1",
+        "expiresAt": 500
+      }
+    }
+  }
+}

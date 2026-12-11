@@ -617,17 +617,25 @@ def stepLive (index : Index) (config : Config) (env : Env) (state : State) : Req
           if attr.size = 0 then
             let allocated := state.allocate (.emptyFile ino)
             (allocated.1, .opened allocated.2 none)
+          else if config.passthrough then
+            match state.backings.lookup ino with
+            | some existing =>
+              let acquired := state.acquireBacking ino existing.descriptor
+              let allocated := acquired.1.allocate (.file ino existing.descriptor true)
+              (allocated.1, .opened allocated.2 (some acquired.2))
+            | none =>
+              match env.obtain config.lease id with
+              | none => (state, .error .io)
+              | some descriptor =>
+                let acquired := state.acquireBacking ino descriptor
+                let allocated := acquired.1.allocate (.file ino descriptor true)
+                (allocated.1, .opened allocated.2 (some acquired.2))
           else
             match env.obtain config.lease id with
             | none => (state, .error .io)
             | some descriptor =>
-              if config.passthrough then
-                let acquired := state.acquireBacking ino descriptor
-                let allocated := acquired.1.allocate (.file ino descriptor true)
-                (allocated.1, .opened allocated.2 (some acquired.2))
-              else
-                let allocated := state.allocate (.file ino descriptor false)
-                (allocated.1, .opened allocated.2 none)
+              let allocated := state.allocate (.file ino descriptor false)
+              (allocated.1, .opened allocated.2 none)
         | _, _ =>
           match listAt index path with
           | some _ => (state, .error .isDirectory)

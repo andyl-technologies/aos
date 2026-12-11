@@ -260,6 +260,8 @@ def routeJson : Wire.Route → Json
     Json.mkObj [("route", "endorse"), ("domain", domainJson domain)]
   | .recall domain =>
     Json.mkObj [("route", "recall"), ("domain", domainJson domain)]
+  | .globalRecall =>
+    Json.mkObj [("route", "globalRecall")]
 
 def requiredJson (needed : Authz.Request) : Json :=
   Json.mkObj [("domain", domainJson needed.domain), ("ref", orNull (Json.str ∘ refText) needed.ref),
@@ -392,6 +394,57 @@ def parseVariant (j : Json) : Except String Variant := do
     labels := []
   }
 
+def parseRecallEntryJson (row : Json) : Except String Provenance.RecallEntry := do
+  let kind ← row.getObjValAs? String "targetKind"
+  let dig ← parseDigest (← row.getObjValAs? String "digest")
+  let target ← match kind with
+    | "contentDigest" => pure (.contentDigest dig)
+    | "unsignedPayload" => pure (.unsignedPayload dig)
+    | "tokenId" => pure (.tokenId dig (← row.getObjValAs? Nat "expiry"))
+    | other => throw s!"unknown recall targetKind {other}"
+  let reason := bytes (fieldOr String row "reason" "recalled")
+  let recalledAt := fieldOr Nat row "recalledAt" 0
+  return ⟨target, reason, recalledAt⟩
+
+def parseScopedLabelJson (row : Json) : Except String Provenance.ScopedLabel := do
+  let scope ← match fieldOr String row "scope" "origin" with
+    | "origin" => pure .origin
+    | "endorsed" => pure .endorsed
+    | "local" | "localPolicy" => pure .localPolicy
+    | other => throw s!"unknown trust scope {other}"
+  return ⟨scope, bytes (← row.getObjValAs? String "key"), bytes (← row.getObjValAs? String "value")⟩
+
+def parseSelectorJson (j : Json) : Except String Provenance.Selector := do
+  let tiers ← (fieldOr (List Json) j "tiers" []).mapM fun tj => do
+    let req ← (fieldOr (List Json) tj "requiredLabels" []).mapM parseScopedLabelJson
+    return ({
+      name := bytes (fieldOr String tj "name" "tier")
+      priority := fieldOr Nat tj "priority" 10
+      requiredLabels := req
+      allowFallbackOnMiss := fieldOr Bool tj "allowFallbackOnMiss" false
+      allowFallbackOnRecall := fieldOr Bool tj "allowFallbackOnRecall" false
+    } : Provenance.Tier)
+  let reqLocal ← (fieldOr (List Json) j "requiredLocal" []).mapM parseScopedLabelJson
+  let freshness ← match j.getObjVal? "freshness" with
+    | .ok (.str "monotonic") | .error _ => pure .monotonic
+    | .ok (.obj fj) => do
+      match fieldOr String (.obj fj) "mode" "monotonic" with
+      | "monotonic" => pure .monotonic
+      | "strict" => pure (.strict (← Json.getObjValAs? (.obj fj) Nat "maxAge"))
+      | other => throw s!"unknown freshness mode {other}"
+    | _ => throw "invalid freshness selector"
+  let localFloorSeq := fieldOr Nat j "localFloorSeq" 0
+  return ⟨tiers, reqLocal, freshness, localFloorSeq⟩
+
+def parsePolicyJson (row : Json) : Except String Provenance.QuorumPolicy := do
+  let endorsers := (fieldOr (List String) row "authorizedEndorsers" []).map symbolicKey
+  return {
+    labelKey := bytes (← row.getObjValAs? String "labelKey")
+    labelValue := bytes (← row.getObjValAs? String "labelValue")
+    threshold := fieldOr Nat row "threshold" (fieldOr Nat row "quorum" 1)
+    authorizedEndorsers := endorsers
+  }
+
 def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
   let packs ← (fieldOr (List Json) j "packs" []).mapM fun row => do
     match Format.Pack.decodeIndex (← unhex (← row.getObjValAs? String "index")) with
@@ -460,7 +513,8 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         let nowhere : Format.Token.Envelope := ⟨[], [], [], 0, [], []⟩
         let tokId := tok.id Ident.id (Format.Token.scheme verify nowhere)
         pure (⟨.tokenId tokId tok.root.expiry, bytes "revoked", 0⟩ : Provenance.RecallEntry)
-      let recalls : RecallSet := ⟨Provenance.canonicalizeRecalls revokedToks⟩
+      let explicitRecalls ← (fieldOr (List Json) cj "recalls" []).mapM parseRecallEntryJson
+      let recalls : RecallSet := ⟨Provenance.canonicalizeRecalls (revokedToks ++ explicitRecalls)⟩
       let (manifest?, snap?, ts?) :=
         match manifestSeq? with
         | none => (none, none, none)
@@ -533,6 +587,8 @@ def parseConfig (j : Json) : Except String Config := do
     | none => pure defaultCatalogId
   let snapKeys := (fieldOr (List String) config "snapshotKeys" ["snap-authority"]).map symbolicKey
   let tsKeys := (fieldOr (List String) config "tsKeys" ["ts-authority"]).map symbolicKey
+  let policies ← (fieldOr (List Json) config "policies" []).mapM parsePolicyJson
+  let globalRecallEntries ← (fieldOr (List Json) config "globalRecalls" []).mapM parseRecallEntryJson
   return {
     catalogId := catalogId
     hash := Ident.id
@@ -546,10 +602,11 @@ def parseConfig (j : Json) : Except String Config := do
     sign := signUrl
     info := bytes (fieldOr String config "info" "")
     budget := Wal.Budget.standard
-    policies := []
+    policies := policies
     localLabels := fun _ => []
     closureOf := fun _ => none
     defaultSelector := defaultSelector
+    globalRecalls := ⟨Provenance.canonicalizeRecalls globalRecallEntries⟩
     minFreshness := optional Nat config "minFreshness"
     decompress := some
     writable := fieldOr Bool config "writable" true
@@ -602,6 +659,34 @@ def parseBody (token? : Option Authz.Token) (j : Json) : Except String Bytes := 
     }
     let sig := sign signerKey (Wal.segmentPreimage baseHdr)
     return Wal.encodeSegment { header := { baseHdr with signature := sig }, entries }
+  if let .ok ej := j.getObjVal? "endorsement" then
+    let catId ← match optional String ej "catalogId" with
+      | some h => unhex h
+      | none => pure defaultCatalogId
+    let dom ← domainField ej "domain"
+    let ns := bytes (fieldOr String ej "ns" "nix")
+    let key := bytes (fieldOr String ej "key" "k")
+    let cid ← parseDigest (← ej.getObjValAs? String "contentId")
+    let closure? ← match optional String ej "closureDigest" with
+      | some h => some <$> parseDigest h
+      | none => pure none
+    let endorser := symbolicKey (← ej.getObjValAs? String "endorserKey")
+    let base : Provenance.Endorsement := {
+      target := ⟨catId, dom, ns, key, cid, closure?⟩
+      labelKey := bytes (← ej.getObjValAs? String "labelKey")
+      labelValue := bytes (← ej.getObjValAs? String "labelValue")
+      expiresAt := optional Nat ej "expiresAt"
+      endorser := endorser
+      signature := []
+    }
+    let sig := sign endorser (Provenance.endorsementPreimage base)
+    return encodeEndorsement { base with signature := sig }
+  if let .ok rj := j.getObjVal? "recallRequest" then
+    let recEntry ← parseRecallEntryJson rj
+    let root? ← match rj.getObjVal? "rootToken" with
+      | .ok tj => some <$> (·.root) <$> parseToken symbolic tj
+      | .error _ => pure none
+    return encodeRecallRequest (recEntry, root?)
   if let .ok source := j.getObjValAs? String "hex" then
     return ← unhex source
   return bytes (← j.getObjValAs? String "text")
@@ -623,9 +708,12 @@ def parseRequest (j : Json) : Except String Request := do
       match fromJson? (α := List Nat) val with
       | .ok [first, length] => pure (some (first, length))
       | _ => throw "range must be a pair [offset, length] of natural numbers"
-  let selectorBytes ← match optional String j "selectorHex" with
-    | some h => unhex h
-    | none => pure []
+  let selectorBytes ← match j.getObjVal? "selector" with
+    | .ok sj => encodeSelector <$> parseSelectorJson sj
+    | .error _ =>
+      match optional String j "selectorHex" with
+      | some h => unhex h
+      | none => pure []
   let unsigned : Request := {
     method, path, query, token, proof := none
     ifNoneMatch := (optional String j "ifNoneMatch").map bytes
@@ -704,6 +792,7 @@ def effectFields : Effect → List (String × Json)
     [("putWalPack", digestJson pack), ("domain", domainJson domain), ("writer", text writer)]
   | .putEndorsement domain _ => [("putEndorsement", domainJson domain)]
   | .putRecall domain _ => [("putRecall", domainJson domain)]
+  | .putGlobalRecall _ => [("putGlobalRecall", Json.bool true)]
 
 def effectJson (effect : Effect) : Json :=
   Json.mkObj (effectFields effect ++
@@ -719,10 +808,13 @@ def responseFields (response : Response) : List (String × Json) := [
 def run (j : Json) : Except String Json := do
   let config ← parseConfig j
   let shelves ← parseShelves (fieldOr (List Json) j "store" [])
+  let backing ← match j.getObjVal? "backing" with
+    | .ok (.arr rows) => some <$> parseShelves rows.toList
+    | _ => pure none
   let seen ← (fieldOr (List Json) j "seen" []).mapM fun entry => do
     pure (bytes (← entry.getObjValAs? String "nonce"), ← entry.getObjValAs? Nat "timestamp")
   let request ← parseRequest (← j.getObjVal? "request")
-  let result := handle config ⟨shelves, ⟨seen⟩, none⟩ (← j.getObjValAs? Nat "now") request
+  let result := handle config ⟨shelves, ⟨seen⟩, backing⟩ (← j.getObjValAs? Nat "now") request
   return Json.mkObj (responseFields result.response ++ [
     ("effects", Json.arr (result.effects.map effectJson).toArray),
     ("remembered", Json.arr (result.replay.seen.map fun (nonce, timestamp) =>

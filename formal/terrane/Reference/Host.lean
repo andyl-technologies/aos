@@ -192,6 +192,8 @@ def parseOp (j : Json) : Except String (Op String) := do
     return .admit (← field Nat j "id") (← field String j "key") (bytes (← field String j "body"))
   | "lease" =>
     return .lease (← field Nat j "id") (← field (List String) j "keys") (← field Nat j "expiry")
+  | "renewLease" =>
+    return .renewLease (← field Nat j "lease") (← field Nat j "expiry")
   | "release" => return .release (← field Nat j "id")
   | "reap" => return .reap
   | "tick" => return .tick (← field Nat j "now")

@@ -221,10 +221,11 @@ partial def parseManifest (j : Json) : Except String (StoredManifest String Stri
     objects := listed String j "objects"
     variants := []
     createdAt := (optional Nat j "createdAt").getD 0
+    metaArtifacts := (listed String j "metaArtifacts").map utf8
   }
 
 def mkWalSegment (dom : Domains.Domain) (writer : Bytes) (seq baseL1 expiry : Nat)
-    (deltaPacks : List (String × Bytes)) : Wal.Segment :=
+    (deltaPacks : List (String × Bytes)) (prevWalHash : Digest := Wal.genesisHash) : Wal.Segment :=
   let root : Authz.RootBlock := ⟨utf8 "writer", [], expiry, List.replicate 32 0x11, []⟩
   let tok : Authz.Token := ⟨root, List.replicate 64 0x22, []⟩
   { header := {
@@ -232,7 +233,7 @@ def mkWalSegment (dom : Domains.Domain) (writer : Bytes) (seq baseL1 expiry : Na
       domain := dom
       writerId := writer
       seq := seq
-      prevWalHash := Wal.genesisHash
+      prevWalHash := prevWalHash
       baseL1Epoch := baseL1
       token := tok
       segmentMerkleRoot := Wal.genesisHash
@@ -249,18 +250,19 @@ def parseWal (j : Json) : Except String (StoredWal String String) := do
   let seq ← j.getObjValAs? Nat "seq"
   let baseL1 := (optional Nat j "baseL1Epoch").getD 0
   let expiry := (optional Nat j "tokenExpiry").getD 999999
+  let prevHash := (optional String j "prevWalHash").map mkDigest |>.getD Wal.genesisHash
   let deltas := (listed String j "deltaPacks").map fun pid => (pid, List.replicate Format.Keys.nonceBytes 0x42)
   return {
     domain := dom
     writer := writer
-    segment := mkWalSegment dom writer seq baseL1 expiry deltas
+    segment := mkWalSegment dom writer seq baseL1 expiry deltas prevHash
     baseL1Epoch := baseL1
     contentIds := listed String j "contentIds"
     variants := []
     deltaPacks := deltas
     writerStartedAt := (optional Nat j "writerStartedAt").getD 0
     createdAt := (optional Nat j "createdAt").getD 0
-    quarantined := (optional Bool j "quarantined").getD false
+    quarantinedAt := optional Nat j "quarantinedAt"
   }
 
 def parseMark (j : Json) : Except String (CatalogMark String String) := do
@@ -277,6 +279,7 @@ def parseMark (j : Json) : Except String (CatalogMark String String) := do
     liveDeltaPacks := liveDelta
     liveEpochs := liveEpochs
     liveWalBaseSeqs := liveWalBase
+    liveMeta := (listed String j "liveMeta").map utf8
   }
 
 def parseState (j : Json) : Except String St := do
@@ -304,6 +307,8 @@ def parseState (j : Json) : Except String St := do
     | _ => pure none
   let probes ← (listed Json j "probes").mapM fun pr => do
     return (utf8 (← pr.getObjValAs? String "key"), ← pr.getObjValAs? Nat "createdAt")
+  let metaObjects ← (listed Json j "metaObjects").mapM fun mo => do
+    return (utf8 (← mo.getObjValAs? String "key"), ← mo.getObjValAs? Nat "createdAt")
   let latestPairs ← (listed Json j "latestSeq").mapM fun e => do
     return (parseDomain (← e.getObjValAs? String "domain"), ← e.getObjValAs? Nat "seq")
   let epochPairs ← (listed Json j "compactorEpoch").mapM fun e => do
@@ -324,6 +329,7 @@ def parseState (j : Json) : Except String St := do
     writers := writers
     readers := readers
     probes := probes
+    metaObjects := metaObjects
     lease := (optional Nat j "lease").getD 0
     compactorEpoch := effectiveEpoch
     mark := mark
@@ -391,6 +397,8 @@ def parseStep (j : Json) : Except String (Input String String) := do
   | "deleteManifest" =>
     return .event (.deleteManifest (← j.getObjValAs? Nat "epoch") dom
       (← j.getObjValAs? Nat "compactorEpoch") (← j.getObjValAs? Nat "seq"))
+  | "deleteMeta" =>
+    return .event (.deleteMeta (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
   | "createProbe" =>
     return .event (.createProbe (utf8 (← j.getObjValAs? String "key")))
   | "deleteProbe" =>
@@ -439,6 +447,8 @@ def refusalName : Refusal → String
   | .waitNotOver => "waitNotOver"
   | .manifestPinned => "manifestPinned"
   | .manifestNotDeleteable => "manifestNotDeleteable"
+  | .metaPinned => "metaPinned"
+  | .metaTooYoung => "metaTooYoung"
   | .badRecall => "badRecall"
   | .probeTooYoung => "probeTooYoung"
   | .outOfFuel => "outOfFuel"

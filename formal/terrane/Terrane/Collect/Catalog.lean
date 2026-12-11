@@ -170,6 +170,11 @@ structure StoredManifest (ι α : Type) where
   objects : List α
   variants : List Provenance.Variant
   createdAt : Nat
+  /-- Immutable per-manifest catalog metadata artifact keys (hotcache,
+  hotcache shards, packDir nodes) pinned while the manifest is live and
+  reclaimable via `deleteMeta` once the manifest is deleted and aged past
+  `tm.grace`. -/
+  metaArtifacts : List Bytes := []
   deriving DecidableEq, Repr
 
 /-- An immutable stored WAL segment tracked by catalog GC, tagged with its
@@ -185,10 +190,10 @@ structure StoredWal (ι α : Type) where
   deltaPacks : List (ι × Bytes)
   writerStartedAt : Nat
   createdAt : Nat
-  /-- Whether this WAL segment has been quarantined by the collector after
-  remaining uncompacted past `writerTtl + 2 * listLag`, allowing subsequent
-  reclamation via `deleteQuarantinedWal` once aged past `grace`. -/
-  quarantined : Bool := false
+  /-- Store timestamp when this WAL segment was quarantined by the collector
+  after compaction ran past it and observed a genuine sequence gap or broken
+  hash chain; `none` while unquarantined. -/
+  quarantinedAt : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- An active writer session in `domain` deduplicating against domain-visible
@@ -221,6 +226,9 @@ structure CatalogMark (ι α : Type) where
   liveEpochs : List (Domains.Domain × Nat × Nat)
   /-- Pinned WAL base L1 sequences `(domain, baseL1Epoch)`. -/
   liveWalBaseSeqs : List (Domains.Domain × Nat) := []
+  /-- Pinned immutable catalog metadata artifact keys referenced by listed live
+  accepted manifests (hotcache, hotcache shards, packDir nodes). -/
+  liveMeta : List Bytes := []
   deriving DecidableEq, Repr
 
 /-- Full multi-domain unified Catalog state shared by catalog writers, readers,
@@ -239,6 +247,10 @@ structure CatalogState (ι α : Type) where
   /-- Startup conditional-write probe objects `(probeKey, createdAt)` created on
   `createOnly` prefixes and swept by GC after `grace`. -/
   probes : List (Bytes × Nat)
+  /-- Stored immutable catalog metadata artifacts `(key, createdAt)` (hotcache,
+  hotcache shards, packDir nodes) referenced by manifests and reclaimed once no
+  live manifest pins them and all entries age past `grace`. -/
+  metaObjects : List (Bytes × Nat) := []
   lease : Nat
   compactorEpoch : Domains.Domain → Nat
   mark : Option (CatalogMark ι α)
@@ -414,6 +426,10 @@ inductive CatalogEvent (ι α : Type) where
   | deleteQuarantinedWal (epoch : Nat) (domain : Domains.Domain) (writer : Bytes) (seq : Nat)
   | deletePack (epoch : Nat) (pid : ι)
   | deleteManifest (epoch : Nat) (domain : Domains.Domain) (compactorEpoch : Nat) (seq : Nat)
+  /-- Reclaim an immutable catalog metadata artifact (hotcache, shard, or
+  packDir node) once no live manifest pins it in `mk.liveMeta` and every stored
+  entry for `key` has aged past `tm.grace` before `mk.taken`. -/
+  | deleteMeta (epoch : Nat) (key : Bytes)
   /-- Add a global (`domain? = none`) or per-domain (`domain? = some d`)
   recall/revocation entry; `.tokenId` entries MUST carry their authentic
   `Authz.RootBlock` proving `root.expiry ≤ tokenExpiry`. -/
@@ -467,7 +483,8 @@ def CatalogCompleteAt (tm : CatalogTiming) (g : Graph α) (s : CatalogState ι �
     (∀ m ∈ acceptedManifests s, m.createdAt + tm.listLag < s.storeNow →
       ManifestLive tm s m →
       (∀ o, Reachable g m.objects o → o ∈ mk.live) ∧
-      (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq) ∈ mk.liveEpochs) ∧
+      (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq) ∈ mk.liveEpochs ∧
+      (∀ k ∈ m.metaArtifacts, k ∈ mk.liveMeta)) ∧
     (∀ w ∈ s.wals, w.createdAt + tm.listLag < s.storeNow →
       (∀ o, Reachable g w.contentIds o → o ∈ mk.live) ∧
       (∀ dn ∈ w.deltaPacks, dn ∈ mk.liveDeltaPacks) ∧
@@ -645,14 +662,22 @@ def CatalogAllowedWith (evictable : Domains.Domain → Provenance.Variant → Pr
     epoch = s.lease ∧
       ∃ mk, s.mark = some mk ∧
         ∃ w ∈ s.wals, w.domain = domain ∧ w.writer = writer ∧ w.segment.header.seq = seq ∧
-          w.quarantined = false ∧
-          w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken
+          w.quarantinedAt = none ∧
+          w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken ∧
+          ∃ m ∈ acceptedManifestsIn s w.domain,
+            w.createdAt + tm.listLag < m.createdAt ∧
+            let wm := m.manifest.watermarkOf w.writer
+            wm.seq < w.segment.header.seq ∧
+              ((wm.seq + 1 < w.segment.header.seq ∧
+                  ¬ ∃ p ∈ s.wals, p.domain = w.domain ∧ p.writer = w.writer ∧
+                    p.segment.header.seq = wm.seq + 1) ∨
+               (w.segment.header.seq = wm.seq + 1 ∧
+                  w.segment.header.prevWalHash ≠ wm.walHash))
   | .deleteQuarantinedWal epoch domain writer seq =>
     epoch = s.lease ∧
       ∃ mk, s.mark = some mk ∧
         ∃ w ∈ s.wals, w.domain = domain ∧ w.writer = writer ∧ w.segment.header.seq = seq ∧
-          w.quarantined = true ∧
-          w.createdAt + tm.grace ≤ mk.taken
+          ∃ qAt, w.quarantinedAt = some qAt ∧ qAt + tm.grace ≤ mk.taken
   | .deletePack epoch pid =>
     epoch = s.lease ∧
       ∃ mk, s.mark = some mk ∧
@@ -678,6 +703,11 @@ def CatalogAllowedWith (evictable : Domains.Domain → Provenance.Variant → Pr
           ∃ m' ∈ acceptedManifestsIn s domain,
             m'.createdAt + tm.listLag < mk.taken ∧
             m'.createdAt + tm.grace ≤ mk.taken))
+  | .deleteMeta epoch key =>
+    epoch = s.lease ∧
+      ∃ mk, s.mark = some mk ∧
+        key ∉ mk.liveMeta ∧
+        ∀ mo ∈ s.metaObjects, mo.1 = key → mo.2 + tm.grace ≤ mk.taken
   | .addRecall _ entry root? =>
     entry.wellFormed = true ∧
       entry.recalledAt = s.storeNow ∧
@@ -739,12 +769,14 @@ def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) 
     { s with
       packs := s.packs ++ newPacks
       manifests := newM :: s.manifests
+      metaObjects := s.metaObjects ++ newM.metaArtifacts.map fun k => (k, s.storeNow)
       compactorEpoch := fun x => if x == d then newM.manifest.compactorEpoch else s.compactorEpoch x
       latestSeq := fun x => if x == d then newM.manifest.seq else s.latestSeq x }
   | .zombieCompact newPacks zombieM =>
     { s with
       packs := s.packs ++ newPacks
-      manifests := zombieM :: s.manifests }
+      manifests := zombieM :: s.manifests
+      metaObjects := s.metaObjects ++ zombieM.metaArtifacts.map fun k => (k, s.storeNow) }
   | .mark _ mk =>
     { s with mark := some mk, markStarted := none }
   | .markStart _ =>
@@ -767,7 +799,7 @@ def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) 
     { s with
       wals := s.wals.map fun w =>
         if w.domain == domain && w.writer == writer && w.segment.header.seq == seq then
-          { w with quarantined := true }
+          { w with quarantinedAt := some s.storeNow }
         else w }
   | .deleteQuarantinedWal _ domain writer seq =>
     { s with
@@ -780,6 +812,8 @@ def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) 
       manifests := s.manifests.filter fun m =>
         !(m.manifest.domain == domain && m.manifest.compactorEpoch == compactorEpoch &&
           m.manifest.seq == seq) }
+  | .deleteMeta _ key =>
+    { s with metaObjects := s.metaObjects.filter fun mo => mo.1 != key }
   | .addRecall none entry _ =>
     { s with globalRecalls := ⟨entry :: s.globalRecalls.entries⟩ }
   | .addRecall (some d) entry _ =>
@@ -950,13 +984,20 @@ structure CatalogInv (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTimi
       (∀ m ∈ acceptedManifests s, m.createdAt + tm.listLag < mk.taken →
         ManifestLive tm s m →
         (∀ o, Reachable g m.objects o → o ∈ mk.live) ∧
-        (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq) ∈ mk.liveEpochs) ∧
+        (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq) ∈ mk.liveEpochs ∧
+        (∀ k ∈ m.metaArtifacts, k ∈ mk.liveMeta)) ∧
       (∀ w ∈ s.wals, w.createdAt + tm.listLag < mk.taken →
         (∀ o, Reachable g w.contentIds o → o ∈ mk.live) ∧
         (∀ dn ∈ w.deltaPacks, dn ∈ mk.liveDeltaPacks) ∧
         (w.domain, w.baseL1Epoch) ∈ mk.liveWalBaseSeqs)
   /-- Every probe object was created at or before `storeNow`. -/
   probes_wf : ∀ pr ∈ s.probes, pr.2 ≤ s.storeNow
+  /-- Every stored immutable catalog metadata artifact was created at or before `storeNow`. -/
+  meta_time : ∀ mo ∈ s.metaObjects, mo.2 ≤ s.storeNow
+  /-- Every metadata artifact belonging to a live accepted manifest `m` is
+  retained in `s.metaObjects` with creation timestamp `m.createdAt`. -/
+  manifest_meta_protected : ∀ m ∈ acceptedManifests s, ManifestLive tm s m →
+    ∀ k ∈ m.metaArtifacts, (k, m.createdAt) ∈ s.metaObjects
   /-- Any in-flight Phase 1 mark started at or before `storeNow`. -/
   markStarted_le : ∀ t, s.markStarted = some t → t ≤ s.storeNow
 
@@ -1036,6 +1077,8 @@ theorem CatalogInv_init (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogT
   recalls_wf := fun _ h => by rcases h with h | ⟨_, h⟩ <;> cases h
   mark_wf := fun _ h => nomatch h
   probes_wf := fun _ h => nomatch h
+  meta_time := fun _ h => nomatch h
+  manifest_meta_protected := fun _ h => nomatch h
   markStarted_le := fun _ h => nomatch h
 
 /-- **Every object rooted in `d` is `ReadableIn packDomain d`** under `CatalogInv`
@@ -1125,13 +1168,21 @@ private theorem acceptedManifestsIn_zombie {hash : Hash} {authScheme : Authz.Sch
     {newPacks : List (Pack ι α)} {z : StoredManifest ι α}
     (hPos : 0 < s.latestSeq z.manifest.domain)
     (hLt : z.manifest.compactorEpoch < s.compactorEpoch z.manifest.domain) (d : Domains.Domain) :
-    acceptedManifestsIn { s with packs := s.packs ++ newPacks, manifests := z :: s.manifests } d =
+    acceptedManifestsIn
+        { s with
+          packs := s.packs ++ newPacks
+          manifests := z :: s.manifests
+          metaObjects := s.metaObjects ++ z.metaArtifacts.map fun k => (k, s.storeNow) } d =
       acceptedManifestsIn s d := by
   by_cases hDom : z.manifest.domain = d
   · subst hDom
     have hMax : maxEpochIn s z.manifest.domain = s.compactorEpoch z.manifest.domain :=
       inv.maxEpochIn_eq hPos
-    have hMax' : maxEpochIn { s with packs := s.packs ++ newPacks, manifests := z :: s.manifests }
+    have hMax' : maxEpochIn
+        { s with
+          packs := s.packs ++ newPacks
+          manifests := z :: s.manifests
+          metaObjects := s.metaObjects ++ z.metaArtifacts.map fun k => (k, s.storeNow) }
         z.manifest.domain = maxEpochIn s z.manifest.domain :=
       maxEpochIn_cons_lt (by omega)
     have hNe : (z.manifest.compactorEpoch == maxEpochIn s z.manifest.domain) = false :=
@@ -1139,7 +1190,11 @@ private theorem acceptedManifestsIn_zombie {hash : Hash} {authScheme : Authz.Sch
     unfold acceptedManifestsIn
     rw [hMax']
     simp [hNe]
-  · have hMax' : maxEpochIn { s with packs := s.packs ++ newPacks, manifests := z :: s.manifests } d =
+  · have hMax' : maxEpochIn
+        { s with
+          packs := s.packs ++ newPacks
+          manifests := z :: s.manifests
+          metaObjects := s.metaObjects ++ z.metaArtifacts.map fun k => (k, s.storeNow) } d =
         maxEpochIn s d := maxEpochIn_cons_other hDom
     have hB : (z.manifest.domain == d) = false := beq_false_of_ne hDom
     unfold acceptedManifestsIn
@@ -1153,13 +1208,21 @@ private theorem acceptedManifests_zombie {hash : Hash} {authScheme : Authz.Schem
     {newPacks : List (Pack ι α)} {z : StoredManifest ι α}
     (hPos : 0 < s.latestSeq z.manifest.domain)
     (hLt : z.manifest.compactorEpoch < s.compactorEpoch z.manifest.domain) :
-    ∀ m, m ∈ acceptedManifests { s with packs := s.packs ++ newPacks, manifests := z :: s.manifests } ↔
+    ∀ m, m ∈ acceptedManifests
+        { s with
+          packs := s.packs ++ newPacks
+          manifests := z :: s.manifests
+          metaObjects := s.metaObjects ++ z.metaArtifacts.map fun k => (k, s.storeNow) } ↔
       m ∈ acceptedManifests s := by
   intro m
   have h := acceptedManifestsIn_zombie inv (newPacks := newPacks) hPos hLt m.manifest.domain
   constructor
   · intro hm
-    have hIn : m ∈ acceptedManifestsIn { s with packs := s.packs ++ newPacks, manifests := z :: s.manifests }
+    have hIn : m ∈ acceptedManifestsIn
+        { s with
+          packs := s.packs ++ newPacks
+          manifests := z :: s.manifests
+          metaObjects := s.metaObjects ++ z.metaArtifacts.map fun k => (k, s.storeNow) }
         m.manifest.domain := mem_acceptedIn_iff_mem_accepted.mpr ⟨hm, rfl⟩
     rw [h] at hIn
     exact (mem_acceptedIn_iff_mem_accepted.mp hIn).1
@@ -1377,6 +1440,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
     intro w hw
     rcases List.mem_cons.mp hw with rfl | hwOld
@@ -1402,6 +1467,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
     intro w hw
     obtain ⟨w₀, hw₀, rfl⟩ := List.mem_map.mp hw
@@ -1468,6 +1535,9 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
         recalls_wf := inv.recalls_wf
         mark_wf := ?_
         probes_wf := inv.probes_wf
+        meta_time := inv.meta_time
+        manifest_meta_protected := fun m hm hLive =>
+          inv.manifest_meta_protected m hm (hOldLiveOfNewLive m hm (by simpa [catalogApply, hEqFind] using hLive))
         markStarted_le := inv.markStarted_le }
       · intro p hp
         rcases List.mem_append.mp hp with hpOld | hpNew
@@ -1553,6 +1623,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
   | readerLoad domain manifestSeq =>
     obtain ⟨⟨m₀, hm₀Acc, hSeq₀⟩, hFresh₀⟩ := hAllow
@@ -1579,6 +1651,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
     intro r hr
     rcases List.mem_cons.mp hr with rfl | hrOld
@@ -1746,6 +1820,17 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := ?_
       probes_wf := inv.probes_wf
+      meta_time := fun mo hmo => by
+        rcases List.mem_append.mp hmo with hOld | hNew
+        · exact inv.meta_time mo hOld
+        · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hNew
+          exact Nat.le_refl _
+      manifest_meta_protected := fun m hm hLive k hk => by
+        by_cases hNew : m = newM
+        · subst hNew
+          exact List.mem_append_right _ (List.mem_map.mpr ⟨k, hk, by rw [hCreated]⟩)
+        · exact List.mem_append_left _
+            (inv.manifest_meta_protected m (hOldAccSub m hm hNew) (hOldLiveOfNewLive m hm hNew hLive) k hk)
       markStarted_le := inv.markStarted_le }
     · intro p hp
       rcases List.mem_append.mp hp with hpOld | hpNew
@@ -2018,6 +2103,14 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := ?_
       probes_wf := inv.probes_wf
+      meta_time := fun mo hmo => by
+        rcases List.mem_append.mp hmo with hOld | hNew
+        · exact inv.meta_time mo hOld
+        · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hNew
+          exact Nat.le_refl _
+      manifest_meta_protected := fun m hm hLive k hk => by
+        rw [hAccIff] at hm; rw [hLiveIff] at hLive
+        exact List.mem_append_left _ (inv.manifest_meta_protected m hm hLive k hk)
       markStarted_le := inv.markStarted_le }
     · intro p hp
       rcases List.mem_append.mp hp with hpOld | hpNew
@@ -2117,6 +2210,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := ?_
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := fun _ h => by cases h }
     intro mk' hmk'
     cases hmk'
@@ -2143,6 +2238,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := fun t ht => by cases ht; exact Nat.le_refl _ }
   | markEnd epoch mk =>
     obtain ⟨_, startedAt, hStarted, _, hComp⟩ := hAllow
@@ -2166,6 +2263,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := ?_
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := fun _ h => by cases h }
     intro mk' hmk'
     cases hmk'
@@ -2192,6 +2291,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
     · intro p hp
       obtain ⟨p₀, hp₀, rfl⟩ := List.mem_map.mp hp
@@ -2252,6 +2353,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
     · intro p hp
       obtain ⟨p₀, hp₀, rfl⟩ := List.mem_map.mp hp
@@ -2324,6 +2427,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
           fun m hm hOld hLive => hMarkM m hm hOld (hMLiveSub m hLive),
           fun w hw hOld => hMarkW w (List.mem_filter.mp hw).1 hOld⟩
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := fun m hm hLive => inv.manifest_meta_protected m hm (hMLiveSub m hLive)
       markStarted_le := inv.markStarted_le }
   | quarantineWal epoch domain writer seq =>
     have hWalOrig : ∀ w ∈ (catalogApply tm s (.quarantineWal epoch domain writer seq)).wals,
@@ -2391,6 +2496,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
         rw [hC] at hOld
         simpa only [hD, hB, hIds, hDP] using hMarkW w₀ hw₀ hOld
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := fun m hm hLive => inv.manifest_meta_protected m hm (hMLiveSub m hLive)
       markStarted_le := inv.markStarted_le }
   | deleteQuarantinedWal epoch domain writer seq =>
     have hMLiveSub : ∀ m,
@@ -2426,6 +2533,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
           fun m hm hOld hLive => hMarkM m hm hOld (hMLiveSub m hLive),
           fun w hw hOld => hMarkW w (List.mem_filter.mp hw).1 hOld⟩
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := fun m hm hLive => inv.manifest_meta_protected m hm (hMLiveSub m hLive)
       markStarted_le := inv.markStarted_le }
   | deletePack epoch pid =>
     obtain ⟨_, mk, hmk, hNotLiveDelta, hPidCond⟩ := hAllow
@@ -2456,6 +2565,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
     · intro m hm hLive o hReach
       obtain ⟨p, hp, hMay, ho, hProt⟩ := inv.manifest_protected m hm hLive o hReach
@@ -2659,6 +2770,9 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
         obtain ⟨hT, hM, hW⟩ := inv.mark_wf mk' hmk'
         exact ⟨hT, fun m hm hOld hLive => hM m (hAccSub m hm) hOld (hOldLiveOfNewLive m hLive), hW⟩
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := fun m hm hLive =>
+        inv.manifest_meta_protected m (hAccSub m hm) (hOldLiveOfNewLive m hLive)
       markStarted_le := inv.markStarted_le }
     · intro x
       rcases inv.latest_present x with ⟨hZero, hNone⟩ | ⟨hPosX, mLat, hmLat, hDomLat, hSeqLat, hEpLat⟩
@@ -2727,6 +2841,39 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
             · exact .inr (.inr hSeqEq')
           · exact .inr (.inl hEpEq))
       · exact not_and3_beq_true (.inl (by rw [hDomM]; exact hDR))
+  | deleteMeta epoch key =>
+    obtain ⟨_, mk, hmk, hNotLiveMeta, hMetaAge⟩ := hAllow
+    obtain ⟨_, hMarkM, _⟩ := inv.mark_wf mk hmk
+    exact {
+      packs_time := inv.packs_time
+      latest_present := inv.latest_present
+      manifests_unique_key := inv.manifests_unique_key
+      manifests_wf := inv.manifests_wf
+      manifests_order := inv.manifests_order
+      manifest_protected := inv.manifest_protected
+      manifest_variants_covered := inv.manifest_variants_covered
+      wals_wf := inv.wals_wf
+      wal_protected := inv.wal_protected
+      wal_variants_covered := inv.wal_variants_covered
+      wal_tokens_wf := inv.wal_tokens_wf
+      wal_packs_wf := inv.wal_packs_wf
+      writers_wf := inv.writers_wf
+      readers_wf := inv.readers_wf
+      recalls_wf := inv.recalls_wf
+      mark_wf := inv.mark_wf
+      probes_wf := inv.probes_wf
+      meta_time := fun mo hmo => inv.meta_time mo (List.mem_filter.mp hmo).1
+      manifest_meta_protected := fun m hm hLive k hk => by
+        have hMem := inv.manifest_meta_protected m hm hLive k hk
+        refine List.mem_filter.mpr ⟨hMem, ?_⟩
+        simp only [bne_iff_ne, ne_eq]
+        intro hEq
+        have hAge : m.createdAt + tm.grace ≤ mk.taken := hMetaAge (k, m.createdAt) hMem hEq
+        have hListed : m.createdAt + tm.listLag < mk.taken := by
+          have := valid.grace_exceeds_writer; omega
+        have hInMeta : k ∈ mk.liveMeta := (hMarkM m hm hListed hLive).2.2 k hk
+        exact hNotLiveMeta (hEq ▸ hInMeta)
+      markStarted_le := inv.markStarted_le }
   | addRecall domain? entry root? =>
     obtain ⟨hEntWf, hEntAt, hEntCov⟩ := hAllow
     have hNewRecWf : entry.wellFormed = true ∧ entry.recalledAt ≤ s.storeNow ∧
@@ -2766,6 +2913,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
           · exact inv.recalls_wf r (.inr ⟨d', hrD⟩)
         mark_wf := inv.mark_wf
         probes_wf := inv.probes_wf
+        meta_time := inv.meta_time
+        manifest_meta_protected := inv.manifest_meta_protected
         markStarted_le := inv.markStarted_le }
     | some d =>
       exact {
@@ -2798,6 +2947,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
               exact inv.recalls_wf r (.inr ⟨d', hrD⟩)
         mark_wf := inv.mark_wf
         probes_wf := inv.probes_wf
+        meta_time := inv.meta_time
+        manifest_meta_protected := inv.manifest_meta_protected
         markStarted_le := inv.markStarted_le }
   | pruneRecall _ domain? =>
     cases domain? with
@@ -2823,6 +2974,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
           · exact inv.recalls_wf r (.inr ⟨d', hrD⟩)
         mark_wf := inv.mark_wf
         probes_wf := inv.probes_wf
+        meta_time := inv.meta_time
+        manifest_meta_protected := inv.manifest_meta_protected
         markStarted_le := inv.markStarted_le }
     | some d =>
       exact {
@@ -2853,6 +3006,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
               exact inv.recalls_wf r (.inr ⟨d', hrD⟩)
         mark_wf := inv.mark_wf
         probes_wf := inv.probes_wf
+        meta_time := inv.meta_time
+        manifest_meta_protected := inv.manifest_meta_protected
         markStarted_le := inv.markStarted_le }
   | createProbe key =>
     exact {
@@ -2876,6 +3031,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
         rcases List.mem_cons.mp hpr with rfl | hOld
         · exact Nat.le_refl _
         · exact inv.probes_wf pr hOld
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
   | deleteProbe _ key =>
     exact {
@@ -2896,6 +3053,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := inv.mark_wf
       probes_wf := fun pr hpr => inv.probes_wf pr (List.mem_filter.mp hpr).1
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := inv.markStarted_le }
   | takeover =>
     exact {
@@ -2916,6 +3075,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := inv.recalls_wf
       mark_wf := fun _ h => by cases h
       probes_wf := inv.probes_wf
+      meta_time := inv.meta_time
+      manifest_meta_protected := inv.manifest_meta_protected
       markStarted_le := fun _ h => by cases h }
   | tick elapsed =>
     have hManMono : ∀ m, ManifestLive tm (catalogApply tm s (.tick elapsed)) m → ManifestLive tm s m := by
@@ -2947,6 +3108,11 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       recalls_wf := ?_
       mark_wf := ?_
       probes_wf := ?_
+      meta_time := fun mo hmo => by
+        have := inv.meta_time mo hmo
+        simp [catalogApply]; omega
+      manifest_meta_protected := fun m hm hLive =>
+        inv.manifest_meta_protected m hm (hManMono m hLive)
       markStarted_le := ?_ }
     · intro p hp
       have hT := inv.packs_time p hp
@@ -3185,61 +3351,128 @@ theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme :
   refine ⟨hAllow, ?_, inv.step valid ⟨_, hAllow, rfl⟩⟩
   simp [catalogApply]
 
+/-- **Offline-Compactor & Contiguous-WAL Safety (`honest_contiguous_wal_never_quarantined_offline_compactor`):**
+`quarantineWal` NEVER quarantines an honest, uncompacted WAL segment when
+`terrane-compact` is offline (no accepted manifest post-dates `w.createdAt + tm.listLag`)
+OR when every post-`listLag` accepted manifest sees `w` as already compacted,
+contiguous with matching `prevWalHash`, or blocked only by an existing
+predecessor segment `wm.seq + 1` in `s.wals`! -/
+theorem honest_contiguous_wal_never_quarantined_offline_compactor {hash : Hash}
+    {authScheme : Authz.Scheme} {tm : CatalogTiming}
+    {packDomain : ι → Domains.Domain} {g : Graph α}
+    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
+    {epoch : Nat} {domain : Domains.Domain} {writer : Bytes} {seq : Nat}
+    (hSafe : ∀ w ∈ s.wals, w.domain = domain → w.writer = writer → w.segment.header.seq = seq →
+      (∀ m ∈ acceptedManifestsIn s domain, ¬ (w.createdAt + tm.listLag < m.createdAt)) ∨
+      (∀ m ∈ acceptedManifestsIn s domain, w.createdAt + tm.listLag < m.createdAt →
+        let wm := m.manifest.watermarkOf writer
+        seq ≤ wm.seq ∨
+          (seq = wm.seq + 1 ∧ w.segment.header.prevWalHash = wm.walHash) ∨
+          (wm.seq + 1 < seq ∧ ∃ p ∈ s.wals, p.domain = domain ∧ p.writer = writer ∧
+            p.segment.header.seq = wm.seq + 1))) :
+    ¬ CatalogAllowed hash authScheme tm packDomain g variantObjects s
+        (.quarantineWal epoch domain writer seq) := by
+  rintro ⟨_, mk, _, w, hwMem, hDom, hWr, hSeq, _, _, m, hmAcc, hAfter, hWmLt, hStuck⟩
+  subst hDom; subst hWr; subst hSeq
+  rcases hSafe w hwMem rfl rfl rfl with hOffline | hContig
+  · exact hOffline m hmAcc hAfter
+  · rcases hContig m hmAcc hAfter with hDone | ⟨_, hHashEq⟩ | ⟨_, p, hpMem, hpDom, hpWr, hpSeq⟩
+    · omega
+    · rcases hStuck with ⟨hGap, _⟩ | ⟨_, hHashNe⟩
+      · omega
+      · exact hHashNe hHashEq
+    · rcases hStuck with ⟨_, hNoPred⟩ | ⟨hNext, _⟩
+      · exact hNoPred ⟨p, hpMem, hpDom, hpWr, hpSeq⟩
+      · omega
+
 /-- **No Domain-Wide GC Starvation from Corrupt/Gapped WALs
 (`quarantined_wal_reclaimable_no_gc_starvation`):**
-A stuck/uncompacted WAL segment `w ∈ s.wals` whose writer cannot advance past
-a corrupt/gapped slot can ALWAYS be reclaimed without breaking `CatalogInv`:
-1. Once `w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken`, `quarantineWal`
-   is allowed and marks `w.quarantined := true`.
-2. Once `w.createdAt + tm.grace ≤ mk.taken`, `deleteQuarantinedWal` is allowed,
-   removes `(w.domain, w.writer, w.segment.header.seq)` from `s.wals`, and
-   preserves `CatalogInv`.
-3. Once no remaining WAL in `s₂.wals` pins `mOld.manifest.seq`, `mOld` is no
-   longer `ManifestLive`, so a fresh mark `mk₂` no longer pins
-   `(w.domain, mOld.manifest.seq)` and oldest-first `deleteManifest` resumes
-   cleanly! -/
+A genuinely stuck WAL segment `w ∈ s.wals` (witnessed by a post-`listLag`
+accepted manifest `m` whose writer watermark could not advance past a genuine
+sequence gap or broken `prevWalHash` chain) can ALWAYS be reclaimed without
+breaking `CatalogInv`, while strictly honoring a full `tm.grace` post-quarantine
+window and a fresh mark taken after quarantine:
+1. Once `w.createdAt + tm.writerTtl + 2 * tm.listLag < mk₁.taken`, `quarantineWal`
+   is allowed and stamps `w.quarantinedAt := some s.storeNow`.
+2. After advancing `tm.grace` via `tick` and taking a fresh complete mark `mk₂`
+   at `s.storeNow + tm.grace`, `deleteQuarantinedWal` is allowed, removes
+   `(w.domain, w.writer, w.segment.header.seq)` from `s.wals`, and preserves
+   `CatalogInv`.
+3. Once no remaining WAL in `s₄.wals` pins `mOld.manifest.seq`, `mOld` is no
+   longer `ManifestLive`, so oldest-first `deleteManifest` resumes cleanly! -/
 theorem quarantined_wal_reclaimable_no_gc_starvation [DecidableEq ι] {hash : Hash}
     {authScheme : Authz.Scheme} {tm : CatalogTiming} (valid : tm.Valid)
     {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {w : StoredWal ι α} {mk : CatalogMark ι α}
-    (hwMem : w ∈ s.wals) (hUnq : w.quarantined = false)
-    (hMarkEq : s.mark = some mk)
-    (hStuck : w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken)
-    (hGrace : w.createdAt + tm.grace ≤ mk.taken) :
+    {w : StoredWal ι α} {mk₁ mk₂ : CatalogMark ι α} {m : StoredManifest ι α}
+    (hwMem : w ∈ s.wals) (hUnq : w.quarantinedAt = none)
+    (hMarkEq : s.mark = some mk₁)
+    (hStuckAge : w.createdAt + tm.writerTtl + 2 * tm.listLag < mk₁.taken)
+    (hmAcc : m ∈ acceptedManifestsIn s w.domain)
+    (hmAfter : w.createdAt + tm.listLag < m.createdAt)
+    (hmWmLt : (m.manifest.watermarkOf w.writer).seq < w.segment.header.seq)
+    (hStuckEvidence :
+      ((m.manifest.watermarkOf w.writer).seq + 1 < w.segment.header.seq ∧
+          ¬ ∃ p ∈ s.wals, p.domain = w.domain ∧ p.writer = w.writer ∧
+            p.segment.header.seq = (m.manifest.watermarkOf w.writer).seq + 1) ∨
+      (w.segment.header.seq = (m.manifest.watermarkOf w.writer).seq + 1 ∧
+          w.segment.header.prevWalHash ≠ (m.manifest.watermarkOf w.writer).walHash))
+    (hMk₂ : CatalogComplete tm g
+      (catalogApply tm (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq))
+        (.tick tm.grace)) mk₂) :
     let ev₁ := CatalogEvent.quarantineWal s.lease w.domain w.writer w.segment.header.seq
     let s₁ := catalogApply tm s ev₁
+    let s₂ := catalogApply tm s₁ (.tick tm.grace)
+    let s₃ := catalogApply tm s₂ (.mark s.lease mk₂)
     let ev₂ := CatalogEvent.deleteQuarantinedWal s.lease w.domain w.writer w.segment.header.seq
-    let s₂ := catalogApply tm s₁ ev₂
+    let s₄ := catalogApply tm s₃ ev₂
     CatalogAllowed hash authScheme tm packDomain g variantObjects s ev₁ ∧
-      CatalogAllowed hash authScheme tm packDomain g variantObjects s₁ ev₂ ∧
-      (∀ w' ∈ s₂.wals, ¬ (w'.domain = w.domain ∧ w'.writer = w.writer ∧
+      CatalogAllowed hash authScheme tm packDomain g variantObjects s₂ (.mark s.lease mk₂) ∧
+      CatalogAllowed hash authScheme tm packDomain g variantObjects s₃ ev₂ ∧
+      (∀ w' ∈ s₄.wals, ¬ (w'.domain = w.domain ∧ w'.writer = w.writer ∧
         w'.segment.header.seq = w.segment.header.seq)) ∧
-      CatalogInv hash authScheme tm packDomain g variantObjects s₂ ∧
+      CatalogInv hash authScheme tm packDomain g variantObjects s₄ ∧
       (∀ mOld mNew : StoredManifest ι α,
-        mOld ∈ acceptedManifestsIn s₂ w.domain →
-        mNew ∈ acceptedManifestsIn s₂ w.domain →
+        mOld ∈ acceptedManifestsIn s₄ w.domain →
+        mNew ∈ acceptedManifestsIn s₄ w.domain →
         mOld.manifest.seq < mNew.manifest.seq →
-        mNew.createdAt + tm.grace ≤ s₂.storeNow →
-        (∀ w' ∈ s₂.wals, w'.domain = w.domain → w'.baseL1Epoch ≠ mOld.manifest.seq) →
-        ¬ ManifestLive tm s₂ mOld) := by
+        mNew.createdAt + tm.grace ≤ s₄.storeNow →
+        (∀ w' ∈ s₄.wals, w'.domain = w.domain → w'.baseL1Epoch ≠ mOld.manifest.seq) →
+        ¬ ManifestLive tm s₄ mOld) := by
   have hAllow₁ : CatalogAllowed hash authScheme tm packDomain g variantObjects s
       (.quarantineWal s.lease w.domain w.writer w.segment.header.seq) :=
-    ⟨rfl, mk, hMarkEq, w, hwMem, rfl, rfl, rfl, hUnq, hStuck⟩
-  have inv₁ : CatalogInv hash authScheme tm packDomain g variantObjects
-      (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq)) :=
-    inv.step valid ⟨_, hAllow₁, rfl⟩
-  have hwQ : { w with quarantined := true } ∈
-      (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq)).wals := by
+    ⟨rfl, mk₁, hMarkEq, w, hwMem, rfl, rfl, rfl, hUnq, hStuckAge, m, hmAcc, hmAfter, hmWmLt,
+      hStuckEvidence⟩
+  have inv₁ := inv.step valid ⟨_, hAllow₁, rfl⟩
+  have inv₂ := inv₁.step valid ⟨.tick tm.grace, trivial, rfl⟩
+  have hAllowMk₂ : CatalogAllowed hash authScheme tm packDomain g variantObjects
+      (catalogApply tm (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq))
+        (.tick tm.grace))
+      (.mark s.lease mk₂) :=
+    ⟨rfl, hMk₂⟩
+  have inv₃ := inv₂.step valid ⟨_, hAllowMk₂, rfl⟩
+  have hwQ : { w with quarantinedAt := some s.storeNow } ∈
+      (catalogApply tm
+        (catalogApply tm
+          (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq))
+          (.tick tm.grace))
+        (.mark s.lease mk₂)).wals := by
     simp only [catalogApply, List.mem_map]
     exact ⟨w, hwMem, by simp⟩
+  have hTaken₂ : mk₂.taken = s.storeNow + tm.grace := by
+    simpa [catalogApply] using hMk₂.1
   have hAllow₂ : CatalogAllowed hash authScheme tm packDomain g variantObjects
-      (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq))
+      (catalogApply tm
+        (catalogApply tm
+          (catalogApply tm s (.quarantineWal s.lease w.domain w.writer w.segment.header.seq))
+          (.tick tm.grace))
+        (.mark s.lease mk₂))
       (.deleteQuarantinedWal s.lease w.domain w.writer w.segment.header.seq) :=
-    ⟨rfl, mk, hMarkEq, { w with quarantined := true }, hwQ, rfl, rfl, rfl, rfl, hGrace⟩
-  have inv₂ := inv₁.step valid ⟨_, hAllow₂, rfl⟩
-  refine ⟨hAllow₁, hAllow₂, ?_, inv₂, ?_⟩
+    ⟨rfl, mk₂, rfl, { w with quarantinedAt := some s.storeNow }, hwQ, rfl, rfl, rfl,
+      s.storeNow, rfl, by omega⟩
+  have inv₄ := inv₃.step valid ⟨_, hAllow₂, rfl⟩
+  refine ⟨hAllow₁, hAllowMk₂, hAllow₂, ?_, inv₄, ?_⟩
   · intro w' hw' ⟨hD, hW, hS⟩
     simp only [catalogApply, List.mem_filter, Bool.not_eq_true', Bool.and_eq_false_iff,
       beq_eq_false_iff_ne] at hw'
@@ -3248,11 +3481,40 @@ theorem quarantined_wal_reclaimable_no_gc_starvation [DecidableEq ι] {hash : Ha
     · exact hNe hW
     · exact hNe hS
   · intro mOld mNew hmOld hmNew hSeqLt hNewGrace hNoOtherPin hLive
-    have hDomOld : mOld.manifest.domain = w.domain := (inv₂.mem_acceptedIn_iff.mp hmOld).2.1
+    have hDomOld : mOld.manifest.domain = w.domain := (inv₄.mem_acceptedIn_iff.mp hmOld).2.1
     rcases hLive.2 with hAll | ⟨w', hw', hDomW', hBaseW'⟩
     · have hLt := hAll mNew (hDomOld ▸ hmNew) hSeqLt
       omega
     · exact hNoOtherPin w' hw' (hDomW'.trans hDomOld) hBaseW'
+
+/-- **Deleted-Manifest Metadata Reclamation (`deleted_manifest_metadata_reclaimable`):**
+Once a manifest is deleted and no remaining live accepted manifest references
+an immutable catalog metadata artifact `key` (hotcache, hotcache shard, or
+packDir node), and every stored `(key, t) ∈ s.metaObjects` has aged past
+`tm.grace` before `mk.taken` on a fresh mark `mk` with `key ∉ mk.liveMeta`,
+`deleteMeta s.lease key` is allowed, removes all entries for `key` from
+`s.metaObjects`, and preserves `CatalogInv`! -/
+theorem deleted_manifest_metadata_reclaimable [DecidableEq ι] {hash : Hash}
+    {authScheme : Authz.Scheme} {tm : CatalogTiming} (valid : tm.Valid)
+    {packDomain : ι → Domains.Domain} {g : Graph α}
+    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
+    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
+    {mk : CatalogMark ι α} {key : Bytes}
+    (hMarkEq : s.mark = some mk)
+    (hNotLive : key ∉ mk.liveMeta)
+    (hAged : ∀ mo ∈ s.metaObjects, mo.1 = key → mo.2 + tm.grace ≤ mk.taken) :
+    let ev := CatalogEvent.deleteMeta s.lease key
+    let s' := catalogApply tm s ev
+    CatalogAllowed hash authScheme tm packDomain g variantObjects s ev ∧
+      (∀ mo ∈ s'.metaObjects, mo.1 ≠ key) ∧
+      CatalogInv hash authScheme tm packDomain g variantObjects s' := by
+  have hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
+      (.deleteMeta s.lease key) :=
+    ⟨rfl, mk, hMarkEq, hNotLive, hAged⟩
+  refine ⟨hAllow, ?_, inv.step valid ⟨_, hAllow, rfl⟩⟩
+  intro mo hmo
+  simp only [catalogApply, List.mem_filter, bne_iff_ne, ne_eq] at hmo
+  exact hmo.2
 
 /-- **Quiescent-Domain Reclaim of Same-`seq` Stale Zombie (`stale_zombie_same_seq_as_latest_reclaimable_quiescent`):**
 Even when a domain is completely quiescent (no new compactions) and its current
@@ -3604,7 +3866,7 @@ theorem catalog_anti_resurrection_step [DecidableEq ι] {hash : Hash} {authSchem
   | writerFinish _ _ | readerLoad _ _ | compact _ _ | zombieCompact _ _
   | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
   | deleteWal _ _ _ _ | quarantineWal _ _ _ _ | deleteQuarantinedWal _ _ _ _
-  | deletePack _ _ | deleteManifest _ _ _ | createProbe _
+  | deletePack _ _ | deleteManifest _ _ _ _ | deleteMeta _ _ | createProbe _
   | deleteProbe _ _ | takeover | tick _ =>
     exact hRecalled
   | writerAppendWal domain writerId _ _ _ _ =>
@@ -3823,7 +4085,7 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
     | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _
     | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
     | deleteWal _ _ _ _ | quarantineWal _ _ _ _ | deleteQuarantinedWal _ _ _ _
-    | deletePack _ _ | createProbe _ | deleteProbe _ _ | takeover =>
+    | deletePack _ _ | deleteMeta _ _ | createProbe _ | deleteProbe _ _ | takeover =>
       exact .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le, hBump, hPre, hMono, hListAcc, hListRd⟩
     | writerAppendWal domain writerId _ _ _ _ =>
       dsimp only [catalogApply]
@@ -4259,7 +4521,7 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
     cases e with
     | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _
     | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
-    | deletePack _ _ | createProbe _ | deleteProbe _ _ | takeover =>
+    | deletePack _ _ | deleteMeta _ _ | createProbe _ | deleteProbe _ _ | takeover =>
       exact .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, hNoMan, hNoRd, hNoWal⟩
     | tick elapsed =>
       refine .inr ⟨⟨root, hRootWf, hTokEq, by simp [catalogApply]; omega⟩, hNoMan,
@@ -4525,7 +4787,8 @@ theorem l1_eviction_enables_gc_and_recall_drain [DecidableEq ι] [DecidableEq α
         live := mk.live.filter fun x => decide (x ≠ o)
         liveDeltaPacks := mk.liveDeltaPacks.filter fun dn => decide (dn.1 ≠ p.id)
         liveEpochs := mk.liveEpochs
-        liveWalBaseSeqs := mk.liveWalBaseSeqs }
+        liveWalBaseSeqs := mk.liveWalBaseSeqs
+        liveMeta := mk.liveMeta }
     obtain ⟨hTaken, hManM, hWalM⟩ := hMk
     refine ⟨mk', ⟨rfl, hTaken, ?_, ?_⟩, rfl, mk', rfl, ⟨p, hpMem, rfl⟩, ?_⟩
     · intro m hm hOld hLive
@@ -4593,7 +4856,7 @@ theorem global_recall_propagates_to_next_compact [DecidableEq ι] {hash : Hash}
       | compact _ _ | zombieCompact _ _ | mark _ _ | markStart _ | markEnd _ _
       | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _
       | quarantineWal _ _ _ _ | deleteQuarantinedWal _ _ _ _ | deletePack _ _
-      | deleteManifest _ _ _ _ | createProbe _ | deleteProbe _ _ | takeover | tick _ =>
+      | deleteManifest _ _ _ _ | deleteMeta _ _ | createProbe _ | deleteProbe _ _ | takeover | tick _ =>
         exact ih
       | writerAppendWal domain writerId _ _ _ _ =>
         dsimp only [catalogApply]

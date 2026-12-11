@@ -1,0 +1,67 @@
+{
+  "graph": [],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 1000,
+    "lease": 1,
+    "packs": [
+      {
+        "id": "p1",
+        "members": [
+          "a"
+        ],
+        "born": 0,
+        "tombstone": null
+      }
+    ],
+    "manifests": [
+      {
+        "domain": "public",
+        "compactorEpoch": 1,
+        "seq": 1,
+        "objects": [
+          "a"
+        ],
+        "createdAt": 0
+      }
+    ],
+    "wals": [
+      {
+        "domain": "public",
+        "writer": "healthy-w1",
+        "seq": 1,
+        "baseL1Epoch": 1,
+        "contentIds": [
+          "a"
+        ],
+        "createdAt": 100,
+        "writerStartedAt": 100
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "quarantineWal",
+      "epoch": 1,
+      "domain": "public",
+      "writer": "healthy-w1",
+      "seq": 1
+    },
+    {
+      "op": "deleteQuarantinedWal",
+      "epoch": 1,
+      "domain": "public",
+      "writer": "healthy-w1",
+      "seq": 1
+    }
+  ]
+}

@@ -112,10 +112,12 @@ inductive Request where
   | get (target : Target)
   /-- Ask whether a target is present. -/
   | head (target : Target)
-  /-- Upload an archive under its wire hash and compression. -/
+  /-- Upload an archive under its wire hash, compression, and uploader token identity. -/
   | putNar (fileHash : Bytes) (compression : Compression) (body : Bytes)
-  /-- Upload a narinfo under its store-path hash part. -/
+      (writerTokenId : Digest := Wal.genesisHash)
+  /-- Upload a narinfo under its store-path hash part and uploader token identity. -/
   | putNarinfo (hash : Bytes) (body : Bytes)
+      (writerTokenId : Digest := Wal.genesisHash)
   /-- Recall / delete the store path with a hash part. -/
   | delete (hash : Bytes)
   deriving DecidableEq, Repr
@@ -139,13 +141,14 @@ def target (path : Bytes) : Option Target :=
       .nar narHash .none, .nar narHash .zstd, .nar narHash .xz].find? fun candidate =>
     candidate.valid && candidate.path == path
 
-/-- Routes a method, path, and body into a `Request`, or `none`. -/
-def route (method : Method) (path body : Bytes) : Option Request :=
+/-- Routes a method, path, body, and caller token identity into a `Request`, or `none`. -/
+def route (method : Method) (path body : Bytes)
+    (writerTokenId : Digest := Wal.genesisHash) : Option Request :=
   match method, target path with
   | .get, some found => some (.get found)
   | .head, some found => some (.head found)
-  | .put, some (.nar narHash comp) => some (.putNar narHash comp body)
-  | .put, some (.narinfo hash) => some (.putNarinfo hash body)
+  | .put, some (.nar narHash comp) => some (.putNar narHash comp body writerTokenId)
+  | .put, some (.narinfo hash) => some (.putNarinfo hash body writerTokenId)
   | .delete, some (.narinfo hash) => some (.delete hash)
   | _, _ => none
 
@@ -221,20 +224,20 @@ theorem path_of_target {path : Bytes} {found : Target} (parsed : target path = s
 def verb : Request → Authz.Verb
   | .get _ => .read
   | .head _ => .read
-  | .putNar _ _ _ => .commit
-  | .putNarinfo _ _ => .commit
+  | .putNar _ _ _ _ => .commit
+  | .putNarinfo _ _ _ => .commit
   | .delete _ => .commit
 
 /-- `GET` and `HEAD` require `read`; `PUT` and `DELETE` require `commit`. -/
-theorem verb_route {method : Method} {path body : Bytes} {found : Request}
-    (routed : route method path body = some found) :
+theorem verb_route {method : Method} {path body : Bytes} {writerTokenId : Digest} {found : Request}
+    (routed : route method path body writerTokenId = some found) :
     verb found = if method = .get ∨ method = .head then .read else .commit := by
   unfold route at routed
   split at routed <;> simp at routed <;> subst routed <;> simp [verb]
 
 /-- Every routed request comes from a valid path target. -/
-theorem route_target {method : Method} {path body : Bytes} {found : Request}
-    (routed : route method path body = some found) : ∃ named, target path = some named := by
+theorem route_target {method : Method} {path body : Bytes} {writerTokenId : Digest} {found : Request}
+    (routed : route method path body writerTokenId = some found) : ∃ named, target path = some named := by
   unfold route at routed
   split at routed <;> simp at routed <;> exact ⟨_, by assumption⟩
 
@@ -310,10 +313,10 @@ structure State where
   batch : Wal.MicroBatch
   /-- Permanent cryptographic recall entries (`Provenance.RecallEntry`). -/
   recalls : List Provenance.RecallEntry
-  /-- Bounded gateway-local staged archives `(narHash, nar, stagedAt)`, newest first. -/
-  nars : List (Bytes × Bytes × Nat)
-  /-- Bounded gateway-local staged narinfos `(text, stagedAt)`, oldest first. -/
-  infos : List (Bytes × Nat)
+  /-- Bounded gateway-local staged archives `(narHash, nar, stagedAt, writerTokenId)`, newest first. -/
+  nars : List (Bytes × Bytes × Nat × Digest)
+  /-- Bounded gateway-local staged narinfos `(text, stagedAt, writerTokenId)`, oldest first. -/
+  infos : List (Bytes × Nat × Digest)
   /-- Gateway clock in seconds as of the last `tick`. -/
   now : Nat
   /-- Disclosure domain of this Nix exposure (bound into `Wal.computeUnsignedPayloadHash`). -/
@@ -568,8 +571,8 @@ than `stagingLimit`. Leaves catalog entries, `narsByContent`, `batch`, and
 def tick (now : Nat) (state : State) : State :=
   { state with
     now := now
-    nars := state.nars.filter fun item => now < item.2.2 + stagingLimit
-    infos := state.infos.filter fun item => now < item.2 + stagingLimit }
+    nars := state.nars.filter fun item => now < item.2.2.1 + stagingLimit
+    infos := state.infos.filter fun item => now < item.2.1 + stagingLimit }
 
 /-- Drops every staged archive whose `NarHash` is already served live. -/
 def prune (state : State) : State :=
@@ -583,13 +586,14 @@ def names (cfg : Config) (narHash : Bytes) (text : Bytes) : Bool :=
 
 /-- Stages an uncompressed archive deduplicated by `narHash`, preserving an
 earlier entry's staging timestamp on re-upload. -/
-def stageNar (nars : List (Bytes × Bytes × Nat)) (narHash nar : Bytes) (now : Nat) :
-    List (Bytes × Bytes × Nat) :=
+def stageNar (nars : List (Bytes × Bytes × Nat × Digest)) (narHash nar : Bytes) (now : Nat)
+    (writerTokenId : Digest := Wal.genesisHash) :
+    List (Bytes × Bytes × Nat × Digest) :=
   let ts :=
     match nars.find? (·.1 == narHash) with
-    | some (_, _, prevTs) => prevTs
+    | some (_, _, prevTs, _) => prevTs
     | none => now
-  (narHash, nar, ts) :: nars.filter (·.1 ≠ narHash)
+  (narHash, nar, ts, writerTokenId) :: nars.filter (·.1 ≠ narHash)
 
 /-- Base staging key `(storePathHash, narHash)` of a staged narinfo text. -/
 def infoBaseKey (cfg : Config) (text : Bytes) : Option (Bytes × Bytes) :=
@@ -598,7 +602,8 @@ def infoBaseKey (cfg : Config) (text : Bytes) : Option (Bytes × Bytes) :=
   | .error _ => none
 
 /-- Number of staged narinfos queued for `(pathHash, narHash)`. -/
-def stagedCountFor (cfg : Config) (infos : List (Bytes × Nat)) (pathHash narHash : Bytes) : Nat :=
+def stagedCountFor (cfg : Config) (infos : List (Bytes × Nat × Digest))
+    (pathHash narHash : Bytes) : Nat :=
   (infos.filter fun item => infoBaseKey cfg item.1 == some (pathHash, narHash)).length
 
 /-- Deduplication key `(storePathHash, narHash, signedFingerprint)` of a staged narinfo. -/
@@ -608,7 +613,7 @@ def infoKey (cfg : Config) (text : Bytes) : Option (Bytes × Bytes × Option Byt
   | .error _ => none
 
 /-- Whether staging `text` respects `cfg.maxStagedPerKey` and `cfg.maxStagedInfos`. -/
-def canStageInfo (cfg : Config) (infos : List (Bytes × Nat)) (text : Bytes) : Bool :=
+def canStageInfo (cfg : Config) (infos : List (Bytes × Nat × Digest)) (text : Bytes) : Bool :=
   match infoKey cfg text with
   | some k =>
     if infos.any fun item => infoKey cfg item.1 == some k then true
@@ -619,7 +624,8 @@ def canStageInfo (cfg : Config) (infos : List (Bytes × Nat)) (text : Bytes) : B
     else decide (infos.length < cfg.maxStagedInfos)
 
 /-- Whether staging an archive under `narHash` respects `cfg.maxStagedNars`. -/
-def canStageNar (cfg : Config) (nars : List (Bytes × Bytes × Nat)) (narHash : Bytes) : Bool :=
+def canStageNar (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest))
+    (narHash : Bytes) : Bool :=
   if nars.any (·.1 == narHash) then true
   else decide (nars.length < cfg.maxStagedNars)
 
@@ -638,34 +644,39 @@ def mergeStagedInfo (cfg : Config) (existing incoming : Bytes) : Bytes :=
   | _, _ => incoming
 
 /-- Replaces the first staged narinfo matching `pred` in-place and drops later duplicates. -/
-def replaceFirstInfo (pred : Bytes × Nat → Bool) (update : Bytes × Nat → Bytes × Nat) :
-    List (Bytes × Nat) → List (Bytes × Nat)
+def replaceFirstInfo (pred : Bytes × Nat × Digest → Bool)
+    (update : Bytes × Nat × Digest → Bytes × Nat × Digest) :
+    List (Bytes × Nat × Digest) → List (Bytes × Nat × Digest)
   | [] => []
   | item :: rest =>
     if pred item then update item :: rest.filter (!pred ·)
     else item :: replaceFirstInfo pred update rest
 
 /-- Stages a waiting narinfo deduplicated by `(storePathHash, narHash, signedFingerprint)`. -/
-def stageInfo (cfg : Config) (infos : List (Bytes × Nat)) (text : Bytes) (now : Nat) :
-    List (Bytes × Nat) :=
+def stageInfo (cfg : Config) (infos : List (Bytes × Nat × Digest)) (text : Bytes) (now : Nat)
+    (writerTokenId : Digest := Wal.genesisHash) :
+    List (Bytes × Nat × Digest) :=
   match infoKey cfg text with
   | some k =>
-    let pred : Bytes × Nat → Bool := fun item => infoKey cfg item.1 == some k
+    let pred : Bytes × Nat × Digest → Bool := fun item => infoKey cfg item.1 == some k
     if infos.any pred then
-      replaceFirstInfo pred (fun (prev, prevTs) => (mergeStagedInfo cfg prev text, prevTs)) infos
-    else infos ++ [(text, now)]
+      replaceFirstInfo pred
+        (fun (prev, prevTs, prevTok) => (mergeStagedInfo cfg prev text, prevTs, prevTok)) infos
+    else infos ++ [(text, now, writerTokenId)]
   | none =>
-    let pred : Bytes × Nat → Bool := fun item => item.1 == text
+    let pred : Bytes × Nat × Digest → Bool := fun item => item.1 == text
     if infos.any pred then
-      replaceFirstInfo pred (fun (_, prevTs) => (text, prevTs)) infos
-    else infos ++ [(text, now)]
+      replaceFirstInfo pred (fun (_, prevTs, prevTok) => (text, prevTs, prevTok)) infos
+    else infos ++ [(text, now, writerTokenId)]
 
-/-- One settlement pass over waiting narinfos for a single arriving `nar`. -/
+/-- One settlement pass over waiting narinfos for a single arriving `nar`,
+preserving each staged narinfo's original uploader `writerTokenId`. -/
 def settleWaitingPass (cfg : Config) (nar : Bytes)
-    (waiting : List (Bytes × Nat)) (state : State) : State × List (Bytes × Nat) × Bool :=
+    (waiting : List (Bytes × Nat × Digest)) (state : State) :
+    State × List (Bytes × Nat × Digest) × Bool :=
   waiting.foldl
     (fun (accState, kept, progressed) item =>
-      match commitPut cfg item.1 nar accState with
+      match commitPut cfg item.1 nar accState item.2.2 with
       | .ok nextState => (nextState, kept, true)
       | .error (.missingReference _) => (accState, kept ++ [item], progressed)
       | .error _ => (accState, kept, progressed))
@@ -673,7 +684,7 @@ def settleWaitingPass (cfg : Config) (nar : Bytes)
 
 /-- Iterates `settleWaitingPass` to a fixed point. -/
 def settleWaitingLoop (cfg : Config) (nar : Bytes) :
-    Nat → List (Bytes × Nat) → State → State × List (Bytes × Nat)
+    Nat → List (Bytes × Nat × Digest) → State → State × List (Bytes × Nat × Digest)
   | 0, waiting, state => (state, waiting)
   | fuel + 1, waiting, state =>
     let (state', kept, progressed) := settleWaitingPass cfg nar waiting state
@@ -682,13 +693,16 @@ def settleWaitingLoop (cfg : Config) (nar : Bytes) :
 
 /-- Settles waiting staged narinfos for `nar` to a fixed point. -/
 def settleWaiting (cfg : Config) (nar : Bytes)
-    (waiting : List (Bytes × Nat)) (state : State) : State × List (Bytes × Nat) :=
+    (waiting : List (Bytes × Nat × Digest)) (state : State) :
+    State × List (Bytes × Nat × Digest) :=
   settleWaitingLoop cfg nar (waiting.length + 1) waiting state
 
 /-- One settlement pass over all waiting `infos`, looking up each narinfo's
-archive from staged `nars` or live `serveNar`. -/
-def settleStagedPass (cfg : Config) (nars : List (Bytes × Bytes × Nat))
-    (infos : List (Bytes × Nat)) (state : State) : State × List (Bytes × Nat) × Bool :=
+archive from staged `nars` or live `serveNar` and preserving each staged
+narinfo's uploader `writerTokenId`. -/
+def settleStagedPass (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest))
+    (infos : List (Bytes × Nat × Digest)) (state : State) :
+    State × List (Bytes × Nat × Digest) × Bool :=
   infos.foldl
     (fun (accState, kept, progressed) item =>
       match Narinfo.read cfg.storeDir item.1 with
@@ -697,15 +711,15 @@ def settleStagedPass (cfg : Config) (nars : List (Bytes × Bytes × Nat))
         match ((nars.lookup facts.narHash).map (·.1)).or (serveNar accState facts.narHash) with
         | none => (accState, kept ++ [item], progressed)
         | some body =>
-          match commitPut cfg item.1 body accState with
+          match commitPut cfg item.1 body accState item.2.2 with
           | .ok nextState => (nextState, kept, true)
           | .error (.missingReference _) => (accState, kept ++ [item], progressed)
           | .error _ => (accState, kept, progressed))
     (state, [], false)
 
 /-- Iterates `settleStagedPass` to a fixed point. -/
-def settleStagedLoop (cfg : Config) (nars : List (Bytes × Bytes × Nat)) :
-    Nat → List (Bytes × Nat) → State → State × List (Bytes × Nat)
+def settleStagedLoop (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest)) :
+    Nat → List (Bytes × Nat × Digest) → State → State × List (Bytes × Nat × Digest)
   | 0, infos, state => (state, infos)
   | fuel + 1, infos, state =>
     let (state', kept, progressed) := settleStagedPass cfg nars infos state
@@ -713,8 +727,9 @@ def settleStagedLoop (cfg : Config) (nars : List (Bytes × Bytes × Nat)) :
     else (state', kept)
 
 /-- Re-settles all waiting staged narinfos after a commit to a fixed point. -/
-def settleStaged (cfg : Config) (nars : List (Bytes × Bytes × Nat))
-    (infos : List (Bytes × Nat)) (state : State) : State × List (Bytes × Nat) :=
+def settleStaged (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest))
+    (infos : List (Bytes × Nat × Digest)) (state : State) :
+    State × List (Bytes × Nat × Digest) :=
   settleStagedLoop cfg nars (infos.length + 1) infos state
 
 /-- Answers a routed HTTP request against the unified WAL/L1 Nix catalog state. -/
@@ -731,7 +746,7 @@ def handle (cfg : Config)
     match commitDelete cfg hash state with
     | .ok next => (.done, prune next)
     | .error refusal => (.refused refusal, state)
-  | .putNar fileHash comp body, state =>
+  | .putNar fileHash comp body writerTokenId, state =>
     if Base32.encode (Sha256.hash body) ≠ fileHash then (.refused .hashMismatch, state)
     else
       match decompress comp body with
@@ -744,7 +759,7 @@ def handle (cfg : Config)
           | [] =>
             if (serveNar state narHash).isSome then (.done, state)
             else if canStageNar cfg state.nars narHash then
-              (.done, { state with nars := stageNar state.nars narHash nar state.now })
+              (.done, { state with nars := stageNar state.nars narHash nar state.now writerTokenId })
             else (.refused .stagingFull, state)
           | waiting =>
             let (state1, kept1) := settleWaiting cfg nar waiting state
@@ -754,10 +769,10 @@ def handle (cfg : Config)
               let otherInfos := state.infos.filter (!names cfg narHash ·.1)
               let stagedNars :=
                 if (serveNar state1 narHash).isSome then state1.nars
-                else stageNar state1.nars narHash nar state.now
+                else stageNar state1.nars narHash nar state.now writerTokenId
               let (state2, infos2) := settleStaged cfg stagedNars (otherInfos ++ kept1) state1
               (.done, prune { state2 with nars := stagedNars, infos := infos2 })
-  | .putNarinfo hash text, state =>
+  | .putNarinfo hash text writerTokenId, state =>
     match Narinfo.read cfg.storeDir text with
     | .error problem => (.refused (.narinfo problem), state)
     | .ok (uploaded, facts) =>
@@ -775,21 +790,22 @@ def handle (cfg : Config)
           else
             match ((state.nars.lookup facts.narHash).map (·.1)).or (serveNar state facts.narHash) with
             | some body =>
-              match commitPut cfg text body state with
+              match commitPut cfg text body state writerTokenId with
               | .error refusal => (.refused refusal, state)
               | .ok state1 =>
                 let (state2, infos2) := settleStaged cfg state1.nars state1.infos state1
                 (.done, prune { state2 with infos := infos2 })
             | none =>
               if canStageInfo cfg state.infos text then
-                (.done, { state with infos := stageInfo cfg state.infos text state.now })
+                (.done, { state with infos := stageInfo cfg state.infos text state.now writerTokenId })
               else (.refused .stagingFull, state)
 
-/-- Answers a raw HTTP request (method, path, body). -/
+/-- Answers a raw HTTP request (method, path, body, and optional uploader token identity). -/
 def request (cfg : Config) (method : Method) (path body : Bytes) (state : State)
-    (decompress : Compression → Bytes → Option Bytes := plainDecompress) :
+    (decompress : Compression → Bytes → Option Bytes := plainDecompress)
+    (writerTokenId : Digest := Wal.genesisHash) :
     Response × State :=
-  match route method path body with
+  match route method path body writerTokenId with
   | some found => handle cfg decompress found state
   | none => (if method = .get ∨ method = .head then .absent else .unsupported, state)
 
@@ -845,7 +861,7 @@ theorem refused_unchanged (cfg : Config) (decompress : Compression → Bytes →
     cases hDel : commitDelete cfg hash state with
     | ok _ => rw [hDel] at h; cases h
     | error _ => rw [hDel] at h; cases h; rfl
-  | putNar fileHash comp body =>
+  | putNar fileHash comp body writerTokenId =>
     simp only [handle] at h
     split at h
     · cases h; rfl
@@ -867,7 +883,7 @@ theorem refused_unchanged (cfg : Config) (decompress : Compression → Bytes →
             split at h
             · cases h; rfl
             · cases h
-  | putNarinfo hash text =>
+  | putNarinfo hash text writerTokenId =>
     simp only [handle] at h
     cases hRead : Narinfo.read cfg.storeDir text with
     | error _ => rw [hRead] at h; cases h; rfl
@@ -891,7 +907,7 @@ theorem refused_unchanged (cfg : Config) (decompress : Compression → Bytes →
             · cases hBody : ((state.nars.lookup pair.2.narHash).map (·.1)).or (serveNar state pair.2.narHash) with
               | some body =>
                 rw [hBody] at h; dsimp only at h
-                cases hPut : commitPut cfg text body state with
+                cases hPut : commitPut cfg text body state writerTokenId with
                 | error _ => rw [hPut] at h; cases h; rfl
                 | ok _ => rw [hPut] at h; cases h
               | none =>
@@ -1201,16 +1217,18 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       (handle cfg plainDecompress (.putNarinfo facts.path.hash text)
         (handle cfg plainDecompress (.putNar facts.narHash .none nar) state).2).2 = committed := by
     have hS1 : (handle cfg plainDecompress (.putNar facts.narHash .none nar) state).2 =
-        { state with nars := [(facts.narHash, nar, state.now)] } := by
+        { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } := by
       simp [handle, hSha, plainDecompress, hParse, hInfosEmpty, hUnserved,
         canStageNar, hNarsEmpty, hCapNar, stageNar]
     rw [hS1]
-    have hCommitOnS1 : commitPut cfg text nar { state with nars := [(facts.narHash, nar, state.now)] } =
-        .ok { committed with nars := [(facts.narHash, nar, state.now)] } := by
+    have hCommitOnS1 : commitPut cfg text nar
+        { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } =
+        .ok { committed with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } := by
       unfold commitPut
       rw [hAdmit]
       dsimp only
-      have hHoldsEq : holdsLive { state with nars := [(facts.narHash, nar, state.now)] } = holdsLive state := rfl
+      have hHoldsEq : holdsLive { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } =
+          holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
       simp only [Bool.false_eq_true, ↓reduceIte]
       change (if isEntryRecalled state.recalls catEntry = true then Except.error Error.recalled else _) = _
@@ -1218,37 +1236,52 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
-    have hLookup : (([(facts.narHash, nar, state.now)] : List (Bytes × Bytes × Nat)).lookup facts.narHash).map (·.1) = some nar := by
+    have hLookup : (([(facts.narHash, nar, state.now, Wal.genesisHash)] :
+        List (Bytes × Bytes × Nat × Digest)).lookup facts.narHash).map (·.1) = some nar := by
       simp [List.lookup]
-    have hSettleEmpty : settleStaged cfg [(facts.narHash, nar, state.now)] []
-        { committed with nars := [(facts.narHash, nar, state.now)], infos := [] } =
-        ({ committed with nars := [(facts.narHash, nar, state.now)], infos := [] }, []) := by
+    have hSettleEmpty : settleStaged cfg [(facts.narHash, nar, state.now, Wal.genesisHash)] []
+        { committed with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)], infos := [] } =
+        ({ committed with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)], infos := [] }, []) := by
       simp [settleStaged, settleStagedLoop, settleStagedPass]
     simp only [handle, hRead, ne_eq, not_true_eq_false, ↓reduceIte, hSigsOk, Bool.not_true]
     change (match newSignatures cfg state facts.path.hash info with
       | first :: more =>
-        match commitAddSignatures cfg facts.path.hash (first :: more) { state with nars := [(facts.narHash, nar, state.now)] } with
-        | .ok next => (Response.done, prune next)
-        | .error refusal => (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now)] })
-      | [] => if holdsLive state facts.path.hash = true then (Response.done, { state with nars := [(facts.narHash, nar, state.now)] })
-        else match (([(facts.narHash, nar, state.now)] : List (Bytes × Bytes × Nat)).lookup facts.narHash).map (fun p : Bytes × Nat => p.1) |>.or (serveNar state facts.narHash) with
+        (match commitAddSignatures cfg facts.path.hash (first :: more)
+            { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } with
+          | .ok next => (Response.done, prune next)
+          | .error refusal =>
+            (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] }))
+      | [] =>
+        if holdsLive state facts.path.hash = true then
+          (Response.done, { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] })
+        else match (([(facts.narHash, nar, state.now, Wal.genesisHash)] :
+            List (Bytes × Bytes × Nat × Digest)).lookup facts.narHash).map (fun p : Bytes × Nat × Digest => p.1)
+            |>.or (serveNar state facts.narHash) with
           | some body =>
-            match commitPut cfg text body { state with nars := [(facts.narHash, nar, state.now)] } with
-            | .error refusal => (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now)] })
+            match commitPut cfg text body
+                { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] } Wal.genesisHash with
+            | .error refusal =>
+              (Response.refused refusal, { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] })
             | .ok state1 =>
               let (state2, infos2) := settleStaged cfg state1.nars state1.infos state1
               (Response.done, prune { state2 with infos := infos2 })
           | none =>
             if canStageInfo cfg state.infos text then
-              (Response.done, { state with nars := [(facts.narHash, nar, state.now)], infos := stageInfo cfg state.infos text state.now })
-            else (Response.refused .stagingFull, { state with nars := [(facts.narHash, nar, state.now)] })).2 = committed
+              (Response.done, { state with
+                nars := [(facts.narHash, nar, state.now, Wal.genesisHash)]
+                infos := stageInfo cfg state.infos text state.now Wal.genesisHash })
+            else (Response.refused .stagingFull,
+              { state with nars := [(facts.narHash, nar, state.now, Wal.genesisHash)] })).2 = committed
     rw [hNewSigsNil, hFresh, hLookup, Option.some_or]
     dsimp only
     rw [hCommitOnS1]
     dsimp only
     rw [hCommittedStaging.2, hSettleEmpty]
     simp only [Bool.false_eq_true, ↓reduceIte, prune]
-    have hServeP : (serveNar { committed with nars := [(facts.narHash, nar, state.now)], infos := [] } facts.narHash).isNone = false :=
+    have hServeP : (serveNar
+        { committed with
+          nars := [(facts.narHash, nar, state.now, Wal.genesisHash)]
+          infos := [] } facts.narHash).isNone = false :=
       hServeNoneF
     simp only [List.filter_cons, hServeP, Bool.false_eq_true, ↓reduceIte, List.filter_nil]
     cases committed with
@@ -1260,17 +1293,19 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       (handle cfg plainDecompress (.putNar facts.narHash .none nar)
         (handle cfg plainDecompress (.putNarinfo facts.path.hash text) state).2).2 = committed := by
     have hS1 : (handle cfg plainDecompress (.putNarinfo facts.path.hash text) state).2 =
-        { state with infos := [(text, state.now)] } := by
+        { state with infos := [(text, state.now, Wal.genesisHash)] } := by
       simp [handle, hRead, hSigsOk, hNewSigsNil, hFresh, hNarsEmpty, hUnserved,
         stageInfo, infoKey, hInfosEmpty, canStageInfo, stagedCountFor, hCapKey, hCapInfo]
     rw [hS1]
     have hNames : names cfg facts.narHash text = true := by simp [names, hRead]
-    have hCommitOnS1 : commitPut cfg text nar { state with infos := [(text, state.now)] } =
-        .ok { committed with infos := [(text, state.now)] } := by
+    have hCommitOnS1 : commitPut cfg text nar
+        { state with infos := [(text, state.now, Wal.genesisHash)] } Wal.genesisHash =
+        .ok { committed with infos := [(text, state.now, Wal.genesisHash)] } := by
       unfold commitPut
       rw [hAdmit]
       dsimp only
-      have hHoldsEq : holdsLive { state with infos := [(text, state.now)] } = holdsLive state := rfl
+      have hHoldsEq : holdsLive { state with infos := [(text, state.now, Wal.genesisHash)] } =
+          holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
       simp only [Bool.false_eq_true, ↓reduceIte]
       change (if isEntryRecalled state.recalls catEntry = true then Except.error Error.recalled else _) = _
@@ -1278,14 +1313,17 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
-    have hSettle : settleWaiting cfg nar [(text, state.now)] { state with infos := [(text, state.now)] } =
-        ({ committed with infos := [(text, state.now)] }, []) := by
+    have hSettle : settleWaiting cfg nar [(text, state.now, Wal.genesisHash)]
+        { state with infos := [(text, state.now, Wal.genesisHash)] } =
+        ({ committed with infos := [(text, state.now, Wal.genesisHash)] }, []) := by
       simp [settleWaiting, settleWaitingLoop, settleWaitingPass, hCommitOnS1]
     simp only [handle, hSha, ne_eq, not_true_eq_false, ↓reduceIte, plainDecompress, hParse,
       Option.isNone_some, Bool.false_eq_true, List.filter_cons, hNames, List.filter_nil, hSettle]
-    have hServeN : (serveNar { committed with infos := [(text, state.now)] } facts.narHash).isNone = false :=
+    have hServeN : (serveNar { committed with infos := [(text, state.now, Wal.genesisHash)] }
+        facts.narHash).isNone = false :=
       hServeNoneF
-    have hServeS : (serveNar { committed with infos := [(text, state.now)] } facts.narHash).isSome = true :=
+    have hServeS : (serveNar { committed with infos := [(text, state.now, Wal.genesisHash)] }
+        facts.narHash).isSome = true :=
       hNarServed
     rw [hServeN, hServeS, hCommittedStaging.1]
     simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_true, List.nil_append,
@@ -1300,16 +1338,16 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
 /-! ## Staging Bounds & Expiry Invariants -/
 
 /-- Per-`(storePathHash, narHash)` staging bound invariant. -/
-def StagedPerKeyBounded (cfg : Config) (infos : List (Bytes × Nat)) : Prop :=
+def StagedPerKeyBounded (cfg : Config) (infos : List (Bytes × Nat × Digest)) : Prop :=
   ∀ pathHash narHash, stagedCountFor cfg infos pathHash narHash ≤ cfg.maxStagedPerKey
 
 /-- Global staging cardinality bound invariant. -/
 def StagedGlobalBounded (cfg : Config) (state : State) : Prop :=
   state.infos.length ≤ cfg.maxStagedInfos ∧ state.nars.length ≤ cfg.maxStagedNars
 
-private theorem length_replaceFirstInfo_le (pred : Bytes × Nat → Bool)
-    (update : Bytes × Nat → Bytes × Nat) :
-    ∀ xs : List (Bytes × Nat), (replaceFirstInfo pred update xs).length ≤ xs.length
+private theorem length_replaceFirstInfo_le (pred : Bytes × Nat × Digest → Bool)
+    (update : Bytes × Nat × Digest → Bytes × Nat × Digest) :
+    ∀ xs : List (Bytes × Nat × Digest), (replaceFirstInfo pred update xs).length ≤ xs.length
   | [] => Nat.le_refl 0
   | item :: rest => by
     unfold replaceFirstInfo
@@ -1327,10 +1365,10 @@ private theorem length_filter_filter_le {α : Type} (p q : α → Bool) :
     cases hq : q y <;> cases hp : p y <;>
       simp only [List.filter_cons, hq, hp, Bool.false_eq_true, ↓reduceIte, List.length_cons] <;> omega
 
-private theorem count_replaceFirstInfo_le (pred p : Bytes × Nat → Bool)
-    (update : Bytes × Nat → Bytes × Nat)
+private theorem count_replaceFirstInfo_le (pred p : Bytes × Nat × Digest → Bool)
+    (update : Bytes × Nat × Digest → Bytes × Nat × Digest)
     (hPres : ∀ x, pred x = true → p (update x) = p x) :
-    ∀ xs : List (Bytes × Nat),
+    ∀ xs : List (Bytes × Nat × Digest),
       ((replaceFirstInfo pred update xs).filter p).length ≤ (xs.filter p).length
   | [] => Nat.le_refl 0
   | item :: rest => by
@@ -1398,10 +1436,11 @@ private theorem infoBaseKey_mergeStagedInfo (cfg : Config) (existing incoming : 
       simp only [mergeStagedInfo, hR1, hR2, hFp, ↓reduceIte, infoBaseKey, hMergedRead]
 
 /-- Staging a narinfo when `canStageInfo` permits it preserves `StagedPerKeyBounded`. -/
-theorem staged_per_key_bounded (cfg : Config) {infos : List (Bytes × Nat)} {text : Bytes} {now : Nat}
+theorem staged_per_key_bounded (cfg : Config) {infos : List (Bytes × Nat × Digest)}
+    {text : Bytes} {now : Nat} {writerTokenId : Digest}
     (hBound : StagedPerKeyBounded cfg infos)
     (hCan : canStageInfo cfg infos text = true) :
-    StagedPerKeyBounded cfg (stageInfo cfg infos text now) := by
+    StagedPerKeyBounded cfg (stageInfo cfg infos text now writerTokenId) := by
   intro pathHash narHash
   unfold canStageInfo at hCan
   unfold stageInfo
@@ -1462,11 +1501,11 @@ theorem staged_per_key_bounded (cfg : Config) {infos : List (Bytes × Nat)} {tex
       rw [List.filter_append, List.length_append]
       simpa [hBase, stagedCountFor] using hBound pathHash narHash
 
-private theorem length_stageNar_le (cfg : Config) {nars : List (Bytes × Bytes × Nat)}
-    {narHash nar : Bytes} {now : Nat}
+private theorem length_stageNar_le (cfg : Config) {nars : List (Bytes × Bytes × Nat × Digest)}
+    {narHash nar : Bytes} {now : Nat} {writerTokenId : Digest}
     (hBound : nars.length ≤ cfg.maxStagedNars)
     (hCan : canStageNar cfg nars narHash = true) :
-    (stageNar nars narHash nar now).length ≤ cfg.maxStagedNars := by
+    (stageNar nars narHash nar now writerTokenId).length ≤ cfg.maxStagedNars := by
   unfold canStageNar at hCan
   unfold stageNar
   split at hCan
@@ -1474,7 +1513,7 @@ private theorem length_stageNar_le (cfg : Config) {nars : List (Bytes × Bytes �
     obtain ⟨item, hMem, hEq⟩ := List.any_eq_true.mp hAny
     have hEq' : item.1 = narHash := beq_iff_eq.mp hEq
     have hLt : (nars.filter (·.1 ≠ narHash)).length < nars.length := by
-      have hDrop : ∀ xs : List (Bytes × Bytes × Nat),
+      have hDrop : ∀ xs : List (Bytes × Bytes × Nat × Digest),
           item ∈ xs → (xs.filter (·.1 ≠ narHash)).length < xs.length := by
         intro xs
         induction xs with
@@ -1493,19 +1532,22 @@ private theorem length_stageNar_le (cfg : Config) {nars : List (Bytes × Bytes �
     omega
   · simp only [decide_eq_true_eq] at hCan
     simp only [List.length_cons]
-    have hLe := List.length_filter_le (fun x : Bytes × Bytes × Nat => decide (x.1 ≠ narHash)) nars
+    have hLe := List.length_filter_le
+      (fun x : Bytes × Bytes × Nat × Digest => decide (x.1 ≠ narHash)) nars
     omega
 
 /-- Staging a narinfo or archive when `canStageInfo`/`canStageNar` permits it
 preserves `StagedGlobalBounded`. -/
 theorem staged_global_bounded (cfg : Config) {state : State}
     (hBound : StagedGlobalBounded cfg state) :
-    (∀ text, canStageInfo cfg state.infos text = true →
-      StagedGlobalBounded cfg { state with infos := stageInfo cfg state.infos text state.now }) ∧
-    (∀ narHash nar, canStageNar cfg state.nars narHash = true →
-      StagedGlobalBounded cfg { state with nars := stageNar state.nars narHash nar state.now }) := by
+    (∀ text tokId, canStageInfo cfg state.infos text = true →
+      StagedGlobalBounded cfg
+        { state with infos := stageInfo cfg state.infos text state.now tokId }) ∧
+    (∀ narHash nar tokId, canStageNar cfg state.nars narHash = true →
+      StagedGlobalBounded cfg
+        { state with nars := stageNar state.nars narHash nar state.now tokId }) := by
   constructor
-  · intro text hCan
+  · intro text tokId hCan
     refine ⟨?_, hBound.2⟩
     unfold canStageInfo at hCan
     unfold stageInfo
@@ -1532,7 +1574,7 @@ theorem staged_global_bounded (cfg : Config) {state : State}
         simp only [hNotF, Bool.false_eq_true, ↓reduceIte]
         simp only [decide_eq_true_eq] at hCan
         simp; omega
-  · intro narHash nar hCan
+  · intro narHash nar tokId hCan
     exact ⟨hBound.1, length_stageNar_le cfg hBound.2 hCan⟩
 
 /-- `tick` leaves catalog entries, `narsByContent`, `batch`, and `recalls`
@@ -1544,8 +1586,8 @@ theorem tick_recent (now : Nat) (state : State) :
       next.narsByContent = state.narsByContent ∧
       next.batch = state.batch ∧
       next.recalls = state.recalls ∧
-      (∀ item ∈ next.nars, now < item.2.2 + stagingLimit) ∧
-      (∀ item ∈ next.infos, now < item.2 + stagingLimit) := by
+      (∀ item ∈ next.nars, now < item.2.2.1 + stagingLimit) ∧
+      (∀ item ∈ next.infos, now < item.2.1 + stagingLimit) := by
   refine ⟨rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro item hMem
     exact of_decide_eq_true (List.mem_filter.mp hMem).2

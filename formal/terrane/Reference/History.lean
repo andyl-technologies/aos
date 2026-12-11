@@ -342,8 +342,7 @@ def refs (j : Json) : Except String Json := do
       let keyStr ← bytesJson name.render
       let picked := match name.space with
         | .tags => Refs.resolveTagWithVariants env snap none allVars bindings sel name
-        | .heads => Refs.resolveBranchWithVariants env snap none ancestorsOf allVars bindings sel name
-        | .jobs => none
+        | .heads | .jobs => Refs.resolveBranchWithVariants env snap none ancestorsOf allVars bindings sel name
       return Json.mkObj [
         ("valid", true),
         ("space", Json.str (spaceName name.space)),

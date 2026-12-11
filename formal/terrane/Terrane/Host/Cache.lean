@@ -270,6 +270,9 @@ inductive Op (κ : Type) where
   | admit (id : Nat) (key : κ) (body : Bytes)
   /-- Grant a lease. -/
   | lease (id : Nat) (keys : List κ) (expiry : Nat)
+  /-- Extend a live lease's expiry so long-lived mounts stay pinned without
+  teardown (`s.now < expiry`, setting `expiry := max l.expiry expiry`). -/
+  | renewLease (lease : Nat) (expiry : Nat)
   /-- Release a live lease; its keys enter grace. -/
   | release (id : Nat)
   /-- Drop every lease whose pin has ended from the table. -/
@@ -324,6 +327,13 @@ def apply (measure : Bytes → κ) (s : State κ) : Op κ → Option (State κ)
     if (s.leases.all fun l => l.id != id) ∧ s.now < expiry ∧
         (s.entries.all fun e => !keys.contains e.key || e.place == .resident) then
       some { s with leases := ⟨id, keys, expiry, false⟩ :: s.leases }
+    else none
+  | .renewLease lease expiry =>
+    if (s.leases.any fun l => l.id == lease && l.live s.now) ∧ s.now < expiry then
+      some { s with
+        leases := s.leases.map fun l =>
+          if l.id = lease ∧ l.live s.now then { l with expiry := max l.expiry expiry }
+          else l }
     else none
   | .release id =>
     if s.leases.any fun l => l.id == id && l.live s.now then
@@ -727,6 +737,22 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     · simp
     · rw [named] at allowed
       simp [place] at allowed
+  | renewLease lease expiry =>
+    accepted h
+    refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
+      fun e mem place => ?_⟩
+    have old := unpinned e mem place
+    simp only [pinned, List.any_eq_false, List.any_map] at old ⊢
+    intro l member
+    have before := old l member
+    simp only [Function.comp]
+    split
+    · next live =>
+      simp only [Lease.live, Bool.and_eq_true] at live
+      have pins : l.pins s.now = true := live.2.2
+      have unnamed : l.keys.contains e.key = false := by simpa [pins] using before
+      simp only [unnamed, Bool.false_and, Bool.false_eq_true, not_false_eq_true]
+    · exact before
   | release id =>
     accepted h
     refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
@@ -931,18 +957,43 @@ theorem pinned_stays {measure : Bytes → κ} {s t : State κ} {op : Op κ} {e :
     accepted h
     exact .inl ⟨e, mem, rfl, resident⟩
 
+/-- Renewing a live lease preserves `Cache.Inv` and never unpins any currently
+pinned key (`pinned s k = true → pinned t k = true`), allowing long-lived FUSE
+mounts to extend their lease without teardown. -/
+theorem renewLease_inv {measure : Bytes → κ} {s t : State κ} {lease expiry : Nat}
+    (inv : Inv s) (h : apply measure s (.renewLease lease expiry) = some t) :
+    Inv t ∧ (∀ k, pinned s k = true → pinned t k = true) := by
+  refine ⟨inv_step inv h, fun k hp => ?_⟩
+  accepted h
+  simp only [pinned, List.any_eq_true, Lease.pins, Bool.and_eq_true, decide_eq_true_eq] at hp ⊢
+  obtain ⟨l, hlMem, hlKey, hlPins⟩ := hp
+  refine ⟨if l.id = lease ∧ l.live s.now then { l with expiry := max l.expiry expiry } else l,
+    List.mem_map.mpr ⟨l, hlMem, rfl⟩, ?_, ?_⟩
+  · split <;> exact hlKey
+  · split
+    · exact Nat.lt_of_lt_of_le hlPins (Nat.le_max_left _ _)
+    · exact hlPins
+
 /-- A lease leaves the table only by its own release, which replaces it with
-its in-grace form, or by reaping after its expiry. No other operation, and
-no operation on another lease, touches it. -/
+its in-grace form, by its own renewal, which extends its expiry, or by reaping
+after its expiry. No other operation, and no operation on another lease, touches it. -/
 theorem lease_persists {measure : Bytes → κ} {s t : State κ} {op : Op κ} {l : Lease κ}
     (h : apply measure s op = some t) (mem : l ∈ s.leases) :
-    l ∈ t.leases ∨ op = .release l.id ∨ l.expiry ≤ s.now := by
+    l ∈ t.leases ∨ op = .release l.id ∨ (∃ exp, op = .renewLease l.id exp) ∨ l.expiry ≤ s.now := by
   cases op with
   | lease id keys expiry =>
     simp only [apply] at h
     split at h
     · cases h
       exact .inl (List.mem_cons_of_mem _ mem)
+    · simp at h
+  | renewLease id expiry =>
+    simp only [apply] at h
+    split at h
+    · cases h
+      by_cases mine : l.id = id ∧ l.live s.now = true
+      · exact .inr (.inr (.inl ⟨expiry, mine.1 ▸ rfl⟩))
+      · exact .inl (List.mem_map.mpr ⟨l, mem, by simp only [mine, ↓reduceIte]⟩)
     · simp at h
   | release id =>
     simp only [apply] at h
@@ -958,7 +1009,7 @@ theorem lease_persists {measure : Bytes → κ} {s t : State κ} {op : Op κ} {l
     by_cases pins : l.pins s.now = true
     · exact .inl (List.mem_filter.mpr ⟨mem, pins⟩)
     · simp only [Lease.pins, decide_eq_true_eq] at pins
-      exact .inr (.inr (by omega))
+      exact .inr (.inr (.inr (by omega)))
   | _ =>
     accepted h
     all_goals exact .inl mem

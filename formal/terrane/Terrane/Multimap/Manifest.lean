@@ -226,7 +226,7 @@ def latestHintKey (domain : Domain) : Bytes :=
 /-- `manifestKey domain epoch seq` agrees with `(CatalogKey.manifest domain epoch seq).render`. -/
 theorem manifestKey_eq_render (domain : Domain) (epoch seq : Nat) :
     manifestKey domain epoch seq = (CatalogKey.manifest domain epoch seq).render := by
-  unfold manifestKey manifestsPrefix CatalogKey.render CatalogKey.parts CatalogKey.domain
+  unfold manifestKey manifestsPrefix CatalogKey.render CatalogKey.parts CatalogKey.domain?
     CatalogKey.relParts
   cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
 
@@ -2796,7 +2796,7 @@ theorem parseLatestHintKey_eq_some_iff (bs : Bytes) (d : Domain) :
     parseLatestHintKey bs = some d ↔
       Format.Keys.domainValid d = true ∧ latestHintKey d = bs := by
   have hRender : (CatalogKey.manifestLatest d).render = latestHintKey d := by
-    unfold CatalogKey.render CatalogKey.parts CatalogKey.domain CatalogKey.relParts
+    unfold CatalogKey.render CatalogKey.parts CatalogKey.domain? CatalogKey.relParts
       latestHintKey manifestsPrefix
     cases d <;> simp [domainParts, SlashPath.join, List.append_assoc]
   unfold parseLatestHintKey

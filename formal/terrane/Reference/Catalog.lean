@@ -571,7 +571,8 @@ private def computeCompleteMark (tm : Collect.Catalog.CatalogTiming)
     listedMans.map (fun m => (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq))
   let liveWalBaseSeqs :=
     listedWals.map (fun w => (w.domain, w.baseL1Epoch))
-  ⟨s.storeNow, liveObjs, liveDelta, liveEpochs, liveWalBaseSeqs⟩
+  let liveMeta := listedMans.flatMap (·.metaArtifacts)
+  ⟨s.storeNow, liveObjs, liveDelta, liveEpochs, liveWalBaseSeqs, liveMeta⟩
 
 private def stringsNoDup : List String → Bool
   | [] => true
@@ -714,8 +715,17 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
       | some mk =>
         s.wals.any fun w =>
           w.domain == domain && w.writer == writer && w.segment.header.seq == seq &&
-            !w.quarantined &&
-            decide (w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken)
+            w.quarantinedAt.isNone &&
+            decide (w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken) &&
+            (Collect.Catalog.acceptedManifestsIn s w.domain).any fun m =>
+              decide (w.createdAt + tm.listLag < m.createdAt) &&
+              let wm := m.manifest.watermarkOf w.writer
+              decide (wm.seq < w.segment.header.seq) &&
+                ((decide (wm.seq + 1 < w.segment.header.seq) &&
+                  !(s.wals.any fun p => p.domain == w.domain && p.writer == w.writer &&
+                    p.segment.header.seq == wm.seq + 1)) ||
+                 (w.segment.header.seq == wm.seq + 1 &&
+                  w.segment.header.prevWalHash != wm.walHash))
   | .deleteQuarantinedWal epoch domain writer seq =>
     (epoch == s.lease) &&
       match s.mark with
@@ -723,8 +733,9 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
       | some mk =>
         s.wals.any fun w =>
           w.domain == domain && w.writer == writer && w.segment.header.seq == seq &&
-            w.quarantined &&
-            decide (w.createdAt + tm.grace ≤ mk.taken)
+            match w.quarantinedAt with
+            | none => false
+            | some qAt => decide (qAt + tm.grace ≤ mk.taken)
   | .deletePack epoch pid =>
     (epoch == s.lease) &&
       match s.mark with
@@ -763,6 +774,14 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
             (acc.any fun m' =>
               decide (m'.createdAt + tm.listLag < mk.taken) &&
                 decide (m'.createdAt + tm.grace ≤ mk.taken))))
+  | .deleteMeta epoch key =>
+    (epoch == s.lease) &&
+      match s.mark with
+      | none => false
+      | some mk =>
+        !mk.liveMeta.contains key &&
+          s.metaObjects.all fun mo =>
+            if mo.1 == key then decide (mo.2 + tm.grace ≤ mk.taken) else true
   | .addRecall _ entry root? =>
     entry.wellFormed && (entry.recalledAt == s.storeNow) &&
       match entry.target with
@@ -1117,7 +1136,7 @@ private def runMultimap (j : Json) : Except String Json := do
         (if supersedingSrcTombstone then [supTombVar] else []) ++
         (if untrustedSrcTombstone then [untrustedTombVar] else [])
     let srcWal : Collect.Catalog.StoredWal String String :=
-      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50, false⟩
+      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50, none⟩
     let st0 : Collect.Catalog.CatalogState String String := {
       Collect.Catalog.CatalogState.empty with
       packs := [srcPack]
@@ -1469,7 +1488,7 @@ private def runMultimap (j : Json) : Except String Json := do
             compactorEpoch := compEpoch, createdAt := st.storeNow
           }
           let sm : Collect.Catalog.StoredManifest String String :=
-            ⟨man, newPacks.map (·.id), objs, vars, st.storeNow⟩
+            ⟨man, newPacks.map (·.id), objs, vars, st.storeNow, []⟩
           if evKind == "zombieCompact" then pure (.zombieCompact newPacks sm)
           else pure (.compact newPacks sm)
         | "mark" =>
