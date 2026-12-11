@@ -470,6 +470,16 @@ impl Database {
             bail!("cache inventory successor generation or epoch is invalid");
         }
         let statements = vec![
+            // Lock `cache_gc_state` first so inventory scan begin serializes
+            // against concurrent GC plan apply and deletion job claims under
+            // PostgreSQL READ COMMITTED.
+            CheckedStatement::row_lock(
+                "cache_gc_state",
+                "epoch",
+                "cache_id = ?1 AND epoch = ?2",
+                vals![cache_id, expected_epoch],
+                1,
+            ),
             Statement::new(
                 "DELETE FROM cache_inventory_generations
                  WHERE cache_id = ?1 AND generation = ?2

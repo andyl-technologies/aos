@@ -1657,13 +1657,50 @@ impl Database {
     /// destination binding has a validated write revision, this inserts an active
     /// `cache_write_tickets` row pinned to that placement, fences against active
     /// `object_deletion_jobs` for the same key, and reserves `org_usage` quota.
-    /// When a minimal test fixture lacks binding write revisions, this still
-    /// enforces the active-deletion fence and returns `Ok(None)`.
+    /// Returns active `(referrer_store_hash, referenced_store_hash)` dependency
+    /// edges for `cache_id` so replication can copy `.narinfo` metadata in
+    /// references-first topological order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn cache_object_reference_edges(
+        &self,
+        cache_id: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = self
+            .backend
+            .query(
+                "SELECT referrer.store_hash, ref_edge.referenced_store_hash
+                 FROM cache_object_references ref_edge
+                 JOIN cache_objects referrer
+                   ON referrer.id = ref_edge.cache_object_id
+                  AND referrer.cache_id = ref_edge.cache_id
+                 WHERE ref_edge.cache_id = ?1
+                   AND referrer.lifecycle_state = 'active'",
+                &vals![cache_id],
+            )
+            .await?;
+        let mut edges = Vec::with_capacity(rows.len());
+        for row in rows {
+            edges.push((row.get::<String>(0)?, row.get::<String>(1)?));
+        }
+        Ok(edges)
+    }
+
+    /// Creates one active replication write ticket on a destination placement
+    /// while fencing against active deletion jobs and reserving org quota.
+    ///
+    /// Fails closed when the destination placement lacks a valid write revision,
+    /// valid credential, or GC state. When the destination placement already has
+    /// a `present` copy of `object_key`, only the positive byte delta above the
+    /// existing present size is reserved so overwrites are never double-charged.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid identity, an active deletion job overlapping
-    /// the key, quota exhaustion, stale placement topology, or database failure.
+    /// the key, missing destination write revision or GC state, quota
+    /// exhaustion, stale placement topology, or database failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_cache_replication_write_ticket(
         &self,
@@ -1678,7 +1715,7 @@ impl Database {
         quota_delta_objects: i64,
         expires_at: i64,
         now: i64,
-    ) -> Result<Option<CacheWriteTicketRecord>> {
+    ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache replication write ticket id")?;
         if cache_id <= 0
             || placement_id <= 0
@@ -1708,7 +1745,7 @@ impl Database {
         if deletion_active {
             bail!("cache replication destination key has an active deletion job");
         }
-        let write_pin = self
+        let Some(write_pin) = self
             .backend
             .query_opt(
                 "SELECT revision.revision, revision.write_credential_generation
@@ -1729,35 +1766,80 @@ impl Database {
                    AND credential.validation_state = 'valid'",
                 &vals![placement_id, cache_id, expected_placement_resource_version],
             )
-            .await?;
-        let Some(write_pin) = write_pin else {
-            return Ok(None);
+            .await?
+        else {
+            bail!(
+                "cache replication destination placement lacks a validated write revision or GC state"
+            );
         };
         let binding_write_revision: i64 = write_pin.get(0)?;
         let write_credential_generation: i64 = write_pin.get(1)?;
 
-        let mut statements = vec![CheckedStatement::exact(
+        // Subtract any already-present size on this destination placement so
+        // overwriting an existing key never double-charges `org_usage`.
+        let existing_present = self
+            .backend
+            .query_opt(
+                "SELECT COALESCE(op.observed_size, so.size, 0),
+                        COALESCE(op.observed_hash, so.content_hash),
+                        op.etag
+                 FROM object_placements op
+                 JOIN surface_objects so
+                   ON so.id = op.surface_object_id
+                  AND so.cache_id = op.cache_id
+                 WHERE op.cache_id = ?1
+                   AND op.placement_id = ?2
+                   AND so.object_key = ?3
+                   AND op.state = 'present'
+                 LIMIT 1",
+                &vals![cache_id, placement_id, object_key],
+            )
+            .await?;
+        let (existing_present_size, prior_object_size, prior_object_hash, prior_object_etag) =
+            if let Some(row) = existing_present {
+                let size = row.get::<i64>(0)?.max(0);
+                let hash: Option<String> = row.get(1)?;
+                let etag: Option<String> = row.get(2)?;
+                if size > 0
+                    && let Some(hash) = hash
+                {
+                    (size, Some(size), Some(hash), etag)
+                } else {
+                    (size, None, None, None)
+                }
+            } else {
+                (0, None, None, None)
+            };
+        let net_quota_delta_bytes = if quota_org_id.is_some() {
+            quota_delta_bytes.saturating_sub(existing_present_size)
+        } else {
+            0
+        };
+
+        // Reserve `org_usage` first (`org_usage` < `state` < guarded tickets).
+        let mut statements = quota_reservation_statements(
+            quota_org_id,
+            net_quota_delta_bytes,
+            quota_delta_objects,
+            now,
+        );
+        statements.push(CheckedStatement::exact(
             "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
             vals![cache_id],
             1,
-        )];
-        statements.extend(quota_reservation_statements(
-            quota_org_id,
-            quota_delta_bytes,
-            quota_delta_objects,
-            now,
         ));
         statements.push(
             Statement::new(
                 "INSERT INTO cache_write_tickets
                  (ticket_id, cache_id, object_key, declared_size, upload_kind, placement_id,
+                  prior_object_size, prior_object_hash, prior_object_etag,
                   placement_resource_version, placement_write_spec_version,
                   binding_id, binding_resource_version,
                   binding_write_revision, write_credential_purpose,
                   write_credential_generation, starting_inventory_generation,
                   quota_org_id, quota_delta_bytes, quota_delta_objects, quota_state,
                   state, active_cache_slot, expires_at, created_at)
-                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id,
+                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id, ?15, ?16, ?17,
                         placement.resource_version, placement.write_spec_version,
                         binding.id, binding.resource_version, revision.revision,
                         revision.write_credential_purpose,
@@ -1799,14 +1881,17 @@ impl Database {
                     object_key,
                     "single",
                     quota_org_id,
-                    quota_delta_bytes,
+                    net_quota_delta_bytes,
                     quota_delta_objects,
                     expires_at,
                     now,
                     declared_size,
                     expected_placement_resource_version,
                     binding_write_revision,
-                    write_credential_generation
+                    write_credential_generation,
+                    prior_object_size,
+                    prior_object_hash,
+                    prior_object_etag
                 ],
             )
             .expecting(1),
@@ -1815,15 +1900,15 @@ impl Database {
         self.cache_write_ticket(ticket_id)
             .await?
             .context("created cache replication write ticket disappeared")
-            .map(Some)
     }
 
     /// Commits a replication write ticket, reconciles observed byte delta in
-    /// `org_usage`, and advances `cache_gc_state.epoch`.
+    /// `org_usage` against `org_quotas`, and advances `cache_gc_state.epoch`.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid size, stale ticket state, or database failure.
+    /// Returns an error for invalid size, quota exhaustion when observed size
+    /// exceeds the reserved size, stale ticket state, or database failure.
     pub async fn complete_cache_replication_write_ticket(
         &self,
         ticket_id: &str,
@@ -1834,56 +1919,75 @@ impl Database {
         if observed_size < 0 {
             bail!("replicated cache object size is negative");
         }
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE org_usage
-                     SET used_bytes = CASE
-                           WHEN used_bytes + ?3 - (SELECT declared_size FROM cache_write_tickets
-                             WHERE ticket_id = ?1 AND resource_version = ?2) < 0
-                           THEN 0
-                           ELSE used_bytes + ?3 - (SELECT declared_size FROM cache_write_tickets
-                             WHERE ticket_id = ?1 AND resource_version = ?2)
-                         END,
-                         updated_at = ?4
-                     WHERE org_id = (SELECT quota_org_id FROM cache_write_tickets
-                       WHERE ticket_id = ?1 AND resource_version = ?2
-                         AND state = 'active' AND active_cache_slot = 1
-                         AND quota_state = 'reserved')",
-                    vals![ticket_id, expected_version, observed_size, now],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE cache_write_tickets
-                     SET state = 'completed',
-                         quota_state = CASE WHEN quota_state = 'reserved'
-                           THEN 'committed' ELSE quota_state END,
-                         quota_delta_bytes = CASE WHEN quota_org_id IS NOT NULL
-                           THEN ?3 ELSE 0 END,
-                         observed_final_size = ?3,
-                         uploaded_size = CASE WHEN ?3 <= declared_size
-                           THEN ?3 ELSE declared_size END,
-                         active_cache_slot = NULL,
-                         finished_at = ?4,
-                         resource_version = resource_version + 1
-                     WHERE ticket_id = ?1 AND resource_version = ?2
-                       AND state = 'active' AND active_cache_slot = 1",
-                    vals![ticket_id, expected_version, observed_size, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE cache_gc_state
-                     SET epoch = epoch + 1,
-                         epoch_owner_token = ?1,
-                         resource_version = resource_version + 1
-                     WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
-                       WHERE ticket_id = ?1 AND state = 'completed'
-                         AND finished_at = ?2)",
-                    vals![ticket_id, now],
-                )
-                .expecting(1),
-            ])
-            .await
+        let ticket_quota = self
+            .backend
+            .query_opt(
+                "SELECT quota_org_id, quota_state, quota_delta_bytes,
+                        COALESCE(prior_object_size, 0)
+                 FROM cache_write_tickets
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND state = 'active' AND active_cache_slot = 1",
+                &vals![ticket_id, expected_version],
+            )
+            .await?
+            .context("cache replication write ticket is missing or stale")?;
+        let quota_org_id: Option<i64> = ticket_quota.get(0)?;
+        let quota_state: String = ticket_quota.get(1)?;
+        let reserved_bytes: i64 = ticket_quota.get(2)?;
+        let prior_size: i64 = ticket_quota.get(3)?;
+        let final_delta_bytes = if quota_org_id.is_some() {
+            observed_size.saturating_sub(prior_size)
+        } else {
+            0
+        };
+        let adjustment_bytes = final_delta_bytes
+            .checked_sub(reserved_bytes)
+            .context("replicated cache quota delta overflowed")?;
+
+        let mut statements = if quota_state == "reserved" {
+            quota_reservation_statements(quota_org_id, adjustment_bytes, 0, now)
+        } else {
+            Vec::new()
+        };
+        statements.push(
+            Statement::new(
+                "UPDATE cache_write_tickets
+                 SET state = 'completed',
+                     quota_state = CASE WHEN quota_state = 'reserved'
+                       THEN 'committed' ELSE quota_state END,
+                     quota_delta_bytes = ?5,
+                     observed_final_size = ?3,
+                     uploaded_size = CASE WHEN ?3 <= declared_size
+                       THEN ?3 ELSE declared_size END,
+                     active_cache_slot = NULL,
+                     finished_at = ?4,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND state = 'active' AND active_cache_slot = 1",
+                vals![
+                    ticket_id,
+                    expected_version,
+                    observed_size,
+                    now,
+                    final_delta_bytes
+                ],
+            )
+            .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = 'completed'
+                     AND finished_at = ?2)",
+                vals![ticket_id, now],
+            )
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await
     }
 }
 

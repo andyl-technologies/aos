@@ -273,6 +273,9 @@ pub struct KeysToml {
     /// Schema version; must equal [`KEYS_TOML_SCHEMA`].
     #[serde(default = "default_schema")]
     pub schema: u32,
+    /// Optional monotonic key-roster version enforced as an anti-rollback floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
     /// Currently active signing keys (`[[keys]]` in the file).
     #[serde(default, rename = "keys")]
     pub active: Vec<RosterKey>,
@@ -285,6 +288,7 @@ impl Default for KeysToml {
     fn default() -> Self {
         Self {
             schema: KEYS_TOML_SCHEMA,
+            version: None,
             active: Vec::new(),
             revoked: Vec::new(),
         }

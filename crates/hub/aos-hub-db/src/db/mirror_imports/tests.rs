@@ -1174,4 +1174,33 @@ async fn abort_uncommitted_mirror_import_clears_stale_row_and_refuses_committed(
             .await
             .unwrap()
     );
+
+    // PUB-X2: a `published` mirror import (destination already written) MUST
+    // NOT be deleted by `abort_uncommitted_mirror_import`.
+    let db2 = Database::open_in_memory().await.unwrap();
+    let published_item = original(&db2).await;
+    db2.admit_mirror_import(&published_item, 20).await.unwrap();
+    let published_progress = progress(&published_item);
+    db2.record_mirror_import_progress(&published_item, &published_progress, false, 21)
+        .await
+        .unwrap();
+    let retained = db2
+        .mirror_import(&published_item.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.state, "published");
+    let published_digest = digest(&published_item).unwrap();
+    assert!(
+        db2.abort_uncommitted_mirror_import(&published_item.job_id, &published_digest)
+            .await
+            .is_err(),
+        "abort_uncommitted_mirror_import must refuse published rows with live destination objects"
+    );
+    assert!(
+        db2.mirror_import(&published_item.job_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

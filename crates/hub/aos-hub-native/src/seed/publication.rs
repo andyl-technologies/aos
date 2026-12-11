@@ -264,16 +264,11 @@ pub(super) async fn record(
     .await?;
     db.promote_registry_publication_mutable_objects(publication_id)
         .await?;
-    ensure!(
-        db.advance_registry_publication(publication_id, "writing_pointers", "ready", now)
-            .await?,
-        "seed publication could not become ready"
-    );
     let state = db
         .registry_publication_state(registry_id)
         .await?
         .context("seed publication state is missing")?;
-    db.set_current_registry_publication(registry_id, publication_id, Some(state.resource_version))
+    db.commit_ready_registry_publication(registry_id, publication_id, state.resource_version, now)
         .await?;
     Ok(())
 }

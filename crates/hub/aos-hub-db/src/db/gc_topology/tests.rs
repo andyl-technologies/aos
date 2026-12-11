@@ -2925,3 +2925,788 @@ async fn gc_plan_orders_narinfo_deletions_referrer_first_and_cascades_blocked_pr
         Some("dependency_abandoned")
     );
 }
+
+#[tokio::test]
+async fn cache_gc_plan_protects_dependencies_referenced_by_live_store_paths() {
+    let db = gc_fixture().await;
+    install_inventory_placement(&db).await;
+    db.backend
+        .execute(
+            "INSERT INTO orgs (id, stable_id, slug, name, created_at)
+             VALUES (1, 'org:00000000000000000000000000000002', 'gc-ref-live', 'GC Ref Live', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO authorization_scopes
+             (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+             VALUES ('org:00000000000000000000000000000002', 'organization', 1, 'instance',
+                     'org:00000000000000000000000000000002', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE bindings
+             SET kind = 's3', is_instance_default = 0, instance_default_key = NULL,
+                 org_id = 1, owner_scope_key = 'org:00000000000000000000000000000002',
+                 local_root_path = NULL, object_bucket = 'gc-live-bucket',
+                 object_prefix = '', endpoint_scheme = 'https',
+                 endpoint_host_kind = 'dns',
+                 endpoint_host_bytes = X'73332e6578616d706c65',
+                 endpoint_port = 443, signing_region = 'us-east-1',
+                 access_mode = 'private'
+             WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES
+               (1, 'delete', 1, 'secret://s3/del', 'valid', 1, 'del-fp', 'test', 1),
+               (1, 'write', 1, 'secret://s3/write', 'valid', 1, 'write-fp', 'test', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_heads (binding_id, purpose, current_generation, updated_at)
+             VALUES (1, 'delete', 1, 1), (1, 'write', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_write_revisions
+             (binding_id, revision, write_credential_version_ref,
+              writes_supported, conditional_writes_supported,
+              revision_fingerprint, capability_fingerprint, created_at,
+              write_credential_purpose, write_credential_generation)
+             VALUES (1, 1, 'secret://s3/write', 1, 1, 'rev-1', 'cap-1', 1, 'write', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_placement_write_capabilities
+             (placement_id, placement_write_spec_version, binding_id,
+              binding_write_revision, created_at)
+             VALUES (1, 1, 1, 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_write_authorities
+             (incarnation_id, cache_id, desired_placement_id, desired_write_spec_version,
+              desired_binding_write_revision, desired_generation, observed_placement_id,
+              observed_write_spec_version, observed_binding_write_revision,
+              observed_generation, reconciliation_state, created_at, updated_at)
+             VALUES ('auth-live-ref', 1, 1, 1, 1, 1, 1, 1, 1, 1, 'ready', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE cache_gc_state SET destructive_enabled = 1 WHERE cache_id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE cache_gc_policies SET unreferenced_grace_secs = 50 WHERE cache_id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    db.begin_cache_inventory_topology(1, 2, 0, "inv-live", 10, 200)
+        .await
+        .unwrap();
+    let hash_live = "0000000000000000000000000000001a";
+    let hash_dep = "0000000000000000000000000000001b";
+    for (store_hash, refs) in [(hash_dep, vec![]), (hash_live, vec![hash_dep.to_string()])] {
+        let narinfo_key = format!("{store_hash}.narinfo");
+        let nar_key = format!("nar/{store_hash}.nar.zst");
+        for key in [&narinfo_key, &nar_key] {
+            db.stage_cache_surface_object_identity(1, 2, 1, "inv-live", key, &"a".repeat(64), 16)
+                .await
+                .unwrap();
+            db.stage_cache_object_presence(
+                "inv-live",
+                &CacheObjectPresenceObservation {
+                    cache_id: 1,
+                    object_key: key.clone(),
+                    placement_id: 1,
+                    inventory_generation: 2,
+                    state: "present".into(),
+                    observed_hash: Some("a".repeat(64)),
+                    observed_size: Some(16),
+                    etag: Some(format!("\"etag-{key}\"")),
+                    provider_version: None,
+                    observed_at: 11,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        db.stage_cache_inventory_narinfo_candidate(
+            "inv-live",
+            &CacheInventoryNarinfoCandidate {
+                cache_id: 1,
+                generation: 2,
+                placement_id: 1,
+                store_hash: store_hash.into(),
+                store_name: format!("{store_hash}-pkg"),
+                identity_digest: digest_text(store_hash),
+                narinfo_object_key: narinfo_key,
+                nar_object_key: nar_key,
+                nar_hash: format!("sha256:{}", "b".repeat(64)),
+                nar_size: 32,
+                file_hash: format!("sha256:{}", "a".repeat(64)),
+                file_size: 16,
+                compression: "zstd".into(),
+                deriver: None,
+                signature: None,
+                content_address: None,
+                references: refs,
+                published_at: 11,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    db.stage_cache_inventory_manifest(1, 2, 1, "inv-live", "manifest-live-ref", 4, 12)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(1, 2, "inv-live", "inv-live-ref", 0, "pub-live-ref", 13)
+        .await
+        .unwrap();
+
+    // Set dep passed grace (unreferenced_since=10, grace=50, now=100), while
+    // referrer A is still within grace (unreferenced_since=80).
+    db.backend
+        .execute(
+            "UPDATE cache_objects SET unreferenced_since = 10 WHERE cache_id = 1 AND store_hash = ?1",
+            &vals![hash_dep],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE cache_objects SET unreferenced_since = 80 WHERE cache_id = 1 AND store_hash = ?1",
+            &vals![hash_live],
+        )
+        .await
+        .unwrap();
+
+    // CACHE-11: build_cache_gc_plan_topology MUST exclude dep B while referrer A is live.
+    let plan = db
+        .build_cache_gc_plan_topology(
+            1,
+            "actor-scope",
+            "user:1",
+            "plan-live-ref",
+            "req-live-ref",
+            100,
+            500,
+        )
+        .await
+        .unwrap();
+    assert!(
+        plan.objects.is_empty(),
+        "dependency B referenced by live object A (within grace) must NOT be selected for GC"
+    );
+
+    // CACHE-11: a hand-crafted plan attempting to delete dep B alone must be REFUSED by create_cache_gc_plan_topology.
+    let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+    let dep_obj = db
+        .normalized_cache_object(1, hash_dep)
+        .await
+        .unwrap()
+        .unwrap();
+    let hand_crafted = CreateCacheGcPlan {
+        cache_id: 1,
+        plan_id: "plan-illegal-dep".into(),
+        generation_id: plan.generation_id.clone(),
+        expected_epoch: state.epoch,
+        input_versions_digest: "illegal-dep-versions".into(),
+        manifest_digest: "illegal-dep-manifest".into(),
+        actor_scope_digest: "actor-scope".into(),
+        confirmation_hash: "confirm-illegal-dep".into(),
+        created_by: "user:1".into(),
+        request_idempotency_key: "req-illegal-dep".into(),
+        request_digest: "req-illegal-dep-digest".into(),
+        created_at: 100,
+        expires_at: 500,
+        objects: vec![CacheGcPlanObjectInput {
+            cache_object_id: dep_obj.id,
+            store_hash: dep_obj.store_hash.clone(),
+            expected_object_version: dep_obj.resource_version,
+            expected_unreferenced_since: 10,
+            eligibility_reason: "ttl".into(),
+            logical_bytes: dep_obj.file_size,
+        }],
+        actions: vec![
+            CacheGcPlanActionInput {
+                action_id: "act-dep-ni".into(),
+                phase: "narinfo".into(),
+                surface_object_id: dep_obj.narinfo_surface_object_id,
+                placement_id: 1,
+                expected_etag: Some(format!("\"etag-{hash_dep}.narinfo\"")),
+                expected_provider_version: None,
+                expected_hash: Some("a".repeat(64)),
+                expected_size: Some(16),
+                expected_inventory_generation: 2,
+                binding_id: 1,
+                binding_resource_version: 1,
+                delete_credential_generation: 1,
+                estimated_reclaimable_bytes: 16,
+            },
+            CacheGcPlanActionInput {
+                action_id: "act-dep-nar".into(),
+                phase: "nar".into(),
+                surface_object_id: dep_obj.nar_surface_object_id,
+                placement_id: 1,
+                expected_etag: Some(format!("\"etag-nar/{hash_dep}.nar.zst\"")),
+                expected_provider_version: None,
+                expected_hash: Some("a".repeat(64)),
+                expected_size: Some(16),
+                expected_inventory_generation: 2,
+                binding_id: 1,
+                binding_resource_version: 1,
+                delete_credential_generation: 1,
+                estimated_reclaimable_bytes: 16,
+            },
+        ],
+        object_actions: vec![
+            CacheGcPlanObjectActionInput {
+                cache_object_id: dep_obj.id,
+                action_id: "act-dep-ni".into(),
+            },
+            CacheGcPlanObjectActionInput {
+                cache_object_id: dep_obj.id,
+                action_id: "act-dep-nar".into(),
+            },
+        ],
+        dependencies: vec![CacheGcActionDependencyInput {
+            action_id: "act-dep-nar".into(),
+            prerequisite_action_id: "act-dep-ni".into(),
+        }],
+    };
+    assert!(
+        db.create_cache_gc_plan_topology(&hand_crafted)
+            .await
+            .is_err(),
+        "hand-crafted plan deleting a dependency of a live store path must be refused"
+    );
+}
+
+#[tokio::test]
+async fn list_runnable_hides_in_flight_running_jobs_and_exhausted_reclaim_cascades_blocked() {
+    let db = deletion_fixture().await;
+
+    // NEW-CACHE-1: claiming a job moves it to `running` with a `requested` receipt.
+    // Another replica calling `list_runnable_object_deletion_jobs` MUST NOT see it!
+    let claimed = db
+        .claim_cache_gc_deletion_job(1, "delete-job", 1, "req-in-flight", 20)
+        .await
+        .unwrap();
+    assert_eq!(claimed.state, "running");
+    assert!(
+        db.list_runnable_object_deletion_jobs(25, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "in-flight running job with unresponded receipt must not be returned to peer replicas"
+    );
+
+    // Once a backend response is durably recorded (`responded`), crash recovery
+    // CAN pick it up to finalize without issuing a second backend DELETE.
+    db.record_object_deletion_attempt_response(&RecordObjectDeletionAttemptResponse {
+        request_id: "req-in-flight".into(),
+        cache_id: 1,
+        job_id: "delete-job".into(),
+        outcome: "deleted".into(),
+        response_etag: Some("\"etag-1\"".into()),
+        response_hash: Some("a".repeat(64)),
+        response_size: Some(12),
+        error_class: None,
+        response_detail: None,
+        responded_at: 26,
+    })
+    .await
+    .unwrap();
+    let recoverable = db.list_runnable_object_deletion_jobs(27, 10).await.unwrap();
+    assert_eq!(recoverable.len(), 1);
+    assert_eq!(recoverable[0].job_id, "delete-job");
+}
+
+#[tokio::test]
+async fn apply_cache_gc_plan_refuses_while_inventory_scan_is_building_and_exhausted_reclaim_cascades()
+ {
+    let db = gc_fixture().await;
+    install_inventory_placement(&db).await;
+    db.backend
+        .execute(
+            "INSERT INTO orgs (id, stable_id, slug, name, created_at)
+             VALUES (1, 'org:00000000000000000000000000000003', 'gc-excl', 'GC Excl', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO authorization_scopes
+             (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+             VALUES ('org:00000000000000000000000000000003', 'organization', 1, 'instance',
+                     'org:00000000000000000000000000000003', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE bindings
+             SET kind = 's3', is_instance_default = 0, instance_default_key = NULL,
+                 org_id = 1, owner_scope_key = 'org:00000000000000000000000000000003',
+                 local_root_path = NULL, object_bucket = 'gc-excl-bucket',
+                 object_prefix = '', endpoint_scheme = 'https',
+                 endpoint_host_kind = 'dns',
+                 endpoint_host_bytes = X'73332e6578616d706c65',
+                 endpoint_port = 443, signing_region = 'us-east-1',
+                 access_mode = 'private'
+             WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES
+               (1, 'delete', 1, 'secret://s3/del', 'valid', 1, 'del-fp', 'test', 1),
+               (1, 'write', 1, 'secret://s3/write', 'valid', 1, 'write-fp', 'test', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_heads (binding_id, purpose, current_generation, updated_at)
+             VALUES (1, 'delete', 1, 1), (1, 'write', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_write_revisions
+             (binding_id, revision, write_credential_version_ref,
+              writes_supported, conditional_writes_supported,
+              revision_fingerprint, capability_fingerprint, created_at,
+              write_credential_purpose, write_credential_generation)
+             VALUES (1, 1, 'secret://s3/write', 1, 1, 'rev-1', 'cap-1', 1, 'write', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_placement_write_capabilities
+             (placement_id, placement_write_spec_version, binding_id,
+              binding_write_revision, created_at)
+             VALUES (1, 1, 1, 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_write_authorities
+             (incarnation_id, cache_id, desired_placement_id, desired_write_spec_version,
+              desired_binding_write_revision, desired_generation, observed_placement_id,
+              observed_write_spec_version, observed_binding_write_revision,
+              observed_generation, reconciliation_state, created_at, updated_at)
+             VALUES ('auth-excl', 1, 1, 1, 1, 1, 1, 1, 1, 1, 'ready', 1, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE cache_gc_state SET destructive_enabled = 1 WHERE cache_id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE cache_gc_policies SET unreferenced_grace_secs = 0, retry_max_attempts = 1 WHERE cache_id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    db.begin_cache_inventory_topology(1, 2, 0, "inv-excl", 10, 200)
+        .await
+        .unwrap();
+    let hash_a = "0000000000000000000000000000002a";
+    let narinfo_key = format!("{hash_a}.narinfo");
+    let nar_key = format!("nar/{hash_a}.nar.zst");
+    for key in [&narinfo_key, &nar_key] {
+        db.stage_cache_surface_object_identity(1, 2, 1, "inv-excl", key, &"a".repeat(64), 16)
+            .await
+            .unwrap();
+        db.stage_cache_object_presence(
+            "inv-excl",
+            &CacheObjectPresenceObservation {
+                cache_id: 1,
+                object_key: key.clone(),
+                placement_id: 1,
+                inventory_generation: 2,
+                state: "present".into(),
+                observed_hash: Some("a".repeat(64)),
+                observed_size: Some(16),
+                etag: Some(format!("\"etag-{key}\"")),
+                provider_version: None,
+                observed_at: 11,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    db.stage_cache_inventory_narinfo_candidate(
+        "inv-excl",
+        &CacheInventoryNarinfoCandidate {
+            cache_id: 1,
+            generation: 2,
+            placement_id: 1,
+            store_hash: hash_a.into(),
+            store_name: format!("{hash_a}-pkg"),
+            identity_digest: digest_text(hash_a),
+            narinfo_object_key: narinfo_key,
+            nar_object_key: nar_key,
+            nar_hash: format!("sha256:{}", "b".repeat(64)),
+            nar_size: 32,
+            file_hash: format!("sha256:{}", "a".repeat(64)),
+            file_size: 16,
+            compression: "zstd".into(),
+            deriver: None,
+            signature: None,
+            content_address: None,
+            references: vec![],
+            published_at: 11,
+        },
+    )
+    .await
+    .unwrap();
+    db.stage_cache_inventory_manifest(1, 2, 1, "inv-excl", "manifest-excl", 2, 12)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(1, 2, "inv-excl", "inv-excl-digest", 0, "pub-excl", 13)
+        .await
+        .unwrap();
+
+    let state = db.cache_gc_topology_state(1).await.unwrap().unwrap();
+    let plan = db
+        .build_cache_gc_plan_topology(1, "actor-scope", "user:1", "plan-excl", "req-excl", 30, 500)
+        .await
+        .unwrap();
+
+    // CACHE-2: while an active `building` inventory scan holds a live lease,
+    // `apply_cache_gc_plan_topology` MUST fail closed.
+    db.begin_cache_inventory_topology(1, 3, state.epoch, "live-scan", 35, 300)
+        .await
+        .unwrap();
+    assert!(
+        db.apply_cache_gc_plan_topology(&ApplyCacheGcPlan {
+            plan_id: plan.plan_id.clone(),
+            claim_id: "apply-during-scan".into(),
+            operation_id: "op-during-scan".into(),
+            actor_scope_digest: "actor-scope".into(),
+            confirmation_hash: plan.confirmation_hash.clone(),
+            now: 40,
+        })
+        .await
+        .is_err(),
+        "apply_cache_gc_plan_topology must refuse while a building inventory lease is active"
+    );
+
+    // Once the building scan fails/clears, apply succeeds.
+    db.fail_cache_inventory_topology(1, 3, "live-scan")
+        .await
+        .unwrap();
+    db.apply_cache_gc_plan_topology(&ApplyCacheGcPlan {
+        plan_id: plan.plan_id.clone(),
+        claim_id: "apply-after-scan".into(),
+        operation_id: "op-after-scan".into(),
+        actor_scope_digest: "actor-scope".into(),
+        confirmation_hash: plan.confirmation_hash.clone(),
+        now: 41,
+    })
+    .await
+    .unwrap();
+
+    // NEW-CACHE-3: claim the prerequisite narinfo job (max_attempts = 1) and
+    // let its lease expire -> reclaim must mark it `blocked` AND cascade
+    // `blocked` with `dependency_blocked` to the dependent nar job.
+    let jobs = db
+        .list_cache_gc_deletion_jobs_topology(1, Some("op-after-scan"))
+        .await
+        .unwrap();
+    let narinfo_job = jobs.iter().find(|j| j.phase == "narinfo").unwrap();
+    let nar_job = jobs.iter().find(|j| j.phase == "nar").unwrap();
+    db.claim_cache_gc_deletion_job(
+        1,
+        &narinfo_job.job_id,
+        narinfo_job.resource_version,
+        "req-exhaust",
+        50,
+    )
+    .await
+    .unwrap();
+    let reclaimed = db
+        .reclaim_stale_cache_gc_deletion_jobs(50 + CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS, 10)
+        .await
+        .unwrap();
+    assert_eq!(reclaimed, 1);
+
+    let narinfo_after = db
+        .object_deletion_job(1, &narinfo_job.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let nar_after = db
+        .object_deletion_job(1, &nar_job.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(narinfo_after.state, "blocked");
+    assert_eq!(nar_after.state, "blocked");
+    assert_eq!(nar_after.error_class.as_deref(), Some("dependency_blocked"));
+}
+
+#[tokio::test]
+async fn replication_write_ticket_fails_closed_enforces_observed_quota_and_skips_overwrite_double_charge()
+ {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("repl-quota", "Repl Quota").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "repl-cache",
+            "Repl Cache",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "repl-binding",
+            &org.stable_id,
+            "binary_cache",
+            "r2",
+            None,
+            Some("repl-bucket"),
+            Some("cache"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+            surface: crate::db::SurfaceTarget::BinaryCache(cache_id),
+            name: "replica".into(),
+            binding_id,
+            prefix: "replica".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+
+    // NEW-CACHE-2: missing write revision must FAIL CLOSED (Err, not Ok(None)).
+    assert!(
+        db.begin_cache_replication_write_ticket(
+            "repl-no-rev",
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            "nar/a.nar.zst",
+            100,
+            Some(org_id),
+            100,
+            0,
+            200,
+            10,
+        )
+        .await
+        .is_err()
+    );
+
+    // Install valid write revision + credential.
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES (?1, 'write', 1, 'secret://write', 'valid', 1, 'w-fp', 'test', 1)",
+            &vals![binding_id],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO binding_credential_heads
+             (binding_id, purpose, current_generation, updated_at)
+             VALUES (?1, 'write', 1, 1)",
+            &vals![binding_id],
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .create_binding_write_revision(&crate::db::NewBindingWriteRevision {
+            binding_id,
+            write_credential_generation: 1,
+            writes_supported: true,
+            conditional_writes_supported: false,
+            revision_fingerprint: "rfp".into(),
+            capability_fingerprint: "cfp".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding_id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let ws = db.binding_write_state(binding_id).await.unwrap().unwrap();
+    db.set_current_binding_write_revision(binding_id, rev.revision, ws.resource_version)
+        .await
+        .unwrap();
+
+    // Enforce quota ceiling when observed_size > declared_size.
+    db.set_org_quota(
+        org_id,
+        &crate::db::OrgQuota {
+            max_bytes: Some(150),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl-over-quota",
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            "nar/big.nar.zst",
+            100,
+            Some(org_id),
+            100,
+            0,
+            200,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.complete_cache_replication_write_ticket(
+            &ticket.ticket_id,
+            ticket.resource_version,
+            200,
+            11,
+        )
+        .await
+        .is_err(),
+        "complete must refuse when observed_size exceeds org max_bytes"
+    );
+    // Completing within quota succeeds.
+    db.complete_cache_replication_write_ticket(&ticket.ticket_id, ticket.resource_version, 120, 12)
+        .await
+        .unwrap();
+    assert_eq!(db.org_usage(org_id).await.unwrap().used_bytes, 120);
+
+    // Seed present presence for `nar/big.nar.zst` (120 bytes) on destination;
+    // overwriting it with 120 bytes must NOT double-charge org_usage.
+    let obj = db
+        .create_surface_object(&crate::db::SetSurfaceObject {
+            surface: crate::db::SurfaceTarget::BinaryCache(cache_id),
+            object_key: "nar/big.nar.zst".into(),
+            content_hash: Some("a".repeat(64)),
+            size: Some(120),
+            object_kind: "immutable".into(),
+            mutable_publication_id: None,
+        })
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO object_placements
+               (surface_object_id, cache_id, registry_id, placement_id, state,
+                observed_hash, observed_size, etag, observed_inventory_generation,
+                observed_at, catalog_object_resource_version)
+             VALUES (?1, ?2, NULL, ?3, 'present', ?4, 120, '\"e1\"', 1, 12, 1)",
+            &vals![obj.id, cache_id, placement.id, "a".repeat(64)],
+        )
+        .await
+        .unwrap();
+    let overwrite_ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl-overwrite",
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            "nar/big.nar.zst",
+            120,
+            Some(org_id),
+            120,
+            0,
+            200,
+            13,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_replication_write_ticket(
+        &overwrite_ticket.ticket_id,
+        overwrite_ticket.resource_version,
+        120,
+        14,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.org_usage(org_id).await.unwrap().used_bytes,
+        120,
+        "overwriting an already-present destination object must not double-charge org_usage"
+    );
+}

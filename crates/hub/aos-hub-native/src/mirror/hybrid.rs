@@ -212,6 +212,31 @@ async fn admit_object_inner(
                     true,
                 )?));
             }
+        } else if matches!(retained.state.as_str(), "admitted" | "staged_verified")
+            && retained
+                .progress
+                .as_ref()
+                .is_none_or(|progress| progress.destination.is_none())
+            && (db
+                .validate_mirror_import_authority(&retained.original)
+                .await
+                .is_err()
+                || retained.original.protected_profile_digest != selected.profile_digest)
+        {
+            // A pre-publish import whose pinned registry/mirror/placement/
+            // binding/profile authority drifted can never advance. Abort its
+            // uncommitted SQL row so a fresh import under current authority
+            // can proceed without permanently wedging this path.
+            let expected_digest = aos_hub_db::mirror_work::digest(&retained.original)?;
+            db.abort_uncommitted_mirror_import(&retained.original.job_id, &expected_digest)
+                .await?;
+            tracing::warn!(
+                registry_id = registry.id,
+                job_id = %retained.original.job_id,
+                path,
+                state = %retained.state,
+                "aborted abandoned pre-publish mirror import after authority drift"
+            );
         }
     }
     ensure!(

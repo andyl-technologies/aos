@@ -1172,6 +1172,23 @@ impl Database {
                            AND dependency.prerequisite_action_id
                              = narinfo_action.action_id))
                    AND NOT EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                     JOIN cache_objects object ON object.id = candidate.cache_object_id
+                       AND object.cache_id = candidate.cache_id
+                     JOIN cache_object_references ref_edge
+                       ON ref_edge.cache_id = object.cache_id
+                      AND (ref_edge.referenced_cache_object_id = object.id
+                        OR ref_edge.referenced_store_hash = object.store_hash)
+                     JOIN cache_objects referrer
+                       ON referrer.id = ref_edge.cache_object_id
+                      AND referrer.cache_id = ref_edge.cache_id
+                     WHERE candidate.cache_id = ?1 AND candidate.plan_id = ?2
+                       AND referrer.lifecycle_state = 'active'
+                       AND referrer.id <> object.id
+                       AND NOT EXISTS (SELECT 1 FROM cache_gc_plan_objects planned_referrer
+                         WHERE planned_referrer.cache_id = referrer.cache_id
+                           AND planned_referrer.plan_id = ?2
+                           AND planned_referrer.cache_object_id = referrer.id))
+                   AND NOT EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
                    JOIN cache_objects object ON object.id = candidate.cache_object_id
                        AND object.cache_id = candidate.cache_id
                      JOIN object_placements presence ON presence.cache_id = object.cache_id
@@ -2702,10 +2719,65 @@ impl Database {
                 logical_bytes: row.get(4)?,
             });
         }
-        let selected = objects
+        let mut selected = objects
             .iter()
             .map(|object| object.cache_object_id)
             .collect::<BTreeSet<_>>();
+        // Exclude any candidate transitively referenced by an active cache
+        // object that is NOT included in this GC plan (e.g. a referrer still
+        // inside its grace period or retained by a root). Self-references are
+        // allowed and do not pin an otherwise-unreferenced path.
+        if !selected.is_empty() {
+            let ref_rows = self
+                .backend
+                .query(
+                    "SELECT ref_edge.cache_object_id, ref_edge.referenced_cache_object_id,
+                            ref_edge.referenced_store_hash
+                     FROM cache_object_references ref_edge
+                     JOIN cache_objects referrer
+                       ON referrer.id = ref_edge.cache_object_id
+                      AND referrer.cache_id = ref_edge.cache_id
+                     WHERE ref_edge.cache_id = ?1
+                       AND referrer.lifecycle_state = 'active'",
+                    &vals![cache_id],
+                )
+                .await?;
+            let mut edges = Vec::with_capacity(ref_rows.len());
+            for row in ref_rows {
+                edges.push((
+                    row.get::<i64>(0)?,
+                    row.get::<Option<i64>>(1)?,
+                    row.get::<String>(2)?,
+                ));
+            }
+            let hash_to_id: BTreeMap<&str, i64> = objects
+                .iter()
+                .map(|object| (object.store_hash.as_str(), object.cache_object_id))
+                .collect();
+            loop {
+                let mut pinned = Vec::new();
+                for (referrer_id, referenced_id, referenced_hash) in &edges {
+                    if selected.contains(referrer_id) {
+                        continue;
+                    }
+                    let target_id = (*referenced_id)
+                        .or_else(|| hash_to_id.get(referenced_hash.as_str()).copied());
+                    if let Some(target_id) = target_id
+                        && target_id != *referrer_id
+                        && selected.contains(&target_id)
+                    {
+                        pinned.push(target_id);
+                    }
+                }
+                if pinned.is_empty() {
+                    break;
+                }
+                for target_id in pinned {
+                    selected.remove(&target_id);
+                }
+            }
+            objects.retain(|object| selected.contains(&object.cache_object_id));
+        }
         let mut action_by_placement = BTreeMap::<(i64, i64), CacheGcPlanActionInput>::new();
         let mut object_action_keys = BTreeSet::new();
         let mut narinfo_by_object_placement = BTreeMap::new();
@@ -3113,6 +3185,10 @@ pub(super) fn cache_gc_plan_apply_prefix_statements(
                        ON staged_candidate.cache_object_id = retained.cache_object_id
                      WHERE staged_candidate.cache_id = plan.cache_id
                        AND staged_candidate.plan_id = plan.plan_id)
+                   AND NOT EXISTS (SELECT 1 FROM cache_inventory_generations inventory
+                     WHERE inventory.cache_id = plan.cache_id
+                       AND inventory.state = 'building'
+                       AND inventory.lease_expires_at > ?5)
                    AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                      WHERE ticket.cache_id = plan.cache_id AND (
                        ticket.active_cache_slot = 1 OR
@@ -3191,7 +3267,20 @@ pub(super) fn cache_gc_plan_apply_prefix_statements(
                          OR EXISTS (SELECT 1 FROM cache_object_mutation_fences fence
                            WHERE fence.cache_id = plan.cache_id
                              AND fence.store_hash = object.store_hash
-                             AND fence.state = 'active')))
+                             AND fence.state = 'active')
+                         OR EXISTS (SELECT 1 FROM cache_object_references ref_edge
+                           JOIN cache_objects referrer
+                             ON referrer.id = ref_edge.cache_object_id
+                            AND referrer.cache_id = ref_edge.cache_id
+                           WHERE ref_edge.cache_id = plan.cache_id
+                             AND (ref_edge.referenced_cache_object_id = object.id
+                               OR ref_edge.referenced_store_hash = object.store_hash)
+                             AND referrer.lifecycle_state = 'active'
+                             AND referrer.id <> object.id
+                             AND NOT EXISTS (SELECT 1 FROM cache_gc_plan_objects planned_referrer
+                               WHERE planned_referrer.cache_id = plan.cache_id
+                                 AND planned_referrer.plan_id = plan.plan_id
+                                 AND planned_referrer.cache_object_id = referrer.id))))
                    AND NOT EXISTS (
                      SELECT 1 FROM cache_gc_plan_actions action
                      LEFT JOIN object_placements presence

@@ -388,3 +388,78 @@ async fn candidate_admission_authenticates_exact_release_without_advancing_distr
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn indexer_enforces_monotonic_key_roster_version_floor() {
+    let key = SigningKey::from_bytes(&[17_u8; 32]);
+    let trusted = sshsig::trusted_key_line("fixture", &key.verifying_key());
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("roster-floor-indexer", &[trusted.clone()], true)
+        .await
+        .unwrap();
+    let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
+
+    let commit_with_keys = |surface: &mut CatalogSurface, keys_toml: &str, when: i64| -> Oid {
+        let reg_blob = surface.object(ObjectKind::Blob, b"[registry]\nname = \"RosterFloor\"\n");
+        let keys_blob = surface.object(ObjectKind::Blob, keys_toml.as_bytes());
+        let root = surface.tree(&[
+            ("100644", "keys.toml", keys_blob),
+            ("100644", "registry.toml", reg_blob),
+        ]);
+        let headers = format!(
+            "tree {root}\nauthor Fixture <fixture@example.org> {when} +0000\ncommitter Fixture <fixture@example.org> {when} +0000\n"
+        );
+        let payload = format!("{headers}\nRoster\n");
+        let armor = sshsig::sign_armored(payload.as_bytes(), &key);
+        let signature = armor.trim_end().replace('\n', "\n ");
+        let commit = format!("{headers}gpgsig-sha256 {signature}\n\nRoster\n");
+        surface.object(ObjectKind::Commit, commit.as_bytes())
+    };
+
+    // PUB-I2: first index with `version = 2` in `keys.toml` persists floor = 2.
+    let mut surface_v2 = CatalogSurface::default();
+    let keys_v2 =
+        format!("schema = 1\nversion = 2\n\n[[keys]]\nid = \"maint\"\nkey = \"{trusted}\"\n");
+    let c2 = commit_with_keys(&mut surface_v2, &keys_v2, 100);
+    surface_v2.refs(c2, c2, &[]);
+    index_registry(&db, &surface_v2, &registry, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.key_roster_version_floor(registry_id).await.unwrap(),
+        Some(2),
+        "production indexer path must persist keys.toml version floor"
+    );
+
+    // Lower roster version (`version = 1`) MUST be rejected by the indexer!
+    let mut surface_v1 = CatalogSurface::default();
+    let keys_v1 =
+        format!("schema = 1\nversion = 1\n\n[[keys]]\nid = \"maint\"\nkey = \"{trusted}\"\n");
+    let c1 = commit_with_keys(&mut surface_v1, &keys_v1, 101);
+    surface_v1.refs(c1, c1, &[]);
+    assert!(
+        index_registry(&db, &surface_v1, &registry, None)
+            .await
+            .is_err(),
+        "indexer must reject a snapshot whose keys.toml version regresses below the recorded floor"
+    );
+    assert_eq!(
+        db.key_roster_version_floor(registry_id).await.unwrap(),
+        Some(2)
+    );
+
+    // Monotonic advance (`version = 3`) succeeds and advances floor to 3.
+    let mut surface_v3 = CatalogSurface::default();
+    let keys_v3 =
+        format!("schema = 1\nversion = 3\n\n[[keys]]\nid = \"maint\"\nkey = \"{trusted}\"\n");
+    let c3 = commit_with_keys(&mut surface_v3, &keys_v3, 102);
+    surface_v3.refs(c3, c3, &[]);
+    index_registry(&db, &surface_v3, &registry, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.key_roster_version_floor(registry_id).await.unwrap(),
+        Some(3)
+    );
+}
