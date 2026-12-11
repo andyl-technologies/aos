@@ -88,8 +88,7 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
                     "refused non-PTY file descriptor from sandbox".to_string(),
                 ));
             }
-            write_ok_frame_raw(CLIENT_FD)
-                .map_err(|e| (1, format!("send exec ok frame: {e}")))?;
+            write_ok_frame_raw(CLIENT_FD).map_err(|e| (1, format!("send exec ok frame: {e}")))?;
             send_msg_with_fds(client, b"T", &[init_sock.as_raw_fd(), pty_fd.as_raw_fd()])
                 .map_err(|e| (1, format!("pass PTY FDs to client: {e}")))?;
             Ok(())
@@ -155,8 +154,7 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
             send_msg_with_fds(init_sock.as_fd(), &payload, &[out_w.as_raw_fd()])
                 .map_err(|e| (1, format!("send {action}: {e}")))?;
             drop(out_w);
-            write_ok_frame_raw(CLIENT_FD)
-                .map_err(|e| (1, format!("send job ok frame: {e}")))?;
+            write_ok_frame_raw(CLIENT_FD).map_err(|e| (1, format!("send job ok frame: {e}")))?;
             send_msg_with_fds(client, b"J", &[init_sock.as_raw_fd(), out_r.as_raw_fd()])
                 .map_err(|e| (1, format!("pass job pipe to client: {e}")))?;
             Ok(())
@@ -164,8 +162,7 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
         "wait" | "kill" => {
             send_msg_with_fds(init_sock.as_fd(), &payload, &[])
                 .map_err(|e| (1, format!("send {action}: {e}")))?;
-            write_ok_frame_raw(CLIENT_FD)
-                .map_err(|e| (1, format!("send job ok frame: {e}")))?;
+            write_ok_frame_raw(CLIENT_FD).map_err(|e| (1, format!("send job ok frame: {e}")))?;
             send_msg_with_fds(client, b"W", &[init_sock.as_raw_fd()])
                 .map_err(|e| (1, format!("pass job socket to client: {e}")))?;
             Ok(())

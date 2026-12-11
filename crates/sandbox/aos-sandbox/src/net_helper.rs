@@ -38,6 +38,8 @@ pub struct NetUpJob {
     pub gateway: String,
     /// Atomic `nft -f -` lines rendered by `aos_sandbox_core::firewall::install`.
     pub script: Vec<String>,
+    /// When `true`, skip veth/nftables and create a fast loopback-only empty netns.
+    pub offline: bool,
 }
 
 /// Parsed job payload for `aos-sbx-net rules`.
@@ -89,6 +91,19 @@ pub fn run_net_helper(args: &[String]) -> Result<(), (i32, String)> {
 /// # Errors
 /// Returns `(2, message)` if required fields are missing or malformed.
 pub fn parse_net_up_job(job: &Value) -> Result<NetUpJob, (i32, String)> {
+    let offline = match job.get("offline") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err((2, "job.offline must be a boolean".to_string())),
+    };
+    if offline {
+        return Ok(NetUpJob {
+            address: String::new(),
+            gateway: String::new(),
+            script: Vec::new(),
+            offline: true,
+        });
+    }
     let address = parse_required_ipv4(job, "address")?;
     let gateway = parse_required_ipv4(job, "gateway")?;
     let script = parse_required_script(job)?;
@@ -96,6 +111,7 @@ pub fn parse_net_up_job(job: &Value) -> Result<NetUpJob, (i32, String)> {
         address,
         gateway,
         script,
+        offline: false,
     })
 }
 
@@ -193,11 +209,24 @@ fn parse_script_value(val: &Value) -> Result<Vec<String>, (i32, String)> {
 }
 
 fn cmd_up(id: u64, job: &NetUpJob) -> Result<(), (i32, String)> {
+    let ns_path = PathBuf::from(netns(id));
+    if job.offline {
+        cleanup_netns_mount(&ns_path);
+        if let Some(parent) = ns_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| (1, format!("create netns dir: {e}")))?;
+        }
+        File::create(&ns_path).map_err(|e| (1, format!("create netns file: {e}")))?;
+        if let Err(err) = create_offline_loopback_netns(&ns_path) {
+            cleanup_netns_mount(&ns_path);
+            return Err(err);
+        }
+        return Ok(());
+    }
+
     // Net.lean invariant: install the firewall chains BEFORE creating the link.
     apply_nft_script(&job.script)?;
 
     let host_if = interface(id);
-    let ns_path = PathBuf::from(netns(id));
 
     // Clean any stale interface or netns bind mount from an interrupted run.
     let _ = run_ip(&["link", "del", &host_if]);
@@ -243,6 +272,142 @@ fn cmd_down(id: u64, job: &NetDownJob) -> Result<(), (i32, String)> {
     }
     if !job.script.is_empty() {
         apply_nft_script(&job.script)?;
+    }
+    Ok(())
+}
+
+/// Creates an isolated loopback-only empty network namespace in <1 ms without
+/// veth links, `nftables`, or `ip(8)` subprocesses.
+fn create_offline_loopback_netns(ns_path: &Path) -> Result<(), (i32, String)> {
+    let (ready_r, ready_w) =
+        create_pipe().map_err(|e| (1, format!("create offline netns ready pipe: {e}")))?;
+    let (go_r, go_w) =
+        create_pipe().map_err(|e| (1, format!("create offline netns go pipe: {e}")))?;
+
+    // SAFETY: Forking a short-lived single-threaded helper child to unshare
+    // `CLONE_NEWNET`, apply guest sysctls, and bring `lo` UP via `SIOCSIFFLAGS`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err((
+            1,
+            format!("fork offline netns helper: {}", io::Error::last_os_error()),
+        ));
+    }
+
+    if pid == 0 {
+        drop(ready_r);
+        drop(go_w);
+        let code = child_configure_offline_netns(ready_w.as_raw_fd(), go_r.as_raw_fd());
+        // SAFETY: Child exits directly without unwinding into parent state.
+        unsafe { libc::_exit(code) };
+    }
+
+    drop(ready_w);
+    drop(go_r);
+
+    let mut ready_byte = 1u8;
+    // SAFETY: Reading single readiness byte from child pipe.
+    let n = unsafe { libc::read(ready_r.as_raw_fd(), (&raw mut ready_byte).cast(), 1) };
+    if n != 1 || ready_byte != 0 {
+        signal_child_and_reap(pid, go_w.as_raw_fd(), 1);
+        return Err((
+            1,
+            "child failed to unshare(CLONE_NEWNET) for offline netns".to_string(),
+        ));
+    }
+
+    let proc_ns = format!("/proc/{pid}/ns/net");
+    if let Err(err) = bind_mount_netns(&proc_ns, ns_path) {
+        signal_child_and_reap(pid, go_w.as_raw_fd(), 1);
+        return Err((1, format!("bind-mount offline netns: {err}")));
+    }
+
+    let go_byte = 0u8;
+    // SAFETY: Releasing child after `/proc/<pid>/ns/net` is pinned by bind mount.
+    let _ = unsafe { libc::write(go_w.as_raw_fd(), (&raw const go_byte).cast(), 1) };
+    drop(go_w);
+
+    let mut status = 0;
+    // SAFETY: Reaping child helper process.
+    if unsafe { libc::waitpid(pid, &raw mut status, 0) } < 0 {
+        return Err((
+            1,
+            format!(
+                "waitpid offline netns child: {}",
+                io::Error::last_os_error()
+            ),
+        ));
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        return Err((
+            1,
+            format!(
+                "offline netns configuration failed (status {})",
+                libc::WEXITSTATUS(status)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn child_configure_offline_netns(ready_w: i32, go_r: i32) -> i32 {
+    // SAFETY: Creating an empty isolated network namespace.
+    let unshare_rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+    let ready: u8 = if unshare_rc == 0 { 0 } else { 1 };
+    // SAFETY: Signaling parent after `unshare`.
+    let _ = unsafe { libc::write(ready_w, (&raw const ready).cast(), 1) };
+    if unshare_rc != 0 {
+        return 1;
+    }
+
+    let mut go = 1u8;
+    // SAFETY: Waiting for parent to bind-mount netns.
+    let n = unsafe { libc::read(go_r, (&raw mut go).cast(), 1) };
+    if n != 1 || go != 0 {
+        return 1;
+    }
+
+    for (key, value) in GUEST_SYSCTLS {
+        let sysctl_path = format!("/proc/sys/{}", key.replace('.', "/"));
+        if let Err(err) = fs::write(&sysctl_path, format!("{value}\n")) {
+            let _ = writeln!(io::stderr(), "write {sysctl_path}: {err}");
+            return 1;
+        }
+    }
+
+    if let Err(err) = bring_up_loopback_ioctl() {
+        // Fall back to `ip link set lo up` if direct ioctl is unavailable.
+        if let Err((_, msg)) = run_ip(&["link", "set", "lo", "up"]) {
+            let _ = writeln!(io::stderr(), "bring up lo: {err}; fallback: {msg}");
+            return 1;
+        }
+    }
+    0
+}
+
+fn bring_up_loopback_ioctl() -> io::Result<()> {
+    // SAFETY: Opening an AF_INET SOCK_DGRAM control socket and invoking
+    // `SIOCGIFFLAGS`/`SIOCSIFFLAGS` on `lo` inside the freshly unshared netns.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        ifr.ifr_name[0] = b'l' as libc::c_char;
+        ifr.ifr_name[1] = b'o' as libc::c_char;
+        if libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &raw mut ifr) < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        if libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &raw mut ifr) < 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        libc::close(fd);
     }
     Ok(())
 }

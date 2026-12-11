@@ -1191,6 +1191,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
     };
     let command = ExecCommand {
         argv: Vec::new(),

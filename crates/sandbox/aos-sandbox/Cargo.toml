@@ -31,8 +31,10 @@ terrane-core = { workspace = true }
 terrane-format = { workspace = true }
 terrane-host-ipc = { workspace = true }
 terrane-index = { workspace = true }
+terrane-nar = { workspace = true }
 terrane-pack = { workspace = true }
 terrane-store = { workspace = true }
+terrane-surfaces = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 zbus = { workspace = true }

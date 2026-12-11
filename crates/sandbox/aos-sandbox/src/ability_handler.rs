@@ -836,6 +836,7 @@ fn build_spec(req: &SandboxEnsureRequest) -> Result<Spec> {
         group: 0,
         workdir: req.workdir.clone(),
         env,
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
     })
 }
 

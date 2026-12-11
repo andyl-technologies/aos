@@ -124,6 +124,31 @@ pub struct Publish {
     pub sandbox_port: u32,
 }
 
+/// PID 1 initialization mode inside a sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InitMode {
+    /// Full guest `systemd` PID 1 (`aos-sbx-init` forks the exec agent and
+    /// `execve`s `/lib/systemd/systemd`). Default for OS/agent sandboxes.
+    #[default]
+    Systemd,
+    /// Ephemeral direct-PID-1 build/action mode (`aos-sbx-init --ephemeral`
+    /// installs the identical `Sandbox.Confine` seccomp profile, signals
+    /// `READY=1` immediately, and runs the exec/job loop directly as PID 1).
+    Ephemeral,
+}
+
+impl InitMode {
+    /// Canonical lowercase name (`"systemd"` or `"ephemeral"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+}
+
 /// Network section of a sandbox spec.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Network {
@@ -133,6 +158,16 @@ pub struct Network {
     pub allow: Vec<Allow>,
     /// Published host ports.
     pub publish: Vec<Publish>,
+}
+
+impl Network {
+    /// Returns `true` when the sandbox has no DNS, no egress allow rules, and
+    /// no published ports, allowing a fast loopback-only empty netns without
+    /// consuming a `/24` IPv4 slot or veth/nftables pair.
+    #[must_use]
+    pub fn is_offline(&self) -> bool {
+        !self.dns && self.allow.is_empty() && self.publish.is_empty()
+    }
 }
 
 /// Source of an attachment mounted at `/mnt/<name>`.
@@ -259,6 +294,8 @@ pub struct Spec {
     pub workdir: String,
     /// Default command environment variables.
     pub env: Vec<(String, String)>,
+    /// PID 1 initialization mode (`Systemd` default or `Ephemeral` direct-PID-1).
+    pub init_mode: InitMode,
 }
 
 /// Validation problem returned by [`Spec::problems`].
@@ -778,6 +815,16 @@ impl Spec {
                 .into_iter()
                 .map(parse_env_entry)
                 .collect::<Result<Vec<_>, _>>()?,
+            init_mode: match get_opt_str(obj, "initMode")? {
+                None | Some("systemd") => InitMode::Systemd,
+                Some("ephemeral") => InitMode::Ephemeral,
+                Some(other) => {
+                    return Err(field_err(
+                        "initMode",
+                        &format!("unknown initMode `{other}` (expected `systemd` or `ephemeral`)"),
+                    ));
+                }
+            },
         })
     }
 
@@ -828,6 +875,9 @@ impl Spec {
                     .collect(),
             ),
         );
+        if self.init_mode != InitMode::Systemd {
+            obj.insert("initMode".to_string(), Value::from(self.init_mode.as_str()));
+        }
         Value::Object(obj)
     }
 }
