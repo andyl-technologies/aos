@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
 use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, run_dir, sandbox_dir};
-use aos_sandbox_core::spec::parse_terrane_base_image;
+use aos_sandbox_core::spec::parse_terrane_base;
 use serde_json::{Value, json};
 
 use crate::sys::{
@@ -205,14 +205,14 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let userns_fd = create_idmap_userns(uid_first, UID_SPAN)
         .map_err(|e| (1, format!("create idmap userns: {e}")))?;
 
-    // 1. Mount read-only base image onto `lower_mapped` mapped to the sandbox's
+    // 1. Mount read-only base root tree onto `lower_mapped` mapped to the sandbox's
     //    slot UID range. Terrane bases (`terrane:[<domain>:]<ref>`) are verified
     //    against trusted policy issuers and served via `terrane-fuse` (public
     //    domain fast path) or materialized once on XFS; Nix store bases are
     //    ID-mapped directly (or staged once on XFS when host `/nix/store` lacks
     //    `MOUNT_ATTR_IDMAP`).
     if base.starts_with("terrane:") {
-        mount_terrane_base_image(
+        mount_terrane_base(
             &rdir,
             &lower_raw,
             &lower_mapped,
@@ -226,7 +226,7 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         if !base_path.is_dir() {
             return Err((
                 1,
-                format!("base image directory `{base}` not found or not a directory"),
+                format!("base root directory `{base}` not found or not a directory"),
             ));
         }
         run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
@@ -247,7 +247,7 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
             ) {
                 unmount_all_under(&lower_raw);
                 let staged = ensure_xfs_base_dir(base_path)
-                    .map_err(|e| (1, format!("stage XFS base image `{base}`: {e}")))?;
+                    .map_err(|e| (1, format!("stage XFS base root `{base}`: {e}")))?;
                 run_mount_cmd(&[
                     "--bind",
                     &staged.to_string_lossy(),
@@ -919,7 +919,7 @@ fn ensure_xfs_base_dir(base_path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn mount_terrane_base_image(
+fn mount_terrane_base(
     rdir: &Path,
     lower_raw: &Path,
     lower_mapped: &Path,
@@ -928,22 +928,19 @@ fn mount_terrane_base_image(
     uid_first: u64,
     userns_fd: BorrowedFd<'_>,
 ) -> Result<(), (i32, String)> {
-    let (domain, reference) = parse_terrane_base_image(base)
-        .ok_or_else(|| (2, format!("invalid Terrane base image `{base}`")))?;
+    let (domain, reference) =
+        parse_terrane_base(base).ok_or_else(|| (2, format!("invalid Terrane base `{base}`")))?;
 
     let terrane_obj = job
         .get("terrane")
         .and_then(Value::as_object)
-        .ok_or_else(|| (2, "missing job.terrane for Terrane base image".to_string()))?;
+        .ok_or_else(|| (2, "missing job.terrane for Terrane base".to_string()))?;
     let store = terrane_obj
         .get("store")
         .and_then(Value::as_str)
         .unwrap_or("");
     if store.is_empty() {
-        return Err((
-            1,
-            "Terrane base images require policy.terrane.store".to_string(),
-        ));
+        return Err((1, "Terrane bases require policy.terrane.store".to_string()));
     }
     let ipc_dir = terrane_obj
         .get("ipcDir")
@@ -959,7 +956,7 @@ fn mount_terrane_base_image(
     if issuers.is_empty() {
         return Err((
             1,
-            "Terrane base images require at least one trusted issuer in policy.terrane.issuers"
+            "Terrane bases require at least one trusted issuer in policy.terrane.issuers"
                 .to_string(),
         ));
     }
@@ -973,15 +970,15 @@ fn mount_terrane_base_image(
     if !domains.is_empty() && !domains.iter().any(|d| d == &domain) {
         return Err((
             1,
-            format!("Terrane base image domain `{domain}` not allowed by host policy"),
+            format!("Terrane base domain `{domain}` not allowed by host policy"),
         ));
     }
 
-    // Strictly `allow_local_daemon_signer = false`: base images MUST be signed
-    // by a trusted policy issuer (`policy.terrane.issuers`), never implicitly
-    // by the local sandbox daemon key.
+    // Strictly `allow_local_daemon_signer = false`: base root trees MUST be
+    // signed by a trusted policy issuer (`policy.terrane.issuers`), never
+    // implicitly by the local sandbox daemon key.
     let resolved = resolve_terrane_tree_verified(store, &domain, &reference, "", &issuers, false)
-        .map_err(|e| (1, format!("verify Terrane base image `{base}`: {e}")))?;
+        .map_err(|e| (1, format!("verify Terrane base `{base}`: {e}")))?;
 
     // Public-domain fast path: mount `terrane-fuse` directly on `lower_mapped`
     // with `--uid <uid_first> --gid <uid_first>` so FUSE NAR inodes stack
@@ -995,13 +992,13 @@ fn mount_terrane_base_image(
 
     // Fallback (private domains or when `terrane-fuse` / `cache.sock` is
     // unavailable): materialize the verified tree once on XFS and ID-map
-    // bind-mount it exactly like a store base image.
+    // bind-mount it exactly like a store base root tree.
     let digest_hex = resolved
         .commit_hex
         .strip_prefix("blake3:")
         .unwrap_or(&resolved.commit_hex);
     let staged = ensure_xfs_terrane_base_dir(&resolved, digest_hex)
-        .map_err(|e| (1, format!("stage XFS Terrane base image `{base}`: {e}")))?;
+        .map_err(|e| (1, format!("stage XFS Terrane base `{base}`: {e}")))?;
     run_mount_cmd(&[
         "--bind",
         &staged.to_string_lossy(),
@@ -1205,7 +1202,10 @@ fn copy_base_tree(src: &Path, dst: &Path) -> io::Result<()> {
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unsupported entry type in base image: {}", src.display()),
+            format!(
+                "unsupported entry type in base root tree: {}",
+                src.display()
+            ),
         ));
     }
     Ok(())

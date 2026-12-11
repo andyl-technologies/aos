@@ -18,7 +18,7 @@ differ, the model is right. The runtime binaries (`aos-sandbox`, `aos-sandboxd`,
 `aos-sandbox-ability-handler`, `aos-sbx-init`, and the privileged `aos-sbx-*`
 helpers) live in `crates/sandbox/`, the native host package module lives in
 `pkgs/tools/_aos-sandbox/` (with a compatibility shim at
-`modules/services/sandbox.nix`), the guest image module lives in
+`modules/services/sandbox.nix`), the guest base module lives in
 `pkgs/system/_aos-sandbox-guest/`, and `aos-sandbox-core` reproduces every
 conformance vector emitted by the Lean model.
 
@@ -47,7 +47,7 @@ host owns.
 | `aos-sandbox` | Unprivileged CLI. Speaks only the daemon socket; copies a command's bytes and forwards ports itself. |
 | `aos-sandboxd` | Socket-activated root daemon. Identifies clients with `SO_PEERCRED`, authorizes, serializes requests per sandbox with `flock`, writes specs, drives systemd, and writes the audit record. |
 | `aos-sandbox-ability-handler` | Native AOS ability provider implementing `aos.abilities.sandbox.operations.ensure` (idempotent observe/apply/remove with live `config-sync` updates and `unavailable` fallback when the XFS state pool is absent). |
-| `aos-sbx-rootfs` | Mounts the read-only base rootfs (Nix store path or issuer-verified Terrane image via `terrane-fuse --uid/--gid` / XFS fallback) under an overlay whose upper layer sits on XFS with a per-sandbox project quota, manages live `MS_SHARED` `/run/host/config` hot-swaps via `MOVE_MOUNT_BENEATH`, prepares `/run/host/profile`, and reflink-copies for snapshots, restores, and forks. |
+| `aos-sbx-rootfs` | Mounts the read-only base root tree (Nix store path or issuer-verified Terrane tree via `terrane-fuse --uid/--gid` / XFS fallback) under an overlay whose upper layer sits on XFS with a per-sandbox project quota, manages live `MS_SHARED` `/run/host/config` hot-swaps via `MOVE_MOUNT_BENEATH`, prepares `/run/host/profile`, and reflink-copies for snapshots, restores, and forks. |
 | `aos-sbx-tree` | Unpacks a workspace seed and copies an export. |
 | `aos-sbx-net` | Creates the network namespace and interface and writes the sandbox's filter chain. |
 | `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, keeps lower read-only closure mounts equal to its roots, and atomically syncs `/run/host/profile/{bin,sbin}` symlinks. |
@@ -115,7 +115,7 @@ secret references: they would be opened with the new owner's credentials, at
 paths the old owner chose.
 
 A root-owned policy file sets host-wide ceilings: sandboxes per user, and the
-base images, attachment and secret sources, destinations, and ports a spec
+base root trees, attachment and secret sources, destinations, and ports a spec
 may name. Authority ceilings are checked at every start, so tightening the
 policy applies at each sandbox's next start. There are no tokens, expiring
 grants, or projects.
@@ -152,7 +152,7 @@ them into a new sandbox.
 An upper layer refers to store paths, so a snapshot records the sandbox's
 store roots with the layer and keeps them registered as GC roots in its own
 directory until it is deleted. A restore therefore brings back roots that are
-still valid and realizes nothing. The base image is a store path rooted the
+still valid and realizes nothing. The base root tree is a store path rooted the
 same way.
 
 ## Exports
@@ -324,8 +324,8 @@ are published explicitly to Terrane or immutable exports.
 
 ## Native AOS abilities and APM runtime
 
-`pkgs.mkSandboxImage` (in `pkgs/system/_aos-sandbox-guest/`) and
-`pkgs.aos-sandbox-base-image` share the exact same `evalContainerDeployment`
+`pkgs.mkSandboxBase` (in `pkgs/system/_aos-sandbox-guest/`) and
+`pkgs.aos-sandbox-base` share the exact same `evalContainerDeployment`
 and `pkgs.ociTools.mkContainerRoot` pipeline used by AOS OCI containers
 (`pkgs/containers/_aos-oci-backend/`), composing `pkgs.aos-sandbox-guest` on
 top of a plain merged-usr rootfs tree. It ships D-Bus, `apm`,
@@ -388,7 +388,7 @@ can install APM packages offline inside the guest. Host-only abilities (EROFS
   phase `startup`, strict ownership markers, live `config-sync` for config-only
   changes, and graceful `unavailable` status when the XFS state pool is absent
   and `requireStatePool = false`). `modules/services/sandbox.nix` delegates
-  tailored `packages`/`modules` image synthesis to `pkgs.mkSandboxImage`.
+  tailored `packages`/`modules` base synthesis to `pkgs.mkSandboxBase`.
 
 ## Not built
 

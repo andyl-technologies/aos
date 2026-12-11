@@ -34,9 +34,9 @@ execution environments with different isolation and operational tradeoffs:
 | Dimension | Bare-metal / VM (`aos vm`) | OCI Container (`aos container`) | Local Sandbox (`aos sandbox`) |
 | --- | --- | --- | --- |
 | Isolation boundary | Dedicated kernel, UEFI/KVM hypervisor | Shared kernel, OCI runtime | Shared kernel, `systemd-nspawn` user/net/mount namespaces + fixed seccomp profile + XFS project quota |
-| Guest init & abilities | Full AOS systemd, kernel, storage, and TPM abilities | Native container deployment (`AOS_RUNTIME=container`), optional systemd | Same native container deployment (`pkgs.mkSandboxImage` + `aos-sandbox-guest`), guest `systemd` PID 1 + local `nix-daemon` |
+| Guest init & abilities | Full AOS systemd, kernel, storage, and TPM abilities | Native container deployment (`AOS_RUNTIME=container`), optional systemd | Same native container deployment (`pkgs.mkSandboxBase` + `aos-sandbox-guest`), guest `systemd` PID 1 + local `nix-daemon` |
 | Configuration & secrets | `host.nix`, `apm config`, TPM-sealed credentials | Baked OCI image + runtime env/mounts | First-boot and live hot-swapped `/run/host/config` (`aos sandbox config`), `credential.deliver` via `/run/host/credentials` |
-| Storage & portability | Persistent disk / A/B partitions | Immutable OCI image layers | XFS reflink snapshots, forks, immutable exports, and Terrane base images/snapshots |
+| Storage & portability | Persistent disk / A/B partitions | Immutable OCI image layers | XFS reflink snapshots, forks, immutable exports, and Terrane base trees/snapshots |
 | Best for | Untrusted kernels, production servers, full-OS qualification | Portable stateless/service workloads for OCI registries and orchestrators | Single-host dev shells, untrusted builds, agent workflows, and rapid snapshotting |
 
 Three command names cover different jobs in the AOS toolchain:

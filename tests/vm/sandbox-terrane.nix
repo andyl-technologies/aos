@@ -53,7 +53,7 @@
     systemName = "server-sandbox-terrane";
   };
 
-  baseImage = "${pkgs.aos-sandbox-base-image}";
+  sandboxBase = "${pkgs.aos-sandbox-base}";
 in
   testing.mkVMTest {
     name = "sandbox-terrane";
@@ -70,7 +70,7 @@ in
       import shlex
       import textwrap
 
-      BASE_IMAGE = ${builtins.toJSON baseImage}
+      SANDBOX_BASE = ${builtins.toJSON sandboxBase}
 
       USERS = {
           "alice": (1000, 100, "100,960", "/var/home/alice"),
@@ -158,7 +158,7 @@ in
       assert len(status["issuers"]) == 1, status
 
       # 3. Create & start `producer`, populate /work/out with data, setuid tool, symlink.
-      run_as("alice", f"aos-sandbox create producer --image {shlex.quote(BASE_IMAGE)}")
+      run_as("alice", f"aos-sandbox create producer --base {shlex.quote(SANDBOX_BASE)}")
       run_as("alice", "aos-sandbox start producer")
       run_as("alice", textwrap.dedent("""
           aos-sandbox exec producer -- /bin/sh -c '
@@ -200,7 +200,7 @@ in
       assert pub_priv["seq"] == 1, pub_priv
 
       # 5. Create & start `consumer`, attach live using typed `terrane:<ref>` syntax!
-      run_as("alice", f"aos-sandbox create consumer --image {shlex.quote(BASE_IMAGE)}")
+      run_as("alice", f"aos-sandbox create consumer --base {shlex.quote(SANDBOX_BASE)}")
       run_as("alice", "aos-sandbox start consumer")
 
       run_as("alice", "aos-sandbox attach --follow consumer art terrane:heads/artifacts")
@@ -253,7 +253,7 @@ in
       #    Verify writable in-sandbox `/nix/store` (XFS-quota-backed) and NO host nix-daemon socket!
       run_as(
           "alice",
-          f"aos-sandbox create seeded --image {shlex.quote(BASE_IMAGE)} --seed terrane:heads/artifacts",
+          f"aos-sandbox create seeded --base {shlex.quote(SANDBOX_BASE)} --seed terrane:heads/artifacts",
       )
       run_as("alice", "aos-sandbox start seeded")
       assert run_as("alice", "aos-sandbox exec seeded -- cat /work/data.txt").strip() == "v2"

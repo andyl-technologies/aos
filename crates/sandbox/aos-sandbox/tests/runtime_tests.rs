@@ -572,7 +572,7 @@ fn store_helper_job_parsing_and_mountinfo_scanning() {
     let valid = json!({
         "desired": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"],
         "init": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sbx-init-0.1.0",
-        "base": "/nix/store/cccccccccccccccccccccccccccccccc-aos-sandbox-base-image-0.1.0",
+        "base": "/nix/store/cccccccccccccccccccccccccccccccc-aos-sandbox-base-0.1.0",
     });
     let parsed = parse_store_sync_job(&valid).expect("valid store job");
     assert_eq!(parsed.desired.len(), 1);
@@ -1644,7 +1644,7 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
     use aos_sandbox_core::layout::Runtime;
     use aos_sandbox_core::lifecycle::Op;
     use aos_sandbox_core::spec::{
-        Limits, Network, Spec, parse_terrane_base_image, valid_base_image, valid_terrane_base_image,
+        Limits, Network, Spec, parse_terrane_base, valid_base, valid_terrane_base,
     };
     use aos_sandbox_core::unit::{UnitHost, argv as unit_argv};
     use aos_sandbox_core::wire::{ExecCommand, Request, RequestKind};
@@ -1790,7 +1790,7 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
         "maxMemory": 2_000_000_000u64,
         "maxCpu": 400,
         "maxTasks": 512,
-        "images": [
+        "bases": [
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sandbox-base",
             "terrane:heads/aos-base",
             "terrane:private/team:heads/dev"
@@ -1857,32 +1857,32 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
         vec!["apm", "install", "--yes", "ripgrep"]
     );
 
-    // 4. Terrane base image validation, policy enforcement, and `store_helper` base skipping.
-    assert!(valid_terrane_base_image("terrane:heads/aos-base"));
+    // 4. Terrane base validation, policy enforcement, and `store_helper` base skipping.
+    assert!(valid_terrane_base("terrane:heads/aos-base"));
     assert_eq!(
-        parse_terrane_base_image("terrane:private/team:heads/dev"),
+        parse_terrane_base("terrane:private/team:heads/dev"),
         Some(("private/team".to_string(), "heads/dev".to_string()))
     );
-    assert!(!valid_terrane_base_image("terrane:heads/../escape"));
-    assert!(valid_base_image("terrane:heads/aos-base"));
+    assert!(!valid_terrane_base("terrane:heads/../escape"));
+    assert!(valid_base("terrane:heads/aos-base"));
 
     spec.base = "terrane:heads/aos-base".to_string();
     assert!(spec.problems().is_empty());
-    assert!(policy.allows_base_image(&spec.base));
+    assert!(policy.allows_base(&spec.base));
     assert!(policy.refusals("/home/alice", false, &spec).is_empty());
 
     // Private domain not in `policy.terrane.domains` MUST be refused.
     spec.base = "terrane:private/team:heads/dev".to_string();
-    assert!(!policy.allows_base_image(&spec.base));
+    assert!(!policy.allows_base(&spec.base));
     assert_eq!(
         policy.refusals("/home/alice", false, &spec),
-        vec![Refusal::Image]
+        vec![Refusal::Base]
     );
 
-    // Disabling Terrane refuses even approved `terrane:` images.
+    // Disabling Terrane refuses even approved `terrane:` bases.
     policy.terrane = TerranePolicy::default();
     spec.base = "terrane:heads/aos-base".to_string();
-    assert!(!policy.allows_base_image(&spec.base));
+    assert!(!policy.allows_base(&spec.base));
 
     let sync_job = parse_store_sync_job(&json!({
         "desired": [],
@@ -1919,7 +1919,7 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
     assert!(replay_upper_meta(&escape_upper, &bad_meta).is_err());
 
     // 6. CLI parsing & wire decoding for `store install`, `snapshot publish`,
-    //    `restore --from-terrane`, and `create --image terrane:...`.
+    //    `restore --from-terrane`, and `create --base terrane:...`.
     let install_inv = parse(&s(&[
         "store",
         "install",
@@ -1985,13 +1985,13 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
             .any(|(k, v)| k == "from-terrane" && v.as_deref() == Some("heads/snap1"))
     );
 
-    let create_terrane = parse(&s(&["create", "dev", "--image", "terrane:heads/aos-base"]))
-        .expect("parse create with terrane base image");
+    let create_terrane = parse(&s(&["create", "dev", "--base", "terrane:heads/aos-base"]))
+        .expect("parse create with terrane base");
     assert!(
         create_terrane
             .flags
             .iter()
-            .any(|(k, v)| k == "image" && v.as_deref() == Some("terrane:heads/aos-base"))
+            .any(|(k, v)| k == "base" && v.as_deref() == Some("terrane:heads/aos-base"))
     );
 
     let pub_req = Request::from_json(&json!({

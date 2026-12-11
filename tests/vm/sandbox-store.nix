@@ -49,7 +49,7 @@
     systemName = "server-sandbox-store";
   };
 
-  baseImage = "${pkgs.aos-sandbox-base-image}";
+  sandboxBase = "${pkgs.aos-sandbox-base}";
   bashPkg = "${pkgs.bash}";
   coreutilsPkg = "${pkgs.coreutils}";
   gawkPkg = "${pkgs.gawk}";
@@ -68,7 +68,7 @@ in
       import shlex
       import textwrap
 
-      BASE_IMAGE = ${builtins.toJSON baseImage}
+      SANDBOX_BASE = ${builtins.toJSON sandboxBase}
       BASH_PKG = ${builtins.toJSON bashPkg}
       COREUTILS_PKG = ${builtins.toJSON coreutilsPkg}
       GAWK_PKG = ${builtins.toJSON gawkPkg}
@@ -152,10 +152,10 @@ in
 
       vm.wait_until_succeeds("systemctl is-active --quiet aos-sandboxd.service")
 
-      # 2. Create a sandbox with no extra `--root` flags (systemd + nix + apm come from base image).
+      # 2. Create a sandbox with no extra `--root` flags (systemd + nix + apm come from base root tree).
       sbx_id = int(run_as(
           "alice",
-          f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} "
+          f"aos-sandbox create alpha --base {shlex.quote(SANDBOX_BASE)} "
           "--disk 256M --memory 512M --cpu 200 --tasks 256",
       ).strip())
       try:
@@ -471,7 +471,7 @@ in
 
       run_as(
           "alice",
-          f"aos-sandbox create layered --image {shlex.quote(BASE_IMAGE)} "
+          f"aos-sandbox create layered --base {shlex.quote(SANDBOX_BASE)} "
           "--disk 256M --memory 512M --cpu 200 --tasks 256 "
           "--config /tmp/cloud-v1.nix",
       )

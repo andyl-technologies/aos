@@ -371,8 +371,8 @@ def validBaseRefFragment (ref : Text) : Bool :=
     | none => true
     | some (scheme, rest) => scheme == t!"blake3" && !rest.isEmpty && !rest.contains ':'
 
-/-- Parses a Terrane base-image specifier `terrane:[<domain>:]<ref>` into `(domain, ref)`. -/
-def parseTerraneBaseImage (raw : Text) : Option (Text × Text) :=
+/-- Parses a Terrane base specifier `terrane:[<domain>:]<ref>` into `(domain, ref)`. -/
+def parseTerraneBase (raw : Text) : Option (Text × Text) :=
   match raw with
   | 't' :: 'e' :: 'r' :: 'r' :: 'a' :: 'n' :: 'e' :: ':' :: rest =>
     if rest.isEmpty then none
@@ -391,14 +391,14 @@ def parseTerraneBaseImage (raw : Text) : Option (Text × Text) :=
       | none => none
   | _ => none
 
-/-- Whether `raw` is a valid `terrane:[<domain>:]<ref>` base-image reference. -/
-def validTerraneBaseImage (raw : Text) : Bool :=
-  (parseTerraneBaseImage raw).isSome
+/-- Whether `raw` is a valid `terrane:[<domain>:]<ref>` base reference. -/
+def validTerraneBase (raw : Text) : Bool :=
+  (parseTerraneBase raw).isSome
 
-/-- Whether `raw` is a valid sandbox base image: a `/nix/store/<name>` path or
+/-- Whether `raw` is a valid sandbox base: a `/nix/store/<name>` path or
 a `terrane:[<domain>:]<ref>` reference. -/
-def validBaseImage (raw : Text) : Bool :=
-  validStorePath raw || validTerraneBaseImage raw
+def validBase (raw : Text) : Bool :=
+  validStorePath raw || validTerraneBase raw
 
 def Attachment.problems (attachment : Attachment) : List Problem :=
   need (validName attachment.name) (.attachmentName attachment.name) ++
@@ -444,7 +444,7 @@ it found. -/
 def Spec.checks (spec : Spec) : List (List Problem) :=
   [need (spec.version == 1) .version,
   need (validName spec.name) .name,
-  need (validBaseImage spec.base) .base,
+  need (validBase spec.base) .base,
   spec.roots.flatMap (fun root => need (validStorePath root) (.root root)),
   need (decide (spec.roots.length ≤ maxRoots)) .tooManyRoots,
   need (decide (minMemory ≤ spec.limits.memory)) .memory,
@@ -496,13 +496,13 @@ theorem Spec.Valid.check (valid : spec.Valid) {group : List Problem} (mem : grou
     group = [] :=
   List.flatten_eq_nil_iff.mp valid group mem
 
-/-- A valid spec's own name is a name, its base image is a store path or
-Terrane base image reference, and its roots are store paths. -/
+/-- A valid spec's own name is a name, its base is a store path or
+Terrane base reference, and its roots are store paths. -/
 theorem valid_identity (valid : spec.Valid) :
-    validName spec.name = true ∧ validBaseImage spec.base = true ∧
+    validName spec.name = true ∧ validBase spec.base = true ∧
       ∀ root ∈ spec.roots, validStorePath root = true := by
   have name : need (validName spec.name) .name = [] := valid.check (by simp [Spec.checks])
-  have base : need (validBaseImage spec.base) .base = [] := valid.check (by simp [Spec.checks])
+  have base : need (validBase spec.base) .base = [] := valid.check (by simp [Spec.checks])
   refine ⟨need_nil.mp name, need_nil.mp base, ?_⟩
   intro root mem
   have roots : spec.roots.flatMap (fun root => need (validStorePath root) (.root root)) = [] :=

@@ -17,10 +17,10 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
   (`crates/sandbox/aos-sandbox`) link the Terrane store/pack/checkout/index/IPC
   crates (`terrane-store`, `terrane-pack` with hardened RFC 8878 Zstd,
   `terrane-checkout`, `terrane-index`, `terrane-host-ipc`).
-- **Terrane base images (`--image terrane:[<domain>:]<ref>`).** `aos-sbx-rootfs`
-  supports verified Terrane base images alongside `/nix/store/` rootfs trees.
+- **Terrane base root trees (`--base terrane:[<domain>:]<ref>`).** `aos-sbx-rootfs`
+  supports verified Terrane base trees alongside `/nix/store/` root trees.
   Issuer verification fails closed (`allow_local_daemon_signer = false`,
-  requiring non-empty `policy.terrane.issuers`). For `public` base images when
+  requiring non-empty `policy.terrane.issuers`). For `public` bases when
   `/dev/fuse` and `terrane-cached` are available, `aos-sbx-rootfs` mounts
   `terrane-fuse --uid <uid_first> --gid <uid_first>` directly on `lower_mapped`
   so FUSE NAR inodes report the sandbox slot's mapped UID/GID without requiring
@@ -76,7 +76,7 @@ retired) and no `--store` mode switching:
   waits until guest `multi-user.target` is ready) and
   `--kill-signal=SIGRTMIN+3` (clean guest `poweroff.target` on `stop`).
 - **Multi-user guest services and in-sandbox `nix-daemon`.** The default base
-  image (`pkgs.aos-sandbox-base-image`) ships `root`, `sandbox` (UID 1000),
+  root tree (`pkgs.aos-sandbox-base`) ships `root`, `sandbox` (UID 1000),
   `systemd-journal`, `nixbld1..32` (UIDs 30001..30032, group `nixbld` GID
   30000), and `nobody`, alongside `systemd-journald` and socket-activated
   `nix-daemon.socket` / `nix-daemon.service`. `nix-daemon.service` runs under
@@ -93,7 +93,7 @@ retired) and no `--store` mode switching:
   `aos-sbx-store` mounts a writable, XFS-quota-charged `/nix/store` staging
   directory (`/run/aos-sandbox/<id>/store`, owned by container `0:30000` mode
   `1775`, slave-bound into the container via `--bind=...:/nix/store`), mounts
-  registered read-only closure dependencies and base-image closures
+  registered read-only closure dependencies and base closures
   (`/etc/aos-sandbox-roots`) underneath it with `MS_SHARED` live propagation,
   seeds `/nix/var/nix/db/db.sqlite`, and **never binds the host `nix-daemon`
   socket** (proved unconditionally in `Sandbox.Unit.argv_no_host_nix_daemon`).

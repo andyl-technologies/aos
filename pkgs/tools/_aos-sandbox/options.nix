@@ -39,22 +39,22 @@
         description = "Fail host activation if the XFS sandbox state pool (`/var/lib/aos-sandbox`) is not mounted yet.";
       };
 
-      image = lib.mkOption {
+      base = lib.mkOption {
         type = lib.types.str;
         default = "";
-        description = "Approved base image store path for this sandbox.";
+        description = "Approved read-only base root tree store path or Terrane reference for this sandbox.";
       };
 
       packages = lib.mkOption {
         type = lib.types.listOf lib.types.anything;
         default = [];
-        description = "Extra AOS packages pre-evaluated into a tailored sandbox image via `pkgs.mkSandboxImage`.";
+        description = "Extra AOS packages pre-evaluated into a tailored sandbox base root tree via `pkgs.mkSandboxBase`.";
       };
 
       modules = lib.mkOption {
         type = lib.types.listOf lib.types.anything;
         default = [];
-        description = "Extra AOS Nix configuration modules pre-evaluated at host build time via `pkgs.mkSandboxImage`.";
+        description = "Extra AOS Nix configuration modules pre-evaluated at host build time via `pkgs.mkSandboxBase`.";
       };
 
       memory = lib.mkOption {
@@ -240,10 +240,10 @@ in {
       description = "Maximum task count per sandbox.";
     };
 
-    images = lib.mkOption {
+    bases = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [];
-      description = "Approved read-only base image store paths or Terrane references permitted by host policy.";
+      description = "Approved read-only base root tree store paths or Terrane references permitted by host policy.";
     };
 
     hostRegistry = lib.mkOption {
@@ -369,11 +369,11 @@ in {
       description = "Declarative host-managed sandboxes reconciled through the native `aos.abilities.sandbox.operations.ensure` ability.";
     };
 
-    _resolvedSandboxImages = lib.mkOption {
+    _resolvedSandboxBases = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = {};
       internal = true;
-      description = "Host-time pre-evaluated sandbox image store paths resolved from `packages`/`modules`.";
+      description = "Host-time pre-evaluated sandbox base root tree store paths resolved from `packages`/`modules`.";
     };
 
     _resolvedSandboxConfigModules = lib.mkOption {

@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 
 use aos_sandbox_core::alloc::host_uid;
 use aos_sandbox_core::layout::{Item, Runtime, run_dir, sandbox_dir};
-use aos_sandbox_core::spec::{valid_store_path, valid_terrane_base_image};
+use aos_sandbox_core::spec::{valid_store_path, valid_terrane_base};
 use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
 
@@ -35,7 +35,7 @@ pub struct StoreSyncJob {
     pub desired: Vec<String>,
     /// Optional PID 1 store path whose mountpoint placeholder is preserved.
     pub init: Option<String>,
-    /// Optional base image store path kept rooted alongside `desired`.
+    /// Optional base root tree store path kept rooted alongside `desired`.
     pub base: Option<String>,
     /// Optional sandbox slot index (used for idmapped local store mounts).
     pub slot: Option<u64>,
@@ -157,10 +157,10 @@ fn parse_optional_base_store_path(job: &Value) -> Result<Option<String>, (i32, S
     match job.get("base") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) if raw.starts_with("terrane:") => {
-            if !valid_terrane_base_image(raw) {
-                return Err((2, format!("invalid Terrane base image `{raw}` in job.base")));
+            if !valid_terrane_base(raw) {
+                return Err((2, format!("invalid Terrane base `{raw}` in job.base")));
             }
-            // Terrane base images are not `/nix/store` GC roots.
+            // Terrane bases are not `/nix/store` GC roots.
             Ok(None)
         }
         Some(Value::String(raw)) => {
@@ -173,10 +173,10 @@ fn parse_optional_base_store_path(job: &Value) -> Result<Option<String>, (i32, S
     }
 }
 
-/// Reads optional base-image required store roots from
+/// Reads optional base-required store roots from
 /// `<root_dir>/etc/aos-sandbox-roots`, validating each entry with
 /// [`valid_store_path`].
-fn read_base_image_roots(root_dir: &Path) -> Vec<String> {
+fn read_base_roots(root_dir: &Path) -> Vec<String> {
     let manifest = root_dir.join("etc/aos-sandbox-roots");
     let Ok(raw) = fs::read_to_string(&manifest) else {
         return Vec::new();
@@ -199,7 +199,7 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     fs::create_dir_all(&roots_dir).map_err(|e| (1, format!("mkdir roots dir: {e}")))?;
     let _ = fs::set_permissions(&roots_dir, fs::Permissions::from_mode(0o700));
 
-    // Keep the base image registered as a GC root whenever the host Nix DB is present.
+    // Keep the base root tree registered as a GC root whenever the host Nix DB is present.
     if let Some(base) = &job.base {
         let base_link = roots_dir.join("base");
         let already_ok = fs::read_link(&base_link)
@@ -218,9 +218,9 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()));
 
     // Merge user-requested roots with any runtime closures declared by the
-    // base image (`/etc/aos-sandbox-roots`, e.g. guest `systemd` and `nix`).
+    // base root tree (`/etc/aos-sandbox-roots`, e.g. guest `systemd` and `nix`).
     let mut effective_desired = job.desired.clone();
-    for base_root in read_base_image_roots(&root_dir) {
+    for base_root in read_base_roots(&root_dir) {
         if !effective_desired
             .iter()
             .any(|existing| existing == &base_root)

@@ -152,7 +152,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         pkgs = packageSet;
       }
     );
-  mkSandboxImage = import ./system/_aos-sandbox-guest/mk-sandbox-image.nix {
+  mkSandboxBase = import ./system/_aos-sandbox-guest/mk-sandbox-base.nix {
     inherit lib ociTools;
     pkgs = self;
   };
@@ -589,7 +589,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
       inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage mkAutotoolsPackage mkCmakePackage mkMesonPackage mkPythonPackage;
-      inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence mkSandboxImage;
+      inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence mkSandboxBase;
       inherit callPackage;
       inherit (lib) mkShell;
       inherit (cargoArtifactsSupport) mkCargoDummySource;

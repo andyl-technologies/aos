@@ -194,7 +194,7 @@ and `aos vm rm` deletes a stopped VM's persistent disk and firmware state.
 | --- | --- | --- | --- |
 | `aos vm` | Full QEMU/KVM virtual machine with its own kernel and UEFI disk | `host.nix` via QEMU `fw_cfg`, `apm` inside the VM | Testing full OS images, kernel/storage changes, or workloads requiring a separate kernel |
 | `aos container` | OCI image built from AOS package modules | Baked at build time via `pkgs.ociTools`, runtime mounts/env | Shipping services to container registries and external OCI runtimes |
-| `aos sandbox` | Single-host `systemd-nspawn` user/network/mount namespaces + XFS project quota | Shared `pkgs.mkSandboxImage` base, live `aos sandbox config`, `credential.deliver`, `store install` (`apm`/Nix), Terrane images/snapshots | Fast isolated dev environments, untrusted builds, snapshots/forks, and agent tasks |
+| `aos sandbox` | Single-host `systemd-nspawn` user/network/mount namespaces + XFS project quota | Shared `pkgs.mkSandboxBase` root tree, live `aos sandbox config`, `credential.deliver`, `store install` (`apm`/Nix), Terrane bases/snapshots | Fast isolated dev environments, untrusted builds, snapshots/forks, and agent tasks |
 
 For the full sandbox workflow, run `aos sandbox <command> --help` or read
 [Local sandboxes](sandbox.md). Both `aos --json sandbox <command>` and
