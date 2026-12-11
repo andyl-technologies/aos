@@ -78,9 +78,10 @@ structure Program where
 /-- Every model command an implementation must reproduce, named after its file
 under `vectors/`. -/
 def modelCommands : List String :=
-  ["authority", "campaign", "cnp", "control", "control-lifecycle", "debug-gateway",
-   "devices", "fault-arena", "fault-signal", "guidance", "node-contract", "order-key",
-   "ram-paging", "ram-tracker", "rng-domain", "rr-boundary", "scheduler", "shmem",
+  ["authority", "campaign", "cnp", "codecs-exec", "control", "control-lifecycle",
+   "crypto-blake3", "debug-gateway", "devices", "fault-arena", "fault-signal",
+   "guidance", "node-contract", "order-key", "ram-merkle-exec", "ram-paging",
+   "ram-tracker", "rng-domain", "rng-exec", "rr-boundary", "scheduler", "shmem",
    "spsc-ring", "store", "temporal-graph", "time-grid", "topology", "trace-profile",
    "triggers", "vm-lifecycle", "workload"]
 
@@ -143,16 +144,17 @@ def crucibleQemuHost : Program where
   role := "Apache-licensed host process supervising qemu-crucible over the " ++
     "versioned control socket and shared-memory ABI without linking QEMU."
   modules :=
-    ["Crucible.Core.Order", "Crucible.Core.Time", "Crucible.Core.Trace",
+    ["Crucible.Codec.Cbor", "Crucible.Core.Order", "Crucible.Core.Time", "Crucible.Core.Trace",
+     "Crucible.Crypto.Blake3",
      "Crucible.Device.Block", "Crucible.Device.IoCore", "Crucible.Device.NetLink",
      "Crucible.Device.Ninep", "Crucible.NodeContract", "Crucible.Protocol.Control",
      "Crucible.Protocol.FaultArena", "Crucible.Protocol.Shmem",
-     "Crucible.Protocol.SpscRing", "Crucible.Ram", "Crucible.Vm.Checkpoint",
-     "Crucible.Vm.HotFork", "Crucible.Vm.IdlePlan", "Crucible.Vm.RamPaging",
-     "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary"]
+     "Crucible.Protocol.SpscRing", "Crucible.Ram", "Crucible.Ram.MerkleExec",
+     "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.IdlePlan",
+     "Crucible.Vm.RamPaging", "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary"]
   vectors :=
     ["control-lifecycle", "devices", "fault-arena", "node-contract", "order-key",
-     "ram-paging", "ram-tracker", "rr-boundary", "shmem", "spsc-ring",
+     "ram-merkle-exec", "ram-paging", "ram-tracker", "rr-boundary", "shmem", "spsc-ring",
      "time-grid", "trace-profile", "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
@@ -164,8 +166,10 @@ def crucibleEngine : Program where
   role := "Single authoritative scheduler, scenario reducer, decision-RNG " ++
     "coordinator, fault engine, and whole-world activation barrier."
   modules :=
-    ["Crucible.Campaign", "Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
-     "Crucible.Core.Time", "Crucible.Core.Trace",
+    ["Crucible.Campaign", "Crucible.Codec.Cbor", "Crucible.Codec.Jcs",
+     "Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
+     "Crucible.Core.RngExec", "Crucible.Core.Time", "Crucible.Core.Trace",
+     "Crucible.Crypto.Blake3", "Crucible.Crypto.StableHasher",
      "Crucible.Device.Block", "Crucible.Device.IoCore", "Crucible.Device.NetLink",
      "Crucible.Device.Ninep",
      "Crucible.Engine.FaultSignal.Binding2PC", "Crucible.Engine.FaultSignal.Evaluator",
@@ -179,10 +183,11 @@ def crucibleEngine : Program where
      "Crucible.Engine.Topology",
      "Crucible.Engine.Trigger.Caches", "Crucible.Engine.Trigger.Deadlines",
      "Crucible.Engine.Trigger.OfflineBisim", "Crucible.Engine.Trigger.Quantifiers",
-     "Crucible.NodeContract",
+     "Crucible.NodeContract", "Crucible.Ram.MerkleExec",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["campaign", "devices", "fault-signal", "guidance", "node-contract", "order-key", "rng-domain",
+    ["campaign", "codecs-exec", "crypto-blake3", "devices", "fault-signal", "guidance",
+     "node-contract", "order-key", "ram-merkle-exec", "rng-domain", "rng-exec",
      "scheduler", "temporal-graph", "time-grid", "topology", "trace-profile",
      "triggers", "workload"]
   denied :=
@@ -194,8 +199,13 @@ def crucibleStore : Program where
   name := "crucible-store"
   role := "Content-addressed store persisting domain-separated scenarios, " ++
     "checkpoints, extents, observations, findings, and campaign facts."
-  modules := ["Crucible.Core.Digest", "Crucible.Core.Rng", "Crucible.Core.Trace", "Crucible.Ram", "Crucible.Store"]
-  vectors := ["ram-tracker", "rng-domain", "store", "trace-profile"]
+  modules :=
+    ["Crucible.Codec.Cbor", "Crucible.Codec.ContentEnvelope", "Crucible.Core.Digest",
+     "Crucible.Core.Rng", "Crucible.Core.RngExec", "Crucible.Core.Trace",
+     "Crucible.Crypto.Blake3", "Crucible.Ram", "Crucible.Ram.MerkleExec", "Crucible.Store"]
+  vectors :=
+    ["codecs-exec", "crypto-blake3", "ram-merkle-exec", "ram-tracker",
+     "rng-domain", "rng-exec", "store", "trace-profile"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState,
      .holdRunAuthority, .exceedPublishedCeiling]
@@ -206,13 +216,16 @@ def crucibleDaemon : Program where
   role := "Control-plane daemon serving the RPC API, owning the single run " ++
     "authority journal, and coordinating host execution sessions."
   modules :=
-    ["Crucible.Authority", "Crucible.Campaign", "Crucible.Control", "Crucible.Core.Trace",
-     "Crucible.DebugGateway", "Crucible.NodeContract", "Crucible.Protocol.Cnp",
-     "Crucible.Ram", "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork",
+    ["Crucible.Authority", "Crucible.Campaign", "Crucible.Codec.Cbor",
+     "Crucible.Codec.ContentEnvelope", "Crucible.Codec.Jcs", "Crucible.Control",
+     "Crucible.Core.Trace", "Crucible.Crypto.Blake3", "Crucible.DebugGateway",
+     "Crucible.NodeContract", "Crucible.Protocol.Cnp", "Crucible.Ram",
+     "Crucible.Ram.MerkleExec", "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork",
      "Crucible.Vm.RamPaging"]
   vectors :=
-    ["authority", "campaign", "cnp", "control", "debug-gateway", "node-contract",
-     "ram-paging", "ram-tracker", "trace-profile", "vm-lifecycle"]
+    ["authority", "campaign", "cnp", "codecs-exec", "control", "crypto-blake3",
+     "debug-gateway", "node-contract", "ram-merkle-exec", "ram-paging",
+     "ram-tracker", "trace-profile", "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .writeCommittedObject, .exceedPublishedCeiling]
 
@@ -236,8 +249,10 @@ def cnpProvider : Program where
   name := "cnp-provider"
   role := "Pluggable CNP/1 simulation node provider (QEMU-SIM, gem5 + DMTCP, " ++
     "or opt-in quantized KVM) obeying activation barriers and ceiling checks."
-  modules := ["Crucible.Core.Time", "Crucible.NodeContract", "Crucible.Protocol.Cnp"]
-  vectors := ["cnp", "node-contract", "time-grid"]
+  modules :=
+    ["Crucible.Codec.Jcs", "Crucible.Core.Time", "Crucible.Crypto.Blake3",
+     "Crucible.NodeContract", "Crucible.Protocol.Cnp"]
+  vectors := ["cnp", "codecs-exec", "crypto-blake3", "node-contract", "time-grid"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
