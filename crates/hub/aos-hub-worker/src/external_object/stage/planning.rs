@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::direct_upload::DirectExternalStorageCapabilities;
 use aos_hub_db::direct_upload::DirectPartGrant;
 use aos_hub_db::direct_upload::DirectUploadAdmission;
@@ -17,23 +17,23 @@ use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperatio
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageResult;
-use aos_hub_db::storage_authority::lease::control::sign_issuer_request;
-use aos_hub_db::storage_authority::lease::control::verify_issuer_reply;
-use aos_hub_db::storage_authority::lease::control::verify_issuer_reply_at_time;
-use aos_hub_db::storage_authority::lease::control::IssuerOperation;
-use aos_hub_db::storage_authority::lease::control::IssuerRequest;
-use aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH;
 use aos_hub_db::storage_authority::lease::EpochLeaseFloor;
 use aos_hub_db::storage_authority::lease::LeaseCohort;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
+use aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH;
+use aos_hub_db::storage_authority::lease::control::IssuerOperation;
+use aos_hub_db::storage_authority::lease::control::IssuerRequest;
+use aos_hub_db::storage_authority::lease::control::sign_issuer_request;
+use aos_hub_db::storage_authority::lease::control::verify_issuer_reply;
+use aos_hub_db::storage_authority::lease::control::verify_issuer_reply_at_time;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageWorkKey;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
 use super::super::{
-    config::{configured, Config as ObjectConfig},
+    config::{Config as ObjectConfig, configured},
     protocol::digest,
 };
 use super::{
@@ -41,8 +41,8 @@ use super::{
     executor::{call, executor_key, recovery_read, relative_key, validate_publication},
     protocol::{self, Intent, Operation, Reply},
     renewal::{
-        coordination_key, validate_roles, wait_for_issuer_clock, Renewals, VerifiedLease, Window,
-        POLL_MILLIS,
+        POLL_MILLIS, Renewals, VerifiedLease, Window, coordination_key, validate_roles,
+        wait_for_issuer_clock,
     },
 };
 use crate::direct_upload::qualification_failure::{Diagnostics, RecoveryPhase};
@@ -676,6 +676,7 @@ async fn issue_lease(
                     .ok_or_else(|| anyhow::anyhow!("lease horizon overflow"))?,
             )?,
         },
+        ledger_receipt: None,
     };
     request.validate(installation, now)?;
     let body = serde_json::to_vec(&request)?;

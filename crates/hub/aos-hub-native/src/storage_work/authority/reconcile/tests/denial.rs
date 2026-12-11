@@ -584,6 +584,7 @@ async fn issuer_ordered_denial_reconcile_refuses_sql_ack_until_issuer_confirms()
         renewal_key_file: renewal_path,
         signing_seed_file: seed_path,
         signing_key_id: "test-issuer-key".into(),
+        ledger_receipt_key_file: None,
         tls: None,
     };
     let authority_server =
@@ -757,6 +758,7 @@ async fn uninstalled_issuer_bootstraps_generation_one_via_install_and_rejects_hi
             current: current.head().unwrap(),
             applied,
             lease: None,
+            ledger_receipt_digest: None,
         };
         let signed = sign_issuer_reply(&mock.signing_key, &request, reply).unwrap();
         (

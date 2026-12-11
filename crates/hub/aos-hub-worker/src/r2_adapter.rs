@@ -55,6 +55,8 @@ pub struct R2HeadObject {
     /// Monotonic guard attempt stamp from `x-aos-guard-attempt` custom metadata,
     /// when written under `HybridObjectGuard`.
     pub guard_attempt: Option<u64>,
+    /// Monotonic guard incarnation observed alongside this HEAD (`EFF-6`).
+    pub guard_incarnation: Option<u64>,
 }
 
 /// Narrow raw operations implemented by the real `worker::Bucket` adapter.
@@ -484,6 +486,7 @@ mod tests {
                 etag: "fixture-etag".into(),
                 version: "fixture-upload-version".into(),
                 guard_attempt: None,
+                guard_incarnation: None,
             }))
         }
         async fn read(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -630,6 +633,7 @@ mod tests {
             content_hash: None,
             size,
             expected_provider_version: Some("fixture-upload-version".into()),
+            expected_incarnation: None,
         }
     }
 

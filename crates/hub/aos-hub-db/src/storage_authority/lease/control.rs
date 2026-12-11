@@ -9,18 +9,19 @@
 //! ```
 //! This abbreviated example omits the required installation and bounded time.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::wire::{digest, key};
 use super::{
     EpochLeaseIssuerJournal, EpochLeaseSigningKey, EpochLeaseVerifier, LeaseCohort, LeaseInteger,
 };
+use crate::storage_authority::CreatePhysicalStorageAuthority;
 use crate::storage_authority::canonical_digest;
+use crate::storage_authority::control::MAX_FUTURE_CLOCK_SKEW_SECONDS;
+use crate::storage_authority::control::SignedLedgerReceipt;
 use crate::storage_authority::control::StorageAuthorityDeniedTransition;
 use crate::storage_authority::control::StorageAuthorityPublication;
-use crate::storage_authority::control::MAX_FUTURE_CLOCK_SKEW_SECONDS;
-use crate::storage_authority::CreatePhysicalStorageAuthority;
 use crate::storage_work::StorageWorkKey;
 
 /// Bound checked before parsing any live issuer message.
@@ -226,6 +227,10 @@ pub struct IssuerRequest {
     pub expires_at: LeaseInteger,
     /// Closed operation.
     pub operation: IssuerOperation,
+    /// Optional durable ledger receipt authenticating that the authority ledger
+    /// already recorded this exact `Publish` or `Deny` generation (`AUTH-11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_receipt: Option<SignedLedgerReceipt>,
 }
 
 impl IssuerRequest {
@@ -302,6 +307,10 @@ pub struct IssuerReply {
     pub applied: Option<IssuerPublicationReceipt>,
     /// Canonical epoch token, present only for successful issuance.
     pub lease: Option<String>,
+    /// Canonical digest of the verified durable ledger receipt persisted for
+    /// this control decision (`AUTH-11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_receipt_digest: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -534,6 +543,15 @@ fn validate_reply(request: &IssuerRequest, reply: &IssuerReply) -> Result<()> {
                 reply.current.journal.admission_digest == receipt.admission_digest
                     && reply.current.journal.publication_digest == receipt.publication_digest,
                 "same-generation head contradicts receipt"
+            );
+        }
+    }
+    if let Some(ledger_digest) = &reply.ledger_receipt_digest {
+        digest(ledger_digest)?;
+        if let Some(signed_ledger) = &request.ledger_receipt {
+            ensure!(
+                *ledger_digest == canonical_digest(signed_ledger)?,
+                "issuer reply ledger receipt digest differs from request"
             );
         }
     }

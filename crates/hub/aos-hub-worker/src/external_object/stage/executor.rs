@@ -4,22 +4,22 @@
 //! sees compact results; provider bytes remain here or inside UploadPartCopy.
 //! Unknown mutation outcomes do not produce acknowledgements or clear turns.
 
-use anyhow::{ensure, Result};
-use aos_hub_db::direct_upload::canonical_manifest_digest;
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::DirectCredentialRevision;
 use aos_hub_db::direct_upload::DirectManifestPart;
+use aos_hub_db::direct_upload::canonical_manifest_digest;
+use aos_hub_db::storage_authority::GuardIncarnation;
+use aos_hub_db::storage_authority::StorageGuardStamp;
+use aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_PATH;
+use aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_SIGNATURE_HEADER;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageAdmissionMode;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation as Action;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome as Outcome;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageResult;
-use aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_PATH;
-use aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_SIGNATURE_HEADER;
 use aos_hub_db::storage_authority::external_object::stage::MAX_EXTERNAL_STAGE_REQUEST_BYTES;
 use aos_hub_db::storage_authority::lease::EpochLeaseFloor;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
-use aos_hub_db::storage_authority::GuardIncarnation;
-use aos_hub_db::storage_authority::StorageGuardStamp;
 use aos_hub_db::storage_work::StorageBindingPublication;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageWorkKey;
@@ -29,8 +29,8 @@ use futures_util::future::LocalBoxFuture;
 use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
 use super::super::{
-    config::{configured, coordinates, Config as ObjectConfig},
-    protocol::{digest, GUARD_HEADER, MAX_MESSAGE, SCOPE_HEADER},
+    config::{Config as ObjectConfig, configured, coordinates},
+    protocol::{GUARD_HEADER, MAX_MESSAGE, SCOPE_HEADER, digest},
     request_capacity::Settled,
     storage,
 };
@@ -40,7 +40,7 @@ use super::{
     protocol::{self, Intent, Operation, Receipt, Reply, SourceProof, Turn},
 };
 
-use crate::direct_upload::observation::{timed, TimingPhase};
+use crate::direct_upload::observation::{TimingPhase, timed};
 
 const EXECUTOR_KEY: &str = "HUB_EXTERNAL_STAGE_KEY";
 const PROVIDER_URL_SECONDS: u32 = 30;
@@ -592,9 +592,12 @@ async fn dispatch(
             anyhow::bail!("external empty-object deletion is not qualified")
         }
         Action::CreateStage | Action::CreateDestination { .. } => {
-            let signed = surface.direct_create_multipart_request(
+            let attempt =
+                (turn.expected_incarnation.get() > 0).then_some(turn.expected_incarnation.get());
+            let signed = surface.direct_create_multipart_request_with_attempt(
                 relative,
                 work.context.placement.checksum_algorithm,
+                attempt,
                 now,
                 PROVIDER_URL_SECONDS,
             )?;

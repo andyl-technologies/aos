@@ -813,6 +813,7 @@ pub(crate) async fn execute_r2_storage_work(
             expected_size,
             expected_hash,
             expected_provider_version,
+            expected_incarnation,
             ..
         } => {
             let object_key = plan.object_key(path)?;
@@ -822,7 +823,7 @@ pub(crate) async fn execute_r2_storage_work(
                 expected_size: *expected_size,
                 expected_hash: expected_hash.clone(),
                 expected_provider_version: expected_provider_version.clone(),
-                expected_incarnation: None,
+                expected_incarnation: *expected_incarnation,
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &object_key, &claim).await?;
             let outcome = match outcome {

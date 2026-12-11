@@ -197,8 +197,11 @@ impl DirectUploadService {
                                 let loaded = self
                                     .load_owned_for_settlement(context, &session.session, actor)
                                     .await?;
-                                let post_permit = loaded.state == DirectSessionState::StagedVerified
-                                    && loaded.complete_intent.is_some()
+                                let post_permit = matches!(
+                                    loaded.state,
+                                    DirectSessionState::Promoting
+                                        | DirectSessionState::StagedVerified
+                                ) && loaded.complete_intent.is_some()
                                     && loaded.baselines.len() == loaded.admission.placements.len();
                                 if *action != DirectLogicalAction::Abort
                                     && !post_permit
@@ -241,7 +244,11 @@ impl DirectUploadService {
                                         .as_ref()
                                         .context("direct Complete original absent")?;
                                     record = if *complete_step == Some(DirectCompleteStep::Freeze)
-                                        && record.state == DirectSessionState::StagedVerified
+                                        && matches!(
+                                            record.state,
+                                            DirectSessionState::Promoting
+                                                | DirectSessionState::StagedVerified
+                                        )
                                         && record.baselines.len()
                                             == record.admission.placements.len()
                                     {

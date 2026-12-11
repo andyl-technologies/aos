@@ -35,6 +35,84 @@ use super::{
     native_targets::{NativePlacementPin, NativeTargetOwner, NativeUploadTargets},
 };
 
+/// Per-key serialization guard and durable monotonic attempt allocator for
+/// standalone Native final-key object writes (`UP-13` / `UP-27`).
+///
+/// Concurrent uploads targeting the same `(binding_id, placement_id, final_path)`
+/// acquire the same key mutex so final-key reads, writes, and aborts cannot
+/// interleave, and each final-key write receives a strictly increasing attempt
+/// stamp persisted in `instance_config` so read-back settlement disambiguates
+/// identical-byte writes across retries and restarts.
+#[derive(Default)]
+pub(crate) struct NativeFinalKeyGuards {
+    locks: Mutex<BTreeMap<(i64, i64, String), Weak<Mutex<()>>>>,
+}
+
+impl NativeFinalKeyGuards {
+    /// Acquires the exclusive serialization lock for `(binding_id, placement_id, final_path)`.
+    pub(crate) async fn lock(
+        &self,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = (binding_id, placement_id, final_path.to_owned());
+        let mutex = {
+            let mut locks = self.locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Allocates and durably persists the next strictly monotonic attempt
+    /// counter (`>= 1`) for `(binding_id, placement_id, final_path)`.
+    ///
+    /// Callers must hold [`Self::lock`] for the same key so counter updates
+    /// serialize strictly.
+    pub(crate) async fn next_attempt(
+        db: &Database,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> Result<u64> {
+        let config_key = Self::attempt_config_key(binding_id, placement_id, final_path);
+        let current = match db.instance_config_get(&config_key).await? {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .context("persisted native final-key attempt counter is malformed")?,
+            None => 0,
+        };
+        let next = current
+            .checked_add(1)
+            .context("native final-key attempt counter overflowed")?;
+        db.instance_config_set(&config_key, &next.to_string())
+            .await?;
+        Ok(next)
+    }
+
+    fn attempt_config_key(binding_id: i64, placement_id: i64, final_path: &str) -> String {
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"aos.native-direct-upload.final-key-attempt.v1\0");
+        hasher.update(binding_id.to_be_bytes());
+        hasher.update(placement_id.to_be_bytes());
+        hasher.update(final_path.as_bytes());
+        format!(
+            "native_final_key_attempt:{}",
+            hex::encode(hasher.finalize())
+        )
+    }
+}
+
 /// Standalone public transport; no paired Worker or private logical signature.
 pub(crate) struct NativeDirectUpload {
     db: Arc<Database>,
@@ -48,6 +126,7 @@ pub(crate) struct NativeDirectUpload {
     verification: Arc<Semaphore>,
     jobs: Mutex<BTreeMap<String, tokio::task::JoinHandle<()>>>,
     controls: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
+    final_key_guards: NativeFinalKeyGuards,
 }
 
 impl NativeDirectUpload {
@@ -82,6 +161,7 @@ impl NativeDirectUpload {
             verification: Arc::new(Semaphore::new(maximum_parallel)),
             jobs: Mutex::new(BTreeMap::new()),
             controls: Mutex::new(BTreeMap::new()),
+            final_key_guards: NativeFinalKeyGuards::default(),
         }))
     }
 
@@ -636,6 +716,7 @@ impl NativeDirectUpload {
                 final_upload: None,
                 copied_parts: Vec::new(),
                 final_object: None,
+                final_attempt: None,
                 parts: BTreeMap::new(),
             });
         }
@@ -649,6 +730,7 @@ impl NativeDirectUpload {
             abort: None,
             pending: None,
             pending_dispatched_at: None,
+            pending_attempt: None,
             projection: None,
             verified_sha256: None,
             verified_size: None,

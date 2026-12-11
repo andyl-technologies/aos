@@ -6,12 +6,13 @@
 
 use std::borrow::Cow;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
+use aos_hub_db::storage_authority::external_object::EXTERNAL_OBJECT_PATH;
 use aos_hub_db::storage_authority::external_object::ExternalObjectRequest;
 use aos_hub_db::storage_authority::external_object::ExternalObjectResult;
-use aos_hub_db::storage_authority::external_object::EXTERNAL_OBJECT_PATH;
 use aos_hub_db::storage_authority::external_object::MAX_EXTERNAL_OBJECT_REQUEST_BYTES;
 use aos_hub_db::storage_authority::lease::LeaseCohort;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageBindingPublication;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageCredentialSelector;
@@ -20,7 +21,6 @@ use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkPlan;
 use aos_hub_db::storage_work::StorageWorkResult;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_service::s3surface::Method as S3Method;
 use aos_hub_service::s3surface::S3Surface;
 use base64::Engine as _;
@@ -29,10 +29,10 @@ use sha2::{Digest as _, Sha256};
 use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
 use super::{
-    config::{configured, coordinates, Config},
+    config::{Config, configured, coordinates},
     protocol::{
-        self, Effect, GuardOperation, GuardReply, GuardRequest, HeadValue, Intent, Outcome,
-        Receipt, DOMAIN, GUARD_HEADER, MAX_MESSAGE, SCOPE_HEADER,
+        self, DOMAIN, Effect, GUARD_HEADER, GuardOperation, GuardReply, GuardRequest, HeadValue,
+        Intent, MAX_MESSAGE, Outcome, Receipt, SCOPE_HEADER,
     },
     storage,
 };
@@ -191,6 +191,7 @@ pub(crate) async fn lookup_delete_plan(
         expected_hash,
         expected_provider_version,
         delete_binding_write_revision,
+        ..
     } = &plan.operation
     else {
         anyhow::bail!("delete lookup requires an exact conditional claim");
@@ -501,6 +502,7 @@ pub(super) async fn execute_authorized(
             expected_size,
             expected_hash,
             expected_provider_version,
+            expected_incarnation: _,
             delete_binding_write_revision,
         } => {
             ensure!(
@@ -618,13 +620,21 @@ pub(super) async fn execute_authorized(
         )
         .await?
     } else {
-        let method = match intent.effect {
-            Effect::Put { .. } | Effect::PutPreparedControl { .. } => S3Method::Put,
-            Effect::Head => S3Method::Head,
-            Effect::ProbeHash { .. } => S3Method::Get,
+        let (url, guard_attempt_stamp) = match intent.effect {
+            Effect::Put { .. } | Effect::PutPreparedControl { .. } => {
+                if let Some(attempt) = turn.attempt {
+                    (
+                        surface.put_url_with_guard_attempt(path, attempt, now)?,
+                        Some(attempt.to_string()),
+                    )
+                } else {
+                    (surface.object_url(S3Method::Put, path, now)?, None)
+                }
+            }
+            Effect::Head => (surface.object_url(S3Method::Head, path, now)?, None),
+            Effect::ProbeHash { .. } => (surface.object_url(S3Method::Get, path, now)?, None),
             Effect::Delete { .. } => anyhow::bail!("delete bypassed its versioned dispatcher"),
         };
-        let url = surface.object_url(method, path, now)?;
         aos_hub_model::url_guard::is_safe_remote_url(&url)?;
         let mut init = RequestInit::new();
         init.with_method(match intent.effect {
@@ -634,6 +644,11 @@ pub(super) async fn execute_authorized(
             Effect::Delete { .. } => anyhow::bail!("conditional delete bypassed its dispatcher"),
         })
         .with_redirect(RequestRedirect::Manual);
+        if let Some(stamp) = guard_attempt_stamp {
+            let headers = worker::Headers::new();
+            headers.set(aos_hub_service::s3surface::S3_GUARD_ATTEMPT_HEADER, &stamp)?;
+            init.with_headers(headers);
+        }
         if let Some(bytes) = bytes.as_ref() {
             init.with_body(Some(js_sys::Uint8Array::from(bytes.as_ref()).into()));
         }

@@ -147,8 +147,10 @@ impl Database {
             activation_statements,
         } = retention;
         ensure!(
-            record.state == DirectSessionState::StagedVerified
-                && evidence.len() == record.admission.placements.len(),
+            matches!(
+                record.state,
+                DirectSessionState::StagedVerified | DirectSessionState::Promoting
+            ) && evidence.len() == record.admission.placements.len(),
             "direct baseline logical phase or required set mismatch"
         );
         let complete = record
@@ -195,18 +197,22 @@ impl Database {
         integer(record.resource_version)?
             .checked_add(1)
             .context("direct resource version exhausted")?;
+        let promotion_deadline = now.saturating_add(DEFAULT_PROMOTION_DEADLINE_SECS);
         let mut statements = vec![
             current_guard(record, now)?,
-            // Advance resource_version atomically with baseline retention so
-            // any concurrent abort or reaper reading the prior version fails
-            // CAS, and the retained baselines latch the session into promotion.
+            // Advance resource_version atomically with baseline retention and
+            // transition `promotion_state` into `'promoting'` with a bounded
+            // promotion deadline so any concurrent abort or reaper fails CAS.
             Statement::new(
                 "UPDATE direct_upload_sessions
-                 SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                 SET promotion_state = 'promoting',
+                     promotion_deadline = ?5,
+                     updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
                      resource_version = resource_version + 1
                  WHERE deployment_id = ?1 AND session_id = ?2
                    AND resource_version = ?3
                    AND state = 'staged_verified'
+                   AND promotion_state IN ('none', 'rolled_back')
                    AND expires_at > ?4
                    AND NOT EXISTS (
                      SELECT 1 FROM direct_upload_baselines
@@ -216,7 +222,8 @@ impl Database {
                     deployment,
                     record.admission.session_id,
                     integer(record.resource_version)?,
-                    now
+                    now,
+                    promotion_deadline
                 ],
             )
             .expecting(1),
@@ -301,8 +308,10 @@ impl Database {
             "invalid direct upload promotion rollback parameters"
         );
         ensure!(
-            record.state == DirectSessionState::StagedVerified
-                && !record.baselines.is_empty()
+            matches!(
+                record.state,
+                DirectSessionState::Promoting | DirectSessionState::StagedVerified
+            ) && !record.baselines.is_empty()
                 && record.abort_intent.is_none()
                 && record.completion_evidence.is_none()
                 && record.resource_version == expected_resource_version,
@@ -317,17 +326,20 @@ impl Database {
         let baseline_count = u64::try_from(record.baselines.len())?;
 
         // Bind the verified guard `notPerformed` digest into the settlement
-        // batch via a deterministic guard check and clear baselines atomically
-        // with the session version bump.
+        // batch via a deterministic guard check, record `rolled_back` promotion
+        // state, and clear baselines atomically with the session version bump.
         let statements = [
             session_identity_guard(record, now)?,
             Statement::new(
                 "UPDATE direct_upload_sessions
-                 SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                 SET promotion_state = 'rolled_back',
+                     promotion_deadline = NULL,
+                     updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
                      resource_version = resource_version + 1
                  WHERE deployment_id = ?1 AND session_id = ?2
                    AND resource_version = ?3
                    AND state = 'staged_verified'
+                   AND promotion_state IN ('promoting', 'none')
                    AND EXISTS (
                      SELECT 1 FROM direct_upload_baselines b
                      WHERE b.deployment_id = direct_upload_sessions.deployment_id

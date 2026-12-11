@@ -69,22 +69,25 @@ fn protected_mac_binds_exact_original_and_separates_request_reply_purposes() {
         .sign_body(&domain_body(REQUEST_DOMAIN, &body).unwrap())
         .unwrap();
 
-    assert!(key
-        .verify_body(&signature, &domain_body(REQUEST_DOMAIN, &body).unwrap())
-        .is_ok());
-    assert!(key
-        .verify_body(&signature, &domain_body(REPLY_DOMAIN, &body).unwrap())
-        .is_err());
+    assert!(
+        key.verify_body(&signature, &domain_body(REQUEST_DOMAIN, &body).unwrap())
+            .is_ok()
+    );
+    assert!(
+        key.verify_body(&signature, &domain_body(REPLY_DOMAIN, &body).unwrap())
+            .is_err()
+    );
     assert!(key.verify_body(&signature, &body).is_err());
 
     let mut other = request();
     other.cohort_digest = "6".repeat(64);
-    assert!(key
-        .verify_body(
+    assert!(
+        key.verify_body(
             &signature,
             &domain_body(REQUEST_DOMAIN, &serde_json::to_vec(&other).unwrap()).unwrap()
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[test]
@@ -170,9 +173,9 @@ fn issuer_request(
     fixture: &FixtureConfiguration,
     object: &super::super::super::config::Config,
 ) -> aos_hub_db::storage_authority::lease::control::IssuerRequest {
+    use aos_hub_db::storage_authority::lease::LeaseInteger;
     use aos_hub_db::storage_authority::lease::control::IssuerOperation;
     use aos_hub_db::storage_authority::lease::control::IssuerRequest;
-    use aos_hub_db::storage_authority::lease::LeaseInteger;
 
     IssuerRequest {
         protocol_version: 1,
@@ -187,6 +190,7 @@ fn issuer_request(
             )
             .unwrap(),
         },
+        ledger_receipt: None,
     }
 }
 

@@ -4,7 +4,7 @@
 //! adapter during upload; verification explicitly streams the completed object
 //! in Native mode. Hybrid keeps its existing Worker executor.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::direct_upload::DirectChecksumAlgorithm;
 use aos_hub_db::direct_upload::DirectManifestPart;
 use aos_hub_db::direct_upload::DirectPart;
@@ -25,6 +25,10 @@ pub(crate) struct NativeObject {
     pub etag: String,
     /// Actual version identifier when the provider enables versioning.
     pub provider_version: Option<String>,
+    /// Monotonic guard attempt stamp observed on `x-amz-meta-aos-guard-attempt`
+    /// metadata (`EFF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_attempt: Option<u64>,
 }
 
 /// Full-object measurement obtained by consuming a conditional read to EOF.
@@ -79,9 +83,25 @@ impl NativeS3Upload {
     /// # Errors
     /// Returns an error for failed transport, refusal or malformed coordinates.
     pub(crate) async fn create(&self, path: &str, now: i64) -> Result<String> {
-        let request = self.surface.direct_create_multipart_request(
+        self.create_with_attempt(path, None, now).await
+    }
+
+    /// Creates a multipart upload stamped with an optional monotonic guard
+    /// attempt number (`EFF-3`) in `x-amz-meta-aos-guard-attempt`.
+    ///
+    /// # Errors
+    /// Returns an error for zero attempt, failed transport, refusal, or
+    /// malformed coordinates.
+    pub(crate) async fn create_with_attempt(
+        &self,
+        path: &str,
+        attempt: Option<u64>,
+        now: i64,
+    ) -> Result<String> {
+        let request = self.surface.direct_create_multipart_request_with_attempt(
             path,
             DirectChecksumAlgorithm::Md5,
+            attempt,
             now,
             30,
         )?;
@@ -121,6 +141,7 @@ impl NativeS3Upload {
             )
             .await?;
         let version = provider_version(&response)?;
+        let guard_attempt = response_guard_attempt(&response);
         let physical = self.surface.physical_key(path)?;
         let (bucket, key) = physical
             .split_once('/')
@@ -130,6 +151,7 @@ impl NativeS3Upload {
         Ok(NativeObject {
             etag: receipt.etag,
             provider_version: version,
+            guard_attempt,
         })
     }
 
@@ -182,30 +204,54 @@ impl NativeS3Upload {
         prior_etag: Option<&str>,
         now: i64,
     ) -> Result<NativeObject> {
-        // This URL stays inside Native. The provider validates the empty body
-        // and the conditional write; clients never receive an unrestricted PUT.
-        let condition = match prior_etag {
-            Some(etag) => (
-                "if-match",
-                aos_hub_model::delivery_http::strong_if_match_etag(etag)?,
-            ),
-            None => ("if-none-match", "*".to_owned()),
-        };
-        let request = DirectSignedProviderRequest {
-            url: self.surface.object_url(s3surface::Method::Put, path, now)?,
-            required_headers: [
-                ("content-length", "0".to_owned()),
-                ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".to_owned()),
-                condition,
-            ]
-            .into_iter()
-            .map(
-                |(name, value)| aos_hub_db::direct_upload::DirectRequiredHeader {
-                    name: name.to_owned(),
-                    value,
-                },
-            )
-            .collect(),
+        self.empty_with_attempt(path, prior_etag, None, now).await
+    }
+
+    /// Writes an actual zero-byte object conditional on the observed prior
+    /// identity and stamped with an optional monotonic guard attempt (`EFF-3`).
+    ///
+    /// # Errors
+    /// Returns an error for a zero attempt, changed prior object, failed
+    /// transport, or missing ETag.
+    pub(crate) async fn empty_with_attempt(
+        &self,
+        path: &str,
+        prior_etag: Option<&str>,
+        attempt: Option<u64>,
+        now: i64,
+    ) -> Result<NativeObject> {
+        let request = if let Some(attempt) = attempt {
+            self.surface.native_empty_put_request_with_attempt(
+                path,
+                prior_etag,
+                Some(attempt),
+                now,
+            )?
+        } else {
+            // Preserve the legacy unsigned-header shape when no attempt stamp is requested.
+            let condition = match prior_etag {
+                Some(etag) => (
+                    "if-match",
+                    aos_hub_model::delivery_http::strong_if_match_etag(etag)?,
+                ),
+                None => ("if-none-match", "*".to_owned()),
+            };
+            DirectSignedProviderRequest {
+                url: self.surface.object_url(s3surface::Method::Put, path, now)?,
+                required_headers: [
+                    ("content-length", "0".to_owned()),
+                    ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".to_owned()),
+                    condition,
+                ]
+                .into_iter()
+                .map(
+                    |(name, value)| aos_hub_db::direct_upload::DirectRequiredHeader {
+                        name: name.to_owned(),
+                        value,
+                    },
+                )
+                .collect(),
+            }
         };
         let response = self
             .send(reqwest::Method::PUT, request, Some(Vec::new()))
@@ -218,6 +264,7 @@ impl NativeS3Upload {
         Ok(NativeObject {
             etag: aos_hub_model::delivery_http::strong_if_match_etag(etag)?,
             provider_version: provider_version(&response)?,
+            guard_attempt: response_guard_attempt(&response).or(attempt),
         })
     }
 
@@ -320,6 +367,7 @@ impl NativeS3Upload {
         Ok(Some(NativeObject {
             etag: aos_hub_model::delivery_http::strong_if_match_etag(&etag)?,
             provider_version: provider_version(&response)?,
+            guard_attempt: response_guard_attempt(&response),
         }))
     }
 
@@ -491,4 +539,12 @@ fn provider_version(response: &reqwest::Response) -> Result<Option<String>> {
         })
         .transpose()?
         .filter(|version| version != "null"))
+}
+
+fn response_guard_attempt(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(s3surface::S3_GUARD_ATTEMPT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(s3surface::parse_guard_attempt_header)
 }

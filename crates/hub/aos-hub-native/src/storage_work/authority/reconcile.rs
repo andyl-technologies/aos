@@ -12,8 +12,11 @@ use aos_hub_db::db::Database;
 use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
 use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
 use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
+use aos_hub_db::storage_authority::control::SignedLedgerReceipt;
 use aos_hub_db::storage_authority::control::StorageAuthorityDeniedTransition;
 use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
+use aos_hub_db::storage_authority::control::WatermarkChallengePurpose;
+use aos_hub_db::storage_authority::control::sign_ledger_receipt;
 use aos_hub_db::storage_authority::lease::control::{
     ISSUER_CONTROL_PATH, IssuerInstallation, IssuerOperation, IssuerReply, IssuerRequest,
     MAX_ISSUER_CONTROL_BYTES, sign_issuer_request, verify_issuer_reply_at_time,
@@ -204,13 +207,22 @@ impl RemoteStorageWorkClient {
         executor: &str,
         approval_plan_id: &str,
     ) -> Result<StorageAuthorityControlSynchronization> {
-        let remote = self
-            .fresh_storage_authority_watermark(authority_id.clone(), namespace.to_owned())
+        let bound = self
+            .fresh_nonce_bound_storage_authority_watermark(
+                authority_id.clone(),
+                namespace.to_owned(),
+                WatermarkChallengePurpose::Adopt,
+            )
             .await?
             .context("authority ledger has no watermark to adopt")?;
         let now = aos_hub_model::clock::now_unix_secs();
-        db.adopt_storage_authority_from_ledger(&remote, approval_plan_id, now)
-            .await?;
+        db.adopt_storage_authority_from_ledger_with_nonce(
+            &bound,
+            &self.watermark_nonces,
+            approval_plan_id,
+            now,
+        )
+        .await?;
         self.synchronize_storage_authority(db, authority_id, namespace, executor)
             .await
     }
@@ -261,34 +273,67 @@ impl RemoteStorageWorkClient {
                 == publication,
             "authority facts changed during control preflight"
         );
-        let published = if deny_gap {
-            self.deny_storage_authority_from_watermark(StorageAuthorityDeniedTransition {
-                publication: publication.clone(),
-                expected_remote: before,
-            })
+        let (published, control_receipt, signed_ledger_receipt) = if deny_gap {
+            self.deny_storage_authority_from_watermark_with_receipt(
+                StorageAuthorityDeniedTransition {
+                    publication: publication.clone(),
+                    expected_remote: before,
+                },
+            )
             .await?
         } else {
-            self.publish_storage_authority(publication.clone()).await?
+            self.publish_storage_authority_with_receipt(publication.clone())
+                .await?
         };
         require_exact_watermark(&published, &publication)?;
         let fresh = self
-            .fresh_storage_authority_watermark(authority_id.clone(), namespace.to_owned())
+            .fresh_nonce_bound_storage_authority_watermark(
+                authority_id.clone(),
+                namespace.to_owned(),
+                WatermarkChallengePurpose::Acknowledge,
+            )
             .await?
             .context("authority ledger disappeared after publication")?;
-        require_exact_watermark(&fresh, &publication)?;
+        if let Err(error) = require_exact_watermark(&fresh.watermark, &publication) {
+            self.watermark_nonces.discard(&fresh.watermark_nonce);
+            return Err(error);
+        }
 
         // Stage 2: Confirm the live issuer has durably recorded this exact
         // revision (especially denials) before acknowledging in SQL.
         let issuer_synchronized = if let Some(issuer) = issuer {
-            self.confirm_issuer_revision(issuer, &publication).await?;
+            let issuer_receipt = match signed_ledger_receipt {
+                Some(receipt) => receipt,
+                None => sign_ledger_receipt(
+                    &issuer.publisher_key,
+                    publication.authority.authority_id.clone(),
+                    publication.authority.guard_namespace_id.clone(),
+                    control_receipt,
+                )?,
+            };
+            if let Err(error) = self
+                .confirm_issuer_revision(issuer, &publication, Some(issuer_receipt))
+                .await
+            {
+                self.watermark_nonces.discard(&fresh.watermark_nonce);
+                return Err(error);
+            }
             true
         } else {
             false
         };
 
-        // Stage 3: Acknowledge in SQL only after remote confirmation completes.
-        db.reconcile_storage_authority_publication(&publication, &fresh, namespace, executor)
-            .await?;
+        // Stage 3: Acknowledge in SQL only after remote confirmation completes,
+        // consuming the single-use watermark challenge nonce (`AUTH-10`).
+        db.reconcile_storage_authority_publication_with_nonce(
+            &publication,
+            &fresh,
+            &self.watermark_nonces,
+            namespace,
+            executor,
+            aos_hub_model::clock::now_unix_secs(),
+        )
+        .await?;
 
         Ok(StorageAuthorityControlSynchronization {
             authority_id: authority_id.clone(),
@@ -304,13 +349,14 @@ impl RemoteStorageWorkClient {
         &self,
         issuer: &StorageAuthorityIssuerTarget,
         publication: &StorageAuthorityPublication,
+        ledger_receipt: Option<SignedLedgerReceipt>,
     ) -> Result<()> {
         ensure!(
             issuer.installation.authority == publication.authority,
             "issuer installation authority differs from reviewed publication"
         );
         let operation = match self
-            .issuer_request_allowing_conflict(issuer, IssuerOperation::Current)
+            .issuer_request_allowing_conflict(issuer, IssuerOperation::Current, None)
             .await
             .context("reading live issuer head before SQL acknowledgement")?
         {
@@ -359,7 +405,7 @@ impl RemoteStorageWorkClient {
         };
 
         let applied_reply = self
-            .issuer_request(issuer, operation)
+            .issuer_request(issuer, operation, ledger_receipt)
             .await
             .context("delivering reviewed authority revision to live issuer")?;
         ensure!(
@@ -373,8 +419,12 @@ impl RemoteStorageWorkClient {
         &self,
         issuer: &StorageAuthorityIssuerTarget,
         operation: IssuerOperation,
+        ledger_receipt: Option<SignedLedgerReceipt>,
     ) -> Result<IssuerReply> {
-        match self.issuer_request_raw(issuer, operation, false).await? {
+        match self
+            .issuer_request_raw(issuer, operation, ledger_receipt, false)
+            .await?
+        {
             IssuerControlOutcome::Reply(reply) => Ok(reply),
             IssuerControlOutcome::NotInstalled => {
                 anyhow::bail!("live authority issuer returned status 409 Conflict")
@@ -386,14 +436,17 @@ impl RemoteStorageWorkClient {
         &self,
         issuer: &StorageAuthorityIssuerTarget,
         operation: IssuerOperation,
+        ledger_receipt: Option<SignedLedgerReceipt>,
     ) -> Result<IssuerControlOutcome> {
-        self.issuer_request_raw(issuer, operation, true).await
+        self.issuer_request_raw(issuer, operation, ledger_receipt, true)
+            .await
     }
 
     async fn issuer_request_raw(
         &self,
         issuer: &StorageAuthorityIssuerTarget,
         operation: IssuerOperation,
+        ledger_receipt: Option<SignedLedgerReceipt>,
         allow_uninstalled_conflict: bool,
     ) -> Result<IssuerControlOutcome> {
         let uncertainty = issuer.clock_uncertainty.get();
@@ -417,6 +470,7 @@ impl RemoteStorageWorkClient {
                     .context("issuer request deadline overflowed")?,
             )?,
             operation,
+            ledger_receipt,
         };
         let body = serde_json::to_vec(&request)?;
         let signature = sign_issuer_request(&issuer.publisher_key, &body)?;

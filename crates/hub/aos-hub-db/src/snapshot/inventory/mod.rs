@@ -133,17 +133,31 @@ static GENERATION30_SOURCE: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static COVERAGE: LazyLock<String> = LazyLock::new(|| {
+static GENERATION31_COVERAGE: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION30_COVERAGE.as_str(),
         include_str!("coverage-v31-delta.tsv"),
     ]
     .concat()
 });
-static SOURCE: LazyLock<String> = LazyLock::new(|| {
+static GENERATION31_SOURCE: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION30_SOURCE.as_str(),
         include_str!("../schema-v31-delta.tsv"),
+    ]
+    .concat()
+});
+static COVERAGE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION31_COVERAGE.as_str(),
+        include_str!("coverage-v32-delta.tsv"),
+    ]
+    .concat()
+});
+static SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION31_SOURCE.as_str(),
+        include_str!("../schema-v32-delta.tsv"),
     ]
     .concat()
 });
@@ -334,18 +348,31 @@ impl ObjectRequirementsCoverage {
         )
     }
 
-    /// Admits the current generation-thirty-one coverage, including cache GC
+    /// Admits the generation-thirty-one coverage, including cache GC
     /// durable leases, receipt settlement, per-location quota charges, leak
     /// ledger, and cache multipart upload rows.
     ///
     /// # Errors
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current31() -> Result<Self> {
+        Self::from_generation_contract(
+            GENERATION31_COVERAGE.as_str(),
+            GENERATION31_SOURCE.as_str(),
+            31,
+        )
+    }
+
+    /// Admits the current generation-thirty-two coverage, including direct-upload
+    /// promotion tracking and durable reaper claim leases.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current32() -> Result<Self> {
         Self::from_contract(COVERAGE.as_str())
     }
 
     fn from_contract(coverage: &str) -> Result<Self> {
-        Self::from_generation_contract(coverage, SOURCE.as_str(), 31)
+        Self::from_generation_contract(coverage, SOURCE.as_str(), 32)
     }
 
     fn from_generation_contract(coverage: &str, source: &str, generation: usize) -> Result<Self> {

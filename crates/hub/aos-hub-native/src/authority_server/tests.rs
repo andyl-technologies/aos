@@ -85,6 +85,23 @@ impl HttpFixture {
     }
 
     fn request(&self, operation: IssuerOperation, nonce: char) -> IssuerRequest {
+        let ledger_receipt = match &operation {
+            IssuerOperation::Publish(publication) => Some(
+                aos_hub_db::storage_authority::control::SignedLedgerReceipt::from_publication(
+                    &self.server.inner.ledger_receipt_key,
+                    publication,
+                )
+                .unwrap(),
+            ),
+            IssuerOperation::Deny(denial) => Some(
+                aos_hub_db::storage_authority::control::SignedLedgerReceipt::from_publication(
+                    &self.server.inner.ledger_receipt_key,
+                    &denial.publication,
+                )
+                .unwrap(),
+            ),
+            _ => None,
+        };
         IssuerRequest {
             protocol_version: 1,
             installation: self.file.marker.clone(),
@@ -92,6 +109,7 @@ impl HttpFixture {
             issued_at: integer(100),
             expires_at: integer(130),
             operation,
+            ledger_receipt,
         }
     }
 
@@ -141,6 +159,7 @@ fn test_server(
             journal,
             installation: file.marker.clone(),
             publisher_key: StorageWorkKey::new([11; 32]).unwrap(),
+            ledger_receipt_key: StorageWorkKey::new([14; 32]).unwrap(),
             renewal_key: StorageWorkKey::new([12; 32]).unwrap(),
             signer: EpochLeaseSigningKey::from_bytes(signing_key_id.clone(), &seed).unwrap(),
             verifier: EpochLeaseVerifier::from_bytes(signing_key_id.clone(), &public).unwrap(),
@@ -533,6 +552,7 @@ async fn default_disabled_issuance_and_serving_missing_or_changed_files_fail_clo
         renewal_key_file: renewal,
         signing_seed_file: seed,
         signing_key_id: "fixture-authority-signing-v1".into(),
+        ledger_receipt_key_file: None,
         tls: None,
     };
     assert!(AuthorityServer::open(&configuration).is_err());
@@ -725,6 +745,7 @@ async fn final_time_after_reply_signing_refuses_expired_token_and_preserves_comm
             cohort: cohort(&publication()),
             requested_not_after: integer(120),
         },
+        ledger_receipt: None,
     };
     let bytes = serde_json::to_vec(&request).unwrap();
     let signature = sign_issuer_request(&server.inner.renewal_key, &bytes).unwrap();
@@ -742,4 +763,102 @@ async fn final_time_after_reply_signing_refuses_expired_token_and_preserves_comm
     assert_eq!(retained.journal.last_sequence.get(), 1);
     assert_eq!(retained.journal.largest_issued_expiry.get(), 120);
     task.abort();
+}
+
+#[tokio::test]
+async fn publish_and_deny_require_verified_ledger_receipt_and_persist_it() {
+    let mut fixture = HttpFixture::new().await;
+    let denied = next_publication(&publication(), StorageAuthorityAdmissionState::Blocked);
+
+    // Publish without a ledger receipt MUST be rejected before touching SQLite.
+    let mut missing_receipt = fixture.request(IssuerOperation::Publish(denied.clone()), '1');
+    missing_receipt.ledger_receipt = None;
+    assert_eq!(
+        fixture.send(&missing_receipt, "publisher").await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture
+            .file
+            .reopen()
+            .unwrap()
+            .load()
+            .unwrap()
+            .journal
+            .generation
+            .get(),
+        1
+    );
+
+    // Publish with a ledger receipt signed by the wrong key (even the publisher key!)
+    // MUST be rejected when `ledger_receipt_key` is distinct.
+    let mut forged_receipt = fixture.request(IssuerOperation::Publish(denied.clone()), '2');
+    forged_receipt.ledger_receipt = Some(
+        aos_hub_db::storage_authority::control::SignedLedgerReceipt::from_publication(
+            &fixture.server.inner.publisher_key,
+            &denied,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        fixture.send(&forged_receipt, "publisher").await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture
+            .file
+            .reopen()
+            .unwrap()
+            .load()
+            .unwrap()
+            .journal
+            .generation
+            .get(),
+        1
+    );
+
+    // Deny without a ledger receipt MUST also be rejected.
+    let mut missing_deny_receipt = fixture.request(
+        IssuerOperation::Deny(StorageAuthorityDeniedTransition {
+            publication: denied.clone(),
+            expected_remote: Some(StorageAuthorityRemoteWatermark {
+                authority_id: publication().authority.authority_id,
+                guard_namespace_id: publication().authority.guard_namespace_id,
+                generation: 1,
+                digest: publication().digest,
+            }),
+        }),
+        '3',
+    );
+    missing_deny_receipt.ledger_receipt = None;
+    assert_eq!(
+        fixture
+            .send(&missing_deny_receipt, "publisher")
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Valid ledger-signed receipt succeeds, returns its digest, and survives restart.
+    let valid_request = fixture.request(IssuerOperation::Publish(denied.clone()), '4');
+    let expected_digest = aos_hub_db::storage_authority::canonical_digest(
+        valid_request.ledger_receipt.as_ref().unwrap(),
+    )
+    .unwrap();
+    let reply = fixture.verified(&valid_request, "publisher").await;
+    assert_eq!(
+        reply.ledger_receipt_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+    assert_eq!(reply.current.journal.generation.get(), 2);
+
+    fixture.restart().await;
+    let persisted = fixture
+        .file
+        .reopen()
+        .unwrap()
+        .load_ledger_receipt(2)
+        .unwrap()
+        .expect("durable ledger receipt must survive restart");
+    assert_eq!(Some(persisted), valid_request.ledger_receipt);
 }

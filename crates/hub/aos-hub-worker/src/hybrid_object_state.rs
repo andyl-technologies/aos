@@ -767,6 +767,7 @@ mod tests {
             etag: original.expected_etag.clone(),
             version: original.expected_provider_version.clone().unwrap(),
             guard_attempt: None,
+            guard_incarnation: None,
         };
         assert!(matches_delete_observation(&original, &provider));
 
@@ -1190,6 +1191,7 @@ mod tests {
             etag: del_claim.expected_etag.clone(),
             version: del_claim.expected_provider_version.clone().unwrap(),
             guard_attempt: None,
+            guard_incarnation: None,
         };
         assert_eq!(
             settle_unknown_pending_delete(
@@ -1205,6 +1207,7 @@ mod tests {
             etag: del_claim.expected_etag,
             version: "newer-upload-version".into(),
             guard_attempt: None,
+            guard_incarnation: None,
         };
         assert_eq!(
             settle_unknown_pending_delete(

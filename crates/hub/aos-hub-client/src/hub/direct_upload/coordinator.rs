@@ -314,6 +314,7 @@ impl DirectUploadCoordinator {
                     DirectSessionState::Freezing
                         | DirectSessionState::CompletingStaging
                         | DirectSessionState::StagedVerified
+                        | DirectSessionState::Promoting
                         | DirectSessionState::Committed
                 )
             }) {

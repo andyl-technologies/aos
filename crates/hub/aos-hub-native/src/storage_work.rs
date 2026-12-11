@@ -198,6 +198,7 @@ pub struct RemoteStorageWorkClient {
     published_bindings: RwLock<BTreeMap<i64, StorageBindingSnapshot>>,
     authority_issuer: Option<StorageAuthorityIssuerTarget>,
     issuer_clock_floor: std::sync::atomic::AtomicI64,
+    watermark_nonces: aos_hub_db::storage_authority::control::WatermarkNonceTracker,
 }
 
 impl RemoteStorageWorkClient {
@@ -272,6 +273,7 @@ impl RemoteStorageWorkClient {
             published_bindings: RwLock::new(BTreeMap::new()),
             authority_issuer: None,
             issuer_clock_floor: std::sync::atomic::AtomicI64::new(0),
+            watermark_nonces: aos_hub_db::storage_authority::control::WatermarkNonceTracker::new(),
         })
     }
 
@@ -3676,6 +3678,7 @@ impl SurfaceWrite for HybridR2MultipartWriter {
                 delete_binding_write_revision: None,
                 expected_hash: expected.content_hash.clone(),
                 expected_provider_version: expected.expected_provider_version.clone(),
+                expected_incarnation: expected.expected_incarnation,
             },
             aos_hub_model::clock::now_unix_secs(),
         )?;

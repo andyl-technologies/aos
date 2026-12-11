@@ -456,8 +456,10 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         {
             return Ok(());
         }
-        let post_permit = record.state == DirectSessionState::StagedVerified
-            && record.complete_intent.is_some()
+        let post_permit = matches!(
+            record.state,
+            DirectSessionState::Promoting | DirectSessionState::StagedVerified
+        ) && record.complete_intent.is_some()
             && record.baselines.len() == record.admission.placements.len();
         if metadata_phase == Some(DirectPositiveMetadataPhase::Commit)
             || (metadata_phase == Some(DirectPositiveMetadataPhase::Freeze) && post_permit)

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_hub_db::db::BindingRecord;
 use aos_hub_db::db::Database;
 use aos_hub_db::storage_work::StorageWorkOperation;
@@ -176,6 +176,7 @@ impl SurfaceWrite for FrozenR2Surface {
                 delete_binding_write_revision: None,
                 expected_hash: expected.content_hash.clone(),
                 expected_provider_version: expected.expected_provider_version.clone(),
+                expected_incarnation: expected.expected_incarnation,
             })
             .await?;
         match outcome {

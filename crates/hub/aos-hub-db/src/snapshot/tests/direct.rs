@@ -110,6 +110,7 @@ fn original_row(admission: &DirectUploadAdmission) -> Row {
             ("declared_dependency_phase", Value::Text("content".into())),
             ("state", Value::Text("admitted".into())),
             ("expires_at", Value::Int(1000)),
+            ("promotion_state", Value::Text("none".into())),
         ],
     )
 }
@@ -159,12 +160,14 @@ fn changed_scalar_source_owner_domain_phase_or_state_rejects_closed_admission() 
         ("state", Value::Text("settled_after_expiry".into())),
         ("completed_at", Value::Int(100)),
     ] {
-        assert!(classifier()
-            .classify(
-                "direct_upload_sessions",
-                &change(source.clone(), column, value)
-            )
-            .is_err());
+        assert!(
+            classifier()
+                .classify(
+                    "direct_upload_sessions",
+                    &change(source.clone(), column, value)
+                )
+                .is_err()
+        );
     }
 }
 
@@ -179,12 +182,14 @@ fn opaque_unknown_duplicate_and_noncanonical_direct_json_rejects() {
         json.replacen('{', "{\"sessionId\":\"changed\",", 1),
         serde_json::to_string_pretty(&original).unwrap(),
     ] {
-        assert!(classifier()
-            .classify(
-                "direct_upload_sessions",
-                &change(source.clone(), "admission_json", Value::Text(value))
-            )
-            .is_err());
+        assert!(
+            classifier()
+                .classify(
+                    "direct_upload_sessions",
+                    &change(source.clone(), "admission_json", Value::Text(value))
+                )
+                .is_err()
+        );
     }
 }
 
@@ -223,9 +228,11 @@ fn completion_intent_pins_original_cas_and_canonical_manifests() {
             ),
         ],
     );
-    assert!(classifier()
-        .classify("direct_upload_completion_intents", &input)
-        .is_ok());
+    assert!(
+        classifier()
+            .classify("direct_upload_completion_intents", &input)
+            .is_ok()
+    );
     let mut changed = complete;
     changed.expected_resource_version = WireInteger::new(2);
     let input = row(
@@ -243,9 +250,11 @@ fn completion_intent_pins_original_cas_and_canonical_manifests() {
             ),
         ],
     );
-    assert!(classifier()
-        .classify("direct_upload_completion_intents", &input)
-        .is_err());
+    assert!(
+        classifier()
+            .classify("direct_upload_completion_intents", &input)
+            .is_err()
+    );
 }
 
 #[test]

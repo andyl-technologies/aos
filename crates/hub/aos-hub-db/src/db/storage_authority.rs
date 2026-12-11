@@ -301,6 +301,32 @@ impl Database {
         ]).await
     }
 
+    /// Adopts a nonce-bound remote ledger watermark into SQL after verifying
+    /// and consuming its single-use reconciler challenge nonce (`AUTH-10`).
+    ///
+    /// Consuming the nonce inside `nonces` ensures a stale, replayed, or
+    /// pre-crash watermark answer can never replace a reviewed SQL decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the nonce is unknown, expired, already consumed, or
+    /// bound to a different authority/namespace/purpose, or if SQL adoption fails.
+    pub async fn adopt_storage_authority_from_ledger_with_nonce(
+        &self,
+        bound: &crate::storage_authority::control::NonceBoundStorageAuthorityWatermark,
+        nonces: &crate::storage_authority::control::WatermarkNonceTracker,
+        approval_plan_id: &str,
+        now: i64,
+    ) -> Result<StorageAuthorityAdmissionRecord> {
+        nonces.consume(
+            bound,
+            crate::storage_authority::control::WatermarkChallengePurpose::Adopt,
+            now,
+        )?;
+        self.adopt_storage_authority_from_ledger(&bound.watermark, approval_plan_id, now)
+            .await
+    }
+
     /// Adopts a remote ledger watermark that is ahead of or forked from a
     /// restored SQL database in one reviewed operator transaction (`AUTH-2`).
     ///
@@ -368,6 +394,15 @@ impl Database {
                 &vals![remote.authority_id.as_str()],
             )
             .await?;
+        if let Some(ack_gen) = existing_head
+            .as_ref()
+            .and_then(|row| row.get::<Option<i64>>(1).ok().flatten())
+        {
+            ensure!(
+                remote.generation >= ack_gen,
+                "cannot adopt stale remote ledger watermark behind SQL acknowledged generation"
+            );
+        }
         if let Some(desired) = self
             .desired_storage_authority_admission(&remote.authority_id)
             .await?

@@ -218,7 +218,7 @@ async fn contract_covers_the_actual_production_initializer() {
             .values()
             .map(|table| table.columns.len())
             .sum::<usize>(),
-        3004
+        3010
     );
     assert_eq!(tables.len(), contracts.len());
 
@@ -1030,7 +1030,7 @@ fn native_upload_journal_adds_current_columns_without_changing_twelve() {
     );
     assert_eq!(historical.manifest().migration_digests, digests()[..12]);
     assert!(!historical.tables.contains_key("native_direct_uploads"));
-    assert_eq!(current.tables["native_direct_uploads"].columns.len(), 14);
+    assert_eq!(current.tables["native_direct_uploads"].columns.len(), 16);
     assert_eq!(
         current.tables["native_direct_uploads"].columns[12].rule,
         "private_json"

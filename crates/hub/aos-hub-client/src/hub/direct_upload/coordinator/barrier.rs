@@ -502,7 +502,8 @@ impl DirectUploadCoordinator {
                 }
                 DirectSessionState::Freezing
                 | DirectSessionState::CompletingStaging
-                | DirectSessionState::StagedVerified => {
+                | DirectSessionState::StagedVerified
+                | DirectSessionState::Promoting => {
                     waiting.insert(status.session.session_id.clone(), false);
                 }
                 DirectSessionState::BlockedUnknown => {

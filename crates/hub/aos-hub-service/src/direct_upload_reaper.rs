@@ -27,10 +27,12 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
 use aos_hub_db::db::{
-    Database, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE, NativeDirectUploadRecord,
+    DEFAULT_REAP_LEASE_SECONDS, Database, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE,
+    NativeDirectUploadRecord,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Durable `instance_config` key storing the serialized [`DirectUploadReapCursor`].
 pub const DIRECT_UPLOAD_REAP_CURSOR_CONFIG_KEY: &str = "direct_upload_reap_cursor";
@@ -56,6 +58,8 @@ pub struct DirectUploadReapConfig {
     pub page_size: u32,
     /// Maximum pages scanned per table in one sweep (`>= 1`).
     pub max_pages: u32,
+    /// Durable claim lease duration in seconds (`>= 1`).
+    pub lease_seconds: i64,
 }
 
 impl Default for DirectUploadReapConfig {
@@ -64,6 +68,7 @@ impl Default for DirectUploadReapConfig {
             safety_grace_seconds: DEFAULT_REAP_SAFETY_GRACE_SECONDS,
             page_size: DEFAULT_REAP_PAGE_SIZE,
             max_pages: DEFAULT_REAP_MAX_PAGES,
+            lease_seconds: DEFAULT_REAP_LEASE_SECONDS,
         }
     }
 }
@@ -81,6 +86,10 @@ impl DirectUploadReapConfig {
         ensure!(
             self.max_pages >= 1,
             "direct upload reaper max pages must be at least 1"
+        );
+        ensure!(
+            self.lease_seconds >= 1,
+            "direct upload reaper lease seconds must be at least 1"
         );
         Ok(())
     }
@@ -172,6 +181,25 @@ pub trait DirectUploadReapHook: Send + Sync {
         now: i64,
     ) -> Result<()>;
 
+    /// Attempts provider or broker cleanup for one claimed overdue
+    /// `direct_upload_sessions` row and optionally returns a 64-hex canonical
+    /// settlement receipt digest binding the verified disposal evidence.
+    ///
+    /// Defaults to invoking [`Self::on_expired_direct_session`] and returning
+    /// `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the optional provider or broker cleanup fails.
+    async fn on_expired_direct_session_with_receipt(
+        &self,
+        session: &ExpiredDirectUploadSession,
+        now: i64,
+    ) -> Result<Option<String>> {
+        self.on_expired_direct_session(session, now).await?;
+        Ok(None)
+    }
+
     /// Attempts provider cleanup for one claimed overdue
     /// `native_direct_uploads` row.
     ///
@@ -228,26 +256,35 @@ pub struct DirectUploadReaper {
     db: Arc<Database>,
     config: DirectUploadReapConfig,
     hook: Option<Arc<dyn DirectUploadReapHook>>,
+    owner_id: String,
     cursor: Mutex<DirectUploadReapCursor>,
 }
 
 impl DirectUploadReaper {
-    /// Constructs a reaper using [`DirectUploadReapConfig::default`] and no
-    /// external cleanup hook.
+    /// Constructs a reaper using [`DirectUploadReapConfig::default`], a fresh
+    /// unique lease owner identifier, and no external cleanup hook.
     #[must_use]
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
             config: DirectUploadReapConfig::default(),
             hook: None,
+            owner_id: format!("reaper-{}", Uuid::new_v4()),
             cursor: Mutex::new(DirectUploadReapCursor::default()),
         }
     }
 
-    /// Overrides the sweep page size, page budget, and safety grace.
+    /// Overrides the sweep page size, page budget, safety grace, and claim lease duration.
     #[must_use]
     pub fn with_config(mut self, config: DirectUploadReapConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Overrides the durable claim lease owner identity used by this reaper.
+    #[must_use]
+    pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Self {
+        self.owner_id = owner_id.into();
         self
     }
 
@@ -285,11 +322,12 @@ impl DirectUploadReaper {
                     .unwrap_or_default()
             }
         };
-        let report = reap_expired_direct_uploads_with_cursor(
+        let report = reap_expired_direct_uploads_with_cursor_and_owner(
             &self.db,
             now,
             self.config,
             self.hook.as_deref(),
+            &self.owner_id,
             &mut cursor,
         )
         .await?;
@@ -385,8 +423,33 @@ pub async fn reap_expired_direct_uploads_with_cursor(
     hook: Option<&dyn DirectUploadReapHook>,
     cursor: &mut DirectUploadReapCursor,
 ) -> Result<DirectUploadReapReport> {
+    let owner_id = format!("reaper-{}", Uuid::new_v4());
+    reap_expired_direct_uploads_with_cursor_and_owner(db, now, config, hook, &owner_id, cursor)
+        .await
+}
+
+/// Reaps one bounded sweep of expired non-terminal `direct_upload_sessions`
+/// and `native_direct_uploads` rows at Unix timestamp `now`, acquiring durable
+/// claim leases under `owner_id` and resuming from/updating `cursor`.
+///
+/// # Errors
+///
+/// Returns an error for an invalid timestamp, invalid [`DirectUploadReapConfig`],
+/// invalid `owner_id`, or a database error while listing candidate pages.
+pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: Option<&dyn DirectUploadReapHook>,
+    owner_id: &str,
+    cursor: &mut DirectUploadReapCursor,
+) -> Result<DirectUploadReapReport> {
     config.validate()?;
     ensure!(now > 0, "direct upload reap timestamp must be positive");
+    ensure!(
+        !owner_id.is_empty() && owner_id.len() <= 128,
+        "direct upload reaper owner id is invalid"
+    );
     let cutoff = now.saturating_sub(config.safety_grace_seconds);
     if cutoff <= 0 {
         return Ok(DirectUploadReapReport::default());
@@ -446,7 +509,13 @@ pub async fn reap_expired_direct_uploads_with_cursor(
             after_session_id.clone_from(&candidate.session_id);
 
             let claimed = match db
-                .claim_expired_direct_upload_session_for_abort(candidate, direct_horizon, now)
+                .claim_expired_direct_upload_session_for_abort_leased(
+                    candidate,
+                    direct_horizon,
+                    now,
+                    owner_id,
+                    config.lease_seconds,
+                )
                 .await
             {
                 Ok(Some(claimed)) => claimed,
@@ -465,20 +534,34 @@ pub async fn reap_expired_direct_uploads_with_cursor(
                     continue;
                 }
             };
-            if let Some(hook) = hook
-                && let Err(error) = hook.on_expired_direct_session(&claimed, now).await
-            {
-                tracing::warn!(
-                    deployment_id = %claimed.deployment_id,
-                    session_id = %claimed.session_id,
-                    error = %format!("{error:#}"),
-                    "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
-                );
-                report.hook_failures = report.hook_failures.saturating_add(1);
-                continue;
-            }
+            let receipt_digest = if let Some(hook) = hook {
+                match hook
+                    .on_expired_direct_session_with_receipt(&claimed, now)
+                    .await
+                {
+                    Ok(digest) => digest,
+                    Err(error) => {
+                        tracing::warn!(
+                            deployment_id = %claimed.deployment_id,
+                            session_id = %claimed.session_id,
+                            error = %format!("{error:#}"),
+                            "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                        );
+                        report.hook_failures = report.hook_failures.saturating_add(1);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let settled = db
-                .reap_expired_direct_upload_session(&claimed, direct_horizon, now)
+                .reap_expired_direct_upload_session_with_evidence(
+                    &claimed,
+                    direct_horizon,
+                    now,
+                    Some(owner_id),
+                    receipt_digest.as_deref(),
+                )
                 .await;
 
             match settled {
@@ -582,7 +665,12 @@ pub async fn reap_expired_direct_uploads_with_cursor(
             }
 
             let claimed = match db
-                .claim_expired_native_direct_upload_for_abort(candidate)
+                .claim_expired_native_direct_upload_for_abort_leased(
+                    candidate,
+                    now,
+                    owner_id,
+                    config.lease_seconds,
+                )
                 .await
             {
                 Ok(Some(claimed)) => claimed,
@@ -614,7 +702,12 @@ pub async fn reap_expired_direct_uploads_with_cursor(
                 continue;
             }
             let settled = db
-                .reap_expired_native_direct_upload(&claimed, meta.cache_ticket_id.as_deref(), now)
+                .reap_expired_native_direct_upload_leased(
+                    &claimed,
+                    meta.cache_ticket_id.as_deref(),
+                    now,
+                    Some(owner_id),
+                )
                 .await;
 
             match settled {
@@ -1281,6 +1374,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             },
             None,
         )
@@ -1414,6 +1508,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 1,
                 max_pages: 1,
+                ..Default::default()
             },
             None,
         )
@@ -1452,6 +1547,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 10,
                 max_pages: 4,
+                ..Default::default()
             },
             None,
         )
@@ -1532,6 +1628,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             },
             Some(hook.as_ref()),
         )
@@ -1620,6 +1717,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             })
             .with_hook(hook.clone());
 
@@ -1709,6 +1807,7 @@ mod tests {
             safety_grace_seconds: 60,
             page_size: 1,
             max_pages: 2,
+            ..Default::default()
         });
 
         let sweep1 = reaper.reap(500).await.unwrap();
@@ -1840,6 +1939,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             },
             Some(hook.as_ref()),
         )
@@ -1956,6 +2056,7 @@ mod tests {
             safety_grace_seconds: 50,
             page_size: 1,
             max_pages: 1,
+            ..Default::default()
         };
         // Sweep 1 at now = 250 (cutoff = 200): horizon freezes at 200.
         // Should reap `zzz-first-100` (expires_at = 100) and persist cursor!

@@ -951,7 +951,7 @@ async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
             .unwrap()
             .unwrap()
             .state,
-        DirectSessionState::StagedVerified
+        DirectSessionState::Promoting
     );
     let absent = db
         .backend

@@ -452,6 +452,7 @@ fn precondition(evidence: &crate::fetch::SurfaceObjectEvidence) -> SurfaceDelete
         etag: evidence.strong_etag.clone(),
         content_hash: Some(format!("sha256:{}", hex::encode(evidence.sha256))),
         size: Some(evidence.size),
+        expected_incarnation: None,
     }
 }
 
