@@ -4,7 +4,8 @@
 ##! proof is one), and runs the model's axiom audit. Each model's executable
 ##! then replays its conformance vectors, which the implementation of each
 ##! part must reproduce. See `docs/engineering/sandbox/formal-model.md`,
-##! `docs/engineering/hub/formal-model.md`, and `formal/terrane/Terrane.lean`.
+##! `docs/engineering/hub/formal-model.md`, `docs/engineering/crucible/formal-model.md`,
+##! and `formal/terrane/Terrane.lean`.
 {pkgs}: let
   # Lake's build directory is local state, never model source.
   modelSource = name:
@@ -155,5 +156,26 @@ in {
       name = "terrane";
       executable = "terrane-model";
     };
+  };
+
+  crucible = mkModelCheck {
+    name = "crucible";
+    library = "Crucible";
+
+    # One file per command holds its cases. The executable replays them all
+    # in a single process and fails on a differing answer, a file with no
+    # command, or a command with no file.
+    replay = ''
+      if ! .lake/build/bin/crucible-model replay vectors > "$out/vectors"; then
+        cat "$out/vectors" >&2
+        exit 1
+      fi
+      cat "$out/vectors"
+
+      table=vectors/programs.json
+      jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
+      jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
+      for f in vectors/*.json; do basename "$f" .json; done | sort > tree-commands
+    '';
   };
 }

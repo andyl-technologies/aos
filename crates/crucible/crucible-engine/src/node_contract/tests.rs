@@ -5,11 +5,17 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crucible_node_format::{
     CaptureOwnerId, ExactTiming, ExecutionOwnerId, Id, NodeDescriptor, NodeId as ContractNodeId,
     Position, ProviderKind, QuantizedTiming, QuantumGridSpec, StepStopReason, TimingModel, U64,
     hash,
+};
+
+use crate::formal_trace::{
+    FormalEventSink, FormalTraceEvent, NoopFormalEventSink, TraceChannel, TraceChannelMask,
+    TraceProfile, VecFormalEventSink,
 };
 
 use super::*;
@@ -307,5 +313,313 @@ fn failed_activation_rolls_back_previously_activated_nodes_in_reverse_order() ->
         barrier.step_node(&ContractNodeId::new("node-0")?, Position::at_ps(1_000)),
         Err(NodeContractError::BarrierNotActive { .. })
     ));
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct LifecycleRunSnapshot {
+    receipt: WorldActivationReceipt,
+    exact_step: NodeStepOutcome,
+    kvm_step: NodeStepOutcome,
+    paused_pos: Position,
+    checkpoint: NodeCheckpoint,
+    post_ckpt_step: NodeStepOutcome,
+    restored_pos: Position,
+    final_state: BarrierState,
+    node_trace: Vec<Event>,
+}
+
+fn run_successful_lifecycle(
+    sink: Option<Arc<dyn FormalEventSink>>,
+) -> Result<LifecycleRunSnapshot, Box<dyn Error>> {
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let mut barrier = WorldActivationBarrier::new(Id::new("world/formal-ok")?, U64::new(7));
+    if let Some(sink) = sink {
+        barrier = barrier.with_formal_sink(sink);
+    }
+
+    let qemu_id = ContractNodeId::new("node-a-qemu")?;
+    let kvm_id = ContractNodeId::new("node-b-kvm")?;
+    barrier.register_node(Box::new(StubNode::quantized(
+        "node-b-kvm",
+        1_000_000,
+        Rc::clone(&trace),
+    )?))?;
+    barrier.register_node(Box::new(StubNode::exact("node-a-qemu", Rc::clone(&trace))?))?;
+
+    let receipt = barrier.activate_all(Position::ZERO)?;
+    let exact_step = barrier.step_node(&qemu_id, Position::at_ps(123_456))?;
+    let kvm_step = barrier.step_node(&kvm_id, Position::at_ps(2_000_000))?;
+    let paused_pos = barrier.pause_node(&qemu_id)?;
+    let checkpoint = barrier.capture_node_checkpoint(&qemu_id, &Id::new("ckpt/0")?)?;
+    let post_ckpt_step = barrier.step_node(&qemu_id, Position::at_ps(300_000))?;
+    let restored_pos = barrier.restore_node_checkpoint(&checkpoint)?;
+    barrier.shutdown_all()?;
+
+    let final_state = barrier.state();
+    let node_trace = trace.borrow().clone();
+    Ok(LifecycleRunSnapshot {
+        receipt,
+        exact_step,
+        kvm_step,
+        paused_pos,
+        checkpoint,
+        post_ckpt_step,
+        restored_pos,
+        final_state,
+        node_trace,
+    })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RollbackRunSnapshot {
+    failed_node: ContractNodeId,
+    cause: String,
+    rolled_back_nodes: Vec<ContractNodeId>,
+    rollback_errors: Vec<(ContractNodeId, String)>,
+    final_state: BarrierState,
+    node_trace: Vec<Event>,
+}
+
+fn run_rollback_scenario(
+    sink: Option<Arc<dyn FormalEventSink>>,
+) -> Result<RollbackRunSnapshot, Box<dyn Error>> {
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let mut barrier = WorldActivationBarrier::new(Id::new("world/formal-fail")?, U64::new(3));
+    if let Some(sink) = sink {
+        barrier = barrier.with_formal_sink(sink);
+    }
+
+    barrier.register_node(Box::new(StubNode::exact("node-0", Rc::clone(&trace))?))?;
+    barrier.register_node(Box::new(StubNode::quantized(
+        "node-1",
+        1_000_000,
+        Rc::clone(&trace),
+    )?))?;
+    barrier.register_node(Box::new(
+        StubNode::quantized("node-2", 1_000_000, Rc::clone(&trace))?
+            .with_activation_failure("host kernel lacks KVM_CAP_CRUCIBLE_CLOCK_V1"),
+    ))?;
+    barrier.register_node(Box::new(StubNode::exact("node-3", Rc::clone(&trace))?))?;
+
+    let failure = barrier
+        .activate_all(Position::ZERO)
+        .err()
+        .ok_or("expected activation failure")?;
+
+    let node_trace = trace.borrow().clone();
+    Ok(RollbackRunSnapshot {
+        failed_node: failure.failed_node,
+        cause: failure.cause.to_string(),
+        rolled_back_nodes: failure.rolled_back_nodes,
+        rollback_errors: failure
+            .rollback_errors
+            .into_iter()
+            .map(|(id, err)| (id, err.to_string()))
+            .collect(),
+        final_state: barrier.state(),
+        node_trace,
+    })
+}
+
+#[test]
+fn formal_sink_does_not_perturb_successful_barrier_lifecycle_and_emits_exact_trace() -> TestResult {
+    let none_run = run_successful_lifecycle(None)?;
+    let noop_run = run_successful_lifecycle(Some(Arc::new(NoopFormalEventSink)))?;
+    let vec_sink = Arc::new(VecFormalEventSink::from_profile(TraceProfile::FullDebug));
+    let full_run = run_successful_lifecycle(Some(vec_sink.clone()))?;
+
+    assert_eq!(none_run, noop_run);
+    assert_eq!(none_run, full_run);
+
+    assert_eq!(
+        vec_sink.snapshot(),
+        vec![
+            FormalTraceEvent::BarrierNodeRegistered {
+                world_id: "world/formal-ok".to_owned(),
+                barrier_epoch: 7,
+                node_id: "node-b-kvm".to_owned(),
+                is_exact: false,
+            },
+            FormalTraceEvent::BarrierNodeRegistered {
+                world_id: "world/formal-ok".to_owned(),
+                barrier_epoch: 7,
+                node_id: "node-a-qemu".to_owned(),
+                is_exact: true,
+            },
+            FormalTraceEvent::BarrierActivationStarted {
+                world_id: "world/formal-ok".to_owned(),
+                barrier_epoch: 7,
+                time_ps: 0,
+                node_order: vec!["node-a-qemu".to_owned(), "node-b-kvm".to_owned()],
+            },
+            FormalTraceEvent::BarrierNodeActivated {
+                node_id: "node-a-qemu".to_owned(),
+                time_ps: 0,
+            },
+            FormalTraceEvent::BarrierNodeActivated {
+                node_id: "node-b-kvm".to_owned(),
+                time_ps: 0,
+            },
+            FormalTraceEvent::BarrierActivated {
+                world_id: "world/formal-ok".to_owned(),
+                barrier_epoch: 7,
+                node_count: 2,
+            },
+            FormalTraceEvent::BarrierNodeStepped {
+                node_id: "node-a-qemu".to_owned(),
+                ceiling_ps: 123_456,
+                reached_ps: 123_456,
+            },
+            FormalTraceEvent::BarrierNodeStepped {
+                node_id: "node-b-kvm".to_owned(),
+                ceiling_ps: 2_000_000,
+                reached_ps: 2_000_000,
+            },
+            FormalTraceEvent::BarrierNodePaused {
+                node_id: "node-a-qemu".to_owned(),
+            },
+            FormalTraceEvent::BarrierNodeCheckpointCaptured {
+                node_id: "node-a-qemu".to_owned(),
+            },
+            FormalTraceEvent::BarrierNodeStepped {
+                node_id: "node-a-qemu".to_owned(),
+                ceiling_ps: 300_000,
+                reached_ps: 300_000,
+            },
+            FormalTraceEvent::BarrierNodeCheckpointRestored {
+                node_id: "node-a-qemu".to_owned(),
+            },
+            FormalTraceEvent::BarrierShutDown {
+                shutdown_order: vec!["node-b-kvm".to_owned(), "node-a-qemu".to_owned()],
+                had_error: false,
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn formal_sink_does_not_perturb_rollback_and_emits_reverse_rollback_trace() -> TestResult {
+    let none_run = run_rollback_scenario(None)?;
+    let noop_run = run_rollback_scenario(Some(Arc::new(NoopFormalEventSink)))?;
+    let vec_sink = Arc::new(VecFormalEventSink::from_profile(TraceProfile::FullDebug));
+    let full_run = run_rollback_scenario(Some(vec_sink.clone()))?;
+
+    assert_eq!(none_run, noop_run);
+    assert_eq!(none_run, full_run);
+    assert_eq!(full_run.final_state, BarrierState::RolledBack);
+
+    assert_eq!(
+        vec_sink.snapshot(),
+        vec![
+            FormalTraceEvent::BarrierNodeRegistered {
+                world_id: "world/formal-fail".to_owned(),
+                barrier_epoch: 3,
+                node_id: "node-0".to_owned(),
+                is_exact: true,
+            },
+            FormalTraceEvent::BarrierNodeRegistered {
+                world_id: "world/formal-fail".to_owned(),
+                barrier_epoch: 3,
+                node_id: "node-1".to_owned(),
+                is_exact: false,
+            },
+            FormalTraceEvent::BarrierNodeRegistered {
+                world_id: "world/formal-fail".to_owned(),
+                barrier_epoch: 3,
+                node_id: "node-2".to_owned(),
+                is_exact: false,
+            },
+            FormalTraceEvent::BarrierNodeRegistered {
+                world_id: "world/formal-fail".to_owned(),
+                barrier_epoch: 3,
+                node_id: "node-3".to_owned(),
+                is_exact: true,
+            },
+            FormalTraceEvent::BarrierActivationStarted {
+                world_id: "world/formal-fail".to_owned(),
+                barrier_epoch: 3,
+                time_ps: 0,
+                node_order: vec![
+                    "node-0".to_owned(),
+                    "node-1".to_owned(),
+                    "node-2".to_owned(),
+                    "node-3".to_owned(),
+                ],
+            },
+            FormalTraceEvent::BarrierNodeActivated {
+                node_id: "node-0".to_owned(),
+                time_ps: 0,
+            },
+            FormalTraceEvent::BarrierNodeActivated {
+                node_id: "node-1".to_owned(),
+                time_ps: 0,
+            },
+            FormalTraceEvent::BarrierNodeActivationFailed {
+                node_id: "node-2".to_owned(),
+                reason: "activation failed on node `node-2`: host kernel lacks KVM_CAP_CRUCIBLE_CLOCK_V1".to_owned(),
+            },
+            FormalTraceEvent::BarrierRollbackCompleted {
+                rolled_back_nodes: vec!["node-1".to_owned(), "node-0".to_owned()],
+                error_count: 0,
+            },
+        ]
+    );
+    Ok(())
+}
+
+struct PanickingFormalSink;
+
+impl FormalEventSink for PanickingFormalSink {
+    fn channel_mask(&self) -> TraceChannelMask {
+        TraceChannel::BARRIER.mask()
+    }
+
+    fn record(&self, _event: FormalTraceEvent) {
+        panic!("observer sink panic must not perturb barrier execution");
+    }
+}
+
+#[test]
+fn disabled_channel_skips_emission_and_panicking_sink_is_isolated() -> TestResult {
+    let net_only_sink = Arc::new(VecFormalEventSink::from_profile(TraceProfile::WorkloadNet));
+    let _ = run_successful_lifecycle(Some(net_only_sink.clone()))?;
+    assert!(net_only_sink.is_empty());
+
+    let baseline = run_successful_lifecycle(None)?;
+    let panicked = run_successful_lifecycle(Some(Arc::new(PanickingFormalSink)))?;
+    assert_eq!(baseline, panicked);
+
+    // Dynamic sink replacement via set_formal_sink works before and after activation.
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let mut barrier = WorldActivationBarrier::new(Id::new("world/swap")?, U64::new(1));
+    barrier.register_node(Box::new(StubNode::exact("node-a", Rc::clone(&trace))?))?;
+    let late_sink = Arc::new(VecFormalEventSink::new(TraceChannel::BARRIER.mask()));
+    barrier.set_formal_sink(Some(late_sink.clone()));
+    barrier.activate_all(Position::ZERO)?;
+    barrier.set_formal_sink(None);
+    barrier.shutdown_all()?;
+
+    assert_eq!(
+        late_sink.snapshot(),
+        vec![
+            FormalTraceEvent::BarrierActivationStarted {
+                world_id: "world/swap".to_owned(),
+                barrier_epoch: 1,
+                time_ps: 0,
+                node_order: vec!["node-a".to_owned()],
+            },
+            FormalTraceEvent::BarrierNodeActivated {
+                node_id: "node-a".to_owned(),
+                time_ps: 0,
+            },
+            FormalTraceEvent::BarrierActivated {
+                world_id: "world/swap".to_owned(),
+                barrier_epoch: 1,
+                node_count: 1,
+            },
+        ]
+    );
     Ok(())
 }

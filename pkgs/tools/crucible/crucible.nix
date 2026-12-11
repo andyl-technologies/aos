@@ -10,6 +10,7 @@
   crucible-qemu-plugin,
   linux-crucible,
   crucible-fixtures,
+  crucible-model,
   bash,
   coreutils,
   grep,
@@ -238,13 +239,13 @@
     buildDeps = [bash];
     # Both suite launchers use target Bash at runtime. Keep their interpreter
     # references through the final build-reference scrub on native and cross builds.
-    runtimeDeps = [controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux bash];
+    runtimeDeps = [controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures crucible-model gdb openssh coreutils grep sed util-linux bash];
     propagatedDeps = [];
     phases = [
       {
         name = "install";
         script = ''
-          mkdir -p "$out/bin" "$out/share/aos/crucible" "$out/share/licenses/crucible"
+          mkdir -p "$out/bin" "$out/share/aos/crucible" "$out/share/crucible" "$out/share/licenses/crucible"
           cat > "$out/bin/crucible" <<'EOF'
           #!${bash}/bin/bash
           : "''${CRUCIBLE_QEMU:=${nativeQemuPath}}"
@@ -255,6 +256,7 @@
           }}"
           : "''${CRUCIBLE_PLUGIN:=${crucible-qemu-plugin}/lib/libcrucible_qemu_plugin.so}"
           : "''${CRUCIBLE_DEBUG_GATEWAY:=${debugGateway}/bin/crucible-debug-gateway}"
+          : "''${CRUCIBLE_MODEL:=${crucible-model}/bin/crucible-model}"
           : "''${CRUCIBLE_KERNEL:=${linux-crucible}/boot/vmlinuz-${linux-crucible.version}}"
           : "''${CRUCIBLE_ROOT_IMAGE:=${crucible-fixtures}/share/crucible/fixtures/root/aos-minimal-root.ext4}"
           : "''${CRUCIBLE_KERNEL_CMDLINE:=${linux-crucible.passthru.crucibleFixtureKernelCmdline} init=/init}"
@@ -268,7 +270,7 @@
             : "''${CRUCIBLE_ROOT_IMAGE_AARCH64:=$CRUCIBLE_ROOT_IMAGE}"
             : "''${CRUCIBLE_KERNEL_CMDLINE_AARCH64:=$CRUCIBLE_KERNEL_CMDLINE}"
           ''}
-          export CRUCIBLE_QEMU CRUCIBLE_NATIVE_GUEST_ARCHITECTURE CRUCIBLE_PLUGIN CRUCIBLE_DEBUG_GATEWAY CRUCIBLE_KERNEL CRUCIBLE_ROOT_IMAGE CRUCIBLE_KERNEL_CMDLINE
+          export CRUCIBLE_QEMU CRUCIBLE_NATIVE_GUEST_ARCHITECTURE CRUCIBLE_PLUGIN CRUCIBLE_DEBUG_GATEWAY CRUCIBLE_MODEL CRUCIBLE_KERNEL CRUCIBLE_ROOT_IMAGE CRUCIBLE_KERNEL_CMDLINE
           ${lib.optionalString (stdenv.hostPlatform.system == "x86_64-linux") ''
             export CRUCIBLE_KERNEL_X86_64 CRUCIBLE_ROOT_IMAGE_X86_64 CRUCIBLE_KERNEL_CMDLINE_X86_64
           ''}
@@ -278,6 +280,8 @@
           exec ${controller}/bin/crucible "$@"
           EOF
           chmod +x "$out/bin/crucible"
+          ln -s ${crucible-model}/bin/crucible-model "$out/bin/crucible-model"
+          ln -s ${crucible-model}/share/crucible/formal "$out/share/crucible/formal"
           ln -s ${gdb}/bin/gdb "$out/bin/gdb"
           ln -s ${gdb}/bin/gdbserver "$out/bin/gdbserver"
           ln -s ${openssh}/bin/ssh "$out/bin/ssh"
@@ -337,6 +341,10 @@
           controller_package=crucible-controller
           controller_path=${controller}
           controller_license=Apache-2.0
+          model_package=crucible-model
+          model_path=${crucible-model}/bin/crucible-model
+          model_license=Apache-2.0
+          model_formal_dir=${crucible-model}/share/crucible/formal
           qemu_package=qemu-crucible
           qemu_path=${nativeQemuPath}
           qemu_license=GPL-2.0-only
@@ -387,6 +395,7 @@
     ];
     passthru = {
       inherit controller;
+      model = crucible-model;
       debugGateway = debugGateway;
       debugger = gdb;
       qemu = qemu-crucible;

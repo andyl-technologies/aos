@@ -1,0 +1,31 @@
+# Formal model of Crucible as a deterministic multi-node simulation system.
+# The project has zero external dependencies, so `lake build` never reaches
+# the network. Every warning is an error: an unfinished proof (`sorry`) fails
+# the build before the axiom audit runs.
+name = "crucible"
+version = "0.1.0"
+defaultTargets = ["Crucible", "CrucibleAudit", "crucible-model"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Crucible"
+
+# Importing the audit runs it: elaboration fails when any `Crucible`
+# declaration depends on an axiom outside Lean's standard three.
+[[lean_lib]]
+name = "CrucibleAudit"
+
+# JSON translation and live oracle protocol for the reference executable.
+# Not part of the formal model and not covered by the axiom audit.
+[[lean_lib]]
+name = "Reference"
+
+# Executable reference model and `crucible.formal-oracle.v1` oracle server.
+# Implementations replay the checked-in vectors in `vectors/` and stream
+# traces against it; see `docs/engineering/crucible/formal-model.md`.
+[[lean_exe]]
+name = "crucible-model"
+root = "Main"
