@@ -80,7 +80,6 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
     ) {
         return historical_metadata(env, state, &turn).await;
     }
-    crate::mirror_import::runtime::deny_other_owner(&state.storage()).await?;
     let qualified = QualifiedConfig::load(env).await?;
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     turn.context.validate(
@@ -226,47 +225,8 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
                 source_identity(&source) == owner.source,
                 "direct external final source changed"
             );
-            let step = if turn.admission.intent.byte_size.get() == 0 {
-                "final-create"
-            } else {
-                "final-close"
-            };
-            let operation_id = verification::step_id(
-                &turn.admission,
-                turn.placement_id,
-                &turn.complete.operation_id,
-                step,
-            )?;
-            let (incarnation, etag) = crate::external_object::direct_final(
-                env,
-                &storage,
-                &turn.admission,
-                turn.placement_id,
-                &operation_id,
-            )
-            .await?;
-            let record = DirectFinalGuardRecord {
-                version: 1,
-                reservation: owner.binding.clone(),
-                selected: owner.selected.clone(),
-                sha256: owner.source.sha256.clone(),
-                byte_size: owner.source.byte_size,
-                source_incarnation: owner.source.incarnation.clone(),
-                final_incarnation: incarnation,
-                final_etag: etag,
-            };
-            let next = owner.acknowledge_publication(record.clone())?;
-            write(
-                &storage,
-                &final_key(&owner.binding.reservation_operation_id),
-                &record,
-            )
-            .await?;
-            write(&storage, OWNER, &next).await?;
-            Ok(Reply::Final {
-                evidence: placement_evidence(placement, &record),
-                record,
-            })
+            let _ = (&storage, turn.placement_id);
+            anyhow::bail!("external direct upload storage is unavailable");
         }
         Operation::ReleaseAborted => {
             anyhow::bail!("direct metadata operation reached provider authority path")
@@ -453,13 +413,7 @@ async fn reserve(
     // An unresolved inline pointer write fences the key like a staged one.
     super::inline::ensure_settled(storage).await?;
     if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
-        crate::external_object::check_direct_available(
-            env,
-            storage,
-            &turn.admission,
-            turn.placement_id,
-        )
-        .await?;
+        anyhow::bail!("external direct upload storage is unavailable");
     }
     let session_closed = read::<bool>(storage, &closed_session_key(&turn.admission.session_id)?)
         .await?
@@ -540,15 +494,6 @@ async fn reserve(
             // This first durable owner write excludes every legacy mutation
             // before baseline I/O or provider destination creation.
             write(storage, OWNER, &owner).await?;
-            if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
-                crate::external_object::prepare_direct_destination(
-                    env,
-                    storage,
-                    &turn.admission,
-                    turn.placement_id,
-                )
-                .await?;
-            }
             owner
         }
     };
@@ -561,15 +506,8 @@ async fn reserve(
             managed_baseline(env, &placement.final_key).await?
         }
         DirectPhysicalContext::External { .. } => {
-            crate::external_object::direct_baseline(
-                env,
-                storage,
-                &turn.admission,
-                turn.placement_id,
-                turn.context.expires_at.get(),
-                Some(signal.clone()),
-            )
-            .await?
+            let _ = &signal;
+            anyhow::bail!("external direct upload storage is unavailable")
         }
     };
     let observed_at = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
@@ -923,13 +861,8 @@ async fn release_aborted(
         "direct guard provider effect remains unknown"
     );
     if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
-        crate::external_object::check_direct_available(
-            env,
-            storage,
-            &turn.admission,
-            turn.placement_id,
-        )
-        .await?;
+        let _ = env;
+        anyhow::bail!("external direct upload storage is unavailable");
     }
     let existing: Option<Reservation> = read(storage, OWNER).await?;
     let closed_key = closed_session_key(&turn.admission.session_id)?;

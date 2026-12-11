@@ -84,8 +84,6 @@ mkDerivation {
         exec ${aos-hub}/bin/aos-hub "\$@"
         EOF
         chmod +x "$out/bin/aos-hub"
-        ln -s ${aos-hub}/bin/aos-hub-direct-review "$out/bin/aos-hub-direct-review"
-        ln -s ${aos-hub}/bin/aos-hub-provider-conformance "$out/bin/aos-hub-provider-conformance"
       '';
     }
   ];

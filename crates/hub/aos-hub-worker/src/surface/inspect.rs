@@ -17,39 +17,14 @@ pub(crate) async fn inspect_git_objects(
     plan: &StorageWorkPlan,
     oids: &[String],
 ) -> Result<(StorageWorkOutcome, u64)> {
-    inspect_git_objects_with_policy(fetcher, plan, oids, false).await
-}
-
-/// Projects a guarded batch within its retained source buffer budget.
-///
-/// # Errors
-/// Propagates source, OID, decoding and bounded result failures.
-pub(crate) async fn inspect_guarded_git_objects(
-    fetcher: &dyn SurfaceFetch,
-    plan: &StorageWorkPlan,
-    oids: &[String],
-) -> Result<(StorageWorkOutcome, u64)> {
-    inspect_git_objects_with_policy(fetcher, plan, oids, true).await
-}
-
-async fn inspect_git_objects_with_policy(
-    fetcher: &dyn SurfaceFetch,
-    plan: &StorageWorkPlan,
-    oids: &[String],
-    guarded: bool,
-) -> Result<(StorageWorkOutcome, u64)> {
     let mut shards = std::collections::BTreeMap::<&str, Vec<&str>>::new();
     for oid in oids {
         shards.entry(&oid[..2]).or_default().push(oid);
     }
     let reads = shards
         .into_iter()
-        .map(|(shard, oids)| inspect_git_shard(fetcher, plan, shard, oids, guarded));
-    let inspections = if guarded {
-        crate::external_object::collect_guarded_git_reads(reads, 2).await?
-    } else {
-        futures_util::future::try_join_all(reads).await?
-    };
+        .map(|(shard, oids)| inspect_git_shard(fetcher, plan, shard, oids));
+    let inspections = futures_util::future::try_join_all(reads).await?;
     let mut objects = Vec::with_capacity(oids.len());
     let mut source_bytes = 0_u64;
     let mut missing = false;
@@ -76,27 +51,6 @@ pub(crate) async fn inspect_git_object(
     fetcher: &dyn SurfaceFetch,
     plan: &StorageWorkPlan,
     oid: &str,
-) -> Result<(Option<StorageGitObjectProjection>, u64)> {
-    inspect_git_object_with_policy(fetcher, plan, oid, false).await
-}
-
-/// Projects one guarded Git object within the compact reply's content limit.
-///
-/// # Errors
-/// Propagates source, OID, decoding and bounded result failures.
-pub(crate) async fn inspect_guarded_git_object(
-    fetcher: &dyn SurfaceFetch,
-    plan: &StorageWorkPlan,
-    oid: &str,
-) -> Result<(Option<StorageGitObjectProjection>, u64)> {
-    inspect_git_object_with_policy(fetcher, plan, oid, true).await
-}
-
-async fn inspect_git_object_with_policy(
-    fetcher: &dyn SurfaceFetch,
-    plan: &StorageWorkPlan,
-    oid: &str,
-    guarded: bool,
 ) -> Result<(Option<StorageGitObjectProjection>, u64)> {
     let oid_value = object::Oid::from_hex(oid)?;
     let shard = &oid[..2];
@@ -146,10 +100,7 @@ async fn inspect_git_object_with_policy(
             .checked_add(source.size)
             .context("Git inspection source byte count overflowed")?
     };
-    Ok((
-        Some(project_git_loose(oid, &loose, source, guarded)?),
-        source_bytes,
-    ))
+    Ok((Some(project_git_loose(oid, &loose, source)?), source_bytes))
 }
 
 async fn inspect_git_shard(
@@ -157,7 +108,6 @@ async fn inspect_git_shard(
     plan: &StorageWorkPlan,
     shard: &str,
     oids: Vec<&str>,
-    guarded: bool,
 ) -> Result<(Vec<Option<StorageGitObjectProjection>>, u64)> {
     let shard_path = object_bundle::shard_path(shard)?;
     let bundled =
@@ -179,7 +129,7 @@ async fn inspect_git_shard(
         let oid_value = object::Oid::from_hex(oid)?;
         if let (Some(loose), Some((_, source))) = (entries.get(&oid_value), bundled.as_ref()) {
             return Ok::<_, anyhow::Error>((
-                Some(project_git_loose(oid, loose, source.clone(), guarded)?),
+                Some(project_git_loose(oid, loose, source.clone())?),
                 0_u64,
             ));
         }
@@ -195,16 +145,9 @@ async fn inspect_git_shard(
             return Ok((None, 0));
         };
         let source_bytes = source.size;
-        Ok((
-            Some(project_git_loose(oid, &loose, source, guarded)?),
-            source_bytes,
-        ))
+        Ok((Some(project_git_loose(oid, &loose, source)?), source_bytes))
     });
-    let inspections = if guarded {
-        crate::external_object::collect_guarded_git_reads(reads, 1).await?
-    } else {
-        futures_util::future::try_join_all(reads).await?
-    };
+    let inspections = futures_util::future::try_join_all(reads).await?;
     let mut projections = Vec::with_capacity(inspections.len());
     let mut source_bytes = bundle_bytes;
     for (projection, loose_bytes) in inspections {
@@ -220,17 +163,9 @@ fn project_git_loose(
     oid: &str,
     loose: &[u8],
     source: StorageObjectIdentity,
-    guarded: bool,
 ) -> Result<StorageGitObjectProjection> {
     let oid_value = object::Oid::from_hex(oid)?;
-    // A successful projection already requires this content bound. Guarded
-    // readers reserve framing space before inflation instead of allocating a
-    // full 64MiB object just to reject its oversized compact reply afterwards.
-    let (kind, content) = if guarded {
-        crate::external_object::decode_guarded_git_projection(loose, oid_value)?
-    } else {
-        object::decode_loose(loose, Some(oid_value))?
-    };
+    let (kind, content) = object::decode_loose(loose, Some(oid_value))?;
     anyhow::ensure!(
         content.len() <= MAX_GIT_INSPECTION_CONTENT_BYTES,
         "Git object projection exceeds the semantic response limit"

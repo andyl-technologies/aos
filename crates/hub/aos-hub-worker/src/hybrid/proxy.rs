@@ -228,29 +228,6 @@ pub(crate) async fn proxy_origin(
     }
     headers.delete("x-aos-hybrid-origin")?;
     let status = response.status_code();
-    if let Some(compact) =
-        headers.get(aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER)?
-    {
-        if status != 200 || headers.has(HYBRID_DELIVERY_HEADER)? {
-            worker::console_error!("hybrid_origin_response_rejected reason=live_delivery_shape");
-            return Response::error("invalid live delivery response", 502);
-        }
-        if requested_range.is_some() {
-            return Response::error("fresh upstream range delivery is unsupported", 501);
-        }
-        return match crate::mirror_live::deliver(
-            env,
-            &key,
-            &compact,
-            &assertion,
-            request.inner().signal(),
-        )
-        .await
-        {
-            Ok(response) => Ok(response),
-            Err(_) => Response::error("fresh upstream delivery is unavailable", 503),
-        };
-    }
     if let Some(compact) = headers.get(HYBRID_DELIVERY_HEADER)? {
         if status != 200 || !matches!(request.method(), worker::Method::Get | worker::Method::Head)
         {

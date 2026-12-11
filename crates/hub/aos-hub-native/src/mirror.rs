@@ -44,7 +44,6 @@
 //! `apm` work and is mirrored in full; the nix-cache files are mirrored when
 //! the upstream serves them.
 
-pub mod hybrid;
 pub mod scheduler;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -735,11 +734,8 @@ async fn collect_nix_cache(
                 // The NAR path is the narinfo's URL field (relative to root),
                 // constrained to the conventional `nar/` location.
                 if let Some(url) = narinfo_nar_url(narinfo) {
-                    if storage_local {
-                        let parsed = aos_nar::info::parse(narinfo)?;
-                        let proof = hybrid::nar_proof(&parsed)?;
-                        nar_proofs.insert(url.clone(), proof);
-                    } else if verify {
+                    let _ = (storage_local, &nar_proofs);
+                    if verify {
                         let nar_bytes = fetch.fetch(&url).await?.with_context(|| {
                             format!("NAR {url} named by {narinfo_path} is missing upstream")
                         })?;

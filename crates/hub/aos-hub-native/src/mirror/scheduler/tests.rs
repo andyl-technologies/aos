@@ -95,11 +95,6 @@ async fn genuine_local_and_hybrid_executor_refusals_are_nonfatal_without_sync_su
             .await
             .is_err()
     );
-    assert!(
-        crate::mirror::hybrid::sync_full_mirror(&db, &work, &registry)
-            .await
-            .is_err()
-    );
     sync_due_mirrors(&db, None, 1000).await;
     sync_due_mirrors(&db, Some(&work), 1000).await;
 
@@ -146,29 +141,11 @@ async fn mirror_scheduler_and_executors_enforce_durable_publish_lease() {
         format!("{local_err:#}").contains("mirror publish lease is held"),
         "unexpected error: {local_err:#}"
     );
-    let hybrid_err = crate::mirror::hybrid::sync_full_mirror(&db, &work, &registry_rec)
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{hybrid_err:#}").contains("mirror publish lease is held"),
-        "unexpected error: {hybrid_err:#}"
-    );
     // Unacquired or mismatched lease tokens are rejected before any work begins.
     assert!(
         crate::mirror::sync_full_mirror_with_lease(&db, &registry_rec, "wrong-worker", now)
             .await
             .is_err()
-    );
-    assert!(
-        crate::mirror::hybrid::sync_full_mirror_with_lease(
-            &db,
-            &work,
-            &registry_rec,
-            "wrong-worker",
-            now,
-        )
-        .await
-        .is_err()
     );
 
     // Scheduled passes must preserve the peer's live lease untouched.

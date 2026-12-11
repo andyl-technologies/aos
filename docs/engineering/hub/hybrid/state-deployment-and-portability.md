@@ -131,14 +131,12 @@ An operator explicitly identifies the environment and records what state is
 being discarded. Changing topology is not an implicit data conversion or a
 silent fallback when the selected database is unavailable.
 
-The current serving schema has identity `aos-hub/canonical-serving/12` and
-migration version twelve. Two historical branches used
+The current serving schema has identity `aos-hub/canonical-serving/29` and
+migration version 29. Two historical branches used
 `aos-hub/production-baseline/1` and migration version two for different DDL.
 Neither the integer version nor a historical identity can authorize an automatic
-upgrade. Canonical migrations 001–008 remain unchanged. Migrations 009–011 add
-staged releases, OCI retirement, and namespace routes; migration 012 adds durable
-OCI inventory progress. A fresh initializer applies all twelve scripts, then
-stamps the current serving identity with a checked driver statement.
+upgrade. A fresh initializer applies all 29 ordered migrations, then stamps the
+current serving identity with a checked driver statement.
 
 The driver acquires its migration lock before reading the owned schema, and
 keeps the same connection through initialization. It accepts an empty schema

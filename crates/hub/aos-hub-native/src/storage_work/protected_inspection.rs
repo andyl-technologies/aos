@@ -14,9 +14,7 @@ use aos_hub_db::direct_upload::DirectProtectedProfile;
 use aos_hub_db::mirror_inspection::MirrorPackProjection;
 use aos_hub_db::mirror_inspection::MirrorPackTreeProjection;
 use aos_hub_db::mirror_inspection::MirrorPackTreeQuery;
-use aos_hub_db::storage_authority::lease::LeaseCohort;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
-use aos_hub_db::storage_authority::lease::LeasePurpose;
 use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageObjectIdentity;
@@ -36,97 +34,20 @@ impl HybridSurfaceFetch {
     /// Refuses absent or expired acceptance, changed SQL publication membership,
     /// binding material, credential heads or an ambiguous protected profile.
     pub(super) async fn stored_inspection_profile(&self) -> Result<String> {
-        if self.binding.kind == "deployment_r2" && self.binding.is_instance_default {
-            return self.work.mirror_managed_profile_digest();
-        }
-        current_external_profile(self, &self.binding, None)
-            .await?
-            .context("stored External pack lacks an accepted protected profile")?
-            .digest()
+        anyhow::bail!("stored pack inspection is unavailable on this runtime")
     }
 }
 
 async fn current_external_profile(
-    fetch: &HybridSurfaceFetch,
+    _fetch: &HybridSurfaceFetch,
     binding: &BindingRecord,
-    plan: Option<&StorageWorkPlan>,
+    _plan: Option<&StorageWorkPlan>,
 ) -> Result<Option<DirectProtectedProfile>> {
     ensure!(
         matches!(binding.kind.as_str(), "s3" | "r2") && !binding.is_instance_default,
         "protected inspection requires an External binding"
     );
-    let Some(acceptances) = &fetch.work.mirror_profiles else {
-        return Ok(None);
-    };
-    let now = aos_hub_model::clock::now_unix_secs();
-    let origin = fetch.work.executor_origin()?;
-    let Some(selected_profile) = select_external_profile(
-        acceptances,
-        &fetch.work.deployment_id,
-        &origin,
-        binding,
-        u64::try_from(now)?,
-    )?
-    else {
-        return Ok(None);
-    };
-    let DirectProtectedProfile::External { profile, .. } = &selected_profile else {
-        anyhow::bail!("External inspection profile changed kind");
-    };
-    profile.validate()?;
-    let snapshot = fetch.work.acknowledged_binding_snapshot(binding.id)?;
-    let credentials = fetch
-        .db
-        .list_current_binding_credentials(binding.id)
-        .await?;
-    fetch
-        .work
-        .validate_published_binding_snapshot(binding, &credentials, &snapshot.revision()?)?;
-    validate_window(
-        acceptances,
-        &origin,
-        &selected_profile,
-        &snapshot,
-        plan,
-        now,
-    )?;
-    let read = &profile.read_cohort;
-    let publication = fetch
-        .db
-        .storage_authority_publication(
-            &read.authority.authority_id,
-            &read.authority.guard_namespace_id,
-            &read.executor_identity,
-        )
-        .await?;
-    let current_read = LeaseCohort::from_publication(
-        &publication,
-        &read.executor_identity,
-        &read.association.association_id,
-        LeasePurpose::Read,
-        &read.admitted_prefix,
-        read.allowed_effects.clone(),
-    )?;
-    ensure!(
-        current_read == *read,
-        "External inspection read publication changed"
-    );
-    // SQL reads can outlive an original. Re-sample after the last await instead
-    // of retaining the admission time as permission for the returned rows.
-    let observed_at = aos_hub_model::clock::now_unix_secs();
-    ensure!(
-        observed_at >= now,
-        "inspection clock moved backward during SQL observation"
-    );
-    validate_window(
-        acceptances,
-        &origin,
-        &selected_profile,
-        &snapshot,
-        plan,
-        observed_at,
-    )?;
-    Ok(Some(selected_profile))
+    Ok(None)
 }
 
 fn select_external_profile(

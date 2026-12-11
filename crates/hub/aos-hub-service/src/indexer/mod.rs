@@ -63,9 +63,7 @@ use aos_hub_db::db::Database;
 use aos_hub_db::db::RegistryRecord;
 
 use self::channels::{append_signing_usage_key, validate_ref_cardinality};
-use self::images::{
-    MAX_IMAGE_NARINFO_BYTES, parse_documentation_narinfo, verify_system_image_object,
-};
+use self::images::verify_system_image_object;
 use self::pipeline::index_registry_inner;
 
 /// Maximum branches (channels) processed per index run.

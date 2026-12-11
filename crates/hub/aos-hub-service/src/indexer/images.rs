@@ -214,9 +214,7 @@ pub(super) fn insert_expected_image_artifact(
     Ok(())
 }
 
-pub(super) use super::native_documentation::{
-    DocumentationNarInfo, MAX_IMAGE_NARINFO_BYTES, parse_documentation_narinfo,
-};
+use super::native_documentation::MAX_IMAGE_NARINFO_BYTES;
 
 struct ImageNarInfo {
     store_path: String,
