@@ -32,8 +32,8 @@ Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`). Platform
 and cryptographic assumptions are stated explicitly as definitions and theorem
 hypotheses rather than axioms.
 
-Across M0 and M1, the audit covers 4,616 `Crucible` declarations across 18
-modules.
+Across M0, M1, and M2, the audit covers 6,054 `Crucible` declarations across
+25 modules.
 
 ## Program table and boundary theorems
 
@@ -47,10 +47,10 @@ observer, and run-authority boundaries:
 | `crucible-qemu-plugin` | In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, shared-memory ring I/O, and white-box markers. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Protocol.Control`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile` |
 | `crucible-guest` | Optional guest-side helper emitting white-box doorbell markers. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace` | `time-grid`, `trace-profile` |
 | `crucible-qemu-host` | Apache-licensed host process supervising `qemu-crucible` over the versioned control socket and shared-memory ABI. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.NodeContract`, `Crucible.Protocol.Control`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `node-contract`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile` |
-| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.NodeContract` | `node-contract`, `order-key`, `rng-domain`, `scheduler`, `time-grid`, `trace-profile` |
+| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.NodeContract`, `Crucible.Workload.Env` | `node-contract`, `order-key`, `rng-domain`, `scheduler`, `time-grid`, `trace-profile`, `workload` |
 | `crucible-store` | Content-addressed store persisting domain-separated scenarios, checkpoints, extents, observations, findings, and campaign facts. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Rng`, `Crucible.Core.Trace` | `rng-domain`, `trace-profile` |
 | `crucible-daemon` | Control-plane daemon serving the RPC API and owning the single run-authority journal. | Link GPL QEMU, mutate canonical state, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.NodeContract` | `node-contract`, `trace-profile` |
-| `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace` | `trace-profile` |
+| `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.Workload`, `Crucible.Workload.Env`, `Crucible.Workload.Main`, `Crucible.Workload.NetQueue`, `Crucible.Workload.SpatialPacing`, `Crucible.Workload.Spec`, `Crucible.Workload.Storage` | `trace-profile`, `workload` |
 | `cnp-provider` | Pluggable CNP/1 simulation node provider (QEMU-SIM, `gem5 + DMTCP`, or opt-in quantized KVM). | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.NodeContract` | `node-contract`, `time-grid` |
 
 Three shared foundation modules (`Crucible.Core.Machine`,
@@ -226,9 +226,112 @@ is a 6-part model of `WorldActivationBarrier` matching
   `can_reach_stopped`, and the weakened counterexample
   `sealOnPause_breaks_segment_invariance`.
 
+## M2 modules: `Crucible.Workload` User SDK and `spatial-pacing-oracle`
+
+M2 opens Crucible's formal verification stack to user-authored workload
+invariants. Users import `Crucible.Workload` (re-exported by
+[`Crucible/Workload.lean`](../../../formal/crucible/Crucible/Workload.lean) and
+installed as a zero-dependency Lake library under
+`$out/share/crucible/formal/`) to prove domain-specific invariants in Lean 4
+and compile a standalone `crucible.formal-oracle.v1` oracle binary in ten lines
+of code.
+
+### SDK modules (`Crucible.Workload.*`)
+
+- **[`Crucible.Workload.Env`](../../../formal/crucible/Crucible/Workload/Env.lean)**:
+  canonical `WorldObs` observation types and JSON wire codecs matching
+  `FormalTraceEvent`:
+  - `NetFrame` → `"net_frame_observed"` (`net_frames`)
+  - `LinkStateChange` → `"link_state_changed"` (`net_frames`)
+  - `DiskOp` → `"disk_op_observed"` (`disk_io`)
+  - `NodeLifecycleObs` → `"node_lifecycle_observed"` (`lifecycle`)
+  - `AppliedFaultObs` → `"applied_fault_observed"` (`fault_signal`)
+  - `GuestMarkerObs` → `"guest_marker_observed"` (`guest_markers`)
+- **[`Crucible.Workload.Spec`](../../../formal/crucible/Crucible/Workload/Spec.lean)**:
+  defines `WorkloadSpec` (`oracleId`, `oracleDigest`, `requiredChannels`,
+  `optionalChannels`, `init`, `project`, `machine`, `inv`, `inv_init`,
+  `inv_step`, `describeRefusal`) and structured `Violation` diagnostics
+  (`machine`, `invariant`, `failedGuard`, `reason`). Proves generic safety
+  transport theorems (`WorkloadSpec.inv_reach`,
+  `WorkloadSpec.check_preserves_inv`, `WorkloadSpec.attempt_preserves_inv`,
+  `WorkloadSpec.replay_preserves_inv`,
+  `WorkloadSpec.replayStrict_preserves_inv`,
+  `WorkloadSpec.stepObs_preserves_inv`).
+- **[`Crucible.Workload.NetQueue`](../../../formal/crucible/Crucible/Workload/NetQueue.lean)**:
+  reusable proven networking primitives for satellite, robotic, IoT, and mobile
+  topologies:
+  - `TokenBucket` (`tokens_le_capacity`, `tokens_le_capacity_refill`,
+    `send_respects_budget`)
+  - `PriorityQueue` (`queue_depth_bounded`, `dequeue_preserves_inv`,
+    `high_priority_not_starved_by_low`, weakened counterexample
+    `allowLowBeforeHigh_inverts_priority`)
+  - `InFlightWindow` (`inflight_le_bdp`, `ack_decreases_inflight`,
+    `updateBdp_preserves_inv`, weakened counterexample
+    `skipBdpGuard_exceeds_bdp`)
+  - `HandoverState` (`no_duplicate_delivery_across_handover`,
+    `deliver_preserves_inv`, `monotonic_seq_per_beam`)
+- **[`Crucible.Workload.Storage`](../../../formal/crucible/Crucible/Workload/Storage.lean)**:
+  proven crash-consistency and `fsync` durability model (`DurableLog` with
+  `write`, `fsync`, `discard`, `powerLoss`, `recover`), proving `Inv.reach`,
+  `fsynced_survives_power_loss`, `no_unwritten_durable_entry`,
+  `can_reach_recovered`, and the weakened counterexample
+  `dropDurableOnCrash_loses_fsynced_write`.
+- **[`Crucible.Workload.Main`](../../../formal/crucible/Crucible/Workload/Main.lean)**:
+  drop-in `Crucible.Workload.serveMain` executable runtime implementing the
+  full `crucible.formal-oracle.v1` CLI (`serve` and `check-trace` over both
+  NDJSON and `binary_v1` / `length_prefixed` framing) with causal event-sequence
+  tracking (`causal_event_seqs`) and structured violation JSON.
+
+### Pilot oracle: `spatial-pacing-oracle`
+
+[`Crucible.Workload.SpatialPacing`](../../../formal/crucible/Crucible/Workload/SpatialPacing.lean)
+and [`SpatialPacingMain.lean`](../../../formal/crucible/SpatialPacingMain.lean)
+compose `TokenBucket`, `PriorityQueue`, `InFlightWindow`, and `HandoverState`
+into a proven `WorkloadSpec` grounded in Crucible's two-node spatial-network
+workload (`tests/crucible/phase9-spatial-network-workload-vm.nix`). It proves
+`inv_init`, `inv_step`, `inv_reach`, and the weakened BDP counterexample
+`allowBdpOvershoot_violates_inv`, and compiles into a standalone
+`spatial-pacing-oracle` executable:
+
+```text
+spatial-pacing-oracle check-trace [--framing ndjson|length-prefixed|binary_v1]
+spatial-pacing-oracle serve [--framing ndjson|length-prefixed|binary_v1]
+```
+
+### Break-on-violation workflow
+
+When a workload oracle rejects a live trace event over `serve` (`step` or
+`step_batch`) or `check-trace`, it emits a structured violation record naming
+the exact formal guard and causal event sequence indices:
+
+```json
+{
+  "ok": false,
+  "step_index": 3,
+  "machine": "Crucible.Workload.SpatialPacing",
+  "invariant": "bdp_inflight_ceiling",
+  "failed_guard": "window.inFlightBytes + bytes <= window.bdpBytes",
+  "reason": "bdp_ceiling_exceeded",
+  "causal_event_seqs": [0, 1, 3, 4],
+  "violation": {
+    "machine": "Crucible.Workload.SpatialPacing",
+    "invariant": "bdp_inflight_ceiling",
+    "failed_guard": "window.inFlightBytes + bytes <= window.bdpBytes",
+    "reason": "bdp_ceiling_exceeded",
+    "step_index": 3,
+    "causal_event_seqs": [0, 1, 3, 4]
+  }
+}
+```
+
+The Crucible debugger consumes this refusal to halt simulation at the violating
+event boundary, surface the violated invariant and guard predicate, and link
+back to the causal predecessor events in `causal_event_seqs` without perturbing
+the deterministic replay trajectory.
+
 ## Trace profiles and `crucible.formal-oracle.v1`
 
-`crucible-model` exposes both offline conformance vectors (11 vector files, 55
+`crucible-model` exposes both offline conformance vectors (12 vector files, 62
 cases total) and a live oracle protocol implemented in
 [`Reference/Protocol.lean`](../../../formal/crucible/Reference/Protocol.lean):
 
@@ -248,6 +351,7 @@ crucible-model serve [--framing ndjson|length-prefixed] MODEL
 | `shmem-rr` | `shmem_rr` | `shmem_*` (`NodeSlot`, SPSC ring, control lifecycle), `rr_boundary_*`, `crucible_sim_rr_control_boundary`, and abstract `"op"` commands |
 | `rr-boundary` | `shmem_rr` | `crucible_sim_rr_control_boundary`, `rr_boundary_transition`, `rr_boundary_exec_state`, `rr_boundary_fault_mask`, and abstract `"op"` commands |
 | `scheduler` | `scheduler` | `scheduler_*` (horizon, concurrent run set, admission, held stop, 8 MiB run journal) and abstract `"op"` commands |
+| `spatial-pacing` (also standalone `spatial-pacing-oracle`) | `net_frames` (optional: `fault_signal`, `guest_markers`, `lifecycle`) | `net_frame_observed`, `link_state_changed`, `applied_fault_observed`, `guest_marker_observed`, `node_lifecycle_observed`, `disk_op_observed` |
 
 ### Wire framing
 
@@ -289,10 +393,12 @@ exits `0` if and only if zero mismatches occurred.
   `formal/crucible/`, verifies `#audit_crucible_axioms`, replays every vector in
   `formal/crucible/vectors/`, and checks `Crucible.Programs` against the source
   and vector trees.
-- **Standalone package**: `nix-build -A pkgs.crucible-model` builds the
-  Apache-2.0 `crucible-model` binary and installs the Lean sources and vectors
-  under `$out/share/crucible/formal/`.
+- **Standalone package**: `nix-build -A pkgs.crucible-model` builds both the
+  Apache-2.0 `crucible-model` and `spatial-pacing-oracle` binaries and installs
+  the complete zero-dependency Lean 4 formal library (including the
+  `Crucible.Workload` User SDK and vectors) under `$out/share/crucible/formal/`.
 - **Suite integration**: [`pkgs/tools/crucible/crucible.nix`](../../../pkgs/tools/crucible/crucible.nix)
-  symlinks `bin/crucible-model` and `share/crucible/formal`, exports a default
-  `CRUCIBLE_MODEL` environment variable from the `crucible` wrapper, and records
-  the model package in `$out/nix-support/crucible-build-info`.
+  symlinks `bin/crucible-model`, `bin/spatial-pacing-oracle`, and
+  `share/crucible/formal`, exports a default `CRUCIBLE_MODEL` environment
+  variable from the `crucible` wrapper, and records both binaries in
+  `$out/nix-support/crucible-build-info`.

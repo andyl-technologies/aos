@@ -6,6 +6,7 @@ import Reference.RrBoundary
 import Reference.Run
 import Reference.Scheduler
 import Reference.Shmem
+import Reference.Workload
 
 /-!
 # `crucible-model`
@@ -22,6 +23,7 @@ Lean theorems are proved about.
 | `Reference.RrBoundary` | QEMU 8-state RR control boundary & fault active mask | `Crucible.Vm.RrBoundary` |
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Programs` | Nine-program boundary table | `Crucible.Programs` |
+| `Reference.Workload` | Workload User SDK, `DurableLog`, and `"spatial-pacing"` oracle | `Crucible.Workload.*` |
 | `Reference.Protocol` | `crucible.formal-oracle.v1` `serve` / `check-trace` | `Crucible.Core.Machine` |
 -/
 
@@ -30,11 +32,12 @@ open Reference
 /-- Every vector command of `crucible-model`. -/
 def commands : List Command :=
   Core.commands ++ NodeContract.commands ++ Shmem.commands ++ RrBoundary.commands ++
-    Scheduler.commands ++ Programs.commands
+    Scheduler.commands ++ Workload.commands ++ Programs.commands
 
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=
-  [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel, Scheduler.oracleModel]
+  [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel, Scheduler.oracleModel,
+   Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
   runMain "crucible-model" commands oracles args

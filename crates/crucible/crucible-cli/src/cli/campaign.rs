@@ -538,6 +538,7 @@ fn run_campaign_debug_command(
             checkpoint_stride: None,
             record_transcript: None,
             guest_idle_timeout: None,
+            formal_oracle: FormalOracleArgs::default(),
             verb: Some(DebugVerbArgs::ForkDebug),
         };
         let fork_plan = plan_debug_invocation(cli, &fork_args)?;
@@ -571,6 +572,7 @@ fn run_campaign_debug_command(
         checkpoint_stride: None,
         record_transcript: None,
         guest_idle_timeout: None,
+        formal_oracle: FormalOracleArgs::default(),
         verb: Some(DebugVerbArgs::AttachGdb),
     };
     let plan = plan_debug_invocation(cli, &relay_args)?;

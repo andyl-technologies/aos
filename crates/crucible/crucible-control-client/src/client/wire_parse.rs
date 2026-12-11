@@ -699,6 +699,12 @@ fn parse_pause_reason_field(
             mode: parse_step_mode_field(mode, label)?,
         });
     }
+    if let Some(encoded) = value.strip_prefix("oracle-violation:") {
+        let bytes = parse_hex_bytes(encoded)?;
+        let violation = crucible_session::FormalOracleViolation::from_json_bytes(&bytes)
+            .map_err(|error| rpc_decode(format!("invalid {label} oracle violation: {error}")))?;
+        return Ok(PauseReason::OracleViolation(Box::new(violation)));
+    }
     Err(rpc_decode(format!(
         "invalid {label} pause reason `{value}`"
     )))

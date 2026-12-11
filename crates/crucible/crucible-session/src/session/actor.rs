@@ -529,6 +529,7 @@ where
                 self.append_event_log_entries(&entries)?;
                 self.engine
                     .evaluate_breakpoints(&self.condition_event_log, emitted_event_log_entries)?;
+                self.engine.evaluate_formal_oracles()?;
                 self.sync_reproduction_log();
                 let breakpoint_entries = self.engine.drain_event_log_entries();
                 self.append_event_log_entries(&breakpoint_entries)?;
@@ -596,6 +597,7 @@ where
                 self.append_event_log_entries(&entries)?;
                 self.engine
                     .evaluate_breakpoints(&self.condition_event_log, emitted_event_log_entries)?;
+                self.engine.evaluate_formal_oracles()?;
                 self.sync_reproduction_log();
                 let breakpoint_entries = self.engine.drain_event_log_entries();
                 self.append_event_log_entries(&breakpoint_entries)?;

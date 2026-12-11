@@ -1410,6 +1410,7 @@ pub(super) fn cli_determinism_ergonomics_failure_artifact_carries_resolved_seed_
             check: None,
             bisect: None,
             bounded_scheduler_preemption: false,
+            formal_oracle: FormalOracleArgs::default(),
         },
     )?;
 
@@ -1604,6 +1605,7 @@ pub(super) fn cli_replay_validates_reproduction_artifact() -> Result<(), Box<dyn
             check: None,
             bisect: None,
             bounded_scheduler_preemption: false,
+            formal_oracle: FormalOracleArgs::default(),
         },
     )?;
 
@@ -2721,6 +2723,7 @@ pub(super) fn cli_replay_rejects_build_identity_mismatch_with_identity_exit()
             check: None,
             bisect: None,
             bounded_scheduler_preemption: false,
+            formal_oracle: FormalOracleArgs::default(),
         },
     ) {
         Ok(_) => panic!("replay must reject artifacts from a different QEMU identity"),
@@ -2764,6 +2767,7 @@ pub(super) fn cli_replay_rejects_selected_qemu_file_identity_mismatch_with_ident
             check: None,
             bisect: None,
             bounded_scheduler_preemption: false,
+            formal_oracle: FormalOracleArgs::default(),
         },
     ) {
         Ok(_) => panic!("replay must reject the selected QEMU identity mismatch"),
@@ -2828,6 +2832,7 @@ pub(super) fn cli_replay_rejects_duplicate_singleton_lines() -> Result<(), Box<d
             check: None,
             bisect: None,
             bounded_scheduler_preemption: false,
+            formal_oracle: FormalOracleArgs::default(),
         },
     ) {
         Ok(_) => panic!("duplicate singleton line must fail CLI replay validation"),

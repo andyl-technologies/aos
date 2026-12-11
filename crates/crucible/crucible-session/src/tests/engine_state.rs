@@ -458,6 +458,7 @@ fn lifecycle_state_reason_outcome_and_command_sets_are_closed() {
             PauseReasonKind::UserRequested,
             PauseReasonKind::Breakpoint,
             PauseReasonKind::StepComplete,
+            PauseReasonKind::OracleViolation,
         ]
     );
     assert_eq!(
