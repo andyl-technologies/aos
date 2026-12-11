@@ -23,7 +23,7 @@ use terrane_format::records::LogEntry;
 use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
 use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::tree_load::tree_load;
-use terrane_gc::protocol::Timing as GcTiming;
+use terrane_gc::protocol::CatalogTiming as GcTiming;
 use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::JobCredentials;
 use terrane_pack::{
@@ -623,7 +623,7 @@ pub(super) fn next_ref_record(
     descends: bool,
     now: u64,
 ) -> RefRecord {
-    let delay = GcTiming::standard().delay;
+    let delay = GcTiming::standard().grace;
     let retired = match old_rec {
         Some(prev) => {
             let provisional = RefWrite {

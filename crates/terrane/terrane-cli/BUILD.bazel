@@ -34,7 +34,6 @@ CLI_DEPS = [
     "//crates/terrane/terrane-mount:terrane_mount",
     "//crates/terrane/terrane-pack:terrane_pack",
     "//crates/terrane/terrane-procedure:terrane_procedure",
-    "//crates/terrane/terrane-publish:terrane_publish",
     "//crates/terrane/terrane-store:terrane_store",
     "//crates/terrane/terrane-surfaces:terrane_surfaces",
     "//crates/terrane/terrane-wire:terrane_wire",

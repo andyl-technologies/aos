@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
+use terrane_catalog::gc_model::{CatalogEvent, CatalogMark, CatalogTiming};
 use terrane_checkout::{CheckoutOp, Found, Target, ingest_root, plan as plan_checkout};
 use terrane_cli::{
     Failure, Rev, StoreUrl, parse as parse_cli, parse_domain, parse_store_url, parse_view,
@@ -19,11 +20,10 @@ use terrane_conformance::{
 use terrane_core::ident::{hex_decode, hex_encode};
 use terrane_core::refs::RefName;
 use terrane_format::records::{RestoreRequest, StoreRecord};
-use terrane_gc::protocol::Timing as CollectTiming;
 use terrane_jobs::{bounds as shard_bounds, plan as plan_shards};
 use terrane_procedure::{
-    Command, CycleStep, Effect, Site, Transport, World, cycle as plan_cycle, for_transport,
-    procedure as plan_procedure, restore as plan_restore,
+    Command, CycleExtras, Effect, Site, Transport, WalOp, World, cycle as plan_cycle,
+    for_transport, procedure as plan_procedure, restore as plan_restore,
 };
 
 const PR10_SUITES: &[&str] = &["cli", "config", "procedure", "checkout", "shards"];
@@ -182,6 +182,18 @@ fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, Conforma
         .collect()
 }
 
+fn render_wal_op(op: &WalOp<String>) -> Value {
+    match op {
+        WalOp::Advance { commit_id, parents } => json!({
+            "advance": commit_id,
+            "parents": parents,
+        }),
+        WalOp::Delete { supersedes } => json!({
+            "delete": supersedes,
+        }),
+    }
+}
+
 fn render_effect(effect: &Effect<String>) -> Value {
     match effect {
         Effect::Probe(site) => json!({ "do": "probe", "site": site.as_str() }),
@@ -197,28 +209,63 @@ fn render_effect(effect: &Effect<String>) -> Value {
         Effect::Has { site, objects } => {
             json!({ "do": "has", "site": site.as_str(), "objects": objects })
         }
-        Effect::PutPack { site, members } => {
-            json!({ "do": "putPack", "site": site.as_str(), "members": members })
+        Effect::PutDeltaPack { site, members } => {
+            json!({ "do": "putDeltaPack", "site": site.as_str(), "members": members })
         }
-        Effect::PutIndex { site, members } => {
-            json!({ "do": "putIndex", "site": site.as_str(), "members": members })
+        Effect::PutDeltaIndex { site, members } => {
+            json!({ "do": "putDeltaIndex", "site": site.as_str(), "members": members })
         }
-        Effect::SwapRef {
-            site,
-            ref_name,
-            expect,
-            new,
-            descends,
-        } => json!({
-            "do": "swapRef",
+        Effect::AppendWal { site, ref_name, op } => json!({
+            "do": "appendWal",
             "site": site.as_str(),
             "ref": ref_name.render(),
-            "expect": expect,
-            "new": new,
-            "descends": descends,
+            "op": render_wal_op(op),
         }),
-        Effect::WriteLog { site, ref_name } => {
-            json!({ "do": "writeLog", "site": site.as_str(), "ref": ref_name.render() })
+        Effect::AppendCatalogWal {
+            site,
+            ns,
+            key,
+            target,
+        } => json!({
+            "do": "appendCatalogWal",
+            "site": site.as_str(),
+            "ns": render_name(ns),
+            "key": render_name(key),
+            "target": target,
+        }),
+        Effect::PutEndorsement {
+            site,
+            target,
+            label_key,
+            label_value,
+        } => json!({
+            "do": "putEndorsement",
+            "site": site.as_str(),
+            "target": target,
+            "labelKey": render_name(label_key),
+            "labelValue": render_name(label_value),
+        }),
+        Effect::PutRecall {
+            site,
+            target,
+            global,
+        } => json!({
+            "do": "putRecall",
+            "site": site.as_str(),
+            "target": target,
+            "global": global,
+        }),
+        Effect::PutShard { site, members } => {
+            json!({ "do": "putShard", "site": site.as_str(), "members": members })
+        }
+        Effect::PutManifest { site, manifest_seq } => {
+            json!({ "do": "putManifest", "site": site.as_str(), "manifestSeq": manifest_seq })
+        }
+        Effect::PutSnapshot { site, epoch, seq } => {
+            json!({ "do": "putSnapshot", "site": site.as_str(), "epoch": epoch, "seq": seq })
+        }
+        Effect::PutTimestamp { site, seq } => {
+            json!({ "do": "putTimestamp", "site": site.as_str(), "seq": seq })
         }
     }
 }
@@ -243,30 +290,51 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
         let second = parse_string_list(cmd_obj, "second")?;
         let doomed: BTreeSet<String> = parse_string_list(cmd_obj, "doomed")?.into_iter().collect();
 
+        let timing = CatalogTiming::standard();
+        let first_mark = CatalogMark {
+            taken: 0,
+            live: first,
+            live_delta_packs: Vec::new(),
+            live_epochs: Vec::new(),
+            live_wal_base_seqs: Vec::new(),
+            live_meta: Vec::new(),
+        };
+        let second_mark = CatalogMark {
+            taken: timing.grace,
+            live: second,
+            live_delta_packs: Vec::new(),
+            live_epochs: Vec::new(),
+            live_wal_base_seqs: Vec::new(),
+            live_meta: Vec::new(),
+        };
         let steps = plan_cycle(
-            CollectTiming::standard(),
+            timing,
             epoch,
-            first,
+            first_mark,
             &candidates,
-            second,
+            second_mark,
             |pack| doomed.contains(pack),
+            &CycleExtras::default(),
+            |_| false,
+            |_| false,
         );
         let rendered: Vec<Value> = steps
             .into_iter()
-            .map(|step| match step {
-                CycleStep::Mark { epoch, live } => {
-                    json!({ "do": "mark", "epoch": epoch, "live": live })
+            .filter_map(|step| match step {
+                CatalogEvent::Mark { epoch, mark } => {
+                    Some(json!({ "do": "mark", "epoch": epoch, "live": mark.live }))
                 }
-                CycleStep::Tombstone { epoch, pack } => {
-                    json!({ "do": "tombstone", "epoch": epoch, "pack": pack })
+                CatalogEvent::TombstonePack { epoch, pack_id } => {
+                    Some(json!({ "do": "tombstone", "epoch": epoch, "pack": pack_id }))
                 }
-                CycleStep::Wait { seconds } => json!({ "do": "wait", "seconds": seconds }),
-                CycleStep::Delete { epoch, pack } => {
-                    json!({ "do": "delete", "epoch": epoch, "pack": pack })
+                CatalogEvent::Tick { elapsed } => Some(json!({ "do": "wait", "seconds": elapsed })),
+                CatalogEvent::DeletePack { epoch, pack_id } => {
+                    Some(json!({ "do": "delete", "epoch": epoch, "pack": pack_id }))
                 }
-                CycleStep::Restore { epoch, pack } => {
-                    json!({ "do": "restore", "epoch": epoch, "pack": pack })
+                CatalogEvent::RestorePack { epoch, pack_id } => {
+                    Some(json!({ "do": "restore", "epoch": epoch, "pack": pack_id }))
                 }
+                _ => None,
             })
             .collect();
         return Ok(json!({ "steps": rendered }));
@@ -282,6 +350,18 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
         let uuid: [u8; 16] = uuid_bytes
             .try_into()
             .map_err(|_| err_msg("restore.uuid", "uuid must be 16 bytes"))?;
+        let catalog_id = match cmd_obj.get("catalogId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(hex)) => {
+                let bytes =
+                    hex_decode(hex).map_err(|_| err_msg("restore.catalogId", "invalid hex"))?;
+                let arr: [u8; 16] = bytes
+                    .try_into()
+                    .map_err(|_| err_msg("restore.catalogId", "catalogId must be 16 bytes"))?;
+                Some(arr)
+            }
+            Some(_) => return Err(err_msg("restore.catalogId", "expected hex string")),
+        };
         let tag = cmd_obj
             .get("tag")
             .and_then(Value::as_u64)
@@ -318,7 +398,8 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
             tombstones.push((domain, pack, nonce));
         }
 
-        let requests = plan_restore(&StoreRecord::new(uuid), tag, &tombstones)
+        let record = StoreRecord { uuid, catalog_id };
+        let requests = plan_restore(&record, tag, &tombstones, &[], &[], &[])
             .map_err(|err| err_msg("restore", err.to_string()))?;
         let rendered: Result<Vec<Value>, ConformanceError> = requests
             .into_iter()
@@ -379,6 +460,24 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
             }
         }
     }
+    let parse_heads = |item: &Value, ctx: &str| -> Result<Vec<String>, ConformanceError> {
+        if let Some(arr) = item.get("heads").and_then(Value::as_array) {
+            arr.iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| err_msg(ctx, "expected string in `heads`"))
+                })
+                .collect()
+        } else {
+            let head = item
+                .get("head")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg(ctx, "missing `head` or `heads`"))?
+                .to_owned();
+            Ok(vec![head])
+        }
+    };
     if let Some(refs) = input.get("refs").and_then(Value::as_array) {
         for item in refs {
             let name = parse_ref_json(
@@ -386,12 +485,8 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
                     .ok_or_else(|| err_msg("refs.name", "missing `name`"))?,
                 "refs.name",
             )?;
-            let head = item
-                .get("head")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err_msg("refs.head", "missing `head`"))?
-                .to_owned();
-            world.refs.insert(name, head);
+            let heads = parse_heads(item, "refs.heads")?;
+            world.refs.entry(name).or_insert(heads);
         }
     }
     if let Some(remote_refs) = input.get("remoteRefs").and_then(Value::as_array) {
@@ -401,12 +496,8 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
                     .ok_or_else(|| err_msg("remoteRefs.name", "missing `name`"))?,
                 "remoteRefs.name",
             )?;
-            let head = item
-                .get("head")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err_msg("remoteRefs.head", "missing `head`"))?
-                .to_owned();
-            world.remote_refs.insert(name, head);
+            let heads = parse_heads(item, "remoteRefs.heads")?;
+            world.remote_refs.entry(name).or_insert(heads);
         }
     }
     for obj in parse_string_list(input, "present")? {
@@ -460,20 +551,59 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
         "delete" => Command::Delete {
             ref_name: req_ref("ref")?,
         },
-        "fence" => Command::Fence {
-            ref_name: req_ref("ref")?,
-        },
-        "retain" => Command::Retain {
-            ref_name: req_ref("ref")?,
-            new: req_str("new")?,
-            objects: parse_string_list(cmd_obj, "objects")?,
-        },
         "push" => Command::Push {
             ref_name: req_ref("ref")?,
         },
         "pull" => Command::Pull {
             ref_name: req_ref("ref")?,
         },
+        "promote" => Command::Promote {
+            ns: req_str("ns")?.into_bytes(),
+            key: req_str("key")?.into_bytes(),
+            target: req_str("target")?,
+        },
+        "endorse" => Command::Endorse {
+            target: req_str("target")?,
+            label_key: req_str("labelKey")?.into_bytes(),
+            label_value: req_str("labelValue")?.into_bytes(),
+        },
+        "recall" => Command::Recall {
+            target: req_str("target")?,
+            global: cmd_obj
+                .get("global")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "compact" => {
+            let epoch = cmd_obj.get("epoch").and_then(Value::as_u64).unwrap_or(1);
+            let manifest_seq = cmd_obj
+                .get("manifestSeq")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err_msg("compact.manifestSeq", "missing u64 `manifestSeq`"))?;
+            let raw_shards = cmd_obj
+                .get("shards")
+                .and_then(Value::as_array)
+                .ok_or_else(|| err_msg("compact.shards", "missing array `shards`"))?;
+            let mut shards = Vec::with_capacity(raw_shards.len());
+            for sh in raw_shards {
+                let arr = sh
+                    .as_array()
+                    .ok_or_else(|| err_msg("compact.shards[]", "expected array"))?;
+                let mut members = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| err_msg("compact.shards[][]", "expected string"))?;
+                    members.push(s.to_owned());
+                }
+                shards.push(members);
+            }
+            Command::Compact {
+                shards,
+                epoch,
+                manifest_seq,
+            }
+        }
         other => {
             return Err(err_msg(
                 "procedure.command.op",
