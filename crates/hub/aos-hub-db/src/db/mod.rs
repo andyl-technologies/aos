@@ -457,6 +457,7 @@ mod mirror_imports;
 mod mirror_publication;
 mod native_direct_upload;
 mod publish_lease;
+pub use publish_lease::DEFAULT_ABANDONED_PUBLICATION_TTL_SECS;
 mod registry_accounting;
 mod session_identity;
 mod storage_authority;

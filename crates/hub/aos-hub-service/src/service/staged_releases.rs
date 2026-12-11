@@ -410,9 +410,22 @@ impl RpcService {
                 ));
             }
             // A later valid publication can advance the same public pointers.
-            // This exact transaction is already committed: recover its derived
-            // release proof without replaying or comparing old mutable bytes.
+            // This exact transaction is already committed: recover its
+            // committed timestamp record (idempotently) and derived release
+            // proof without replaying or comparing old mutable bytes.
             drop(objects);
+            if let Some(timestamp) = self
+                .extract_staged_timestamp(&registry, &stage.revision, publication_id)
+                .await?
+            {
+                self.db
+                    .record_release_timestamp_publication(
+                        &timestamp,
+                        aos_hub_model::clock::now_unix_secs(),
+                    )
+                    .await
+                    .map_err(precondition)?;
+            }
             self.refresh_registry_index_after_publication(&registry, publication_id)
                 .await;
             return self
@@ -440,7 +453,7 @@ impl RpcService {
             }
             return Err(error);
         }
-        if stage.state != "releasing" {
+        let timestamp = if stage.state != "releasing" {
             let validation = self
                 .validate_stage_candidate(&registry, &stage.revision, publication_id)
                 .await;
@@ -465,7 +478,11 @@ impl RpcService {
                 self.lease.release(registry.id, publication_id).await;
                 return Err(precondition(error));
             }
-        }
+            timestamp
+        } else {
+            self.extract_staged_timestamp(&registry, &stage.revision, publication_id)
+                .await?
+        };
 
         let mut pointers: Vec<_> = stage.revision.publication.iter().collect();
         // Advertise refs only after every referenced object and pack listing
@@ -526,6 +543,17 @@ impl RpcService {
             },
         )
         .await?;
+        // PUB-R1: Record the monotonic timestamp row only after the backing
+        // publication has committed.
+        if let Some(timestamp) = timestamp {
+            self.db
+                .record_release_timestamp_publication(
+                    &timestamp,
+                    aos_hub_model::clock::now_unix_secs(),
+                )
+                .await
+                .map_err(precondition)?;
+        }
 
         self.finish_staged_release_projection(auth, &registry, stage)
             .await
@@ -801,6 +829,59 @@ impl RpcService {
         crate::indexer::staging::validate_candidate(&self.db, &candidate, registry, revision)
             .await
             .map_err(precondition)?;
+        Self::bind_staged_timestamp_from_candidate(&candidate, registry, revision, publication_id)
+            .await
+    }
+
+    /// Extracts the verified TUF timestamp binding for a staged revision when
+    /// it updates `tuf/timestamp.json`.
+    async fn extract_staged_timestamp(
+        &self,
+        registry: &RegistryRecord,
+        revision: &StageRevision,
+        publication_id: &str,
+    ) -> Result<Option<aos_hub_db::db::NewReleaseTimestampPublication>, RpcError> {
+        if !revision
+            .publication
+            .iter()
+            .any(|pointer| pointer.path == "tuf/timestamp.json")
+        {
+            return Ok(None);
+        }
+        let placements = self
+            .registry_publication_required_placements(publication_id)
+            .await?;
+        let placement = placements.into_iter().next().ok_or_else(|| {
+            RpcError::FailedPrecondition("stage has no required placement".into())
+        })?;
+        let candidate = CandidateFetch {
+            provider: Arc::clone(&self.surface),
+            placement,
+            inventory: revision
+                .inventory
+                .iter()
+                .map(|object| (object.path.as_str(), object))
+                .collect(),
+            prepared_objects: revision
+                .publication
+                .iter()
+                .filter(|pointer| {
+                    aos_registry_format::keymap::is_loose_git_object_path(&pointer.path)
+                        || aos_registry_format::keymap::is_git_pack_index_path(&pointer.path)
+                })
+                .map(|pointer| (pointer.path.as_str(), pointer.bytes.as_slice()))
+                .collect(),
+        };
+        Self::bind_staged_timestamp_from_candidate(&candidate, registry, revision, publication_id)
+            .await
+    }
+
+    async fn bind_staged_timestamp_from_candidate(
+        candidate: &CandidateFetch<'_>,
+        registry: &RegistryRecord,
+        revision: &StageRevision,
+        publication_id: &str,
+    ) -> Result<Option<aos_hub_db::db::NewReleaseTimestampPublication>, RpcError> {
         let Some(timestamp) = revision
             .publication
             .iter()

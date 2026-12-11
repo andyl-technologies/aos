@@ -1264,6 +1264,15 @@ impl Database {
         let now = unix_now();
         self.backend
             .checked_batch(&[
+                // PUB-A2 / PUB-J1: Lock the owning `registries` row first so
+                // publication creation serializes against concurrent
+                // `surface_write_authorities` promotion, confirmation, and
+                // removal under READ COMMITTED.
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![input.registry_id],
+                )
+                .expecting(1),
                 Statement::new(
                     "INSERT INTO registry_publication_state
                      (registry_id, current_publication_id, next_ordinal,
@@ -1285,6 +1294,11 @@ impl Database {
                      LEFT JOIN orgs org ON org.id = registry.org_id
                      WHERE state.registry_id = ?2
                        AND (registry.org_id IS NULL OR org.deleted_at IS NULL)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_write_authorities auth
+                          WHERE auth.registry_id = state.registry_id
+                            AND auth.reconciliation_state <> 'ready'
+                       )
                        AND (state.current_publication_id = ?7 OR
                             (state.current_publication_id IS NULL AND CAST(?7 AS VARCHAR) IS NULL))",
                     vals![
@@ -1319,26 +1333,41 @@ impl Database {
 
     /// Reopens an exact failed publication that has never become visible.
     ///
-    /// The registry head must still equal the publication's frozen parent.
+    /// The registry head must still equal the publication's frozen parent, and
+    /// no write-authority promotion may be in flight (`PUB-A2` / `PUB-J1`).
     /// Object identities remain immutable; admission replays their idempotent
     /// declarations after this state reset.
     ///
     /// # Errors
     ///
-    /// Returns an error for a malformed id, stale parent, non-failed state, or
-    /// database failure.
+    /// Returns an error for a malformed id, stale parent, in-flight write
+    /// authority promotion, non-failed state, or database failure.
     pub async fn retry_failed_registry_publication(
         &self,
         publication_id: &str,
         now: i64,
     ) -> Result<RegistryPublicationRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
+        let publication = self
+            .registry_publication(publication_id)
+            .await?
+            .context("failed registry publication not found")?;
         self.backend
             .checked_batch(&[
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![publication.registry_id],
+                )
+                .expecting(1),
                 Statement::new(
                     "UPDATE registry_publications SET state = 'preparing',
                        completed_at = NULL, retired_at = NULL
                      WHERE publication_id = ?1 AND state = 'failed'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_write_authorities auth
+                          WHERE auth.registry_id = registry_publications.registry_id
+                            AND auth.reconciliation_state <> 'ready'
+                       )
                        AND EXISTS (SELECT 1 FROM registry_publication_state state
                          WHERE state.registry_id = registry_publications.registry_id
                            AND (state.current_publication_id = registry_publications.parent_publication_id

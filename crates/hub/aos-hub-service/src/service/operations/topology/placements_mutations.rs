@@ -601,12 +601,12 @@ impl RpcService {
         let expected_desired_generation = input
             .authority_desired_generation
             .map_or(1, |generation| generation + 1);
-        if let Some(authority) = self
+        let current_authority = self
             .db
             .surface_write_authority(surface)
             .await
-            .map_err(RpcError::internal)?
-        {
+            .map_err(RpcError::internal)?;
+        if let Some(authority) = &current_authority {
             let exact_outcome = authority.incarnation_id == input.authority_incarnation_id
                 && authority.desired_placement_id == input.candidate_placement_id
                 && authority.desired_write_spec_version == input.candidate_write_spec_version
@@ -615,7 +615,7 @@ impl RpcService {
                 && authority.desired_generation == expected_desired_generation;
             if exact_outcome {
                 let response = pb::GetWriteAuthorityResponse {
-                    authority: Some(self.write_authority_message(authority).await?),
+                    authority: Some(self.write_authority_message(authority.clone()).await?),
                 };
                 self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
                     .await?;
@@ -629,11 +629,29 @@ impl RpcService {
             )
             .await
             .map_err(Self::authority_mutation_error)?;
+        let retry_failed_same_tuple = current_authority.as_ref().is_some_and(|authority| {
+            authority.reconciliation_state == "failed"
+                && authority.incarnation_id == input.authority_incarnation_id
+                && Some(authority.id) == input.authority_id
+                && Some(authority.resource_version) == input.authority_resource_version
+                && authority.desired_placement_id == input.candidate_placement_id
+                && authority.desired_write_spec_version == input.candidate_write_spec_version
+                && authority.desired_binding_write_revision
+                    == input.candidate_binding_write_revision
+        });
         let authority = match (
             input.authority_id,
             input.authority_resource_version,
             input.observed_placement_id,
         ) {
+            (Some(authority_id), Some(authority_version), Some(_)) if retry_failed_same_tuple => {
+                // PUB-A3: Re-promoting the exact failed desired tuple invokes
+                // `retry_surface_write_authority` to advance generation and
+                // re-enter `pending`.
+                self.db
+                    .retry_surface_write_authority(authority_id, authority_version)
+                    .await
+            }
             (Some(authority_id), Some(authority_version), Some(observed_id)) => {
                 self.db
                     .request_surface_write_promotion(

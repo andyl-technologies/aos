@@ -111,11 +111,12 @@ impl RpcService {
             .staged_publication_state(&publication.publication_id)
             .await
             .map_err(RpcError::internal)?
-            && matches!(state.as_str(), "discarded" | "superseded") {
-                return Err(RpcError::FailedPrecondition(
-                    "staged release inventory is retired".into(),
-                ));
-            }
+            && matches!(state.as_str(), "discarded" | "superseded")
+        {
+            return Err(RpcError::FailedPrecondition(
+                "staged release inventory is retired".into(),
+            ));
+        }
         if object.object_kind == "immutable" && publication.state != "preparing" {
             return Err(RpcError::FailedPrecondition(
                 "immutable upload phase is closed".into(),
@@ -129,11 +130,12 @@ impl RpcService {
             .staged_publication_state(&publication.publication_id)
             .await
             .map_err(RpcError::internal)?
-            && state != "releasing" {
-                return Err(RpcError::FailedPrecondition(
-                    "staged release pointers require explicit finalization".into(),
-                ));
-            }
+            && state != "releasing"
+        {
+            return Err(RpcError::FailedPrecondition(
+                "staged release pointers require explicit finalization".into(),
+            ));
+        }
         if !self
             .db
             .registry_publication_class_is_complete(&publication.publication_id, "immutable")
@@ -144,22 +146,24 @@ impl RpcService {
                 "all immutable objects must verify before pointer upload".into(),
             ));
         }
+        let now = clock::now_unix_secs();
         self.lease
-            .acquire(
-                registry.id,
-                &publication.publication_id,
-                clock::now_unix_secs(),
-            )
+            .acquire(registry.id, &publication.publication_id, now)
             .await
             .map_err(RpcError::publish_lease)?;
+        let db_lease_token = self
+            .lease
+            .is_database_backed()
+            .then_some(publication.publication_id.as_str());
         if publication.state == "preparing" {
             let advanced = self
                 .db
-                .advance_registry_publication(
+                .advance_registry_publication_fenced(
                     &publication.publication_id,
                     "preparing",
                     "writing_pointers",
-                    clock::now_unix_secs(),
+                    now,
+                    db_lease_token,
                 )
                 .await
                 .map_err(RpcError::internal)?;

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::db::{
@@ -232,45 +232,79 @@ pub(super) async fn record(
         .await?;
     }
 
-    ensure!(
-        db.advance_registry_publication(publication_id, "preparing", "writing_pointers", now)
-            .await?,
-        "seed publication could not enter pointer phase"
-    );
-    let placement = db
-        .surface_placement(placement_id)
+    // PUB-P1: Acquire the durable publish lease before entering
+    // `writing_pointers`, fence both pointer-phase transitions against it, and
+    // always release the lease on exit.
+    let lease_token = publication_id.as_str();
+    if let Some(holder) = db
+        .acquire_publish_lease(registry_id, lease_token, now)
         .await?
-        .context("seed placement is missing")?;
-    let placement = db
-        .begin_registry_pointer_advance(
+    {
+        anyhow::bail!("seed publish lease is held by {holder}");
+    }
+    let pointer_result: Result<()> = async {
+        ensure!(
+            db.advance_registry_publication_fenced(
+                publication_id,
+                "preparing",
+                "writing_pointers",
+                now,
+                Some(lease_token),
+            )
+            .await?,
+            "seed publication could not enter pointer phase"
+        );
+        let placement = db
+            .surface_placement(placement_id)
+            .await?
+            .context("seed placement is missing")?;
+        let placement = db
+            .begin_registry_pointer_advance(
+                publication_id,
+                placement_id,
+                placement.resource_version,
+                placement
+                    .watermark_resource_version
+                    .context("seed watermark is missing")?,
+                now,
+            )
+            .await?;
+        db.finalize_registry_pointer_advance(
             publication_id,
             placement_id,
             placement.resource_version,
             placement
                 .watermark_resource_version
-                .context("seed watermark is missing")?,
+                .context("seed watermark disappeared")?,
             now,
         )
         .await?;
-    db.finalize_registry_pointer_advance(
-        publication_id,
-        placement_id,
-        placement.resource_version,
-        placement
-            .watermark_resource_version
-            .context("seed watermark disappeared")?,
-        now,
-    )
-    .await?;
-    db.promote_registry_publication_mutable_objects(publication_id)
+        db.promote_registry_publication_mutable_objects(publication_id)
+            .await?;
+        let state = db
+            .registry_publication_state(registry_id)
+            .await?
+            .context("seed publication state is missing")?;
+        db.commit_ready_registry_publication_fenced(
+            registry_id,
+            publication_id,
+            state.resource_version,
+            now,
+            Some(lease_token),
+        )
         .await?;
-    let state = db
-        .registry_publication_state(registry_id)
-        .await?
-        .context("seed publication state is missing")?;
-    db.commit_ready_registry_publication(registry_id, publication_id, state.resource_version, now)
-        .await?;
-    Ok(())
+        Ok(())
+    }
+    .await;
+    if let Err(error) = db.release_publish_lease(registry_id, lease_token).await {
+        tracing::warn!(
+            registry_id,
+            publication_id,
+            error = %format!("{error:#}"),
+            "releasing seed publish lease failed"
+        );
+    }
+    pointer_result
 }
 
 /// Hashes file bodies with bounded memory, including large producer image fixtures.

@@ -1395,24 +1395,145 @@ impl Database {
     ///
     /// Re-checking `state = 'draft' AND updated_at <= cutoff` at delete time
     /// prevents a TOCTOU race from deleting a stage that transitioned to
-    /// `ready`/`releasing` or was updated after candidate selection.
+    /// `releasing` or was updated after candidate selection. Any associated
+    /// `preparing` registry publication is atomically failed and its manifest
+    /// session deleted before the draft row is removed (`PUB-J5` / `PUB-M4`).
     pub(crate) async fn delete_abandoned_staged_release_candidates(
         &self,
         candidates: &[(i64, String)],
         cutoff: i64,
     ) -> Result<u64> {
+        let failed_at = cutoff.max(0);
         let mut deleted = 0_u64;
         for (registry_id, stage_id) in candidates {
-            deleted = deleted.saturating_add(
-                self.backend
-                    .execute(
-                        "DELETE FROM staged_releases
-                         WHERE registry_id = ?1 AND stage_id = ?2
-                           AND state = 'draft' AND updated_at <= ?3",
-                        &vals![*registry_id, stage_id.as_str(), cutoff],
+            let batch_result = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE staged_releases
+                            SET updated_at = updated_at
+                          WHERE registry_id = ?1 AND stage_id = ?2
+                            AND state = 'draft' AND updated_at <= ?3",
+                        vals![*registry_id, stage_id.as_str(), cutoff],
                     )
-                    .await?,
-            );
+                    .expecting(1),
+                    Statement::new(
+                        "UPDATE registry_publications
+                            SET state = 'failed', completed_at = ?3
+                          WHERE registry_id = ?1
+                            AND state = 'preparing'
+                            AND (
+                              publication_id IN (
+                                SELECT publication_id FROM staged_releases
+                                 WHERE registry_id = ?1 AND stage_id = ?2
+                                   AND publication_id IS NOT NULL
+                              )
+                              OR publication_id IN (
+                                SELECT publication_id FROM staged_release_revisions
+                                 WHERE registry_id = ?1 AND stage_id = ?2
+                                   AND publication_id IS NOT NULL
+                              )
+                            )",
+                        vals![*registry_id, stage_id.as_str(), failed_at],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "UPDATE registry_publication_placements
+                            SET state = 'failed', observed_at = ?3
+                          WHERE registry_id = ?1
+                            AND state NOT IN ('ready', 'failed')
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = registry_publication_placements.publication_id
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'failed'
+                                 AND (
+                                   pub.publication_id IN (
+                                     SELECT publication_id FROM staged_releases
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                   OR pub.publication_id IN (
+                                     SELECT publication_id FROM staged_release_revisions
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                 )
+                            )",
+                        vals![*registry_id, stage_id.as_str(), failed_at],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "UPDATE registry_placement_publication_watermarks
+                            SET pending_publication_id = NULL,
+                                observed_at = ?3,
+                                resource_version = resource_version + 1
+                          WHERE pending_publication_id IS NOT NULL
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = registry_placement_publication_watermarks.pending_publication_id
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'failed'
+                                 AND (
+                                   pub.publication_id IN (
+                                     SELECT publication_id FROM staged_releases
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                   OR pub.publication_id IN (
+                                     SELECT publication_id FROM staged_release_revisions
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                 )
+                            )",
+                        vals![*registry_id, stage_id.as_str(), failed_at],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM registry_publication_manifest_sessions
+                          WHERE registry_id = ?1
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = registry_publication_manifest_sessions.publication_id
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'failed'
+                                 AND (
+                                   pub.publication_id IN (
+                                     SELECT publication_id FROM staged_releases
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                   OR pub.publication_id IN (
+                                     SELECT publication_id FROM staged_release_revisions
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                 )
+                            )",
+                        vals![*registry_id, stage_id.as_str()],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM staged_releases
+                          WHERE registry_id = ?1 AND stage_id = ?2
+                            AND state = 'draft' AND updated_at <= ?3",
+                        vals![*registry_id, stage_id.as_str(), cutoff],
+                    )
+                    .expecting(1),
+                ])
+                .await;
+            match batch_result {
+                Ok(()) => deleted = deleted.saturating_add(1),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if !message.contains("checked batch expected")
+                        && !message.contains("checked lock group expected")
+                    {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(deleted)
     }

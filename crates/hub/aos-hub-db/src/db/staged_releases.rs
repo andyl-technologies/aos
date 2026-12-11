@@ -359,6 +359,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discard_staged_release_fails_and_unbinds_preparing_publication_and_session() {
+        let (db, id) = database().await;
+        db.begin_registry_publication_manifest_session(
+            "publication",
+            id,
+            &"a".repeat(64),
+            1,
+            "stage-manifest-lease",
+            10,
+        )
+        .await
+        .unwrap();
+        let stage = revision(1, 'a');
+        db.upsert_staged_release(id, &stage, 0, Some("publication"), 10)
+            .await
+            .unwrap();
+
+        db.discard_staged_release(id, &stage.id, 1, 20)
+            .await
+            .unwrap();
+
+        let discarded = db.staged_release(id, &stage.id).await.unwrap().unwrap();
+        assert_eq!(discarded.state, "discarded");
+        assert_eq!(discarded.publication_id, None);
+        assert_eq!(
+            db.registry_publication("publication")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert!(
+            db.registry_publication_manifest_session("publication")
+                .await
+                .unwrap()
+                .is_none(),
+            "discarding a draft stage must remove its failed publication's manifest session"
+        );
+    }
+
+    #[tokio::test]
     async fn staged_releases_admits_full_fifty_thousand_object_inventory() {
         let (db, id) = database().await;
         let mut stage = revision(1, 'a');
@@ -927,7 +969,7 @@ impl Database {
             self.backend.checked_batch(&[CheckedStatement::exact(
                     "UPDATE staged_releases SET publication_id = ?4, updated_at = ?5
                       WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3
-                        AND publication_id IS NULL AND state IN('draft', 'ready')
+                        AND publication_id IS NULL AND state = 'draft'
                         AND EXISTS (SELECT 1 FROM registry_publications publication
                           WHERE publication.publication_id = ?4 AND publication.registry_id = ?1 AND publication.state = 'preparing')
                         AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks WHERE registry_id = ?1)
@@ -1011,7 +1053,7 @@ impl Database {
                      publication_id = CAST(?5 AS TEXT), updated_at = ?6, release_id = ?7, source_branch = ?8,
                      source_commit = ?9, inventory_digest = ?10, object_count = ?11, total_bytes = ?12, container_repository = ?13
                   WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3
-                    AND state IN('draft', 'ready')
+                    AND state = 'draft'
                     AND (CAST(?5 AS TEXT) IS NULL OR EXISTS (SELECT 1 FROM registry_publications publication
                       WHERE publication.publication_id = ?5 AND publication.registry_id = ?1 AND publication.state = 'preparing'))
                     AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks WHERE registry_id = ?1)
@@ -1168,14 +1210,12 @@ impl Database {
         if let Some(timestamp) = timestamp
             && !self.release_timestamp_matches(timestamp).await?
         {
-            writes.push(super::release_publication::timestamp_publication_admission(
-                timestamp, now,
-            )?);
+            writes.push(super::release_publication::timestamp_publication_precondition(timestamp)?);
         }
         writes.push(CheckedStatement::exact(
             "UPDATE staged_releases SET state = 'releasing', updated_at = ?4
               WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3
-                AND state IN('draft', 'ready', 'releasing') AND publication_id IS NOT NULL
+                AND state IN('draft', 'releasing') AND publication_id IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM staged_releases sibling
                   WHERE sibling.registry_id = ?1
                     AND sibling.stage_id <> ?2
@@ -1258,7 +1298,9 @@ impl Database {
         )]).await
     }
 
-    /// Discards one editable revision and releases only its roots after grace.
+    /// Discards one editable draft revision, fails and unbinds any associated
+    /// `preparing` registry publication (dropping its manifest session,
+    /// `PUB-J5` / `PUB-M4`), and releases its roots after grace.
     ///
     /// # Errors
     ///
@@ -1274,13 +1316,108 @@ impl Database {
         self.backend.checked_batch(&[
             CheckedStatement::exact(
                 "UPDATE staged_releases SET state = 'discarded', updated_at = ?4
-                  WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3 AND state IN('draft', 'ready')",
+                  WHERE registry_id = ?1 AND stage_id = ?2 AND current_revision = ?3 AND state = 'draft'",
                 vals![registry_id, stage_id, revision, now], 1,
             ),
             CheckedStatement::exact(
                 "UPDATE staged_release_revisions SET retire_after = ?4
                   WHERE registry_id = ?1 AND stage_id = ?2 AND revision = ?3 AND retire_after IS NULL",
                 vals![registry_id, stage_id, revision, now.saturating_add(STAGED_RELEASE_GRACE_SECONDS)], 1,
+            ),
+            // PUB-J5: Fail any `preparing` publication bound to the discarded
+            // draft stage so it cannot linger unfinished.
+            CheckedStatement::unchecked(
+                "UPDATE registry_publications
+                    SET state = 'failed', completed_at = ?3
+                  WHERE registry_id = ?1
+                    AND state = 'preparing'
+                    AND (
+                      publication_id IN (
+                        SELECT publication_id FROM staged_releases
+                         WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                      )
+                      OR publication_id IN (
+                        SELECT publication_id FROM staged_release_revisions
+                         WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                      )
+                    )",
+                vals![registry_id, stage_id, now],
+            ),
+            CheckedStatement::unchecked(
+                "UPDATE registry_publication_placements
+                    SET state = 'failed', observed_at = ?3
+                  WHERE registry_id = ?1
+                    AND state NOT IN ('ready', 'failed')
+                    AND EXISTS (
+                      SELECT 1 FROM registry_publications pub
+                       WHERE pub.publication_id = registry_publication_placements.publication_id
+                         AND pub.registry_id = ?1
+                         AND pub.state = 'failed'
+                         AND (
+                           pub.publication_id IN (
+                             SELECT publication_id FROM staged_releases
+                              WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                           )
+                           OR pub.publication_id IN (
+                             SELECT publication_id FROM staged_release_revisions
+                              WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                           )
+                         )
+                    )",
+                vals![registry_id, stage_id, now],
+            ),
+            CheckedStatement::unchecked(
+                "UPDATE registry_placement_publication_watermarks
+                    SET pending_publication_id = NULL,
+                        observed_at = ?3,
+                        resource_version = resource_version + 1
+                  WHERE pending_publication_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1 FROM registry_publications pub
+                       WHERE pub.publication_id = registry_placement_publication_watermarks.pending_publication_id
+                         AND pub.registry_id = ?1
+                         AND pub.state = 'failed'
+                         AND (
+                           pub.publication_id IN (
+                             SELECT publication_id FROM staged_releases
+                              WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                           )
+                           OR pub.publication_id IN (
+                             SELECT publication_id FROM staged_release_revisions
+                              WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                           )
+                         )
+                    )",
+                vals![registry_id, stage_id, now],
+            ),
+            // PUB-M4 / PUB-J5: Remove manifest sessions for failed draft
+            // publications.
+            CheckedStatement::unchecked(
+                "DELETE FROM registry_publication_manifest_sessions
+                  WHERE registry_id = ?1
+                    AND EXISTS (
+                      SELECT 1 FROM registry_publications pub
+                       WHERE pub.publication_id = registry_publication_manifest_sessions.publication_id
+                         AND pub.registry_id = ?1
+                         AND pub.state = 'failed'
+                         AND (
+                           pub.publication_id IN (
+                             SELECT publication_id FROM staged_releases
+                              WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                           )
+                           OR pub.publication_id IN (
+                             SELECT publication_id FROM staged_release_revisions
+                              WHERE registry_id = ?1 AND stage_id = ?2 AND publication_id IS NOT NULL
+                           )
+                         )
+                    )",
+                vals![registry_id, stage_id],
+            ),
+            // Unbind the discarded stage row from its failed publication.
+            CheckedStatement::exact(
+                "UPDATE staged_releases SET publication_id = NULL
+                  WHERE registry_id = ?1 AND stage_id = ?2 AND state = 'discarded'",
+                vals![registry_id, stage_id], 1,
             ),
         ]).await
     }

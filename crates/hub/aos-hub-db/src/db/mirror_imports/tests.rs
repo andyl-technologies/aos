@@ -933,16 +933,31 @@ async fn unresolved_path_reuses_its_operation_and_positive_retirement_allows_a_n
         .await
         .unwrap();
 
-    db.admit_mirror_import(&next, 4).await.unwrap();
+    // PUB-X5: Once an immutable object is catalogued and `present` on the
+    // target placement, re-admitting it for import must be refused so a later
+    // abort can never threaten catalogued destination bytes.
+    assert!(
+        db.admit_mirror_import(&next, 4).await.is_err(),
+        "already-catalogued immutable object must not be re-admitted"
+    );
+    assert!(db.mirror_import(&first.job_id).await.unwrap().is_none());
+
+    // Mutable pointer paths (e.g. `info/refs`) may still be admitted for
+    // subsequent mirror syncs even when a prior `mutable_pointer` revision is
+    // already `present` on the target placement.
+    let mut pointer_next = first.clone();
+    pointer_next.path = "info/refs".into();
+    pointer_next.copy_operation_id = Some("7".repeat(32));
+    pointer_next.job_id = pointer_next.identity().unwrap();
+    db.admit_mirror_import(&pointer_next, 5).await.unwrap();
     assert_eq!(
-        db.mirror_import_for_path(next.registry_id, &next.path)
+        db.mirror_import_for_path(pointer_next.registry_id, &pointer_next.path)
             .await
             .unwrap()
             .unwrap()
             .original,
-        next
+        pointer_next
     );
-    assert!(db.mirror_import(&first.job_id).await.unwrap().is_none());
 }
 
 #[tokio::test]
