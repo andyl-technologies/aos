@@ -15,7 +15,10 @@
 //!   [`SwapOutcome`].
 //! - [`backend`]: async [`ObjectStore`] trait and key-class/mode-enforcing
 //!   [`TypedStore`].
-//! - [`probe`]: 7-step conditional-write capability probe ([`probe_store`]).
+//! - [`probe`]: 11-step `readWrite`, 9-step `createSwap`, and 3-step `createOnly`
+//!   conditional-write capability probes ([`probe_store`], [`probe_create_swap`],
+//!   [`probe_create_only`]).
+//! - [`scoped`]: longest-prefix routing ([`Route`], [`match_route`], [`ScopedStore`]).
 //! - [`memory`]: deterministic [`MemoryBucket`] and faulty
 //!   [`UnconditionalBucket`].
 //! - [`fs`]: local POSIX [`FsStore`] with collision-free leaf suffix encoding,
@@ -40,6 +43,7 @@ pub mod memory;
 pub mod model;
 pub mod probe;
 pub mod s3;
+pub mod scoped;
 
 pub use backend::{ObjectStore, TypedStore};
 pub use clock::{Clock, CounterNonceSource, ManualClock, NonceSource, OsNonceSource, SystemClock};
@@ -53,11 +57,20 @@ pub use model::{
     CreateOutcome, GetResult, HeadResult, ListEntry, OpenMode, StoreOp, SwapOutcome,
     key_class_permits,
 };
-pub use probe::{PROBE_PAYLOAD_A, PROBE_PAYLOAD_B, probe_store, probe_store_with_payloads};
+pub use probe::{
+    ABSENT_SWAP_PROBE_TAG, PROBE_PAYLOAD_A, PROBE_PAYLOAD_B, probe_create_only,
+    probe_create_only_key, probe_create_only_with_payloads, probe_create_swap,
+    probe_create_swap_key, probe_create_swap_with_payloads, probe_key_with_payloads, probe_store,
+    probe_store_with_payloads,
+};
 pub use reqwest;
 pub use s3::{
     GCS_DEFAULT_REGION, GCS_XML_ENDPOINT, S3Config, S3Credentials, S3Store,
     is_conditional_conflict_code, is_not_found_code, parse_gs_url,
+};
+pub use scoped::{
+    Route, ScopedStore, hex_nonce_valid, match_route, prefix_probe_key, probe_prefix_valid,
+    routes_well_formed,
 };
 pub use terrane_authz;
 pub use terrane_format;

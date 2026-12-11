@@ -26,6 +26,15 @@ use crate::error::FormatError;
 /// Maximum number of items permitted in a single stored directory node (`1024`).
 pub const MAX_NODE_ITEMS: usize = PRODUCTION_LIMIT;
 
+/// Maximum byte length of a stored symbolic-link target (`4095`, matching POSIX `PATH_MAX - 1`).
+pub const MAX_SYMLINK_TARGET: usize = 4095;
+
+/// Maximum allowed Prolly inner-node level (`16`).
+pub const MAX_PROLLY_LEVEL: u64 = 16;
+
+/// Maximum decompressed byte length of a stored directory node (`16 MiB`).
+pub const MAX_DECOMPRESSED_NODE_BYTES: usize = 16 * 1024 * 1024;
+
 /// A directory entry stored inside a level-0 leaf node (`Terrane.Format.Node.Entry`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoredEntry {
@@ -130,14 +139,48 @@ fn validate_node_invariants(node: &StoredNode) -> Result<(), FormatError> {
         });
     }
 
-    if let StoredNode::Inner { level, .. } = node {
-        if *level == 0 {
-            return Err(FormatError::InvalidNodeLevel);
+    match node {
+        StoredNode::Leaf(items) => {
+            let mut prev: Option<&[u8]> = None;
+            for (name, entry) in items {
+                if let Some(p) = prev
+                    && p >= name.as_slice()
+                {
+                    return Err(FormatError::InvalidLayout { kind: "node" });
+                }
+                prev = Some(name.as_slice());
+
+                if let StoredEntry::Symlink(target) = entry
+                    && target.len() > MAX_SYMLINK_TARGET
+                {
+                    return Err(FormatError::InvalidLayout { kind: "node" });
+                }
+            }
         }
-        if node.checked_count().is_none() {
-            return Err(FormatError::Overflow {
-                context: "inner node child count sum",
-            });
+        StoredNode::Inner { level, children } => {
+            if *level == 0 || *level > MAX_PROLLY_LEVEL {
+                return Err(FormatError::InvalidNodeLevel);
+            }
+            if children.is_empty() {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            let mut prev: Option<&[u8]> = None;
+            for child in children {
+                if child.count == 0 {
+                    return Err(FormatError::InvalidLayout { kind: "node" });
+                }
+                if let Some(p) = prev
+                    && p >= child.last_name.as_slice()
+                {
+                    return Err(FormatError::InvalidLayout { kind: "node" });
+                }
+                prev = Some(child.last_name.as_slice());
+            }
+            if node.checked_count().is_none() {
+                return Err(FormatError::Overflow {
+                    context: "inner node child count sum",
+                });
+            }
         }
     }
 
@@ -237,6 +280,9 @@ fn entry_from_cbor(value: &CborValue) -> Result<StoredEntry, FormatError> {
             let target = items[1]
                 .as_bytes()
                 .ok_or(FormatError::InvalidLayout { kind: "node" })?;
+            if target.len() > MAX_SYMLINK_TARGET {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
             Ok(StoredEntry::Symlink(target.to_vec()))
         }
         2 => {
@@ -376,19 +422,29 @@ pub fn node_from_cbor(value: &CborValue) -> Result<StoredNode, FormatError> {
 ///
 /// # Errors
 ///
-/// Returns [`FormatError`] if `node` violates level, size, or count invariants,
-/// or if CBOR encoding fails.
+/// Returns [`FormatError`] if `node` violates level, size, ordering, symlink
+/// target length, or count invariants, if the encoded node exceeds
+/// [`MAX_DECOMPRESSED_NODE_BYTES`], or if CBOR encoding fails.
 pub fn encode_node(node: &StoredNode) -> Result<Vec<u8>, FormatError> {
     let value = node_to_cbor(node)?;
-    Ok(cbor_encode(&value)?)
+    let encoded = cbor_encode(&value)?;
+    if encoded.len() > MAX_DECOMPRESSED_NODE_BYTES {
+        return Err(FormatError::InvalidLayout { kind: "node" });
+    }
+    Ok(encoded)
 }
 
 /// Decodes canonical CBOR bytes into a [`StoredNode`] (`Terrane.Format.Node.decode`).
 ///
 /// # Errors
 ///
-/// Returns [`FormatError`] on any CBOR, schema, item-limit, or count-overflow violation.
+/// Returns [`FormatError`] if `bytes` exceeds [`MAX_DECOMPRESSED_NODE_BYTES`] or
+/// on any CBOR, schema, ordering, item-limit, symlink-length, or count-overflow
+/// violation.
 pub fn decode_node(bytes: &[u8]) -> Result<StoredNode, FormatError> {
+    if bytes.len() > MAX_DECOMPRESSED_NODE_BYTES {
+        return Err(FormatError::InvalidLayout { kind: "node" });
+    }
     let value = cbor_decode(bytes)?;
     node_from_cbor(&value)
 }

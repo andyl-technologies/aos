@@ -19,7 +19,7 @@
 //!
 //! Uint(n)         major 0, argument n
 //! Bytes(b)        major 2, argument = b.len(), then b
-//! Text(b)         major 3, argument = b.len(), then b (raw bytes at this layer)
+//! Text(b)         major 3, argument = b.len(), then valid UTF-8 bytes (RFC 8949)
 //! Array(items)    major 4, argument = items.len(), then each item
 //! Map(entries)    major 5, argument = entries.len(), then uint key + value pairs
 //!                 with keys strictly ascending
@@ -45,7 +45,7 @@ pub mod encode;
 pub mod error;
 pub mod value;
 
-pub use decode::{DEFAULT_MAX_DEPTH, decode, decode_with_max_depth};
+pub use decode::{DEFAULT_MAX_DEPTH, MAX_CBOR_DEPTH, decode, decode_with_max_depth};
 pub use encode::{Encoder, encode};
 pub use error::CborError;
 pub use value::CborValue;

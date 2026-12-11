@@ -40,8 +40,8 @@ pub enum FormatError {
         actual: usize,
     },
 
-    /// An inner directory node declared level `0`.
-    #[error("inner directory node must have level >= 1")]
+    /// An inner directory node declared an invalid level outside `1..=16`.
+    #[error("inner directory node must have level in 1..=16")]
     InvalidNodeLevel,
 
     /// A directory node held more than the maximum allowed 1024 items.

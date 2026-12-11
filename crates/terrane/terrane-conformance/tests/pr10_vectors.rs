@@ -318,7 +318,7 @@ fn eval_procedure(pair: &VectorPair) -> Result<Value, ConformanceError> {
             tombstones.push((domain, pack, nonce));
         }
 
-        let requests = plan_restore(&StoreRecord { uuid }, tag, &tombstones)
+        let requests = plan_restore(&StoreRecord::new(uuid), tag, &tombstones)
             .map_err(|err| err_msg("restore", err.to_string()))?;
         let rendered: Result<Vec<Value>, ConformanceError> = requests
             .into_iter()

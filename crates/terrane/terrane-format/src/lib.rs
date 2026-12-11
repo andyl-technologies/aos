@@ -19,12 +19,12 @@
 //!   RFC 8032 [`commit::Ed25519StrictScheme`] (`Terrane.Format.Commit`).
 //! - [`ref_record`]: CBOR ref record encoding and decimal HTTP entity tags
 //!   (`Terrane.Format.RefRecord`).
-//! - [`keys`]: store key grammar, request key classes, and exact round-trip parser
-//!   (`Terrane.Format.Keys`).
-//! - [`key_listing`]: domain/refs/packs/trash/logs listing prefixes and delimiter filtering
+//! - [`keys`]: main-store, catalog, and provenance key grammars (`Terrane.Format.Keys`).
+//! - [`wal_keys`]: writer-scoped WAL inbox key grammar (`Terrane.Wal.Keys`).
+//! - [`key_listing`]: domain, pack, catalog, provenance, and GC listing prefixes
 //!   (`Terrane.Format.KeyListing`).
-//! - [`records`]: `STORE`, `gc/lease`, tombstones, ref log entries, collector lease decisions,
-//!   and restore planning (`Terrane.Format.Records`).
+//! - [`records`]: `STORE`, `gc/lease`, tombstones, WAL quarantine markers, collector lease
+//!   decisions, and restore planning (`Terrane.Format.Records`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -38,9 +38,11 @@ pub mod keys;
 pub mod manifest;
 pub mod node;
 pub mod records;
+#[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
 pub mod ref_record;
 pub mod tree_id;
 pub mod tree_load;
+pub mod wal_keys;
 
 pub use domain::Domain;
 pub use error::FormatError;

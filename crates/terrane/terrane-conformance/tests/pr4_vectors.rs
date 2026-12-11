@@ -1,7 +1,7 @@
-//! Conformance replay of all 9 PR 4 formal vector suites under `formal/terrane/vectors/`.
+//! Conformance replay of all 8 PR 4 formal vector suites under `formal/terrane/vectors/`.
 //!
-//! Covers: `manifest`, `node`, `treeid`, `commit`, `refrecord`, `keys`,
-//! `records`, `pack`, and `packindex`.
+//! Covers: `manifest`, `node`, `treeid`, `commit`, `keys`, `records`, `pack`,
+//! and `packindex`.
 
 use std::collections::BTreeMap;
 
@@ -19,23 +19,22 @@ use terrane_core::base::{Digest, Kind};
 use terrane_core::content::{ContentObject, Manifest};
 use terrane_core::history::Commit;
 use terrane_core::ident::{hex_decode, hex_encode, object_id};
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
 use terrane_core::tree::Node;
 use terrane_format::commit::{commit_id, decode_commit, encode_commit, preimage};
 use terrane_format::domain::Domain;
 use terrane_format::key_listing::ListPrefix;
-use terrane_format::keys::{KeyClass, NONCE_BYTES, StoreKey};
+use terrane_format::keys::{CatalogKey, KeyClass, NONCE_BYTES, StoreKey};
 use terrane_format::manifest::{decode_manifest, encode_manifest, manifest_id, store_file};
 use terrane_format::node::{
     ChildSummary, StoredEntry, StoredNode, decode_node, encode_node, node_id,
 };
 use terrane_format::records::{
-    Holding, Lease, LogEntry, RestoreRequest, STORE_UUID_LEN, StoreRecord, Tombstone,
-    lease_takeover, lease_vacant, restore_plan,
+    Holding, Lease, MetaTombstone, RawRestoreRequest, RestoreTargets, STORE_UUID_LEN, StoreRecord,
+    Tombstone, WalQuarantine, lease_takeover, lease_vacant, restore_raw_plan_from,
 };
-use terrane_format::ref_record::{decode_ref_record, encode_ref_record, etag};
 use terrane_format::tree_id::{root_id, tree_depth, tree_nodes, written_nodes};
-use terrane_format::tree_load::tree_load;
+use terrane_format::tree_load::{load_dir_items, tree_load};
+use terrane_format::wal_keys::WalKey;
 use terrane_pack::{
     IdentityCodec, IndexRow, PackBody, PackCodec, PackFlag, PackRefusal, PackScanner, PackVerifier,
     build_pack, close_pack, decode_index, encode_index, extract, flag_of_bodies, index_of, is_full,
@@ -47,7 +46,6 @@ const PR4_SUITES: &[&str] = &[
     "node",
     "treeid",
     "commit",
-    "refrecord",
     "keys",
     "records",
     "pack",
@@ -391,7 +389,7 @@ fn vectors_node() {
 
         Err(err_msg("node", "expected `encode` or `decode`"))
     });
-    assert_eq!(count, 10);
+    assert_eq!(count, 18);
 }
 
 // ---------------------------------------------------------------------------
@@ -482,9 +480,70 @@ fn render_content_object(o: &ContentObject) -> Value {
     })
 }
 
+fn node_summary(stored: &StoredNode) -> Result<ChildSummary, ConformanceError> {
+    let id = node_id(stored).map_err(|err| err_msg("treeid.node_id", err.to_string()))?;
+    let count = stored
+        .checked_count()
+        .ok_or_else(|| err_msg("treeid.count", "node count overflow"))?;
+    Ok(ChildSummary {
+        last_name: stored.last_name().to_vec(),
+        id,
+        count,
+    })
+}
+
 #[test]
 fn vectors_treeid() {
     let count = run_suite("treeid", |pair| {
+        if pair
+            .input
+            .get("dagBomb")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let leaf_a =
+                StoredNode::Leaf(vec![(b"a".to_vec(), StoredEntry::Symlink(b"t1".to_vec()))]);
+            let leaf_b =
+                StoredNode::Leaf(vec![(b"b".to_vec(), StoredEntry::Symlink(b"t2".to_vec()))]);
+            let leaf_d =
+                StoredNode::Leaf(vec![(b"d".to_vec(), StoredEntry::Symlink(b"t3".to_vec()))]);
+            let s0 = StoredNode::Inner {
+                level: 1,
+                children: vec![node_summary(&leaf_a)?, node_summary(&leaf_b)?],
+            };
+            let s1 = StoredNode::Inner {
+                level: 1,
+                children: vec![node_summary(&leaf_b)?, node_summary(&leaf_d)?],
+            };
+            let root_node = StoredNode::Inner {
+                level: 2,
+                children: vec![node_summary(&s0)?, node_summary(&s1)?],
+            };
+            let all_nodes = [leaf_a, leaf_b, leaf_d, s0, s1.clone(), root_node.clone()];
+            let mut objs: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
+            for n in &all_nodes {
+                let bytes = encode_node(n)
+                    .map_err(|err| err_msg("treeid.dagBomb.encode", err.to_string()))?;
+                let id = object_id(Kind::Node, &bytes);
+                objs.insert(id, bytes);
+            }
+            let root = node_id(&root_node)
+                .map_err(|err| err_msg("treeid.dagBomb.root_id", err.to_string()))?;
+            let s1_bytes =
+                encode_node(&s1).map_err(|err| err_msg("treeid.dagBomb.s1", err.to_string()))?;
+            let s1_decodes_locally = decode_node(&s1_bytes).is_ok();
+            let mut fetch1 = |id: &Digest| objs.get(id).cloned();
+            let dir_loaded = load_dir_items(&mut fetch1, &root).is_ok();
+            let mut fetch2 = |id: &Digest| objs.get(id).cloned();
+            let tree_loaded = tree_load(&mut fetch2, &root, 4).is_ok();
+            return Ok(json!({
+                "root": render_digest(&root),
+                "s1DecodesLocally": s1_decodes_locally,
+                "dirLoaded": dir_loaded,
+                "load": tree_loaded,
+            }));
+        }
+
         let (tree, content) = parse_tree_with_content(
             pair.input
                 .get("tree")
@@ -557,7 +616,7 @@ fn vectors_treeid() {
             "load": loaded,
         }))
     });
-    assert_eq!(count, 9);
+    assert_eq!(count, 10);
 }
 
 // ---------------------------------------------------------------------------
@@ -650,96 +709,7 @@ fn vectors_commit() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. refrecord (Format.RefRecord uses `retired: [[D, N], ...]`)
-// ---------------------------------------------------------------------------
-
-fn parse_format_ref_record(value: &Value) -> Result<Option<RefRecord>, ConformanceError> {
-    let target = match value.get("target") {
-        Some(Value::Null) => RefTarget::Deleted,
-        Some(v @ Value::String(_)) => RefTarget::Commit(parse_digest_value(v)?),
-        _ => return Err(err_msg("refrecord.target", "expected digest or null")),
-    };
-    let Some(seq) = value.get("seq").and_then(Value::as_u64) else {
-        return Ok(None);
-    };
-    let Some(epoch) = value.get("epoch").and_then(Value::as_u64) else {
-        return Ok(None);
-    };
-    let raw_retired = value
-        .get("retired")
-        .and_then(Value::as_array)
-        .ok_or_else(|| err_msg("refrecord.retired", "missing `retired` array"))?;
-    let mut retired = Vec::with_capacity(raw_retired.len());
-    for pair in raw_retired {
-        let arr = pair
-            .as_array()
-            .ok_or_else(|| err_msg("refrecord.retired[]", "expected [D, N]"))?;
-        if arr.len() != 2 {
-            return Err(err_msg("refrecord.retired[]", "expected 2 elements"));
-        }
-        let id = parse_digest_value(&arr[0])?;
-        let Some(time) = arr[1].as_u64() else {
-            return Ok(None);
-        };
-        retired.push((id, time));
-    }
-
-    Ok(Some(RefRecord {
-        target,
-        seq,
-        epoch,
-        retired,
-    }))
-}
-
-fn render_format_ref_record(record: &RefRecord) -> Value {
-    let target = match &record.target {
-        RefTarget::Commit(id) => render_digest(id),
-        RefTarget::Deleted => Value::Null,
-    };
-    let retired: Vec<Value> = record
-        .retired
-        .iter()
-        .map(|(id, time)| json!([render_digest(id), time]))
-        .collect();
-    json!({
-        "target": target,
-        "seq": record.seq,
-        "epoch": record.epoch,
-        "retired": retired,
-    })
-}
-
-#[test]
-fn vectors_refrecord() {
-    let count = run_suite("refrecord", |pair| {
-        if let Some(desc) = pair.input.get("encode") {
-            let Some(record) = parse_format_ref_record(desc)? else {
-                return Ok(json!({ "error": "notRepresentable" }));
-            };
-            let bytes = encode_ref_record(&record)
-                .map_err(|err| err_msg("refrecord.encode", err.to_string()))?;
-            return Ok(json!({
-                "hex": hex_encode(&bytes),
-                "tag": etag(&record),
-            }));
-        }
-
-        if let Some(hex_str) = pair.input.get("decode").and_then(Value::as_str) {
-            let bytes = unhex_field("refrecord.decode", hex_str)?;
-            return match decode_ref_record(&bytes) {
-                Ok(record) => Ok(render_format_ref_record(&record)),
-                Err(_) => Ok(Value::Null),
-            };
-        }
-
-        Err(err_msg("refrecord", "expected `encode` or `decode`"))
-    });
-    assert_eq!(count, 7);
-}
-
-// ---------------------------------------------------------------------------
-// 6. keys
+// 5. keys
 // ---------------------------------------------------------------------------
 
 fn parse_nonce_opt(value: &Value) -> Result<Option<[u8; NONCE_BYTES]>, ConformanceError> {
@@ -796,43 +766,77 @@ fn parse_store_key_json(value: &Value) -> Result<Option<StoreKey>, ConformanceEr
             };
             Ok(Some(key))
         }
-        "ref" => {
+        "wal_tombstone" => {
             let domain = parse_domain(
                 value
                     .get("domain")
                     .ok_or_else(|| err_msg("key.domain", "missing `domain`"))?,
             )?;
-            let name_str = value
-                .get("name")
+            let writer = value
+                .get("writer")
                 .and_then(Value::as_str)
-                .ok_or_else(|| err_msg("key.name", "missing `name`"))?;
-            let Ok(name) = RefName::parse(name_str) else {
+                .ok_or_else(|| err_msg("key.writer", "missing `writer`"))?
+                .as_bytes()
+                .to_vec();
+            let id = parse_digest_value(
+                value
+                    .get("id")
+                    .ok_or_else(|| err_msg("key.id", "missing `id`"))?,
+            )?;
+            let Some(nonce) = parse_nonce_opt(
+                value
+                    .get("nonce")
+                    .ok_or_else(|| err_msg("key.nonce", "missing `nonce`"))?,
+            )?
+            else {
                 return Ok(None);
             };
-            Ok(Some(StoreKey::Ref { domain, name }))
+            Ok(Some(StoreKey::WalTombstone {
+                domain,
+                writer,
+                id,
+                nonce,
+            }))
         }
-        "log" => {
+        "meta_tombstone" => {
             let domain = parse_domain(
                 value
                     .get("domain")
                     .ok_or_else(|| err_msg("key.domain", "missing `domain`"))?,
             )?;
-            let name_str = value
-                .get("name")
+            let id = parse_digest_value(
+                value
+                    .get("id")
+                    .ok_or_else(|| err_msg("key.id", "missing `id`"))?,
+            )?;
+            Ok(Some(StoreKey::MetaTombstone { domain, id }))
+        }
+        "wal_quarantine" => {
+            let domain = parse_domain(
+                value
+                    .get("domain")
+                    .ok_or_else(|| err_msg("key.domain", "missing `domain`"))?,
+            )?;
+            let writer = value
+                .get("writer")
                 .and_then(Value::as_str)
-                .ok_or_else(|| err_msg("key.name", "missing `name`"))?;
-            let Ok(name) = RefName::parse(name_str) else {
-                return Ok(None);
-            };
+                .ok_or_else(|| err_msg("key.writer", "missing `writer`"))?
+                .as_bytes()
+                .to_vec();
             let Some(seq) = value.get("seq").and_then(Value::as_u64) else {
                 return Ok(None);
             };
-            Ok(Some(StoreKey::Log { domain, name, seq }))
+            Ok(Some(StoreKey::WalQuarantine {
+                domain,
+                writer,
+                seq,
+            }))
         }
         other => Err(err_msg("key.type", format!("unknown key type `{other}`"))),
     }
 }
 
+#[allow(deprecated)]
 fn render_store_key(key: &StoreKey) -> Value {
     match key {
         StoreKey::Store => json!({ "type": "store" }),
@@ -855,6 +859,33 @@ fn render_store_key(key: &StoreKey) -> Value {
             "domain": render_domain(domain),
             "id": render_digest(id),
             "nonce": hex_encode(nonce),
+        }),
+        StoreKey::WalTombstone {
+            domain,
+            writer,
+            id,
+            nonce,
+        } => json!({
+            "type": "wal_tombstone",
+            "domain": render_domain(domain),
+            "writer": String::from_utf8_lossy(writer),
+            "id": render_digest(id),
+            "nonce": hex_encode(nonce),
+        }),
+        StoreKey::MetaTombstone { domain, id } => json!({
+            "type": "meta_tombstone",
+            "domain": render_domain(domain),
+            "id": render_digest(id),
+        }),
+        StoreKey::WalQuarantine {
+            domain,
+            writer,
+            seq,
+        } => json!({
+            "type": "wal_quarantine",
+            "domain": render_domain(domain),
+            "writer": String::from_utf8_lossy(writer),
+            "seq": seq,
         }),
         StoreKey::Ref { domain, name } => json!({
             "type": "ref",
@@ -880,30 +911,18 @@ fn render_key_class(class: Option<KeyClass>) -> Value {
 }
 
 fn parse_list_prefix(value: &Value) -> Result<ListPrefix, ConformanceError> {
-    if value.as_str() == Some("trash") {
-        return Ok(ListPrefix::Trash);
+    match value.as_str() {
+        Some("trash") => return Ok(ListPrefix::Trash),
+        Some("wal_trash") => return Ok(ListPrefix::WalTrash),
+        Some("meta_trash") => return Ok(ListPrefix::MetaTrash),
+        Some("wal_quarantine") => return Ok(ListPrefix::WalQuarantine),
+        _ => {}
     }
     if let Some(dom) = value.get("domain") {
         return Ok(ListPrefix::Domain(parse_domain(dom)?));
     }
-    if let Some(dom) = value.get("refs") {
-        return Ok(ListPrefix::Refs(parse_domain(dom)?));
-    }
     if let Some(dom) = value.get("packs") {
         return Ok(ListPrefix::Packs(parse_domain(dom)?));
-    }
-    if let Some(logs) = value.get("logs") {
-        let domain = parse_domain(
-            logs.get("domain")
-                .ok_or_else(|| err_msg("list.logs.domain", "missing `domain`"))?,
-        )?;
-        let name_str = logs
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| err_msg("list.logs.name", "missing `name`"))?;
-        let name =
-            RefName::parse(name_str).map_err(|err| err_msg("list.logs.name", err.to_string()))?;
-        return Ok(ListPrefix::Logs { domain, name });
     }
     Err(err_msg("list", "unrecognized list prefix specification"))
 }
@@ -964,11 +983,11 @@ fn vectors_keys() {
             Err(_) => Ok(json!({ "key": Value::Null })),
         }
     });
-    assert_eq!(count, 11);
+    assert_eq!(count, 12);
 }
 
 // ---------------------------------------------------------------------------
-// 7. records
+// 6. records
 // ---------------------------------------------------------------------------
 
 fn parse_uuid16_opt(value: &Value) -> Result<Option<[u8; STORE_UUID_LEN]>, ConformanceError> {
@@ -1039,17 +1058,6 @@ fn render_lease_obj(lease: &Lease) -> Value {
     })
 }
 
-fn render_log_entry(entry: &LogEntry) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert("type".to_owned(), Value::String("log".to_owned()));
-    map.insert("record".to_owned(), render_format_ref_record(&entry.record));
-    if let Some((token, time)) = &entry.commit {
-        map.insert("token".to_owned(), render_digest(token));
-        map.insert("time".to_owned(), json!(time));
-    }
-    Value::Object(map)
-}
-
 #[test]
 fn vectors_records() {
     let count = run_suite("records", |pair| {
@@ -1059,63 +1067,115 @@ fn vectors_records() {
                     .ok_or_else(|| err_msg("restore.fresh", "missing `fresh`"))?,
             )?
             .ok_or_else(|| err_msg("restore.fresh", "fresh uuid must be 16 bytes"))?;
-            let fresh = StoreRecord { uuid: fresh_uuid };
 
             let raw_bucket = desc
                 .get("bucket")
                 .and_then(Value::as_array)
                 .ok_or_else(|| err_msg("restore.bucket", "missing `bucket`"))?;
 
-            let mut items: Vec<(StoreKey, Vec<u8>)> = Vec::with_capacity(raw_bucket.len());
-            let mut bucket: BTreeMap<StoreKey, (u64, Vec<u8>)> = BTreeMap::new();
+            let mut items: Vec<(String, Option<StoreKey>, Option<CatalogKey>, Vec<u8>)> =
+                Vec::with_capacity(raw_bucket.len());
+            let mut bucket: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
             let mut next_tag = 0u64;
 
             for item in raw_bucket {
                 let key_str = item
                     .get("key")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| err_msg("restore.bucket[].key", "missing `key`"))?;
-                let key = StoreKey::parse(key_str)
-                    .map_err(|err| err_msg("restore.bucket[].key", err.to_string()))?;
+                    .ok_or_else(|| err_msg("restore.bucket[].key", "missing `key`"))?
+                    .to_owned();
+                let store_key = StoreKey::parse(&key_str).ok();
+                let catalog_key = if store_key.is_none() {
+                    CatalogKey::parse(&key_str).ok()
+                } else {
+                    None
+                };
+                if store_key.is_none() && catalog_key.is_none() && WalKey::parse(&key_str).is_err()
+                {
+                    return Err(err_msg(
+                        "restore.bucket[].key",
+                        format!("not a valid key: {key_str}"),
+                    ));
+                }
                 let bytes = unhex_field(
                     "restore.bucket[].hex",
                     item.get("hex")
                         .and_then(Value::as_str)
                         .ok_or_else(|| err_msg("restore.bucket[].hex", "missing `hex`"))?,
                 )?;
-                if !bucket.contains_key(&key) {
-                    bucket.insert(key.clone(), (next_tag, bytes.clone()));
+                if !bucket.contains_key(&key_str) {
+                    bucket.insert(key_str.clone(), (next_tag, bytes.clone()));
                     next_tag += 1;
                 }
-                items.push((key, bytes));
+                items.push((key_str, store_key, catalog_key, bytes));
             }
 
-            let &(store_tag, _) = bucket
-                .get(&StoreKey::Store)
+            let store_key_str = StoreKey::Store
+                .render()
+                .map_err(|err| err_msg("restore.store_key", err.to_string()))?;
+            let (store_tag, old_store_bytes) = bucket
+                .get(&store_key_str)
                 .ok_or_else(|| err_msg("restore.bucket", "bucket has no STORE"))?;
+            let store_tag = *store_tag;
+            let old_store = StoreRecord::decode(old_store_bytes)
+                .map_err(|err| err_msg("restore.old_store", err.to_string()))?;
+            let fresh = old_store.for_restore(fresh_uuid);
 
-            let tombstones: Vec<(Domain, Digest, [u8; NONCE_BYTES])> = items
-                .iter()
-                .filter_map(|(k, _)| match k {
-                    StoreKey::Tombstone { domain, id, nonce } => {
-                        Some((domain.clone(), *id, *nonce))
+            let mut targets = RestoreTargets::default();
+            for (_, sk, ck, _) in &items {
+                if let Some(sk) = sk {
+                    match sk {
+                        StoreKey::Tombstone { domain, id, nonce } => {
+                            targets.tombstones.push((domain.clone(), *id, *nonce));
+                        }
+                        StoreKey::WalTombstone {
+                            domain,
+                            writer,
+                            id,
+                            nonce,
+                        } => {
+                            targets.wal_tombstones.push((
+                                domain.clone(),
+                                writer.clone(),
+                                *id,
+                                *nonce,
+                            ));
+                        }
+                        StoreKey::MetaTombstone { domain, id } => {
+                            targets.meta_tombstones.push((domain.clone(), *id));
+                        }
+                        StoreKey::WalQuarantine {
+                            domain,
+                            writer,
+                            seq,
+                        } => {
+                            targets
+                                .wal_quarantines
+                                .push((domain.clone(), writer.clone(), *seq));
+                        }
+                        _ => {}
                     }
-                    _ => None,
-                })
-                .collect();
+                }
+                if let Some(CatalogKey::CompactLease { domain }) = ck {
+                    targets.compact_lease_domains.push(domain.clone());
+                }
+            }
 
-            let requests = restore_plan(&fresh, store_tag, &tombstones)
+            let requests = restore_raw_plan_from(&old_store, fresh_uuid, store_tag, &targets)
                 .map_err(|err| err_msg("restore.plan", err.to_string()))?;
 
             // Capture pre-restore lease before applying requests.
+            let lease_key_str = StoreKey::Lease
+                .render()
+                .map_err(|err| err_msg("restore.lease_key", err.to_string()))?;
             let pre_lease = bucket
-                .get(&StoreKey::Lease)
+                .get(&lease_key_str)
                 .and_then(|(_, val)| Lease::decode(val).ok());
 
             let mut after = bucket;
             for req in &requests {
                 match req {
-                    RestoreRequest::Swap { key, tag, value } => {
+                    RawRestoreRequest::Swap { key, tag, value } => {
                         if let Some((cur_tag, _)) = after.get(key)
                             && cur_tag == tag
                         {
@@ -1123,7 +1183,7 @@ fn vectors_records() {
                             next_tag += 1;
                         }
                     }
-                    RestoreRequest::Delete { key } => {
+                    RawRestoreRequest::Delete { key } => {
                         after.remove(key);
                     }
                 }
@@ -1132,25 +1192,25 @@ fn vectors_records() {
             let rendered_requests: Vec<Value> = requests
                 .iter()
                 .map(|req| match req {
-                    RestoreRequest::Swap { key, tag, value } => json!({
+                    RawRestoreRequest::Swap { key, tag, value } => json!({
                         "op": "swap",
-                        "key": key.render().unwrap_or_default(),
+                        "key": key,
                         "tag": tag,
                         "hex": hex_encode(value),
                     }),
-                    RestoreRequest::Delete { key } => json!({
+                    RawRestoreRequest::Delete { key } => json!({
                         "op": "delete",
-                        "key": key.render().unwrap_or_default(),
+                        "key": key,
                     }),
                 })
                 .collect();
 
             let left: Vec<Value> = items
                 .iter()
-                .filter_map(|(key, _)| {
+                .filter_map(|(key, _, _, _)| {
                     after.get(key).map(|(_, val)| {
                         json!({
-                            "key": key.render().unwrap_or_default(),
+                            "key": key,
                             "hex": hex_encode(val),
                         })
                     })
@@ -1184,7 +1244,26 @@ fn vectors_records() {
                     desc.get("uuid")
                         .ok_or_else(|| err_msg("records.store.uuid", "missing `uuid`"))?,
                 )? {
-                    Some(uuid) => StoreRecord { uuid }.encode().ok(),
+                    Some(uuid) => {
+                        let catalog_id = match desc.get("catalogId").filter(|v| !v.is_null()) {
+                            None => Some(None),
+                            Some(cid_val) => parse_uuid16_opt(cid_val)?.map(Some),
+                        };
+                        match catalog_id {
+                            Some(cid) => {
+                                let record = match cid {
+                                    Some(c) => StoreRecord::with_catalog_id(uuid, c),
+                                    None => StoreRecord::new(uuid),
+                                };
+                                if record.is_well_formed() {
+                                    record.encode().ok()
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    }
                     None => None,
                 },
                 "lease" => match parse_lease_opt(desc)? {
@@ -1200,22 +1279,35 @@ fn vectors_records() {
                         _ => None,
                     }
                 }
-                "log" => {
-                    let record = parse_format_ref_record(
-                        desc.get("record")
-                            .ok_or_else(|| err_msg("records.log.record", "missing `record`"))?,
-                    )?;
-                    let commit = match desc.get("token").filter(|v| !v.is_null()) {
-                        None => Some(None),
-                        Some(tok_val) => {
-                            let token = parse_digest_value(tok_val)?;
-                            desc.get("time")
-                                .and_then(Value::as_u64)
-                                .map(|time| Some((token, time)))
+                "meta_tombstone" => {
+                    match (
+                        desc.get("epoch").and_then(Value::as_u64),
+                        desc.get("written").and_then(Value::as_u64),
+                        desc.get("targetKey").and_then(Value::as_str),
+                    ) {
+                        (Some(epoch), Some(written), Some(target_key)) => MetaTombstone {
+                            epoch,
+                            written,
+                            target_key: target_key.as_bytes().to_vec(),
                         }
-                    };
-                    match (record, commit) {
-                        (Some(record), Some(commit)) => LogEntry { record, commit }.encode().ok(),
+                        .encode()
+                        .ok(),
+                        _ => None,
+                    }
+                }
+                "wal_quarantine" => {
+                    match (
+                        desc.get("epoch").and_then(Value::as_u64),
+                        desc.get("quarantinedAt").and_then(Value::as_u64),
+                        desc.get("reason").and_then(Value::as_str),
+                    ) {
+                        (Some(epoch), Some(quarantined_at), Some(reason)) => WalQuarantine {
+                            epoch,
+                            quarantined_at,
+                            reason: reason.to_owned(),
+                        }
+                        .encode()
+                        .ok(),
                         _ => None,
                     }
                 }
@@ -1239,7 +1331,7 @@ fn vectors_records() {
                     .ok_or_else(|| err_msg("collector.store", "missing `store`"))?,
             )?
             .ok_or_else(|| err_msg("collector.store", "store uuid must be 16 bytes"))?;
-            let store = StoreRecord { uuid: store_uuid };
+            let store = StoreRecord::new(store_uuid);
 
             let lease = match desc.get("lease").filter(|v| !v.is_null()) {
                 None => None,
@@ -1260,10 +1352,14 @@ fn vectors_records() {
                 .get("term")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| err_msg("collector.term", "missing `term`"))?;
+            let margin = desc
+                .get("margin")
+                .and_then(Value::as_u64)
+                .unwrap_or(Lease::DEFAULT_LEASE_MARGIN);
 
             let permits = lease
                 .as_ref()
-                .is_some_and(|l| l.permits(&store, &holding, now));
+                .is_some_and(|l| l.permits_with_margin(&store, &holding, now, margin));
             let vacant = lease_vacant(&store, now, lease.as_ref());
             let takeover = lease_takeover(&store, holding.holder, now, term, lease.as_ref())
                 .map_err(|err| err_msg("collector.takeover", err.to_string()))?;
@@ -1290,7 +1386,15 @@ fn vectors_records() {
 
         let record_val = match rec_type {
             "store" => match StoreRecord::decode(&bytes) {
-                Ok(r) => json!({ "type": "store", "uuid": hex_encode(&r.uuid) }),
+                Ok(r) => {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("type".to_owned(), Value::String("store".to_owned()));
+                    obj.insert("uuid".to_owned(), Value::String(hex_encode(&r.uuid)));
+                    if let Some(cid) = r.catalog_id {
+                        obj.insert("catalogId".to_owned(), Value::String(hex_encode(&cid)));
+                    }
+                    Value::Object(obj)
+                }
                 Err(_) => Value::Null,
             },
             "lease" => match Lease::decode(&bytes) {
@@ -1311,8 +1415,22 @@ fn vectors_records() {
                 }),
                 Err(_) => Value::Null,
             },
-            "log" => match LogEntry::decode(&bytes) {
-                Ok(entry) => render_log_entry(&entry),
+            "meta_tombstone" => match MetaTombstone::decode(&bytes) {
+                Ok(m) => json!({
+                    "type": "meta_tombstone",
+                    "epoch": m.epoch,
+                    "written": m.written,
+                    "targetKey": String::from_utf8_lossy(&m.target_key),
+                }),
+                Err(_) => Value::Null,
+            },
+            "wal_quarantine" => match WalQuarantine::decode(&bytes) {
+                Ok(q) => json!({
+                    "type": "wal_quarantine",
+                    "epoch": q.epoch,
+                    "quarantinedAt": q.quarantined_at,
+                    "reason": q.reason,
+                }),
                 Err(_) => Value::Null,
             },
             other => {
@@ -1325,7 +1443,7 @@ fn vectors_records() {
 
         Ok(json!({ "record": record_val }))
     });
-    assert_eq!(count, 11);
+    assert_eq!(count, 17);
 }
 
 // ---------------------------------------------------------------------------

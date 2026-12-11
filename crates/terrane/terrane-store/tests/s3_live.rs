@@ -797,6 +797,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<MockS3State>) -> Re
     Ok(())
 }
 
+#[allow(deprecated)]
 fn ref_key(name: &str) -> StoreKey {
     let Ok(ref_name) = RefName::parse(name) else {
         panic!("valid ref name: {name}");

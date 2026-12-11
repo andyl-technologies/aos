@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use terrane_core::base::Digest;
+use terrane_core::ident::file_id;
+
 use crate::cache::{CacheOp, CacheState, Entry, Place, apply_cache, measured};
 use crate::evict::{QueueItem, Queues, plan};
 use crate::recover::recover_fs;
-use crate::seal::{SealFs, SealOp, apply_seal};
+use crate::seal::{SealFs, SealOp, apply_seal_with};
 
 /// Unit size in bytes of Linux VFS `quotactl(Q_SETQUOTA)` `dqb_bhardlimit`
 /// fields (1 KiB, not the 4 KiB filesystem block size).
@@ -19,7 +22,7 @@ pub const DEFAULT_BLOCK_SIZE: u64 = 4096;
 /// (`Terrane.Host.System.SealerVerb`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SealerVerb {
-    /// Receive an fd + claim, run the 9-step seal, and reply after `fsyncDir`.
+    /// Receive an fd + claim, run the 9-step seal, and reply after `fsyncDir` and `unlink`.
     Seal,
     /// Atomically rename `sealed/<aa>/<hex>` to `pending/<hex>`.
     RenameToPending,
@@ -35,6 +38,8 @@ pub enum SealerVerb {
 pub enum CacheVerb {
     /// Durably record a lease pinning keys until an expiry timestamp.
     AcquireLease,
+    /// Extend an active lease's expiry so long-lived mounts stay pinned without teardown.
+    RenewLease,
     /// Release a live lease, transitioning its keys into grace.
     ReleaseLease,
     /// Open a read-only descriptor of a sealed file and pass it via `SCM_RIGHTS`.
@@ -112,19 +117,26 @@ pub const fn block_aligned(block_size: u64, bytes: u64) -> u64 {
 }
 
 /// Conservative upper bound on the extra disk bytes occupied by an fs-verity
-/// SHA-256 Merkle tree (`Terrane.Host.System.verityOverhead`).
+/// SHA-256 Merkle tree plus ext4's fs-verity descriptor block
+/// (`Terrane.Host.System.verityOverhead`).
+///
+/// Even a 0-byte sealed file charges one descriptor block (`block_size`) so
+/// many 0-byte sealed files cannot bypass `EDQUOT`.
 #[must_use]
 pub const fn verity_overhead(block_size: u64, bytes: u64) -> u64 {
     if bytes == 0 {
-        return 0;
+        return block_size;
     }
     let aligned = block_aligned(block_size, bytes);
-    block_aligned(block_size, (aligned / 100).saturating_add(block_size))
+    block_aligned(
+        block_size,
+        (aligned / 100).saturating_add(block_size.saturating_mul(2)),
+    )
 }
 
 /// Total conservative on-disk quota charge for a sealed file of logical size
 /// `bytes` (`Terrane.Host.System.sealedDiskCharge`): block-aligned data plus
-/// fs-verity Merkle tree overhead.
+/// fs-verity Merkle tree and descriptor overhead.
 #[must_use]
 pub const fn sealed_disk_charge(block_size: u64, bytes: u64) -> u64 {
     block_aligned(block_size, bytes).saturating_add(verity_overhead(block_size, bytes))
@@ -152,10 +164,11 @@ pub struct QuotaSetup<D: Ord> {
 
 impl<D: Ord> QuotaSetup<D> {
     /// Returns whether every domain has a nonzero, distinct project ID, a
-    /// positive inode limit, and `block_size > 0` (`QuotaSetup.Valid`).
+    /// positive inode limit, and `block_size >= DEFAULT_BLOCK_SIZE` (4096) with
+    /// `block_size % VFS_BLOCK_UNIT == 0` (`QuotaSetup.Valid`).
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        if self.block_size == 0 {
+        if self.block_size < DEFAULT_BLOCK_SIZE || !self.block_size.is_multiple_of(VFS_BLOCK_UNIT) {
             return false;
         }
         let mut seen_projects = BTreeSet::new();
@@ -214,18 +227,28 @@ pub struct SystemState<I: Ord> {
     pub fs: SealFs<I>,
     /// Cache ledger, entries, reservations, leases, and quarantine.
     pub cache: CacheState<I>,
-    /// Sealed names renamed into `pending/`: content id to inode.
-    pub pending: BTreeMap<I, u64>,
     /// Currently open read-only descriptors held by readers.
     pub handles: Vec<Handle<I>>,
     /// Unlinked inodes still charged to project quota while open: `(inode, bytes)`.
     pub draining: Vec<(u64, u64)>,
+    /// Active staging files coupled to their owning reservation `(staging_name, res_id)`.
+    pub staging_res: Vec<(u64, u64)>,
+    /// Sealed files not yet recorded in `cache.entries`, coupled to their owning
+    /// reservation `(name, res_id)`.
+    pub unrecorded_res: Vec<(I, u64)>,
 }
 
 /// Sums bytes currently in the draining class (`Terrane.Host.System.drainingBytes`).
 #[must_use]
 pub fn draining_bytes(draining: &[(u64, u64)]) -> u64 {
     draining.iter().map(|(_, bytes)| *bytes).sum()
+}
+
+fn staging_owner(name: u64, staging_res: &[(u64, u64)]) -> Option<u64> {
+    staging_res
+        .iter()
+        .find(|&&(n, _)| n == name)
+        .map(|&(_, r)| r)
 }
 
 impl<I: Ord> SystemState<I> {
@@ -235,9 +258,10 @@ impl<I: Ord> SystemState<I> {
         Self {
             fs: SealFs::empty(),
             cache: CacheState::empty(limit, grace),
-            pending: BTreeMap::new(),
             handles: Vec::new(),
             draining: Vec::new(),
+            staging_res: Vec::new(),
+            unrecorded_res: Vec::new(),
         }
     }
 
@@ -274,6 +298,7 @@ pub const fn is_quiet<I>(op: &CacheOp<I>) -> bool {
         op,
         CacheOp::Cancel { .. }
             | CacheOp::Lease { .. }
+            | CacheOp::RenewLease { .. }
             | CacheOp::Release { .. }
             | CacheOp::Reap
             | CacheOp::Tick { .. }
@@ -284,7 +309,16 @@ pub const fn is_quiet<I>(op: &CacheOp<I>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemOp<I> {
     /// One non-crash sealer filesystem operation.
-    Sealer(SealOp<I>),
+    ///
+    /// [`SealOp::Create`] must supply `res_id = Some(r)` for a free active
+    /// reservation; [`SealOp::Write`] and [`SealOp::Link`] verify the owning
+    /// reservation covers the size.
+    Sealer {
+        /// Underlying sealer filesystem operation.
+        op: SealOp<I>,
+        /// Owning reservation ID (required for [`SealOp::Create`]).
+        res_id: Option<u64>,
+    },
     /// Reserve space accounting for `charge()` (ledger + draining).
     Reserve {
         /// Reservation identifier.
@@ -294,7 +328,7 @@ pub enum SystemOp<I> {
     },
     /// One quiet cache operation.
     Cache(CacheOp<I>),
-    /// Record a durable sealed file and settle a reservation to its measured size.
+    /// Record a durable sealed file and settle its owning reservation to its measured size.
     Record {
         /// Reservation identifier.
         reservation: u64,
@@ -337,26 +371,103 @@ pub enum SystemOp<I> {
     },
 }
 
-/// Applies one joined system step (`Terrane.Host.System.apply`).
+/// Applies one joined system step with explicit fan-out mapping and kernel
+/// fs-verity digest function (`Terrane.Host.System.apply`).
 #[must_use]
-pub fn apply_system<I, F>(
+pub fn apply_system_with<I, F, Fan, V>(
     measure: &F,
+    fanout_of: &Fan,
+    verity_measure: &V,
     state: &SystemState<I>,
     op: &SystemOp<I>,
 ) -> Option<SystemState<I>>
 where
     I: Clone + Ord,
     F: Fn(&[u8]) -> I,
+    Fan: Fn(&I) -> String,
+    V: Fn(&[u8]) -> Digest,
 {
     match op {
-        SystemOp::Sealer(seal_op) => {
+        SystemOp::Sealer {
+            op: seal_op,
+            res_id,
+        } => {
             if matches!(seal_op, SealOp::Crash { .. }) {
                 return None;
             }
-            let fs = apply_seal(measure, &state.fs, seal_op)?;
-            let mut next = state.clone();
-            next.fs = fs;
-            Some(next)
+            match seal_op {
+                SealOp::Create { name, inode } => {
+                    let r = (*res_id)?;
+                    let _amt = state.cache.reservation(r)?;
+                    if state
+                        .staging_res
+                        .iter()
+                        .any(|&(n, rid)| n == *name || rid == r)
+                        || state.unrecorded_res.iter().any(|(_, rid)| *rid == r)
+                    {
+                        return None;
+                    }
+                    let fs = apply_seal_with(
+                        measure,
+                        fanout_of,
+                        verity_measure,
+                        &state.fs,
+                        &SealOp::Create {
+                            name: *name,
+                            inode: *inode,
+                        },
+                    )?;
+                    let mut next = state.clone();
+                    next.fs = fs;
+                    next.staging_res.insert(0, (*name, r));
+                    Some(next)
+                }
+                SealOp::Write { name, bytes } => {
+                    let r = staging_owner(*name, &state.staging_res)?;
+                    let (_, file) = state.fs.file(*name)?;
+                    let amt = state.cache.reservation(r)?;
+                    let new_len = (file.content.len().checked_add(bytes.len())?) as u64;
+                    if new_len > amt {
+                        return None;
+                    }
+                    let fs =
+                        apply_seal_with(measure, fanout_of, verity_measure, &state.fs, seal_op)?;
+                    let mut next = state.clone();
+                    next.fs = fs;
+                    Some(next)
+                }
+                SealOp::Link { name, claim } => {
+                    let r = staging_owner(*name, &state.staging_res)?;
+                    let amt = state.cache.reservation(r)?;
+                    if (claim.length as u64) > amt
+                        || state.unrecorded_res.iter().any(|(_, rid)| *rid == r)
+                    {
+                        return None;
+                    }
+                    let fs =
+                        apply_seal_with(measure, fanout_of, verity_measure, &state.fs, seal_op)?;
+                    let mut next = state.clone();
+                    next.fs = fs;
+                    if !state.fs.sealed.contains_key(&claim.id) {
+                        next.unrecorded_res.insert(0, (claim.id.clone(), r));
+                    }
+                    Some(next)
+                }
+                SealOp::Unlink { name } => {
+                    let fs =
+                        apply_seal_with(measure, fanout_of, verity_measure, &state.fs, seal_op)?;
+                    let mut next = state.clone();
+                    next.fs = fs;
+                    next.staging_res.retain(|&(n, _)| n != *name);
+                    Some(next)
+                }
+                other => {
+                    let fs = apply_seal_with(measure, fanout_of, verity_measure, &state.fs, other)?;
+                    let mut next = state.clone();
+                    next.fs = fs;
+                    Some(next)
+                }
+            }
         }
         SystemOp::Reserve { id, amount } => {
             if state.charge().checked_add(*amount)? > state.cache.limit {
@@ -378,6 +489,12 @@ where
             if !is_quiet(cache_op) {
                 return None;
             }
+            if let CacheOp::Cancel { id } = cache_op
+                && (state.staging_res.iter().any(|(_, rid)| rid == id)
+                    || state.unrecorded_res.iter().any(|(_, rid)| rid == id))
+            {
+                return None;
+            }
             let cache = apply_cache(measure, &state.cache, cache_op)?;
             let mut next = state.clone();
             next.cache = cache;
@@ -386,7 +503,13 @@ where
         SystemOp::Record { reservation, name } => {
             let ino = *state.fs.sealed.get(name)?;
             let file = state.fs.inode.get(&ino)?;
-            if !state.fs.is_durable(name) {
+            if !state.fs.is_durable(name)
+                || !state
+                    .unrecorded_res
+                    .iter()
+                    .any(|(n, rid)| n == name && rid == reservation)
+                || state.staging_res.iter().any(|(_, rid)| rid == reservation)
+            {
                 return None;
             }
             let cache = apply_cache(
@@ -400,6 +523,7 @@ where
             )?;
             let mut next = state.clone();
             next.cache = cache;
+            next.unrecorded_res.retain(|(n, _)| n != name);
             Some(next)
         }
         SystemOp::Open {
@@ -408,7 +532,9 @@ where
             name,
         } => {
             let ino = *state.fs.sealed.get(name)?;
-            if !state.cache.serves(measure, *lease, name) {
+            if !state.cache.serves(measure, *lease, name)
+                || state.handles.iter().any(|h| h.id == *handle)
+            {
                 return None;
             }
             let mut next = state.clone();
@@ -441,7 +567,7 @@ where
             Some(next)
         }
         SystemOp::Restore { name } => {
-            if state.pending.contains_key(name) {
+            if state.fs.pending.contains_key(name) {
                 return None;
             }
             let cache = apply_cache(
@@ -456,17 +582,16 @@ where
         SystemOp::Rename { name } => {
             let ino = *state.fs.sealed.get(name)?;
             let entry = state.cache.find(name)?;
-            if entry.place != Place::Pending || state.pending.contains_key(name) {
+            if entry.place != Place::Pending || state.fs.pending.contains_key(name) {
                 return None;
             }
             let mut next = state.clone();
             next.fs.sealed.remove(name);
             next.fs.pending.insert(name.clone(), ino);
-            next.pending.insert(name.clone(), ino);
             Some(next)
         }
         SystemOp::Unlink { name } => {
-            let ino = *state.pending.get(name)?;
+            let ino = *state.fs.pending.get(name)?;
             let entry = state.cache.find(name)?;
             let size = entry.size();
             let cache = apply_cache(
@@ -476,7 +601,6 @@ where
             )?;
             let mut next = state.clone();
             next.fs.pending.remove(name);
-            next.pending.remove(name);
             next.cache = cache;
             if state.handles.iter().any(|h| h.inode == ino) {
                 next.draining.insert(0, (ino, size));
@@ -484,6 +608,21 @@ where
             Some(next)
         }
     }
+}
+
+/// Applies one joined system step using the default empty fan-out and `file_id`
+/// verity measurement (`Terrane.Host.System.apply`).
+#[must_use]
+pub fn apply_system<I, F>(
+    measure: &F,
+    state: &SystemState<I>,
+    op: &SystemOp<I>,
+) -> Option<SystemState<I>>
+where
+    I: Clone + Ord,
+    F: Fn(&[u8]) -> I,
+{
+    apply_system_with(measure, &|_: &I| String::new(), &file_id, state, op)
 }
 
 /// Fast startup recovery of the joined system (`Terrane.Host.System.recover`).
@@ -520,9 +659,10 @@ where
             leases: state.cache.leases.clone(),
             ledger,
         },
-        pending: BTreeMap::new(),
         handles: Vec::new(),
         draining: Vec::new(),
+        staging_res: Vec::new(),
+        unrecorded_res: Vec::new(),
     }
 }
 
@@ -622,9 +762,10 @@ mod tests {
         assert_eq!(block_aligned(4096, 4096), 4096);
         assert_eq!(block_aligned(4096, 4097), 8192);
 
-        assert_eq!(verity_overhead(4096, 0), 0);
-        assert_eq!(verity_overhead(4096, 1), 8192);
-        assert_eq!(sealed_disk_charge(4096, 1), 4096 + 8192);
+        assert_eq!(verity_overhead(4096, 0), 4096);
+        assert_eq!(verity_overhead(4096, 1), 12288);
+        assert_eq!(sealed_disk_charge(4096, 0), 4096);
+        assert_eq!(sealed_disk_charge(4096, 1), 4096 + 12288);
 
         let mut domains = BTreeMap::new();
         domains.insert(
@@ -637,33 +778,37 @@ mod tests {
         );
         let setup = QuotaSetup {
             block_size: 4096,
-            domains,
+            domains: domains.clone(),
         };
         assert!(setup.is_valid());
         assert_eq!(setup.hard_blocks(&"public"), Some(10));
         assert_eq!(setup.cache_limit(&"public"), Some(40960));
         assert_eq!(setup.vfs_hard_blocks(&"public"), Some(40));
+
+        // Block size < 4096 or non-multiple of 1024 is invalid.
+        assert!(
+            !QuotaSetup {
+                block_size: 2048,
+                domains: domains.clone(),
+            }
+            .is_valid()
+        );
+        assert!(
+            !QuotaSetup {
+                block_size: 4500,
+                domains,
+            }
+            .is_valid()
+        );
     }
 
     #[test]
     fn non_reclaimable_excludes_open_handles_from_immediate_eviction() {
         let measure = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut sys = SystemState::<String>::empty(10, 0);
-        // Seal "aaaa" (4 bytes) and "bbbb" (4 bytes)
+        // Reserve, seal, and record "aaaa" (4 bytes) and "bbbb" (4 bytes).
         for (name, ino, data) in [(1, 10, b"aaaa".as_slice()), (2, 11, b"bbbb".as_slice())] {
             let id = measure(data);
-            for op in crate::seal::seal_procedure(
-                name,
-                ino,
-                data,
-                crate::seal::Claim {
-                    id: id.clone(),
-                    length: data.len(),
-                },
-            ) {
-                sys = apply_system(&measure, &sys, &SystemOp::Sealer(op))
-                    .unwrap_or_else(|| panic!("seal step failed"));
-            }
             sys = apply_system(
                 &measure,
                 &sys,
@@ -673,6 +818,19 @@ mod tests {
                 },
             )
             .unwrap_or_else(|| panic!("reserve"));
+            for op in crate::seal::seal_procedure(
+                name,
+                ino,
+                data,
+                crate::seal::Claim {
+                    id: id.clone(),
+                    length: data.len(),
+                },
+            ) {
+                let res_id = matches!(op, SealOp::Create { .. }).then_some(name);
+                sys = apply_system(&measure, &sys, &SystemOp::Sealer { op, res_id })
+                    .unwrap_or_else(|| panic!("seal step failed"));
+            }
             sys = apply_system(
                 &measure,
                 &sys,

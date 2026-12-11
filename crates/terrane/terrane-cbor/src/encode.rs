@@ -3,6 +3,7 @@
 //! Writes the shortest valid CBOR head for every unsigned integer and length,
 //! matching `Terrane.Cbor.encode` byte for byte.
 
+use crate::decode::MAX_CBOR_DEPTH;
 use crate::error::CborError;
 use crate::value::CborValue;
 
@@ -73,15 +74,25 @@ impl Encoder {
         self.buffer.extend_from_slice(bytes);
     }
 
-    /// Writes a major-type-3 text string from raw bytes.
-    pub fn write_text_bytes(&mut self, bytes: &[u8]) {
+    /// Writes a major-type-3 text string from bytes after validating RFC 8949 UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError::InvalidUtf8`] if `bytes` is not valid UTF-8.
+    pub fn write_text_bytes(&mut self, bytes: &[u8]) -> Result<(), CborError> {
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(CborError::InvalidUtf8);
+        }
         self.write_head(3, bytes.len() as u64);
         self.buffer.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// Writes a major-type-3 UTF-8 text string.
     pub fn write_text(&mut self, text: &str) {
-        self.write_text_bytes(text.as_bytes());
+        let bytes = text.as_bytes();
+        self.write_head(3, bytes.len() as u64);
+        self.buffer.extend_from_slice(bytes);
     }
 
     /// Writes a major-type-4 array header for `len` items.
@@ -97,57 +108,73 @@ impl Encoder {
     /// Encodes a complete [`CborValue`] iteratively.
     ///
     /// Transactional on error: if any nested map contains duplicate or
-    /// non-ascending keys, any bytes written during this call are rolled back
-    /// so the encoder buffer remains unchanged.
+    /// non-ascending keys, any text string is invalid UTF-8, or nesting depth
+    /// exceeds [`MAX_CBOR_DEPTH`], any bytes written during this call are rolled
+    /// back so the encoder buffer remains unchanged.
     ///
     /// # Errors
     ///
     /// Returns [`CborError::NonAscendingMapKey`] if any map in `value` has
-    /// duplicate or unsorted keys.
+    /// duplicate or unsorted keys, [`CborError::InvalidUtf8`] if any
+    /// [`CborValue::Text`] payload is not valid UTF-8, or
+    /// [`CborError::DepthLimitExceeded`] if `value` exceeds [`MAX_CBOR_DEPTH`].
     pub fn write_value(&mut self, value: &CborValue) -> Result<(), CborError> {
         enum Task<'a> {
-            Value(&'a CborValue),
+            Value(&'a CborValue, usize),
             MapKey(u64),
         }
 
         let start_len = self.buffer.len();
-        let mut tasks = vec![Task::Value(value)];
+        let mut tasks = vec![Task::Value(value, 1)];
 
         while let Some(task) = tasks.pop() {
             match task {
                 Task::MapKey(key) => self.write_uint(key),
-                Task::Value(current) => match current {
-                    CborValue::Uint(n) => self.write_uint(*n),
-                    CborValue::Bytes(bytes) => self.write_bytes(bytes),
-                    CborValue::Text(bytes) => self.write_text_bytes(bytes),
-                    CborValue::Array(items) => {
-                        self.write_array_header(items.len() as u64);
-                        for item in items.iter().rev() {
-                            tasks.push(Task::Value(item));
-                        }
+                Task::Value(current, level) => {
+                    if level > MAX_CBOR_DEPTH {
+                        self.buffer.truncate(start_len);
+                        return Err(CborError::DepthLimitExceeded {
+                            max_depth: MAX_CBOR_DEPTH,
+                        });
                     }
-                    CborValue::Map(entries) => {
-                        let mut previous: Option<u64> = None;
-                        for (key, _) in entries {
-                            if let Some(prev) = previous
-                                && *key <= prev
-                            {
+                    match current {
+                        CborValue::Uint(n) => self.write_uint(*n),
+                        CborValue::Bytes(bytes) => self.write_bytes(bytes),
+                        CborValue::Text(bytes) => {
+                            if let Err(err) = self.write_text_bytes(bytes) {
                                 self.buffer.truncate(start_len);
-                                return Err(CborError::NonAscendingMapKey {
-                                    previous: prev,
-                                    current: *key,
-                                });
+                                return Err(err);
                             }
-                            previous = Some(*key);
                         }
+                        CborValue::Array(items) => {
+                            self.write_array_header(items.len() as u64);
+                            for item in items.iter().rev() {
+                                tasks.push(Task::Value(item, level + 1));
+                            }
+                        }
+                        CborValue::Map(entries) => {
+                            let mut previous: Option<u64> = None;
+                            for (key, _) in entries {
+                                if let Some(prev) = previous
+                                    && *key <= prev
+                                {
+                                    self.buffer.truncate(start_len);
+                                    return Err(CborError::NonAscendingMapKey {
+                                        previous: prev,
+                                        current: *key,
+                                    });
+                                }
+                                previous = Some(*key);
+                            }
 
-                        self.write_map_header(entries.len() as u64);
-                        for (key, entry_value) in entries.iter().rev() {
-                            tasks.push(Task::Value(entry_value));
-                            tasks.push(Task::MapKey(*key));
+                            self.write_map_header(entries.len() as u64);
+                            for (key, entry_value) in entries.iter().rev() {
+                                tasks.push(Task::Value(entry_value, level + 1));
+                                tasks.push(Task::MapKey(*key));
+                            }
                         }
                     }
-                },
+                }
             }
         }
 
@@ -160,7 +187,9 @@ impl Encoder {
 /// # Errors
 ///
 /// Returns [`CborError::NonAscendingMapKey`] if any map contains duplicate or
-/// out-of-order keys.
+/// out-of-order keys, [`CborError::InvalidUtf8`] if any text string is not valid
+/// UTF-8, or [`CborError::DepthLimitExceeded`] if nesting exceeds
+/// [`MAX_CBOR_DEPTH`].
 pub fn encode(value: &CborValue) -> Result<Vec<u8>, CborError> {
     let mut encoder = Encoder::new();
     encoder.write_value(value)?;
@@ -186,6 +215,23 @@ mod tests {
             Err(CborError::NonAscendingMapKey {
                 previous: 2,
                 current: 1,
+            })
+        );
+        assert_eq!(encoder.as_bytes(), before.as_slice());
+
+        let bad_utf8 =
+            CborValue::Array(vec![CborValue::Uint(1), CborValue::Text(vec![0xFF, 0xFE])]);
+        assert_eq!(encoder.write_value(&bad_utf8), Err(CborError::InvalidUtf8));
+        assert_eq!(encoder.as_bytes(), before.as_slice());
+
+        let mut too_deep = CborValue::Uint(0);
+        for _ in 0..MAX_CBOR_DEPTH {
+            too_deep = CborValue::Array(vec![too_deep]);
+        }
+        assert_eq!(
+            encoder.write_value(&too_deep),
+            Err(CborError::DepthLimitExceeded {
+                max_depth: MAX_CBOR_DEPTH,
             })
         );
         assert_eq!(encoder.as_bytes(), before.as_slice());

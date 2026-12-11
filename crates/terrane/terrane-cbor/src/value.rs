@@ -1,20 +1,21 @@
 //! Value representation for Terrane's 5-type deterministic CBOR subset.
 
+use crate::decode::MAX_CBOR_DEPTH;
 use crate::error::CborError;
 
 /// A value in Terrane's canonical 5-type CBOR encoding.
 ///
-/// [`CborValue::Text`] retains raw bytes at the low-level CBOR layer, matching
-/// `Terrane.Cbor.Value`, so encoding and decoding neither reject nor normalize
-/// text payloads here. Higher-level protocol schemas validate UTF-8 using
-/// [`CborValue::read_utf8_text`].
+/// [`CborValue::Text`] holds raw bytes in the AST to mirror `Terrane.Cbor.Value`,
+/// while [`crate::decode`], [`crate::encode`], and [`CborValue::is_well_formed`]
+/// all enforce strict RFC 8949 UTF-8 validity and the [`MAX_CBOR_DEPTH`] nesting
+/// bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CborValue {
     /// Major type 0: unsigned 64-bit integer.
     Uint(u64),
     /// Major type 2: byte string.
     Bytes(Vec<u8>),
-    /// Major type 3: text string stored as raw bytes.
+    /// Major type 3: UTF-8 text string stored as bytes.
     Text(Vec<u8>),
     /// Major type 4: ordered sequence of values.
     Array(Vec<CborValue>),
@@ -29,21 +30,62 @@ impl CborValue {
         Self::Text(text.as_bytes().to_vec())
     }
 
-    /// Returns whether this value is well-formed for canonical encoding.
+    /// Computes the nesting depth of this CBOR value iteratively.
     ///
-    /// Every map at any depth must have strictly ascending unsigned integer
-    /// keys. Uses an explicit heap stack so deeply nested values cannot
-    /// overflow the call stack.
+    /// Matches `Terrane.Cbor.Value.depth`: scalars (`Uint`, `Bytes`, `Text`) and
+    /// empty containers (`Array([])`, `Map([])`) have depth `1`, and each
+    /// enclosing non-empty `Array` or `Map` adds `1`.
     #[must_use]
-    pub fn is_well_formed(&self) -> bool {
-        let mut stack = vec![self];
+    pub fn depth(&self) -> usize {
+        let mut max_depth = 1usize;
+        let mut stack = vec![(self, 1usize)];
 
-        while let Some(value) = stack.pop() {
+        while let Some((value, level)) = stack.pop() {
+            if level > max_depth {
+                max_depth = level;
+            }
             match value {
                 Self::Uint(_) | Self::Bytes(_) | Self::Text(_) => {}
                 Self::Array(items) => {
                     for item in items {
-                        stack.push(item);
+                        stack.push((item, level + 1));
+                    }
+                }
+                Self::Map(entries) => {
+                    for (_, entry_value) in entries {
+                        stack.push((entry_value, level + 1));
+                    }
+                }
+            }
+        }
+
+        max_depth
+    }
+
+    /// Returns whether this value is well-formed for canonical encoding.
+    ///
+    /// Every text string must be valid UTF-8 (RFC 8949), every map at any depth
+    /// must have strictly ascending unsigned integer keys, and nesting depth
+    /// must not exceed [`MAX_CBOR_DEPTH`]. Uses an explicit heap stack so deeply
+    /// nested values cannot overflow the call stack.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        let mut stack = vec![(self, 1usize)];
+
+        while let Some((value, level)) = stack.pop() {
+            if level > MAX_CBOR_DEPTH {
+                return false;
+            }
+            match value {
+                Self::Uint(_) | Self::Bytes(_) => {}
+                Self::Text(bytes) => {
+                    if std::str::from_utf8(bytes).is_err() {
+                        return false;
+                    }
+                }
+                Self::Array(items) => {
+                    for item in items {
+                        stack.push((item, level + 1));
                     }
                 }
                 Self::Map(entries) => {
@@ -55,7 +97,7 @@ impl CborValue {
                             return false;
                         }
                         previous = Some(*key);
-                        stack.push(entry_value);
+                        stack.push((entry_value, level + 1));
                     }
                 }
             }

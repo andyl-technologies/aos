@@ -39,6 +39,7 @@ use terrane_core::ident::sha256_hash;
 use terrane_core::refs::{RefName, RefRecord};
 use terrane_format::domain::Domain;
 use terrane_format::records::StoreRecord;
+#[allow(deprecated)]
 use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
 use terrane_pack::{PackIndex, decode_index};
 use terrane_wire::{
@@ -1095,6 +1096,7 @@ impl HttpGatewayClient {
         if !resp.status.is_success() {
             return Err(self.map_error_response(&resp, "GET ref"));
         }
+        #[allow(deprecated)]
         let record = decode_ref_record(&resp.body)?;
         let etag = resp
             .headers
@@ -1138,6 +1140,7 @@ impl HttpGatewayClient {
         {
             headers.push((IF_NONE_MATCH, text));
         }
+        #[allow(deprecated)]
         let body = Bytes::from(encode_ref_record(record)?);
         let resp = self
             .send_signed_once(&route, Some(body), &headers, MAX_METADATA_RESPONSE_BYTES)

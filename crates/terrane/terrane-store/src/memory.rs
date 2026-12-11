@@ -322,8 +322,6 @@ impl ObjectStore for UnconditionalBucket {
 
 #[cfg(test)]
 mod tests {
-    use terrane_core::refs::RefName;
-    use terrane_format::domain::Domain;
     use terrane_format::keys::StoreKey;
 
     use super::*;
@@ -451,15 +449,8 @@ mod tests {
             Err(StoreError::KeyClassViolation { .. })
         ));
         // Swap key forbids delete.
-        let Ok(ref_name) = RefName::parse("heads/main") else {
-            panic!("ref name");
-        };
-        let ref_key = StoreKey::Ref {
-            domain: Domain::Public,
-            name: ref_name,
-        };
         assert!(matches!(
-            rw.delete(&ref_key).await,
+            rw.delete(&StoreKey::Lease).await,
             Err(StoreError::KeyClassViolation { .. })
         ));
         // Probe key is forbidden through TypedStore.
