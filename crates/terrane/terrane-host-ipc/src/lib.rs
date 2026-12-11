@@ -19,8 +19,10 @@
 //! # Module map
 //!
 //! - [`error`]: [`IpcError`] and wire [`IpcErrorCode`].
-//! - [`codec`]: [`SealerRequest`], [`SealerResponse`], [`RecoveredEntry`],
+//! - [`codec`]: operational [`SealerRequest`], [`SealerResponse`], [`RecoveredEntry`],
 //!   [`CacheRequest`], [`CacheResponse`], and canonical CBOR codecs.
+//! - [`spec_codec`]: specification 0-based [`SealerIpcRequest`], [`SealerIpcResponse`],
+//!   [`CacheIpcRequest`], [`CacheIpcResponse`], socket paths, and on-disk recovery tables.
 //! - [`transport`]: length-prefixed framing, `SCM_RIGHTS` descriptor handover,
 //!   non-blocking single-step I/O hooks, and `SO_PEERCRED` peer UID verification.
 
@@ -30,6 +32,7 @@
 
 pub mod codec;
 pub mod error;
+pub mod spec_codec;
 pub mod transport;
 
 pub use codec::{
@@ -38,6 +41,11 @@ pub use codec::{
     encode_cache_request, encode_cache_response, encode_sealer_request, encode_sealer_response,
 };
 pub use error::{IpcError, IpcErrorCode};
+pub use spec_codec::{
+    CacheIpcRequest, CacheIpcResponse, SealerIpcRequest, SealerIpcResponse, cache_socket_path,
+    decode_lease_table, decode_verity_table, encode_lease_table, encode_verity_table,
+    sealer_socket_path,
+};
 pub use transport::{
     MAX_IPC_FRAME, PeerCredentials, ReceivedFrame, peer_credentials, recv_cache_request,
     recv_cache_response, recv_frame, recv_frame_with_max_fds, recv_frame_with_max_fds_until,

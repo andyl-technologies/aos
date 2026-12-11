@@ -11,6 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use terrane_core::base::Digest;
+
 use crate::cache::{CacheState, Entry, Place, measured};
 use crate::seal::{SEALED_MODE, SealFs};
 
@@ -42,6 +44,9 @@ pub enum Reason {
     WrongMode,
     /// Sealed file still has an open writable descriptor.
     OpenWriter,
+    /// Sealed file's kernel fs-verity digest (`FS_IOC_MEASURE_VERITY`) disagrees
+    /// with the expected digest bound to the filename (or the filename is untracked).
+    VerityDigestMismatch,
     /// Sealed file bytes do not measure to its filename (full audit).
     MeasurementMismatch,
     /// Active cache entry in `Pending` state: delete finished on startup.
@@ -62,6 +67,7 @@ impl Reason {
             Self::VerityMissing => "verityMissing",
             Self::WrongMode => "wrongMode",
             Self::OpenWriter => "openWriter",
+            Self::VerityDigestMismatch => "verityDigestMismatch",
             Self::MeasurementMismatch => "measurementMismatch",
             Self::PendingDelete => "pendingDelete",
             Self::DigestMismatch => "digestMismatch",
@@ -69,16 +75,24 @@ impl Reason {
     }
 }
 
-/// Fast O(N) startup verdict for one name in `sealed/`
-/// (`Terrane.Host.Recover.sealedVerdict`).
+/// Fast O(N) startup verdict for one name in `sealed/` with optional fail-closed
+/// kernel fs-verity digest verification (`Terrane.Host.Recover.sealedVerdict`).
 ///
-/// Returns `None` when the entry is kept, or `Some(Reason)` when it must be
-/// unlinked.
+/// When `expected_verity` is `Some(lookup)`, both a digest mismatch AND an
+/// untracked filename (`lookup(name) == None`) are rejected with
+/// `Some(Reason::VerityDigestMismatch)`.
 #[must_use]
-pub fn sealed_verdict<I, V>(valid_name: &V, fs: &SealFs<I>, name: &I, inode: u64) -> Option<Reason>
+pub fn sealed_verdict_with_verity<I, V, L>(
+    valid_name: &V,
+    fs: &SealFs<I>,
+    name: &I,
+    inode: u64,
+    expected_verity: Option<&L>,
+) -> Option<Reason>
 where
     I: Ord,
     V: Fn(&I) -> bool,
+    L: Fn(&I) -> Option<Digest>,
 {
     if !valid_name(name) {
         return Some(Reason::InvalidName);
@@ -89,11 +103,59 @@ where
     if !file.verity {
         return Some(Reason::VerityMissing);
     }
-    if file.mode != SEALED_MODE {
+    if file.mode != SEALED_MODE || !file.cache_group {
         return Some(Reason::WrongMode);
     }
     if file.writers != 0 {
         return Some(Reason::OpenWriter);
+    }
+    if let Some(lookup) = expected_verity {
+        match lookup(name) {
+            Some(expected) if file.verity_digest == Some(expected) => {}
+            _ => return Some(Reason::VerityDigestMismatch),
+        }
+    }
+    None
+}
+
+/// Fast O(N) startup verdict for one name in `sealed/` without an expected
+/// verity digest table (`Terrane.Host.Recover.sealedVerdict`).
+#[must_use]
+pub fn sealed_verdict<I, V>(valid_name: &V, fs: &SealFs<I>, name: &I, inode: u64) -> Option<Reason>
+where
+    I: Ord,
+    V: Fn(&I) -> bool,
+{
+    let no_lookup: Option<&fn(&I) -> Option<Digest>> = None;
+    sealed_verdict_with_verity(valid_name, fs, name, inode, no_lookup)
+}
+
+/// Full content-measuring audit verdict for one name in `sealed/` with optional
+/// fail-closed kernel fs-verity digest verification
+/// (`Terrane.Host.Recover.fullAuditVerdict`).
+#[must_use]
+pub fn full_audit_verdict_with_verity<I, V, F, L>(
+    valid_name: &V,
+    measure: &F,
+    fs: &SealFs<I>,
+    name: &I,
+    inode: u64,
+    expected_verity: Option<&L>,
+) -> Option<Reason>
+where
+    I: Ord,
+    V: Fn(&I) -> bool,
+    F: Fn(&[u8]) -> I,
+    L: Fn(&I) -> Option<Digest>,
+{
+    if let Some(reason) = sealed_verdict_with_verity(valid_name, fs, name, inode, expected_verity) {
+        return Some(reason);
+    }
+    let Some(file) = fs.inode.get(&inode) else {
+        return Some(Reason::Unreadable);
+    };
+    if measure(&file.content) != *name {
+        return Some(Reason::MeasurementMismatch);
     }
     None
 }
@@ -113,28 +175,22 @@ where
     V: Fn(&I) -> bool,
     F: Fn(&[u8]) -> I,
 {
-    if let Some(reason) = sealed_verdict(valid_name, fs, name, inode) {
-        return Some(reason);
-    }
-    let Some(file) = fs.inode.get(&inode) else {
-        return Some(Reason::Unreadable);
-    };
-    if measure(&file.content) != *name {
-        return Some(Reason::MeasurementMismatch);
-    }
-    None
+    let no_lookup: Option<&fn(&I) -> Option<Digest>> = None;
+    full_audit_verdict_with_verity(valid_name, measure, fs, name, inode, no_lookup)
 }
 
-/// Fast startup recovery of the sealer's filesystem (`Terrane.Host.Recover.recoverFs`).
-///
-/// Empties `staging/` and `pending/`, retains only `sealed/` names passing
-/// [`sealed_verdict`], clears writers and marks all inodes synced, and marks
-/// surviving sealed names durable.
+/// Fast startup recovery of the sealer's filesystem with optional fail-closed
+/// kernel fs-verity digest verification (`Terrane.Host.Recover.recoverFs`).
 #[must_use]
-pub fn recover_fs<I, V>(valid_name: &V, fs: &SealFs<I>) -> SealFs<I>
+pub fn recover_fs_with_verity<I, V, L>(
+    valid_name: &V,
+    fs: &SealFs<I>,
+    expected_verity: Option<&L>,
+) -> SealFs<I>
 where
     I: Clone + Ord,
     V: Fn(&I) -> bool,
+    L: Fn(&I) -> Option<Digest>,
 {
     let inode = fs
         .inode
@@ -150,7 +206,65 @@ where
     let mut sealed = BTreeMap::new();
     let mut durable = BTreeSet::new();
     for (name, &ino) in &fs.sealed {
-        if sealed_verdict(valid_name, fs, name, ino).is_none() {
+        if sealed_verdict_with_verity(valid_name, fs, name, ino, expected_verity).is_none() {
+            sealed.insert(name.clone(), ino);
+            durable.insert(name.clone());
+        }
+    }
+
+    SealFs {
+        inode,
+        staging: BTreeMap::new(),
+        sealed,
+        durable,
+        pending: BTreeMap::new(),
+    }
+}
+
+/// Fast startup recovery of the sealer's filesystem (`Terrane.Host.Recover.recoverFs`).
+#[must_use]
+pub fn recover_fs<I, V>(valid_name: &V, fs: &SealFs<I>) -> SealFs<I>
+where
+    I: Clone + Ord,
+    V: Fn(&I) -> bool,
+{
+    let no_lookup: Option<&fn(&I) -> Option<Digest>> = None;
+    recover_fs_with_verity(valid_name, fs, no_lookup)
+}
+
+/// Full content-measuring audit of the sealer's filesystem with optional
+/// fail-closed kernel fs-verity digest verification
+/// (`Terrane.Host.Recover.fullAuditFs`).
+#[must_use]
+pub fn full_audit_fs_with_verity<I, V, F, L>(
+    valid_name: &V,
+    measure: &F,
+    fs: &SealFs<I>,
+    expected_verity: Option<&L>,
+) -> SealFs<I>
+where
+    I: Clone + Ord,
+    V: Fn(&I) -> bool,
+    F: Fn(&[u8]) -> I,
+    L: Fn(&I) -> Option<Digest>,
+{
+    let inode = fs
+        .inode
+        .iter()
+        .map(|(&ino, f)| {
+            let mut updated = f.clone();
+            updated.writers = 0;
+            updated.synced = true;
+            (ino, updated)
+        })
+        .collect();
+
+    let mut sealed = BTreeMap::new();
+    let mut durable = BTreeSet::new();
+    for (name, &ino) in &fs.sealed {
+        if full_audit_verdict_with_verity(valid_name, measure, fs, name, ino, expected_verity)
+            .is_none()
+        {
             sealed.insert(name.clone(), ino);
             durable.insert(name.clone());
         }
@@ -174,33 +288,8 @@ where
     V: Fn(&I) -> bool,
     F: Fn(&[u8]) -> I,
 {
-    let inode = fs
-        .inode
-        .iter()
-        .map(|(&ino, f)| {
-            let mut updated = f.clone();
-            updated.writers = 0;
-            updated.synced = true;
-            (ino, updated)
-        })
-        .collect();
-
-    let mut sealed = BTreeMap::new();
-    let mut durable = BTreeSet::new();
-    for (name, &ino) in &fs.sealed {
-        if full_audit_verdict(valid_name, measure, fs, name, ino).is_none() {
-            sealed.insert(name.clone(), ino);
-            durable.insert(name.clone());
-        }
-    }
-
-    SealFs {
-        inode,
-        staging: BTreeMap::new(),
-        sealed,
-        durable,
-        pending: BTreeMap::new(),
-    }
+    let no_lookup: Option<&fn(&I) -> Option<Digest>> = None;
+    full_audit_fs_with_verity(valid_name, measure, fs, no_lookup)
 }
 
 /// Verdict for one active cache entry during recovery

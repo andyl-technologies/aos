@@ -330,7 +330,7 @@ async fn gateway_store_authz_pack_ref_cas_ranges_and_private_limit() {
     let holder_key = SigningKey::from_bytes(&[0x22; 32]);
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
 
-    let store_record = StoreRecord { uuid: [0x42; 16] };
+    let store_record = StoreRecord::new([0x42; 16]);
     let Ok(store_bytes) = store_record.encode() else {
         panic!("encode store record");
     };
@@ -570,7 +570,7 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
 
     let now = 1_700_000_500u64;
-    let initial_record = StoreRecord { uuid: [0x99; 16] };
+    let initial_record = StoreRecord::new([0x99; 16]);
     let Ok(initial_store_bytes) = initial_record.encode() else {
         panic!("encode store record");
     };
@@ -686,7 +686,7 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
         };
         let clock = Arc::new(ManualClock::new(now + 10, now + 10));
         // Pass a DIFFERENT dummy store UUID; open() must load the persisted [0x99; 16] STORE record!
-        let dummy_record = StoreRecord { uuid: [0x11; 16] };
+        let dummy_record = StoreRecord::new([0x11; 16]);
         let Ok(dummy_bytes) = dummy_record.encode() else {
             panic!("encode dummy");
         };
@@ -754,7 +754,7 @@ async fn authenticated_nix_zstd_and_xz_surfaces_and_tls_loader() {
     let now = 1_700_001_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
 
-    let Ok(store_bytes) = (StoreRecord { uuid: [0x55; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0x55; 16]).encode() else {
         panic!("store encode");
     };
     let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
@@ -921,7 +921,7 @@ async fn reapi_v2_grpc_full_round_trip() {
     let now = 1_700_002_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
 
-    let Ok(store_bytes) = (StoreRecord { uuid: [0x66; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0x66; 16]).encode() else {
         panic!("store encode");
     };
     let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
@@ -1181,7 +1181,7 @@ async fn oci_v1_1_uploads_mount_fallback_manifests_index_referrers_and_tag_delet
     let now = 1_700_003_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
 
-    let Ok(store_bytes) = (StoreRecord { uuid: [0x77; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0x77; 16]).encode() else {
         panic!("store encode");
     };
     let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
@@ -1399,7 +1399,7 @@ async fn actions_cache_v2_twirp_out_of_order_blockblob_and_download() {
     let now = 1_700_004_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
 
-    let Ok(store_bytes) = (StoreRecord { uuid: [0x88; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0x88; 16]).encode() else {
         panic!("store encode");
     };
     let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
@@ -1607,7 +1607,7 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
     let now = 1_700_010_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xA0; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xA0; 16]).encode() else {
         panic!("encode store record");
     };
 
@@ -2099,7 +2099,7 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let Ok(token_id) = token.id() else {
         panic!("token id");
     };
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xB0; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xB0; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -2291,7 +2291,7 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
     let Ok(token_id) = token.id() else {
         panic!("token id");
     };
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xC0; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xC0; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -2489,7 +2489,7 @@ async fn presign_endpoint_returns_real_sigv4_urls_when_configured() {
     let Ok(token_id) = token.id() else {
         panic!("token id");
     };
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xD0; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xD0; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -2581,7 +2581,7 @@ async fn unconfigured_surfaces_fail_closed_and_ref_scoped_tokens_cannot_mutate_s
     let holder_key = SigningKey::from_bytes(&[0xE2; 32]);
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
     let now = 1_700_050_000u64;
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xE0; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xE0; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -2787,7 +2787,7 @@ async fn reapi_zstd_decompression_bomb_is_rejected_by_max_pack() {
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
     let now = 1_700_060_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xF0; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xF0; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -2865,7 +2865,7 @@ async fn multi_replica_surface_cas_conflict_refreshes_and_retries_cleanly() {
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
     let now = 1_700_070_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xF5; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xF5; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -2944,7 +2944,7 @@ async fn presign_without_sigv4_fails_closed_with_503() {
     let Ok(token_id) = token.id() else {
         panic!("token id");
     };
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xF8; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xF8; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -3002,7 +3002,7 @@ async fn open_ended_and_suffix_pack_ranges_return_416_not_200() {
     let Ok(token_id) = token.id() else {
         panic!("token id");
     };
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xD3; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xD3; 16]).encode() else {
         panic!("store encode");
     };
 
@@ -3076,7 +3076,7 @@ async fn reapi_bytestream_negative_read_limit_and_multiframe_write_atomicity() {
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
     let now = 1_700_095_000u64;
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
-    let Ok(store_bytes) = (StoreRecord { uuid: [0xD6; 16] }).encode() else {
+    let Ok(store_bytes) = StoreRecord::new([0xD6; 16]).encode() else {
         panic!("store encode");
     };
 

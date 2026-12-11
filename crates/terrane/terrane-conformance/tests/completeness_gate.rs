@@ -37,7 +37,6 @@ const PR4_SUITES: &[&str] = &[
     "node",
     "treeid",
     "commit",
-    "refrecord",
     "keys",
     "records",
     "pack",

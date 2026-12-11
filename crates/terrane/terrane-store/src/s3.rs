@@ -690,6 +690,11 @@ impl ObjectStore for S3Store {
         let full_key = self.full_key(key);
         let result = if self.gcs_interop {
             let expected_gen = expected_etag.trim();
+            if expected_gen == "0" {
+                // In GCS XML API, `x-goog-if-generation-match: 0` means
+                // "create if absent", which would turn a swap into a create.
+                return Ok(SwapOutcome::Mismatch);
+            }
             if expected_gen.is_empty() || http::HeaderValue::from_str(expected_gen).is_err() {
                 return Err(StoreError::InvalidResponse {
                     message: "invalid GCS generation header value for conditional swap".to_owned(),

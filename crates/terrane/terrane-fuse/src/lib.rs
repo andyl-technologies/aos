@@ -35,6 +35,6 @@ pub mod state;
 pub use error::FuseError;
 pub use state::{
     Backing, Dirent, DrainedState, FuseConfig, FuseEnv, FuseState, Handle, MAX_STACK_DEPTH, Reply,
-    Request, Statfs, TIMEOUT_UNLIMITED_SECS, Timeout, WriteOp, dirent_cost, dirent_plus_cost, step,
-    timeout,
+    Request, Statfs, TIMEOUT_UNLIMITED_SECS, Timeout, WriteOp, apply_config_attr, dirent_cost,
+    dirent_plus_cost, step, timeout,
 };

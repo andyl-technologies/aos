@@ -421,7 +421,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(6);
         }
     };
-    let store_record = StoreRecord { uuid: store_uuid };
+    let store_record = StoreRecord::new(store_uuid);
     let store_info = match store_record.encode() {
         Ok(bytes) => bytes,
         Err(err) => {

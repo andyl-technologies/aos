@@ -61,11 +61,11 @@ pub(super) async fn cmd_init(
         ));
     }
 
-    let fresh = StoreRecord {
-        uuid: OsNonceSource
+    let fresh = StoreRecord::new(
+        OsNonceSource
             .next_nonce()
             .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?,
-    };
+    );
     let encoded = fresh
         .encode()
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
@@ -759,11 +759,11 @@ pub(super) async fn cmd_restore(
         }
     }
 
-    let fresh = StoreRecord {
-        uuid: OsNonceSource
+    let fresh = StoreRecord::new(
+        OsNonceSource
             .next_nonce()
             .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?,
-    };
+    );
     let plan = restore_plan(&fresh, 0, &tombstones)
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
 

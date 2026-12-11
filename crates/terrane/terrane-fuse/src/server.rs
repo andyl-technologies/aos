@@ -476,6 +476,9 @@ pub struct ServerConfig {
     pub uid: u32,
     /// Owner GID reported on every FUSE inode attribute (default `0`).
     pub gid: u32,
+    /// Whether this FUSE mount serves as the read-only lower layer beneath a
+    /// writable overlayfs mount (`Terrane.Fuse.Config.forWritableLower`).
+    pub for_writable_lower: bool,
 }
 
 /// RAII guard tracking ownership and at-most-once release of a host-cache lease.
@@ -1018,6 +1021,9 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                     mode: self.config.mode,
                     lease: self.lease.lease_id(),
                     passthrough: guard.negotiated_passthrough,
+                    uid: self.config.uid,
+                    gid: self.config.gid,
+                    for_writable_lower: self.config.for_writable_lower,
                 };
                 let mut no_env = NoFileEnv;
                 let reply = step(&view, &fuse_cfg, &mut no_env, &mut guard.fuse, other);
@@ -1038,7 +1044,9 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                     _ => ReplyRollback::None,
                 };
                 let mut reply = reply;
-                apply_owner_override(&mut reply, self.config.uid, self.config.gid);
+                if !self.config.for_writable_lower {
+                    apply_owner_override(&mut reply, self.config.uid, self.config.gid);
+                }
                 (encode_reply(unique, &reply, is_dir_open), rollback)
             }
         }
@@ -1069,7 +1077,7 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 Err(_) => return (encode_errno(unique, Errno::Io), ReplyRollback::None),
             };
             if guard.fuse.is_destroyed() {
-                return (encode_errno(unique, Errno::Absent), ReplyRollback::None);
+                return (encode_errno(unique, Errno::Io), ReplyRollback::None);
             }
             let Some(path) = guard.fuse.path(ino) else {
                 return (encode_errno(unique, Errno::Stale), ReplyRollback::None);
@@ -1088,6 +1096,23 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                             Reply::Opened {
                                 handle,
                                 backing: None,
+                            },
+                            ReplyRollback::CloseFileHandle { ino, handle },
+                        )
+                    } else if guard.negotiated_passthrough
+                        && !guard.fuse.has_cached_opens(ino)
+                        && let Some(existing) = guard.fuse.backing(ino)
+                    {
+                        let backing_id = guard.fuse.acquire_backing(ino, existing.descriptor);
+                        let handle = guard.fuse.allocate(Handle::File {
+                            ino,
+                            descriptor: existing.descriptor,
+                            passthrough: true,
+                        });
+                        OpenPlan::Immediate(
+                            Reply::Opened {
+                                handle,
+                                backing: Some(backing_id),
                             },
                             ReplyRollback::CloseFileHandle { ino, handle },
                         )
@@ -1147,7 +1172,7 @@ impl<C: CacheClient + 'static> FuseServer<C> {
             fd,
         } = opened;
 
-        let (reply, rollback) = {
+        let (reply, rollback, redundant_open) = {
             let mut guard = match self.live.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -1163,14 +1188,33 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 drop(guard);
                 drop(fd);
                 let _ = self.cache.close_handle(cache_handle_id);
-                return (encode_errno(unique, Errno::Absent), ReplyRollback::None);
+                return (encode_errno(unique, Errno::Io), ReplyRollback::None);
             }
 
-            let (use_passthrough, backing_id) =
-                if guard.negotiated_passthrough && !guard.fuse.has_cached_opens(ino) {
-                    if let Some(existing_id) = guard.fuse.reuse_backing(ino) {
-                        (true, Some(existing_id))
-                    } else {
+            if guard.negotiated_passthrough
+                && !guard.fuse.has_cached_opens(ino)
+                && let Some(existing) = guard.fuse.backing(ino)
+            {
+                // A peer worker registered a passthrough backing while our
+                // `OpenSealed` RPC was in flight; reuse its descriptor and
+                // close our duplicate handle outside the lock.
+                let backing_id = guard.fuse.acquire_backing(ino, existing.descriptor);
+                let handle = guard.fuse.allocate(Handle::File {
+                    ino,
+                    descriptor: existing.descriptor,
+                    passthrough: true,
+                });
+                (
+                    Reply::Opened {
+                        handle,
+                        backing: Some(backing_id),
+                    },
+                    ReplyRollback::CloseFileHandle { ino, handle },
+                    Some((cache_handle_id, fd)),
+                )
+            } else {
+                let (use_passthrough, backing_id) =
+                    if guard.negotiated_passthrough && !guard.fuse.has_cached_opens(ino) {
                         match backing_open(fuse_fd, fd.as_fd()) {
                             Ok(kernel_id) => {
                                 let id_u64 = u64::from(kernel_id);
@@ -1186,25 +1230,30 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                                 (false, None)
                             }
                         }
-                    }
-                } else {
-                    (false, None)
-                };
+                    } else {
+                        (false, None)
+                    };
 
-            guard.open_fds.insert(cache_handle_id, Arc::new(fd));
-            let handle = guard.fuse.allocate(Handle::File {
-                ino,
-                descriptor: cache_handle_id,
-                passthrough: use_passthrough,
-            });
-            (
-                Reply::Opened {
-                    handle,
-                    backing: backing_id,
-                },
-                ReplyRollback::CloseFileHandle { ino, handle },
-            )
+                guard.open_fds.insert(cache_handle_id, Arc::new(fd));
+                let handle = guard.fuse.allocate(Handle::File {
+                    ino,
+                    descriptor: cache_handle_id,
+                    passthrough: use_passthrough,
+                });
+                (
+                    Reply::Opened {
+                        handle,
+                        backing: backing_id,
+                    },
+                    ReplyRollback::CloseFileHandle { ino, handle },
+                    None,
+                )
+            }
         };
+        if let Some((redundant_id, redundant_fd)) = redundant_open {
+            drop(redundant_fd);
+            let _ = self.cache.close_handle(redundant_id);
+        }
         drop(lease_pin);
 
         (
@@ -1220,6 +1269,9 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 Ok(g) => g,
                 Err(_) => return encode_errno(unique, Errno::Io),
             };
+            if guard.fuse.is_destroyed() {
+                return encode_errno(unique, Errno::Io);
+            }
             if guard.fuse.path(ino).is_none() {
                 return encode_errno(unique, Errno::Stale);
             }
@@ -1278,19 +1330,27 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 passthrough,
             }) if owner == ino => {
                 guard.fuse.close(handle);
-                if passthrough
-                    && let Some(backing) = guard.fuse.release_backing(ino)
-                    && let Ok(id_u32) = u32::try_from(backing.backing_id)
-                    && let Err(err) = backing_close(fuse_fd, id_u32)
-                {
-                    tracing::warn!(
-                        error = %err,
-                        backing_id = id_u32,
-                        "FUSE_DEV_IOC_BACKING_CLOSE failed"
-                    );
+                if passthrough {
+                    if let Some(backing) = guard.fuse.release_backing(ino) {
+                        if let Ok(id_u32) = u32::try_from(backing.backing_id)
+                            && let Err(err) = backing_close(fuse_fd, id_u32)
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                backing_id = id_u32,
+                                "FUSE_DEV_IOC_BACKING_CLOSE failed"
+                            );
+                        }
+                        let fd = guard.open_fds.remove(&descriptor);
+                        Some((descriptor, fd))
+                    } else {
+                        // Backing still referenced by another open passthrough handle.
+                        None
+                    }
+                } else {
+                    let fd = guard.open_fds.remove(&descriptor);
+                    Some((descriptor, fd))
                 }
-                let fd = guard.open_fds.remove(&descriptor);
-                Some((descriptor, fd))
             }
             Some(Handle::EmptyFile { ino: owner }) if owner == ino => {
                 guard.fuse.close(handle);
@@ -1315,6 +1375,9 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 Ok(g) => g,
                 Err(_) => return encode_errno(unique, Errno::Io),
             };
+            if guard.fuse.is_destroyed() {
+                return encode_errno(unique, Errno::Io);
+            }
             match guard.fuse.handle(handle) {
                 Some(Handle::File { ino: owner, .. } | Handle::EmptyFile { ino: owner })
                     if owner == ino =>
@@ -1361,8 +1424,11 @@ impl<C: CacheClient + 'static> FuseServer<C> {
 
         drop(fds);
 
+        let mut closed_descriptors = BTreeSet::new();
         for (_, handle) in handles {
-            if let Handle::File { descriptor, .. } = handle {
+            if let Handle::File { descriptor, .. } = handle
+                && closed_descriptors.insert(descriptor)
+            {
                 let _ = self.cache.close_handle(descriptor);
             }
         }
@@ -1501,6 +1567,7 @@ mod tests {
                 workers: 1,
                 uid: 0,
                 gid: 0,
+                for_writable_lower: false,
             },
             Arc::clone(&cache),
             lease,
@@ -1610,6 +1677,7 @@ mod tests {
                 workers: 1,
                 uid: 0,
                 gid: 0,
+                for_writable_lower: false,
             },
             Arc::clone(&cache),
             borrowed,
@@ -1663,6 +1731,7 @@ mod tests {
                 workers: 4,
                 uid: 1_048_576,
                 gid: 1_048_576,
+                for_writable_lower: false,
             },
             cache,
         )?);

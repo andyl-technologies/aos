@@ -556,7 +556,7 @@ mod tests {
         let Ok(fs) = FsStore::open(dir) else {
             panic!("open fs");
         };
-        let Ok(store_bytes) = (StoreRecord { uuid: [0x12; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0x12; 16]).encode() else {
             panic!("encode STORE");
         };
         let _ = fs.create("STORE", Bytes::from(store_bytes)).await;
