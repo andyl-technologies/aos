@@ -34,12 +34,27 @@ impl Database {
         cache_id: i64,
         created_at: i64,
     ) -> Result<()> {
+        let statements = Self::new_cache_gc_topology_statements(cache_id, created_at)?;
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Builds the checked SQL statements that initialize GC topology rows for a
+    /// newly created binary cache so creation and GC initialization can commit
+    /// in one atomic batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cache_id` is not positive.
+    pub(in crate::db) fn new_cache_gc_topology_statements(
+        cache_id: i64,
+        created_at: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         if cache_id <= 0 {
             bail!("cache GC initialization requires a positive cache id");
         }
         let epoch_owner_token = uuid::Uuid::new_v4().simple().to_string();
         let empty_inventory_digest = hex::encode(Sha256::digest([]));
-        let statements = vec![
+        Ok(vec![
             Statement::new(
                 "INSERT INTO cache_inventory_generations
                  (cache_id, generation, owner_token, lease_expires_at,
@@ -86,8 +101,7 @@ impl Database {
                 vals![cache_id, created_at],
             )
             .expecting(1),
-        ];
-        self.backend.checked_batch(&statements).await
+        ])
     }
 
     async fn cache_gc_generation_topology_digest(

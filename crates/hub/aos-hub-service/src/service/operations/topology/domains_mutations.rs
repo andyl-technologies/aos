@@ -25,14 +25,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_domain",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, DomainCreatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -41,45 +33,75 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
+        let claims = self.require_claims(auth)?;
         self.require_delivery_scope(
             auth,
             &input.request.owner_scope_key,
             Permission::DomainManage,
         )
         .await?;
-        if let Some(domain) = self
-            .db
-            .delivery_domain_created_by_plan(
-                &plan.plan_id,
-                &input.request.owner_scope_key,
-                input.org_id,
-                &input.request.hostname,
-            )
-            .await
-            .map_err(RpcError::internal)?
-        {
-            let response = pb::DomainResponse {
-                domain: Some(Self::delivery_domain_message(domain)?),
-            };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
-            return Ok(response);
-        }
-        let domain = self
-            .db
-            .create_delivery_domain(
-                &input.request.owner_scope_key,
-                input.org_id,
-                &input.request.hostname,
-                &plan.plan_id,
-            )
-            .await
-            .map_err(|error| RpcError::FailedPrecondition(format!("create domain: {error:#}")))?;
+        let hostname = aos_hub_db::db::canonical_delivery_hostname(&input.request.hostname)
+            .map_err(|error| RpcError::invalid(format!("hostname: {error:#}")))?;
+        let stable_id = format!("domain:{}", uuid::Uuid::new_v4().simple());
+        let now = clock::now_unix_secs();
+        let domain = aos_hub_db::db::DeliveryDomainRecord {
+            id: 0,
+            stable_id: stable_id.clone(),
+            org_id: input.org_id,
+            owner_scope_key: input.request.owner_scope_key.clone(),
+            hostname: hostname.clone(),
+            dns_configuration_json: None,
+            dns_state: "unconfigured".to_string(),
+            certificate_configuration_json: None,
+            certificate_state: "unconfigured".to_string(),
+            verified_at: None,
+            observed_at: None,
+            observation_error: None,
+            observation_digest: None,
+            probe_location: None,
+            resource_version: 1,
+            created_at: now,
+            updated_at: now,
+        };
         let response = pb::DomainResponse {
             domain: Some(Self::delivery_domain_message(domain)?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_create_delivery_domain_plan(
+                &stable_id,
+                &input.request.owner_scope_key,
+                input.org_id,
+                &hostname,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    "create_domain",
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "create domain: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
@@ -121,14 +143,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_domain",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, DomainDeletePlanInput) = self
             .load_control_plan(
                 auth,
@@ -137,25 +151,44 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
+        let claims = self.require_claims(auth)?;
         self.require_delivery_scope(auth, &input.owner_scope_key, Permission::DomainManage)
             .await?;
-        if self
-            .db
-            .delivery_domain(&input.stable_id)
-            .await
-            .map_err(RpcError::internal)?
-            .is_some()
-        {
-            self.db
-                .delete_delivery_domain(&input.stable_id, input.baseline_resource_version)
-                .await
-                .map_err(|error| {
-                    RpcError::FailedPrecondition(format!("delete domain: {error:#}"))
-                })?;
-        }
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_delete_delivery_domain_plan(
+                &input.stable_id,
+                input.baseline_resource_version,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    "delete_domain",
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "delete domain: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
@@ -206,14 +239,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, OrganizationDomainPlanInput) = self
             .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
@@ -243,26 +268,43 @@ impl RpcService {
         };
         let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
         let event_id = control_audit_event_id("domain:claim", &plan.plan_id);
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
             .apply_org_domain_claim_plan(
                 &record,
                 input.baseline_resource_version,
                 input.baseline_incarnation_id.as_deref(),
                 scope.as_str(),
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| {
-                RpcError::FailedPrecondition(format!(
-                    "domain claim changed after planning: {error:#}"
-                ))
-            })?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "domain claim changed after planning: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
@@ -293,14 +335,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, OrganizationDomainPlanInput) = self
             .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
@@ -362,26 +396,43 @@ impl RpcService {
         };
         let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
         let event_id = control_audit_event_id("domain:verify", &plan.plan_id);
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            verified_at,
+        )?;
+        if let Err(error) = self
+            .db
             .apply_org_domain_verify_plan(
                 &current,
                 &input.incarnation_id,
                 verified_at,
                 scope.as_str(),
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| {
-                RpcError::FailedPrecondition(format!(
-                    "domain claim changed after DNS verification: {error:#}"
-                ))
-            })?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "domain claim changed after DNS verification: {error:#}"
+            )));
+        }
         Ok(response)
     }
 }

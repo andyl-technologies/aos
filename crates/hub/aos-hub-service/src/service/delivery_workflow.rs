@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{clock, pb, Permission, RpcError, RpcService};
+use super::{Permission, RpcError, RpcService, clock, pb};
 use aos_hub_db::db::DeliveryActivationRoute;
 use aos_hub_db::db::DeliveryAudienceBaseline;
 use aos_hub_db::db::DeliveryWorkflowRecord;
@@ -180,10 +180,25 @@ impl RpcService {
             intent.endpoint.as_mut()
             && let Some(pb::delivery_endpoint_input::HostnameSource::Hostname(hostname)) =
                 input.hostname_source.as_mut()
-            {
-                *hostname = aos_hub_db::db::canonical_delivery_hostname(hostname)
-                    .map_err(|error| RpcError::invalid(format!("hostname: {error:#}")))?;
+        {
+            *hostname = aos_hub_db::db::canonical_delivery_hostname(hostname)
+                .map_err(|error| RpcError::invalid(format!("hostname: {error:#}")))?;
+        }
+        if let Some((plan, seal)) = self
+            .try_replayed_control_plan_input::<IntentSeal>(
+                &claims,
+                CREATE_KIND,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if seal.intent != intent {
+                return Err(RpcError::invalid(
+                    "idempotency key has different destination intent",
+                ));
             }
+            return Self::control_plan_response(plan);
+        }
         let (surface, scope) = self
             .managed_route_surface(auth, intent.surface.clone())
             .await?;
@@ -227,17 +242,6 @@ impl RpcService {
             return Err(RpcError::invalid(
                 "direct CDN destinations cannot use Hub authentication",
             ));
-        }
-        if let Some((plan, seal)) = self
-            .replayed_control_plan_input::<IntentSeal>(&claims, CREATE_KIND, &req.idempotency_key)
-            .await?
-        {
-            if seal.intent != intent {
-                return Err(RpcError::invalid(
-                    "idempotency key has different destination intent",
-                ));
-            }
-            return Self::control_plan_response(plan);
         }
         let placement = self
             .db
@@ -365,7 +369,7 @@ impl RpcService {
             None => {
                 return Err(RpcError::invalid(
                     "existingEndpoint or newEndpoint is required",
-                ))
+                ));
             }
         };
         let prerequisites = self.delivery_prerequisites(&intent).await?;
@@ -407,9 +411,9 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?;
         if !grant.is_some_and(|grant| grant.state == "active") {
-            return Err(RpcError::FailedPrecondition(
-                format!("an active grant for {resource:?} to consumer scope '{scope}' is required; ask the resource owner to grant access"),
-            ));
+            return Err(RpcError::FailedPrecondition(format!(
+                "an active grant for {resource:?} to consumer scope '{scope}' is required; ask the resource owner to grant access"
+            )));
         }
         Ok(())
     }
@@ -584,15 +588,7 @@ impl RpcService {
                 .get_delivery_workflow(auth, pb::GetDeliveryWorkflowRequest { workflow_id: id })
                 .await;
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            CREATE_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
-        let (_, seal): (_, IntentSeal) = self
+        let (plan, seal): (_, IntentSeal) = self
             .load_control_plan(
                 auth,
                 &req.plan_id,
@@ -600,6 +596,7 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
+        let claims = self.require_claims(auth)?;
         let (surface, scope) = self
             .managed_route_surface(auth, seal.intent.surface.clone())
             .await?;
@@ -629,23 +626,72 @@ impl RpcService {
             None => {
                 return Err(RpcError::internal(anyhow::anyhow!(
                     "workflow intent has no endpoint"
-                )))
+                )));
             }
         }
-        let record = self
+        let now = clock::now_unix_secs();
+        let intent_json = encode(&seal)?;
+        let progress_json = encode(&progress)?;
+        let initial_record = DeliveryWorkflowRecord {
+            workflow_id: seal.workflow_id.clone(),
+            owner_scope_key: scope.clone(),
+            surface,
+            intent_json: intent_json.clone(),
+            progress_json: progress_json.clone(),
+            resource_version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let initial = self.delivery_workflow_response(initial_record).await?;
+        let result_json = serde_json::to_string(&initial).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        let record = match self
             .db
-            .create_delivery_workflow(
+            .apply_create_delivery_workflow_plan(
                 &seal.workflow_id,
                 &scope,
                 surface,
-                &encode(&seal)?,
-                &encode(&progress)?,
+                &intent_json,
+                &progress_json,
+                &commit,
             )
             .await
-            .map_err(RpcError::internal)?;
-        let initial = self.delivery_workflow_response(record.clone()).await?;
-        self.complete_control_plan(&req.plan_id, &req.idempotency_key, &initial)
-            .await?;
+        {
+            Ok(record) => record,
+            Err(error) => {
+                if let Some(replayed) = self
+                    .replayed_control_result::<pb::DeliveryWorkflowResponse>(
+                        auth,
+                        &req.plan_id,
+                        CREATE_KIND,
+                        Some(&req.confirmation_hash),
+                        &req.idempotency_key,
+                    )
+                    .await?
+                {
+                    let id = replayed
+                        .workflow
+                        .ok_or_else(|| {
+                            RpcError::internal(anyhow::anyhow!("workflow replay is missing"))
+                        })?
+                        .workflow_id;
+                    return self
+                        .get_delivery_workflow(
+                            auth,
+                            pb::GetDeliveryWorkflowRequest { workflow_id: id },
+                        )
+                        .await;
+                }
+                return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+            }
+        };
         self.run_delivery_workflow(auth, record, &req.idempotency_key)
             .await
     }
@@ -768,12 +814,12 @@ impl RpcService {
             && (route.configuration_generation != Some(expected.generation)
                 || route.configuration_digest.as_deref() != Some(expected.digest.as_str())
                 || route.resource_version != expected.resource_version)
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "delivery route changed outside this workflow; create a new destination plan"
-                        .into(),
-                ));
-            }
+        {
+            return Err(RpcError::FailedPrecondition(
+                "delivery route changed outside this workflow; create a new destination plan"
+                    .into(),
+            ));
+        }
         Ok(DeliveryActivationRoute {
             route_id: route.id,
             generation: route
@@ -841,31 +887,32 @@ impl RpcService {
                 ],
             }
         };
-        if !ready && !progress.active
+        if !ready
+            && !progress.active
             && let Some(pb::delivery_destination_intent::Endpoint::ExistingEndpoint(reference)) =
                 &seal.intent.endpoint
-            {
-                let observed = self
-                    .db
-                    .endpoint_observation(&reference.endpoint_id)
-                    .await
-                    .map_err(RpcError::internal)?;
-                if !observed.is_some_and(|observed| {
-                    observed.observed_generation == Some(reference.generation)
-                        && observed.state == "healthy"
-                        && observed.listener_observed
-                        && observed.tls_observed
-                }) {
-                    blockers.push(format!(
-                        "Endpoint '{}' generation {} requires owner verification.",
-                        reference.endpoint_id, reference.generation,
-                    ));
-                    next_actions.push(
+        {
+            let observed = self
+                .db
+                .endpoint_observation(&reference.endpoint_id)
+                .await
+                .map_err(RpcError::internal)?;
+            if !observed.is_some_and(|observed| {
+                observed.observed_generation == Some(reference.generation)
+                    && observed.state == "healthy"
+                    && observed.listener_observed
+                    && observed.tls_observed
+            }) {
+                blockers.push(format!(
+                    "Endpoint '{}' generation {} requires owner verification.",
+                    reference.endpoint_id, reference.generation,
+                ));
+                next_actions.push(
                         "Ask the endpoint owner to verify its HTTPS domain, or have its ingress controller report the exact endpoint generation when domain verification is unavailable."
                             .into(),
                     );
-                }
             }
+        }
         let mut operations = BTreeMap::new();
         for (step, operation_id) in &progress.operations {
             if let Some(operation) = self
@@ -964,6 +1011,23 @@ impl RpcService {
         req: pb::PlanActivateDeliveryDestinationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, seal)) = self
+            .try_replayed_control_plan_input::<ActivationSeal>(
+                &claims,
+                ACTIVATE_KIND,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if seal.workflow_id != req.workflow_id
+                || seal.resource_version.to_string() != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different activation request".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let record = self
             .authorized_delivery_workflow(auth, &req.workflow_id, true)
             .await?;
@@ -1049,15 +1113,7 @@ impl RpcService {
                 .get_delivery_workflow(auth, pb::GetDeliveryWorkflowRequest { workflow_id: id })
                 .await;
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            ACTIVATE_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
-        let (_, seal): (_, ActivationSeal) = self
+        let (plan, seal): (_, ActivationSeal) = self
             .load_control_plan(
                 auth,
                 &req.plan_id,
@@ -1065,43 +1121,74 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
+        let claims = self.require_claims(auth)?;
         let record = self
             .authorized_delivery_workflow(auth, &seal.workflow_id, true)
             .await?;
         let (intent, mut progress) = decode(&record)?;
-        if progress.activation_plan_id.as_deref() != Some(req.plan_id.as_str()) {
-            self.check_delivery_prerequisites(&intent).await?;
-            if progress.active || record.resource_version != seal.resource_version {
-                return Err(RpcError::FailedPrecondition(
-                    "workflow changed since activation review".into(),
-                ));
-            }
-            progress.active = true;
-            progress.activation_plan_id = Some(req.plan_id.clone());
-            self.db
-                .activate_delivery_workflow(
-                    &record,
-                    &seal.route,
-                    &seal.audiences,
-                    &encode(&progress)?,
-                )
-                .await
-                .map_err(|error| {
-                    RpcError::FailedPrecondition(format!(
-                        "activation changed or verification is no longer current: {error:#}"
-                    ))
-                })?;
+        self.check_delivery_prerequisites(&intent).await?;
+        if progress.active || record.resource_version != seal.resource_version {
+            return Err(RpcError::FailedPrecondition(
+                "workflow changed since activation review".into(),
+            ));
         }
-        let response = self
-            .get_delivery_workflow(
-                auth,
-                pb::GetDeliveryWorkflowRequest {
-                    workflow_id: seal.workflow_id,
-                },
+        progress.active = true;
+        progress.activation_plan_id = Some(req.plan_id.clone());
+        let now = clock::now_unix_secs();
+        let next_progress_json = encode(&progress)?;
+        let mut next_record = record.clone();
+        next_record.progress_json = next_progress_json.clone();
+        next_record.resource_version += 1;
+        next_record.updated_at = now;
+        let expected_response = self.delivery_workflow_response(next_record).await?;
+        let result_json = serde_json::to_string(&expected_response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_activate_delivery_workflow_plan(
+                &record,
+                &seal.route,
+                &seal.audiences,
+                &next_progress_json,
+                &commit,
             )
-            .await?;
-        self.complete_control_plan(&req.plan_id, &req.idempotency_key, &response)
-            .await?;
-        Ok(response)
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result::<pb::DeliveryWorkflowResponse>(
+                    auth,
+                    &req.plan_id,
+                    ACTIVATE_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                let id = replayed
+                    .workflow
+                    .ok_or_else(|| RpcError::internal(anyhow::anyhow!("workflow replay missing")))?
+                    .workflow_id;
+                return self
+                    .get_delivery_workflow(auth, pb::GetDeliveryWorkflowRequest { workflow_id: id })
+                    .await;
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "activation changed or verification is no longer current: {error:#}"
+            )));
+        }
+        self.get_delivery_workflow(
+            auth,
+            pb::GetDeliveryWorkflowRequest {
+                workflow_id: seal.workflow_id,
+            },
+        )
+        .await
     }
 }

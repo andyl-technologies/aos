@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::Statement;
 use crate::value::Row;
 
-use super::{unix_now, Database, DeliveryIdentityPage, SurfaceTarget};
+use super::{AtomicPlanCommit, Database, DeliveryIdentityPage, SurfaceTarget, unix_now};
 
 #[cfg(test)]
 #[path = "delivery_workflow_tests.rs"]
@@ -236,6 +236,51 @@ impl Database {
         Ok(record)
     }
 
+    /// Creates a delivery workflow and atomically commits its reviewed control
+    /// plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on duplicate workflow id, expired/consumed plan, or
+    /// database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_create_delivery_workflow_plan(
+        &self,
+        id: &str,
+        scope: &str,
+        surface: SurfaceTarget,
+        intent: &str,
+        progress: &str,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<DeliveryWorkflowRecord> {
+        let (registry, cache) = surface.ids();
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "INSERT INTO delivery_workflows
+                     (workflow_id, owner_scope_key, registry_id, cache_id, intent_json,
+                      progress_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    vals![
+                        id,
+                        scope,
+                        registry,
+                        cache,
+                        intent,
+                        progress,
+                        commit.applied_at
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await?;
+        self.delivery_workflow(id)
+            .await?
+            .context("created delivery workflow disappeared")
+    }
+
     /// Advances workflow progress under optimistic concurrency.
     ///
     /// # Errors
@@ -326,24 +371,26 @@ impl Database {
     ) -> Result<()> {
         let now = unix_now();
         let (registry, cache) = record.surface.ids();
-        let mut statements = vec![Statement::new(
-            format!(
-                "UPDATE delivery_workflows
+        let mut statements = vec![
+            Statement::new(
+                format!(
+                    "UPDATE delivery_workflows
             SET progress_json = ?5, resource_version = resource_version + 1, updated_at = ?6
             WHERE workflow_id = ?7 AND resource_version = ?8 AND EXISTS ({READY_ROUTE})"
-            ),
-            vals![
-                route.route_id,
-                route.generation,
-                route.digest,
-                route.resource_version,
-                progress,
-                now,
-                record.workflow_id,
-                record.resource_version
-            ],
-        )
-        .expecting(1)];
+                ),
+                vals![
+                    route.route_id,
+                    route.generation,
+                    route.digest,
+                    route.resource_version,
+                    progress,
+                    now,
+                    record.workflow_id,
+                    record.resource_version
+                ],
+            )
+            .expecting(1),
+        ];
         for baseline in audiences {
             let capability = match baseline.audience.as_str() {
                 "git" => "r.serves_git",
@@ -363,6 +410,89 @@ impl Database {
                 Statement::new(format!("INSERT INTO route_advertisements (registry_id, cache_id, audience, route_id, resource_version, created_at, updated_at)
                     SELECT ?1, ?2, ?3, ?4, 1, ?5, ?5 WHERE {eligible}"),
                     vals![registry, cache, baseline.audience, route.route_id, now])
+            };
+            statements.push(statement.expecting(1));
+        }
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Atomically activates every reviewed audience, advances workflow state,
+    /// and commits the reviewed activation control plan in one checked SQL
+    /// batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale progress, stale advertisement baselines,
+    /// changed route identity, missing current verification, incompatible
+    /// audiences, an expired/consumed plan, or database failure.
+    pub async fn apply_activate_delivery_workflow_plan(
+        &self,
+        record: &DeliveryWorkflowRecord,
+        route: &DeliveryActivationRoute,
+        audiences: &[DeliveryAudienceBaseline],
+        progress: &str,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let now = commit.applied_at;
+        let (registry, cache) = record.surface.ids();
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let mut statements = vec![
+            plan_commit,
+            Statement::new(
+                format!(
+                    "UPDATE delivery_workflows
+            SET progress_json = ?5, resource_version = resource_version + 1, updated_at = ?6
+            WHERE workflow_id = ?7 AND resource_version = ?8 AND EXISTS ({READY_ROUTE})"
+                ),
+                vals![
+                    route.route_id,
+                    route.generation,
+                    route.digest,
+                    route.resource_version,
+                    progress,
+                    now,
+                    record.workflow_id,
+                    record.resource_version
+                ],
+            )
+            .expecting(1),
+        ];
+        for baseline in audiences {
+            let capability = match baseline.audience.as_str() {
+                "git" => "r.serves_git",
+                "nix_cache" => "r.serves_cache",
+                "web" => "r.serves_web",
+                _ => anyhow::bail!("invalid delivery audience"),
+            };
+            let surface_predicate = "((registry_id = ?1 AND cache_id IS NULL) OR (registry_id IS NULL AND cache_id = ?2))";
+            let eligible = format!(
+                "EXISTS (SELECT 1 FROM routes r WHERE r.id = ?4 AND {capability} = 1
+                AND ((r.registry_id = ?1 AND r.cache_id IS NULL) OR (r.registry_id IS NULL AND r.cache_id = ?2)))"
+            );
+            let statement = if let Some(version) = baseline.resource_version {
+                Statement::new(
+                    format!(
+                        "UPDATE route_advertisements SET route_id = ?4,
+                    resource_version = resource_version + 1, updated_at = ?5
+                    WHERE {surface_predicate} AND audience = ?3 AND resource_version = ?6 AND {eligible}"
+                    ),
+                    vals![
+                        registry,
+                        cache,
+                        baseline.audience,
+                        route.route_id,
+                        now,
+                        version
+                    ],
+                )
+            } else {
+                Statement::new(
+                    format!(
+                        "INSERT INTO route_advertisements (registry_id, cache_id, audience, route_id, resource_version, created_at, updated_at)
+                    SELECT ?1, ?2, ?3, ?4, 1, ?5, ?5 WHERE {eligible}"
+                    ),
+                    vals![registry, cache, baseline.audience, route.route_id, now],
+                )
             };
             statements.push(statement.expecting(1));
         }

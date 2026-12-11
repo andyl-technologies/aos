@@ -15,6 +15,26 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<DomainCreatePlanInput>(
+                &claims,
+                "create_domain",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let canonical = aos_hub_db::db::canonical_delivery_hostname(&req.hostname)
+                .map_err(|error| RpcError::invalid(format!("hostname: {error:#}")))?;
+            if stored.request.owner_scope_key != req.owner_scope_key
+                || stored.request.hostname != canonical
+                || stored.request.expected_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         self.require_delivery_scope(auth, &req.owner_scope_key, Permission::DomainManage)
             .await?;
         req.hostname = aos_hub_db::db::canonical_delivery_hostname(&req.hostname)
@@ -109,6 +129,29 @@ impl RpcService {
         req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<DomainDeletePlanInput>(
+                &claims,
+                "delete_domain",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let expected_matches = req
+                .expected_resource_version
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .and_then(|value| {
+                    parse_resource_version(value, stored.baseline_resource_version).ok()
+                })
+                == Some(stored.baseline_resource_version);
+            if stored.stable_id != req.stable_id || !expected_matches {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let current = self
             .db
             .delivery_domain(&req.stable_id)
@@ -163,6 +206,22 @@ impl RpcService {
         req: pb::PlanClaimOrganizationDomainRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if !req.idempotency_key.is_empty() {
+            let domain = canonical_identity_domain(&req.domain)?;
+            if let Some(replayed) = self
+                .replayed_organization_domain_plan(
+                    &claims,
+                    "claim_organization_domain",
+                    &req.org_slug,
+                    &domain,
+                    &req.expected_resource_version,
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+        }
         if req.idempotency_key.is_empty() {
             return Err(RpcError::invalid("idempotency_key is required"));
         }
@@ -176,19 +235,6 @@ impl RpcService {
         self.require_permission(&claims, Permission::IamAdmin, &scope)
             .await?;
         let domain = canonical_identity_domain(&req.domain)?;
-        if let Some(replayed) = self
-            .replayed_organization_domain_plan(
-                &claims,
-                "claim_organization_domain",
-                &req.org_slug,
-                &domain,
-                &req.expected_resource_version,
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(replayed);
-        }
         let existing = self
             .db
             .org_domain(&domain)
@@ -256,6 +302,22 @@ impl RpcService {
         req: pb::PlanVerifyOrganizationDomainRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if !req.idempotency_key.is_empty() {
+            let domain = canonical_identity_domain(&req.domain)?;
+            if let Some(replayed) = self
+                .replayed_organization_domain_plan(
+                    &claims,
+                    "verify_organization_domain",
+                    &req.org_slug,
+                    &domain,
+                    &req.expected_resource_version,
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -266,19 +328,6 @@ impl RpcService {
         self.require_permission(&claims, Permission::IamAdmin, &scope)
             .await?;
         let domain = canonical_identity_domain(&req.domain)?;
-        if let Some(replayed) = self
-            .replayed_organization_domain_plan(
-                &claims,
-                "verify_organization_domain",
-                &req.org_slug,
-                &domain,
-                &req.expected_resource_version,
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(replayed);
-        }
         let record = self
             .organization_domain_revision(&org, &domain, &req.expected_resource_version)
             .await?;

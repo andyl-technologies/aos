@@ -116,14 +116,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, OrganizationDomainPlanInput) = self
             .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
@@ -156,24 +148,41 @@ impl RpcService {
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
         let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
         let event_id = control_audit_event_id("domain:release", &plan.plan_id);
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
             .apply_org_domain_release_plan(
                 &current,
                 scope.as_str(),
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| {
-                RpcError::FailedPrecondition(format!(
-                    "domain claim changed after planning: {error:#}"
-                ))
-            })?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "domain claim changed after planning: {error:#}"
+            )));
+        }
         Ok(response)
     }
 }

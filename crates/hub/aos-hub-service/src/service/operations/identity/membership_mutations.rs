@@ -38,14 +38,6 @@ impl RpcService {
             input.desired_role.as_deref().and_then(Role::parse),
         )
         .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let principal_id = self
             .resolve_existing_principal_id(&input.principal_kind, &input.principal_ref)
             .await?;
@@ -75,18 +67,69 @@ impl RpcService {
             kind: target_kind,
             id: principal_id,
         };
-        let result = self
+        let action = if input.desired_role.is_some() {
+            "membership.grant"
+        } else {
+            "membership.revoke"
+        };
+        let detail = input.desired_role.as_deref().map_or_else(
+            || format!("{}:{}", input.principal_kind, input.principal_ref),
+            |role| {
+                format!(
+                    "{}:{} role={role}",
+                    input.principal_kind, input.principal_ref
+                )
+            },
+        );
+        let event_id = control_audit_event_id("membership:set", &plan.plan_id);
+        let response = pb::MembershipResponse {
+            principal_kind: input.principal_kind,
+            principal_ref: input.principal_ref,
+            scope: input.scope.clone(),
+            role: input.desired_role.clone().unwrap_or_default(),
+            resource_version: input
+                .desired_role
+                .clone()
+                .unwrap_or_else(|| "absent".to_string()),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
             .db
-            .replace_membership_if_current(
+            .apply_set_membership_plan(
                 target,
                 &input.scope,
                 baseline.as_ref(),
                 input.desired_role.as_deref(),
                 actor,
+                &commit,
+                &claims.sub,
+                &event_id,
+                action,
+                &detail,
             )
-            .await;
-        result.map_err(|error| {
-            if aos_hub_db::db::is_membership_mutation_conflict(&error) {
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(if aos_hub_db::db::is_membership_mutation_conflict(&error) {
                 RpcError::FailedPrecondition(
                     "membership or actor authority changed after planning".into(),
                 )
@@ -102,50 +145,11 @@ impl RpcService {
                     limit.max_orgs
                 ))
             } else {
-                RpcError::internal(error)
-            }
-        })?;
-        let actor_id = claims_principal(&claims).map(|principal| principal.id);
-        let action = if input.desired_role.is_some() {
-            "membership.grant"
-        } else {
-            "membership.revoke"
-        };
-        let detail = input.desired_role.as_deref().map_or_else(
-            || format!("{}:{}", input.principal_kind, input.principal_ref),
-            |role| {
-                format!(
-                    "{}:{} role={role}",
-                    input.principal_kind, input.principal_ref
-                )
-            },
-        );
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                actor_id,
-                &claims.sub,
-                action,
-                &input.scope,
-                Some(&plan.plan_id),
-                None,
-                None,
-                Some(&detail),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), "recording membership audit");
+                RpcError::FailedPrecondition(format!(
+                    "membership plan could not be applied: {error:#}"
+                ))
+            });
         }
-        let response = pb::MembershipResponse {
-            principal_kind: input.principal_kind,
-            principal_ref: input.principal_ref,
-            scope: input.scope,
-            role: input.desired_role.clone().unwrap_or_default(),
-            resource_version: input.desired_role.unwrap_or_else(|| "absent".to_string()),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -222,14 +226,6 @@ impl RpcService {
         })?;
         self.require_membership_grant_ceiling(&claims, &scope, None, Some(role))
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (secret, token_hash) = aos_hub_model::auth::token::generate_invitation_token();
         let sealer = self.sealer.as_ref().ok_or_else(|| {
             RpcError::FailedPrecondition(
@@ -292,21 +288,60 @@ impl RpcService {
             secret: String::new(),
         };
         let result_json = serde_json::to_string(&persisted).map_err(RpcError::internal)?;
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            created_at,
+        )?;
+        if let Err(error) = self
+            .db
             .apply_invitation_creation_plan(
                 &record,
                 &token_hash,
                 &sealed_secret,
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+        {
+            if let Some(mut replayed) = self
+                .replayed_control_result::<pb::InvitationResponse>(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                let invitation_id = replayed
+                    .invitation
+                    .as_ref()
+                    .map(|invitation| invitation.invitation_id)
+                    .ok_or_else(|| {
+                        RpcError::internal(anyhow::anyhow!(
+                            "applied invitation plan omitted its resource"
+                        ))
+                    })?;
+                let sealed = self
+                    .db
+                    .recoverable_invitation_sealed_secret(invitation_id)
+                    .await
+                    .map_err(RpcError::internal)?
+                    .ok_or_else(|| {
+                        RpcError::FailedPrecondition(
+                            "the invitation is terminal and its recovery secret was erased".into(),
+                        )
+                    })?;
+                replayed.secret = sealer.unseal(&sealed).map_err(RpcError::internal)?;
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 
@@ -364,14 +399,6 @@ impl RpcService {
         })?;
         self.require_membership_grant_ceiling(&claims, &scope, Some(invited_role), None)
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         if invitation_resource_version(&current)? != input.baseline_resource_version {
             return Err(RpcError::FailedPrecondition(
                 "invitation changed after planning".into(),
@@ -396,22 +423,41 @@ impl RpcService {
             secret: String::new(),
         };
         let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            cancelled_at,
+        )?;
+        if let Err(error) = self
+            .db
             .apply_invitation_cancellation_plan(
                 cancelled.id,
                 input.baseline_created_at,
                 cancelled_at,
                 &cancelled.scope,
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 

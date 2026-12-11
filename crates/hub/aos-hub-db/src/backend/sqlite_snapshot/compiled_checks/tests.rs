@@ -157,9 +157,9 @@ async fn current_compiled_catalogue_preserves_every_declared_check() {
 
     let checks = extract_compiled_checks(&objects).unwrap();
 
-    // This exact count binds the current twenty-nine-migration catalogue. A future
+    // This exact count binds the current thirty-migration catalogue. A future
     // constraint change requires reviewing extraction coverage alongside it.
-    assert_eq!(checks.values().map(Vec::len).sum::<usize>(), 723);
+    assert_eq!(checks.values().map(Vec::len).sum::<usize>(), 724);
     for name in checks.keys() {
         assert!(tables.iter().any(|table| &table.name == name));
     }
@@ -174,9 +174,11 @@ async fn current_compiled_catalogue_preserves_every_declared_check() {
     assert_eq!(checks["mirror_import_objects"].len(), 7);
     assert_eq!(checks["surface_object_usage"].len(), 3);
     assert_eq!(checks["binding_identity_reservations"].len(), 3);
-    assert!(checks["oci_upload_sessions"]
-        .iter()
-        .any(|check| check.contains("authenticated_source_bytes >= 0")));
+    assert!(
+        checks["oci_upload_sessions"]
+            .iter()
+            .any(|check| check.contains("authenticated_source_bytes >= 0"))
+    );
 }
 
 #[tokio::test]

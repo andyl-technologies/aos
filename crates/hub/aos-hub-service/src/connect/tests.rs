@@ -217,8 +217,21 @@ fn connect_unary_headers_are_required_and_strict() {
 #[test]
 fn raw_delivery_path_parser_rejects_ambiguous_ascii_encodings() {
     for invalid in [
-        "/a%2fb", "/a%252fb", "/a%5cb", "/a%2eb", "/a%00b", "/a%", "/a%0g", "/a\\b", "/a//b",
-        "/a/../b", "/a/./b", "/a/", "/acme/prod/", "/a#frag", "/#frag",
+        "/a%2fb",
+        "/a%252fb",
+        "/a%5cb",
+        "/a%2eb",
+        "/a%00b",
+        "/a%",
+        "/a%0g",
+        "/a\\b",
+        "/a//b",
+        "/a/../b",
+        "/a/./b",
+        "/a/",
+        "/acme/prod/",
+        "/a#frag",
+        "/#frag",
     ] {
         assert!(
             canonical_request_path(invalid).is_err(),
@@ -680,6 +693,9 @@ fn capability_classifier_separates_registry_git_nix_and_web() {
     // Live route classifier and model capability classifier must agree on every path.
     let cache = aos_hub_db::db::SurfaceTarget::BinaryCache(2);
     for path in [
+        "v2",
+        "v2/app/tags/list",
+        "v2/token",
         "nix-cache-info",
         "query-paths",
         "nar",
@@ -714,6 +730,7 @@ fn capability_classifier_separates_registry_git_nix_and_web() {
             ),
         ] {
             let expected = match aos_hub_model::delivery::classify_capability(model_surface, path) {
+                aos_hub_model::delivery::DeliveryCapability::Oci => DeliveryAudience::Oci,
                 aos_hub_model::delivery::DeliveryCapability::Git => DeliveryAudience::Git,
                 aos_hub_model::delivery::DeliveryCapability::NixCache => DeliveryAudience::NixCache,
                 aos_hub_model::delivery::DeliveryCapability::Web => DeliveryAudience::Web,

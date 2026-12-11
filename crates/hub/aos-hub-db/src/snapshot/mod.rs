@@ -20,12 +20,12 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::db::snapshot_schema_identity;
 use crate::db::MIGRATIONS;
+use crate::db::snapshot_schema_identity;
 use crate::value::Row;
 use crate::value::Value;
 
@@ -85,10 +85,17 @@ static GENERATION28_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+static GENERATION29_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION28_CONTRACT.as_str(),
         include_str!("schema-v29-delta.tsv"),
+    ]
+    .concat()
+});
+static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION29_CONTRACT.as_str(),
+        include_str!("schema-v30-delta.tsv"),
     ]
     .concat()
 });
@@ -225,9 +232,15 @@ static GENERATION28_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::n
     digests
 });
 
-static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+static GENERATION29_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut digests = GENERATION28_MIGRATION_DIGESTS.clone();
     digests.push("80dff0df68c6d47faede81d164f4edadfa17ae5ead05cef5c352dd5969a57c16");
+    digests
+});
+
+static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut digests = GENERATION29_MIGRATION_DIGESTS.clone();
+    digests.push("a32e52db4f9372277fb6e5757020345bc30e37309c2c3e0f2ba681ade9afe43f");
     digests
 });
 
@@ -623,7 +636,11 @@ fn generation_contract(version: usize) -> Result<(&'static str, &'static [&'stat
             GENERATION28_CONTRACT.as_str(),
             GENERATION28_MIGRATION_DIGESTS.as_slice(),
         )),
-        29 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
+        29 => Ok((
+            GENERATION29_CONTRACT.as_str(),
+            GENERATION29_MIGRATION_DIGESTS.as_slice(),
+        )),
+        30 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
         _ => anyhow::bail!("snapshot generation is unsupported"),
     }
 }

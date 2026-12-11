@@ -2855,3 +2855,314 @@ async fn descendant_grant_keeps_parent_scoped_token_and_refresh_family_alive() {
         RefreshTokenResult::Invalid
     ));
 }
+
+#[tokio::test]
+async fn iam12_complete_oidc_flow_atomic_consumes_flow_and_mints_single_session() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("oidc-atomic", "OIDC Atomic").await.unwrap();
+
+    let state = "state-atomic-1";
+    let browser_binding = "2".repeat(64);
+    let wrong_binding = "3".repeat(64);
+    let verifier_id = "idp-verifier-1";
+    db.create_oidc_flow(
+        state,
+        org_id,
+        verifier_id,
+        "nonce-123",
+        "pkce-secret",
+        &browser_binding,
+        Some("/console"),
+        600,
+    )
+    .await
+    .unwrap();
+
+    // Wrong browser binding cannot consume the flow or mint a session.
+    assert!(matches!(
+        db.complete_oidc_flow_atomic(
+            state,
+            &wrong_binding,
+            org_id,
+            verifier_id,
+            "https://idp.example.test",
+            "sub-atomic-1",
+            Some("alice@oidc-atomic.test"),
+            true,
+            true,
+            Some(OidcSessionSpec {
+                ttl_secs: 3600,
+                auth_level: 1,
+            }),
+        )
+        .await
+        .unwrap(),
+        OidcFlowCompletion::FlowUnavailable
+    ));
+    assert!(
+        db.peek_oidc_flow(state, &browser_binding)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Exact flow binding consumes the flow, JIT-provisions the user, and mints
+    // one session in a single checked SQL batch.
+    let OidcFlowCompletion::Completed {
+        link,
+        session_secret,
+    } = db
+        .complete_oidc_flow_atomic(
+            state,
+            &browser_binding,
+            org_id,
+            verifier_id,
+            "https://idp.example.test",
+            "sub-atomic-1",
+            Some("alice@oidc-atomic.test"),
+            true,
+            true,
+            Some(OidcSessionSpec {
+                ttl_secs: 3600,
+                auth_level: 1,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected atomic OIDC completion to succeed");
+    };
+    let user_id = link.user_id();
+    assert!(
+        db.peek_oidc_flow(state, &browser_binding)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let session_secret = session_secret
+        .as_deref()
+        .expect("session minted atomically");
+    let validated = db
+        .validate_session(session_secret)
+        .await
+        .unwrap()
+        .expect("minted session must validate");
+    assert_eq!(validated.user_id, user_id);
+
+    // Replaying the consumed state fails closed and mints no second session.
+    assert!(matches!(
+        db.complete_oidc_flow_atomic(
+            state,
+            &browser_binding,
+            org_id,
+            verifier_id,
+            "https://idp.example.test",
+            "sub-atomic-1",
+            Some("alice@oidc-atomic.test"),
+            true,
+            true,
+            Some(OidcSessionSpec {
+                ttl_secs: 3600,
+                auth_level: 1,
+            }),
+        )
+        .await
+        .unwrap(),
+        OidcFlowCompletion::FlowUnavailable
+    ));
+    let session_count: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1",
+            &vals![user_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(session_count, 1);
+}
+
+#[tokio::test]
+async fn iam36_passkey_incarnation_deleted_counter_floor_and_atomic_session() {
+    use aos_hub_model::domain::Principal;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user_id = db.create_user("passkey@acme.test", None).await.unwrap();
+    let original_incarnation = db
+        .ensure_principal_incarnation(Principal::user(user_id))
+        .await
+        .unwrap();
+
+    // Register credential bound to the user's current incarnation.
+    let reg_challenge = "reg-challenge-hash";
+    db.create_webauthn_challenge(reg_challenge, Some(user_id), "registration", 300, None)
+        .await
+        .unwrap();
+    let cred_id = "cred-incarnation-1";
+    let pubkey = "cose-pubkey-base64url";
+    assert!(
+        db.complete_webauthn_registration(
+            reg_challenge,
+            "registration",
+            user_id,
+            cred_id,
+            pubkey,
+            3,
+            None,
+            Some("YubiKey"),
+        )
+        .await
+        .unwrap()
+    );
+    let stored = db
+        .webauthn_credential_by_id(cred_id)
+        .await
+        .unwrap()
+        .expect("live credential visible");
+    assert_eq!(stored.owner_incarnation, original_incarnation);
+    assert_eq!(stored.sign_count, 3);
+
+    // Atomic assertion consumes the challenge, advances sign_count, and mints a
+    // session in one checked SQL batch.
+    let assert_challenge = "assert-challenge-hash-1";
+    db.create_webauthn_challenge(assert_challenge, None, "assertion", 300, None)
+        .await
+        .unwrap();
+    let session_secret = db
+        .complete_webauthn_assertion_and_create_session(
+            assert_challenge,
+            "assertion",
+            stored.id,
+            user_id,
+            &original_incarnation,
+            5,
+            3600,
+            1,
+        )
+        .await
+        .unwrap()
+        .expect("atomic passkey assertion must mint a session");
+    let validated = db
+        .validate_session(&session_secret)
+        .await
+        .unwrap()
+        .expect("session minted by passkey assertion must validate");
+    assert_eq!(validated.user_id, user_id);
+    assert_eq!(
+        db.webauthn_credential_by_id(cred_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .sign_count,
+        5
+    );
+
+    // Replaying the consumed challenge fails closed without minting another session.
+    assert!(
+        db.complete_webauthn_assertion_and_create_session(
+            assert_challenge,
+            "assertion",
+            stored.id,
+            user_id,
+            &original_incarnation,
+            6,
+            3600,
+            1,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Rotating the user's incarnation invalidates lookups and assertions for
+    // passkeys belonging to the prior incarnation.
+    let rotated_incarnation = uuid::Uuid::new_v4().to_string();
+    db.backend
+        .execute(
+            "UPDATE users SET principal_incarnation = ?2 WHERE id = ?1",
+            &vals![user_id, rotated_incarnation],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.webauthn_credential_by_id(cred_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.list_user_credentials(user_id).await.unwrap().is_empty());
+    let stale_challenge = "assert-challenge-hash-stale";
+    db.create_webauthn_challenge(stale_challenge, None, "assertion", 300, None)
+        .await
+        .unwrap();
+    assert!(
+        db.complete_webauthn_assertion_and_create_session(
+            stale_challenge,
+            "assertion",
+            stored.id,
+            user_id,
+            &original_incarnation,
+            7,
+            3600,
+            1,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Restoring the incarnation and soft-deleting the passkey retains its
+    // deleted row and sign_count floor so re-registering cannot reset the counter.
+    db.backend
+        .execute(
+            "UPDATE users SET principal_incarnation = ?2 WHERE id = ?1",
+            &vals![user_id, original_incarnation],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.delete_webauthn_credential(user_id, stored.id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.webauthn_credential_by_id(cred_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.list_user_credentials(user_id).await.unwrap().is_empty());
+    let retained_floor: i64 = db
+        .backend
+        .query_opt(
+            "SELECT sign_count FROM webauthn_credentials WHERE credential_id = ?1 AND deleted_at IS NOT NULL",
+            &vals![cred_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(retained_floor, 5);
+    let rereg_challenge = "reg-challenge-reregister";
+    db.create_webauthn_challenge(rereg_challenge, Some(user_id), "registration", 300, None)
+        .await
+        .unwrap();
+    assert!(
+        !db.complete_webauthn_registration(
+            rereg_challenge,
+            "registration",
+            user_id,
+            cred_id,
+            pubkey,
+            0,
+            None,
+            Some("Re-registered YubiKey"),
+        )
+        .await
+        .unwrap_or(false),
+        "re-registering a deleted credential ID cannot reset its counter floor"
+    );
+}

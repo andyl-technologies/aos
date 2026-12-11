@@ -23,6 +23,45 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanStorageAuthorityDecisionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if !req.idempotency_key.is_empty() && req.idempotency_key.len() <= 128 {
+            let input = conversion::decision(req.decision.clone())?;
+            let reviewed = StorageAuthorityReviewedPlanInput {
+                schema_version: 1,
+                expected_resource_version: req.expected_resource_version.clone(),
+                decision: input.clone(),
+            };
+            reviewed.validate().map_err(|_| {
+                RpcError::FailedPrecondition(
+                    "storage authority target version differs from typed intent".into(),
+                )
+            })?;
+            let confirmation = canonical_digest(&reviewed).map_err(RpcError::internal)?;
+
+            // Exact planning retries retain the original review even after
+            // permissions or mutable targets change (`CTL-3`). Changed intent
+            // still fails the request key.
+            if let Some((plan, stored)) = self
+                .replayed_control_plan_input::<StorageAuthorityReviewedPlanInput>(
+                    &claims,
+                    input.plan_kind(),
+                    &req.idempotency_key,
+                )
+                .await
+                .map_err(|_| {
+                    RpcError::FailedPrecondition(
+                        "stored authority review cannot be replayed".into(),
+                    )
+                })?
+            {
+                if stored != reviewed || plan.confirmation_hash.as_deref() != Some(&confirmation) {
+                    return Err(RpcError::FailedPrecondition(
+                        "decision differs from its exact reviewed root plan".into(),
+                    ));
+                }
+                return Self::control_plan_response(plan);
+            }
+        }
         let claims = self.storage_authority_manager(auth).await?;
         if req.idempotency_key.is_empty() || req.idempotency_key.len() > 128 {
             return Err(RpcError::invalid(
@@ -41,27 +80,6 @@ impl RpcService {
             )
         })?;
         let confirmation = canonical_digest(&reviewed).map_err(RpcError::internal)?;
-
-        // Exact planning retries retain the original review even after its
-        // mutable target advances. Changed intent still fails the request key.
-        if let Some((plan, stored)) = self
-            .replayed_control_plan_input::<StorageAuthorityReviewedPlanInput>(
-                &claims,
-                input.plan_kind(),
-                &req.idempotency_key,
-            )
-            .await
-            .map_err(|_| {
-                RpcError::FailedPrecondition("stored authority review cannot be replayed".into())
-            })?
-        {
-            if stored != reviewed || plan.confirmation_hash.as_deref() != Some(&confirmation) {
-                return Err(RpcError::FailedPrecondition(
-                    "decision differs from its exact reviewed root plan".into(),
-                ));
-            }
-            return Self::control_plan_response(plan);
-        }
         if reviewed.expected_resource_version
             != self.storage_authority_resource_version(&input).await?
         {

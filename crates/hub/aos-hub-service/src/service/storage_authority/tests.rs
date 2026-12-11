@@ -176,12 +176,14 @@ async fn authority_operator_requires_instance_root_permission_for_plan_apply_and
             Err(RpcError::PermissionDenied(_) | RpcError::Unauthenticated(_))
         ));
     }
-    assert!(service
-        .db
-        .physical_storage_authority(&conversion::authority_id(AUTHORITY).unwrap())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .db
+            .physical_storage_authority(&conversion::authority_id(AUTHORITY).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -210,12 +212,14 @@ async fn authority_operator_reauthorizes_revoked_role_before_apply_and_result_re
             .await,
         Err(RpcError::PermissionDenied(_))
     ));
-    assert!(service
-        .db
-        .physical_storage_authority(&conversion::authority_id(AUTHORITY).unwrap())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .db
+            .physical_storage_authority(&conversion::authority_id(AUTHORITY).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     service
         .db
@@ -237,13 +241,29 @@ async fn authority_operator_reauthorizes_revoked_role_before_apply_and_result_re
             .await,
         Err(RpcError::PermissionDenied(_))
     ));
+    // Exact plan-request retries return the stored plan even after permission
+    // revocation (CTL-3), while a new plan request is refused.
+    let replayed = service
+        .plan_storage_authority_decision(
+            Some(&root),
+            pb::PlanStorageAuthorityDecisionRequest {
+                decision: Some(create()),
+                idempotency_key: "revoked-plan".into(),
+                expected_resource_version: String::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    assert_eq!(replayed.plan_id, approved.plan.as_ref().unwrap().plan_id);
     assert!(matches!(
         service
             .plan_storage_authority_decision(
                 Some(&root),
                 pb::PlanStorageAuthorityDecisionRequest {
                     decision: Some(create()),
-                    idempotency_key: "revoked-plan".into(),
+                    idempotency_key: "revoked-plan-new".into(),
                     expected_resource_version: String::new(),
                 }
             )
@@ -412,14 +432,16 @@ async fn authority_operator_rejects_expired_unreserved_plan_and_preserves_begun_
             .await,
         Err(RpcError::FailedPrecondition(_))
     ));
-    assert!(service
-        .db
-        .topology_plan(&request.plan_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .apply_idempotency_key
-        .is_none());
+    assert!(
+        service
+            .db
+            .topology_plan(&request.plan_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .apply_idempotency_key
+            .is_none()
+    );
     // Direct DB reservation also refuses an already-expired plan (CTL-4).
     assert!(
         service
@@ -667,18 +689,20 @@ async fn authority_operator_roundtrips_all_families_and_projects_desired_pending
         desired.decision.unwrap().state,
         pb::StorageAuthorityDesiredState::Admitted as i32
     );
-    assert!(service
-        .db
-        .storage_authority_admission_for_remote(
-            &aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark {
-                authority_id: conversion::authority_id(AUTHORITY).unwrap(),
-                guard_namespace_id: "actual-account/configured-namespace".into(),
-                generation: 1,
-                digest: desired.digest
-            }
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .db
+            .storage_authority_admission_for_remote(
+                &aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark {
+                    authority_id: conversion::authority_id(AUTHORITY).unwrap(),
+                    guard_namespace_id: "actual-account/configured-namespace".into(),
+                    generation: 1,
+                    digest: desired.digest
+                }
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -848,12 +872,14 @@ async fn authority_operator_freezes_parent_version_across_restore_and_replay() {
             .await,
         Err(RpcError::FailedPrecondition(_))
     ));
-    assert!(service
-        .db
-        .physical_storage_alias("restored-parent-alias")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .db
+            .physical_storage_alias("restored-parent-alias")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -893,21 +919,25 @@ async fn authority_operator_canonical_apply_rejects_unknown_duplicate_and_legacy
                 .await,
             Err(RpcError::FailedPrecondition(_))
         ));
-        assert!(service
+        assert!(
+            service
+                .db
+                .topology_plan(&request.plan_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .apply_idempotency_key
+                .is_none()
+        );
+    }
+    assert!(
+        service
             .db
-            .topology_plan(&request.plan_id)
+            .physical_storage_authority(&conversion::authority_id(AUTHORITY).unwrap())
             .await
             .unwrap()
-            .unwrap()
-            .apply_idempotency_key
-            .is_none());
-    }
-    assert!(service
-        .db
-        .physical_storage_authority(&conversion::authority_id(AUTHORITY).unwrap())
-        .await
-        .unwrap()
-        .is_none());
+            .is_none()
+    );
 }
 
 #[tokio::test]

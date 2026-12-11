@@ -14,6 +14,22 @@ impl RpcService {
         req: pb::PlanReleaseOrganizationDomainRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if !req.idempotency_key.is_empty() {
+            let domain = canonical_identity_domain(&req.domain)?;
+            if let Some(replayed) = self
+                .replayed_organization_domain_plan(
+                    &claims,
+                    "release_organization_domain",
+                    &req.org_slug,
+                    &domain,
+                    &req.expected_resource_version,
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -24,19 +40,6 @@ impl RpcService {
         self.require_permission(&claims, Permission::IamAdmin, &scope)
             .await?;
         let domain = canonical_identity_domain(&req.domain)?;
-        if let Some(replayed) = self
-            .replayed_organization_domain_plan(
-                &claims,
-                "release_organization_domain",
-                &req.org_slug,
-                &domain,
-                &req.expected_resource_version,
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(replayed);
-        }
         let record = self
             .organization_domain_revision(&org, &domain, &req.expected_resource_version)
             .await?;

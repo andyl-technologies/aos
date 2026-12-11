@@ -780,6 +780,32 @@ pub struct TopologyPlanRecord {
     pub expires_at: i64,
     /// Apply time, or `None` while unused.
     pub applied_at: Option<i64>,
+    /// Terminal expiry timestamp stamped by the expiry reaper, or `None`.
+    pub expired_at: Option<i64>,
+}
+
+/// Parameters for atomically reserving and completing a `topology_plans` row
+/// inside the same committing SQL `checked_batch` as its domain mutation.
+#[derive(Debug, Clone, Copy)]
+pub struct AtomicPlanCommit<'a> {
+    /// Plan identifier being committed.
+    pub plan_id: &'a str,
+    /// Expected plan kind.
+    pub plan_kind: &'a str,
+    /// Caller-supplied apply idempotency key.
+    pub apply_idempotency_key: &'a str,
+    /// Canonical JSON response persisted for idempotent replay.
+    pub result_json: &'a str,
+    /// Commit timestamp in Unix seconds (checked against `expires_at > applied_at`).
+    pub applied_at: i64,
+    /// Actor principal kind (`user`, `service_account`, `key`, `system`).
+    pub actor_kind: &'a str,
+    /// Actor database id, when applicable.
+    pub actor_id: Option<i64>,
+    /// Actor principal incarnation UUID pinned at planning time, when applicable.
+    pub actor_incarnation: Option<&'a str>,
+    /// Confirmation hash required by the plan, when applicable.
+    pub confirmation_hash: Option<&'a str>,
 }
 
 /// Input for storing an immutable semantic plan.

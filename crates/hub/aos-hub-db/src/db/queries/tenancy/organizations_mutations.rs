@@ -999,6 +999,246 @@ impl Database {
         }
     }
 
+    /// Creates an organization with its founder human owner, appends the audit
+    /// record, and atomically commits its reviewed control plan in one checked
+    /// SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrgOwnerLimitExceeded`] when `owner_user_id` already owns
+    /// `max_orgs_per_owner` organizations, or an error for invalid identity,
+    /// duplicate slug, expired/stale plan, inactive founder, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_create_organization_plan(
+        &self,
+        org: &OrgRecord,
+        owner_user_id: i64,
+        max_orgs_per_owner: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
+        actor_label: &str,
+        audit_event_id: &str,
+    ) -> Result<()> {
+        aos_hub_model::domain::iam::validate_org_slug(&org.slug)
+            .map_err(|error| anyhow::anyhow!("invalid org slug '{}': {error}", org.slug))?;
+        validate_key_bytes(audit_event_id, "audit event id", 64)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let membership_incarnation = uuid::Uuid::new_v4().simple().to_string();
+        let statements = [
+            CheckedStatement::row_lock(
+                "users",
+                "created_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![owner_user_id],
+                1,
+            ),
+            plan_commit,
+            Statement::new(
+                "INSERT INTO orgs
+                 (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?5, ?6
+                 FROM users u
+                 WHERE u.id = ?7 AND u.deleted_at IS NULL
+                   AND (CAST(?8 AS BIGINT) IS NULL OR (
+                     SELECT COUNT(*)
+                     FROM memberships m
+                     JOIN authorization_scopes s ON s.scope_key = m.scope_key
+                     WHERE m.principal_kind = 'user'
+                       AND m.principal_id = ?7
+                       AND m.role = 'owner'
+                       AND s.kind = 'organization'
+                   ) < ?8)",
+                vals![
+                    org.id,
+                    org.stable_id,
+                    org.slug,
+                    org.name,
+                    org.created_at,
+                    commit.plan_id,
+                    owner_user_id,
+                    max_orgs_per_owner
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
+                 VALUES (?1, 0, 0, 0)",
+                vals![org.id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'organization', ?2, 'instance', ?1, ?3)",
+                vals![org.stable_id, org.id, org.created_at],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 VALUES (?1, ?1, 0)",
+                vals![org.stable_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 SELECT ?1, ancestor_scope_key, depth + 1
+                   FROM authorization_scope_ancestors
+                  WHERE descendant_scope_key = 'instance'",
+                vals![org.stable_id],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO memberships
+                 (principal_kind, principal_id, scope_key, role, created_at, incarnation_id)
+                 SELECT 'user', u.id, ?2, 'owner', ?3, ?4
+                   FROM users u
+                  WHERE u.id = ?1 AND u.deleted_at IS NULL",
+                vals![
+                    owner_user_id,
+                    org.stable_id,
+                    org.created_at,
+                    membership_incarnation
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO audit_log
+                 (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                  action, scope, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'topology.organization.create', ?6, ?7, ?8)",
+                vals![
+                    audit_event_id,
+                    commit.plan_id,
+                    commit.actor_kind,
+                    commit.actor_id,
+                    sanitize_log_text(actor_label),
+                    sanitize_log_text(&org.stable_id),
+                    sanitize_log_text(&org.slug),
+                    commit.applied_at
+                ],
+            )
+            .expecting(1),
+        ];
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if let Some(max_orgs) = max_orgs_per_owner
+                && self.count_user_owned_orgs(owner_user_id).await? >= max_orgs
+            {
+                return Err(OrgOwnerLimitExceeded { max_orgs }.into());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Updates an organization's profile metadata under CAS and atomically
+    /// commits its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the resource version changed, the plan is
+    /// expired/consumed/invalid, or on database failure.
+    pub async fn apply_update_organization_plan(
+        &self,
+        org_id: i64,
+        display_name: &str,
+        expected_resource_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE orgs SET name = ?2, resource_version = resource_version + 1,
+                     updated_at = ?3, mutation_plan_id = ?5
+                     WHERE id = ?1 AND deleted_at IS NULL AND resource_version = ?4",
+                    vals![
+                        org_id,
+                        display_name,
+                        commit.applied_at,
+                        expected_resource_version,
+                        commit.plan_id
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+    }
+
+    /// Soft-deletes an organization under CAS, bumps scope guard versions,
+    /// appends the audit record, and atomically commits its reviewed control
+    /// plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the organization version changed, active write
+    /// fences remain, the plan is expired/consumed/invalid, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_delete_organization_plan(
+        &self,
+        org_id: i64,
+        org_stable_id: &str,
+        org_slug: &str,
+        grace_secs: i64,
+        expected_resource_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+        actor_label: &str,
+        audit_event_id: &str,
+    ) -> Result<()> {
+        validate_key_bytes(audit_event_id, "audit event id", 64)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let now = commit.applied_at;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE orgs SET deleted_at = ?2, purge_after = ?3,
+                     resource_version = resource_version + 1, updated_at = ?2,
+                     mutation_plan_id = ?5 WHERE id = ?1 AND deleted_at IS NULL
+                     AND resource_version = ?4
+                     AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                       JOIN binary_caches cache ON cache.id = ticket.cache_id
+                       WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                         (ticket.state = 'completed'
+                           AND ticket.covered_inventory_generation IS NULL)))",
+                    vals![
+                        org_id,
+                        now,
+                        now + grace_secs,
+                        expected_resource_version,
+                        commit.plan_id
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE org_id = ?1",
+                    vals![org_id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO audit_log
+                     (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                      action, scope, detail, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'topology.organization.delete', ?6, ?7, ?8)",
+                    vals![
+                        audit_event_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
+                        sanitize_log_text(actor_label),
+                        sanitize_log_text(org_stable_id),
+                        sanitize_log_text(org_slug),
+                        now
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+    }
+
     /// Returns whether the latest organization mutation used the exact plan.
     ///
     /// # Errors

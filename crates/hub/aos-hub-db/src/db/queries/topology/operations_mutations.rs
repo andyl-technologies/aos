@@ -244,7 +244,8 @@ impl Database {
                 "UPDATE topology_plans SET applied_at = ?4,
                  apply_idempotency_key = ?2, apply_result_json = ?3
                  WHERE plan_id = ?1 AND apply_idempotency_key = ?2
-                   AND applied_at IS NULL AND expires_at > ?4",
+                   AND applied_at IS NULL AND expired_at IS NULL
+                   AND expires_at > ?4",
                 &vals![plan_id, idempotency_key, result_json, applied_at],
             )
             .await?;
@@ -261,7 +262,9 @@ impl Database {
         {
             return Ok(());
         }
-        if current.applied_at.is_none() && current.expires_at <= applied_at {
+        if current.applied_at.is_none()
+            && (current.expired_at.is_some() || current.expires_at <= applied_at)
+        {
             bail!("topology plan has expired");
         }
         bail!(
@@ -269,15 +272,119 @@ impl Database {
         )
     }
 
+    /// Builds a checked SQL statement that atomically reserves (if unreserved)
+    /// and completes a `topology_plans` row inside the same committing
+    /// `checked_batch` as its domain mutation (`CTL-2`, `CTL-4`, `CTL-5`).
+    ///
+    /// Enforces all commit invariants inside the committing transaction:
+    /// - matching `plan_id`, `plan_kind`, and `confirmation_hash`
+    /// - unapplied and unexpired (`applied_at IS NULL`, `expired_at IS NULL`,
+    ///   `expires_at > applied_at`)
+    /// - unreserved or reserved by the exact same `apply_idempotency_key`
+    /// - matching `actor_kind`, `actor_id`, `actor_incarnation`, and live
+    ///   principal incarnation in `users` or `service_accounts`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid key bytes, malformed response JSON, or an
+    /// invalid actor kind.
+    pub(in crate::db) fn atomic_commit_topology_plan_statement(
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<CheckedStatement> {
+        validate_key_bytes(commit.plan_id, "topology plan id", 64)?;
+        validate_key_bytes(commit.plan_kind, "topology plan kind", 64)?;
+        validate_key_bytes(commit.apply_idempotency_key, "apply idempotency key", 128)?;
+        validate_key_bytes(commit.actor_kind, "topology plan actor kind", 32)?;
+        validate_json_value(commit.result_json, "apply result")?;
+        if let Some(hash) = commit.confirmation_hash {
+            validate_key_bytes(hash, "confirmation hash", 128)?;
+        }
+
+        let mut sql = String::from(
+            "UPDATE topology_plans
+                SET applied_at = ?2,
+                    apply_idempotency_key = ?3,
+                    apply_result_json = ?4
+              WHERE plan_id = ?1
+                AND plan_kind = ?5
+                AND applied_at IS NULL
+                AND expired_at IS NULL
+                AND (apply_idempotency_key IS NULL OR apply_idempotency_key = ?3)
+                AND expires_at > ?2
+                AND actor_kind = ?6",
+        );
+        let mut params = vals![
+            commit.plan_id,
+            commit.applied_at,
+            commit.apply_idempotency_key,
+            commit.result_json,
+            commit.plan_kind,
+            commit.actor_kind
+        ]
+        .to_vec();
+
+        if let Some(actor_id) = commit.actor_id {
+            params.push(crate::value::Value::Int(actor_id));
+            let idx = params.len();
+            sql.push_str(&format!(" AND actor_id = ?{idx}"));
+        } else {
+            sql.push_str(" AND actor_id IS NULL");
+        }
+
+        if let Some(incarnation) = commit.actor_incarnation {
+            params.push(crate::value::Value::Text(incarnation.to_string()));
+            let inc_idx = params.len();
+            sql.push_str(&format!(" AND actor_incarnation = ?{inc_idx}"));
+            match (commit.actor_kind, commit.actor_id) {
+                ("user", Some(actor_id)) => {
+                    params.push(crate::value::Value::Int(actor_id));
+                    let uid_idx = params.len();
+                    sql.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM users u WHERE u.id = ?{uid_idx} \
+                           AND u.deleted_at IS NULL AND u.principal_incarnation = ?{inc_idx})"
+                    ));
+                }
+                ("service_account", Some(actor_id)) => {
+                    params.push(crate::value::Value::Int(actor_id));
+                    let sid_idx = params.len();
+                    sql.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM service_accounts s \
+                           JOIN orgs o ON o.id = s.org_id \
+                          WHERE s.id = ?{sid_idx} AND o.deleted_at IS NULL \
+                            AND s.principal_incarnation = ?{inc_idx})"
+                    ));
+                }
+                _ => {
+                    bail!(
+                        "pinned topology plan actor incarnation requires a user or service account actor"
+                    );
+                }
+            }
+        } else {
+            sql.push_str(" AND actor_incarnation IS NULL");
+        }
+
+        if let Some(confirmation_hash) = commit.confirmation_hash {
+            params.push(crate::value::Value::Text(confirmation_hash.to_string()));
+            let hash_idx = params.len();
+            sql.push_str(&format!(" AND confirmation_hash = ?{hash_idx}"));
+        } else {
+            sql.push_str(" AND confirmation_hash IS NULL");
+        }
+
+        Ok(Statement::new(sql, params).expecting(1))
+    }
+
     /// Durably reserves one unexpired plan for an idempotent apply attempt.
     ///
-    /// Enforces `expires_at > now` directly in SQL (`CTL-4`) so an expired
-    /// plan can never be reserved even if the service-layer check raced with
-    /// expiry. The reservation is written before the domain mutation and is
-    /// strictly non-reentrant: a second concurrent attempt with the same
-    /// `idempotency_key` while the first is in flight is rejected rather than
-    /// allowed to double-mutate. Callers may inspect the terminal outcome via
-    /// [`Self::topology_plan`] when a retry races with completion.
+    /// Enforces `expires_at > now` and `expired_at IS NULL` directly in SQL
+    /// (`CTL-4`) so an expired or reaped plan can never be reserved even if the
+    /// service-layer check raced with expiry. The reservation is written before
+    /// the domain mutation and is strictly non-reentrant: a second concurrent
+    /// attempt with the same `idempotency_key` while the first is in flight is
+    /// rejected rather than allowed to double-mutate. Callers may inspect the
+    /// terminal outcome via [`Self::topology_plan`] when a retry races with
+    /// completion.
     ///
     /// # Errors
     ///
@@ -296,6 +403,7 @@ impl Database {
             .execute(
                 "UPDATE topology_plans SET apply_idempotency_key = ?2
                  WHERE plan_id = ?1 AND applied_at IS NULL
+                   AND expired_at IS NULL
                    AND apply_idempotency_key IS NULL
                    AND expires_at > ?3",
                 &vals![plan_id, idempotency_key, now],
@@ -308,7 +416,9 @@ impl Database {
             .topology_plan(plan_id)
             .await?
             .context("topology plan does not exist")?;
-        if current.applied_at.is_none() && current.expires_at <= now {
+        if current.applied_at.is_none()
+            && (current.expired_at.is_some() || current.expires_at <= now)
+        {
             bail!("topology plan has expired");
         }
         if current.applied_at.is_none()
