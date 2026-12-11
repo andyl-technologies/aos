@@ -3,12 +3,9 @@
   lib,
   service-management,
   aos-filesystem-provider,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
   stdenv,
-  meson,
-  ninja,
-  pkg-config,
   patchelf,
   gettext,
   perl,
@@ -52,7 +49,7 @@
     then buildPackages.python3-dbusmock
     else python3-dbusmock;
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "polkit";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -79,14 +76,10 @@ in
       hash = "sha256-m3vBbwhkedzGJsV1l2VoukqF00KXp1DYqz0uV/bYuYg=";
     };
 
-    buildDeps =
+    extraBuildDeps =
       [
-        meson
-        ninja
-        pkg-config
         gettext
         perl
-        python3
         python3-dbus
         python3-dbusmock
         glib.dev
@@ -112,117 +105,95 @@ in
     module = ./_polkit;
     moduleDeps = [service-management aos-filesystem-provider linux-pam dbus];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd polkit-${version}
+    GI_GIR_PATH = "${glibWithIntrospection}/share/gir-1.0";
 
-          # Install into the immutable package while compiling the paths at
-          # which the assembled system exposes policy data and privileged
-          # helpers.
-          sed -i \
-            "s|'-DPACKAGE_SYSCONF_DIR=\"@0@\"'.format(pk_prefix / pk_sysconfdir)|'-DPACKAGE_SYSCONF_DIR=\"/etc\"'|" \
-            src/polkitbackend/meson.build
-          sed -i \
-            "s|'-DPACKAGE_DATA_DIR=\"@0@\"'.format(pk_prefix / pk_datadir)|'-DPACKAGE_DATA_DIR=\"/run/current-system/sw/share\"'|" \
-            src/polkitbackend/meson.build
-          sed -i \
-            's|PACKAGE_PREFIX "/lib/polkit-1/|"/run/wrappers/bin/|' \
-            src/polkitagent/polkitagentsession.c
-          sed -i \
-            -e "s|sysusers_dir = '/usr/lib/sysusers.d'|sysusers_dir = '$out/lib/sysusers.d'|" \
-            -e "s|tmpfiles_dir = '/usr/lib/tmpfiles.d'|tmpfiles_dir = '$out/lib/tmpfiles.d'|" \
-            meson.build
+    postUnpack = ''
+      # Install into the immutable package while compiling the paths at
+      # which the assembled system exposes policy data and privileged
+      # helpers.
+      sed -i \
+        "s|'-DPACKAGE_SYSCONF_DIR=\"@0@\"'.format(pk_prefix / pk_sysconfdir)|'-DPACKAGE_SYSCONF_DIR=\"/etc\"'|" \
+        src/polkitbackend/meson.build
+      sed -i \
+        "s|'-DPACKAGE_DATA_DIR=\"@0@\"'.format(pk_prefix / pk_datadir)|'-DPACKAGE_DATA_DIR=\"/run/current-system/sw/share\"'|" \
+        src/polkitbackend/meson.build
+      sed -i \
+        's|PACKAGE_PREFIX "/lib/polkit-1/|"/run/wrappers/bin/|' \
+        src/polkitagent/polkitagentsession.c
+      sed -i \
+        -e "s|sysusers_dir = '/usr/lib/sysusers.d'|sysusers_dir = '$out/lib/sysusers.d'|" \
+        -e "s|tmpfiles_dir = '/usr/lib/tmpfiles.d'|tmpfiles_dir = '$out/lib/tmpfiles.d'|" \
+        meson.build
 
-          find . -type f -name '*.py' | while read file; do
-            if head -1 "$file" | grep -Eq '^#!/usr/bin/(env )?python3'; then
-              sed -i '1s|.*|#!${python3}/bin/python3|' "$file"
-            fi
-          done
+      find . -type f -name '*.py' | while read file; do
+        if head -1 "$file" | grep -Eq '^#!/usr/bin/(env )?python3'; then
+          sed -i '1s|.*|#!${python3}/bin/python3|' "$file"
+        fi
+      done
 
-          # Keep the helper-spawning policy tests hermetic. The test fixture
-          # deliberately invokes success and failure executables by absolute
-          # path, so point those paths at AOS coreutils.
-          sed -i \
-            -e 's|"/bin/true"|"${coreutils}/bin/true"|g' \
-            -e 's|"/bin/false"|"${coreutils}/bin/false"|g' \
-            test/data/etc/polkit-1/rules.d/10-testing.rules
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString isLinuxCross ''
-            # The wrapper creates Linux namespaces before launching the target
-            # test binaries. Those host operations need the native interpreter.
-            sed -i '1s|.*|#!${testPython}/bin/python3|' test/wrapper.py
+      # Keep the helper-spawning policy tests hermetic. The test fixture
+      # deliberately invokes success and failure executables by absolute
+      # path, so point those paths at AOS coreutils.
+      sed -i \
+        -e 's|"/bin/true"|"${coreutils}/bin/true"|g' \
+        -e 's|"/bin/false"|"${coreutils}/bin/false"|g' \
+        test/data/etc/polkit-1/rules.d/10-testing.rules
+    '';
 
-            # Native GLib generators also provide pkg-config metadata. Keep
-            # target declarations and development linker symlinks first.
-            export PKG_CONFIG_PATH="${lib.makeSearchPath "lib/pkgconfig" [glib.dev util-linux libselinux libsepol pcre2 gobject-introspection dbus systemd]}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-            export LDFLAGS="-L${glib.dev}/lib''${LDFLAGS:+ $LDFLAGS}"
-          ''
-          + ''
-            export PKG_CONFIG_SYSTEMD_SYSUSERS_DIR="$out/lib/sysusers.d"
-            export PKG_CONFIG_SYSTEMD_TMPFILES_DIR="$out/lib/tmpfiles.d"
-            export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
-            meson setup build \
-              $mesonFlags \
-              --prefix="$out" \
-              --sysconfdir=etc \
-              --localstatedir=var \
-              --buildtype=release \
-              -Dsession_tracking=logind \
-              -Dsystemdsystemunitdir="$out/lib/systemd/system" \
-              -Dpolkitd_user=polkitd \
-              -Dauthfw=pam \
-              -Dos_type=lfs \
-              -Dtests=true \
-              -Dintrospection=true \
-              -Dgtk_doc=true \
-              -Dman=true \
-              -Dgettext=true
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GI_GIR_PATH=${glibWithIntrospection}/share/gir-1.0
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          export GI_GIR_PATH=${glibWithIntrospection}/share/gir-1.0
-          export PYTHONPATH=${testDbusMock}/lib/python3.14/site-packages:${testDbus}/lib/python3.14/site-packages:${buildPackages.meson}/lib/python3/site-packages
-          ${testPython}/bin/python3 -m mesonbuild.mesonmain \
-            test -C build --print-errorlogs
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          export GI_GIR_PATH=${glibWithIntrospection}/share/gir-1.0
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build install
+    preConfigure =
+      lib.optionalString isLinuxCross ''
+        # The wrapper creates Linux namespaces before launching the target
+        # test binaries. Those host operations need the native interpreter.
+        sed -i '1s|.*|#!${testPython}/bin/python3|' test/wrapper.py
 
-          ${lib.optionalString isLinuxCross ''
-            # Meson replaces cross-wrapper runtime paths on installation.
-            # Restore declared libraries before the normal unused-path shrink.
-            find "$out" -type f | while read -r binary; do
-              patchelf --print-needed "$binary" >/dev/null 2>&1 || continue
-              patchelf --add-rpath "$out/lib:${runtimeLibraryPath}" "$binary"
-            done
-          ''}# Privilege is granted only by the runtime wrapper module.
-          chmod u-s "$out/bin/pkexec" "$out/lib/polkit-1/polkit-agent-helper-1"
-          "$out/bin/pkaction" --version
-        '';
-      }
+        # Native GLib generators also provide pkg-config metadata. Keep
+        # target declarations and development linker symlinks first.
+        export PKG_CONFIG_PATH="${lib.makeSearchPath "lib/pkgconfig" [glib.dev util-linux libselinux libsepol pcre2 gobject-introspection dbus systemd]}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        export LDFLAGS="-L${glib.dev}/lib''${LDFLAGS:+ $LDFLAGS}"
+      ''
+      + ''
+        export PKG_CONFIG_SYSTEMD_SYSUSERS_DIR="$out/lib/sysusers.d"
+        export PKG_CONFIG_SYSTEMD_TMPFILES_DIR="$out/lib/tmpfiles.d"
+        export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
+        export mesonFlags="''${mesonFlags:-} -Dsystemdsystemunitdir=$out/lib/systemd/system"
+      '';
+
+    mesonFlags = [
+      "--sysconfdir=etc"
+      "--localstatedir=var"
+      "-Dsession_tracking=logind"
+      "-Dpolkitd_user=polkitd"
+      "-Dauthfw=pam"
+      "-Dos_type=lfs"
+      "-Dtests=true"
+      "-Dintrospection=true"
+      "-Dgtk_doc=true"
+      "-Dman=true"
+      "-Dgettext=true"
     ];
+
+    doCheck = true;
+    doCrossCheck = true;
+    checkPhase = ''
+      export PYTHONPATH=${testDbusMock}/lib/python3.14/site-packages:${testDbus}/lib/python3.14/site-packages:${buildPackages.meson}/lib/python3/site-packages
+      ${testPython}/bin/python3 -m mesonbuild.mesonmain \
+        test -C build --print-errorlogs
+    '';
+
+    postInstall =
+      lib.optionalString isLinuxCross ''
+        # Meson replaces cross-wrapper runtime paths on installation.
+        # Restore declared libraries before the normal unused-path shrink.
+        find "$out" -type f | while read -r binary; do
+          patchelf --print-needed "$binary" >/dev/null 2>&1 || continue
+          patchelf --add-rpath "$out/lib:${runtimeLibraryPath}" "$binary"
+        done
+      ''
+      + ''
+        # Privilege is granted only by the runtime wrapper module.
+        chmod u-s "$out/bin/pkexec" "$out/lib/polkit-1/polkit-agent-helper-1"
+        "$out/bin/pkaction" --version
+      '';
 
     checks = {
       testing,

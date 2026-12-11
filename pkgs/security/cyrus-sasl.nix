@@ -13,6 +13,7 @@
   buildPackages,
 }: let
   version = "2.1.28";
+  mkCcForBuild = import ../build-support/_builders/_cc-for-build.nix;
 in
   mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
@@ -88,37 +89,21 @@ in
         # this release in the dialect its configure logic expects.
         export CFLAGS="''${CFLAGS:-} -std=gnu17"
       ''
-      + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
-        # makemd5 generates a target header and executes on Linux. Isolate
-        # its compiler from target SDK paths and arm64 PAC hardening.
-        native_cc="$BUILD_CC"
-        mkdir -p .aos-build-tools
-        cat > .aos-build-tools/cc-for-build <<EOF
-        #!$CONFIG_SHELL
-        native_hardening=
-        for token in \$AOS_HARDENING_ENABLE; do
-          case "\$token" in
-            pacret) ;;
-            *) native_hardening="\$native_hardening \$token" ;;
-          esac
-        done
-        export AOS_HARDENING_ENABLE="\$native_hardening"
-        unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-        unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
-        unset MACOSX_DEPLOYMENT_TARGET NIX_CFLAGS_COMPILE NIX_LDFLAGS SDKROOT
-        exec "$native_cc" "\$@"
-        EOF
-        chmod +x .aos-build-tools/cc-for-build
-        export CC_FOR_BUILD="$PWD/.aos-build-tools/cc-for-build"
-        export CPPFLAGS_FOR_BUILD=
-        export LDFLAGS_FOR_BUILD=
+      + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) (''
+          # makemd5 generates a target header and executes on Linux. Isolate
+          # its compiler from target SDK paths and arm64 PAC hardening.
+        ''
+        + mkCcForBuild {}
+        + ''
+          export CPPFLAGS_FOR_BUILD=
+          export LDFLAGS_FOR_BUILD=
 
-        # MIT Kerberos installs the SPNEGO mechanism and all of the
-        # configure test's GSSAPI symbols linked successfully. The final
-        # probe enumerates mechanisms at runtime, which a Linux builder
-        # cannot do with the Mach-O test executable.
-        export ac_cv_gssapi_supports_spnego=yes
-      ''
+          # MIT Kerberos installs the SPNEGO mechanism and all of the
+          # configure test's GSSAPI symbols linked successfully. The final
+          # probe enumerates mechanisms at runtime, which a Linux builder
+          # cannot do with the Mach-O test executable.
+          export ac_cv_gssapi_supports_spnego=yes
+        '')
       + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
         # MIT Kerberos includes SPNEGO; configure otherwise tries to run
         # its mechanism-enumeration executable while cross compiling.

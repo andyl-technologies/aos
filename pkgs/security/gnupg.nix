@@ -1,9 +1,8 @@
 ##! GnuPG — complete OpenPGP / X.509 implementation (the `gpg` tool)
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libgpg-error,
   libgcrypt,
@@ -22,8 +21,10 @@
   buildPackages,
 }: let
   version = "2.5.22";
+  mkCcForBuild = import ../build-support/_builders/_cc-for-build.nix;
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "gnupg";
     smokeTest = lib.qualification.commandProbe {
@@ -120,16 +121,9 @@ in
       hash = "sha256-luJ7AgrSZRA4jgb18H8/cKTtiRbumV8bcregJObZ2H4=";
     };
 
-    buildDeps =
-      [
-        gnumake
-        pkg-config
-      ]
-      ++ (
-        if stdenv.isCross && stdenv.hostPlatform.isDarwin
-        then [buildPackages.libgpg-error]
-        else []
-      );
+    extraBuildDeps =
+      [pkg-config]
+      ++ lib.optional isDarwinCross buildPackages.libgpg-error;
     # The GnuPG crypto stack plus compression (zlib/bzip2), readline for the
     # interactive prompts, sqlite for the keyboxd key database, and libusb1 so
     # scdaemon's built-in CCID driver can drive USB smartcard readers without a
@@ -149,11 +143,7 @@ in
         gnutls
         openldap
       ]
-      ++ (
-        if stdenv.hostPlatform.isDarwin
-        then [bash]
-        else []
-      );
+      ++ lib.optional stdenv.hostPlatform.isDarwin bash;
     propagatedDeps = [];
 
     # GnuPG's secure-memory pool and several internal structures use trailing
@@ -167,141 +157,88 @@ in
     hardeningDisable = ["strictflexarrays3"];
     hardeningEnable = ["strictflexarrays1"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd gnupg-${version}
-        '';
-      }
-      {
-        # scdaemon's internal CCID driver does `#include <libusb.h>`, but libusb1
-        # installs that header under .../include/libusb-1.0/. Adding the subdir to
-        # CPPFLAGS lets both configure's libusb probe and the build itself find
-        # it, so the CCID driver (smartcard support) is compiled in. This is the
-        # robust, version-independent equivalent of nixpkgs'
-        # fix-libusb-include-path.patch.
-        #
-        # The crypto libraries are located via their *-config scripts
-        # (--with-*-prefix); sqlite and GnuTLS are found through pkg-config,
-        # while LDAP is rooted explicitly. Keep dirmngr's TLS and LDAP
-        # keyserver transports enabled on every supported platform.
-        #
-        # The 2.5 development series does not ship pre-built man pages, so the
-        # install phase needs the yat2m generator. It lives in libgpg-error's bin
-        # (which isn't on PATH here), so point configure's AC_PATH_PROG at it
-        # explicitly — same approach as GPGRT_CONFIG.
-        name = "configure";
-        script =
-          if stdenv.isCross && stdenv.hostPlatform.isDarwin
-          then ''
-            # The documentation build compiles and executes mkdefsinc on the
-            # Linux builder. Keep native hardening except for Darwin arm's PAC
-            # token, and prevent target SDK/compiler flags reaching it.
-            native_cc="$BUILD_CC"
-            mkdir -p .aos-build-tools
-            cat > .aos-build-tools/cc-for-build <<EOF
-            #!$CONFIG_SHELL
-            native_hardening=
-            for token in \$AOS_HARDENING_ENABLE; do
-              case "\$token" in
-                pacret) ;;
-                *) native_hardening="\$native_hardening \$token" ;;
-              esac
-            done
-            export AOS_HARDENING_ENABLE="\$native_hardening"
-            unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-            unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
-            unset MACOSX_DEPLOYMENT_TARGET NIX_CFLAGS_COMPILE NIX_LDFLAGS SDKROOT
-            exec "$native_cc" "\$@"
-            EOF
-            chmod +x .aos-build-tools/cc-for-build
-            export CC_FOR_BUILD="$PWD/.aos-build-tools/cc-for-build"
+    dontDisableStatic = true;
 
-            # The installed config helpers are target shell scripts. Run the
-            # common gpgrt-config entry point with the native configure shell
-            # and resolve every target library through its .pc metadata.
-            cat > .aos-build-tools/gpgrt-config <<EOF
-            #!$CONFIG_SHELL
-            exec "$CONFIG_SHELL" ${libgpg-error}/bin/gpgrt-config "\$@"
-            EOF
-            chmod +x .aos-build-tools/gpgrt-config
-            export GPGRT_CONFIG="$PWD/.aos-build-tools/gpgrt-config"
-            export PKG_CONFIG_LIBDIR=
-            export PKG_CONFIG_PATH="${libgpg-error}/lib/pkgconfig:${libgcrypt}/lib/pkgconfig:${libassuan}/lib/pkgconfig:${libksba}/lib/pkgconfig:${npth}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    # scdaemon's internal CCID driver does `#include <libusb.h>`, but libusb1
+    # installs that header under .../include/libusb-1.0/. Adding the subdir to
+    # CPPFLAGS lets both configure's libusb probe and the build itself find
+    # it, so the CCID driver (smartcard support) is compiled in. This is the
+    # robust, version-independent equivalent of nixpkgs'
+    # fix-libusb-include-path.patch.
+    #
+    # The crypto libraries are located via their *-config scripts
+    # (--with-*-prefix); sqlite and GnuTLS are found through pkg-config,
+    # while LDAP is rooted explicitly. Keep dirmngr's TLS and LDAP
+    # keyserver transports enabled on every supported platform.
+    #
+    # The 2.5 development series does not ship pre-built man pages, so the
+    # install phase needs the yat2m generator. It lives in libgpg-error's bin
+    # (which isn't on PATH here), so point configure's AC_PATH_PROG at it
+    # explicitly — same approach as GPGRT_CONFIG.
+    preConfigure =
+      lib.optionalString isDarwinCross (''
+          # The documentation build compiles and executes mkdefsinc on the
+          # Linux builder. Keep native hardening except for Darwin arm's PAC
+          # token, and prevent target SDK/compiler flags reaching it.
+        ''
+        + mkCcForBuild {}
+        + ''
 
-            export CPPFLAGS="-I${libusb1}/include/libusb-1.0 $CPPFLAGS"
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --sysconfdir=$out/etc \
-              --enable-large-secmem \
-              --disable-nls \
-              --enable-gnutls \
-              --enable-ldap \
-              --with-ldap=${openldap} \
-              --with-libgpg-error-prefix=${libgpg-error} \
-              --with-libgcrypt-prefix=${libgcrypt} \
-              --with-libassuan-prefix=${libassuan} \
-              --with-ksba-prefix=${libksba} \
-              --with-npth-prefix=${npth} \
-              YAT2M=${buildPackages.libgpg-error}/bin/yat2m
-          ''
-          else ''
-            export CPPFLAGS="-I${libusb1}/include/libusb-1.0 $CPPFLAGS"
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --sysconfdir=$out/etc \
-              --enable-large-secmem \
-              --disable-nls \
-              --enable-gnutls \
-              --enable-ldap \
-              --with-ldap=${openldap} \
-              --with-libgpg-error-prefix=${libgpg-error} \
-              --with-libgcrypt-prefix=${libgcrypt} \
-              --with-libassuan-prefix=${libassuan} \
-              --with-ksba-prefix=${libksba} \
-              --with-npth-prefix=${npth} \
-              GPGRT_CONFIG=${libgpg-error}/bin/gpgrt-config \
-              YAT2M=${libgpg-error}/bin/yat2m
-          '';
-      }
-      {
-        name = "verify-network-features";
-        script = ''
-          grep '^#define HTTP_USE_GNUTLS 1$' config.h
-          grep '^#define USE_LDAP 1$' config.h
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            for script in \
-              "$out/bin/gpg-authcode-sign.sh" \
-              "$out/libexec/gpg-wks-client" \
-              "$out/sbin/addgnupghome" \
-              "$out/sbin/applygnupgdefaults"
-            do
-              [ -f "$script" ] || continue
-              sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$script"
-            done
-          ''
-          else ''
-            make install
-          '';
-      }
-    ];
+          # The installed config helpers are target shell scripts. Run the
+          # common gpgrt-config entry point with the native configure shell
+          # and resolve every target library through its .pc metadata.
+          cat > .aos-build-tools/gpgrt-config <<EOF
+          #!$CONFIG_SHELL
+          exec "$CONFIG_SHELL" ${libgpg-error}/bin/gpgrt-config "\$@"
+          EOF
+          chmod +x .aos-build-tools/gpgrt-config
+          export GPGRT_CONFIG="$PWD/.aos-build-tools/gpgrt-config"
+          export PKG_CONFIG_LIBDIR=
+          export PKG_CONFIG_PATH="${libgpg-error}/lib/pkgconfig:${libgcrypt}/lib/pkgconfig:${libassuan}/lib/pkgconfig:${libksba}/lib/pkgconfig:${npth}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        '')
+      + ''
+        export CPPFLAGS="-I${libusb1}/include/libusb-1.0 ''${CPPFLAGS:-}"
+      '';
+
+    configureFlags =
+      [
+        ''--sysconfdir="$out/etc"''
+        "--enable-large-secmem"
+        "--disable-nls"
+        "--enable-gnutls"
+        "--enable-ldap"
+        "--with-ldap=${openldap}"
+        "--with-libgpg-error-prefix=${libgpg-error}"
+        "--with-libgcrypt-prefix=${libgcrypt}"
+        "--with-libassuan-prefix=${libassuan}"
+        "--with-ksba-prefix=${libksba}"
+        "--with-npth-prefix=${npth}"
+      ]
+      ++ (
+        if isDarwinCross
+        then ["YAT2M=${buildPackages.libgpg-error}/bin/yat2m"]
+        else [
+          "GPGRT_CONFIG=${libgpg-error}/bin/gpgrt-config"
+          "YAT2M=${libgpg-error}/bin/yat2m"
+        ]
+      );
+
+    postConfigure = ''
+      grep '^#define HTTP_USE_GNUTLS 1$' config.h
+      grep '^#define USE_LDAP 1$' config.h
+    '';
+
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      for script in \
+        "$out/bin/gpg-authcode-sign.sh" \
+        "$out/libexec/gpg-wks-client" \
+        "$out/sbin/addgnupghome" \
+        "$out/sbin/applygnupgdefaults"
+      do
+        [ -f "$script" ] || continue
+        sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$script"
+      done
+    '';
 
     checks = {
       testing,

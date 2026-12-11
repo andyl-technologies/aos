@@ -52,15 +52,6 @@
     systemName = "server-vm";
   };
 
-  # APM/APR VM tests (headless Firecracker, registry + tracking + packages).
-  apmTests = import ./vm/apm {inherit testing pkgs;};
-  hubNativeOperationsTest = import ./vm/hub-native-operations.nix {
-    inherit testing pkgs;
-  };
-  hubSettingsTest = import ./vm/hub-settings.nix {
-    inherit testing pkgs;
-  };
-
   # Package integration checks (Firecracker-based, defined on packages).
   packageChecks = builtins.foldl' (
     acc: name: let
@@ -79,78 +70,13 @@
       else acc
   ) {} (builtins.attrNames pkgs);
 
-  apmInstallAtBootCheck = import ../lib/testing/apm-install-at-boot.nix {
-    inherit pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  selinuxBaseCheck = import ../lib/testing/selinux-base.nix {
-    inherit pkgs lib testing;
-    mkSystem = mkFixtureSystem;
-  };
-  homesEnabledCheck = import ../lib/testing/homes.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  sandboxLifecycleTest = import ./vm/sandbox-lifecycle.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  sandboxNetworkTest = import ./vm/sandbox-network.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  sandboxStoreTest = import ./vm/sandbox-store.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  sandboxFeaturesTest = import ./vm/sandbox-features.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  terraneSystemdStackCheck = import ./vm/terrane-systemd-stack.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-  sandboxTerraneTest = import ./vm/sandbox-terrane.nix {
-    inherit lib pkgs testing;
-    mkSystem = mkFixtureSystem;
-  };
-
-  # Stdenv cross-cutting integration check.
-  stdenvChecks = {
-    cross-cutting-c-pipeline = testing.mkVMTest {
-      name = "cross-cutting-c-pipeline";
-      rootfsDeps = [pkgs.binutils];
-      testScript = ''
-        cat > /tmp/pipeline.c << 'EOF'
-        #include <stdio.h>
-        int add(int a, int b) { return a + b; }
-        int main(void) {
-            int result = add(3, 4);
-            printf("3 + 4 = %d\n", result);
-            if (result != 7) return 1;
-            return 0;
-        }
-        EOF
-
-        echo "==> Stage 1: Preprocessing (gcc -E)"
-        gcc -E /tmp/pipeline.c -o /tmp/pipeline.i
-
-        echo "==> Stage 2: Compile to assembly (gcc -S)"
-        gcc -S /tmp/pipeline.i -o /tmp/pipeline.s
-
-        echo "==> Stage 3: Assemble to object (gcc -c)"
-        gcc -c /tmp/pipeline.s -o /tmp/pipeline.o
-
-        echo "==> Stage 4: Link to binary"
-        gcc /tmp/pipeline.o -o /tmp/pipeline
-
-        echo "==> Stage 5: Run the binary"
-        /tmp/pipeline
-        echo "C compilation pipeline: PASS"
-      '';
+  mkFixtureVmCheck = path:
+    import path {
+      inherit lib pkgs testing;
+      mkSystem = mkFixtureSystem;
     };
-  };
+
+  stdenvChecks = import ./build/_stdenv-checks.nix {inherit pkgs testing;};
 
   # Fleet tests (multi-VM, inherently span multiple systems).
   fleetHarness = import ../lib/testing/fleet.nix {inherit pkgs lib;};
@@ -415,68 +341,8 @@ in rec {
   };
   config-source-gc = import ../lib/testing/config-source-gc.nix {inherit pkgs lib;};
 
-  container = rec {
-    phase0 = import ./containers/phase0.nix {
-      inherit pkgs lib;
-      bakedRoots = discoverSystems.server.config.aos.containers.definitions.aos.packageRoots;
-    };
-    eval = import ./containers/eval.nix {
-      inherit pkgs lib;
-      mkSystem = mkFixtureSystem;
-      serverModule = ../systems/server.nix;
-      experimentalModule = ../systems/aos-experimental.nix;
-      aosSystem = hostPlatform.system;
-    };
-    oci-builders = import ./containers/oci-builders.nix {inherit pkgs lib;};
-    evidence-platforms = import ./containers/evidence-platforms.nix {inherit pkgs;};
-    evidence = import ./containers/evidence.nix {
-      inherit pkgs lib;
-      inherit (containerImages.aos.checks) evidence evidenceRepeat;
-      image = containerImages.aos.ociIndex;
-    };
-    runtime = import ./containers/runtime.nix {
-      inherit pkgs lib;
-      containerImage = containerImages.aos;
-      aosSystem = hostPlatform.system;
-      bakedRoots = discoverSystems.server.config.aos.containers.definitions.aos.packageRoots;
-      # These are negative exact-path assertions, not test dependencies. Drop
-      # string context so proving their absence does not build or retain the
-      # bootable system artifacts the container deliberately excludes.
-      forbiddenRuntimeRoots =
-        map
-        (root: builtins.unsafeDiscardStringContext (builtins.toString root))
-        [
-          discoverSystems.server.config.system.build.kernel
-          discoverSystems.server.config.system.build.initrd
-          discoverSystems.server.config.system.build.toplevel
-        ];
-      systemIdentity = {
-        inherit
-          (discoverSystems.server.config.aos.system)
-          name
-          version
-          stateVersion
-          moduleAbi
-          ;
-      };
-    };
-    aos-runtime-closure = containerImages.aos.checks.runtimeAudit;
-    shell = import ./containers/shell.nix {inherit pkgs lib;};
-    production-reproducibility = containerImages.aos.checks.reproducibility;
-    all = import ./containers/default.nix {
-      inherit pkgs;
-      checks = [
-        phase0
-        eval
-        oci-builders
-        evidence-platforms
-        evidence
-        runtime
-        shell
-        aos-runtime-closure
-        production-reproducibility
-      ];
-    };
+  container = import ./containers {
+    inherit pkgs lib discoverSystems mkFixtureSystem hostPlatform containerImages;
   };
 
   config-materialize = import ../lib/testing/config-materialize.nix {
@@ -543,29 +409,31 @@ in rec {
 
   systemd-credentials = import ./abilities/systemd-credentials.nix {inherit pkgs lib;};
   systemd-verity = build.systemd-verity;
-  selinux-base = selinuxBaseCheck;
-  apm-install-at-boot = apmInstallAtBootCheck;
+  selinux-base = mkFixtureVmCheck ../lib/testing/selinux-base.nix;
+  apm-install-at-boot = import ../lib/testing/apm-install-at-boot.nix {
+    inherit pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
   lint = import ./packages/lint.nix {inherit pkgs lib;};
 
   # Module-level VM checks (from server system, for backwards compat).
   vm =
     serverVmSystem.config.system.build.checks
     // {
-      apm = apmTests;
-      hub-native-operations = hubNativeOperationsTest;
+      apm = import ./vm/apm {inherit testing pkgs;};
+      hub-native-operations = import ./vm/hub-native-operations.nix {inherit testing pkgs;};
       native-configuration-lower = import ./vm/configuration-lower.nix {inherit pkgs testing;};
-      hub-settings = hubSettingsTest;
-      apm-install-at-boot = apmInstallAtBootCheck;
-      homes-enabled = homesEnabledCheck;
-      sandbox-lifecycle = sandboxLifecycleTest;
-      sandbox-network = sandboxNetworkTest;
-      sandbox-store = sandboxStoreTest;
-      sandbox-features = sandboxFeaturesTest;
-      sandbox-terrane = sandboxTerraneTest;
+      hub-settings = import ./vm/hub-settings.nix {inherit testing pkgs;};
+      inherit apm-install-at-boot selinux-base;
+      homes-enabled = mkFixtureVmCheck ../lib/testing/homes.nix;
+      sandbox-lifecycle = mkFixtureVmCheck ./vm/sandbox-lifecycle.nix;
+      sandbox-network = mkFixtureVmCheck ./vm/sandbox-network.nix;
+      sandbox-store = mkFixtureVmCheck ./vm/sandbox-store.nix;
+      sandbox-features = mkFixtureVmCheck ./vm/sandbox-features.nix;
+      sandbox-terrane = mkFixtureVmCheck ./vm/sandbox-terrane.nix;
       terrane-kernel-primitives = import ./vm/terrane-kernel-primitives.nix {inherit pkgs testing;};
       terrane-end-to-end-services = import ./vm/terrane-end-to-end-services.nix {inherit pkgs testing;};
-      terrane-systemd-stack = terraneSystemdStackCheck;
-      selinux-base = selinuxBaseCheck;
+      terrane-systemd-stack = mkFixtureVmCheck ./vm/terrane-systemd-stack.nix;
     };
 
   integration = packageChecks // stdenvChecks;

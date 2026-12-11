@@ -9,6 +9,7 @@
   buildPackages,
 }: let
   version = "1.12.3";
+  mkCcForBuild = import ../build-support/_builders/_cc-for-build.nix;
 in
   mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
@@ -77,25 +78,9 @@ in
           # native compiler directly so this package's flexible-array
           # hardening policy reaches those helpers; the generic Linux
           # CC_FOR_BUILD wrapper intentionally discards target policy.
-          native_cc="${buildPackages.cc}/bin/cc"
-          mkdir -p .aos-build-tools
-          cat > .aos-build-tools/cc-for-build <<EOF
-          #!$CONFIG_SHELL
-          native_hardening=
-          for token in \$AOS_HARDENING_ENABLE; do
-            case "\$token" in
-              pacret) ;;
-              *) native_hardening="\$native_hardening \$token" ;;
-            esac
-          done
-          export AOS_HARDENING_ENABLE="\$native_hardening"
-          unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-          unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
-          unset MACOSX_DEPLOYMENT_TARGET NIX_CFLAGS_COMPILE NIX_LDFLAGS SDKROOT
-          exec "$native_cc" "\$@"
-          EOF
-          chmod +x .aos-build-tools/cc-for-build
-          export CC_FOR_BUILD="$PWD/.aos-build-tools/cc-for-build"
+        ''
+        + mkCcForBuild {nativeCc = "${buildPackages.cc}/bin/cc";}
+        + ''
 
           # gpgrt-config is a target shell script. Execute it with the native
           # configure shell while making it resolve the target .pc metadata.
