@@ -3040,3 +3040,168 @@ fn row_to_cache_location_quota_charge(row: &Row) -> Result<CacheLocationQuotaCha
         updated_at: row.get(5)?,
     })
 }
+
+/// Key prefix in `instance_config` storing observed per-object guard
+/// incarnations from `/head` or inventory scans (`EFF-6`).
+pub const OBSERVED_GUARD_INCARNATION_KEY_PREFIX: &str = "observed_guard_incarnation:";
+
+/// Key prefix in `instance_config` storing reviewed per-job/per-action guard
+/// incarnations bound to SQL deletion jobs (`EFF-6`).
+pub const DELETION_JOB_GUARD_INCARNATION_KEY_PREFIX: &str = "deletion_job_guard_incarnation:";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedGuardIncarnationEntry {
+    placement_id: i64,
+    object_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    guard_incarnation: u64,
+}
+
+fn observed_guard_incarnation_key(placement_id: i64, object_key: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos.gc.observed-guard-incarnation.v1\0");
+    hasher.update(placement_id.to_be_bytes());
+    hasher.update(b"\0");
+    hasher.update(object_key.as_bytes());
+    format!(
+        "{OBSERVED_GUARD_INCARNATION_KEY_PREFIX}{}",
+        hex::encode(hasher.finalize())
+    )
+}
+
+fn deletion_job_guard_incarnation_key(job_or_action_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos.gc.deletion-job-guard-incarnation.v1\0");
+    hasher.update(job_or_action_id.as_bytes());
+    format!(
+        "{DELETION_JOB_GUARD_INCARNATION_KEY_PREFIX}{}",
+        hex::encode(hasher.finalize())
+    )
+}
+
+impl Database {
+    /// Persists an observed physical guard incarnation for `(placement_id, object_key)`
+    /// alongside its observed `provider_version` and `etag` in `instance_config` (`EFF-6`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identity inputs or database failure.
+    pub async fn record_observed_guard_incarnation(
+        &self,
+        placement_id: i64,
+        object_key: &str,
+        provider_version: Option<&str>,
+        etag: Option<&str>,
+        guard_incarnation: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            placement_id > 0 && !object_key.is_empty() && guard_incarnation > 0,
+            "observed guard incarnation parameters are invalid"
+        );
+        let key = observed_guard_incarnation_key(placement_id, object_key);
+        let entry = ObservedGuardIncarnationEntry {
+            placement_id,
+            object_key: object_key.to_owned(),
+            provider_version: provider_version.map(str::to_owned),
+            etag: etag.map(str::to_owned),
+            guard_incarnation,
+        };
+        let encoded = serde_json::to_string(&entry)?;
+        self.instance_config_set(&key, &encoded).await
+    }
+
+    /// Looks up the observed guard incarnation for `(placement_id, object_key)`,
+    /// returning `Some(incarnation)` only when the recorded `provider_version`
+    /// and `etag` match the reviewed deletion job's expectations (`EFF-6`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted JSON.
+    pub async fn lookup_observed_guard_incarnation(
+        &self,
+        placement_id: i64,
+        object_key: &str,
+        expected_provider_version: Option<&str>,
+        expected_etag: Option<&str>,
+    ) -> Result<Option<u64>> {
+        if placement_id <= 0 || object_key.is_empty() {
+            return Ok(None);
+        }
+        let key = observed_guard_incarnation_key(placement_id, object_key);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(None);
+        };
+        let entry: ObservedGuardIncarnationEntry = serde_json::from_str(&raw)?;
+        if entry.placement_id != placement_id || entry.object_key != object_key {
+            return Ok(None);
+        }
+        let version_matches = match (expected_provider_version, entry.provider_version.as_deref()) {
+            (Some(expected), Some(observed)) => expected == observed,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        let etag_matches = match (expected_etag, entry.etag.as_deref()) {
+            (Some(expected), Some(observed)) => expected == observed,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if version_matches && etag_matches && entry.guard_incarnation > 0 {
+            Ok(Some(entry.guard_incarnation))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Binds a reviewed guard incarnation directly to a SQL deletion job or OCI
+    /// deletion action identifier in `instance_config` (`EFF-6`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid job/action identity or database failure.
+    pub async fn record_deletion_job_guard_incarnation(
+        &self,
+        job_or_action_id: &str,
+        guard_incarnation: u64,
+    ) -> Result<()> {
+        validate_stable_key(job_or_action_id, "deletion job guard incarnation id")?;
+        anyhow::ensure!(
+            guard_incarnation > 0,
+            "deletion job guard incarnation must be positive"
+        );
+        let key = deletion_job_guard_incarnation_key(job_or_action_id);
+        self.instance_config_set(&key, &guard_incarnation.to_string())
+            .await
+    }
+
+    /// Looks up the reviewed guard incarnation bound to a SQL deletion job or
+    /// OCI deletion action identifier (`EFF-6`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted integer.
+    pub async fn lookup_deletion_job_guard_incarnation(
+        &self,
+        job_or_action_id: &str,
+    ) -> Result<Option<u64>> {
+        if job_or_action_id.is_empty() {
+            return Ok(None);
+        }
+        let key = deletion_job_guard_incarnation_key(job_or_action_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(None);
+        };
+        let incarnation = raw
+            .trim()
+            .parse::<u64>()
+            .context("persisted deletion job guard incarnation is malformed")?;
+        Ok((incarnation > 0).then_some(incarnation))
+    }
+}

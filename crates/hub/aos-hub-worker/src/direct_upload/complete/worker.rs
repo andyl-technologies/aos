@@ -432,8 +432,35 @@ async fn cleanup_committed_stage(
                         return Ok(StagingDisposition::AlreadyAbsent { placement_id });
                     }
                     let guard_op = format!("direct-commit-cleanup:{operation_id}");
-                    crate::hybrid_object::delete_staging_with_operation(env, &key, &guard_op)
-                        .await?;
+                    if crate::hybrid_object::delete_staging_with_operation(env, &key, &guard_op)
+                        .await
+                        .is_err()
+                    {
+                        // UP-8 / UP-19: persistently record a sized staging leak
+                        // so MarkSettled accounts for the unremovable staging object
+                        // and background sweeping reclaims it after settlement.
+                        let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
+                        let safe_sweep_at = journal::staging_close_safe_at(Some(
+                            admission.expires_at.get().min(now),
+                        ));
+                        let leak = journal::StagingLeakRecord {
+                            placement_id,
+                            staging_key: key.clone(),
+                            upload_id: None,
+                            leaked_bytes: admission.intent.byte_size,
+                            recorded_at: WireInteger::new(now),
+                            safe_sweep_at: WireInteger::new(safe_sweep_at),
+                            reason: "committed_staging_delete_failed".into(),
+                            swept_at: None,
+                        };
+                        storage::call(env, admission, Operation::RecordStagingLeak { leak })
+                            .await?;
+                        return Ok(StagingDisposition::LeakRecorded {
+                            placement_id,
+                            leaked_bytes: admission.intent.byte_size,
+                            safe_sweep_at: WireInteger::new(safe_sweep_at),
+                        });
+                    }
                     Ok(StagingDisposition::Deleted { placement_id })
                 }
                 DirectPhysicalContext::External { .. } => {
