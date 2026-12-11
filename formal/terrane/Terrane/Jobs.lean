@@ -711,17 +711,22 @@ private theorem pickMaxCursor_ge {rs : List CursorRecord} {best r : CursorRecord
         · omega
         · exact ih hRest hInRest
 
-/-- Extracts admitted, non-recalled, live `CursorRecord`s matching
-`(job, shard, expectedBaseCommit, expectedTotalShards, cursor ≤ maxCursor)`
-inside one selector tier `tier`. -/
+/-- Extracts admitted, non-recalled, non-tombstone-superseded live `CursorRecord`s
+matching `(job, shard, expectedBaseCommit, expectedTotalShards, cursor ≤ maxCursor)`
+inside one selector tier `tier`. Any live variant beaten by a non-recalled
+`EntryKind.tombstone` in `tierAll` under `Provenance.variantBetter` is filtered
+out before `pickMaxCursor`. -/
 private def resolveShardCursorInTier (recalls : Provenance.RecallSet)
     (requiredLocal : List Provenance.ScopedLabel) (tier : Provenance.Tier)
     (keyVariants : List Provenance.Variant)
     (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
     (expectedTotalShards maxCursor : Nat) : List Provenance.Variant × List CursorRecord :=
   let tierAll := keyVariants.filter (Provenance.Variant.satisfiesTier requiredLocal tier)
+  let tierTombs := tierAll.filter fun v =>
+    !Provenance.isRecalled recalls v && v.kind == .tombstone
   let records := tierAll.filterMap fun v =>
-    if !Provenance.isRecalled recalls v && v.kind == .live then
+    if !Provenance.isRecalled recalls v && v.kind == .live &&
+        !(tierTombs.any fun tomb => Provenance.variantBetter tomb v) then
       match decodeCursor v.metadata with
       | some r =>
         if r.job == job && r.shard == shard &&
@@ -781,13 +786,14 @@ def resolveShardCursor (env : Provenance.RouterEnv) (snap : Provenance.Snapshot)
       job shard expectedBaseCommit expectedTotalShards maxCursor (Provenance.sortTiersDesc sel.tiers)
 
 /-- **Shard Cursor Monotonicity within a Single Tier (`resolveShardCursor_monotone`):**
-When `sel.tiers = [tier]` (or within the active winning tier), appending new
-live variants (`vs₁ ⊆ vs₂`) can ONLY keep or advance the resolved shard cursor
-(always bounded by `maxCursor`). -/
+When `sel.tiers = [tier]` (or within the active winning tier) and no tombstone
+was added (`∀ v ∈ vs₂, v.kind = .live`), appending new live variants (`vs₁ ⊆ vs₂`)
+can ONLY keep or advance the resolved shard cursor (always bounded by `maxCursor`). -/
 theorem resolveShardCursor_monotone (env : Provenance.RouterEnv) (snap : Provenance.Snapshot)
     (ts : Option Provenance.Timestamp) (sel : Provenance.Selector) (tier : Provenance.Tier)
     (hSingle : Provenance.sortTiersDesc sel.tiers = [tier])
     {vs₁ vs₂ : List Provenance.Variant} (hSub : ∀ v ∈ vs₁, v ∈ vs₂)
+    (hNoTomb : ∀ v ∈ vs₂, v.kind = .live)
     (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
     (expectedTotalShards maxCursor : Nat) {r₁ : CursorRecord}
     (h₁ : resolveShardCursor env snap ts sel vs₁ job shard expectedBaseCommit
@@ -806,6 +812,23 @@ theorem resolveShardCursor_monotone (env : Provenance.RouterEnv) (snap : Provena
       simp only [hFresh, hSingle] at h₁ ⊢
       unfold resolveShardCursorFromTiers resolveShardCursorInTier at h₁ ⊢
       dsimp only at h₁ ⊢
+      have hTombs1Nil : (((vs₁.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard).filter
+          (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filter
+          fun v => !Provenance.isRecalled snap.recalls v && v.kind == .tombstone) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro v hv
+        have hLive := hNoTomb v (hSub v (List.mem_filter.mp (List.mem_filter.mp hv).1).1)
+        simp [hLive]
+      have hTombs2Nil : (((vs₂.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard).filter
+          (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filter
+          fun v => !Provenance.isRecalled snap.recalls v && v.kind == .tombstone) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro v hv
+        have hLive := hNoTomb v (List.mem_filter.mp (List.mem_filter.mp hv).1).1
+        simp [hLive]
+      rw [hTombs1Nil] at h₁
+      rw [hTombs2Nil]
+      simp only [List.any_nil, Bool.not_false, Bool.and_true] at h₁ ⊢
       let f : Provenance.Variant → Option CursorRecord := fun v =>
         if !Provenance.isRecalled snap.recalls v && v.kind == .live then
           match decodeCursor v.metadata with
@@ -935,18 +958,6 @@ theorem stale_run_cannot_hijack_job_cursor (env : Provenance.RouterEnv)
   · split
     · rfl
     · let keyPred : Provenance.Variant → Bool := fun v => v.ns == jobsNamespace && v.key == jobKey job shard
-      let recFn : Provenance.Variant → Option CursorRecord := fun v =>
-        if !Provenance.isRecalled snap.recalls v && v.kind == .live then
-          match decodeCursor v.metadata with
-          | some r =>
-            if r.job == job && r.shard == shard &&
-               r.baseCommit == expectedBaseCommit &&
-               r.totalShards == expectedTotalShards &&
-               decide (r.cursor ≤ maxCursor) then
-              some r
-            else none
-          | none => none
-        else none
       suffices ∀ tiers,
           resolveShardCursorFromTiers snap.recalls sel.requiredLocal
             ((current ++ stale).filter keyPred)
@@ -961,6 +972,33 @@ theorem stale_run_cannot_hijack_job_cursor (env : Provenance.RouterEnv)
       | cons tier rest ih =>
         unfold resolveShardCursorFromTiers resolveShardCursorInTier
         dsimp only
+        let tierTombs := ((current.filter keyPred).filter
+          (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filter fun v =>
+          !Provenance.isRecalled snap.recalls v && v.kind == .tombstone
+        let recFn : Provenance.Variant → Option CursorRecord := fun v =>
+          if !Provenance.isRecalled snap.recalls v && v.kind == .live &&
+              !(tierTombs.any fun tomb => Provenance.variantBetter tomb v) then
+            match decodeCursor v.metadata with
+            | some r =>
+              if r.job == job && r.shard == shard &&
+                 r.baseCommit == expectedBaseCommit &&
+                 r.totalShards == expectedTotalShards &&
+                 decide (r.cursor ≤ maxCursor) then
+                some r
+              else none
+            | none => none
+          else none
+        have hStaleTombsNil :
+            (((stale.filter keyPred).filter (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filter
+              fun v => !Provenance.isRecalled snap.recalls v && v.kind == .tombstone) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro v hv
+          have hL := (hStaleLive v (List.mem_filter.mp (List.mem_filter.mp hv).1).1).1
+          simp [hL]
+        have hTombsEq :
+            ((((current ++ stale).filter keyPred).filter (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filter
+              fun v => !Provenance.isRecalled snap.recalls v && v.kind == .tombstone) = tierTombs := by
+          rw [List.filter_append, List.filter_append, List.filter_append, hStaleTombsNil, List.append_nil]
         have hStaleRecs :
             ((stale.filter keyPred).filter (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filterMap
               recFn = [] := by
@@ -1025,6 +1063,7 @@ theorem stale_run_cannot_hijack_job_cursor (env : Provenance.RouterEnv)
             ((current.filter keyPred).filter (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).any
               (fun v => Provenance.isRecalled snap.recalls v) := by
           rw [List.filter_append, List.filter_append, List.any_append, hStaleNoRec, Bool.or_false]
+        rw [hTombsEq]
         change
           (match pickMaxCursor
               ((((current ++ stale).filter keyPred).filter (Provenance.Variant.satisfiesTier sel.requiredLocal tier)).filterMap recFn) with
@@ -1038,6 +1077,119 @@ theorem stale_run_cannot_hijack_job_cursor (env : Provenance.RouterEnv)
                  job shard expectedBaseCommit expectedTotalShards maxCursor rest
              else none) = _
         rw [hRecsEq, hTombEq, hRecAnyEq, ih]
+
+/-- **First-Class `EntryKind.tombstone` Suppresses Older Job Cursors & Blocks
+Lower-Tier Fallback (`jobs_tombstone_suppresses_older_cursor`):**
+When the highest-priority tier `tier` contains a non-recalled `.tombstone`
+variant `tomb` for `(job, shard)` that beats every non-recalled live variant
+for `(job, shard)` in `tier` under `Provenance.variantBetter`,
+`resolveShardCursor` returns `none` fail-closed — suppressing older live cursors
+even with higher cursor numbers AND blocking fallback to any lower tier in `rest`! -/
+theorem jobs_tombstone_suppresses_older_cursor (env : Provenance.RouterEnv)
+    (snap : Provenance.Snapshot) (ts : Option Provenance.Timestamp)
+    (sel : Provenance.Selector) (variants : List Provenance.Variant)
+    (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
+    (expectedTotalShards maxCursor : Nat) (tier : Provenance.Tier) (rest : List Provenance.Tier)
+    {tomb : Provenance.Variant}
+    (hSort : Provenance.sortTiersDesc sel.tiers = tier :: rest)
+    (hTombMem : tomb ∈ variants)
+    (hTombNs : tomb.ns = jobsNamespace)
+    (hTombKey : tomb.key = jobKey job shard)
+    (hTombTier : Provenance.Variant.satisfiesTier sel.requiredLocal tier tomb = true)
+    (hTombKind : tomb.kind = .tombstone)
+    (hTombNotRec : Provenance.isRecalled snap.recalls tomb = false)
+    (hBeatsAll : ∀ v ∈ variants, v.ns = jobsNamespace → v.key = jobKey job shard →
+      Provenance.Variant.satisfiesTier sel.requiredLocal tier v = true →
+      Provenance.isRecalled snap.recalls v = false → v.kind = .live →
+      Provenance.variantBetter tomb v = true) :
+    resolveShardCursor env snap ts sel variants job shard expectedBaseCommit
+      expectedTotalShards maxCursor = none := by
+  unfold resolveShardCursor
+  split
+  · rfl
+  · split
+    · rfl
+    · rw [hSort]
+      unfold resolveShardCursorFromTiers resolveShardCursorInTier
+      dsimp only
+      let tierAll := (variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard).filter
+        (Provenance.Variant.satisfiesTier sel.requiredLocal tier)
+      let tierTombs := tierAll.filter fun v =>
+        !Provenance.isRecalled snap.recalls v && v.kind == .tombstone
+      have hTombInAll : tomb ∈ tierAll :=
+        List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hTombMem, by simp [hTombNs, hTombKey]⟩, hTombTier⟩
+      have hTombInTombs : tomb ∈ tierTombs :=
+        List.mem_filter.mpr ⟨hTombInAll, by simp [hTombNotRec, hTombKind]⟩
+      have hHadTomb : tierAll.any (fun v => !Provenance.isRecalled snap.recalls v && v.kind == .tombstone) = true :=
+        List.any_eq_true.mpr ⟨tomb, hTombInAll, by simp [hTombNotRec, hTombKind]⟩
+      have hRecsNil : tierAll.filterMap (fun v =>
+          if !Provenance.isRecalled snap.recalls v && v.kind == .live &&
+              !(tierTombs.any fun t => Provenance.variantBetter t v) then
+            match decodeCursor v.metadata with
+            | some r =>
+              if r.job == job && r.shard == shard &&
+                 r.baseCommit == expectedBaseCommit &&
+                 r.totalShards == expectedTotalShards &&
+                 decide (r.cursor ≤ maxCursor) then
+                some r
+              else none
+            | none => none
+          else none) = [] := by
+        have aux : ∀ xs : List Provenance.Variant, (∀ v ∈ xs, v ∈ tierAll) →
+            xs.filterMap (fun v =>
+              if !Provenance.isRecalled snap.recalls v && v.kind == .live &&
+                  !(tierTombs.any fun t => Provenance.variantBetter t v) then
+                match decodeCursor v.metadata with
+                | some r =>
+                  if r.job == job && r.shard == shard &&
+                     r.baseCommit == expectedBaseCommit &&
+                     r.totalShards == expectedTotalShards &&
+                     decide (r.cursor ≤ maxCursor) then
+                    some r
+                  else none
+                | none => none
+              else none) = [] := by
+          intro xs hXs
+          induction xs with
+          | nil => rfl
+          | cons v tl ih =>
+            have hvAll := hXs v List.mem_cons_self
+            obtain ⟨hvKey, hvTier⟩ := List.mem_filter.mp hvAll
+            obtain ⟨hvMem, hvNK⟩ := List.mem_filter.mp hvKey
+            simp only [Bool.and_eq_true, beq_iff_eq] at hvNK
+            have hNone :
+                (if !Provenance.isRecalled snap.recalls v && v.kind == .live &&
+                    !(tierTombs.any fun t => Provenance.variantBetter t v) then
+                  match decodeCursor v.metadata with
+                  | some r =>
+                    if r.job == job && r.shard == shard &&
+                       r.baseCommit == expectedBaseCommit &&
+                       r.totalShards == expectedTotalShards &&
+                       decide (r.cursor ≤ maxCursor) then
+                      some r
+                    else none
+                  | none => none
+                else none) = none := by
+              cases hR : Provenance.isRecalled snap.recalls v with
+              | true => simp
+              | false =>
+                cases hK : v.kind with
+                | tombstone => simp
+                | live =>
+                  have hAny : tierTombs.any (fun t => Provenance.variantBetter t v) = true :=
+                    List.any_eq_true.mpr ⟨tomb, hTombInTombs,
+                      hBeatsAll v hvMem hvNK.1 hvNK.2 hvTier hR hK⟩
+                  simp [hAny]
+            simp only [List.filterMap_cons, hNone]
+            exact ih fun u hu => hXs u (List.mem_cons_of_mem _ hu)
+        exact aux tierAll fun _ h => h
+      change (match pickMaxCursor (tierAll.filterMap _) with
+        | some win => some win
+        | none =>
+          if tierAll.any (fun v => !Provenance.isRecalled snap.recalls v && v.kind == .tombstone) then none
+          else _) = none
+      rw [hRecsNil, hHadTomb]
+      rfl
 
 /-- **Job Cursor Recall Barrier (`resolveShardCursor_respects_recall_barrier`):**
 When the highest-priority tier `tier` has `allowFallbackOnRecall = false`, no

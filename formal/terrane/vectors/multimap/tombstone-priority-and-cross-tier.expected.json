@@ -1,0 +1,18 @@
+{
+  "evicted": [
+    "untrusted-expired-tomb-evicted",
+    "older-redundant-tomb-collapsed"
+  ],
+  "fixpointSurviving": [
+    "trusted-live-kept",
+    "trusted-expired-tomb-guards-newer-low-prio-live",
+    "low-prio-newer-live-kept",
+    "newer-subsuming-tomb-kept"
+  ],
+  "surviving": [
+    "trusted-live-kept",
+    "trusted-expired-tomb-guards-newer-low-prio-live",
+    "low-prio-newer-live-kept",
+    "newer-subsuming-tomb-kept"
+  ]
+}

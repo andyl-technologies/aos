@@ -21,12 +21,11 @@ key it has just written; `Terrane.Collect` carries the lag in its timing.
 **Key classes.** Every key belongs to one of three classes (`KeyClass`), and
 the class fixes which requests are ever sent to it (`KeyClass.permits`):
 
-* `immutable`: packs, pack indexes, ref log entries, and the store
-  descriptor. Written once with create-if-absent and never overwritten. Only
-  the collector deletes one.
-* `swap`: refs and the collector's lease. Created with create-if-absent,
-  changed only by compare-and-swap, never deleted. Deleting a branch swaps in
-  a record that says so.
+* `immutable`: packs, pack indexes, WAL segments, catalog/provenance objects,
+  and the store descriptor. Written once with create-if-absent and never
+  overwritten. Only the collector deletes one.
+* `swap`: the collector's lease and compaction lease. Created with
+  create-if-absent, changed only by compare-and-swap, never deleted.
 * `tombstone`: the collector's marks on packs. Its presence is its meaning;
   it is created with create-if-absent and removed with DELETE.
 
@@ -219,11 +218,11 @@ end Closure
 /-- What a key is used for. The class fixes the requests the key ever
 receives. -/
 inductive KeyClass where
-  /-- Written once, never overwritten: packs, indexes, log entries, the store
-  descriptor. -/
+  /-- Written once, never overwritten: packs, indexes, WAL segments,
+  catalog/provenance objects, and the store descriptor. -/
   | immutable
-  /-- Changed only by compare-and-swap and never deleted: refs and the
-  collector's lease. -/
+  /-- Changed only by compare-and-swap and never deleted: the collector's lease
+  and compaction lease. -/
   | swap
   /-- Present or absent, with no meaningful value: the collector's mark on a
   pack. -/

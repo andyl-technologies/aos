@@ -100,7 +100,8 @@ def promotedVariant (hash : Hash) (authScheme : Authz.Scheme)
     rawSignature := []
     labels := originLabs
     attestedAt := Wal.effectiveAttestedAt req.srcEntry serverNow
-    metadata := req.srcEntry.metadata }
+    metadata := req.srcEntry.metadata
+    kind := .live }
 
 /-- Predicate checking whether a cross-domain catalog promotion request `req` is
 permitted in unified catalog state `s`. `computeClosureDigest` deterministically
@@ -170,7 +171,16 @@ def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.S
     (∀ pn ∈ req.copiedDeltaPacks, pn.1.tombstone = none ∧ pn.1.born = s.storeNow ∧
       packDomain pn.1.id = req.dstDomain ∧
       pn.2.length = Format.Keys.nonceBytes ∧
-      ∀ old ∈ s.packs, old.id ≠ pn.1.id)
+      ∀ old ∈ s.packs, old.id ≠ pn.1.id) ∧
+  -- 7. Live-only promotion: never promote a `.tombstone` or a variant superseded by a live tombstone in `srcDomain`
+    (req.srcVariant.kind = .live ∧
+      req.srcEntry.kind = .live ∧
+      (∀ m ∈ acceptedManifestsIn s req.srcDomain, ManifestLive tm s m →
+        ∀ t ∈ m.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false →
+          Multimap.Retention.tombstoneSupersedes t req.srcVariant = false) ∧
+      (∀ w ∈ s.wals, w.domain = req.srcDomain →
+        ∀ t ∈ w.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false →
+          Multimap.Retention.tombstoneSupersedes t req.srcVariant = false))
 
 /-- Applies an approved cross-domain promotion by appending the promoter's
 `dstDomain` WAL segment and copied payload closure packs to `s`. -/
@@ -193,7 +203,7 @@ theorem promote_is_catalogStep [DecidableEq ι] {hash : Hash} {sigScheme : Forma
     CatalogStep hash authScheme tm packDomain g variantObjects s
       (promoteApply hash authScheme tm s req) := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hSegTok, hRootWf, hTokExp, _, _, _, _,
-    hWriter, hWalSeqFresh, hNodup, hPacks⟩ := hAllow
+    hWriter, hWalSeqFresh, hNodup, hPacks, _⟩ := hAllow
   refine ⟨.writerAppendWal req.dstDomain req.promoterWriterId req.dstSegment
       req.copiedDeltaPacks req.closureRoots [promotedVariant hash authScheme req s.storeNow],
     ⟨?_, hWalSeqFresh, ?_, hSegTok ▸ hRootWf, hSegTok ▸ hTokExp, ?_, hNodup, hPacks⟩, rfl⟩
@@ -257,7 +267,7 @@ theorem promote_preserves_public_closed [DecidableEq ι] {hash : Hash}
     intro o hRoot
     obtain ⟨p, hp, hMay, ho⟩ := inv'.rootedIn_readableIn valid hRoot
     exact ⟨p, hp, by simpa [Domains.mayReference] using hMay, ho⟩
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hWriter, _, _, _⟩ := hAllow
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hWriter, _, _, _, _⟩ := hAllow
   cases hFind : s.writers.find? fun w => w.domain == req.dstDomain && w.writerId == req.promoterWriterId with
   | none => rw [hFind] at hWriter; exact False.elim hWriter
   | some w =>
@@ -746,7 +756,7 @@ theorem promote_closure_digest_canonical [DecidableEq ι] {hash : Hash}
       dEnd = d ∧
       (∀ dSrc, computeClosureDigest (variantObjects req.srcVariant) = some dSrc → dEnd = dSrc) ∧
       (∀ dDst, computeClosureDigest (variantObjects dstVar) = some dDst → dEnd = dDst)) := by
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _⟩ := hAllow
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _, _⟩ := hAllow
   cases hFind : s.writers.find? fun w => w.domain == req.dstDomain && w.writerId == req.promoterWriterId with
   | none => rw [hFind] at hWriter; exact False.elim hWriter
   | some w =>
@@ -785,7 +795,7 @@ theorem promote_rejects_different_reachable_closure [DecidableEq ι] {hash : Has
     ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _⟩ := hAllow
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _, _⟩ := hAllow
   have hReqDig : computeClosureDigest req.closureRoots = some dOther :=
     (hEnds e he).2.2.2.2.2.2.2.1 dOther hDig
   cases hFind : s.writers.find? fun w => w.domain == req.dstDomain && w.writerId == req.promoterWriterId with
@@ -881,7 +891,8 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
     (req : PromotionRequest ι α) (serverNow : Nat)
     (hDom : req.dstSegment.header.domain = req.dstDomain)
     (hTok : req.dstSegment.header.token = req.promoterToken)
-    (hEntries : req.dstSegment.entries = [req.srcEntry]) :
+    (hEntries : req.dstSegment.entries = [req.srcEntry])
+    (hEntryLive : req.srcEntry.kind = .live) :
     let ps : Wal.PulledSegment :=
       { segment := req.dstSegment, keySeq := req.dstSegment.header.seq, serverCreatedAt := serverNow }
     let recs := (Wal.attributeSegment ps).map (Multimap.recordOfAttributed hash authScheme)
@@ -896,6 +907,7 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
       rec.val.metadata = dstVar.metadata ∧
       rec.val.attestedAt = dstVar.attestedAt ∧
       rec.val.attestedAt = Wal.effectiveAttestedAt req.srcEntry serverNow ∧
+      rec.val.kind = dstVar.kind ∧
       rec.val.originClaims.map (fun kv => ScopedLabel.mk .origin kv.1 kv.2) = dstVar.labels := by
   refine ⟨Multimap.recordOfAttributed hash authScheme
       { domain := req.dstDomain
@@ -907,7 +919,7 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
         signer := req.dstSegment.header.signer
         entry := req.srcEntry
         effectiveAttestedAt := Wal.effectiveAttestedAt req.srcEntry serverNow },
-    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp [Wal.attributeSegment, hEntries, hDom, hTok]
   · rfl
   · rfl
@@ -918,7 +930,39 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
   · rfl
   · rfl
   · rfl
+  · simp [Multimap.recordOfAttributed, Multimap.recordOfAttributedWith, promotedVariant, hEntryLive]
   · rfl
+
+/-- **Tombstone Promotion Blocked (`promote_blocks_tombstone`):**
+Promotion is unconditionally refused if `req.srcVariant` is a `.tombstone`, if
+`req.srcEntry` is a `.tombstone`, OR if ANY non-recalled superseding `.tombstone`
+exists for `req.srcVariant` in a live accepted manifest or stored WAL of
+`req.srcDomain`! -/
+theorem promote_blocks_tombstone [DecidableEq ι] {hash : Hash}
+    {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes} {tm : CatalogTiming}
+    {packDomain : ι → Domain} {packDigest : ι → Digest}
+    {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
+    {s : CatalogState ι α} {req : PromotionRequest ι α}
+    (hTomb :
+      req.srcVariant.kind = .tombstone ∨
+      req.srcEntry.kind = .tombstone ∨
+      (∃ m ∈ acceptedManifestsIn s req.srcDomain, ManifestLive tm s m ∧
+        ∃ t ∈ m.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false ∧
+          Multimap.Retention.tombstoneSupersedes t req.srcVariant = true) ∨
+      (∃ w ∈ s.wals, w.domain = req.srcDomain ∧
+        ∃ t ∈ w.variants, isRecalled (effectiveRecalls s req.srcDomain) t = false ∧
+          Multimap.Retention.tombstoneSupersedes t req.srcVariant = true)) :
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId tm
+      packDomain packDigest g variantObjects computeClosureDigest s req := by
+  intro hAllow
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+    hVarLive, hEntryLive, hNoManTomb, hNoWalTomb⟩ := hAllow
+  rcases hTomb with hV | hE | ⟨m, hm, hmLive, t, ht, hNotRec, hSup⟩ | ⟨w, hw, hDom, t, ht, hNotRec, hSup⟩
+  · rw [hVarLive] at hV; cases hV
+  · rw [hEntryLive] at hE; cases hE
+  · rw [hNoManTomb m hm hmLive t ht hNotRec] at hSup; cases hSup
+  · rw [hNoWalTomb w hw hDom t ht hNotRec] at hSup; cases hSup
 
 /-- **Content & Closure Equivalence Across Promotion:**
 Promoting `req` preserves the exact `(ns, key, contentId, metadata)` of
@@ -947,7 +991,7 @@ theorem promote_preserves_content_equivalence [DecidableEq ι] {hash : Hash}
       ReadableIn packDomain req.dstDomain (promoteApply hash authScheme tm s req).packs o) ∧
     (∀ o, Reachable g (variantObjects req.srcVariant) o →
       ReadableIn packDomain req.dstDomain (promoteApply hash authScheme tm s req).packs o) := by
-  obtain ⟨_, hNs, hKey, hCid, hMeta, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hWriter, _, _, _⟩ := hAllow
+  obtain ⟨_, hNs, hKey, hCid, hMeta, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hWriter, _, _, _, _⟩ := hAllow
   refine ⟨hNs.symm, hKey.symm, hCid.symm, hMeta.symm, rfl, rfl, rfl, ?_, ?_⟩
   · intro o hReach
     cases hFind : s.writers.find? fun w => w.domain == req.dstDomain && w.writerId == req.promoterWriterId with

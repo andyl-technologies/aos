@@ -589,35 +589,59 @@ theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
   | none =>
     change (match selectOnShelf reader shelf₁ now token proof request domain ns key false with | some v => _ | none => _) = _ at answered
     simp only [h1] at answered
-    cases hBack : backing with
-    | none => simp [hBack, absent] at answered
-    | some b =>
-      simp only [hBack] at answered
-      let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-      cases h2 : selectOnShelf reader ref now token proof request domain ns key true with
-      | none =>
-        change (match selectOnShelf reader ref now token proof request domain ns key true with | some v => _ | none => _) = _ at answered
-        simp [h2, absent] at answered
-      | some v =>
-        change (match selectOnShelf reader ref now token proof request domain ns key true with | some v => _ | none => _) = _ at answered
-        simp only [h2, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
-        obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h2
-        exact ⟨ref, true, m, s, v, hM, hS, hA, answered.symm, hRec⟩
+    split at answered
+    · cases hBack : backing with
+      | none => simp [hBack, absent] at answered
+      | some b =>
+        simp only [hBack] at answered
+        let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+        cases h2 : selectOnShelf reader ref now token proof request domain ns key true with
+        | none =>
+          change (match selectOnShelf reader ref now token proof request domain ns key true with | some v => _ | none => _) = _ at answered
+          simp [h2, absent] at answered
+        | some v =>
+          change (match selectOnShelf reader ref now token proof request domain ns key true with | some v => _ | none => _) = _ at answered
+          simp only [h2, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
+          obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h2
+          exact ⟨ref, true, m, s, v, hM, hS, hA, answered.symm, hRec⟩
+    · simp [absent] at answered
 
 /-- **Read-Through & Gap Retry (`catalogGet_readThrough_on_gap`):**
-When the first attempt misses (e.g., due to WAL `.gapDetected` on a stale L1
-manifest) and `backing = some b` serves the key with `reloadedAfterGap := true`,
-`serveCatalogGet` transparently returns `200 OK` instead of a false `404`! -/
+When the cached shelf (`cacheFresh = true`) misses due to a genuine WAL
+`.gapDetected` (`shelfHasWalGap = true`) and `backing = some b` serves the key
+with `reloadedAfterGap := true`, `serveCatalogGet` transparently returns
+`200 OK` instead of a false `404`! -/
 theorem catalogGet_readThrough_on_gap {b : Domain → Shelf} {domain : Domain}
     {ns key : Bytes} {v : Variant}
-    (hMiss₁ : selectOnShelf reader (readThroughOnMiss (shelves domain) (b domain)) now token proof
+    (hFresh : (shelves domain).catalog.cacheFresh = true)
+    (hGap : shelfHasWalGap reader (shelves domain) now proof request domain = true)
+    (hMiss₁ : selectOnShelf reader (shelves domain) now token proof
       request domain ns key false = none)
     (hHit₂ : selectOnShelf reader
       { b domain with catalog := { (b domain).catalog with cacheFresh := true } } now token proof
       request domain ns key true = some v) :
     serveCatalogGet reader shelves (some b) now token proof request domain ns key =
       ⟨.ok, .catalogRow (variantToRow key v)⟩ := by
-  simp [serveCatalogGet, hMiss₁, hHit₂]
+  simp [serveCatalogGet, readThroughOnMiss, hFresh, hGap, hMiss₁, hHit₂]
+
+/-- **No Premature WAL Quarantine on Backing (`catalogGet_no_premature_quarantine`):**
+If `shelf₁` already came from `backing` (`(shelves domain).catalog.cacheFresh = false`)
+OR no WAL gap occurred on the cached shelf (`shelfHasWalGap = false`), then a
+`none` from `selectOnShelf ... false` returns `absent` immediately without
+ever invoking `reloadedAfterGap := true` on `backing`! -/
+theorem catalogGet_no_premature_quarantine {b : Domain → Shelf} {domain : Domain}
+    {ns key : Bytes}
+    (hNoGapRetry : (shelves domain).catalog.cacheFresh = false ∨
+      shelfHasWalGap reader (shelves domain) now proof request domain = false)
+    (hMiss₁ : selectOnShelf reader (readThroughOnMiss (shelves domain) (b domain)) now token proof
+      request domain ns key false = none) :
+    serveCatalogGet reader shelves (some b) now token proof request domain ns key = absent := by
+  unfold serveCatalogGet
+  dsimp only
+  rw [hMiss₁]
+  rcases hNoGapRetry with hStale | hNoGap
+  · simp [hStale]
+  · simp [hNoGap]
 
 private theorem paginateScan_sound {pairs : List (Bytes × Variant)} {limit : Nat}
     {after : Option Bytes} {rows : List CatalogRow} {nextAfter : Option Bytes}
@@ -706,52 +730,88 @@ theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
   | none =>
     change (match scanOnShelf reader shelf₁ now token proof request domain ns pre false with | some pairs => _ | none => _) = _ at answered
     simp only [h1] at answered
-    cases hBack : backing with
-    | none => simp [hBack, absent] at answered
-    | some b =>
-      simp only [hBack] at answered
-      let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-      cases h2 : scanOnShelf reader ref now token proof request domain ns pre true with
-      | none =>
-        change (match scanOnShelf reader ref now token proof request domain ns pre true with | some pairs => _ | none => _) = _ at answered
-        simp [h2, absent] at answered
-      | some pairs =>
-        change (match scanOnShelf reader ref now token proof request domain ns pre true with | some pairs => _ | none => _) = _ at answered
-        simp only [h2] at answered
-        obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h2
-        obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
-        exact ⟨ref, true, m, s, pairs, hM, hS, hA, hLen, hAll⟩
+    split at answered
+    · cases hBack : backing with
+      | none => simp [hBack, absent] at answered
+      | some b =>
+        simp only [hBack] at answered
+        let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+        cases h2 : scanOnShelf reader ref now token proof request domain ns pre true with
+        | none =>
+          change (match scanOnShelf reader ref now token proof request domain ns pre true with | some pairs => _ | none => _) = _ at answered
+          simp [h2, absent] at answered
+        | some pairs =>
+          change (match scanOnShelf reader ref now token proof request domain ns pre true with | some pairs => _ | none => _) = _ at answered
+          simp only [h2] at answered
+          obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h2
+          obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
+          exact ⟨ref, true, m, s, pairs, hM, hS, hA, hLen, hAll⟩
+    · simp [absent] at answered
 
 /-- `catalogManifest` only answers `ok` when freshness policy, `checkFreshness`,
-and full manifest-snapshot binding hold, returning `m.hotcacheHash` and
+and full manifest-snapshot binding hold on the resolved shelf (`readThroughOnMiss`
+when `backing` is configured), returning `m.hotcacheHash` and
 `verifiedTimestampNow` (never echoing an unverified timestamp). -/
 theorem manifest_freshness_verified {domain : Domain} {summary : ManifestSummary}
     (answered : serveRead reader readable' shelves backing now token proof request
       (.catalogManifest domain) = ⟨.ok, .manifest summary⟩) :
+    let shelf := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
     ∃ m snap,
-      (shelves domain).catalog.manifest = some m ∧
-      (shelves domain).catalog.snapshot = some snap ∧
+      shelf.catalog.manifest = some m ∧
+      shelf.catalog.snapshot = some snap ∧
       freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness = true ∧
       checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
         reader.catalogId domain (request.effectiveSelector reader).freshness
         (request.effectiveSelector reader).localFloorSeq now snap
-        (shelves domain).catalog.timestamp = true ∧
+        shelf.catalog.timestamp = true ∧
       summary = ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
-        verifiedTimestampNow reader domain now snap (shelves domain).catalog.timestamp⟩ := by
+        verifiedTimestampNow reader domain now snap shelf.catalog.timestamp⟩ := by
   simp only [serveRead, serveCatalogManifest] at answered
-  cases hM : (shelves domain).catalog.manifest with
+  let shelf := match backing with | none => shelves domain | some b => readThroughOnMiss (shelves domain) (b domain)
+  change (match shelf.catalog.manifest, shelf.catalog.snapshot with
+    | some m, some snap =>
+      if freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness &&
+         checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+           reader.catalogId domain (request.effectiveSelector reader).freshness
+           (request.effectiveSelector reader).localFloorSeq now snap shelf.catalog.timestamp &&
+         m.wellFormed &&
+         m.catalogId == reader.catalogId &&
+         m.domain == domain &&
+         snap.catalogId == reader.catalogId &&
+         snap.domain == domain &&
+         snap.manifestSeq == m.seq &&
+         snap.catalogRoot == m.treeRoot &&
+         snap.recallRoot == m.recallRoot &&
+         snap.manifestHash == Multimap.manifestHash m then
+        Response.mk .ok (.manifest ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
+          verifiedTimestampNow reader domain now snap shelf.catalog.timestamp⟩)
+      else absent
+    | _, _ => absent) = ⟨.ok, .manifest summary⟩ at answered
+  cases hM : shelf.catalog.manifest with
   | none => simp [hM, absent] at answered
   | some m =>
-    cases hS : (shelves domain).catalog.snapshot with
+    cases hS : shelf.catalog.snapshot with
     | none => simp [hM, hS, absent] at answered
     | some snap =>
-      simp only [hM, hS] at answered
-      split at answered
-      · next hCond =>
-        simp only [Response.mk.injEq, Body.manifest.injEq, true_and] at answered
+      rw [hM, hS] at answered
+      dsimp only at answered
+      by_cases hCond : (freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness &&
+         checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+           reader.catalogId domain (request.effectiveSelector reader).freshness
+           (request.effectiveSelector reader).localFloorSeq now snap shelf.catalog.timestamp &&
+         m.wellFormed &&
+         m.catalogId == reader.catalogId &&
+         m.domain == domain &&
+         snap.catalogId == reader.catalogId &&
+         snap.domain == domain &&
+         snap.manifestSeq == m.seq &&
+         snap.catalogRoot == m.treeRoot &&
+         snap.recallRoot == m.recallRoot &&
+         snap.manifestHash == Multimap.manifestHash m) = true
+      · simp only [hCond, ↓reduceIte, Response.mk.injEq, Body.manifest.injEq, true_and] at answered
         simp only [Bool.and_eq_true] at hCond
-        exact ⟨m, snap, rfl, rfl, hCond.1.1.1.1.1.1.1.1.1.1, hCond.1.1.1.1.1.1.1.1.1.2, answered.symm⟩
-      · simp [absent] at answered
+        exact ⟨m, snap, hM, hS, hCond.1.1.1.1.1.1.1.1.1.1, hCond.1.1.1.1.1.1.1.1.1.2, answered.symm⟩
+      · simp [hCond, absent] at answered
 
 /-! ## Read-Through Monotonicity -/
 
@@ -1018,13 +1078,21 @@ theorem endorse_verified {config : Config} {domain : Domain} {effect : Effect}
             ⟨p, hpMem, hK, hV, hEnd⟩, hOk.2⟩
         · simp at mem
 
-/-- Every effect of `serveRecall` carries a well-formed `RecallEntry` bounded by
-`r.recalledAt ≤ now + Wal.maxAttestSkew`. -/
+/-- Every effect of `serveRecall` carries a well-formed `RecallEntry` bounded
+symmetrically by `Wal.maxAttestSkew` (`now ≤ r.recalledAt + Wal.maxAttestSkew`
+and `r.recalledAt ≤ now + Wal.maxAttestSkew`), and for any `.tokenId` recall
+verifies cryptographic root-block expiry coverage
+(`Provenance.tokenRecallCoversRoot`). -/
 theorem recall_wellFormed {config : Config} {domain : Domain} {effect : Effect}
-    (mem : effect ∈ (serveRecall config now request domain).2) :
+    (mem : effect ∈ (serveRecall config now proof request domain).2) :
     ∃ r, effect = .putRecall domain r ∧
       decodeRecallEntry request.body = some r ∧ r.wellFormed = true ∧
-      r.recalledAt ≤ now + Wal.maxAttestSkew := by
+      now ≤ r.recalledAt + Wal.maxAttestSkew ∧
+      r.recalledAt ≤ now + Wal.maxAttestSkew ∧
+      (∀ id exp, r.target = .tokenId id exp →
+        ∃ root, request.recallRoot? = some root ∧
+          tokenRecallCoversRoot config.hash
+            (Format.Token.scheme config.verify (request.envelope proof)) root r) := by
   unfold serveRecall at mem
   split at mem
   · simp at mem
@@ -1034,12 +1102,39 @@ theorem recall_wellFormed {config : Config} {domain : Domain} {effect : Effect}
       | none => simp [hDec] at mem
       | some r =>
         simp only [hDec] at mem
-        split at mem
-        · next hOk =>
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+        let rootOk : Bool := match r.target with
+          | .tokenId _ _ =>
+            match request.recallRoot? with
+            | none => false
+            | some root =>
+              tokenRecallCoversRootBool config.hash
+                (Format.Token.scheme config.verify (request.envelope proof)) root r
+          | _ => true
+        change effect ∈ (if (r.wellFormed &&
+            decide (now ≤ r.recalledAt + Wal.maxAttestSkew) &&
+            decide (r.recalledAt ≤ now + Wal.maxAttestSkew) &&
+            rootOk) = true then
+          (Response.mk .created .none, [Effect.putRecall domain r])
+          else (Response.mk .invalid .none, [])).2 at mem
+        by_cases hOk : (r.wellFormed &&
+            decide (now ≤ r.recalledAt + Wal.maxAttestSkew) &&
+            decide (r.recalledAt ≤ now + Wal.maxAttestSkew) &&
+            rootOk) = true
+        · simp only [hOk, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at mem
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
-          exact ⟨r, mem, rfl, hOk.1, hOk.2⟩
-        · simp at mem
+          refine ⟨r, mem, rfl, hOk.1.1.1, hOk.1.1.2, hOk.1.2, fun id exp hTgt => ?_⟩
+          have hRoot : rootOk = true := hOk.2
+          dsimp only [rootOk] at hRoot
+          rw [hTgt] at hRoot
+          cases hReq : request.recallRoot? with
+          | none => rw [hReq] at hRoot; cases hRoot
+          | some root =>
+            rw [hReq] at hRoot
+            refine ⟨root, rfl, ?_⟩
+            exact (tokenRecallCoversRootBool_iff config.hash
+              (Format.Token.scheme config.verify (request.envelope proof)) root r).mp
+              (by simpa [hTgt] using hRoot)
+        · simp [hOk] at mem
 
 /-! ## Operation Class & Domain Alignment -/
 
@@ -1126,10 +1221,10 @@ an immutable, valid `CatalogKey.recall` create-if-absent operation. -/
 theorem recall_operations_immutable {config : Config} {domain : Domain}
     (hDom : Keys.domainValid domain = true)
     {effect : Effect} {op : Operation}
-    (hEff : effect ∈ (serveRecall config now request domain).2)
+    (hEff : effect ∈ (serveRecall config now proof request domain).2)
     (hOp : op ∈ effect.operations) :
     op.allowed = true := by
-  obtain ⟨r, rfl, -, -, -⟩ := recall_wellFormed hEff
+  obtain ⟨r, rfl, -, -, -, -, -⟩ := recall_wellFormed hEff
   simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at hOp
   subst hOp
   simp [Operation.allowed, Keys.CatalogKey.keyClass, Keys.CatalogKey.valid, hDom,

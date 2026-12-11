@@ -353,6 +353,7 @@ def ActionBindingValid (action : BlobDigest) (b : ActionBinding) : Bool :=
     decide (action.size < Format.Keys.seqLimit) &&
     (b.action == action) &&
     (b.variant.ns == reapiAcNamespace) &&
+    (b.variant.kind == .live) &&
     (b.variant.key == actionKey action) &&
     (b.variant.contentId == actionResultContentId b.resultBytes)
 
@@ -641,19 +642,28 @@ def selectCompleteFromTiers (requiredLocal : List ScopedLabel) (recalls : Recall
   match orderedTiers with
   | [] => none
   | tier :: rest =>
+    let tierRaw := allKeyVariants.filter (Variant.satisfiesTier requiredLocal tier)
+    let tierTombs := tierRaw.filter fun v => v.kind == .tombstone && !isRecalled recalls v
     let tierAll := valid.filter fun b => Variant.satisfiesTier requiredLocal tier b.variant
     let tierNonRecalled := tierAll.filter fun b => !isRecalled recalls b.variant
     let tierComplete := tierNonRecalled.filter (bindingComplete outputs cas)
     match pickBestBinding tierComplete with
-    | some win => some win
+    | some win =>
+      if tierTombs.any fun t => Provenance.variantBetter t win.variant then
+        none
+      else
+        some win
     | none =>
-      let anyRecalled :=
-        (tierAll.any fun b => isRecalled recalls b.variant) ||
-        (allKeyVariants.any fun v => Variant.satisfiesTier requiredLocal tier v && isRecalled recalls v)
-      let allowFb := if anyRecalled then tier.allowFallbackOnRecall else tier.allowFallbackOnMiss
-      if allowFb then
-        selectCompleteFromTiers requiredLocal recalls outputs cas allKeyVariants valid rest
-      else none
+      if !tierTombs.isEmpty then
+        none
+      else
+        let anyRecalled :=
+          (tierAll.any fun b => isRecalled recalls b.variant) ||
+          (tierRaw.any (isRecalled recalls))
+        let allowFb := if anyRecalled then tier.allowFallbackOnRecall else tier.allowFallbackOnMiss
+        if allowFb then
+          selectCompleteFromTiers requiredLocal recalls outputs cas allKeyVariants valid rest
+        else none
 
 /-- Selects an `ActionResult` for `action` given BOTH the unfiltered overlaid
 variants (`allVariants`, used to enforce recall barriers even over scrubbed or
@@ -816,28 +826,76 @@ private theorem selectCompleteFromTiers_spec {requiredLocal : List ScopedLabel}
           fun b => !isRecalled recalls b.variant).filter (bindingComplete outputs cas)) with
     | some win =>
       rw [hPick] at h
-      cases h
-      have hMem := pickBestBinding_mem hPick
-      obtain ⟨hMemNR, hComp⟩ := List.mem_filter.mp hMem
-      obtain ⟨hMemAll, hNotRec⟩ := List.mem_filter.mp hMemNR
-      obtain ⟨hInValid, hSat⟩ := List.mem_filter.mp hMemAll
-      simp only [Bool.not_eq_true'] at hNotRec
-      exact ⟨hInValid, hNotRec, hComp, tier, List.mem_cons_self, hSat⟩
+      dsimp only at h
+      split at h
+      · cases h
+      · cases h
+        have hMem := pickBestBinding_mem hPick
+        obtain ⟨hMemNR, hComp⟩ := List.mem_filter.mp hMem
+        obtain ⟨hMemAll, hNotRec⟩ := List.mem_filter.mp hMemNR
+        obtain ⟨hInValid, hSat⟩ := List.mem_filter.mp hMemAll
+        simp only [Bool.not_eq_true'] at hNotRec
+        exact ⟨hInValid, hNotRec, hComp, tier, List.mem_cons_self, hSat⟩
     | none =>
       rw [hPick] at h
       dsimp only at h
-      cases hFb : (if ((valid.filter fun b => Variant.satisfiesTier requiredLocal tier b.variant).any
-              fun b => isRecalled recalls b.variant) ||
-            (allKeyVariants.any fun v => Variant.satisfiesTier requiredLocal tier v && isRecalled recalls v)
-          then tier.allowFallbackOnRecall else tier.allowFallbackOnMiss) with
-      | false =>
-        rw [hFb] at h
-        cases h
-      | true =>
-        rw [hFb] at h
-        simp only [↓reduceIte] at h
-        obtain ⟨hInValid, hNotRec, hComp, t, htMem, htSat⟩ := ih h
-        exact ⟨hInValid, hNotRec, hComp, t, List.mem_cons_of_mem _ htMem, htSat⟩
+      split at h
+      · cases h
+      · by_cases hAllow : (if ((valid.filter fun b => Variant.satisfiesTier requiredLocal tier b.variant).any
+              (fun b => isRecalled recalls b.variant) ||
+              (allKeyVariants.filter (Variant.satisfiesTier requiredLocal tier)).any (isRecalled recalls))
+            then tier.allowFallbackOnRecall else tier.allowFallbackOnMiss) = true
+        · simp only [hAllow, ↓reduceIte] at h
+          obtain ⟨hInValid, hNotRec, hComp, t, htMem, htSat⟩ := ih h
+          exact ⟨hInValid, hNotRec, hComp, t, List.mem_cons_of_mem _ htMem, htSat⟩
+        · simp only [hAllow] at h; cases h
+
+/-- **First-Class Tombstones Suppress Older REAPI ActionResults & Block Lower-Tier Fallback
+(`reapi_tombstone_suppresses_live_and_blocks_fallback`):**
+When the highest-priority tier `tier` contains a non-recalled `.tombstone`
+`t ∈ allKeyVariants` that beats every complete non-recalled live ActionResult in
+`tier` under `Provenance.variantBetter` (or when `tier` has no complete live
+ActionResult), `selectCompleteFromTiers` returns `none` fail-closed — suppressing
+older live ActionResults AND blocking fallback to every lower tier in `rest`! -/
+theorem reapi_tombstone_suppresses_live_and_blocks_fallback
+    (req : List ScopedLabel) (recalls : RecallSet)
+    (outputs : Bytes → Option (List BlobDigest)) (cas : Store)
+    (allKeyVariants : List Variant) (valid : List ActionBinding)
+    (tier : Tier) (rest : List Tier)
+    {t : Variant} (htIn : t ∈ allKeyVariants) (htKind : t.kind = .tombstone)
+    (htNotRec : isRecalled recalls t = false)
+    (htSat : Variant.satisfiesTier req tier t = true)
+    (htBeats : ∀ b ∈ valid, Variant.satisfiesTier req tier b.variant = true →
+      isRecalled recalls b.variant = false → bindingComplete outputs cas b = true →
+      Provenance.variantBetter t b.variant = true) :
+    selectCompleteFromTiers req recalls outputs cas allKeyVariants valid (tier :: rest) = none := by
+  unfold selectCompleteFromTiers
+  dsimp only
+  have htInTombs : t ∈ (allKeyVariants.filter (Variant.satisfiesTier req tier)).filter
+      (fun v => v.kind == .tombstone && !isRecalled recalls v) :=
+    List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨htIn, htSat⟩, by simp [htKind, htNotRec]⟩
+  cases hPick : pickBestBinding
+      (((valid.filter fun b => Variant.satisfiesTier req tier b.variant).filter
+          fun b => !isRecalled recalls b.variant).filter (bindingComplete outputs cas)) with
+  | some win =>
+    have hMem := pickBestBinding_mem hPick
+    obtain ⟨hInNR, hComp⟩ := List.mem_filter.mp hMem
+    obtain ⟨hInTier, hNotRec⟩ := List.mem_filter.mp hInNR
+    obtain ⟨hInValid, hSat⟩ := List.mem_filter.mp hInTier
+    simp only [Bool.not_eq_true'] at hNotRec
+    have hAny : ((allKeyVariants.filter (Variant.satisfiesTier req tier)).filter
+        (fun v => v.kind == .tombstone && !isRecalled recalls v)).any
+        (fun x => Provenance.variantBetter x win.variant) = true :=
+      List.any_eq_true.mpr ⟨t, htInTombs, htBeats win hInValid hSat hNotRec hComp⟩
+    simp only [hAny, ↓reduceIte]
+  | none =>
+    have hNonEmp : (!((allKeyVariants.filter (Variant.satisfiesTier req tier)).filter
+        (fun v => v.kind == .tombstone && !isRecalled recalls v)).isEmpty) = true := by
+      cases hL : ((allKeyVariants.filter (Variant.satisfiesTier req tier)).filter
+          (fun v => v.kind == .tombstone && !isRecalled recalls v)) with
+      | nil => rw [hL] at htInTombs; cases htInTombs
+      | cons _ _ => rfl
+    simp only [hNonEmp, ↓reduceIte]
 
 /-- **CAS Completeness + Provenance Admission (`getActionResultWithVariants_complete`):** -/
 theorem getActionResultWithVariants_complete {env : RouterEnv} {snap : Snapshot}
@@ -1099,7 +1157,7 @@ theorem getActionResult_recalled_excluded {env : RouterEnv} {snap : Snapshot}
       obtain ⟨hMem, hVal⟩ := List.mem_filter.mp hInValid
       unfold ActionBindingValid at hVal
       simp only [Bool.and_eq_true, beq_iff_eq] at hVal
-      have hRec := allRecalled b hMem hVal.1.1.1.2
+      have hRec := allRecalled b hMem hVal.1.1.1.1.2
       rw [hRec] at hNotRec
       cases hNotRec
 
@@ -1158,11 +1216,21 @@ theorem incomplete_variant_does_not_dos_complete_sibling {env : RouterEnv} {snap
     (hTier : tier ∈ sel.tiers)
     (hSat : Variant.satisfiesTier sel.requiredLocal tier bGood.variant = true)
     (hNoBarrierAbove : ∀ t ∈ sel.tiers, t ≠ tier →
-      t.allowFallbackOnMiss = true ∧ t.allowFallbackOnRecall = true) :
+      t.allowFallbackOnMiss = true ∧ t.allowFallbackOnRecall = true)
+    (hNoTombstone : ∀ b ∈ bindings, b.variant.kind = .live) :
     ∃ res, selectActionResult env snap ts bindings sel outputs cas action = some res := by
   let valid := bindings.filter (ActionBindingValid action)
   let keyVariants := (bindings.map ActionBinding.variant).filter fun v =>
     v.ns == reapiAcNamespace && v.key == actionKey action
+  have hNoTombs : ∀ tier', ((keyVariants.filter (Variant.satisfiesTier sel.requiredLocal tier')).filter
+      fun v => v.kind == .tombstone && !isRecalled snap.recalls v) = [] := by
+    intro tier'
+    apply List.filter_eq_nil_iff.mpr
+    intro v hv
+    have hvKey := (List.mem_filter.mp hv).1
+    have hvMap := (List.mem_filter.mp hvKey).1
+    obtain ⟨b, hbMem, rfl⟩ := List.mem_map.mp hvMap
+    simp [hNoTombstone b hbMem]
   have hGoodValid : bGood ∈ valid := List.mem_filter.mpr ⟨hMem, hVal⟩
   have hTierPick : pickBestBinding
       (((valid.filter fun b => Variant.satisfiesTier sel.requiredLocal tier b.variant).filter
@@ -1185,6 +1253,7 @@ theorem incomplete_variant_does_not_dos_complete_sibling {env : RouterEnv} {snap
       intro hSub hIn
       unfold selectCompleteFromTiers
       dsimp only
+      rw [hNoTombs t]
       cases hBest : pickBestBinding
           (((valid.filter fun b => Variant.satisfiesTier sel.requiredLocal t b.variant).filter
             fun b => !isRecalled snap.recalls b.variant).filter (bindingComplete outputs cas)) with
@@ -1197,10 +1266,11 @@ theorem incomplete_variant_does_not_dos_complete_sibling {env : RouterEnv} {snap
           · have ⟨hMiss, hRec⟩ := hNoBarrierAbove t (hSub t List.mem_cons_self) hEq
             have hFb : (if ((valid.filter fun b => Variant.satisfiesTier sel.requiredLocal t b.variant).any
                     fun b => isRecalled snap.recalls b.variant) ||
-                  (keyVariants.any fun v => Variant.satisfiesTier sel.requiredLocal t v && isRecalled snap.recalls v)
+                  ((keyVariants.filter (Variant.satisfiesTier sel.requiredLocal t)).any
+                    (isRecalled snap.recalls))
                 then t.allowFallbackOnRecall else t.allowFallbackOnMiss) = true := by
               split <;> simp [hMiss, hRec]
-            simp only [hFb, ↓reduceIte]
+            simp only [List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hFb]
             exact ih (fun x hx => hSub x (List.mem_cons_of_mem _ hx)) hInRest
   have hPickNe := hNotNone (sortTiersDesc sel.tiers) (fun t ht => mem_sortTiersDesc.mp ht)
     (mem_sortTiersDesc.mpr hTier)
@@ -1253,7 +1323,8 @@ theorem recall_barrier_preserved_over_incomplete {requiredLocal : List ScopedLab
       rw [hNoComplete hd hb hSat hNotRec'] at hComp
       cases hComp
   rw [hCompNil, hAnyRec, Bool.true_or, hNoFallback]
-  rfl
+  simp only [pickBestBinding, ↓reduceIte, Bool.false_eq_true]
+  split <;> rfl
 
 /-- **Scrubbed/Corrupted Recalled Tier-1 Record Blocks Tier-2 Fallback (REAPI ActionCache):**
 Even when a recalled higher-tier record's payload was scrubbed or corrupted so
@@ -1275,10 +1346,10 @@ theorem scrubbed_recalled_variant_blocks_fallback {requiredLocal : List ScopedLa
     selectCompleteFromTiers requiredLocal recalls outputs cas allKeyVariants valid (t :: rest) = none := by
   unfold selectCompleteFromTiers
   dsimp only
-  have hAnyVar : (allKeyVariants.any fun v =>
-      Variant.satisfiesTier requiredLocal t v && isRecalled recalls v) = true := by
+  have hAnyVar : ((allKeyVariants.filter (Variant.satisfiesTier requiredLocal t)).any
+      (isRecalled recalls)) = true := by
     obtain ⟨v, hv, hSat, hRec⟩ := hScrubbedRecalled
-    exact List.any_eq_true.mpr ⟨v, hv, by simp [hSat, hRec]⟩
+    exact List.any_eq_true.mpr ⟨v, List.mem_filter.mpr ⟨hv, hSat⟩, hRec⟩
   have hCompNil : (((valid.filter fun b => Variant.satisfiesTier requiredLocal t b.variant).filter
       fun b => !isRecalled recalls b.variant).filter (bindingComplete outputs cas)) = [] := by
     cases hC : (((valid.filter fun b => Variant.satisfiesTier requiredLocal t b.variant).filter
@@ -1298,7 +1369,8 @@ theorem scrubbed_recalled_variant_blocks_fallback {requiredLocal : List ScopedLa
       rw [hNoTierComplete hd hb hSat hNotRec'] at hComp
       cases hComp
   rw [hCompNil, hAnyVar, Bool.or_true, hNoFallback]
-  rfl
+  simp only [pickBestBinding, ↓reduceIte, Bool.false_eq_true]
+  split <;> rfl
 
 /-! ## Determinism of REAPI ActionCache Selection -/
 
@@ -1451,12 +1523,38 @@ private theorem selectCompleteFromTiers_order_independent {req : List ScopedLabe
       refine pickBestBinding_order_independent hSameComp fun a ha b hb hId => ?_
       exact uniqueIds a (List.mem_filter.mp (List.mem_filter.mp (List.mem_filter.mp ha).1).1).1
         b (List.mem_filter.mp (List.mem_filter.mp (List.mem_filter.mp hb).1).1).1 hId
+    have hSameRaw : ∀ v, v ∈ vs₁.filter (Variant.satisfiesTier req tier) ↔
+        v ∈ vs₂.filter (Variant.satisfiesTier req tier) := by
+      intro v; simp only [List.mem_filter, sameVars]
+    have hSameTombs : ∀ v,
+        v ∈ (vs₁.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v) ↔
+        v ∈ (vs₂.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v) := by
+      intro v; simp only [List.mem_filter, hSameRaw]
+    have hTombsEmptyEq :
+        ((vs₁.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v)).isEmpty =
+        ((vs₂.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v)).isEmpty := by
+      cases h1 : ((vs₁.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v)) with
+      | nil =>
+        cases h2 : ((vs₂.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v)) with
+        | nil => rfl
+        | cons x _ =>
+          have hx := (hSameTombs x).mpr (by rw [h2]; exact List.mem_cons_self)
+          rw [h1] at hx; cases hx
+      | cons x _ =>
+        cases h2 : ((vs₂.filter (Variant.satisfiesTier req tier)).filter (fun v => v.kind == .tombstone && !isRecalled recalls v)) with
+        | nil =>
+          have hx := (hSameTombs x).mp (by rw [h1]; exact List.mem_cons_self)
+          rw [h2] at hx; cases hx
+        | cons _ _ => rfl
     rw [hPick,
         any_eq_of_sameSet (p := fun b => isRecalled recalls b.variant) hSameTier,
-        any_eq_of_sameSet (p := fun v => Variant.satisfiesTier req tier v && isRecalled recalls v) sameVars]
-    cases pickBestBinding (((ys.filter fun b => Variant.satisfiesTier req tier b.variant).filter
+        any_eq_of_sameSet (p := isRecalled recalls) hSameRaw,
+        hTombsEmptyEq]
+    cases hW : pickBestBinding (((ys.filter fun b => Variant.satisfiesTier req tier b.variant).filter
         fun b => !isRecalled recalls b.variant).filter (bindingComplete outputs cas)) with
-    | some _ => rfl
+    | some win =>
+      dsimp only
+      rw [any_eq_of_sameSet (p := fun t => Provenance.variantBetter t win.variant) hSameTombs]
     | none => rw [ih]
 
 /-- **Deterministic REAPI ActionCache Selection:** Permuting or reordering
@@ -1736,7 +1834,7 @@ theorem hotcacheAuthorizedSelectActionResultTransitive_equiv
                         cases hDec
                         simp only [beq_iff_eq] at hVEq
                         simp only [ActionBindingValid, Bool.and_eq_true, beq_iff_eq] at hPred
-                        have hNs : b.variant.ns = reapiAcNamespace := hPred.1.1.2
+                        have hNs : b.variant.ns = reapiAcNamespace := hPred.1.1.1.2
                         have hKey : b.variant.key = actionKey action := hPred.1.2
                         rw [hVEq] at hNs hKey
                         simp only [variantOfRecord] at hNs hKey
@@ -2261,7 +2359,7 @@ def reapiRetentionPolicy (cas : Store) (direct : Bytes → Option ActionOutputs)
     if ns == reapiAcNamespace then acRetention
     else if ns == reapiCasNamespace then casRetention
     else {}
-  sizeOf := sizeOf
+  sizeOf := fun v => if v.kind == .tombstone then 0 else sizeOf v
   protectedByLive := reapiProtectedByLive cas direct parseDir depth resultBytesOf blobDigestOf
     isTrustedVariant
   nsRank := fun ns =>
@@ -2350,6 +2448,7 @@ theorem reapiRetention_preserves_action_completeness
   apply Multimap.Retention.retention_preserves_protected _ recalls touches now variants
     (reapiRetentionPolicy_monotone cas direct parseDir depth resultBytesOf blobDigestOf
       acRetention casRetention sizeOf isTrustedVariant) hvMem hvNotRec hvNotSup
+    (fun _ _ _ => by simp [Multimap.Retention.tombstoneSubsumesTombstone, hvLive])
   unfold reapiRetentionPolicy reapiProtectedByLive
   simp only [hvNs, hvLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hvDig]
   refine List.any_eq_true.mpr ⟨ac, hAcSurv, ?_⟩
@@ -2395,6 +2494,7 @@ theorem reapiRetention_corrupt_or_overflow_fail_closed
   apply Multimap.Retention.retention_preserves_protected _ recalls touches now variants
     (reapiRetentionPolicy_monotone cas direct parseDir depth resultBytesOf blobDigestOf
       acRetention casRetention sizeOf isTrustedVariant) hvMem hvNotRec hvNotSup
+    (fun _ _ _ => by simp [Multimap.Retention.tombstoneSubsumesTombstone, hvLive])
   unfold reapiRetentionPolicy reapiProtectedByLive
   simp only [hvNs, hvLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hvDig]
   refine List.any_eq_true.mpr ⟨ac, hAcSurv, ?_⟩
@@ -2487,7 +2587,9 @@ theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
   unfold Multimap.Retention.planCompactionRetention at hvSurv
   dsimp only at hvSurv
   let notRec := (corruptAc :: variants).filter fun u => !isRecalled recalls u
-  let afterTomb := notRec.filter fun u => !(notRec.any fun t => Multimap.Retention.tombstoneSupersedes t u)
+  let afterTomb := notRec.filter fun u =>
+    !(notRec.any fun t => Multimap.Retention.tombstoneSupersedes t u ||
+      Multimap.Retention.tombstoneSubsumesTombstone pol t u)
   let orderedNss := Multimap.Retention.sortNsByRank effPol (Multimap.Retention.distinctNamespaces afterTomb)
   have hvAfterTomb : v ∈ afterTomb :=
     Multimap.Retention.sweepNamespaces_subset effPol tMap now orderedNss hvSurv

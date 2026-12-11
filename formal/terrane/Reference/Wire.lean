@@ -222,7 +222,7 @@ def run (j : Json) : Except String Json := do
 
 end Token
 
-/-! ## `route`: a request line to its unified 12-route form -/
+/-! ## `route`: a request line to its unified 13-route form -/
 
 namespace Route
 

@@ -147,7 +147,7 @@ instance (tm : CatalogTiming) (s : CatalogState ι α) (m : StoredManifest ι α
 /-- `Evictable` is decidable. -/
 instance (tm : CatalogTiming) (s : CatalogState ι α) (d : Domains.Domain) (v : Provenance.Variant) :
     Decidable (Evictable tm s d v) := by
-  unfold Evictable; infer_instance
+  unfold Evictable EvictableWith; infer_instance
 
 /-- Listed live accepted manifests that a complete mark must cover. -/
 def listedManifests (tm : CatalogTiming) (s : CatalogState ι α) : List (StoredManifest ι α) :=
@@ -336,9 +336,9 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
           acceptManifest (some prev.manifest) newM.manifest &&
             prev.variants.all (fun v => decide (v ∈ newM.variants ∨ Evictable tm s d v)) &&
             newM.variants.all fun v =>
-              decide (v ∈ prev.variants ∨
-                ∃ w ∈ s.wals, w.domain = d ∧ v ∈ w.variants ∧
-                  Provenance.isRecalled (effectiveRecalls s d) v = false)
+              decide (Provenance.isRecalled (effectiveRecalls s d) v = false ∧
+                (v ∈ prev.variants ∨
+                  ∃ w ∈ s.wals, w.domain = d ∧ v ∈ w.variants))
       firstFailure
         [(decide (s.latestSeq d < newM.manifest.seq), .badCompactSeq),
          (decide (∀ m ∈ s.manifests, m.manifest.domain = d →

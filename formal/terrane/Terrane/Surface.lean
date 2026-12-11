@@ -21,9 +21,9 @@ outside the subdirectory.
 ## Modes
 
 A reader is *pinned* to one commit or *following* a ref. A following reader
-moves only to a ref record with a higher sequence number than the one it
-shows, so a stale answer from a cache or a slow tier never moves it
-backwards. A writer publishes its working tree either on an explicit commit
+moves only to a snapshot/catalog sequence number higher than the one it shows,
+so a stale answer from a cache or a slow tier never moves it backwards. A writer
+publishes its working tree either on an explicit commit
 (*manual*) or also on every `fsync` (*on fsync*); nothing else publishes.
 
 Trees are read with `Tree.lookup` and written with `Tree.put`; this module

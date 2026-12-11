@@ -588,9 +588,11 @@ def scanRestoreCandidates (st : CatalogState) (version stem : Bytes) : List (Byt
   else
     let scanned := Multimap.prefixScan st.toMultimap actionsNamespace (actionsRestorePrefix version stem)
     scanned.filterMap fun rec =>
-      match decodeActionsKey rec.rkey.key with
-      | some (v, k) => if v == version then some (k, rec.val.attestedAt) else none
-      | none => none
+      if rec.val.kind != .live then none
+      else
+        match decodeActionsKey rec.rkey.key with
+        | some (v, k) => if v == version then some (k, rec.val.attestedAt) else none
+        | none => none
 
 /-- Selects the winning candidate for a single restore-key stem using native
 `val.attestedAt` timestamps and `Actions.Order.best`. -/
@@ -791,7 +793,7 @@ private theorem scanRestoreCandidates_spec {st : CatalogState} (hs : Sound st)
       have hValid := hs.entriesValid v k' arch ts' hLk
       have hDec := decodeActionsKey_actionsKey hValid.1 hValid.2.1
       rw [hValid.2.2] at hDec
-      simp only [mkActionsRecord, hDec] at hRes hFilt
+      simp only [mkActionsRecord, hDec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hRes hFilt
       split at hRes
       · have hVeq : v = version := beq_iff_eq.mp (by assumption)
         subst hVeq
@@ -1280,7 +1282,7 @@ theorem pr_flood_cannot_evict_baseline_under_quota
     (touches : List Multimap.Retention.AccessTouch) (now : Nat)
     (variants : List Variant) {quota : Nat} {v : Variant}
     (hQuota : ret.quotaBytes = some quota)
-    (hvMem : v ∈ variants) (hvNotRec : isRecalled recalls v = false)
+    (hvMem : v ∈ variants) (hvLive : v.kind = .live) (hvNotRec : isRecalled recalls v = false)
     (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
       Multimap.Retention.tombstoneSupersedes t v = false)
     (hvNs : v.ns = actionsNamespace)
@@ -1391,17 +1393,18 @@ theorem pr_flood_cannot_evict_baseline_under_quota
   unfold Multimap.Retention.planCompactionRetention
   dsimp only
   have hNotAny : (variants.filter fun u => !isRecalled recalls u).any
-      (fun t => Multimap.Retention.tombstoneSupersedes t v) = false := by
+      (fun t => Multimap.Retention.tombstoneSupersedes t v ||
+        Multimap.Retention.tombstoneSubsumesTombstone pol t v) = false := by
     cases hA : (variants.filter fun u => !isRecalled recalls u).any
-        (fun t => Multimap.Retention.tombstoneSupersedes t v) with
+        (fun t => Multimap.Retention.tombstoneSupersedes t v ||
+          Multimap.Retention.tombstoneSubsumesTombstone pol t v) with
     | false => rfl
     | true =>
       obtain ⟨t, htMem, htSup⟩ := List.any_eq_true.mp hA
       obtain ⟨htIn, htRecB⟩ := List.mem_filter.mp htMem
       have htRecF : isRecalled recalls t = false := by simpa using htRecB
-      rw [hNotSup t htIn htRecF] at htSup
-      cases htSup
+      simp [hNotSup t htIn htRecF, Multimap.Retention.tombstoneSubsumesTombstone, hvLive] at htSup
   exact hKeepAll _ _ (List.filter_sublist.trans List.filter_sublist)
-    (List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hvMem, by simp [hvNotRec]⟩, by simp [hNotAny]⟩)
+    (List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨hvMem, by simp [hvNotRec]⟩, by rw [hNotAny]; rfl⟩)
 
 end Terrane.Cache.Actions
