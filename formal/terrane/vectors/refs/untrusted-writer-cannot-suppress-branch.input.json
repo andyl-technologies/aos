@@ -1,0 +1,36 @@
+{
+  "name": "heads/main",
+  "requiredOrigin": {
+    "key": "role",
+    "value": "trusted"
+  },
+  "ops": [
+    {
+      "kind": "advance",
+      "target": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+      "supersedes": [],
+      "attestedAt": 100,
+      "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "labels": [
+        {
+          "key": "role",
+          "value": "trusted"
+        }
+      ]
+    },
+    {
+      "kind": "delete",
+      "supersedes": [
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+      ],
+      "attestedAt": 200,
+      "variantId": "blake3:e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9",
+      "labels": [
+        {
+          "key": "role",
+          "value": "untrusted-pr"
+        }
+      ]
+    }
+  ]
+}

@@ -17,7 +17,7 @@
   "now": 100,
   "request": {
     "method": "GET",
-    "url": "/v1/private/secret/catalog/manifest",
+    "url": "/v1/private/secret/catalog/_manifest",
     "token": {
       "subject": "svc",
       "expiry": 1000,

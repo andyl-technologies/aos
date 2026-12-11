@@ -895,7 +895,7 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
       rec.val.writerTokenId = dstVar.writerTokenId ∧
       rec.val.metadata = dstVar.metadata ∧
       rec.val.attestedAt = dstVar.attestedAt ∧
-      rec.val.attestedAt = min req.srcEntry.attestedAt serverNow ∧
+      rec.val.attestedAt = Wal.effectiveAttestedAt req.srcEntry serverNow ∧
       rec.val.originClaims.map (fun kv => ScopedLabel.mk .origin kv.1 kv.2) = dstVar.labels := by
   refine ⟨Multimap.recordOfAttributed hash authScheme
       { domain := req.dstDomain
@@ -923,7 +923,7 @@ theorem promotedVariant_agrees_with_attributed (hash : Hash) (authScheme : Authz
 /-- **Content & Closure Equivalence Across Promotion:**
 Promoting `req` preserves the exact `(ns, key, contentId, metadata)` of
 `req.srcVariant`, re-derives `variantId` and `unsignedPayloadHash` for
-`req.dstDomain`, clamps `attestedAt := min req.srcEntry.attestedAt s.storeNow`,
+`req.dstDomain`, clamps `attestedAt := Wal.effectiveAttestedAt req.srcEntry s.storeNow`,
 and guarantees every object `o` reachable from `req.closureRoots` (and hence
 from `variantObjects req.srcVariant`) is readable in `req.dstDomain` in the
 post-promotion store! -/
@@ -940,7 +940,7 @@ theorem promote_preserves_content_equivalence [DecidableEq ι] {hash : Hash}
     dstVar.key = req.srcVariant.key ∧
     dstVar.contentId = req.srcVariant.contentId ∧
     dstVar.metadata = req.srcVariant.metadata ∧
-    dstVar.attestedAt = min req.srcEntry.attestedAt s.storeNow ∧
+    dstVar.attestedAt = Wal.effectiveAttestedAt req.srcEntry s.storeNow ∧
     dstVar.variantId = Wal.computeVariantId req.dstDomain (req.promoterToken.id hash authScheme) req.srcEntry ∧
     dstVar.unsignedPayloadHash = Wal.computeUnsignedPayloadHash req.dstDomain req.srcEntry ∧
     (∀ o, Reachable g req.closureRoots o →

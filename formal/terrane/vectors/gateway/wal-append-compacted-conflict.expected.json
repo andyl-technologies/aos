@@ -1,0 +1,14 @@
+{
+  "status": 412,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "w3"
+    }
+  ],
+  "outcome": "conflict",
+  "effects": [],
+  "detail": null,
+  "bytes": "8106",
+  "body": null
+}

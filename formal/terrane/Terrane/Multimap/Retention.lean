@@ -186,6 +186,91 @@ theorem lost_touch_safe {kept all : List AccessTouch}
   have hM := mergeTouches_mono hSub (v.ns, v.key, v.variantId)
   omega
 
+/-- Decodes and authenticates one `ns = "access"` touch variant `(v, serverCreatedAt)`:
+1. Requires `v.ns = "access"` and `trustedTouchWriter v = true` so untrusted
+   writers cannot pin arbitrary targets via forged access touches.
+2. Decodes canonical CBOR `AccessTouch` from `v.metadata`.
+3. Clamps `lastUsed` to `min t.lastUsed serverCreatedAt` so future-dated touch
+   timestamps can never extend retention past server time. -/
+def decodeTrustedAccessTouch (trustedTouchWriter : Variant → Bool)
+    (v : Variant) (serverCreatedAt : Nat) : Option AccessTouch :=
+  if v.ns != accessNamespace || !trustedTouchWriter v then none
+  else
+    (decodeAccessTouch v.metadata).map fun t =>
+      { t with lastUsed := min t.lastUsed serverCreatedAt }
+
+/-- Extracts all authenticated, server-clamped `AccessTouch` records from a list
+of `(variant, serverCreatedAt)` pairs. -/
+def extractAccessTouches (trustedTouchWriter : Variant → Bool)
+    (touchVariants : List (Variant × Nat)) : List AccessTouch :=
+  touchVariants.filterMap fun (v, serverCreatedAt) =>
+    decodeTrustedAccessTouch trustedTouchWriter v serverCreatedAt
+
+/-- **Untrusted Access Touches Cannot Pin (`untrusted_access_touch_cannot_pin`):**
+Appending any list of `(v, serverCreatedAt)` touch variants from untrusted
+writers (`trustedTouchWriter v = false`) leaves `extractAccessTouches`,
+`mergeTouches`, and `effectiveLastUsed` completely unchanged! -/
+theorem untrusted_access_touch_cannot_pin (trustedTouchWriter : Variant → Bool)
+    (trusted untrusted : List (Variant × Nat))
+    (hUntrusted : ∀ p ∈ untrusted, trustedTouchWriter p.1 = false) :
+    extractAccessTouches trustedTouchWriter (trusted ++ untrusted) =
+      extractAccessTouches trustedTouchWriter trusted ∧
+    (∀ target,
+      mergeTouches (extractAccessTouches trustedTouchWriter (trusted ++ untrusted)) target =
+        mergeTouches (extractAccessTouches trustedTouchWriter trusted) target) ∧
+    (∀ v,
+      effectiveLastUsed (mergeTouches (extractAccessTouches trustedTouchWriter (trusted ++ untrusted))) v =
+        effectiveLastUsed (mergeTouches (extractAccessTouches trustedTouchWriter trusted)) v) := by
+  have hDrop : extractAccessTouches trustedTouchWriter untrusted = [] := by
+    unfold extractAccessTouches
+    induction untrusted with
+    | nil => rfl
+    | cons p rest ih =>
+      have hF := hUntrusted p List.mem_cons_self
+      have hNone : decodeTrustedAccessTouch trustedTouchWriter p.1 p.2 = none := by
+        simp [decodeTrustedAccessTouch, hF]
+      simp only [List.filterMap_cons, hNone]
+      exact ih fun q hq => hUntrusted q (List.mem_cons_of_mem _ hq)
+  have hEq : extractAccessTouches trustedTouchWriter (trusted ++ untrusted) =
+      extractAccessTouches trustedTouchWriter trusted := by
+    unfold extractAccessTouches at hDrop ⊢
+    rw [List.filterMap_append, hDrop, List.append_nil]
+  exact ⟨hEq, fun target => by rw [hEq], fun v => by rw [hEq]⟩
+
+/-- **Future Access Touches Are Server-Clamped (`future_access_touch_clamped`):**
+If every `(v, serverCreatedAt)` touch variant has `serverCreatedAt ≤ bound`,
+then `mergeTouches (extractAccessTouches trustedTouchWriter touchVariants) target ≤ bound`
+regardless of arbitrarily large client-supplied `AccessTouch.lastUsed` values! -/
+theorem future_access_touch_clamped (trustedTouchWriter : Variant → Bool)
+    (touchVariants : List (Variant × Nat)) (bound : Nat)
+    (hBound : ∀ p ∈ touchVariants, p.2 ≤ bound) (target : Bytes × Bytes × Digest) :
+    mergeTouches (extractAccessTouches trustedTouchWriter touchVariants) target ≤ bound := by
+  have hAllLe : ∀ t ∈ extractAccessTouches trustedTouchWriter touchVariants, t.lastUsed ≤ bound := by
+    intro t ht
+    unfold extractAccessTouches at ht
+    obtain ⟨⟨v, srvTs⟩, hIn, hDec⟩ := List.mem_filterMap.mp ht
+    unfold decodeTrustedAccessTouch at hDec
+    cases hCond : (v.ns != accessNamespace || !trustedTouchWriter v) with
+    | true => simp [hCond] at hDec
+    | false =>
+      simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hDec
+      obtain ⟨raw, _, rfl⟩ := Option.map_eq_some_iff.mp hDec
+      have hSrv := hBound (v, srvTs) hIn
+      exact Nat.le_trans (Nat.min_le_right _ _) hSrv
+  have hMergeLe : ∀ (ts : List AccessTouch), (∀ t ∈ ts, t.lastUsed ≤ bound) →
+      mergeTouches ts target ≤ bound := by
+    intro ts hTs
+    induction ts with
+    | nil => simp [mergeTouches]
+    | cons x rest ih =>
+      simp only [mergeTouches]
+      have hR := ih fun t ht => hTs t (List.mem_cons_of_mem _ ht)
+      split
+      · have hX := hTs x List.mem_cons_self
+        omega
+      · exact hR
+  exact hMergeLe _ hAllLe
+
 /-! ## Per-Namespace Retention Policy & Dependency-Ranked LRU Eviction -/
 
 /-- Per-namespace retention bounds: optional idle TTL and optional byte quota. -/
@@ -211,6 +296,14 @@ structure RetentionPolicy where
   immediately unprotects its dependencies (e.g. rank `1` for `reapi-cas` or
   OCI manifests, rank `2` for OCI blobs) within the same compaction pass. -/
   nsRank : Bytes → Nat := fun _ => 0
+  /-- Authorization predicate for `ns = "access"` touch writers. Only variants
+  satisfying `trustedTouchWriter v = true` may contribute LRU touches. -/
+  trustedTouchWriter : Variant → Bool := fun _ => true
+  /-- Per-variant eviction priority within a namespace: strictly lower priority
+  variants (e.g. PR/untrusted caches) are evicted under quota BEFORE higher
+  priority variants (e.g. baseline branch caches), then oldest
+  `effectiveLastUsed` first within each priority tier. -/
+  evictionPriority : Variant → Nat := fun _ => 0
 
 /-- Default TTL-only retention policy matching `CatalogTiming.variantTtl`
 (with no byte quota and no cross-variant protection). -/
@@ -228,45 +321,95 @@ def ttlExpired (pol : RetentionPolicy) (touches : (Bytes × Bytes × Digest) →
   | none => false
   | some ttl => decide (effectiveLastUsed touches v + ttl ≤ now)
 
+/-- Priority-first LRU ordering on variants:
+1. Strictly lower `priority` is evicted first (e.g. PR/untrusted caches before
+   baseline branch caches),
+2. Within the same priority tier, strictly older `effectiveLastUsed` is evicted
+   first (true LRU),
+3. Tie-break on lexicographically smaller `variantId.bytes`. -/
+def evictLt (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat)
+    (a b : Variant) : Bool :=
+  decide (priority a < priority b) ||
+    ((priority a == priority b) &&
+      (decide (effectiveLastUsed touches a < effectiveLastUsed touches b) ||
+        ((effectiveLastUsed touches a == effectiveLastUsed touches b) &&
+          decide (a.variantId.bytes < b.variantId.bytes))))
+
+/-- Inserts `v` into a list sorted ascending by `evictLt priority touches`. -/
+def insertByEvict (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat)
+    (v : Variant) : List Variant → List Variant
+  | [] => [v]
+  | hd :: tl =>
+    if evictLt priority touches v hd then v :: hd :: tl
+    else hd :: insertByEvict priority touches v tl
+
+/-- Sorts variants ascending by `(priority, effectiveLastUsed, variantId)`
+(lowest priority & oldest first). -/
+def sortByEvict (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat) :
+    List Variant → List Variant
+  | [] => []
+  | v :: rest => insertByEvict priority touches v (sortByEvict priority touches rest)
+
 /-- Strict total LRU ordering on variants: ascending `effectiveLastUsed`, with
 tie-break on `variantId.bytes` (oldest / least recently used first). -/
 def lruLt (touches : (Bytes × Bytes × Digest) → Nat) (a b : Variant) : Bool :=
-  decide (effectiveLastUsed touches a < effectiveLastUsed touches b) ||
-    ((effectiveLastUsed touches a == effectiveLastUsed touches b) &&
-      decide (a.variantId.bytes < b.variantId.bytes))
+  evictLt (fun _ => 0) touches a b
 
 /-- Inserts `v` into a list sorted ascending by `lruLt touches`. -/
 def insertByLru (touches : (Bytes × Bytes × Digest) → Nat) (v : Variant) :
-    List Variant → List Variant
-  | [] => [v]
-  | hd :: tl =>
-    if lruLt touches v hd then v :: hd :: tl
-    else hd :: insertByLru touches v tl
+    List Variant → List Variant :=
+  insertByEvict (fun _ => 0) touches v
 
 /-- Sorts variants ascending by `(effectiveLastUsed, variantId)` (oldest first). -/
-def sortByLru (touches : (Bytes × Bytes × Digest) → Nat) : List Variant → List Variant
-  | [] => []
-  | v :: rest => insertByLru touches v (sortByLru touches rest)
+def sortByLru (touches : (Bytes × Bytes × Digest) → Nat) : List Variant → List Variant :=
+  sortByEvict (fun _ => 0) touches
 
-private theorem lru_le_of_not_lt {touches : (Bytes × Bytes × Digest) → Nat} {a b : Variant}
-    (h : lruLt touches b a = false) :
-    effectiveLastUsed touches a ≤ effectiveLastUsed touches b := by
-  simp only [lruLt, Bool.or_eq_false_iff, decide_eq_false_iff_not] at h
-  omega
+/-- Priority-first weak order corresponding to `evictLt`. -/
+def evictLe (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat)
+    (a b : Variant) : Prop :=
+  priority a < priority b ∨
+    (priority a = priority b ∧ effectiveLastUsed touches a ≤ effectiveLastUsed touches b)
 
-private theorem lru_le_of_lt {touches : (Bytes × Bytes × Digest) → Nat} {a b : Variant}
-    (h : lruLt touches a b = true) :
-    effectiveLastUsed touches a ≤ effectiveLastUsed touches b := by
-  simp only [lruLt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  rcases h with hLt | ⟨hEq, _⟩ <;> omega
+private theorem evictLe_trans {priority : Variant → Nat} {touches : (Bytes × Bytes × Digest) → Nat}
+    {a b c : Variant} (hab : evictLe priority touches a b) (hbc : evictLe priority touches b c) :
+    evictLe priority touches a c := by
+  rcases hab with h1 | ⟨e1, l1⟩ <;> rcases hbc with h2 | ⟨e2, l2⟩
+  · exact .inl (Nat.lt_trans h1 h2)
+  · exact .inl (e2 ▸ h1)
+  · exact .inl (e1 ▸ h2)
+  · exact .inr ⟨e1.trans e2, Nat.le_trans l1 l2⟩
 
-private theorem mem_insertByLru {touches : (Bytes × Bytes × Digest) → Nat}
-    {x v : Variant} {xs : List Variant} :
-    x ∈ insertByLru touches v xs ↔ x = v ∨ x ∈ xs := by
+private theorem evictLe_of_not_lt {priority : Variant → Nat}
+    {touches : (Bytes × Bytes × Digest) → Nat} {a b : Variant}
+    (h : evictLt priority touches b a = false) :
+    evictLe priority touches a b := by
+  simp only [evictLt, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not,
+    beq_eq_false_iff_ne] at h
+  rcases h with ⟨hNotGt, hRest⟩
+  by_cases hEq : priority a = priority b
+  · refine .inr ⟨hEq, ?_⟩
+    rcases hRest with hNe | ⟨hNotLruGt, _⟩
+    · exact absurd hEq.symm hNe
+    · omega
+  · exact .inl (by omega)
+
+private theorem evictLe_of_lt {priority : Variant → Nat}
+    {touches : (Bytes × Bytes × Digest) → Nat} {a b : Variant}
+    (h : evictLt priority touches a b = true) :
+    evictLe priority touches a b := by
+  simp only [evictLt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  rcases h with hLt | ⟨hEq, hLruLt | ⟨hLruEq, _⟩⟩
+  · exact .inl hLt
+  · exact .inr ⟨hEq, by omega⟩
+  · exact .inr ⟨hEq, by omega⟩
+
+private theorem mem_insertByEvict {priority : Variant → Nat}
+    {touches : (Bytes × Bytes × Digest) → Nat} {x v : Variant} {xs : List Variant} :
+    x ∈ insertByEvict priority touches v xs ↔ x = v ∨ x ∈ xs := by
   induction xs with
-  | nil => simp [insertByLru]
+  | nil => simp [insertByEvict]
   | cons hd tl ih =>
-    unfold insertByLru
+    unfold insertByEvict
     split
     · simp
     · simp only [List.mem_cons, ih]
@@ -274,41 +417,56 @@ private theorem mem_insertByLru {touches : (Bytes × Bytes × Digest) → Nat}
       · rintro (rfl | rfl | h); exact .inr (.inl rfl); exact .inl rfl; exact .inr (.inr h)
       · rintro (rfl | rfl | h); exact .inr (.inl rfl); exact .inl rfl; exact .inr (.inr h)
 
-theorem mem_sortByLru {touches : (Bytes × Bytes × Digest) → Nat} {x : Variant} {xs : List Variant} :
-    x ∈ sortByLru touches xs ↔ x ∈ xs := by
+theorem mem_sortByEvict {priority : Variant → Nat}
+    {touches : (Bytes × Bytes × Digest) → Nat} {x : Variant} {xs : List Variant} :
+    x ∈ sortByEvict priority touches xs ↔ x ∈ xs := by
   induction xs with
-  | nil => simp [sortByLru]
-  | cons v rest ih => simp [sortByLru, mem_insertByLru, ih]
+  | nil => simp [sortByEvict]
+  | cons v rest ih => simp [sortByEvict, mem_insertByEvict, ih]
 
-private theorem pairwise_insertByLru {touches : (Bytes × Bytes × Digest) → Nat}
-    {v : Variant} {xs : List Variant}
-    (hP : List.Pairwise (fun a b => effectiveLastUsed touches a ≤ effectiveLastUsed touches b) xs) :
-    List.Pairwise (fun a b => effectiveLastUsed touches a ≤ effectiveLastUsed touches b)
-      (insertByLru touches v xs) := by
+theorem mem_sortByLru {touches : (Bytes × Bytes × Digest) → Nat} {x : Variant} {xs : List Variant} :
+    x ∈ sortByLru touches xs ↔ x ∈ xs :=
+  mem_sortByEvict
+
+private theorem pairwise_insertByEvict {priority : Variant → Nat}
+    {touches : (Bytes × Bytes × Digest) → Nat} {v : Variant} {xs : List Variant}
+    (hP : List.Pairwise (evictLe priority touches) xs) :
+    List.Pairwise (evictLe priority touches) (insertByEvict priority touches v xs) := by
   induction xs with
-  | nil => simp [insertByLru]
+  | nil => simp [insertByEvict]
   | cons hd tl ih =>
     have ⟨hHd, hTl⟩ := List.pairwise_cons.mp hP
-    unfold insertByLru
-    cases hLt : lruLt touches v hd
+    unfold insertByEvict
+    cases hLt : evictLt priority touches v hd
     · simp only [Bool.false_eq_true, ↓reduceIte]
       refine List.pairwise_cons.mpr ⟨fun y hy => ?_, ih hTl⟩
-      rcases mem_insertByLru.mp hy with rfl | hInTl
-      · exact lru_le_of_not_lt hLt
+      rcases mem_insertByEvict.mp hy with rfl | hInTl
+      · exact evictLe_of_not_lt hLt
       · exact hHd y hInTl
     · simp only [↓reduceIte]
       refine List.pairwise_cons.mpr ⟨fun y hy => ?_, hP⟩
       rcases List.mem_cons.mp hy with rfl | hInTl
-      · exact lru_le_of_lt hLt
-      · exact Nat.le_trans (lru_le_of_lt hLt) (hHd y hInTl)
+      · exact evictLe_of_lt hLt
+      · exact evictLe_trans (evictLe_of_lt hLt) (hHd y hInTl)
+
+/-- `sortByEvict` produces a list monotonically non-decreasing in
+`(priority, effectiveLastUsed)`. -/
+theorem sortByEvict_pairwise (priority : Variant → Nat)
+    (touches : (Bytes × Bytes × Digest) → Nat) (xs : List Variant) :
+    List.Pairwise (evictLe priority touches) (sortByEvict priority touches xs) := by
+  induction xs with
+  | nil => simp [sortByEvict]
+  | cons v rest ih => exact pairwise_insertByEvict ih
 
 /-- `sortByLru` produces a list monotonically non-decreasing in `effectiveLastUsed`. -/
 theorem sortByLru_pairwise_le (touches : (Bytes × Bytes × Digest) → Nat) (xs : List Variant) :
     List.Pairwise (fun a b => effectiveLastUsed touches a ≤ effectiveLastUsed touches b)
       (sortByLru touches xs) := by
-  induction xs with
-  | nil => simp [sortByLru]
-  | cons v rest ih => exact pairwise_insertByLru ih
+  have hP := sortByEvict_pairwise (fun _ => 0) touches xs
+  exact hP.imp fun h => by
+    rcases h with hLt | ⟨_, hLe⟩
+    · dsimp only at hLt; omega
+    · exact hLe
 
 /-- Total byte weight of a list of variants under `sizeOf`. -/
 def totalBytes (sizeOf : Variant → Nat) : List Variant → Nat
@@ -321,13 +479,45 @@ theorem totalBytes_append (sizeOf : Variant → Nat) (a b : List Variant) :
   | nil => simp [totalBytes]
   | cons x xs ih => simp [totalBytes, ih, Nat.add_assoc]
 
-private theorem totalBytes_insertByLru (sizeOf : Variant → Nat)
-    (touches : (Bytes × Bytes × Digest) → Nat) (v : Variant) (xs : List Variant) :
-    totalBytes sizeOf (insertByLru touches v xs) = sizeOf v + totalBytes sizeOf xs := by
+private theorem totalBytes_sublist_le (sizeOf : Variant → Nat) :
+    ∀ {a b : List Variant}, a.Sublist b → totalBytes sizeOf a ≤ totalBytes sizeOf b
+  | _, _, .slnil => Nat.le_refl 0
+  | _, _, .cons _ h => by simp only [totalBytes]; have := totalBytes_sublist_le sizeOf h; omega
+  | _, _, .cons_cons _ h => by simp only [totalBytes]; have := totalBytes_sublist_le sizeOf h; omega
+
+private theorem totalBytes_filter_insertByEvict (sizeOf : Variant → Nat)
+    (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat)
+    (pred : Variant → Bool) (v : Variant) (xs : List Variant) :
+    totalBytes sizeOf ((insertByEvict priority touches v xs).filter pred) =
+      (if pred v then sizeOf v else 0) + totalBytes sizeOf (xs.filter pred) := by
   induction xs with
-  | nil => simp [insertByLru, totalBytes]
+  | nil =>
+    cases hP : pred v <;> simp [insertByEvict, hP, totalBytes]
   | cons hd tl ih =>
-    unfold insertByLru
+    unfold insertByEvict
+    split
+    · cases hP : pred v <;> cases hH : pred hd <;> simp [hP, hH, totalBytes] <;> omega
+    · cases hP : pred v <;> cases hH : pred hd <;> simp [hP, hH, totalBytes, ih] <;> omega
+
+private theorem totalBytes_filter_sortByEvict (sizeOf : Variant → Nat)
+    (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat)
+    (pred : Variant → Bool) (xs : List Variant) :
+    totalBytes sizeOf ((sortByEvict priority touches xs).filter pred) =
+      totalBytes sizeOf (xs.filter pred) := by
+  induction xs with
+  | nil => rfl
+  | cons v rest ih =>
+    simp only [sortByEvict, totalBytes_filter_insertByEvict, ih, List.filter_cons]
+    cases pred v <;> simp [totalBytes]
+
+private theorem totalBytes_insertByEvict (sizeOf : Variant → Nat)
+    (priority : Variant → Nat) (touches : (Bytes × Bytes × Digest) → Nat)
+    (v : Variant) (xs : List Variant) :
+    totalBytes sizeOf (insertByEvict priority touches v xs) = sizeOf v + totalBytes sizeOf xs := by
+  induction xs with
+  | nil => simp [insertByEvict, totalBytes]
+  | cons hd tl ih =>
+    unfold insertByEvict
     split
     · simp [totalBytes]
     · simp [totalBytes, ih]; omega
@@ -335,13 +525,14 @@ private theorem totalBytes_insertByLru (sizeOf : Variant → Nat)
 theorem totalBytes_sortByLru (sizeOf : Variant → Nat)
     (touches : (Bytes × Bytes × Digest) → Nat) (xs : List Variant) :
     totalBytes sizeOf (sortByLru touches xs) = totalBytes sizeOf xs := by
+  unfold sortByLru
   induction xs with
   | nil => rfl
-  | cons v rest ih => simp [sortByLru, totalBytes_insertByLru, totalBytes, ih]
+  | cons v rest ih => simp [sortByEvict, totalBytes_insertByEvict, totalBytes, ih]
 
-/-- Walks an LRU-sorted list of unprotected candidates (oldest first), evicting
-a prefix until `protectedBytes + totalBytes sizeOf remaining ≤ quota`. Returns
-`(evictedPrefix, keptSuffix)`. -/
+/-- Walks a priority-LRU-sorted list of unprotected candidates (lowest priority &
+oldest first), evicting a prefix until `protectedBytes + totalBytes sizeOf remaining ≤ quota`.
+Returns `(evictedPrefix, keptSuffix)`. -/
 def dropOldestUntilQuota (sizeOf : Variant → Nat) (quota protectedBytes : Nat) :
     List Variant → List Variant × List Variant
   | [] => ([], [])
@@ -375,6 +566,42 @@ theorem dropOldestUntilQuota_respects_quota (sizeOf : Variant → Nat) (quota pr
     · assumption
     · exact ih
 
+private theorem dropOldestUntilQuota_not_mem_high_priority
+    (sizeOf : Variant → Nat) (priority : Variant → Nat) (quota protBytes p : Nat) :
+    ∀ {xs : List Variant},
+      List.Pairwise (fun a b => priority a ≤ priority b) xs →
+      protBytes + totalBytes sizeOf (xs.filter fun u => decide (p ≤ priority u)) ≤ quota →
+      ∀ v, p ≤ priority v → v ∉ (dropOldestUntilQuota sizeOf quota protBytes xs).1
+  | [], _, _, _, _ => by simp [dropOldestUntilQuota]
+  | hd :: tl, hP, hBound, v, hPv => by
+    have ⟨hHdTl, hPTl⟩ := List.pairwise_cons.mp hP
+    unfold dropOldestUntilQuota
+    split
+    · simp
+    · rename_i hGt
+      simp only [List.mem_cons, not_or]
+      constructor
+      · intro rfl
+        have hAllHigh : (v :: tl).filter (fun u => decide (p ≤ priority u)) = v :: tl := by
+          apply List.filter_eq_self.mpr
+          intro u hu
+          simp only [decide_eq_true_eq]
+          rcases List.mem_cons.mp hu with rfl | hInTl
+          · exact hPv
+          · exact Nat.le_trans hPv (hHdTl u hInTl)
+        rw [hAllHigh] at hBound
+        exact hGt hBound
+      · have hBoundTl : protBytes + totalBytes sizeOf (tl.filter fun u => decide (p ≤ priority u)) ≤ quota := by
+          have hSub : (tl.filter fun u => decide (p ≤ priority u)).Sublist
+              ((hd :: tl).filter fun u => decide (p ≤ priority u)) := by
+            simp only [List.filter_cons]
+            split
+            · exact List.Sublist.cons _ (List.Sublist.refl _)
+            · exact List.Sublist.refl _
+          have hLe := totalBytes_sublist_le sizeOf hSub
+          omega
+        exact dropOldestUntilQuota_not_mem_high_priority sizeOf priority quota protBytes p hPTl hBoundTl v hPv
+
 private theorem pairwise_append_cross {α : Type} {R : α → α → Prop} {a b : List α}
     (hP : List.Pairwise R (a ++ b)) : ∀ x ∈ a, ∀ y ∈ b, R x y := by
   induction a with
@@ -386,10 +613,11 @@ private theorem pairwise_append_cross {α : Type} {R : α → α → Prop} {a b 
     · exact hP.1 y (List.mem_append_right _ hy)
     · exact ih hP.2 x hInTl y hy
 
-/-- Selects the exact LRU victim list for namespace `ns` given the non-recalled,
-post-TTL variants `liveInNs` in `ns` and full live set `allLive`: never evicts
-variants where `pol.protectedByLive allLive v = true`, and evicts oldest
-unprotected variants first until `totalBytes ≤ quotaBytes`. -/
+/-- Selects the exact priority-LRU victim list for namespace `ns` given the
+non-recalled, post-TTL variants `liveInNs` in `ns` and full live set `allLive`:
+never evicts variants where `pol.protectedByLive allLive v = true`, and evicts
+lowest `pol.evictionPriority` (then oldest `effectiveLastUsed`) unprotected
+variants first until `totalBytes ≤ quotaBytes`. -/
 def selectQuotaVictims (pol : RetentionPolicy) (touches : (Bytes × Bytes × Digest) → Nat)
     (ns : Bytes) (liveInNs allLive : List Variant) : List Variant :=
   match (pol.byNs ns).quotaBytes with
@@ -397,7 +625,7 @@ def selectQuotaVictims (pol : RetentionPolicy) (touches : (Bytes × Bytes × Dig
   | some quota =>
     let prot := liveInNs.filter fun v => pol.protectedByLive allLive v
     let unprot := liveInNs.filter fun v => !pol.protectedByLive allLive v
-    let sorted := sortByLru touches unprot
+    let sorted := sortByEvict pol.evictionPriority touches unprot
     (dropOldestUntilQuota pol.sizeOf quota (totalBytes pol.sizeOf prot) sorted).1
 
 theorem selectQuotaVictims_subset_unprotected (pol : RetentionPolicy)
@@ -410,16 +638,50 @@ theorem selectQuotaVictims_subset_unprotected (pol : RetentionPolicy)
   | some quota =>
     rw [hQ] at hv
     dsimp only at hv
-    have hInSorted : v ∈ sortByLru touches (liveInNs.filter fun v => !pol.protectedByLive allLive v) := by
+    have hInSorted :
+        v ∈ sortByEvict pol.evictionPriority touches (liveInNs.filter fun v => !pol.protectedByLive allLive v) := by
       have hApp := dropOldestUntilQuota_append pol.sizeOf quota
         (totalBytes pol.sizeOf (liveInNs.filter fun v => pol.protectedByLive allLive v))
-        (sortByLru touches (liveInNs.filter fun v => !pol.protectedByLive allLive v))
+        (sortByEvict pol.evictionPriority touches (liveInNs.filter fun v => !pol.protectedByLive allLive v))
       rw [← hApp]
       exact List.mem_append_left _ hv
-    have hInFilt := (mem_sortByLru).mp hInSorted
+    have hInFilt := mem_sortByEvict.mp hInSorted
     obtain ⟨hMem, hNotProt⟩ := List.mem_filter.mp hInFilt
     simp only [Bool.not_eq_true'] at hNotProt
     exact ⟨hMem, hNotProt⟩
+
+/-- **High-Priority Quota Protection (`selectQuotaVictims_preserves_high_priority`):**
+If the total bytes of protected variants plus all unprotected variants with
+`pol.evictionPriority u ≥ p` fit within `quota`, then NO variant `v` with
+`pol.evictionPriority v ≥ p` is EVER evicted by `selectQuotaVictims` — regardless
+of how many lower-priority variants flood the namespace with arbitrarily newer
+timestamps! -/
+theorem selectQuotaVictims_preserves_high_priority (pol : RetentionPolicy)
+    (touches : (Bytes × Bytes × Digest) → Nat) (ns : Bytes)
+    (liveInNs allLive : List Variant) (quota p : Nat)
+    (hQuota : (pol.byNs ns).quotaBytes = some quota)
+    (hFit :
+      let prot := liveInNs.filter fun u => pol.protectedByLive allLive u
+      let unprot := liveInNs.filter fun u => !pol.protectedByLive allLive u
+      let highPrio := unprot.filter fun u => decide (p ≤ pol.evictionPriority u)
+      totalBytes pol.sizeOf prot + totalBytes pol.sizeOf highPrio ≤ quota)
+    {v : Variant} (hPv : p ≤ pol.evictionPriority v) :
+    v ∉ selectQuotaVictims pol touches ns liveInNs allLive := by
+  unfold selectQuotaVictims
+  rw [hQuota]
+  dsimp only
+  let prot := liveInNs.filter fun u => pol.protectedByLive allLive u
+  let unprot := liveInNs.filter fun u => !pol.protectedByLive allLive u
+  let sorted := sortByEvict pol.evictionPriority touches unprot
+  have hPrioPairwise : List.Pairwise (fun a b => pol.evictionPriority a ≤ pol.evictionPriority b) sorted :=
+    (sortByEvict_pairwise pol.evictionPriority touches unprot).imp fun h => by
+      rcases h with hLt | ⟨hEq, _⟩ <;> omega
+  have hBound : totalBytes pol.sizeOf prot +
+      totalBytes pol.sizeOf (sorted.filter fun u => decide (p ≤ pol.evictionPriority u)) ≤ quota := by
+    rw [totalBytes_filter_sortByEvict]
+    exact hFit
+  exact dropOldestUntilQuota_not_mem_high_priority pol.sizeOf pol.evictionPriority
+    quota (totalBytes pol.sizeOf prot) p hPrioPairwise hBound v hPv
 
 /-- Result of one deterministic compaction retention pass. -/
 structure RetentionPlan where
@@ -665,11 +927,12 @@ theorem retention_preserves_protected (pol : RetentionPolicy) (recalls : RecallS
   exact sweepNamespaces_preserves_protected pol (mergeTouches touches) now hMono _
     (List.mem_filter.mpr ⟨hv, by simp [hNotRec]⟩) hProt
 
-/-- **True LRU Eviction Order (`retention_lru_order`):**
-Within any namespace `ns`, among unprotected post-TTL candidates, NO strictly
-more recently used variant (`effectiveLastUsed`) is EVER evicted by
-`selectQuotaVictims` before a strictly older variant that is kept! -/
-theorem retention_lru_order (pol : RetentionPolicy)
+/-- **Priority-First LRU Eviction Order (`retention_priority_lru_order`):**
+Within any namespace `ns`, among unprotected post-TTL candidates, `selectQuotaVictims`
+NEVER evicts a strictly higher-priority variant before a kept lower-priority
+variant, and within the same priority tier NEVER evicts a strictly more recently
+used variant (`effectiveLastUsed`) before a kept older variant! -/
+theorem retention_priority_lru_order (pol : RetentionPolicy)
     (touches : (Bytes × Bytes × Digest) → Nat) (ns : Bytes)
     (liveInNs allLive : List Variant)
     {vEvicted vKept : Variant}
@@ -677,7 +940,7 @@ theorem retention_lru_order (pol : RetentionPolicy)
     (hKeptIn : vKept ∈ liveInNs)
     (hKeptUnprot : pol.protectedByLive allLive vKept = false)
     (hKeptNotEv : vKept ∉ selectQuotaVictims pol touches ns liveInNs allLive) :
-    effectiveLastUsed touches vEvicted ≤ effectiveLastUsed touches vKept := by
+    evictLe pol.evictionPriority touches vEvicted vKept := by
   unfold selectQuotaVictims at hEv hKeptNotEv
   cases hQ : (pol.byNs ns).quotaBytes with
   | none => rw [hQ] at hEv; cases hEv
@@ -686,19 +949,38 @@ theorem retention_lru_order (pol : RetentionPolicy)
     dsimp only at hEv hKeptNotEv
     let prot := liveInNs.filter fun v => pol.protectedByLive allLive v
     let unprot := liveInNs.filter fun v => !pol.protectedByLive allLive v
-    let sorted := sortByLru touches unprot
+    let sorted := sortByEvict pol.evictionPriority touches unprot
     let splitRes := dropOldestUntilQuota pol.sizeOf quota (totalBytes pol.sizeOf prot) sorted
     have hApp : splitRes.1 ++ splitRes.2 = sorted :=
       dropOldestUntilQuota_append pol.sizeOf quota (totalBytes pol.sizeOf prot) sorted
-    have hP : List.Pairwise (fun a b => effectiveLastUsed touches a ≤ effectiveLastUsed touches b)
+    have hP : List.Pairwise (evictLe pol.evictionPriority touches)
         (splitRes.1 ++ splitRes.2) := by
-      rw [hApp]; exact sortByLru_pairwise_le touches unprot
+      rw [hApp]; exact sortByEvict_pairwise pol.evictionPriority touches unprot
     have hKeptSorted : vKept ∈ sorted :=
-      mem_sortByLru.mpr (List.mem_filter.mpr ⟨hKeptIn, by simp [hKeptUnprot]⟩)
+      mem_sortByEvict.mpr (List.mem_filter.mpr ⟨hKeptIn, by simp [hKeptUnprot]⟩)
     rw [← hApp, List.mem_append] at hKeptSorted
     rcases hKeptSorted with hInEv | hInKept
     · exact absurd hInEv hKeptNotEv
     · exact pairwise_append_cross hP vEvicted hEv vKept hInKept
+
+/-- **True LRU Eviction Order within Equal Priority (`retention_lru_order`):**
+Within any namespace `ns`, among equal-priority unprotected post-TTL candidates,
+NO strictly more recently used variant (`effectiveLastUsed`) is EVER evicted by
+`selectQuotaVictims` before a strictly older variant that is kept! -/
+theorem retention_lru_order (pol : RetentionPolicy)
+    (touches : (Bytes × Bytes × Digest) → Nat) (ns : Bytes)
+    (liveInNs allLive : List Variant)
+    {vEvicted vKept : Variant}
+    (hEv : vEvicted ∈ selectQuotaVictims pol touches ns liveInNs allLive)
+    (hKeptIn : vKept ∈ liveInNs)
+    (hKeptUnprot : pol.protectedByLive allLive vKept = false)
+    (hKeptNotEv : vKept ∉ selectQuotaVictims pol touches ns liveInNs allLive)
+    (hSamePrio : pol.evictionPriority vEvicted = pol.evictionPriority vKept := by rfl) :
+    effectiveLastUsed touches vEvicted ≤ effectiveLastUsed touches vKept := by
+  have hOrd := retention_priority_lru_order pol touches ns liveInNs allLive hEv hKeptIn hKeptUnprot hKeptNotEv
+  rcases hOrd with hLt | ⟨_, hLe⟩
+  · omega
+  · exact hLe
 
 private theorem totalBytes_le_of_subset_nodup (sizeOf : Variant → Nat) :
     ∀ {a b : List Variant}, a.Nodup → (∀ x ∈ a, x ∈ b) →
@@ -738,7 +1020,7 @@ private theorem sweepNamespace_respects_quota (pol : RetentionPolicy)
   let liveInNs := afterTtl.filter fun v => v.ns == ns
   let prot := liveInNs.filter fun v => pol.protectedByLive afterTtl v
   let unprot := liveInNs.filter fun v => !pol.protectedByLive afterTtl v
-  let sorted := sortByLru touchMap unprot
+  let sorted := sortByEvict pol.evictionPriority touchMap unprot
   let splitRes := dropOldestUntilQuota pol.sizeOf quota (totalBytes pol.sizeOf prot) sorted
   have hQBound : totalBytes pol.sizeOf prot + totalBytes pol.sizeOf splitRes.2 ≤ quota :=
     dropOldestUntilQuota_respects_quota pol.sizeOf quota (totalBytes pol.sizeOf prot) hProtLe sorted
@@ -757,7 +1039,7 @@ private theorem sweepNamespace_respects_quota (pol : RetentionPolicy)
     · exact List.mem_append_left _ (List.mem_filter.mpr ⟨hvLiveNs, hProt⟩)
     · have hProtF : pol.protectedByLive afterTtl v = false := Bool.eq_false_iff.mpr hProt
       have hvSorted : v ∈ sorted :=
-        mem_sortByLru.mpr (List.mem_filter.mpr ⟨hvLiveNs, by simp [hProtF]⟩)
+        mem_sortByEvict.mpr (List.mem_filter.mpr ⟨hvLiveNs, by simp [hProtF]⟩)
       have hApp := dropOldestUntilQuota_append pol.sizeOf quota (totalBytes pol.sizeOf prot) sorted
       rw [← hApp, List.mem_append] at hvSorted
       rcases hvSorted with hInEv | hInKept
