@@ -21,72 +21,6 @@ performs the provider requests and keeps one row per session in
 `native_direct_uploads`. Entries say which runtime a claim is about where it
 matters.
 
-### UP-2 Promoting uses a baseline latch with rollback, without a formal promoting state column
-
-- **Requires.** Issuing the promotion permission moves the row to `promoting`
-  in the same transaction; from `promoting` only commit and rollback are
-  accepted, and rollback needs the guard's receipt that the promotion was not
-  performed. A promotion that never began is rolled back by beginning it and
-  settling it undispatched. The permission's deadline is for liveness only; no
-  safety theorem reads it.
-- **Code today.** A schema-preserving promotion latch is enforced via
-  `direct_upload_baselines`: `retain_direct_abort` (`db/abort.rs:80-89`) and
-  the reaper (`db/reaper.rs:78-83`, `:163-167`, `:226-230`) refuse sessions
-  with retained baselines; `commit_direct_upload` (`db/commit.rs:238-251`)
-  requires retained baselines and no `direct_upload_abort_intents`;
-  `rollback_unpromoted_direct_upload_session` (`db/baseline.rs:289`) now
-  clears latched baselines and restores abortability for unstarted
-  promotions; and standalone native persists `baseline_checked` atomically
-  inside `permit_promotion` (`hub-native/native/completion.rs:449`) after
-  cache activation. The remaining gap is that `direct_upload_sessions` still
-  uses the baseline-latch schema rather than an explicit `'promoting'` state
-  and permission-deadline column
-  (`crates/hub/aos-hub-db/src/db/004-direct-upload-sessions.sql:51`).
-- **Status.** confirmed.
-- **Consequence.** Concurrent abort and reap are fenced once promotion
-  baselines are retained, and unstarted latched promotions can now roll back
-  to abortable state; migrating the latch into an explicit `'promoting'`
-  column remains a schema design change.
-- **Support.** counterexamples `Today.abort_after_permit_strands_bytes`,
-  `Current.reap_after_permit`; `permit_fences_abort`, `promoting_exits`,
-  `abort_side_never_promoted`; vectors `upload-session/promoting-latch`,
-  `upload-complete/promoting-fences-abort-then-rollback`.
-- **Kind.** design change.
-
-### UP-5 Reaper cleanup is wired, but reaper claims still lack durable job leases and real receipt digests
-
-- **Requires.** The reaper only starts the abort: it claims a session from
-  `admitted` or `staged_verified` once the expiry plus the 300 second grace
-  has passed, moves it to `abort_pending`, and releases nothing. It never
-  claims a `promoting` session or one whose abort outcome is unknown.
-  Finalization needs evidence: the staging disposition settled and the
-  reservation released.
-- **Code today.** `db/reaper.rs` excludes `abort_unknown` and
-  promotion-latched rows; `DeleteDirectStaging` and `ReapDirectUpload`
-  storage-work operations (`crates/hub/aos-hub-db/src/storage_work.rs:332-345`)
-  are wired through `NativeDirectUploadReapHook::on_expired_direct_session`
-  (`hub-native/reap_hook.rs:145`) to abort open multipart uploads, delete
-  staging objects, and release `direct_guard` / Worker DO journals before SQL
-  finalization; and hookless reaping now claims sessions into
-  `abort_pending`/`aborting` before finalizing. The remaining gap is that
-  reaper finalization still uses a synthetic `receipt_digest` rather than a
-  guard-signed settlement receipt and reaper claims do not hold a durable
-  `Hub.Job` lease with an owner token and expiry.
-- **Status.** confirmed.
-- **Consequence.** Expired direct uploads now clean up staging, open
-  multiparts, and guard reservations before SQL finalization, but reaper
-  claims are not fenced by durable job leases and finalization evidence is
-  not backed by a guard-signed receipt digest.
-- **Support.** counterexamples `Today.reap_strands_bytes`,
-  `Today.reap_leaks_staging`, `Current.reap_releases_unknown`;
-  `claim_holds_slot`, `promoting_not_claimed`, `unknown_not_claimed`,
-  `finalize_needs_evidence`; vectors
-  `upload-reaper/promoting-and-unknown-left-alone`,
-  `upload-reaper/finalize-needs-evidence`,
-  `upload-session/current-reap-after-permit`,
-  `upload-session/current-reap-releases-unknown`.
-- **Kind.** correctness and lifetime.
-
 ### UP-8 Staging cleanup runs before MarkSettled, but unremovable staging leaks are not recorded
 
 - **Requires.** The staging disposition is evidence for the terminal abort: a
@@ -172,39 +106,6 @@ matters.
   `upload-token/begin-without-token-refused`.
 - **Kind.** design change.
 
-### UP-13 The standalone native runtime writes the final key without a guard
-
-- **Requires.** The standalone native runtime is the same protocol as the
-  hybrid one. It keeps the per-key guard's ledger for each final key in its
-  database: the pending intent with its attempt and dispatch time, the
-  receipts, the terminal marks, and the clock reading of the last settlement.
-  The copy to the final key is the guard's PUT, written as an intent before
-  the request is sent. Row-only steps may share a transaction; a provider
-  request is never inside one. A promotion nobody permitted is refused.
-- **Code today.** Native completion runs `create-final`, `copy-final`, and
-  `complete-final` on the final key before the SQL commit
-  (`hub-native/native/completion.rs:216`, `:244`, `:281`, `:347`, `:355`).
-  The runtime uses its own table, `native_direct_uploads`, with one row per
-  session and no guard, journal, or permission; each transaction is one
-  checked batch on that row with no provider request inside
-  (`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:273-315`). Its
-  transactions are: freeze with the frozen request
-  (`hub-native/native.rs:758-764`), a marker with fences before the final-key
-  write (`hub-native/native/completion.rs:384-409`), commit with target
-  settlement (`:355-357`), abort start (`:437-447`), and abort finish with
-  target release (`:477-486`). There is no `promoting` state, only the refusal
-  of a client abort once Complete is frozen.
-- **Status.** confirmed for the order of the final-key writes and the SQL
-  commit, and for the freeze, commit, and abort transactions; reported for the
-  table's batch discipline and the marker before the final-key write.
-- **Consequence.** The final key is written with no per-key ledger entry, so
-  nothing fences the key or keeps a receipt for a write whose answer was
-  lost. See UP-26 and UP-27.
-- **Support.** `Native.refines`, `Runtime.landing_reserved`, `native_refines`,
-  `runtime_one_writer`, `runtime_committed_has_object`,
-  `unpermitted_promotion_refused`.
-- **Kind.** correctness.
-
 ### UP-17 Nothing reconciles a session with its guard after a database restore
 
 - **Requires.** After a restore of the database the guard's book is the
@@ -220,18 +121,22 @@ matters.
   the guard has its token reissued and presented; left undispatched it settles
   as refused and the row then rolls back. The guard's storage and the journal
   are not restored with the database.
-- **Code today.** No restore handling exists in the direct-upload, guard,
-  journal, or reaper code; a search for restore, epoch, and generation found a
-  comment only
-  (`crates/hub/aos-hub-db/src/direct_upload/admission_validation.rs:234-235`).
+- **Code today.** `Database::reconcile_post_restore`
+  (`crates/hub/aos-hub-db/src/db/restore_fencing.rs:787`) now aborts
+  non-terminal restored `direct_upload_sessions` absent from
+  `PostRestoreReconciliationEvidence::confirmed_open_direct_upload_sessions`
+  before exiting post-restore quarantine (`LIFE-13` conforming), while
+  automated guard-led reconciliation (reading each key's external guard book
+  to adopt committed promotions, close orphan books, or reissue `promoting`
+  tokens) is not yet implemented.
   The row decides, with a guard readback as confirmation
   (`hub-native/authority.rs:476-488`); abort reads the row only
   (`db/abort.rs:47-55`); while abort-driven reservation release exists on the
   guard (`guard/state.rs:366-379`, `guard/runtime.rs:904-950`; see
   [Already conforming](#already-conforming), formerly `UP-7`),
-  no restore reconciliation drives it from the guard's book.
-- **Status.** reported. The guard's abort-release lines were read; the
-  rest comes from a survey and a search.
+  no automated restore reconciliation drives it from the guard's book.
+- **Status.** confirmed for `reconcile_post_restore` and the guard's
+  abort-release lines; reported for the remaining paths.
 - **Consequence.** A row restored to before its commit can be aborted, or
   reaped, while its bytes are at the final key; a reservation held for a
   session the database forgot is never released.
@@ -329,34 +234,6 @@ matters.
   `upload-whole/early-finish-forgets`, `upload-whole/early-finish-refused`.
 - **Kind.** correctness.
 
-### UP-27 Standalone native background unknown settlement is wired, without attempt stamps or a per-key guard
-
-- **Requires.** A request to the final key whose answer was lost is settled
-  by observing the provider after the dispatch wait, never by assuming either
-  outcome. From every reachable state the settlement is possible.
-- **Code today.** `settle_unknown_with_lag`
-  (`hub-native/native/completion.rs:508-774`) records
-  `pending_dispatched_at`, waits out a bounded `dispatch_lag_secs`, and
-  settles unknown `CreateStage`, `CreateFinal`, `CopyFinal`, and undispatched
-  (`notPerformed`) effects. `list_blocked_unknown_native_direct_uploads`
-  (`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:432`) and background
-  `blocked_unknown` recovery are now wired into `DirectUploadReaper`
-  (`service/direct_upload_reaper.rs`) and `NativeDirectUploadReapHook`
-  (`hub-native/reap_hook.rs`), so abandoned `blocked_unknown` native sessions
-  settle automatically without client `StatusBatch` polling. The remaining
-  gaps are that standalone native writes still lack monotonic attempt-stamp
-  metadata
-  ([EFF-3](effects.md#eff-3-guarded-r2-writes-stamp-attempt-numbers-while-external-s3-and-native-writes-do-not))
-  and a per-key guard ledger
-  ([UP-13](#up-13-the-standalone-native-runtime-writes-the-final-key-without-a-guard)).
-- **Status.** confirmed.
-- **Consequence.** Abandoned native `blocked_unknown` sessions now settle
-  automatically in the background, while identical-byte attempt-stamp proof
-  and per-key guard serialization remain open under `EFF-3` and `UP-13`.
-- **Support.** `runtime_unknown_settles`, `settle_pending`; vector
-  `upload-whole/unknown-write-settled`.
-- **Kind.** lifetime.
-
 ## Already conforming
 
 These were read in the code and match the specification (confirmed): a
@@ -402,4 +279,24 @@ in `instance_config` at `service/direct_upload_reaper.rs:314-350`); and
 expiry-order `(expires_at ASC, session_id ASC)` horizon-bounded scanning of
 `native_direct_uploads` (formerly `UP-20`:
 `list_expired_native_direct_uploads` at
-`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:388-415`).
+`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:388-415`); explicit
+direct-upload `promotion_state` (`'none' | 'promoting' | 'committed' |
+'rolled_back'`) and `promotion_deadline` columns (formerly `UP-2`:
+`crates/hub/aos-hub-db/src/db/migration-0023-direct-upload-reaper-leases-promoting.sql`,
+schema generation 32, enforced across `db/baseline.rs:208`, `:335`,
+`db/commit.rs:244`, `db/abort.rs:84`, `db/reaper.rs:90`, `:156`, `:285`,
+`:356`, and `db/load.rs:43-91`); owner-fenced durable reaper claim leases
+(`reaper_owner`, `reaper_lease_expires_at`) on `direct_upload_sessions` and
+`native_direct_uploads` with real canonical settlement receipt digests from
+`DirectUploadReapHook` (formerly `UP-5`: migration 0023,
+`db/reaper.rs:50-52`, `:227-390`, `service/direct_upload_reaper.rs`,
+`hub-native/reap_hook.rs`); and standalone native per-key serialization
+guards (`NativeFinalKeyGuards`, `hub-native/native.rs:47-114`), durable
+monotonic `x-amz-meta-aos-guard-attempt` stamps persisted in
+`instance_config`, pre-dispatch `pending_attempt` / `pending_dispatched_at`
+markers, and background `blocked_unknown` read-back settlement (formerly
+`UP-13` and `UP-27`: `hub-native/native/completion.rs:213-246`, `:508`,
+`:959`, `hub-native/native_provider.rs:28`, `:90`, `:211`,
+`service/direct_upload_reaper.rs`, `hub-native/reap_hook.rs`; cross-restore
+guard reconciliation and closure records remain tracked under `UP-17` and
+`UP-21`).
