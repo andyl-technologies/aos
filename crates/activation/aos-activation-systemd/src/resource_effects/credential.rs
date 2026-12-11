@@ -16,11 +16,13 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use rustix::fs::{StatVfsMountFlags, statfs, statvfs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    atomic_write, digest, key, normalized_path, private_directory, read_regular, state_path,
+    atomic_write, digest, key, normalized_path, private_directory, read_regular,
+    reject_symlink_ancestors, state_path,
 };
 
 const ENCRYPTED_ROOTS: [&str; 3] = [
@@ -29,8 +31,11 @@ const ENCRYPTED_ROOTS: [&str; 3] = [
     "/usr/lib/credstore.encrypted",
 ];
 const CLEAR_ROOT: &str = "/run/credentials/@system";
+const HOST_CLEAR_ROOT: &str = "/run/host/credentials";
 const VIEW_ROOT: &str = "/run/aos/credential-views";
 const LIMIT: u64 = 1_048_576;
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
+const TMPFS_MAGIC: i64 = 0x0102_1994;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +48,8 @@ struct Input {
     scope: String,
     #[serde(default)]
     encrypted: bool,
+    #[serde(default)]
+    container: bool,
 }
 
 fn system() -> String {
@@ -63,7 +70,55 @@ struct OwnedState {
     complete: bool,
 }
 
-fn source(input: &Input) -> Result<PathBuf> {
+fn validate_host_credential_custody(path: &Path, root: &Path, check_mount: bool) -> Result<()> {
+    reject_symlink_ancestors(path)?;
+
+    let root_meta = fs::symlink_metadata(root)
+        .with_context(|| format!("inspect host credential root {}", root.display()))?;
+    ensure!(
+        root_meta.is_dir() && !root_meta.file_type().is_symlink(),
+        "host credential root is not a real directory"
+    );
+    ensure!(
+        root_meta.uid() == 0 && (root_meta.permissions().mode() & 0o022) == 0,
+        "host credential root has untrusted ownership or write permissions"
+    );
+
+    if check_mount {
+        let fs_info = statfs(root)
+            .with_context(|| format!("statfs host credential root {}", root.display()))?;
+        let fs_type = i64::from(fs_info.f_type);
+        ensure!(
+            fs_type == RAMFS_MAGIC || fs_type == TMPFS_MAGIC,
+            "host credential root is not backed by ramfs or tmpfs"
+        );
+        let vfs_info = statvfs(root)
+            .with_context(|| format!("statvfs host credential root {}", root.display()))?;
+        ensure!(
+            vfs_info.f_flag.contains(StatVfsMountFlags::RDONLY),
+            "host credential root must be mounted read-only"
+        );
+    }
+
+    let leaf_meta = fs::symlink_metadata(path)
+        .with_context(|| format!("inspect host credential leaf {}", path.display()))?;
+    ensure!(
+        leaf_meta.is_file() && !leaf_meta.file_type().is_symlink(),
+        "host credential leaf is not a regular file"
+    );
+    ensure!(
+        leaf_meta.uid() == 0 && (leaf_meta.permissions().mode() & 0o077) == 0,
+        "host credential leaf has untrusted ownership or permissions"
+    );
+    Ok(())
+}
+
+fn resolve_source_in_roots(
+    input: &Input,
+    clear_root: &Path,
+    host_clear_root: &Path,
+    check_host_mount: bool,
+) -> Result<PathBuf> {
     ensure!(
         input.scope == "system",
         "user credential scope is unavailable"
@@ -83,7 +138,30 @@ fn source(input: &Input) -> Result<PathBuf> {
             "invalid credential name"
         );
         if !input.encrypted {
-            return Ok(Path::new(CLEAR_ROOT).join(name));
+            let system_candidate = clear_root.join(name);
+            if !input.container {
+                return Ok(system_candidate);
+            }
+            let host_candidate = host_clear_root.join(name);
+            let mut candidates = Vec::new();
+            if read_regular(&system_candidate, LIMIT)?.is_some() {
+                candidates.push((system_candidate.clone(), false));
+            }
+            if read_regular(&host_candidate, LIMIT)?.is_some() {
+                candidates.push((host_candidate, true));
+            }
+            ensure!(
+                candidates.len() <= 1,
+                "cleartext credential source is ambiguous across system and host roots"
+            );
+            return match candidates.pop() {
+                Some((path, true)) => {
+                    validate_host_credential_custody(&path, host_clear_root, check_host_mount)?;
+                    Ok(path)
+                }
+                Some((path, false)) => Ok(path),
+                None => Ok(system_candidate),
+            };
         }
         let mut candidates = Vec::new();
         for root in ENCRYPTED_ROOTS {
@@ -106,18 +184,33 @@ fn source(input: &Input) -> Result<PathBuf> {
             .as_deref()
             .context("credential resource missing")?,
     )?;
-    let roots: Vec<&str> = if input.encrypted {
-        ENCRYPTED_ROOTS.to_vec()
+    let mut roots: Vec<&Path> = if input.encrypted {
+        ENCRYPTED_ROOTS.iter().map(Path::new).collect()
     } else {
-        vec![CLEAR_ROOT, VIEW_ROOT]
+        vec![clear_root, Path::new(VIEW_ROOT)]
     };
+    if input.container && !input.encrypted {
+        roots.push(host_clear_root);
+    }
     ensure!(
         roots
             .iter()
-            .any(|root| path.starts_with(root) && path != Path::new(root)),
+            .any(|root| path.starts_with(root) && path != *root),
         "credential source is outside authorized roots"
     );
+    if input.container && !input.encrypted && path.starts_with(host_clear_root) {
+        validate_host_credential_custody(path, host_clear_root, check_host_mount)?;
+    }
     Ok(path.into())
+}
+
+fn source(input: &Input) -> Result<PathBuf> {
+    resolve_source_in_roots(
+        input,
+        Path::new(CLEAR_ROOT),
+        Path::new(HOST_CLEAR_ROOT),
+        true,
+    )
 }
 
 fn view(invocation: &Invocation) -> PathBuf {
@@ -362,5 +455,35 @@ mod tests {
             serde_json::from_value(json!({"name":"secret","encrypted":true})).unwrap();
         assert!(decrypt(None, b"ciphertext", &input).is_err());
         assert!(decrypt(Some("/usr/bin/systemd-creds"), b"ciphertext", &input).is_err());
+    }
+
+    #[test]
+    fn host_credentials_rejected_when_not_container_or_when_encrypted() {
+        let non_container: Input =
+            serde_json::from_value(json!({"resource":"/run/host/credentials/api-key"})).unwrap();
+        assert!(source(&non_container).is_err());
+
+        let encrypted_container: Input = serde_json::from_value(json!({
+            "resource":"/run/host/credentials/api-key",
+            "encrypted":true,
+            "container":true
+        }))
+        .unwrap();
+        assert!(source(&encrypted_container).is_err());
+    }
+
+    #[test]
+    fn container_cleartext_credential_fails_closed_on_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let clear = dir.path().join("clear");
+        let host = dir.path().join("host");
+        fs::create_dir_all(&clear).unwrap();
+        fs::create_dir_all(&host).unwrap();
+        fs::write(clear.join("token"), b"a").unwrap();
+        fs::write(host.join("token"), b"b").unwrap();
+
+        let input: Input =
+            serde_json::from_value(json!({"name":"token","container":true})).unwrap();
+        assert!(resolve_source_in_roots(&input, &clear, &host, false).is_err());
     }
 }

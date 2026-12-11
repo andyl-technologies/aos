@@ -512,6 +512,17 @@ pub fn procedure(ctx: ProcedureContext, request: &Request) -> Vec<Effect> {
                 Effect::Reply,
             ]);
         }
+        Request::ConfigSync(id) => {
+            out.extend([
+                Effect::Lock(*id),
+                Effect::Check(Check::Authorize),
+                Effect::Audit,
+            ]);
+            if ctx.active {
+                out.push(Effect::Call(HelperCall::RootfsConfigSync(*id)));
+            }
+            out.push(Effect::Reply);
+        }
     }
 
     out

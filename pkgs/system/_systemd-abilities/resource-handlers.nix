@@ -82,9 +82,20 @@ in {
         phase = "startup";
       };
     };
-    credential.operations.deliver.handler = {
-      inherit program;
-      phase = "startup";
+    credential.operations.deliver = {
+      handler = {
+        inherit program;
+        phase = "startup";
+      };
+      input = {
+        options.container = lib.mkOption {
+          type = lib.types.bool;
+          internal = true;
+          readOnly = true;
+          description = "Whether this deployment targets an AOS container or local sandbox.";
+        };
+        config.container = systemConfig.aos.initSystem.container;
+      };
     };
     # Local account databases must be ready before early manager services start.
     identity.operations = {

@@ -24,5 +24,6 @@
  "export": "/var/lib/aos-sandbox/sandboxes/999999999999/exports/x",
  "execSocket": "/run/aos-sandbox/999999999999/exec.sock",
  "egressChain": "e_999999999999",
+ "config": "/run/aos-sandbox/999999999999/config",
  "cache": "/var/lib/aos-sandbox/sandboxes/999999999999/caches/0",
  "access": "/var/lib/aos-sandbox/sandboxes/999999999999/access.json"}

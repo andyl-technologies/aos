@@ -337,18 +337,14 @@ pub(crate) async fn start_sandbox_locked(
         uid_base: policy.uid_base,
         init: policy.init.clone(),
     };
-    let config_bind_ro = if list_config_modules(id).is_empty() {
-        None
-    } else {
-        Some(format!("{}:/run/host/config", Item::Config.path(id)))
-    };
+    let has_host_config = !list_config_modules(id).is_empty();
     let start_unit_res = systemd
         .start_sandbox_unit(
             &host,
             &sbx.spec,
             &config.nspawn_bin,
             exec_sock_fd,
-            config_bind_ro.as_deref(),
+            has_host_config,
         )
         .await;
     // Always unstage secrets immediately once the unit starts or fails.

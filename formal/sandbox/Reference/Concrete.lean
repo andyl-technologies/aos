@@ -298,6 +298,7 @@ def request (verb : String) (id fresh : Nat) (name : Text) (seed : Bool) :
   | "share" => pure (.share id [])
   | "cache-clear" => pure (.cacheClear id)
   | "repair" => pure (.repair id)
+  | "config-sync" => pure (.configSync id)
   | other => throw s!"unknown verb {other}"
 
 def run (j : Json) : Except String Json := do
@@ -425,6 +426,7 @@ def run (j : Json) : Except String Json := do
     ("root", textJson (Runtime.path id .root)),
     ("store", textJson (Runtime.path id .store)),
     ("mnt", textJson (Runtime.path id .mnt)),
+    ("config", textJson (Runtime.path id .config)),
     ("execSocket", textJson (Runtime.path id .execSocket)),
     ("secret", textJson (Runtime.path id (.secret name))),
     ("socket", textJson (Runtime.path id (.socket name))),

@@ -249,6 +249,9 @@ def procedure (ctx : Context) : Wire.Request → List Effect
       [.write (.spec id), .reply]
   | .share id _ => [.lock id, .check .authorize, .audit, .write (.access id), .reply]
   | .cacheClear id => [.lock id, .check .authorize, .audit, .call (.rootfsCacheClear id), .reply]
+  | .configSync id =>
+    [.lock id, .check .authorize, .audit] ++ whenActive ctx [.call (.rootfsConfigSync id)] ++
+      [.reply]
 
 /-- What the daemon does for one sandbox directory when it starts. -/
 def recovery (id : Nat) (active : Bool) : List Effect :=

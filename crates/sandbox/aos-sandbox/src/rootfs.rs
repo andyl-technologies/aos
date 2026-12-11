@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::sys::{
     atomic_write_file, create_idmap_userns, lchown_path, mount_idmapped_bind,
-    mount_idmapped_bind_fd, reflink_copy_tree,
+    mount_idmapped_bind_fd, mount_idmapped_bind_with_beneath, reflink_copy_tree,
 };
 use crate::xfs::{set_project_inherit, set_project_quota};
 
@@ -73,6 +73,7 @@ pub fn run_rootfs_helper(args: &[String]) -> Result<(), (i32, String)> {
             cmd_fork(parsed.id, child, &job)
         }
         "cache-clear" => cmd_cache_clear(parsed.id),
+        "config-sync" => cmd_config_sync(parsed.id, &job),
         unknown => Err((2, format!("unknown verb `{unknown}`"))),
     }
 }
@@ -150,10 +151,17 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let root_dir = PathBuf::from(Runtime::Root.path(id));
     let store_dir = PathBuf::from(Runtime::Store.path(id));
     let mnt_dir = PathBuf::from(Runtime::Mnt.path(id));
+    let config_dir = PathBuf::from(Runtime::Config.path(id));
+    let config_modules_dir = config_dir.join("modules");
     if is_mountpoint(&root_dir) {
-        // Only treat `up` as already complete when `/work` and `/mnt` staging
-        // are also mounted; otherwise clean up partial crash residue first.
-        if is_mountpoint(&root_dir.join("work")) && is_mountpoint(&mnt_dir) {
+        // Only treat `up` as already complete when `/work`, `/mnt`, and
+        // `/run/host/config` staging mounts are all active; otherwise clean up
+        // partial crash residue first.
+        if is_mountpoint(&root_dir.join("work"))
+            && is_mountpoint(&mnt_dir)
+            && is_mountpoint(&config_dir)
+            && is_mountpoint(&config_modules_dir)
+        {
             return Ok(());
         }
         unmount_all_under(&rdir);
@@ -171,12 +179,14 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         &root_dir,
         &store_dir,
         &mnt_dir,
+        &config_dir,
     ] {
         fs::create_dir_all(dir).map_err(|e| (1, format!("mkdir {}: {e}", dir.display())))?;
     }
     let _ = fs::set_permissions(&rdir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&mnt_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755));
 
     // Create the slot's userns FD for ID-mapped mounts (`0..65536 -> uid_first`).
     let uid_first = host_uid(uid_base, slot, 0);
@@ -273,6 +283,7 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
             "mnt",
             "nix/store",
             "nix/var/nix/daemon-socket",
+            "run/host/config",
             "run/host/sockets",
             "etc",
         ] {
@@ -407,6 +418,98 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     run_mount_cmd(&["--bind", &m, &m])?;
     run_mount_cmd(&["--make-private", &m])?;
     run_mount_cmd(&["--make-shared", &m])?;
+
+    // 7. Make the `config` staging directory a shared mount in its own peer
+    //    group and mount `Item::Config` read-only onto its `modules/` child.
+    //    Linux only propagates mount events on child mountpoints into a slave
+    //    bind-mount (`--bind-ro=<Runtime::Config>:/run/host/config`), so live
+    //    `config-sync` swaps `config/modules` atomically with zero restart.
+    let cfg = config_dir.to_string_lossy();
+    run_mount_cmd(&["--bind", &cfg, &cfg])?;
+    run_mount_cmd(&["--make-private", &cfg])?;
+    run_mount_cmd(&["--make-shared", &cfg])?;
+
+    let persistent_config = PathBuf::from(Item::Config.path(id));
+    fs::create_dir_all(&persistent_config)
+        .map_err(|e| (1, format!("mkdir persistent config: {e}")))?;
+    let _ = fs::set_permissions(&persistent_config, fs::Permissions::from_mode(0o755));
+
+    fs::create_dir_all(&config_modules_dir)
+        .map_err(|e| (1, format!("mkdir config/modules: {e}")))?;
+    let _ = fs::set_permissions(&config_modules_dir, fs::Permissions::from_mode(0o755));
+
+    mount_idmapped_bind(
+        &persistent_config,
+        &config_modules_dir,
+        Some(userns_fd.as_fd()),
+        true,
+        true,
+        true,
+        false,
+    )
+    .map_err(|e| (1, format!("mount host config modules: {e}")))?;
+
+    Ok(())
+}
+
+fn cmd_config_sync(id: u64, job: &Value) -> Result<(), (i32, String)> {
+    let persistent_config = PathBuf::from(Item::Config.path(id));
+    fs::create_dir_all(&persistent_config)
+        .map_err(|e| (1, format!("mkdir persistent config: {e}")))?;
+    let _ = fs::set_permissions(&persistent_config, fs::Permissions::from_mode(0o755));
+
+    let config_dir = PathBuf::from(Runtime::Config.path(id));
+    if !config_dir.is_dir() {
+        return Err((
+            1,
+            format!("config staging dir {} not mounted", config_dir.display()),
+        ));
+    }
+
+    let modules_dir = config_dir.join("modules");
+    let already_mounted = is_mountpoint(&modules_dir);
+    if !already_mounted {
+        fs::create_dir_all(&modules_dir).map_err(|e| (1, format!("mkdir config/modules: {e}")))?;
+        let _ = fs::set_permissions(&modules_dir, fs::Permissions::from_mode(0o755));
+    }
+
+    let userns_fd = match (
+        job.get("slot").and_then(Value::as_u64),
+        job.get("uidBase").and_then(Value::as_u64),
+    ) {
+        (Some(slot), Some(uid_base)) => {
+            let uid_first = host_uid(uid_base, slot, 0);
+            Some(
+                create_idmap_userns(uid_first, UID_SPAN)
+                    .map_err(|e| (1, format!("create idmap userns: {e}")))?,
+            )
+        }
+        _ => None,
+    };
+
+    mount_idmapped_bind_with_beneath(
+        &persistent_config,
+        &modules_dir,
+        userns_fd.as_ref().map(AsFd::as_fd),
+        true,
+        true,
+        true,
+        false,
+        already_mounted,
+    )
+    .map_err(|e| (1, format!("sync host config mount: {e}")))?;
+
+    if already_mounted {
+        let c_mp = CString::new(modules_dir.to_string_lossy().as_bytes())
+            .map_err(|_| (1, "NUL in config/modules path".to_string()))?;
+        // SAFETY: Detaching the previous top mount after `MOVE_MOUNT_BENEATH`
+        // placed the replacement mount directly underneath it.
+        let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err((1, format!("detach old host config mount: {err}")));
+        }
+    }
 
     Ok(())
 }

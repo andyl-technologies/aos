@@ -14,12 +14,16 @@
 //!   overlays, and `--config` module loading.
 //! - [`lifecycle`]: sandbox lifecycle, query, snapshot, store, attachment,
 //!   export, network, sharing, and cache commands.
+//! - [`config`]: live host-layered `config sync` and in-guest `apm config`
+//!   porcelain (`status`, `list`, `add`, `replace`, `remove`, `diff`, `apply`,
+//!   `rollback`, `discard`).
 //! - [`exec`]: `exec`, `shell`, `job`, `forward`, `logs`, `events`, PTY/pipe
 //!   pumps, and signal forwarding.
 //! - [`transfer`]: workspace seed staging, Terrane seed-pack streaming,
 //!   sanitized Git copies, `export git-bundle`, and `inspect-files`.
 //! - [`format`]: human-readable table and key-value output formatters.
 
+mod config;
 mod exec;
 mod format;
 mod lifecycle;
@@ -168,6 +172,9 @@ fn execute_invocation(client: &CliClient<'_>, inv: &Invocation) -> Result<i32, (
         ["net", "allow"] | ["net", "deny"] => lifecycle::cmd_net_rule(client, inv),
         ["share"] => lifecycle::cmd_share(client, inv),
         ["unshare"] => lifecycle::cmd_unshare(client, inv),
+
+        ["config", "sync"] => config::cmd_config_sync(client, inv),
+        ["config", sub] => config::cmd_config_ctl(client, inv, sub),
 
         _ => Err((2, format!("unhandled command `{}`", words.join(" ")))),
     }

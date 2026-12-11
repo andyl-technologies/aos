@@ -99,6 +99,8 @@ pub enum Runtime<'a> {
     Store,
     /// Shared staging directory for attachment mounts.
     Mnt,
+    /// Shared staging directory for host-layered Nix configuration modules.
+    Config,
     /// PID 1 command `SOCK_SEQPACKET` socket (host-only, mode `0600`).
     ExecSocket,
     /// Directory holding staged secrets during start.
@@ -121,6 +123,7 @@ impl Runtime<'_> {
             Self::Root => "root".to_string(),
             Self::Store => "store".to_string(),
             Self::Mnt => "mnt".to_string(),
+            Self::Config => "config".to_string(),
             Self::ExecSocket => "exec.sock".to_string(),
             Self::Secrets => "secrets".to_string(),
             Self::Secret(name) => format!("secrets/{name}"),

@@ -154,6 +154,14 @@ in
         target = "poweroff.target";
       }
       {
+        path = "/usr/lib/aos-container/apply-host-config";
+        target = "${pkgs.aos-sandbox-guest}/libexec/aos-sandbox-guest/apply-host-config";
+      }
+      {
+        path = "/usr/lib/aos-container/host-config-ctl";
+        target = "${pkgs.aos-sandbox-guest}/libexec/aos-sandbox-guest/host-config-ctl";
+      }
+      {
         path = "/etc/systemd/system/exit.target";
         target = "poweroff.target";
       }

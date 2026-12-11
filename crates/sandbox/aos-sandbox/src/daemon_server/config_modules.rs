@@ -62,15 +62,11 @@ pub(crate) fn parse_config_modules(
 
 /// Atomically writes host-layered Nix configuration modules under
 /// `/var/lib/aos-sandbox/sandboxes/<id>/config/` (`0755`, files `0644`).
+///
+/// Always swaps in a fresh `0755` directory (even when `modules` is empty) so
+/// `aos-sbx-rootfs config-sync` always has a clean directory inode to mount.
 pub(crate) fn write_config_modules(id: u64, modules: &[(String, String)]) -> io::Result<()> {
     let target = PathBuf::from(Item::Config.path(id));
-    if modules.is_empty() {
-        if target.exists() {
-            fs::remove_dir_all(&target)?;
-        }
-        return Ok(());
-    }
-
     let staging = PathBuf::from(sandbox_dir(id)).join(".config.staging");
     let backup = PathBuf::from(sandbox_dir(id)).join(".config.old");
     if staging.exists() {

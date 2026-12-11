@@ -48,6 +48,7 @@ On the host's `/run`; gone at reboot.
 | `ID/root/` | The mounted root filesystem nspawn starts from (including local `/nix/var`). |
 | `ID/store/` | Writable XFS-quota `/nix/store` staging mount with read-only lower closure submounts; slave-bound at `/nix/store`. |
 | `ID/mnt/` | Attachment staging: one mount per attachment; slave-bound at `/mnt`. |
+| `ID/config/` | Host-layered Nix configuration staging (`modules/` submount); slave-bound read-only at `/run/host/config`. |
 | `ID/exec.sock` | PID 1's command socket (`Init`), mode 0600, never visible inside. |
 | `ID/secrets/NAME` | A secret value staged for one start; removed once the unit is active. |
 | `ID/sockets/NAME` | A forwarded socket's listener; the directory is bound at `/run/host/sockets`. |
@@ -130,6 +131,7 @@ inductive Runtime where
   | root
   | store
   | mnt
+  | config
   | execSocket
   | secrets
   | secret (name : Text)
@@ -141,6 +143,7 @@ def Runtime.relative : Runtime → Text
   | .root => t!"root"
   | .store => t!"store"
   | .mnt => t!"mnt"
+  | .config => t!"config"
   | .execSocket => t!"exec.sock"
   | .secrets => t!"secrets"
   | .secret name => t!"secrets/" ++ name
