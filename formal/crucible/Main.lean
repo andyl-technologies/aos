@@ -1,3 +1,6 @@
+import Reference.Authority
+import Reference.Campaign
+import Reference.Control
 import Reference.Core
 import Reference.Devices
 import Reference.FaultSignal
@@ -10,6 +13,7 @@ import Reference.RrBoundary
 import Reference.Run
 import Reference.Scheduler
 import Reference.Shmem
+import Reference.Store
 import Reference.TemporalGraph
 import Reference.Topology
 import Reference.Triggers
@@ -38,6 +42,10 @@ Lean theorems are proved about.
 | `Reference.FaultSignal` | Signal DAG evaluator, 2PC binding, mirrored sink, replay mode, `"fault-signal"` oracle | `Crucible.Engine.FaultSignal.*` |
 | `Reference.Triggers` | 5 quantifiers, deadlines, online/offline bisim, caches, `"triggers"` oracle | `Crucible.Engine.Trigger.*` |
 | `Reference.TemporalGraph` | Acyclic DAG, replay oracle, POR, symmetry, minimization, bisection, `"temporal-graph"` oracle | `Crucible.Engine.TemporalGraph.*` |
+| `Reference.Store` | CoW B-tree compaction, write-back journal, physical repair, RAM manifest, `"storage-gc"` oracle | `Crucible.Store`, `Crucible.Authority` |
+| `Reference.Authority` | 5-class `RunArena`, authority reap, attempt CAS, 9-phase hot-fork, 7-tier GC, transfer, `"authority"` oracle | `Crucible.Authority` |
+| `Reference.Campaign` | 19-fact CAS, `Strict` fleet equivalence, budget ledger, widening/PUCT/SMC, `"campaign"` oracle | `Crucible.Campaign` |
+| `Reference.Control` | `SessionLifecycle`, debug leases, `ReadOnlyGdbFilter`, `DebugGateway` swap, `"control-session"` oracle | `Crucible.Control`, `Crucible.DebugGateway` |
 | `Reference.Programs` | Nine-program boundary table | `Crucible.Programs` |
 | `Reference.Workload` | Workload User SDK, `DurableLog`, and `"spatial-pacing"` oracle | `Crucible.Workload.*` |
 | `Reference.Protocol` | `crucible.formal-oracle.v1` `serve` / `check-trace` | `Crucible.Core.Machine` |
@@ -51,6 +59,7 @@ def commands : List Command :=
     VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
     ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
     FaultSignal.commands ++ Triggers.commands ++ TemporalGraph.commands ++
+    Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++
     Workload.commands ++ Programs.commands
 
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
@@ -58,7 +67,8 @@ def oracles : List Protocol.OracleModel :=
   [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel,
    RamPaging.oracleModel, VmLifecycle.hotForkOracleModel, ProtocolRam.cnpOracleModel,
    Scheduler.oracleModel, FaultSignal.oracleModel, Triggers.oracleModel,
-   TemporalGraph.oracleModel, Workload.oracleModel]
+   TemporalGraph.oracleModel, Store.oracleModel, Authority.oracleModel,
+   Campaign.oracleModel, Control.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
   runMain "crucible-model" commands oracles args

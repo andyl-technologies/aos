@@ -877,6 +877,82 @@ pub enum FormalTraceEvent {
         /// `true` when the candidate was pruned/covered rather than expanded.
         pruned: bool,
     },
+
+    /// One packed-store or B-tree compaction phase transition completed.
+    StoreCompactionTransition {
+        /// Stable identifier of the content store or packed backend instance.
+        store_id: String,
+        /// Canonical compaction phase label (`"staging"`, `"pages_synced"`, `"swapped"`, `"crash"`).
+        phase: String,
+        /// Monotonic store index or compaction epoch number.
+        epoch: u64,
+        /// `true` when crash-safety invariants (durable publish before cleanup) held.
+        crash_safe: bool,
+    },
+
+    /// One generation-bound campaign garbage-collection tier transition completed.
+    CampaignGcTierTransition {
+        /// Stable identifier of the campaign or GC plan namespace.
+        campaign_id: String,
+        /// GC tier ordinal (`0` = journal/logical plan, `1..=7` = ascending lock/sweep tiers).
+        tier: u8,
+        /// Canonical GC phase label (`"planned"`, `"lock_tier"`, `"applying"`, `"complete"`, `"cancelled"`).
+        phase: String,
+        /// Cumulative number of objects swept at this transition boundary.
+        swept_objects: u64,
+    },
+
+    /// One operational attempt-state compare-and-swap was evaluated by the assignment ledger.
+    AuthorityAttemptCas {
+        /// Stable identifier of the campaign lineage or run owning the attempt.
+        run_id: String,
+        /// Stable identifier of the scoped attempt execution.
+        attempt_id: String,
+        /// Canonical expected prior state label (`"absent"`, `"running"`, `"paused_raw"`, etc.).
+        expected_state: String,
+        /// Canonical target state label (`"running"`, `"paused_promoted"`, `"completed"`, etc.).
+        next_state: String,
+        /// `true` when the compare-and-swap advanced state; `false` on conflict or rejection.
+        accepted: bool,
+    },
+
+    /// One control-plane session lifecycle state transition was observed.
+    SessionLifecycleTransition {
+        /// Stable identifier of the control session.
+        session_id: String,
+        /// Prior session lifecycle state label (`"loaded"`, `"running"`, `"paused"`, `"stopped"`).
+        from_state: String,
+        /// Resulting session lifecycle state label after applying the transition.
+        to_state: String,
+        /// `true` when the session was constrained to read-only inspection at this boundary.
+        read_only: bool,
+    },
+
+    /// One GPL-side debug-gateway backend replacement phase transition occurred.
+    DebugGatewaySwap {
+        /// Stable identifier of the debug gateway instance.
+        gateway_id: String,
+        /// Canonical swap phase label (`"prepare"`, `"verify"`, `"commit"`, `"abort"`, `"release_old"`).
+        phase: String,
+        /// Monotonic backend replacement generation number.
+        generation: u64,
+        /// `true` when the replacement boundary preserved atomic GDB transport continuity.
+        atomic: bool,
+    },
+
+    /// One immutable campaign fact was durably committed with updated budget accounting.
+    CampaignFactCommitted {
+        /// Stable identifier of the campaign lineage or name.
+        campaign_id: String,
+        /// Canonical fact kind label (`"control_requested"`, `"attempt_admitted"`, etc.).
+        fact_kind: String,
+        /// Monotonic fact or snapshot sequence number for this campaign.
+        sequence: u64,
+        /// Cumulative budget units spent after committing this fact.
+        budget_spent: u64,
+        /// Configured budget ceiling in the same units.
+        budget_limit: u64,
+    },
 }
 
 impl FormalTraceEvent {
@@ -908,7 +984,10 @@ impl FormalTraceEvent {
             | Self::LinkStateChanged { .. }
             | Self::TopologyEpochChanged { .. } => TraceChannel::NET_FRAMES,
             Self::DiskOpObserved { .. } => TraceChannel::DISK_IO,
-            Self::NodeLifecycleObserved { .. } => TraceChannel::LIFECYCLE,
+            Self::NodeLifecycleObserved { .. }
+            | Self::AuthorityAttemptCas { .. }
+            | Self::SessionLifecycleTransition { .. }
+            | Self::DebugGatewaySwap { .. } => TraceChannel::LIFECYCLE,
             Self::AppliedFaultObserved { .. }
             | Self::FaultBinding2pcTransition { .. }
             | Self::FaultMirrorActionSynced { .. } => TraceChannel::FAULT_SIGNAL,
@@ -920,6 +999,10 @@ impl FormalTraceEvent {
             Self::HotForkPhaseTransition { .. } | Self::CheckpointEpochTransition { .. } => {
                 TraceChannel::HOT_FORK_CKPT
             }
+            Self::StoreCompactionTransition { .. } | Self::CampaignGcTierTransition { .. } => {
+                TraceChannel::STORAGE_GC
+            }
+            Self::CampaignFactCommitted { .. } => TraceChannel::CAMPAIGN,
         }
     }
 
@@ -963,6 +1046,12 @@ impl FormalTraceEvent {
             Self::TriggerAssertionTransition { .. } => "trigger_assertion_transition",
             Self::EventuallyObligationTransition { .. } => "eventually_obligation_transition",
             Self::SearchGraphFrontierEvent { .. } => "search_graph_frontier_event",
+            Self::StoreCompactionTransition { .. } => "store_compaction_transition",
+            Self::CampaignGcTierTransition { .. } => "campaign_gc_tier_transition",
+            Self::AuthorityAttemptCas { .. } => "authority_attempt_cas",
+            Self::SessionLifecycleTransition { .. } => "session_lifecycle_transition",
+            Self::DebugGatewaySwap { .. } => "debug_gateway_swap",
+            Self::CampaignFactCommitted { .. } => "campaign_fact_committed",
         }
     }
 }
@@ -970,10 +1059,11 @@ impl FormalTraceEvent {
 /// Cloneable, `Debug`-compatible slot holding an optional [`FormalEventSink`].
 ///
 /// Centralizes channel-mask gating and panic isolation (`catch_unwind`) so
-/// engine components incur zero allocation and zero perturbation when no sink
-/// is attached or when the target channel is disabled.
+/// engine and control-plane components incur zero allocation and zero
+/// perturbation when no sink is attached or when the target channel is
+/// disabled.
 #[derive(Clone, Default)]
-pub(crate) struct FormalSinkSlot {
+pub struct FormalSinkSlot {
     sink: Option<Arc<dyn FormalEventSink>>,
 }
 
@@ -991,23 +1081,26 @@ impl fmt::Debug for FormalSinkSlot {
 
 impl FormalSinkSlot {
     /// Creates an empty slot with no attached sink.
-    pub(crate) const fn none() -> Self {
+    #[must_use]
+    pub const fn none() -> Self {
         Self { sink: None }
     }
 
     /// Replaces or clears the attached sink.
-    pub(crate) fn set(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+    pub fn set(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
         self.sink = sink;
     }
 
     /// Returns a cloned handle to the currently attached sink, if any.
-    pub(crate) fn cloned_sink(&self) -> Option<Arc<dyn FormalEventSink>> {
+    #[must_use]
+    pub fn cloned_sink(&self) -> Option<Arc<dyn FormalEventSink>> {
         self.sink.as_ref().map(Arc::clone)
     }
 
     /// Reports whether a sink is attached and enables `channel`.
     #[inline]
-    pub(crate) fn is_enabled(&self, channel: TraceChannel) -> bool {
+    #[must_use]
+    pub fn is_enabled(&self, channel: TraceChannel) -> bool {
         self.sink
             .as_ref()
             .is_some_and(|sink| sink.channel_mask().contains(channel))
@@ -1016,7 +1109,7 @@ impl FormalSinkSlot {
     /// Emits a lazily constructed [`FormalTraceEvent`] if a sink is attached
     /// and enables `channel`, isolating any sink panic via `catch_unwind`.
     #[inline]
-    pub(crate) fn emit(&self, channel: TraceChannel, make: impl FnOnce() -> FormalTraceEvent) {
+    pub fn emit(&self, channel: TraceChannel, make: impl FnOnce() -> FormalTraceEvent) {
         let Some(sink) = &self.sink else {
             return;
         };
@@ -2045,6 +2138,136 @@ mod tests {
             let decoded: FormalTraceEvent = serde_json::from_str(line)?;
             assert_eq!(&decoded, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn m6_store_authority_campaign_and_control_events_roundtrip_and_respect_masks() -> TestResult {
+        let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
+            (
+                FormalTraceEvent::StoreCompactionTransition {
+                    store_id: "packed-store-0".to_owned(),
+                    phase: "swapped".to_owned(),
+                    epoch: 4,
+                    crash_safe: true,
+                },
+                TraceChannel::STORAGE_GC,
+                "store_compaction_transition",
+            ),
+            (
+                FormalTraceEvent::CampaignGcTierTransition {
+                    campaign_id: "campaign/alpha".to_owned(),
+                    tier: 1,
+                    phase: "complete".to_owned(),
+                    swept_objects: 12,
+                },
+                TraceChannel::STORAGE_GC,
+                "campaign_gc_tier_transition",
+            ),
+            (
+                FormalTraceEvent::AuthorityAttemptCas {
+                    run_id: "lineage/1".to_owned(),
+                    attempt_id: "attempt/7".to_owned(),
+                    expected_state: "paused_raw".to_owned(),
+                    next_state: "checkpoint_promoting".to_owned(),
+                    accepted: true,
+                },
+                TraceChannel::LIFECYCLE,
+                "authority_attempt_cas",
+            ),
+            (
+                FormalTraceEvent::SessionLifecycleTransition {
+                    session_id: "session/42".to_owned(),
+                    from_state: "loaded".to_owned(),
+                    to_state: "paused".to_owned(),
+                    read_only: false,
+                },
+                TraceChannel::LIFECYCLE,
+                "session_lifecycle_transition",
+            ),
+            (
+                FormalTraceEvent::DebugGatewaySwap {
+                    gateway_id: "debug-gateway-0".to_owned(),
+                    phase: "commit".to_owned(),
+                    generation: 2,
+                    atomic: true,
+                },
+                TraceChannel::LIFECYCLE,
+                "debug_gateway_swap",
+            ),
+            (
+                FormalTraceEvent::CampaignFactCommitted {
+                    campaign_id: "campaign/alpha".to_owned(),
+                    fact_kind: "attempt_admitted".to_owned(),
+                    sequence: 9,
+                    budget_spent: 3,
+                    budget_limit: 16,
+                },
+                TraceChannel::CAMPAIGN,
+                "campaign_fact_committed",
+            ),
+        ];
+
+        let storage_sink = VecFormalEventSink::new(TraceChannel::STORAGE_GC.mask());
+        let lifecycle_only_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let campaign_sink = VecFormalEventSink::new(TraceChannel::CAMPAIGN.mask());
+        let lifecycle_profile_sink = VecFormalEventSink::from_profile(TraceProfile::Lifecycle);
+
+        for (event, expected_channel, expected_kind) in &cases {
+            assert_eq!(event.channel(), *expected_channel);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            storage_sink.record(event.clone());
+            lifecycle_only_sink.record(event.clone());
+            campaign_sink.record(event.clone());
+            lifecycle_profile_sink.record(event.clone());
+        }
+
+        assert_eq!(storage_sink.len(), 2);
+        assert_eq!(lifecycle_only_sink.len(), 3);
+        assert_eq!(campaign_sink.len(), 1);
+        // TraceProfile::Lifecycle enables BARRIER, LIFECYCLE, HOT_FORK_CKPT,
+        // RAM_PAGING, STORAGE_GC, and CAMPAIGN.
+        assert_eq!(lifecycle_profile_sink.len(), 6);
+
+        let ndjson = lifecycle_profile_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, (expected, _, _)) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+
+        // Cross-check crate-local wire encoders against FormalTraceEvent deserialization.
+        let store_obs = crucible_store::content_store::PackedCompactionObservation {
+            store_id: "packed-store-0".to_owned(),
+            phase: "swapped",
+            epoch: 4,
+            crash_safe: true,
+        };
+        let decoded_store: FormalTraceEvent =
+            serde_json::from_str(&store_obs.to_formal_trace_json())?;
+        assert_eq!(decoded_store, cases[0].0);
+
+        let campaign_obs = crucible_campaign::CampaignFactCommitObservation {
+            campaign_id: "campaign/alpha".to_owned(),
+            fact_kind: "attempt_admitted".to_owned(),
+            sequence: 9,
+            budget_spent: 3,
+            budget_limit: 16,
+        };
+        let decoded_campaign: FormalTraceEvent =
+            serde_json::from_str(&campaign_obs.to_formal_trace_json()?)?;
+        assert_eq!(decoded_campaign, cases[5].0);
         Ok(())
     }
 }

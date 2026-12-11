@@ -913,6 +913,32 @@ pub enum CampaignFact {
 }
 
 impl CampaignFact {
+    /// Returns the canonical `snake_case` formal-trace label for this fact kind.
+    #[must_use]
+    pub const fn formal_kind_label(&self) -> &'static str {
+        match self {
+            Self::CampaignDerived(_) => "campaign_derived",
+            Self::ChoiceOpportunityDiscovered { .. } => "choice_opportunity_discovered",
+            Self::BranchRequestAccepted { .. } => "branch_request_accepted",
+            Self::PlannerAdvanced(_) => "planner_advanced",
+            Self::ProposalIssued(_) => "proposal_issued",
+            Self::AttemptAdmitted(_) => "attempt_admitted",
+            Self::AttemptClosed { .. } => "attempt_closed",
+            Self::ObservationCredited(_) => "observation_credited",
+            Self::FindingPublished(_) => "finding_published",
+            Self::ObjectiveEvaluationPublished(_) => "objective_evaluation_published",
+            Self::PolicyActivated(_) => "policy_activated",
+            Self::BudgetGranted(_) => "budget_granted",
+            Self::ControlRequested(_) => "control_requested",
+            Self::PinChanged(_) => "pin_changed",
+            Self::PinCommandAccepted(_) => "pin_command_accepted",
+            Self::DiscoveryRequested(_) => "discovery_requested",
+            Self::SavepointCaptureRequested(_) => "savepoint_capture_requested",
+            Self::SavepointCaptureResolved(_) => "savepoint_capture_resolved",
+            Self::SavepointContinuationSelected(_) => "savepoint_continuation_selected",
+        }
+    }
+
     pub(crate) const fn schema_version(&self) -> u32 {
         CAMPAIGN_FACT_SCHEMA_VERSION
     }

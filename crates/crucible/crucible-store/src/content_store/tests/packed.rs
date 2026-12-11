@@ -611,3 +611,68 @@ fn packed_btree_auto_compacts_under_put_delete_churn() {
     let accounting = reopened.accounting().expect("accounting after churn");
     assert_eq!(accounting.logical_objects(), 1);
 }
+
+#[test]
+fn packed_compaction_observer_emits_transitions_with_zero_perturbation() {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    fn run_repack(
+        observer: Option<PackedCompactionObserver>,
+    ) -> (PackedStorageAccounting, u64, bool) {
+        let dir = TempDir::new().expect("tempdir");
+        let mut store =
+            PackedBlobBackend::open("packed-m6", dir.path(), 64 * 1024).expect("open packed store");
+        store.set_compaction_observer(observer);
+        for index in 0_u8..3 {
+            let bytes = vec![index.wrapping_add(1); 128];
+            let id = ContentId::for_bytes(ObjectKind::RamExtent, 1, &bytes);
+            put_bytes(&store, id, &bytes).expect("put object");
+        }
+        let plan = store.plan_repack().expect("plan repack");
+        let report = store.apply_repack(&plan).expect("apply repack");
+        (report.after(), report.removed_packs(), report.replayed())
+    }
+
+    let baseline = run_repack(None);
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let observed = run_repack(Some(Arc::new(move |event| {
+        sink.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+    })));
+    assert_eq!(observed, baseline);
+
+    let panicked = run_repack(Some(Arc::new(|_event| {
+        panic!("observer panic must not perturb packed repack");
+    })));
+    assert_eq!(panicked, baseline);
+
+    let recorded = events
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].store_id, "packed-m6");
+    assert_eq!(recorded[0].phase, "staging");
+    assert!(recorded[0].crash_safe);
+    assert_eq!(recorded[1].phase, "pages_synced");
+    assert_eq!(recorded[1].epoch, recorded[0].epoch + 1);
+    assert!(recorded[1].crash_safe);
+    assert_eq!(recorded[2].phase, "swapped");
+    assert_eq!(recorded[2].epoch, recorded[1].epoch);
+    assert!(recorded[2].crash_safe);
+
+    for event in &recorded {
+        let wire = event.to_formal_trace_json();
+        assert!(
+            wire.starts_with(
+                "{\"kind\":\"store_compaction_transition\",\"store_id\":\"packed-m6\","
+            )
+        );
+        assert!(wire.contains(&format!("\"phase\":\"{}\"", event.phase)));
+        assert!(wire.contains(&format!("\"epoch\":{}", event.epoch)));
+        assert!(wire.ends_with(",\"crash_safe\":true}"));
+    }
+}

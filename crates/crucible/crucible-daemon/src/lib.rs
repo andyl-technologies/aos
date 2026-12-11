@@ -182,7 +182,8 @@ pub use assignment_ledger::{
     AssignmentRetentionVisitorError, AttemptExecutionKey, AttemptExecutionOrigin,
     AttemptRuntimeState, AttemptStateCas, CheckpointPromotionExecutionBasis,
     CompletedFindingCandidate, DirectoryAssignmentLedger, ExactCheckpointResumeBasis,
-    MemoryAssignmentLedger, PausedCheckpointPhase, visit_directory_attempt_states_bounded,
+    MemoryAssignmentLedger, PausedCheckpointPhase, emit_attempt_cas_event,
+    visit_directory_attempt_states_bounded,
 };
 pub use automatic_finding_runner::{
     AutomaticFindingDeterminismProbe, AutomaticFindingDeterminismProbeDisposition,
@@ -237,8 +238,8 @@ pub use campaign_gc::{
     CampaignGcRootSetId, DirectoryCampaignGcJournal, MAX_CAMPAIGN_GC_BACKEND_ID_BYTES,
     MAX_CAMPAIGN_GC_MANIFEST_ENTRIES, MAX_CAMPAIGN_GC_PHYSICAL_INVENTORIES,
     MAX_CAMPAIGN_GC_PLAN_BYTES, apply_single_host_campaign_gc,
-    apply_single_host_campaign_gc_with_transfers, plan_single_host_campaign_gc,
-    plan_single_host_campaign_gc_with_transfers,
+    apply_single_host_campaign_gc_with_transfers, emit_campaign_gc_tier_transition,
+    plan_single_host_campaign_gc, plan_single_host_campaign_gc_with_transfers,
 };
 #[cfg(target_os = "linux")]
 pub use campaign_gc::{

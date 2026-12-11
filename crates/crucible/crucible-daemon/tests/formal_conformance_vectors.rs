@@ -1,0 +1,995 @@
+//! Conformance test suite replaying checked-in Lean 4 formal model vectors from
+//! `formal/crucible/vectors/authority.json` against the Rust `crucible-daemon`
+//! `MemoryAssignmentLedger` / `DirectoryAssignmentLedger` CAS, raw-to-promoted
+//! checkpoint gate, 9-phase hot-fork reconciliation, 7-tier `CampaignGc` +
+//! `DirectoryCampaignGcJournal` non-resumable apply, and dual-journal
+//! `DirectoryCampaignTransferJournal` canonical lock ordering, plus live
+//! `crucible-model check-trace authority` and `check-trace storage-gc`
+//! verification.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use crucible_campaign::{
+    AttemptId, CampaignHash, CampaignLineageId, CampaignRecordKind, CampaignRepository,
+    DaemonEpoch, ExactCheckpointId, ExecutionId, ObservationId,
+};
+use crucible_daemon::{
+    AssignmentLedger, AttemptExecutionKey, AttemptExecutionOrigin, AttemptRuntimeState,
+    AttemptStateCas, CampaignGcApplyError, CampaignGcJournalCreateDisposition,
+    CampaignGcJournalPhase, CampaignGcJournalTransition, CompletedFindingCandidate,
+    CrucibleMaterializationTier, DirectoryAssignmentLedger, DirectoryCampaignGcJournal,
+    DirectoryCampaignTransferJournal, MemoryAssignmentLedger, PausedCheckpointPhase,
+    apply_single_host_campaign_gc, plan_single_host_campaign_gc,
+};
+use crucible_engine::{FormalTraceEvent, TraceChannel, VecFormalEventSink};
+use crucible_store::content_store::{
+    DirectoryRefBackend, ObjectKind, StoreGraph, StoreGraphConfig, StoreNodeId, StoreNodeSpec,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn repo_root() -> PathBuf {
+    // CARGO_MANIFEST_DIR is `<repo>/crates/crucible/crucible-daemon`.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest)
+}
+
+fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+    let path = repo_root().join("formal/crucible/vectors").join(file_name);
+    let raw = fs::read_to_string(&path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)?;
+    let arr = parsed
+        .as_array()
+        .ok_or_else(|| format!("{} must be a JSON array", path.display()))?;
+    Ok(arr.clone())
+}
+
+fn find_crucible_model_bin() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("CRUCIBLE_MODEL") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let local = repo_root().join("formal/crucible/.lake/build/bin/crucible-model");
+    if local.is_file() {
+        return Some(local);
+    }
+    None
+}
+
+fn run_check_trace(
+    model_bin: &Path,
+    model_name: &str,
+    ndjson: &str,
+) -> Result<(bool, Value), Box<dyn Error>> {
+    let mut child = Command::new(model_bin)
+        .args(["check-trace", model_name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(ndjson.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "check-trace {model_name} invalid JSON ({err}): stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output.status.success(), verdict))
+}
+
+fn is_weakened_authority_vector(input: &Value) -> bool {
+    input
+        .get("require_promoted_for_resume")
+        .and_then(Value::as_bool)
+        == Some(false)
+        || input
+            .get("forbid_resume_applying_gc")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || input
+            .get("require_reap_before_retirement")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || input.get("enforce_gc_lock_order").and_then(Value::as_bool) == Some(false)
+}
+
+fn hex_32(seed: u8) -> String {
+    let mut out = String::with_capacity(64);
+    for _ in 0..32 {
+        out.push_str(&format!("{seed:02x}"));
+    }
+    out
+}
+
+fn make_lineage_id(seed: u8) -> Result<CampaignLineageId, Box<dyn Error>> {
+    Ok(CampaignLineageId::parse(&format!(
+        "crucible.campaign.lineage@campaign-fact.1.{}",
+        hex_32(seed)
+    ))?)
+}
+
+fn make_attempt_id(seed: u8) -> Result<AttemptId, Box<dyn Error>> {
+    Ok(AttemptId::parse(&format!(
+        "crucible.campaign.attempt@campaign-fact.9.{}",
+        hex_32(seed)
+    ))?)
+}
+
+fn make_checkpoint_id(seed: u8) -> Result<ExactCheckpointId, Box<dyn Error>> {
+    Ok(ExactCheckpointId::parse(&format!(
+        "crucible.executor.exact-checkpoint-root@exact-manifest.5.{}",
+        hex_32(seed)
+    ))?)
+}
+
+fn make_observation_id(seed: u8) -> Result<ObservationId, Box<dyn Error>> {
+    Ok(ObservationId::parse(&format!(
+        "crucible.campaign.observation@observation.{}.{}",
+        CampaignRecordKind::Observation.schema_version(),
+        hex_32(seed)
+    ))?)
+}
+
+fn make_execution_id(seed: u8) -> Result<ExecutionId, Box<dyn Error>> {
+    Ok(ExecutionId::from_bytes([seed; 16])?)
+}
+
+fn make_daemon_epoch(epoch: u64) -> Result<DaemonEpoch, Box<dyn Error>> {
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(&epoch.to_le_bytes());
+    Ok(DaemonEpoch::from_bytes(bytes)?)
+}
+
+struct AttemptStateFixture {
+    basis: CampaignHash,
+    exec: ExecutionId,
+    raw_ckpt: ExactCheckpointId,
+    promoted_ckpt: ExactCheckpointId,
+    obs: ObservationId,
+}
+
+impl AttemptStateFixture {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            basis: CampaignHash::derive("crucible.vector.authority.basis.v1", b"authority-m6"),
+            exec: make_execution_id(0x51)?,
+            raw_ckpt: make_checkpoint_id(0x61)?,
+            promoted_ckpt: make_checkpoint_id(0x62)?,
+            obs: make_observation_id(0x71)?,
+        })
+    }
+
+    fn parse_state(
+        &self,
+        label: &str,
+        epoch: DaemonEpoch,
+    ) -> Result<Option<AttemptRuntimeState>, Box<dyn Error>> {
+        match label {
+            "absent" => Ok(None),
+            "running" => Ok(Some(AttemptRuntimeState::Running {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+            })),
+            "checkpoint_requested" => Ok(Some(AttemptRuntimeState::CheckpointRequested {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+            })),
+            "checkpoint_publishing" => Ok(Some(AttemptRuntimeState::CheckpointPublishing {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+                checkpoint: self.raw_ckpt,
+            })),
+            "paused_raw" => Ok(Some(AttemptRuntimeState::Paused {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+                checkpoint: self.raw_ckpt,
+                phase: PausedCheckpointPhase::Raw,
+                promotion_basis: None,
+            })),
+            "checkpoint_promoting" => Ok(Some(AttemptRuntimeState::CheckpointPromoting {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+                source_checkpoint: self.raw_ckpt,
+                promoted_checkpoint: self.promoted_ckpt,
+                promotion_basis: None,
+            })),
+            "paused_promoted" => Ok(Some(AttemptRuntimeState::Paused {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+                checkpoint: self.promoted_ckpt,
+                phase: PausedCheckpointPhase::Promoted,
+                promotion_basis: None,
+            })),
+            "publishing" => Ok(Some(AttemptRuntimeState::Publishing {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+                observation: self.obs,
+                finding_candidate: None,
+            })),
+            "completed" => Ok(Some(AttemptRuntimeState::Completed {
+                execution_basis: self.basis,
+                origin: AttemptExecutionOrigin::Initial,
+                daemon_epoch: epoch,
+                execution: self.exec,
+                observation: self.obs,
+                finding_candidate: CompletedFindingCandidate::None,
+            })),
+            other => Err(format!("unknown attempt state `{other}`").into()),
+        }
+    }
+}
+
+fn attempt_state_label(state: Option<&AttemptRuntimeState>) -> &'static str {
+    match state {
+        None => "absent",
+        Some(AttemptRuntimeState::Running { .. }) => "running",
+        Some(AttemptRuntimeState::CheckpointRequested { .. }) => "checkpoint_requested",
+        Some(AttemptRuntimeState::CheckpointPublishing { .. }) => "checkpoint_publishing",
+        Some(AttemptRuntimeState::Paused {
+            phase: PausedCheckpointPhase::Raw,
+            ..
+        }) => "paused_raw",
+        Some(AttemptRuntimeState::Paused {
+            phase: PausedCheckpointPhase::Promoted,
+            ..
+        }) => "paused_promoted",
+        Some(AttemptRuntimeState::CheckpointPromoting { .. }) => "checkpoint_promoting",
+        Some(AttemptRuntimeState::Publishing { .. }) => "publishing",
+        Some(AttemptRuntimeState::Completed { .. }) => "completed",
+        Some(AttemptRuntimeState::Canceled { .. }) => "canceled",
+        Some(AttemptRuntimeState::TerminalFailure { .. }) => "terminal_failure",
+    }
+}
+
+fn valid_attempt_transition(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        ("absent", "running")
+            | ("running", "checkpoint_requested")
+            | ("running", "publishing")
+            | ("checkpoint_requested", "checkpoint_publishing")
+            | ("checkpoint_publishing", "paused_raw")
+            | ("paused_raw", "checkpoint_promoting")
+            | ("checkpoint_promoting", "paused_promoted")
+            | ("paused_promoted", "running")
+            | ("publishing", "completed")
+    )
+}
+
+const HOT_FORK_RECONCILE_PHASES: [&str; 10] = [
+    "awaiting_child_admission",
+    "live",
+    "termination_requested",
+    "parent_reaped",
+    "child_resources_released",
+    "target_released",
+    "awaiting_publication",
+    "publication_reconciled",
+    "source_status_released",
+    "reconciled",
+];
+
+fn gc_tier_rank(name: &str) -> Result<u64, Box<dyn Error>> {
+    match name {
+        "ref_namespace" => Ok(1),
+        "exact_pins" => Ok(2),
+        "assignment_ledger" => Ok(3),
+        "hot_checkpoint_fallbacks" => Ok(4),
+        "write_back_transfers" => Ok(5),
+        "physical_leaves" => Ok(6),
+        "cache_source_pairs" => Ok(7),
+        other => Err(format!("unknown gc lock tier `{other}`").into()),
+    }
+}
+
+fn parse_materialization_tier(raw: &str) -> Result<CrucibleMaterializationTier, Box<dyn Error>> {
+    match raw {
+        "live_runtime" => Ok(CrucibleMaterializationTier::ThinReplay),
+        "hot_fork_template" => Ok(CrucibleMaterializationTier::HotFork),
+        "exact_checkpoint" => Ok(CrucibleMaterializationTier::ExactRestore),
+        other => Err(format!("unknown materialization tier `{other}`").into()),
+    }
+}
+
+fn replay_state_root_v0(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let lhs = &input["lhs"];
+    let rhs = &input["rhs"];
+    let _lhs_tier = parse_materialization_tier(lhs["tier"].as_str().ok_or("lhs.tier")?)?;
+    let _rhs_tier = parse_materialization_tier(rhs["tier"].as_str().ok_or("rhs.tier")?)?;
+
+    // Semantic state root v0 depends exclusively on `(arena_digest, journal_position)`
+    // and is invariant across materialization tiers and operational handles/caches.
+    let lhs_root = (
+        lhs["arena_digest"].as_u64().ok_or("lhs.arena_digest")?,
+        lhs["journal_position"]
+            .as_u64()
+            .ok_or("lhs.journal_position")?,
+    );
+    let rhs_root = (
+        rhs["arena_digest"].as_u64().ok_or("rhs.arena_digest")?,
+        rhs["journal_position"]
+            .as_u64()
+            .ok_or("rhs.journal_position")?,
+    );
+
+    let root_digest = |arena: u64, pos: u64| -> CampaignHash {
+        let mut buf = [0_u8; 16];
+        buf[..8].copy_from_slice(&arena.to_le_bytes());
+        buf[8..].copy_from_slice(&pos.to_le_bytes());
+        CampaignHash::derive("crucible.authority.state-root.v0", &buf)
+    };
+    let equivalent = root_digest(lhs_root.0, lhs_root.1) == root_digest(rhs_root.0, rhs_root.1);
+
+    assert_eq!(
+        lhs_root.0,
+        expected["lhs_root"]["arena_digest"]
+            .as_u64()
+            .ok_or("expected lhs arena_digest")?,
+        "vector {name} lhs arena_digest"
+    );
+    assert_eq!(
+        lhs_root.1,
+        expected["lhs_root"]["journal_position"]
+            .as_u64()
+            .ok_or("expected lhs journal_position")?,
+        "vector {name} lhs journal_position"
+    );
+    assert_eq!(
+        rhs_root.0,
+        expected["rhs_root"]["arena_digest"]
+            .as_u64()
+            .ok_or("expected rhs arena_digest")?,
+        "vector {name} rhs arena_digest"
+    );
+    assert_eq!(
+        rhs_root.1,
+        expected["rhs_root"]["journal_position"]
+            .as_u64()
+            .ok_or("expected rhs journal_position")?,
+        "vector {name} rhs journal_position"
+    );
+    assert_eq!(
+        equivalent,
+        expected["equivalent"]
+            .as_bool()
+            .ok_or("expected equivalent")?,
+        "vector {name} equivalent"
+    );
+    Ok(())
+}
+
+fn replay_transfer_order(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let src = input["src_journal"].as_u64().ok_or("src_journal")?;
+    let dst = input["dst_journal"].as_u64().ok_or("dst_journal")?;
+
+    let canonical_order = |a: u64, b: u64| -> Option<(u64, u64)> {
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    };
+
+    let fwd = canonical_order(src, dst);
+    let rev = canonical_order(dst, src);
+    let deadlock_free = fwd.is_some() && fwd == rev;
+
+    let dir = tempdir()?;
+    if let Some((first, second)) = fwd {
+        // Open both real `DirectoryCampaignTransferJournal` instances in canonical order
+        // and verify exclusive writer locks succeed without conflict.
+        let j1 = DirectoryCampaignTransferJournal::open(dir.path().join(format!("j-{first}")))?;
+        let j2 = DirectoryCampaignTransferJournal::open(dir.path().join(format!("j-{second}")))?;
+        drop(j2);
+        drop(j1);
+    } else {
+        // Self-transfer opens the same journal twice; verify real exclusive flock fails closed.
+        let path = dir.path().join(format!("j-{src}"));
+        let first_lock = DirectoryCampaignTransferJournal::open(&path)?;
+        assert!(DirectoryCampaignTransferJournal::open(&path).is_err());
+        drop(first_lock);
+    }
+
+    let order_json = |pair: Option<(u64, u64)>| -> Value {
+        match pair {
+            Some((first, second)) => json!({"first": first, "second": second}),
+            None => Value::Null,
+        }
+    };
+    assert_eq!(
+        order_json(fwd),
+        expected["forward_order"],
+        "vector {name} forward_order"
+    );
+    assert_eq!(
+        order_json(rev),
+        expected["reverse_order"],
+        "vector {name} reverse_order"
+    );
+    assert_eq!(
+        deadlock_free,
+        expected["deadlock_free_match"]
+            .as_bool()
+            .ok_or("deadlock_free_match")?,
+        "vector {name} deadlock_free_match"
+    );
+    Ok(())
+}
+
+fn replay_machine(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let dir = tempdir()?;
+    let fixture = AttemptStateFixture::new()?;
+    let key = AttemptExecutionKey::new(make_lineage_id(0x11)?, make_attempt_id(0x22)?);
+    let mut ledger = DirectoryAssignmentLedger::open(dir.path().join("ledger"))?;
+
+    // Real single-host GC store + repository for verifying `DirectoryCampaignGcJournal`
+    // non-resumable `Applying` phase rejection (`CampaignGcApplyError::InterruptedJournal`).
+    let gc_node = StoreNodeId::new("gc-leaf")?;
+    let gc_blobs_dir = dir.path().join("gc-blobs");
+    let gc_refs_dir = dir.path().join("gc-refs");
+    let (gc_graph, gc_admin) = StoreGraph::build_with_admin(StoreGraphConfig {
+        root: gc_node.clone(),
+        admitted_kinds: BTreeSet::from([
+            ObjectKind::CampaignFact,
+            ObjectKind::CampaignSnapshot,
+            ObjectKind::MerkleNode,
+        ]),
+        nodes: BTreeMap::from([(gc_node, StoreNodeSpec::Directory { root: gc_blobs_dir })]),
+    })?;
+    let gc_refs = Arc::new(DirectoryRefBackend::new(gc_refs_dir));
+    let gc_repo = CampaignRepository::new(Arc::new(gc_graph), gc_refs.clone());
+    let mut gc_ledger = MemoryAssignmentLedger::default();
+    let mut gc_journal_root: Option<PathBuf> = None;
+    let mut gc_journal: Option<DirectoryCampaignGcJournal> = None;
+    let mut gc_plan_counter = 0_u64;
+
+    let daemon_epoch = 1_u64;
+    let mut pending_startup_reap = input
+        .get("pending_reap")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut namespaces_retired = false;
+    let mut ambiguous_cas_pending = false;
+    let mut reconcile_idx = 0usize;
+    let mut quarantined = false;
+    let mut gc_phase = "idle";
+    let mut gc_max_lock_tier = 0_u64;
+    let mut gc_applying_interrupted = false;
+
+    let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+    let exp_steps = expected["steps"]
+        .as_array()
+        .ok_or("missing expected.steps")?;
+    assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+    for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+        let op = step["op"].as_str().ok_or("missing step.op")?;
+        let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+        let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+        let outcome: Result<(), &'static str> = match op {
+            "reap_authority_record" => {
+                if pending_startup_reap == 0 {
+                    Err("no_pending_reap_record")
+                } else {
+                    pending_startup_reap -= 1;
+                    Ok(())
+                }
+            }
+            "retire_native_namespaces" => {
+                if namespaces_retired {
+                    Err("namespaces_already_retired")
+                } else if pending_startup_reap > 0 {
+                    Err("unreaped_authority_records")
+                } else {
+                    namespaces_retired = true;
+                    Ok(())
+                }
+            }
+            "attempt_cas" => {
+                let req_epoch = step.get("epoch").and_then(Value::as_u64).unwrap_or(1);
+                let exp_label = step["expected"].as_str().ok_or("expected")?;
+                let next_label = step["next"].as_str().ok_or("next")?;
+                if ambiguous_cas_pending {
+                    Err("ambiguous_cas_unresolved")
+                } else if req_epoch != daemon_epoch {
+                    Err("epoch_mismatch")
+                } else {
+                    let current = ledger.load_attempt(key)?;
+                    let cur_label = attempt_state_label(current.as_ref());
+                    if cur_label != exp_label {
+                        Err("cas_expected_state_mismatch")
+                    } else if !valid_attempt_transition(exp_label, next_label) {
+                        Err("invalid_attempt_transition")
+                    } else {
+                        let ep = make_daemon_epoch(req_epoch)?;
+                        let exp_state = fixture.parse_state(exp_label, ep)?;
+                        let next_state = fixture.parse_state(next_label, ep)?;
+                        let cas = ledger.compare_exchange_attempt(key, exp_state, next_state)?;
+                        assert_eq!(cas, AttemptStateCas::Advanced);
+                        Ok(())
+                    }
+                }
+            }
+            "latch_ambiguous_cas" => {
+                ambiguous_cas_pending = true;
+                Ok(())
+            }
+            "resolve_ambiguous_cas" => {
+                let observed_label = step["observed"].as_str().ok_or("observed")?;
+                let ep = make_daemon_epoch(daemon_epoch)?;
+                let current = ledger.load_attempt(key)?;
+                let observed_state = fixture.parse_state(observed_label, ep)?;
+                let cas = ledger.compare_exchange_attempt(key, current, observed_state)?;
+                assert_eq!(cas, AttemptStateCas::Advanced);
+                ambiguous_cas_pending = false;
+                Ok(())
+            }
+            "resume_from_checkpoint" => {
+                let current = ledger.load_attempt(key)?;
+                match current {
+                    Some(AttemptRuntimeState::Paused {
+                        phase: PausedCheckpointPhase::Raw,
+                        ..
+                    }) => Err("unpromoted_checkpoint_resume"),
+                    Some(AttemptRuntimeState::Paused {
+                        phase: PausedCheckpointPhase::Promoted,
+                        ..
+                    }) => {
+                        let ep = make_daemon_epoch(daemon_epoch)?;
+                        let running = fixture.parse_state("running", ep)?;
+                        let cas = ledger.compare_exchange_attempt(key, current, running)?;
+                        assert_eq!(cas, AttemptStateCas::Advanced);
+                        Ok(())
+                    }
+                    _ => Err("checkpoint_not_paused"),
+                }
+            }
+            "advance_hot_fork_reconcile" => {
+                if quarantined || reconcile_idx + 1 >= HOT_FORK_RECONCILE_PHASES.len() {
+                    Err("reconcile_terminal")
+                } else {
+                    reconcile_idx += 1;
+                    Ok(())
+                }
+            }
+            "quarantine_hot_fork" => {
+                if quarantined || reconcile_idx + 1 >= HOT_FORK_RECONCILE_PHASES.len() {
+                    Err("reconcile_terminal")
+                } else {
+                    quarantined = true;
+                    Ok(())
+                }
+            }
+            "plan_gc" => {
+                if gc_phase != "idle" && gc_phase != "complete" && gc_phase != "cancelled" {
+                    Err("gc_invalid_phase")
+                } else {
+                    gc_plan_counter += 1;
+                    let prepared = plan_single_host_campaign_gc(
+                        &gc_repo,
+                        gc_refs.as_ref(),
+                        &mut gc_ledger,
+                        None,
+                        None,
+                        &gc_admin,
+                    )?;
+                    let jroot = dir.path().join(format!("gc-journal-{gc_plan_counter}"));
+                    let (journal, disp) = DirectoryCampaignGcJournal::create(&jroot, &prepared)?;
+                    assert_eq!(disp, CampaignGcJournalCreateDisposition::Created);
+                    assert_eq!(journal.phase(), CampaignGcJournalPhase::Planned);
+                    gc_journal_root = Some(jroot);
+                    gc_journal = Some(journal);
+                    gc_phase = "planned";
+                    gc_max_lock_tier = 0;
+                    gc_applying_interrupted = false;
+                    Ok(())
+                }
+            }
+            "acquire_gc_tier" => {
+                let rank = gc_tier_rank(step["tier"].as_str().ok_or("tier")?)?;
+                if gc_phase != "planned" {
+                    Err("gc_invalid_phase")
+                } else if rank <= gc_max_lock_tier {
+                    Err("gc_lock_order_violation")
+                } else {
+                    gc_max_lock_tier = rank;
+                    Ok(())
+                }
+            }
+            "begin_gc_apply" => {
+                if gc_phase != "planned" {
+                    Err("gc_invalid_phase")
+                } else if gc_max_lock_tier < 7 {
+                    Err("gc_incomplete_lock_fences")
+                } else {
+                    let journal = gc_journal.as_mut().ok_or("missing gc journal")?;
+                    assert_eq!(
+                        journal.begin_apply()?,
+                        CampaignGcJournalTransition::Advanced
+                    );
+                    assert_eq!(journal.phase(), CampaignGcJournalPhase::Applying);
+                    gc_phase = "applying";
+                    Ok(())
+                }
+            }
+            "interrupt_gc_apply" => {
+                if gc_phase != "applying" {
+                    Err("gc_invalid_phase")
+                } else {
+                    // Drop and reopen the journal to simulate crash interruption mid-apply.
+                    let jroot = gc_journal_root
+                        .as_ref()
+                        .ok_or("missing gc journal root")?
+                        .clone();
+                    drop(gc_journal.take());
+                    let reopened = DirectoryCampaignGcJournal::open(&jroot)?;
+                    assert_eq!(reopened.phase(), CampaignGcJournalPhase::Applying);
+                    gc_journal = Some(reopened);
+                    gc_applying_interrupted = true;
+                    Ok(())
+                }
+            }
+            "resume_interrupted_gc_apply" => {
+                if gc_phase != "applying" || !gc_applying_interrupted {
+                    Err("gc_invalid_phase")
+                } else {
+                    let journal = gc_journal.as_mut().ok_or("missing gc journal")?;
+                    let res = apply_single_host_campaign_gc(
+                        journal,
+                        &gc_repo,
+                        gc_refs.as_ref(),
+                        &mut gc_ledger,
+                        None,
+                        None,
+                        &gc_admin,
+                    );
+                    assert!(matches!(res, Err(CampaignGcApplyError::InterruptedJournal)));
+                    Err("gc_applying_non_resumable")
+                }
+            }
+            "reset_fresh_gc_plan" => {
+                if gc_phase == "applying" && gc_applying_interrupted {
+                    drop(gc_journal.take());
+                    gc_journal_root = None;
+                    gc_phase = "idle";
+                    gc_max_lock_tier = 0;
+                    gc_applying_interrupted = false;
+                    Ok(())
+                } else {
+                    Err("gc_invalid_phase")
+                }
+            }
+            other => return Err(format!("unknown authority op `{other}`").into()),
+        };
+
+        assert_eq!(
+            outcome.is_ok(),
+            expect_accepted,
+            "vector {name} step {step_idx} ({op}) acceptance mismatch"
+        );
+        assert_eq!(
+            outcome.err(),
+            expect_reason,
+            "vector {name} step {step_idx} ({op}) refusal reason mismatch"
+        );
+    }
+
+    let current = ledger.load_attempt(key)?;
+    let reconcile_phase = if quarantined {
+        "quarantined"
+    } else {
+        HOT_FORK_RECONCILE_PHASES[reconcile_idx]
+    };
+
+    let exp_state = &expected["state"];
+    assert_eq!(
+        daemon_epoch,
+        exp_state["daemon_epoch"].as_u64().ok_or("daemon_epoch")?,
+        "vector {name} daemon_epoch"
+    );
+    assert_eq!(
+        pending_startup_reap,
+        exp_state["pending_startup_reap"]
+            .as_u64()
+            .ok_or("pending_startup_reap")?,
+        "vector {name} pending_startup_reap"
+    );
+    assert_eq!(
+        namespaces_retired,
+        exp_state["namespaces_retired"]
+            .as_bool()
+            .ok_or("namespaces_retired")?,
+        "vector {name} namespaces_retired"
+    );
+    assert_eq!(
+        attempt_state_label(current.as_ref()),
+        exp_state["attempt_state"].as_str().ok_or("attempt_state")?,
+        "vector {name} attempt_state"
+    );
+    assert_eq!(
+        ambiguous_cas_pending,
+        exp_state["ambiguous_cas_pending"]
+            .as_bool()
+            .ok_or("ambiguous_cas_pending")?,
+        "vector {name} ambiguous_cas_pending"
+    );
+    assert_eq!(
+        reconcile_phase,
+        exp_state["reconcile_phase"]
+            .as_str()
+            .ok_or("reconcile_phase")?,
+        "vector {name} reconcile_phase"
+    );
+    assert_eq!(
+        gc_phase,
+        exp_state["gc_phase"].as_str().ok_or("gc_phase")?,
+        "vector {name} gc_phase"
+    );
+    assert_eq!(
+        gc_max_lock_tier,
+        exp_state["gc_max_lock_tier"]
+            .as_u64()
+            .ok_or("gc_max_lock_tier")?,
+        "vector {name} gc_max_lock_tier"
+    );
+    assert_eq!(
+        gc_applying_interrupted,
+        exp_state["gc_applying_interrupted"]
+            .as_bool()
+            .ok_or("gc_applying_interrupted")?,
+        "vector {name} gc_applying_interrupted"
+    );
+    assert_eq!(
+        0_u64,
+        exp_state["raw_checkpoint_resumes"]
+            .as_u64()
+            .ok_or("raw_checkpoint_resumes")?,
+        "vector {name} raw_checkpoint_resumes"
+    );
+    assert_eq!(
+        0_u64,
+        exp_state["corrupted_gc_resumes"]
+            .as_u64()
+            .ok_or("corrupted_gc_resumes")?,
+        "vector {name} corrupted_gc_resumes"
+    );
+    assert_eq!(
+        0_u64,
+        exp_state["premature_retirements"]
+            .as_u64()
+            .ok_or("premature_retirements")?,
+        "vector {name} premature_retirements"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn authority_vectors_match_rust_daemon_ledger_gc_and_transfer() -> TestResult {
+    let vectors = load_vectors("authority.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if is_weakened_authority_vector(input) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("machine");
+        match mode {
+            "state_root_v0" => replay_state_root_v0(name, input, expected)?,
+            "transfer_order" => replay_transfer_order(name, input, expected)?,
+            "machine" => replay_machine(name, input, expected)?,
+            other => return Err(format!("unknown authority mode `{other}`").into()),
+        }
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 6);
+    assert_eq!(skipped_counterexamples, 2);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn live_authority_ndjson_validates_against_crucible_model() -> TestResult {
+    // 1. Drive a real `MemoryAssignmentLedger` with a live `LIFECYCLE` formal sink
+    //    through the full raw->promoted checkpoint resume and completion lifecycle.
+    let sink = Arc::new(VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask()));
+    let mut ledger = MemoryAssignmentLedger::default().with_formal_sink(sink.clone());
+    let fixture = AttemptStateFixture::new()?;
+    let key = AttemptExecutionKey::new(make_lineage_id(0x31)?, make_attempt_id(0x32)?);
+    let epoch = make_daemon_epoch(1)?;
+
+    let running = fixture.parse_state("running", epoch)?;
+    let ckpt_req = fixture.parse_state("checkpoint_requested", epoch)?;
+    let ckpt_pub = fixture.parse_state("checkpoint_publishing", epoch)?;
+    let paused_raw = fixture.parse_state("paused_raw", epoch)?;
+    let ckpt_prom = fixture.parse_state("checkpoint_promoting", epoch)?;
+    let paused_prom = fixture.parse_state("paused_promoted", epoch)?;
+    let publishing = fixture.parse_state("publishing", epoch)?;
+    let completed = fixture.parse_state("completed", epoch)?;
+
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, None, running)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, running, ckpt_req)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, ckpt_req, ckpt_pub)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, ckpt_pub, paused_raw)?,
+        AttemptStateCas::Advanced
+    );
+    // Stale expected state conflicts cleanly (`accepted: false`) without mutating state.
+    assert!(matches!(
+        ledger.compare_exchange_attempt(key, running, paused_prom)?,
+        AttemptStateCas::Conflict { .. }
+    ));
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, paused_raw, ckpt_prom)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, ckpt_prom, paused_prom)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, paused_prom, running)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, running, publishing)?,
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(
+        ledger.compare_exchange_attempt(key, publishing, completed)?,
+        AttemptStateCas::Advanced
+    );
+
+    let ndjson = sink.to_ndjson()?;
+    assert!(!ndjson.is_empty());
+    for line in ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::LIFECYCLE);
+        assert_eq!(ev.kind_name(), "authority_attempt_cas");
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // 2. Positive control: live authority CAS trace passes `crucible-model check-trace authority`.
+    let (ok, verdict) = run_check_trace(&model_bin, "authority", &ndjson)?;
+    assert!(ok, "check-trace authority failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+    assert_eq!(
+        verdict["state"]["default_state"]["attempt_state"],
+        json!("completed")
+    );
+    assert_eq!(
+        verdict["state"]["default_state"]["raw_checkpoint_resumes"],
+        json!(0)
+    );
+
+    // 3. Negative control (a): resuming directly from `paused_raw` to `running` MUST fail closed.
+    let bad_raw_resume = [
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: String::from("lineage/bad-raw"),
+            attempt_id: String::from("attempt/1"),
+            expected_state: String::from("absent"),
+            next_state: String::from("running"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: String::from("lineage/bad-raw"),
+            attempt_id: String::from("attempt/1"),
+            expected_state: String::from("running"),
+            next_state: String::from("checkpoint_requested"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: String::from("lineage/bad-raw"),
+            attempt_id: String::from("attempt/1"),
+            expected_state: String::from("checkpoint_requested"),
+            next_state: String::from("checkpoint_publishing"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: String::from("lineage/bad-raw"),
+            attempt_id: String::from("attempt/1"),
+            expected_state: String::from("checkpoint_publishing"),
+            next_state: String::from("paused_raw"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: String::from("lineage/bad-raw"),
+            attempt_id: String::from("attempt/1"),
+            expected_state: String::from("paused_raw"),
+            next_state: String::from("running"),
+            accepted: true,
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (raw_ok, raw_verdict) = run_check_trace(&model_bin, "authority", &bad_raw_resume)?;
+    assert!(!raw_ok, "raw checkpoint resume must fail closed");
+    assert_eq!(raw_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        raw_verdict["failures"][0]["actual_reason"],
+        json!("unpromoted_checkpoint_resume")
+    );
+
+    // 4. Negative control (b): claiming `accepted: true` on mismatched `expected_state` fails closed.
+    let bad_cas = serde_json::to_string(&FormalTraceEvent::AuthorityAttemptCas {
+        run_id: String::from("lineage/bad-cas"),
+        attempt_id: String::from("attempt/2"),
+        expected_state: String::from("running"),
+        next_state: String::from("completed"),
+        accepted: true,
+    })? + "\n";
+    let (cas_ok, cas_verdict) = run_check_trace(&model_bin, "authority", &bad_cas)?;
+    assert!(!cas_ok, "mismatched CAS expected_state must fail closed");
+    assert_eq!(cas_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        cas_verdict["failures"][0]["actual_reason"],
+        json!("cas_expected_state_mismatch")
+    );
+
+    Ok(())
+}

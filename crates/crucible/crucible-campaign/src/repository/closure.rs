@@ -397,6 +397,27 @@ impl CampaignRepository {
         let mut checkpoints = self.validation_checkpoints();
         checkpoints.remove(&parent);
         checkpoints.insert(child, checkpoint);
+        drop(checkpoints);
+
+        let Some(observer) = &self.fact_observer else {
+            return;
+        };
+        if let Ok(loaded) = self.read_snapshot(child)
+            && let Some(fact_id) = loaded.snapshot.transition()
+            && let Ok(fact) = self.read_fact(fact_id.content_id())
+            && let Ok(ledger) = self.read_budget_ledger(loaded.snapshot.budget_ledger())
+        {
+            let observation = CampaignFactCommitObservation {
+                campaign_id: loaded.snapshot.lineage().to_text(),
+                fact_kind: fact.formal_kind_label().to_owned(),
+                sequence: u64::try_from(checkpoint.ancestry_depth).unwrap_or(u64::MAX),
+                budget_spent: ledger.spent_attempts(),
+                budget_limit: u64::try_from(ledger.granted_attempts()).unwrap_or(u64::MAX),
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer(observation);
+            }));
+        }
     }
 
     pub(super) fn promote_local_branch(&self, child: ContentId, checkpoint: ValidationCheckpoint) {

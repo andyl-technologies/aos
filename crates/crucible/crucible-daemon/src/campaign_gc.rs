@@ -43,7 +43,7 @@ pub use apply::{
 };
 pub use journal::{
     CampaignGcJournalCreateDisposition, CampaignGcJournalError, CampaignGcJournalPhase,
-    CampaignGcJournalTransition, DirectoryCampaignGcJournal,
+    CampaignGcJournalTransition, DirectoryCampaignGcJournal, emit_campaign_gc_tier_transition,
 };
 pub use manifest::{
     CampaignGcCandidate, CampaignGcCandidateManifest, CampaignGcCandidateReason,

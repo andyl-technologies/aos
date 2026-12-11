@@ -1,3 +1,6 @@
+import Crucible.Authority
+import Crucible.Campaign
+import Crucible.Control
 import Crucible.Core.Digest
 import Crucible.Core.Machine
 import Crucible.Core.Order
@@ -5,6 +8,7 @@ import Crucible.Core.Relation
 import Crucible.Core.Rng
 import Crucible.Core.Time
 import Crucible.Core.Trace
+import Crucible.DebugGateway
 import Crucible.Device.Block
 import Crucible.Device.IoCore
 import Crucible.Device.NetLink
@@ -37,6 +41,7 @@ import Crucible.Protocol.FaultArena
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
 import Crucible.Ram
+import Crucible.Store
 import Crucible.Vm.Checkpoint
 import Crucible.Vm.Guest
 import Crucible.Vm.HotFork
@@ -188,6 +193,25 @@ privilege and license boundaries.
 * `Crucible.Engine.Scheduler.RunJournal` — `RunJournal` 8 MiB size-and-stop-only
   sealing invariance across checkpoint, pause, fork, wall-clock, and worker count.
 * `Crucible.Programs` — nine-program architectural table and boundary theorems.
+* `Crucible.Store` — CoW `BTreeIndex` compaction crash-prefix safety,
+  `WriteBackJournal` children-before-journal invariant, non-aliasing fenced
+  physical repair, `PageGranularRamStore` flush-before-manifest, and weakened
+  counterexamples.
+* `Crucible.Authority` — 5-class `RunArena` & cross-tier `StateRootV0`
+  equivalence, `RunAuthorityJournal` pre-retirement startup reap,
+  `AttemptRuntimeState` sole-writer CAS + ambiguous recovery, 9-phase hot-fork
+  child reconciliation, 7-tier `CampaignGc` lock order & non-resumable
+  `Applying` journal, deadlock-free dual-journal `CampaignTransfer`, and
+  `ExactCheckpoint` raw-to-promoted resume gate.
+* `Crucible.Campaign` — 19 `CampaignFact` idempotent CAS, `CampaignMode::Strict`
+  fleet equivalence (`planning_view` worker invariance), atomic
+  `CampaignBudgetLedger`, and exact integer `ProgressiveWidening` / `PuctScore`
+  / `StatisticalRational` SMC math.
+* `Crucible.Control` — total `SessionLifecycle` transition table, read-only
+  observer non-interference, multi-holder `DebugController` lease exclusivity,
+  and strict `ReadOnlyGdbFilter` allowlist.
+* `Crucible.DebugGateway` — GPL `DebugGateway` two-phase atomic backend swap,
+  monotonic generation, rollback safety, and weakened counterexample.
 * `Crucible.Workload` — barrel module re-exporting the zero-dependency Lean 4
   User SDK (`Env`, `Guidance`, `Spec`, `NetQueue`, `Storage`, `Main`,
   `SpatialPacing`).
