@@ -416,31 +416,7 @@ impl Database {
         expected_watermark_version: i64,
         observed_at: i64,
     ) -> Result<SurfacePlacementRecord> {
-        self.backend
-            .execute(
-                "UPDATE registry_placement_publication_watermarks
-                 SET mutable_publication_id = NULL, pending_publication_id = ?1,
-                     observed_at = ?5,
-                     resource_version = resource_version + 1
-                 WHERE placement_id = ?2 AND resource_version = ?4
-                   AND pending_publication_id IS NULL
-                   AND EXISTS (SELECT 1 FROM surface_placements p
-                     JOIN registry_publications pub ON pub.registry_id = p.registry_id
-                     JOIN registry_publication_placements pp
-                       ON pp.publication_id = pub.publication_id AND pp.placement_id = p.id
-                     WHERE p.id = ?2 AND p.resource_version = ?3
-                       AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
-                       AND pp.state = 'preparing')",
-                &vals![
-                    publication_id,
-                    placement_id,
-                    expected_placement_version,
-                    expected_watermark_version,
-                    observed_at
-                ],
-            )
-            .await?;
-        if self
+        let already_started = self
             .backend
             .query_opt(
                 "SELECT 1 FROM surface_placements p
@@ -449,7 +425,7 @@ impl Database {
                  JOIN registry_publications pub ON pub.publication_id = pp.publication_id
                  WHERE p.id = ?2 AND pp.publication_id = ?1
                    AND p.resource_version = ?3
-                   AND pp.state IN ('preparing', 'writing_pointers')
+                   AND pp.state = 'writing_pointers'
                    AND pub.state = 'writing_pointers'
                    AND w.resource_version IN (?4, ?4 + 1)
                    AND w.mutable_publication_id IS NULL
@@ -462,34 +438,61 @@ impl Database {
                 ],
             )
             .await?
-            .is_none()
-        {
-            bail!("placement pointer advance is stale or cross-registry");
-        }
-        let moved = self.backend.execute(
-            "UPDATE registry_publication_placements SET state = 'writing_pointers', observed_at = ?3
-             WHERE publication_id = ?1 AND placement_id = ?2
-               AND state = 'preparing'
-               AND EXISTS (SELECT 1 FROM registry_publications pub
-                 WHERE pub.publication_id = ?1 AND pub.state = 'writing_pointers')",
-            &vals![publication_id, placement_id, observed_at],
-        ).await?;
-        if moved != 1
-            && self
-                .backend
-                .query_opt(
-                    "SELECT 1 FROM registry_publication_placements pp
-                 JOIN registry_publications pub ON pub.publication_id = pp.publication_id
-                 WHERE pp.publication_id = ?1 AND pp.placement_id = ?2
-                   AND pp.state = 'writing_pointers'
-                   AND pub.state = 'writing_pointers'",
-                    &vals![publication_id, placement_id],
-                )
+            .is_some();
+        if already_started {
+            return self
+                .surface_placement(placement_id)
                 .await?
-                .is_none()
-        {
-            bail!("publication placement is not ready to write pointers");
+                .context("placement disappeared");
         }
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registry_placement_publication_watermarks
+                     SET mutable_publication_id = NULL, pending_publication_id = ?1,
+                         observed_at = ?5,
+                         resource_version = resource_version + 1
+                     WHERE placement_id = ?2 AND resource_version = ?4
+                       AND pending_publication_id IS NULL
+                       AND EXISTS (SELECT 1 FROM surface_placements p
+                         JOIN registry_publications pub ON pub.registry_id = p.registry_id
+                         JOIN registry_publication_placements pp
+                           ON pp.publication_id = pub.publication_id AND pp.placement_id = p.id
+                         WHERE p.id = ?2 AND p.resource_version = ?3
+                           AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
+                           AND pp.state = 'preparing')",
+                    vals![
+                        publication_id,
+                        placement_id,
+                        expected_placement_version,
+                        expected_watermark_version,
+                        observed_at
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE registry_publication_placements
+                     SET state = 'writing_pointers', observed_at = ?3
+                     WHERE publication_id = ?1 AND placement_id = ?2
+                       AND state = 'preparing'
+                       AND EXISTS (SELECT 1 FROM registry_publications pub
+                         WHERE pub.publication_id = ?1 AND pub.state = 'writing_pointers')
+                       AND EXISTS (SELECT 1 FROM registry_placement_publication_watermarks w
+                         WHERE w.placement_id = ?2
+                           AND w.resource_version = ?4 + 1
+                           AND w.mutable_publication_id IS NULL
+                           AND w.pending_publication_id = ?1)",
+                    vals![
+                        publication_id,
+                        placement_id,
+                        observed_at,
+                        expected_watermark_version
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+            .context("placement pointer advance is stale or cross-registry")?;
         self.surface_placement(placement_id)
             .await?
             .context("placement disappeared")
@@ -509,46 +512,10 @@ impl Database {
         expected_watermark_version: i64,
         observed_at: i64,
     ) -> Result<SurfacePlacementRecord> {
-        let published = self
+        let already_finalized = self
             .backend
-            .execute(
-                "UPDATE registry_placement_publication_watermarks
-             SET mutable_publication_id = ?1, pending_publication_id = NULL,
-                 observed_at = ?5,
-                 resource_version = resource_version + 1
-             WHERE placement_id = ?2 AND resource_version = ?4
-               AND mutable_publication_id IS NULL
-               AND pending_publication_id = ?1
-               AND EXISTS (SELECT 1 FROM surface_placements p
-                 JOIN registry_publications pub ON pub.registry_id = p.registry_id
-                 WHERE p.id = ?2 AND p.resource_version = ?3
-               AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
-               AND EXISTS (SELECT 1 FROM registry_publication_placements pp
-                 WHERE pp.publication_id = ?1 AND pp.placement_id = ?2
-                   AND pp.state IN ('writing_pointers', 'ready'))
-               AND EXISTS (SELECT 1 FROM registry_publication_objects
-                 WHERE publication_id = ?1)
-               AND NOT EXISTS (SELECT 1 FROM registry_publication_objects po
-                 WHERE po.publication_id = ?1 AND NOT EXISTS (
-                   SELECT 1 FROM object_placements op
-                   WHERE op.surface_object_id = po.surface_object_id
-                     AND op.placement_id = ?2 AND op.state = 'present'
-                     AND op.observed_hash = po.expected_hash
-                     AND op.observed_size = po.expected_size)))",
-                &vals![
-                    publication_id,
-                    placement_id,
-                    expected_placement_version,
-                    expected_watermark_version,
-                    observed_at
-                ],
-            )
-            .await?;
-        if published != 1
-            && self
-                .backend
-                .query_opt(
-                    "SELECT 1 FROM surface_placements p
+            .query_opt(
+                "SELECT 1 FROM surface_placements p
                  JOIN registry_placement_publication_watermarks w ON w.placement_id = p.id
                  JOIN registry_publication_placements pp ON pp.placement_id = p.id
                  JOIN registry_publications pub ON pub.publication_id = pp.publication_id
@@ -557,9 +524,51 @@ impl Database {
                    AND w.resource_version = ?4 + 1
                    AND w.mutable_publication_id = ?1 AND w.observed_at = ?5
                    AND w.pending_publication_id IS NULL
-                   AND pp.state IN ('writing_pointers', 'ready')
+                   AND pp.state = 'ready'
                    AND pub.state = 'writing_pointers'",
-                    &vals![
+                &vals![
+                    publication_id,
+                    placement_id,
+                    expected_placement_version,
+                    expected_watermark_version,
+                    observed_at
+                ],
+            )
+            .await?
+            .is_some();
+        if already_finalized {
+            return self
+                .surface_placement(placement_id)
+                .await?
+                .context("placement disappeared");
+        }
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registry_placement_publication_watermarks
+                     SET mutable_publication_id = ?1, pending_publication_id = NULL,
+                         observed_at = ?5,
+                         resource_version = resource_version + 1
+                     WHERE placement_id = ?2 AND resource_version = ?4
+                       AND mutable_publication_id IS NULL
+                       AND pending_publication_id = ?1
+                       AND EXISTS (SELECT 1 FROM surface_placements p
+                         JOIN registry_publications pub ON pub.registry_id = p.registry_id
+                         WHERE p.id = ?2 AND p.resource_version = ?3
+                       AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
+                       AND EXISTS (SELECT 1 FROM registry_publication_placements pp
+                         WHERE pp.publication_id = ?1 AND pp.placement_id = ?2
+                           AND pp.state IN ('writing_pointers', 'ready'))
+                       AND EXISTS (SELECT 1 FROM registry_publication_objects
+                         WHERE publication_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM registry_publication_objects po
+                         WHERE po.publication_id = ?1 AND NOT EXISTS (
+                           SELECT 1 FROM object_placements op
+                           WHERE op.surface_object_id = po.surface_object_id
+                             AND op.placement_id = ?2 AND op.state = 'present'
+                             AND op.observed_hash = po.expected_hash
+                             AND op.observed_size = po.expected_size)))",
+                    vals![
                         publication_id,
                         placement_id,
                         expected_placement_version,
@@ -567,42 +576,30 @@ impl Database {
                         observed_at
                     ],
                 )
-                .await?
-                .is_none()
-        {
-            bail!("placement watermark CAS is stale or cross-registry");
-        }
-        let ready = self
-            .backend
-            .execute(
-                "UPDATE registry_publication_placements
-                 SET state = 'ready', observed_at = ?3
-                 WHERE publication_id = ?1 AND placement_id = ?2
-                   AND state IN ('writing_pointers', 'ready')
-                   AND EXISTS (SELECT 1 FROM registry_publications pub
-                     WHERE pub.publication_id = ?1 AND pub.state = 'writing_pointers')
-                   AND EXISTS (SELECT 1 FROM registry_placement_publication_watermarks w
-                     WHERE w.placement_id = ?2 AND w.mutable_publication_id = ?1)",
-                &vals![publication_id, placement_id, observed_at],
-            )
-            .await?;
-        if ready != 1
-            && self
-                .backend
-                .query_opt(
-                    "SELECT 1 FROM registry_publication_placements pp
-                 JOIN registry_placement_publication_watermarks w ON w.placement_id = pp.placement_id
-                 JOIN registry_publications pub ON pub.publication_id = pp.publication_id
-                 WHERE pp.publication_id = ?1 AND pp.placement_id = ?2
-                   AND pp.state = 'ready' AND w.mutable_publication_id = ?1
-                   AND pub.state = 'writing_pointers'",
-                    &vals![publication_id, placement_id],
+                .expecting(1),
+                Statement::new(
+                    "UPDATE registry_publication_placements
+                     SET state = 'ready', observed_at = ?3
+                     WHERE publication_id = ?1 AND placement_id = ?2
+                       AND state IN ('writing_pointers', 'ready')
+                       AND EXISTS (SELECT 1 FROM registry_publications pub
+                         WHERE pub.publication_id = ?1 AND pub.state = 'writing_pointers')
+                       AND EXISTS (SELECT 1 FROM registry_placement_publication_watermarks w
+                         WHERE w.placement_id = ?2
+                           AND w.resource_version = ?4 + 1
+                           AND w.mutable_publication_id = ?1
+                           AND w.pending_publication_id IS NULL)",
+                    vals![
+                        publication_id,
+                        placement_id,
+                        observed_at,
+                        expected_watermark_version
+                    ],
                 )
-                .await?
-                .is_none()
-        {
-            bail!("publication placement progress could not record the published watermark");
-        }
+                .expecting(1),
+            ])
+            .await
+            .context("placement watermark CAS is stale or cross-registry")?;
         self.surface_placement(placement_id)
             .await?
             .context("placement disappeared")

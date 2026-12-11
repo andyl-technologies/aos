@@ -942,6 +942,7 @@ async fn stale_index_failure_cannot_replace_a_newer_success() {
         caches: Vec::new(),
         cache_stack: None,
         roster: Vec::new(),
+        roster_version: None,
         packages: Vec::new(),
         releases: Vec::new(),
         release_artifact_snapshots: Vec::new(),
@@ -1005,6 +1006,7 @@ async fn apply_snapshot_advances_linked_cache_gc_epoch() {
         caches: Vec::new(),
         cache_stack: None,
         roster: Vec::new(),
+        roster_version: None,
         packages: Vec::new(),
         releases: Vec::new(),
         release_artifact_snapshots: Vec::new(),
@@ -1152,5 +1154,256 @@ async fn key_roster_replacement_enforces_version_floor_and_revocation_monotonici
     assert_eq!(
         db.key_roster_version_floor(registry_id).await.unwrap(),
         Some(3)
+    );
+}
+
+#[tokio::test]
+async fn prune_abandoned_staged_releases_guards_state_and_updated_at_at_delete_time() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("prune-stage-toctou", &[], false)
+        .await
+        .unwrap();
+    let cutoff = 1_000_i64;
+    for stage_id in ["stage-releasing", "stage-touched", "stage-abandoned"] {
+        db.backend
+            .execute(
+                "INSERT INTO staged_releases
+                   (registry_id, stage_id, current_revision, release_id, source_branch,
+                    source_commit, inventory_digest, object_count, total_bytes,
+                    state, created_at, updated_at)
+                 VALUES (?1, ?2, 1, '1.0.0', 'main', 'commit-a', 'inv-a', 1, 10, 'draft', 500, 500)",
+                &vals![registry_id, stage_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Simulate the TOCTOU window between candidate selection and deletion:
+    // `stage-releasing` transitions to `releasing` and `stage-touched` gets a
+    // newer `updated_at > cutoff`.
+    let candidates = vec![
+        (registry_id, "stage-releasing".to_string()),
+        (registry_id, "stage-touched".to_string()),
+        (registry_id, "stage-abandoned".to_string()),
+    ];
+    db.backend
+        .execute(
+            "UPDATE staged_releases SET state = 'releasing'
+             WHERE registry_id = ?1 AND stage_id = 'stage-releasing'",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE staged_releases SET updated_at = ?2
+             WHERE registry_id = ?1 AND stage_id = 'stage-touched'",
+            &vals![registry_id, cutoff + 1],
+        )
+        .await
+        .unwrap();
+
+    // NEW-PUB-2: only the still-draft, still-expired row may be deleted.
+    let deleted = db
+        .delete_abandoned_staged_release_candidates(&candidates, cutoff)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let remaining: Vec<String> = db
+        .backend
+        .query(
+            "SELECT stage_id FROM staged_releases WHERE registry_id = ?1 ORDER BY stage_id",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0).unwrap())
+        .collect();
+    assert_eq!(remaining, vec!["stage-releasing", "stage-touched"]);
+}
+
+#[tokio::test]
+async fn mark_index_empty_at_generation_rejects_stale_generation() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db
+        .create_org("empty-gen-org", "Empty Gen Org")
+        .await
+        .unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "empty-gen", "public", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "empty-gen-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("empty-gen-bucket"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+            surface: crate::db::SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE surface_placement_observations
+             SET state = 'ready', completeness = 'complete'
+             WHERE placement_id = ?1",
+            &vals![placement.id],
+        )
+        .await
+        .unwrap();
+
+    let starting_generation = db
+        .index_status(registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+
+    // A faster indexer commits a real snapshot, advancing generation.
+    let snapshot = IndexSnapshot {
+        commit: "a".repeat(40),
+        name: "empty-gen".into(),
+        ..Default::default()
+    };
+    db.apply_snapshot_from_placement_at_generation(
+        registry_id,
+        &snapshot,
+        Some(placement.id),
+        Some(starting_generation),
+    )
+    .await
+    .unwrap();
+
+    // NEW-PUB-3: the slow indexer trying to mark empty at `starting_generation`
+    // must fail closed and leave the fresh index intact.
+    assert!(
+        db.mark_index_empty_from_placement_at_generation(
+            registry_id,
+            placement.id,
+            Some(starting_generation),
+        )
+        .await
+        .is_err()
+    );
+    let status = db.index_status(registry_id).await.unwrap().unwrap();
+    assert_eq!(status.state, "fresh");
+    assert_eq!(
+        status.last_indexed_commit.as_deref(),
+        Some("a".repeat(40).as_str())
+    );
+}
+
+#[tokio::test]
+async fn advance_registry_publication_fences_concurrent_pointer_writers_unsealed_sessions_and_sibling_stages()
+ {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("pub-j-guards", &[], false)
+        .await
+        .unwrap();
+
+    let make_pub = |pub_id: &'static str, generation: &'static str, digest_char: char| {
+        let db = &db;
+        async move {
+            db.create_registry_publication(&crate::db::NewRegistryPublication {
+                publication_id: pub_id.into(),
+                registry_id,
+                generation: generation.into(),
+                manifest_digest: digest_char.to_string().repeat(64),
+                refs_digest: "f".repeat(64),
+                default_commit: None,
+                parent_publication_id: None,
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    make_pub("pub-a", "gen-a", 'a').await;
+    make_pub("pub-b", "gen-b", 'b').await;
+    make_pub("pub-unsealed", "gen-u", 'c').await;
+
+    // PUB-J3: publication with an unsealed ('accepting') manifest session cannot
+    // enter `writing_pointers`.
+    db.begin_registry_publication_manifest_session(
+        "pub-unsealed",
+        registry_id,
+        &"c".repeat(64),
+        1,
+        "lease-u",
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !db.advance_registry_publication("pub-unsealed", "preparing", "writing_pointers", 11)
+            .await
+            .unwrap(),
+        "unsealed manifest session must block preparing->writing_pointers"
+    );
+
+    // PUB-J2: once pub-a enters `writing_pointers`, sibling pub-b is blocked.
+    assert!(
+        db.advance_registry_publication("pub-a", "preparing", "writing_pointers", 12)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.advance_registry_publication("pub-b", "preparing", "writing_pointers", 13)
+            .await
+            .unwrap(),
+        "second concurrent writing_pointers publication must be rejected"
+    );
+
+    // Fail pub-a so pub-b is no longer blocked by another writing_pointers pub.
+    db.fail_registry_publication("pub-a", 14).await.unwrap();
+
+    // PUB-J4: a sibling staged release in `releasing` state must block pub-b.
+    db.backend
+        .execute(
+            "INSERT INTO staged_releases
+               (registry_id, stage_id, current_revision, release_id, source_branch,
+                source_commit, inventory_digest, object_count, total_bytes,
+                state, publication_id, created_at, updated_at)
+             VALUES (?1, 'sibling-stage', 1, '1.0.0', 'main', 'commit-a', 'inv-a', 1, 10,
+                     'releasing', 'pub-a', 14, 14)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        !db.advance_registry_publication("pub-b", "preparing", "writing_pointers", 15)
+            .await
+            .unwrap(),
+        "sibling releasing staged release must block preparing->writing_pointers"
     );
 }

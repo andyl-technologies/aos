@@ -1302,7 +1302,9 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         .unwrap());
     assert!(db.surface_placement(r1.id).await.unwrap().is_none());
 
-    // Now r2 holds the sole live copy -> rejected while active, allowed once offline/drained.
+    // Now r2 holds the sole live copy -> rejected while active AND STILL
+    // rejected when marked `offline` (offline MUST NOT bypass sole-live-copy
+    // protection while no other active verified copy exists).
     assert!(!db
         .delete_registry_surface_placement(r2.id, r2.resource_version)
         .await
@@ -1314,9 +1316,124 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         )
         .await
         .unwrap();
+    assert!(
+        !db.delete_registry_surface_placement(r2.id, r2.resource_version)
+            .await
+            .unwrap()
+    );
+    assert!(db.surface_placement(r2.id).await.unwrap().is_some());
+
+    // Once the sole object is no longer present on r2 (e.g. drained/evicted),
+    // deletion succeeds cleanly.
+    db.backend
+        .execute(
+            "UPDATE object_placements SET state = 'missing' WHERE placement_id = ?1",
+            &vals![r2.id],
+        )
+        .await
+        .unwrap();
     assert!(db
         .delete_registry_surface_placement(r2.id, r2.resource_version)
         .await
         .unwrap());
     assert!(db.surface_placement(r2.id).await.unwrap().is_none());
+
+    // NEW-CACHE-5 / PUB-L1: an object belonging to a pinned `retired`
+    // publication (referenced by `release_bundle_publications`) must also block
+    // deleting its sole remaining placement.
+    let mut r3_spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "reg-pinned-retired",
+        "reg-pinned-retired",
+        2,
+    );
+    r3_spec.binding_id = binding_id;
+    let r3 = db.create_surface_placement(&r3_spec).await.unwrap();
+    db.create_registry_publication(&crate::db::NewRegistryPublication {
+        publication_id: "pub-pinned-retired".into(),
+        registry_id,
+        generation: "gen-pinned-retired".into(),
+        manifest_digest: "c".repeat(64),
+        refs_digest: "d".repeat(64),
+        default_commit: Some("e".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.backend
+        .execute(
+            "UPDATE registry_publications SET state = 'retired', completed_at = 10, retired_at = 11
+             WHERE publication_id = 'pub-pinned-retired'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let pinned_obj = db
+        .create_surface_object(&SetSurfaceObject {
+            surface: SurfaceTarget::Registry(registry_id),
+            object_key: "objects/pinned-retired".into(),
+            content_hash: Some("f".repeat(64)),
+            size: Some(32),
+            object_kind: "immutable".into(),
+            mutable_publication_id: None,
+        })
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO registry_publication_objects
+               (publication_id, registry_id, surface_object_id, object_kind,
+                expected_hash, expected_size)
+             VALUES ('pub-pinned-retired', ?1, ?2, 'immutable', ?3, 32)",
+            &vals![registry_id, pinned_obj.id, "f".repeat(64)],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO object_placements
+               (surface_object_id, cache_id, registry_id, placement_id, state,
+                observed_hash, observed_size, etag, observed_inventory_generation,
+                observed_at, catalog_object_resource_version)
+             VALUES (?1, NULL, ?2, ?3, 'present', ?4, 32, '\"r3\"', 1, 10, 1)",
+            &vals![pinned_obj.id, registry_id, r3.id, "f".repeat(64)],
+        )
+        .await
+        .unwrap();
+    db.admit_release_bundle(
+        &crate::db::NewReleaseBundle {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            release_id: "2026.08.0".into(),
+            manifest_digest: "2".repeat(64),
+            registry_base_commit: "e".repeat(64),
+            staging_deployment_id: "staging".into(),
+            production_deployment_id: "prod".into(),
+        },
+        "pub-pinned-retired",
+        12,
+    )
+    .await
+    .unwrap();
+    db.record_release_bundle_publication(
+        &crate::db::NewReleaseBundlePublication {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            environment: "staging".into(),
+            publication_id: "pub-pinned-retired".into(),
+            deployment_id: "staging".into(),
+            receipt_digest: "3".repeat(64),
+            receipt_json: "{}".into(),
+            staging_receipt_digest: None,
+        },
+        13,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !db.delete_registry_surface_placement(r3.id, r3.resource_version)
+            .await
+            .unwrap(),
+        "placement holding sole copy of a pinned retired publication object must not be deleted"
+    );
 }

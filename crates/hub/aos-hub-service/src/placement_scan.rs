@@ -374,13 +374,20 @@ impl PlacementScanController {
             }
         }
 
-        // Always copy NAR payloads before .narinfo metadata so readers on the
-        // destination placement never observe a .narinfo pointing to an absent NAR.
-        enumerated.sort_by(|(left, _), (right, _)| {
-            replication_copy_priority(left)
-                .cmp(&replication_copy_priority(right))
-                .then_with(|| left.cmp(right))
-        });
+        // Always copy NAR payloads before .narinfo metadata, and order
+        // `.narinfo` metadata references-first using `cache_object_references`
+        // so readers on the destination never observe a `.narinfo` pointing to
+        // an absent NAR or an absent referenced store path.
+        let ref_edges = if let Some((cache_id, _)) = cache_quota_target {
+            self.db.cache_object_reference_edges(cache_id).await?
+        } else {
+            Vec::new()
+        };
+        sort_replication_items_references_first(
+            &mut enumerated,
+            |(path, _)| path.as_str(),
+            &ref_edges,
+        );
 
         let mut writer: Option<Box<dyn SurfaceWrite>> = None;
         let mut copied_objects = 0_i64;
@@ -451,7 +458,7 @@ impl PlacementScanController {
             }
             .await;
             let size = self
-                .finish_replication_cache_ticket(cache_quota_target, ticket, copy_result)
+                .finish_replication_cache_ticket(ticket, copy_result)
                 .await?;
             copied_objects = copied_objects
                 .checked_add(1)
@@ -532,11 +539,11 @@ impl PlacementScanController {
                 now,
             )
             .await
+            .map(Some)
     }
 
     async fn finish_replication_cache_ticket(
         &self,
-        cache_quota_target: Option<(i64, Option<i64>)>,
         ticket: Option<aos_hub_db::db::CacheWriteTicketRecord>,
         copy_result: Result<u64>,
     ) -> Result<u64> {
@@ -554,16 +561,12 @@ impl PlacementScanController {
                             now,
                         )
                         .await?;
-                } else if let Some((_, Some(org_id))) = cache_quota_target
-                    && observed_size > 0
-                {
-                    self.db.add_org_usage(org_id, observed_size, 0).await?;
                 }
                 Ok(size)
             }
             Err(error) => {
-                if let Some(ticket) = ticket {
-                    let _ = self
+                if let Some(ticket) = ticket
+                    && let Err(abort_error) = self
                         .db
                         .abort_cache_write_ticket(
                             &ticket.ticket_id,
@@ -571,7 +574,17 @@ impl PlacementScanController {
                             "failed",
                             now,
                         )
-                        .await;
+                        .await
+                {
+                    tracing::warn!(
+                        ticket_id = %ticket.ticket_id,
+                        error = %format!("{abort_error:#}"),
+                        "failed to abort cache replication write ticket after copy failure"
+                    );
+                    return Err(error.context(format!(
+                        "replication copy failed and aborting write ticket '{}' also failed: {abort_error:#}",
+                        ticket.ticket_id
+                    )));
                 }
                 Err(error)
             }
@@ -878,6 +891,89 @@ fn replication_copy_priority(path: &str) -> u8 {
         2
     } else {
         1
+    }
+}
+
+/// Orders replication items so `nar/` payloads come first, auxiliary files next,
+/// and `.narinfo` metadata files last in references-first topological order
+/// according to `ref_edges` (`(referrer_store_hash, referenced_store_hash)`).
+pub(super) fn sort_replication_items_references_first<T>(
+    items: &mut Vec<T>,
+    key_of: impl Fn(&T) -> &str,
+    ref_edges: &[(String, String)],
+) {
+    let mut nar_and_other = Vec::new();
+    let mut narinfos = Vec::new();
+    for item in std::mem::take(items) {
+        if key_of(&item).ends_with(".narinfo") {
+            narinfos.push(item);
+        } else {
+            nar_and_other.push(item);
+        }
+    }
+    nar_and_other.sort_by(|left, right| {
+        let left_key = key_of(left);
+        let right_key = key_of(right);
+        replication_copy_priority(left_key)
+            .cmp(&replication_copy_priority(right_key))
+            .then_with(|| left_key.cmp(right_key))
+    });
+
+    // Map each present `.narinfo` store hash to its item index so topological
+    // ordering stays deterministic and handles any cycles cleanly.
+    narinfos.sort_by(|left, right| key_of(left).cmp(key_of(right)));
+    let hash_to_index: BTreeMap<String, usize> = narinfos
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            key_of(item)
+                .strip_suffix(".narinfo")
+                .map(|hash| (hash.to_owned(), index))
+        })
+        .collect();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); narinfos.len()];
+    let mut in_degree: Vec<usize> = vec![0; narinfos.len()];
+    let mut seen_edges = BTreeSet::new();
+    for (referrer_hash, referenced_hash) in ref_edges {
+        if let (Some(&referrer_idx), Some(&referenced_idx)) = (
+            hash_to_index.get(referrer_hash.as_str()),
+            hash_to_index.get(referenced_hash.as_str()),
+        ) && referrer_idx != referenced_idx
+            && seen_edges.insert((referenced_idx, referrer_idx))
+        {
+            dependents[referenced_idx].push(referrer_idx);
+            in_degree[referrer_idx] += 1;
+        }
+    }
+    let mut ready = BTreeSet::new();
+    for (index, &degree) in in_degree.iter().enumerate() {
+        if degree == 0 {
+            ready.insert(index);
+        }
+    }
+    let mut ordered_indices = Vec::with_capacity(narinfos.len());
+    while let Some(index) = ready.pop_first() {
+        ordered_indices.push(index);
+        for &dependent in &dependents[index] {
+            in_degree[dependent] -= 1;
+            if in_degree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if ordered_indices.len() < narinfos.len() {
+        for (index, &degree) in in_degree.iter().enumerate() {
+            if degree > 0 {
+                ordered_indices.push(index);
+            }
+        }
+    }
+    let mut slots: Vec<Option<T>> = narinfos.into_iter().map(Some).collect();
+    items.extend(nar_and_other);
+    for index in ordered_indices {
+        if let Some(item) = slots[index].take() {
+            items.push(item);
+        }
     }
 }
 
@@ -3160,6 +3256,32 @@ mod tests {
         assert_eq!(
             usage_after.used_bytes,
             usage_before.used_bytes + expected_bytes
+        );
+    }
+
+    #[test]
+    fn replication_sort_orders_nars_first_and_narinfos_references_first() {
+        // Lexicographically, `aaaa` < `zzzz`, yet `aaaa` references `zzzz`.
+        // References-first topological sort MUST place `zzzz.narinfo` BEFORE `aaaa.narinfo`,
+        // while keeping `nar/` payloads ahead of all `.narinfo` metadata.
+        let mut items = vec![
+            "aaaa.narinfo".to_string(),
+            "zzzz.narinfo".to_string(),
+            "nix-cache-info".to_string(),
+            "nar/aaaa.nar.zst".to_string(),
+            "nar/zzzz.nar.zst".to_string(),
+        ];
+        let edges = vec![("aaaa".to_string(), "zzzz".to_string())];
+        sort_replication_items_references_first(&mut items, String::as_str, &edges);
+        assert_eq!(
+            items,
+            vec![
+                "nar/aaaa.nar.zst",
+                "nar/zzzz.nar.zst",
+                "nix-cache-info",
+                "zzzz.narinfo",
+                "aaaa.narinfo",
+            ]
         );
     }
 }

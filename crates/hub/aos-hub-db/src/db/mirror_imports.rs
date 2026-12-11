@@ -669,14 +669,20 @@ impl Database {
             "mirror abort original digest does not match retained original"
         );
         ensure!(
-            retained.state != "committed" && retained.commit_digest.is_none(),
-            "committed mirror import cannot be aborted; retire with guard acknowledgement instead"
+            matches!(retained.state.as_str(), "admitted" | "staged_verified")
+                && retained.commit_digest.is_none()
+                && retained
+                    .progress
+                    .as_ref()
+                    .is_none_or(|progress| progress.destination.is_none()),
+            "published or committed mirror import cannot be aborted without destination cleanup"
         );
         self.backend
             .checked_batch(&[CheckedStatement::exact(
                 "DELETE FROM mirror_import_objects
                   WHERE job_id = ?1 AND original_digest = ?2
-                    AND state <> 'committed' AND commit_digest IS NULL",
+                    AND state IN ('admitted', 'staged_verified')
+                    AND commit_digest IS NULL",
                 vals![job_id, expected_original_digest],
                 1,
             )])

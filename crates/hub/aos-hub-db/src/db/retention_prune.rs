@@ -1154,18 +1154,38 @@ impl Database {
         if rows.is_empty() {
             return Ok(0);
         }
-        let mut statements = Vec::with_capacity(rows.len());
+        let mut candidates = Vec::with_capacity(rows.len());
         for row in &rows {
-            let registry_id: i64 = row.get(0)?;
-            let stage_id: String = row.get(1)?;
-            statements.push(Statement::new(
-                "DELETE FROM staged_releases
-                 WHERE registry_id = ?1 AND stage_id = ?2",
-                vals![registry_id, stage_id],
-            ));
+            candidates.push((row.get::<i64>(0)?, row.get::<String>(1)?));
         }
-        self.backend.batch(&statements).await?;
-        Ok(u64::try_from(rows.len())?)
+        self.delete_abandoned_staged_release_candidates(&candidates, cutoff)
+            .await
+    }
+
+    /// Executes the guarded delete phase of [`Self::prune_abandoned_staged_releases`].
+    ///
+    /// Re-checking `state = 'draft' AND updated_at <= cutoff` at delete time
+    /// prevents a TOCTOU race from deleting a stage that transitioned to
+    /// `ready`/`releasing` or was updated after candidate selection.
+    pub(crate) async fn delete_abandoned_staged_release_candidates(
+        &self,
+        candidates: &[(i64, String)],
+        cutoff: i64,
+    ) -> Result<u64> {
+        let mut deleted = 0_u64;
+        for (registry_id, stage_id) in candidates {
+            deleted = deleted.saturating_add(
+                self.backend
+                    .execute(
+                        "DELETE FROM staged_releases
+                         WHERE registry_id = ?1 AND stage_id = ?2
+                           AND state = 'draft' AND updated_at <= ?3",
+                        &vals![*registry_id, stage_id.as_str(), cutoff],
+                    )
+                    .await?,
+            );
+        }
+        Ok(deleted)
     }
 }
 

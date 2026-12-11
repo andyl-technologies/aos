@@ -184,6 +184,7 @@ async fn seed_inventory(db: &Database, registry_id: i64) {
         support: None,
         caches: Vec::new(),
         roster: Vec::new(),
+        roster_version: None,
         packages: vec![package],
         releases: vec![ReleaseRow {
             semver: "8.5.0".into(),

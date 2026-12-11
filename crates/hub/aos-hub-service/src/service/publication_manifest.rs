@@ -87,7 +87,7 @@ fn validate_registry_publication_manifest_object(
     Ok(())
 }
 
-fn canonical_registry_publication_manifest_digest(
+pub(crate) fn canonical_registry_publication_manifest_digest(
     objects: &[pb::RegistryPublicationObjectInput],
 ) -> Result<String, RpcError> {
     let mut paths = BTreeSet::new();
@@ -135,7 +135,7 @@ fn canonical_registry_publication_manifest_digest(
     )))
 }
 
-fn registry_publication_manifest_chunk_digest(
+pub(crate) fn registry_publication_manifest_chunk_digest(
     objects: &[pb::RegistryPublicationObjectInput],
 ) -> Result<String, RpcError> {
     let canonical = objects
@@ -261,7 +261,20 @@ impl RpcService {
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             publication_id
         };
-        let lease_token = uuid::Uuid::new_v4().simple().to_string();
+        let lease_material = serde_json::to_vec(&(
+            &publication_id,
+            registry.id,
+            &req.manifest_digest,
+            req.object_count,
+            &claims.sub,
+            &claims.owner_kind,
+            claims.owner_id,
+            claims.owner_incarnation.as_deref(),
+        ))
+        .map_err(RpcError::internal)?;
+        let lease_token = self
+            .jwt_keys
+            .derive_scoped_lease_token("registry-publication-manifest-lease-v1", &lease_material);
         let session = self
             .db
             .begin_registry_publication_manifest_session(
@@ -382,7 +395,7 @@ impl RpcService {
             .await?;
 
         if session.state == "sealed" {
-            if session.lease_token != req.lease_token {
+            if !req.lease_token.is_empty() && session.lease_token != req.lease_token {
                 return Err(RpcError::FailedPrecondition(
                     "publication manifest lease token is stale".into(),
                 ));
