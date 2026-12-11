@@ -2,23 +2,48 @@
 
 use super::*;
 
-// crucible-lint: allow rust-allow -- shared-medium mutation needs the current payload, reservations, topology, action, and opportunity together.
-#[allow(clippy::too_many_arguments)]
+/// Mutable frame and queue runtime state touched by shared-medium arbitration.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkSharedMediumRuntime<'a> {
+    pub(in crate::vm_lifecycle::network_faults) payload: &'a mut [u8],
+    pub(in crate::vm_lifecycle::network_faults) effects:
+        &'a mut crucible_engine::ResolvedNetworkFrameEffects,
+    pub(in crate::vm_lifecycle::network_faults) state: &'a mut NetworkEffectRuntimeState,
+    pub(in crate::vm_lifecycle::network_faults) pending_outputs:
+        &'a mut [crucible_engine::BackendNetworkOutput],
+}
+
+/// Resource set, medium-access policy, transmit power, and service rate for shared-medium arbitration.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkSharedMediumPolicy<'a> {
+    pub(in crate::vm_lifecycle::network_faults) resources: &'a crucible_engine::model::ObjectIdSet,
+    pub(in crate::vm_lifecycle::network_faults) policy_id: &'a FaultObjectId,
+    pub(in crate::vm_lifecycle::network_faults) transmit_power_femtowatts: u64,
+    pub(in crate::vm_lifecycle::network_faults) service_rate_bps: Option<u64>,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_shared_medium_with_limits(
-    payload: &mut [u8],
-    effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
-    state: &mut NetworkEffectRuntimeState,
-    pending_outputs: &mut [crucible_engine::BackendNetworkOutput],
-    topology: &crucible_engine::model::WorldFaultTopology,
-    action: &ResolvedBindingAction,
-    opportunity: &FaultOpportunity,
-    scenario_seed: ContentHash,
-    resources: &crucible_engine::model::ObjectIdSet,
-    policy_id: &FaultObjectId,
-    transmit_power_femtowatts: u64,
-    service_rate_bps: Option<u64>,
-    resource_limits: FaultResourceLimits,
+    runtime: NetworkSharedMediumRuntime<'_>,
+    context: FrameActionContext<'_>,
+    policy: NetworkSharedMediumPolicy<'_>,
 ) -> Result<Option<u64>, SchedulerError> {
+    let NetworkSharedMediumRuntime {
+        payload,
+        effects,
+        state,
+        pending_outputs,
+    } = runtime;
+    let FrameActionContext {
+        action,
+        opportunity,
+        scenario_seed,
+        topology,
+        resource_limits,
+    } = context;
+    let NetworkSharedMediumPolicy {
+        resources,
+        policy_id,
+        transmit_power_femtowatts,
+        service_rate_bps,
+    } = policy;
     let owner = NetworkEffectStateKey::from_action(action);
     if action.kind == BindingActionKind::RemovePersistent {
         state.shared_media.remove(&owner);
@@ -368,18 +393,20 @@ pub(in crate::vm_lifecycle::network_faults) fn apply_network_shared_medium_with_
                         apply_medium_capture(
                             effects,
                             pending_outputs,
-                            &mut medium.reservations,
-                            &overlaps,
-                            &reservation,
-                            contention
-                                .capture_threshold_millionths
-                                .ok_or_else(|| {
-                                    network_effect_application_error(
-                                        action,
-                                        "capture collision omitted its threshold",
-                                    )
-                                })?
-                                .get(),
+                            MediumCaptureContenders {
+                                reservations: &mut medium.reservations,
+                                overlaps: &overlaps,
+                                current: &reservation,
+                                threshold_millionths: contention
+                                    .capture_threshold_millionths
+                                    .ok_or_else(|| {
+                                        network_effect_application_error(
+                                            action,
+                                            "capture collision omitted its threshold",
+                                        )
+                                    })?
+                                    .get(),
+                            },
                             action,
                         )?;
                     }
@@ -413,39 +440,24 @@ pub(in crate::vm_lifecycle::network_faults) fn apply_network_shared_medium_with_
 }
 
 #[cfg(test)]
-// crucible-lint: allow rust-allow -- the test adapter preserves the production shared-medium context while supplying default limits.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the test adapter preserves every authenticated shared-medium input"
-)]
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_shared_medium(
-    payload: &mut [u8],
-    effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
-    state: &mut NetworkEffectRuntimeState,
-    pending_outputs: &mut [crucible_engine::BackendNetworkOutput],
+    runtime: NetworkSharedMediumRuntime<'_>,
     topology: &crucible_engine::model::WorldFaultTopology,
     action: &ResolvedBindingAction,
     opportunity: &FaultOpportunity,
     scenario_seed: ContentHash,
-    resources: &crucible_engine::model::ObjectIdSet,
-    policy_id: &FaultObjectId,
-    transmit_power_femtowatts: u64,
-    service_rate_bps: Option<u64>,
+    policy: NetworkSharedMediumPolicy<'_>,
 ) -> Result<Option<u64>, SchedulerError> {
     apply_network_shared_medium_with_limits(
-        payload,
-        effects,
-        state,
-        pending_outputs,
-        topology,
-        action,
-        opportunity,
-        scenario_seed,
-        resources,
-        policy_id,
-        transmit_power_femtowatts,
-        service_rate_bps,
-        FaultResourceLimits::default(),
+        runtime,
+        FrameActionContext {
+            action,
+            opportunity,
+            scenario_seed,
+            topology,
+            resource_limits: FaultResourceLimits::default(),
+        },
+        policy,
     )
 }
 
@@ -534,17 +546,26 @@ pub(in crate::vm_lifecycle::network_faults) fn xor_repeated(payload: &mut [u8], 
     }
 }
 
-// crucible-lint: allow rust-allow -- capture resolution compares the complete current reservation and overlapping medium state.
-#[allow(clippy::too_many_arguments)]
+/// Contending reservations and capture ratio threshold for one capture collision.
+pub(in crate::vm_lifecycle::network_faults) struct MediumCaptureContenders<'a> {
+    pub(in crate::vm_lifecycle::network_faults) reservations: &'a mut [NetworkMediumReservation],
+    pub(in crate::vm_lifecycle::network_faults) overlaps: &'a [usize],
+    pub(in crate::vm_lifecycle::network_faults) current: &'a NetworkMediumReservation,
+    pub(in crate::vm_lifecycle::network_faults) threshold_millionths: u64,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_medium_capture(
     current_effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
     pending_outputs: &mut [crucible_engine::BackendNetworkOutput],
-    reservations: &mut [NetworkMediumReservation],
-    overlaps: &[usize],
-    current: &NetworkMediumReservation,
-    threshold_millionths: u64,
+    contenders: MediumCaptureContenders<'_>,
     action: &ResolvedBindingAction,
 ) -> Result<(), SchedulerError> {
+    let MediumCaptureContenders {
+        reservations,
+        overlaps,
+        current,
+        threshold_millionths,
+    } = contenders;
     let mut contenders = overlaps
         .iter()
         .map(|index| {

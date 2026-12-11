@@ -50,6 +50,17 @@ pub(super) fn validate_campaign_replay_restore(
     Ok(())
 }
 
+/// Physical park proof fields validated and recorded for one campaign marker release.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::vm_lifecycle) struct CampaignMarkerRelease<'a> {
+    pub(in crate::vm_lifecycle) node: &'a NodeId,
+    pub(in crate::vm_lifecycle) marker: &'a str,
+    pub(in crate::vm_lifecycle) marker_icount: Icount,
+    pub(in crate::vm_lifecycle) physical_raw_icount: Icount,
+    pub(in crate::vm_lifecycle) physical_icount: Icount,
+    pub(in crate::vm_lifecycle) selected: ContentHash,
+}
+
 impl ProductionFaultNetworkInterceptor {
     /// Installs the exact interval state selected at the parked world boundary.
     ///
@@ -164,36 +175,24 @@ impl ProductionFaultNetworkInterceptor {
 
     pub(in crate::vm_lifecycle) fn validate_campaign_marker_release(
         &self,
-        node: &NodeId,
-        marker: &str,
-        marker_icount: Icount,
-        physical_raw_icount: Icount,
-        physical_icount: Icount,
-        selected: ContentHash,
+        release: CampaignMarkerRelease<'_>,
     ) -> Result<(), SchedulerError> {
-        self.validate_campaign_marker_release_for_plan(
-            self.campaign_replay.as_ref(),
+        self.validate_campaign_marker_release_for_plan(self.campaign_replay.as_ref(), release)
+    }
+
+    pub(in crate::vm_lifecycle) fn validate_campaign_marker_release_for_plan(
+        &self,
+        replay: Option<&crucible_engine::NetworkFaultCampaignReplayPlan>,
+        release: CampaignMarkerRelease<'_>,
+    ) -> Result<(), SchedulerError> {
+        let CampaignMarkerRelease {
             node,
             marker,
             marker_icount,
             physical_raw_icount,
             physical_icount,
             selected,
-        )
-    }
-
-    // crucible-lint: allow rust-allow -- validates the exact 8-field physical park contract against a staged replay plan.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::vm_lifecycle) fn validate_campaign_marker_release_for_plan(
-        &self,
-        replay: Option<&crucible_engine::NetworkFaultCampaignReplayPlan>,
-        node: &NodeId,
-        marker: &str,
-        marker_icount: Icount,
-        physical_raw_icount: Icount,
-        physical_icount: Icount,
-        selected: ContentHash,
-    ) -> Result<(), SchedulerError> {
+        } = release;
         let valid_selection = replay.is_some_and(|plan| {
             plan.branches().iter().any(|branch| {
                 branch.selected().id() == selected
@@ -231,21 +230,17 @@ impl ProductionFaultNetworkInterceptor {
 
     pub(in crate::vm_lifecycle) fn record_campaign_marker_release(
         &mut self,
-        node: &NodeId,
-        marker: &str,
-        marker_icount: Icount,
-        physical_raw_icount: Icount,
-        physical_icount: Icount,
-        selected: ContentHash,
+        release: CampaignMarkerRelease<'_>,
     ) -> Result<(), SchedulerError> {
-        self.validate_campaign_marker_release(
+        self.validate_campaign_marker_release(release)?;
+        let CampaignMarkerRelease {
             node,
             marker,
             marker_icount,
             physical_raw_icount,
             physical_icount,
             selected,
-        )?;
+        } = release;
         self.campaign_marker_releases
             .push(CampaignMarkerReleaseRecord {
                 node: node.clone(),

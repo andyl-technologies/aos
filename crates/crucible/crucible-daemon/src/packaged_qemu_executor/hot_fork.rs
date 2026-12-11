@@ -1,9 +1,42 @@
 //! Packaged retained-source composition, routing, and lifecycle ownership.
 
-use super::*;
-
+use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::io::Write;
+use std::sync::Arc;
+
+use crucible_campaign::{
+    CampaignLineageId, ExecutionRetentionIntent, ExecutorCompatibilityProfile, ScenarioArtifactId,
+};
+use crucible_qemu_host::{LinuxQemuHotForkChildProcessAuthority, QemuHotForkChildProcessOwner};
+
+use crate::qemu_campaign_lifecycle::{
+    QemuAttemptExecutionEvidence, QemuObservedFreshAttemptLifecycleFactory,
+};
+use crate::qemu_hot_fork_world_factory::{AttemptWorkerFailureExt, QemuHotForkSourceWorldProvider};
+use crate::{
+    AttemptExecutionContext, AuthenticatedHotCheckpointDemotionError,
+    AuthenticatedHotCheckpointDemotionSink, ComposedQemuAttemptResourceGuardFactory,
+    CrucibleAttemptExecution, DirectoryHotCheckpointFallbackRetentionStore, ExactCheckpointStore,
+    ExecutionCancellation, ExecutionCheckpointRequest, HotCheckpointFallback,
+    HotCheckpointHotnessSignals, ManagedQemuHotForkAuthenticatedAdmissionError,
+    ManagedQemuHotForkAuthenticatedAdmissionFailure, ManagedQemuHotForkSourceWorldAdmissionError,
+    ManagedQemuHotForkSourceWorldPool, ProductionBakedGenesisCheckpoint,
+    ProductionBakedGenesisReplayCatalogFactory, ProductionCheckpointPromotionWorker,
+    ProductionQemuHotForkSourceFactory, ProductionVmLifecycleConfig,
+    QemuAttemptHostResourceFactory, QemuAttemptHostResourceOwner, QemuAttemptProcessResourceGuard,
+    QemuAttemptProductionVmLifecycleFactory, QemuAttemptResourceGuardFactory,
+    QemuFreshExecutionRunner, QemuFreshModeledDriver, QemuHotCheckpointFallbackAuthenticationError,
+    QemuHotCheckpointFallbackAuthenticator, QemuHotForkSourceWorldBoundary,
+    QemuHotForkSourceWorldDemoter, QemuHotForkSourceWorldDemotionError, QemuHotForkSourceWorldKey,
+    QemuHotForkSourceWorldLease, QemuHotForkWorldExecutionRunner,
+    QemuProductionHotForkWorldLifecycleFactory, SharedManagedQemuHotForkSourceWorldPool,
+    SharedManagedQemuHotForkSourceWorldShutdownError, SharedQemuAttemptHostResourceFactory,
+    SharedQemuHotForkSourceWorldProvider, SharedQemuHotForkSourceWorldProviderError,
+};
+
+use super::status::PackagedStatusHotForkFactory;
+use super::*;
 
 pub(crate) enum PackagedQemuInitialExecutionRunner<H, F> {
     HotFork(H),

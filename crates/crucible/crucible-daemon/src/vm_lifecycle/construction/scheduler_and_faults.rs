@@ -518,34 +518,23 @@ fn build_or_restore_fault_runtime(
         let fault_checkpoint = checkpoint.fault_checkpoint.take().ok_or_else(|| {
             loop_factory_error("production exact checkpoint lost its fault continuation")
         })?;
+        let restore_request = network_faults::NetworkFaultRestoreRequest {
+            plan: signal_plan,
+            artifacts: signal_artifacts,
+            scenario_seed: scenario.id(),
+            checkpoint: fault_checkpoint,
+            host_manifests: basis.host_fault_manifests.clone(),
+            nodes: backends,
+            topology: source.world().fault_topology().clone(),
+            links: source.world().links().to_vec(),
+            scheduler,
+            pending_outputs: &mut pending_outputs,
+            observations: storage_fault_observations,
+        };
         let (interceptor, committed_frontier) = if is_hot_fork {
-            ProductionFaultNetworkInterceptor::restore_hot_fork(
-                signal_plan,
-                signal_artifacts,
-                scenario.id(),
-                fault_checkpoint,
-                basis.host_fault_manifests.clone(),
-                backends,
-                source.world().fault_topology().clone(),
-                source.world().links().to_vec(),
-                scheduler,
-                &mut pending_outputs,
-                storage_fault_observations,
-            )
+            ProductionFaultNetworkInterceptor::restore_hot_fork(restore_request)
         } else {
-            ProductionFaultNetworkInterceptor::restore(
-                signal_plan,
-                signal_artifacts,
-                scenario.id(),
-                fault_checkpoint,
-                basis.host_fault_manifests.clone(),
-                backends,
-                source.world().fault_topology().clone(),
-                source.world().links().to_vec(),
-                scheduler,
-                &mut pending_outputs,
-                storage_fault_observations,
-            )
+            ProductionFaultNetworkInterceptor::restore(restore_request)
         }
         .map_err(|error| {
             loop_factory_error(format!(

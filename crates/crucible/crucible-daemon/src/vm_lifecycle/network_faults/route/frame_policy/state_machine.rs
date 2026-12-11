@@ -96,19 +96,29 @@ pub(in crate::vm_lifecycle::network_faults) fn advance_network_state_machine(
     }
 }
 
-// crucible-lint: allow rust-allow -- typed response staging retains scheduler, route, rejection, topology, and response identity.
-#[allow(clippy::too_many_arguments)]
+/// Rejected-frame identity and response parameters for typed network error staging.
+pub(in crate::vm_lifecycle::network_faults) struct TypedNetworkResponseRequest<'a> {
+    pub(in crate::vm_lifecycle::network_faults) rejected: &'a crucible_engine::BackendNetworkOutput,
+    pub(in crate::vm_lifecycle::network_faults) route: &'a crucible_engine::BackendNetworkRoute,
+    pub(in crate::vm_lifecycle::network_faults) response_id: &'a FaultObjectId,
+    pub(in crate::vm_lifecycle::network_faults) cause: ContentHash,
+    pub(in crate::vm_lifecycle::network_faults) frontier: VirtualTime,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn stage_typed_network_response(
     scheduler: &SingleScheduler,
     pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
     topology: &crucible_engine::model::WorldFaultTopology,
-    rejected: &crucible_engine::BackendNetworkOutput,
-    route: &crucible_engine::BackendNetworkRoute,
-    response_id: &FaultObjectId,
-    cause: ContentHash,
-    frontier: VirtualTime,
+    request: TypedNetworkResponseRequest<'_>,
     resource_limits: FaultResourceLimits,
 ) -> Result<Option<u64>, SchedulerError> {
+    let TypedNetworkResponseRequest {
+        rejected,
+        route,
+        response_id,
+        cause,
+        frontier,
+    } = request;
     let declaration = topology
         .network_policy_artifact(response_id)
         .ok_or_else(|| SchedulerError::BoundaryViolation {

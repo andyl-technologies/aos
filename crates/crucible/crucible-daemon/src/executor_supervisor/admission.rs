@@ -12,7 +12,7 @@ where
         request: &SubmitAttemptRequest,
     ) -> Result<SubmitAttemptResponse, LocalExecutorError<L::Error>> {
         match self.preflight_submit(request)? {
-            SubmitPreflight::Resolved(response) => return Ok(response),
+            SubmitPreflight::Resolved(response) => return Ok(*response),
             SubmitPreflight::NeedsValidation => {}
         }
         let validation = ValidatedSubmitAdmission::validate(self.validator.as_ref(), request);

@@ -648,11 +648,13 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                     &staged_scheduler,
                                     &mut staged_pending,
                                     &self.topology,
-                                    &output,
-                                    &route,
-                                    response,
-                                    opportunity.id(),
-                                    frontier,
+                                    TypedNetworkResponseRequest {
+                                        rejected: &output,
+                                        route: &route,
+                                        response_id: response,
+                                        cause: opportunity.id(),
+                                        frontier,
+                                    },
                                     self.resource_limits,
                                 )?;
                                 next_wakeup_ticks =
@@ -989,9 +991,11 @@ fn apply_network_frame_actions_with_limits(
                     action,
                     opportunity,
                     payload.len(),
-                    rate_bps.get(),
-                    burst_bits.get(),
-                    *initial_bits,
+                    NetworkTokenBucketPolicy {
+                        rate_bps: rate_bps.get(),
+                        burst_bits: burst_bits.get(),
+                        initial_bits: *initial_bits,
+                    },
                 )?;
                 deferred_until = latest_wakeup(
                     deferred_until,
@@ -1006,13 +1010,18 @@ fn apply_network_frame_actions_with_limits(
                 payload,
                 effects,
                 state,
-                action,
-                opportunity,
-                scenario_seed,
-                topology,
-                *good_to_bad,
-                *bad_to_good,
-                state_parameters,
+                FrameActionContext {
+                    action,
+                    opportunity,
+                    scenario_seed,
+                    topology,
+                    resource_limits,
+                },
+                NetworkBurstErrorPolicy {
+                    good_to_bad: *good_to_bad,
+                    bad_to_good: *bad_to_good,
+                    parameters: state_parameters,
+                },
             )?,
             NetworkEffectSpecification::PauseBackpressure { .. } => {}
             NetworkEffectSpecification::Mtu { .. } => {
@@ -1087,14 +1096,20 @@ fn apply_network_frame_actions_with_limits(
                     payload,
                     effects,
                     state,
-                    topology,
-                    action,
-                    opportunity,
-                    *disposition,
-                    typed_reject.as_ref(),
-                    rule,
-                    state_machine,
-                    transition_event,
+                    FrameActionContext {
+                        action,
+                        opportunity,
+                        scenario_seed,
+                        topology,
+                        resource_limits,
+                    },
+                    NetworkFirewallPolicy {
+                        disposition: *disposition,
+                        typed_reject: typed_reject.as_ref(),
+                        rule,
+                        state_machine,
+                        transition_event,
+                    },
                     &mut typed_response,
                 )?;
                 state_machine_wakeup = earliest_wakeup(state_machine_wakeup, release);
@@ -1117,17 +1132,21 @@ fn apply_network_frame_actions_with_limits(
                     payload,
                     effects,
                     state,
-                    topology,
-                    action,
-                    opportunity,
-                    scenario_seed,
-                    table_bound.get(),
-                    flow_key,
-                    state_machine,
-                    transition_event,
-                    overflow,
+                    FrameActionContext {
+                        action,
+                        opportunity,
+                        scenario_seed,
+                        topology,
+                        resource_limits,
+                    },
+                    NetworkConnectionStatePolicy {
+                        table_bound: table_bound.get(),
+                        flow_key,
+                        state_machine,
+                        transition_event,
+                        overflow,
+                    },
                     &mut typed_response,
-                    resource_limits,
                 )?;
                 state_machine_wakeup = earliest_wakeup(state_machine_wakeup, release);
             }
@@ -1138,19 +1157,25 @@ fn apply_network_frame_actions_with_limits(
             } => {
                 let service_rate = effects.serialization_rate_cap_bps().or(base_rate_bps);
                 let release = apply_network_shared_medium_with_limits(
-                    payload,
-                    effects,
-                    state,
-                    pending_outputs,
-                    topology,
-                    action,
-                    opportunity,
-                    scenario_seed,
-                    resources,
-                    policy,
-                    transmit_power_femtowatts.get(),
-                    service_rate,
-                    resource_limits,
+                    NetworkSharedMediumRuntime {
+                        payload,
+                        effects,
+                        state,
+                        pending_outputs,
+                    },
+                    FrameActionContext {
+                        action,
+                        opportunity,
+                        scenario_seed,
+                        topology,
+                        resource_limits,
+                    },
+                    NetworkSharedMediumPolicy {
+                        resources,
+                        policy_id: policy,
+                        transmit_power_femtowatts: transmit_power_femtowatts.get(),
+                        service_rate_bps: service_rate,
+                    },
                 )?;
                 deferred_until = latest_wakeup(deferred_until, release);
             }
@@ -1196,13 +1221,15 @@ fn apply_network_frame_actions_with_limits(
             NetworkEffectSpecification::ForwardingMutation { selector, mutation } => {
                 apply_network_forwarding_mutation(
                     payload,
-                    topology,
-                    action,
-                    opportunity,
-                    selector,
-                    mutation,
+                    FrameActionContext {
+                        action,
+                        opportunity,
+                        scenario_seed,
+                        topology,
+                        resource_limits,
+                    },
+                    NetworkForwardingMutationPolicy { selector, mutation },
                     &mut forwarding_recipients,
-                    resource_limits,
                 )?;
                 if forwarding_recipients.is_some() {
                     effects.mark_drop();
@@ -1275,25 +1302,31 @@ fn apply_network_frame_actions_with_limits(
     {
         let service_rate = effects.serialization_rate_cap_bps().or(base_rate_bps);
         let release = apply_network_queue_policy(
-            state,
-            pending_outputs,
-            effects,
-            action,
-            opportunity,
-            scenario_seed,
-            topology,
             payload,
-            capacity_bytes.get(),
-            u64::from(capacity_frames.get()),
-            *discipline,
-            discipline_parameters.as_ref(),
-            *overflow,
-            typed_error.as_ref(),
-            &mut typed_response,
-            service_rate,
-            &service_curves,
-            deferred_until,
-            resource_limits,
+            NetworkQueuePolicyRuntime {
+                state,
+                pending_outputs,
+                effects,
+                typed_response: &mut typed_response,
+            },
+            FrameActionContext {
+                action,
+                opportunity,
+                scenario_seed,
+                topology,
+                resource_limits,
+            },
+            NetworkQueuePolicySpec {
+                capacity_bytes: capacity_bytes.get(),
+                capacity_frames: u64::from(capacity_frames.get()),
+                discipline: *discipline,
+                discipline_parameters: discipline_parameters.as_ref(),
+                overflow: *overflow,
+                overflow_response: typed_error.as_ref(),
+                base_rate_bps: service_rate,
+                service_curves: &service_curves,
+                prerequisite_release: deferred_until,
+            },
         )?;
         deferred_until = latest_wakeup(deferred_until, release);
     } else if !service_curves.is_empty() {
@@ -1308,26 +1341,33 @@ fn apply_network_frame_actions_with_limits(
             .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("network service curve lost its owning action"),
             })?;
+        let service_rate = effects.serialization_rate_cap_bps().or(base_rate_bps);
         let release = apply_network_queue_policy(
-            state,
-            pending_outputs,
-            effects,
-            action,
-            opportunity,
-            scenario_seed,
-            topology,
             payload,
-            resource_limits.network_queue_bytes,
-            resource_limits.network_queue_frames,
-            crucible_engine::model::NetworkQueueDiscipline::Fifo,
-            None,
-            crucible_engine::model::NetworkQueueOverflow::TailDrop,
-            None,
-            &mut typed_response,
-            effects.serialization_rate_cap_bps().or(base_rate_bps),
-            &service_curves,
-            deferred_until,
-            resource_limits,
+            NetworkQueuePolicyRuntime {
+                state,
+                pending_outputs,
+                effects,
+                typed_response: &mut typed_response,
+            },
+            FrameActionContext {
+                action,
+                opportunity,
+                scenario_seed,
+                topology,
+                resource_limits,
+            },
+            NetworkQueuePolicySpec {
+                capacity_bytes: resource_limits.network_queue_bytes,
+                capacity_frames: resource_limits.network_queue_frames,
+                discipline: crucible_engine::model::NetworkQueueDiscipline::Fifo,
+                discipline_parameters: None,
+                overflow: crucible_engine::model::NetworkQueueOverflow::TailDrop,
+                overflow_response: None,
+                base_rate_bps: service_rate,
+                service_curves: &service_curves,
+                prerequisite_release: deferred_until,
+            },
         )?;
         deferred_until = latest_wakeup(deferred_until, release);
     }

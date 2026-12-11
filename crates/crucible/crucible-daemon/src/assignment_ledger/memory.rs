@@ -71,10 +71,14 @@ impl AssignmentLedger for MemoryAssignmentLedger {
     ) -> Result<AttemptStateCas, Self::Error> {
         let current = self.attempts.get(&key).copied();
         if next.is_some_and(|state| !state.validates_for_key(key)) {
-            return Ok(AttemptStateCas::Conflict { current });
+            return Ok(AttemptStateCas::Conflict {
+                current: current.map(Box::new),
+            });
         }
         if current != expected {
-            return Ok(AttemptStateCas::Conflict { current });
+            return Ok(AttemptStateCas::Conflict {
+                current: current.map(Box::new),
+            });
         }
         self.retention_generation = AssignmentRetentionGeneration::from_bytes(
             CampaignHash::derive(

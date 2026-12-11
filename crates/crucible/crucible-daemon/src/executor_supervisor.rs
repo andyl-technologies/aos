@@ -721,14 +721,9 @@ enum AttemptAdvance<E> {
 }
 
 /// Short actor decision made before repository-backed semantic validation.
-// A resolved response deliberately remains inline: this short-lived internal
-// decision crosses no persistence or wire boundary, and boxing every exact
-// replay would introduce an allocation solely to shrink the empty variant.
-// crucible-lint: allow rust-allow -- the large variant is bounded by the executor message limit.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum SubmitPreflight {
     /// An exact replay, conflict, or stale epoch produced a complete response.
-    Resolved(SubmitAttemptResponse),
+    Resolved(Box<SubmitAttemptResponse>),
     /// The caller must authenticate semantic input outside actor ownership.
     NeedsValidation,
 }

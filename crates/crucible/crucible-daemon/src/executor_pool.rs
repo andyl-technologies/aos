@@ -304,7 +304,7 @@ where
                 .map_err(LocalExecutorPoolServiceError::Supervisor)?
         };
         if let crate::executor_supervisor::SubmitPreflight::Resolved(response) = preflight {
-            return Ok(response);
+            return Ok(*response);
         }
 
         let validation = match catch_unwind(AssertUnwindSafe(|| {
