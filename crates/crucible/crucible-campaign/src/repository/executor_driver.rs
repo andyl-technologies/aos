@@ -453,6 +453,15 @@ impl<S> CampaignExecutorDriver<S> {
                     checkpoint,
                 })
             }
+            SubmitAttemptDisposition::NotCurrentPromotionPending => {
+                self.queue.release(reservation)?;
+                self.active_executions.remove(&worker_slot);
+                self.reset_scan();
+                Ok(CampaignExecutorStepOutcome::RetryScheduled {
+                    attempt: reservation.attempt(),
+                    reason: ExecutorRejection::UnavailableInput,
+                })
+            }
             SubmitAttemptDisposition::Rejected {
                 reason:
                     reason @ (ExecutorRejection::Backpressure | ExecutorRejection::UnavailableInput),
@@ -681,6 +690,15 @@ impl<S> CampaignExecutorDriver<S> {
                     attempt: reservation.capture.attempt,
                     execution,
                     newly_accepted,
+                })
+            }
+            SubmitAttemptDisposition::NotCurrentPromotionPending => {
+                self.release_savepoint_capture(&reservation)?;
+                self.defer_savepoint_capture(reservation.request, reservation.scan_after);
+                Ok(CampaignExecutorStepOutcome::CaptureRetryScheduled {
+                    request: reservation.request,
+                    attempt: reservation.capture.attempt,
+                    reason: ExecutorRejection::UnavailableInput,
                 })
             }
             SubmitAttemptDisposition::Rejected {
@@ -1383,6 +1401,15 @@ impl<S> CampaignExecutorDriver<S> {
                 self.active_executions.remove(&worker_slot);
                 self.reset_scan();
                 Ok(CampaignExecutorStepOutcome::Incorporated(result))
+            }
+            ResumeAttemptExecutionDisposition::NotCurrentPromotionPending => {
+                self.queue.release(reservation)?;
+                self.active_executions.remove(&worker_slot);
+                self.reset_scan();
+                Ok(CampaignExecutorStepOutcome::RetryScheduled {
+                    attempt: reservation.attempt(),
+                    reason: ExecutorRejection::UnavailableInput,
+                })
             }
             ResumeAttemptExecutionDisposition::AlreadyCanceled
             | ResumeAttemptExecutionDisposition::NotCurrent => {

@@ -149,13 +149,17 @@ impl ConcurrentSimulationBackend for GuestStopBackend {
                         retired: pause.ticks,
                     },
                 };
-                completed.step.reached = pause;
+                if cause != BackendPhysicalStop::CampaignMarker {
+                    completed.step.reached = pause;
+                }
                 completed.step.physical_stop = cause;
                 completed
                     .step
                     .applied_preemptions
                     .retain(|command| command.at.ticks <= pause.ticks);
-                self.held.insert(completed.node.clone(), pause);
+                if cause != BackendPhysicalStop::CampaignMarker {
+                    self.held.insert(completed.node.clone(), pause);
+                }
             }
             self.counters
                 .insert(completed.node.clone(), completed.step.reached);
@@ -197,49 +201,63 @@ fn drive(adapter: &mut Adapter) -> Result<SchedulerConcurrentQuantumOutcome, Sch
 }
 
 #[test]
-fn zero_peer_guest_and_marker_stops_require_explicit_release_even_at_ceiling() {
-    for (cause, kind) in [
-        (
-            BackendPhysicalStop::GuestSelectable,
-            HeldHostStopKind::GuestSelectable,
-        ),
-        (
-            BackendPhysicalStop::CampaignMarker,
-            HeldHostStopKind::CampaignMarker,
-        ),
-    ] {
-        for pause in [20, 64] {
-            let mut adapter = adapter(&["source"], &[("source", pause, cause)]);
-            let offered = drive(&mut adapter).expect("canonical source stop");
-            assert_eq!(offered.outcomes.len(), 1);
-            let witness = adapter
-                .held_host_stop_witness()
-                .expect("zero-peer authority");
-            assert_eq!(witness.physical_pause().ticks, pause);
-            assert_eq!(witness.kind(), kind);
-            assert!(adapter.has_unsettled_host_continuation());
-            let runs = adapter.backend().base.run_history.len();
+fn zero_peer_guest_selectable_stop_requires_explicit_release_even_at_ceiling() {
+    for pause in [20, 64] {
+        let mut adapter = adapter(
+            &["source"],
+            &[("source", pause, BackendPhysicalStop::GuestSelectable)],
+        );
+        let offered = drive(&mut adapter).expect("canonical source stop");
+        assert_eq!(offered.outcomes.len(), 1);
+        let witness = adapter
+            .held_host_stop_witness()
+            .expect("zero-peer authority");
+        assert_eq!(witness.physical_pause().ticks, pause);
+        assert_eq!(witness.kind(), HeldHostStopKind::GuestSelectable);
+        assert!(adapter.has_unsettled_host_continuation());
+        let runs = adapter.backend().base.run_history.len();
 
-            assert!(drive(&mut adapter).is_err());
-            assert_eq!(adapter.backend().base.run_history.len(), runs);
+        assert!(drive(&mut adapter).is_err());
+        assert_eq!(adapter.backend().base.run_history.len(), runs);
+        adapter
+            .validate_held_host_stop(&witness)
+            .expect("rejected RUN preserves hold");
+        let (_, settled) = adapter
+            .settle_held_host_stop(&witness, |_, backend, _| backend.release(&witness))
+            .expect("explicit authenticated release");
+        assert!(settled.is_empty());
+        assert!(!adapter.has_unsettled_host_continuation());
+        assert_eq!(adapter.backend().base.run_history.len(), runs);
+        assert!(
             adapter
-                .validate_held_host_stop(&witness)
-                .expect("rejected RUN preserves hold");
-            let (_, settled) = adapter
-                .settle_held_host_stop(&witness, |_, backend, _| backend.release(&witness))
-                .expect("explicit authenticated release");
-            assert!(settled.is_empty());
-            assert!(!adapter.has_unsettled_host_continuation());
-            assert_eq!(adapter.backend().base.run_history.len(), runs);
-            assert!(
-                adapter
-                    .settle_held_host_stop(&witness, |_, _, _| -> Result<(), SchedulerError> {
-                        panic!("stale release must not execute")
-                    })
-                    .is_err()
-            );
-        }
+                .settle_held_host_stop(&witness, |_, _, _| -> Result<(), SchedulerError> {
+                    panic!("stale release must not execute")
+                })
+                .is_err()
+        );
     }
+}
+
+#[test]
+fn campaign_marker_stop_does_not_hold_continuation_or_block_peers_and_network_settlement() {
+    let mut adapter = adapter(
+        &["a-source", "z-peer"],
+        &[("a-source", 20, BackendPhysicalStop::CampaignMarker)],
+    );
+    let first = drive(&mut adapter).expect("campaign marker barrier pause commits both peers");
+    assert_eq!(first.outcomes.len(), 2);
+    assert!(adapter.held_host_stop_witness().is_none());
+    assert!(!adapter.has_unsettled_host_continuation());
+    assert!(!adapter.has_non_checkpointable_host_continuation());
+    adapter
+        .settle_pending_network_outputs_at_current_frontier()
+        .expect("queued network settlement succeeds while a VM is parked at a campaign marker");
+
+    // Subsequent quanta continue advancing while the first VM remains parked at
+    // its barrier until peers arrive.
+    let second = drive(&mut adapter).expect("peers keep advancing past campaign marker park");
+    assert!(!second.outcomes.is_empty());
+    assert!(!adapter.has_unsettled_host_continuation());
 }
 
 #[test]
@@ -297,7 +315,7 @@ fn physically_later_guest_is_hidden_until_earlier_source_release() {
         &["a-source", "z-peer"],
         &[
             ("a-source", 20, BackendPhysicalStop::GuestSelectable),
-            ("z-peer", 30, BackendPhysicalStop::CampaignMarker),
+            ("z-peer", 30, BackendPhysicalStop::GuestSelectable),
         ],
     );
     assert_eq!(
@@ -316,10 +334,10 @@ fn physically_later_guest_is_hidden_until_earlier_source_release() {
     assert_eq!(settled.len(), 1);
     let second = adapter
         .held_host_stop_witness()
-        .expect("later marker now committed");
+        .expect("later selectable now committed");
     assert_eq!(second.node().name, "z-peer");
     assert_eq!(second.physical_pause().ticks, 30);
-    assert_eq!(second.kind(), HeldHostStopKind::CampaignMarker);
+    assert_eq!(second.kind(), HeldHostStopKind::GuestSelectable);
     assert!(adapter.validate_held_host_stop(&first).is_err());
     assert!(
         adapter
@@ -545,92 +563,88 @@ fn held_peer_application_receipt_is_published_once_after_guest_release() {
 
 #[test]
 fn authenticated_host_publication_refreshes_only_the_same_stopped_source() {
-    for cause in [
-        BackendPhysicalStop::GuestSelectable,
-        BackendPhysicalStop::CampaignMarker,
-    ] {
-        let mut adapter = adapter(&["source"], &[("source", 20, cause)]);
-        drive(&mut adapter).expect("source stop");
-        let before = adapter
-            .held_host_stop_witness()
-            .expect("canonical proof before publication");
-        adapter
-            .validate_held_host_stop(&before)
-            .expect("authenticate old host prefix before effects");
-        assert_eq!(
-            adapter.backend().held.get(before.node()),
-            Some(&before.physical_pause())
-        );
-        let at = adapter.loop_impl().frontier();
-        adapter
-            .loop_impl_mut()
-            .append_evaluation_boundary(at, crate::SchedulerEvaluationBoundaryKind::Quantum)
-            .expect("real host evaluation append");
-        assert!(adapter.validate_held_host_stop(&before).is_err());
+    let mut adapter = adapter(
+        &["source"],
+        &[("source", 20, BackendPhysicalStop::GuestSelectable)],
+    );
+    drive(&mut adapter).expect("source stop");
+    let before = adapter
+        .held_host_stop_witness()
+        .expect("canonical proof before publication");
+    adapter
+        .validate_held_host_stop(&before)
+        .expect("authenticate old host prefix before effects");
+    assert_eq!(
+        adapter.backend().held.get(before.node()),
+        Some(&before.physical_pause())
+    );
+    let at = adapter.loop_impl().frontier();
+    adapter
+        .loop_impl_mut()
+        .append_evaluation_boundary(at, crate::SchedulerEvaluationBoundaryKind::Quantum)
+        .expect("real host evaluation append");
+    assert!(adapter.validate_held_host_stop(&before).is_err());
 
-        adapter
-            .refresh_held_host_stop_prefix_after_transition(&before)
-            .expect("same authenticated stop with appended prefix");
-        let after = adapter.held_host_stop_witness().expect("refreshed offer");
-        assert_ne!(before, after);
-        assert_eq!(before.node(), after.node());
-        assert_eq!(before.kind(), after.kind());
-        assert_eq!(before.physical_pause(), after.physical_pause());
-        assert_eq!(adapter.backend().base.run_history.len(), 1);
-        assert_eq!(adapter.backend().held.len(), 1);
-        assert!(adapter.validate_held_host_stop(&before).is_err());
-        adapter
-            .validate_held_host_stop(&after)
-            .expect("actual first offer survives host finish");
-        adapter
-            .settle_held_host_stop(&after, |_, backend, _| backend.release(&after))
-            .expect("explicit reply after publication");
-        assert!(!adapter.has_unsettled_host_continuation());
-        assert_eq!(adapter.backend().base.run_history.len(), 1);
-    }
+    adapter
+        .refresh_held_host_stop_prefix_after_transition(&before)
+        .expect("same authenticated stop with appended prefix");
+    let after = adapter.held_host_stop_witness().expect("refreshed offer");
+    assert_ne!(before, after);
+    assert_eq!(before.node(), after.node());
+    assert_eq!(before.kind(), after.kind());
+    assert_eq!(before.physical_pause(), after.physical_pause());
+    assert_eq!(adapter.backend().base.run_history.len(), 1);
+    assert_eq!(adapter.backend().held.len(), 1);
+    assert!(adapter.validate_held_host_stop(&before).is_err());
+    adapter
+        .validate_held_host_stop(&after)
+        .expect("actual first offer survives host finish");
+    adapter
+        .settle_held_host_stop(&after, |_, backend, _| backend.release(&after))
+        .expect("explicit reply after publication");
+    assert!(!adapter.has_unsettled_host_continuation());
+    assert_eq!(adapter.backend().base.run_history.len(), 1);
 }
 
 #[test]
-fn explicit_shutdown_discards_guest_and_marker_peers_only_after_backend_success() {
-    for cause in [
-        BackendPhysicalStop::GuestSelectable,
-        BackendPhysicalStop::CampaignMarker,
-    ] {
-        for names in [&["source"][..], &["source", "z-peer"][..]] {
-            let mut adapter = adapter(names, &[("source", 20, cause)]);
-            drive(&mut adapter).expect("committed stop with optional held peer");
-            let quanta = adapter.loop_impl().quanta();
-            let offset = adapter.loop_impl().event_log_offset();
-            let physical_runs = adapter.backend().base.run_history.len();
-            adapter.backend_mut().fail_shutdown = true;
+fn explicit_shutdown_discards_guest_peers_only_after_backend_success() {
+    for names in [&["source"][..], &["source", "z-peer"][..]] {
+        let mut adapter = adapter(
+            names,
+            &[("source", 20, BackendPhysicalStop::GuestSelectable)],
+        );
+        drive(&mut adapter).expect("committed stop with optional held peer");
+        let quanta = adapter.loop_impl().quanta();
+        let offset = adapter.loop_impl().event_log_offset();
+        let physical_runs = adapter.backend().base.run_history.len();
+        adapter.backend_mut().fail_shutdown = true;
 
-            assert!(adapter.shutdown().is_err());
-            assert_eq!(adapter.backend().shutdown_calls, 1);
-            assert_eq!(adapter.backend().held.len(), 1);
-            assert!(adapter.has_unsettled_host_continuation());
-            assert!(adapter.continuation_is_poisoned());
-            assert!(drive(&mut adapter).is_err());
-            assert_eq!(adapter.backend().base.run_history.len(), physical_runs);
-            assert_eq!(adapter.loop_impl().quanta(), quanta);
-            assert_eq!(adapter.loop_impl().event_log_offset(), offset);
+        assert!(adapter.shutdown().is_err());
+        assert_eq!(adapter.backend().shutdown_calls, 1);
+        assert_eq!(adapter.backend().held.len(), 1);
+        assert!(adapter.has_unsettled_host_continuation());
+        assert!(adapter.continuation_is_poisoned());
+        assert!(drive(&mut adapter).is_err());
+        assert_eq!(adapter.backend().base.run_history.len(), physical_runs);
+        assert_eq!(adapter.loop_impl().quanta(), quanta);
+        assert_eq!(adapter.loop_impl().event_log_offset(), offset);
 
-            adapter.backend_mut().fail_shutdown = false;
-            assert!(
-                adapter
-                    .shutdown()
-                    .expect("explicit physical teardown retry")
-                    .is_empty()
-            );
-            assert_eq!(adapter.backend().shutdown_calls, 2);
-            assert!(adapter.backend().held.is_empty());
-            assert!(adapter.held_host_stop_witness().is_none());
-            assert!(adapter.continuation_is_poisoned());
-            assert!(drive(&mut adapter).is_err());
-            assert_eq!(adapter.backend().base.run_history.len(), physical_runs);
-            assert_eq!(adapter.loop_impl().quanta(), quanta);
-            assert_eq!(adapter.loop_impl().event_log_offset(), offset);
-            assert!(adapter.loop_impl().preemption_applications().is_empty());
-        }
+        adapter.backend_mut().fail_shutdown = false;
+        assert!(
+            adapter
+                .shutdown()
+                .expect("explicit physical teardown retry")
+                .is_empty()
+        );
+        assert_eq!(adapter.backend().shutdown_calls, 2);
+        assert!(adapter.backend().held.is_empty());
+        assert!(adapter.held_host_stop_witness().is_none());
+        assert!(adapter.continuation_is_poisoned());
+        assert!(drive(&mut adapter).is_err());
+        assert_eq!(adapter.backend().base.run_history.len(), physical_runs);
+        assert_eq!(adapter.loop_impl().quanta(), quanta);
+        assert_eq!(adapter.loop_impl().event_log_offset(), offset);
+        assert!(adapter.loop_impl().preemption_applications().is_empty());
     }
 }
 

@@ -48,14 +48,19 @@ fn permanently_failed_loop() -> (ScenarioDefForm, ProductionVmLifecycleLoop) {
     let source = super::super::runtime::tests::nonterminal_signal_replay_scenario();
     let mut lifecycle = super::super::runtime::tests::production_loop_without_backends(&source);
     for vm in source.world().vm_nodes() {
-        lifecycle.node_generations.insert(vm.id.clone(), 1);
         lifecycle
+            .authority
+            .node_generations
+            .insert(vm.id.clone(), 1);
+        lifecycle
+            .arena
             .node_service_states
             .insert(vm.id.clone(), ProductionNodeServiceState::PermanentlyFailed);
         lifecycle
+            .arena
             .failed_host_io
             .insert(vm.id.clone(), failed_node_state(&vm.id));
-        lifecycle.immutable_root_images.insert(
+        lifecycle.inputs.immutable_root_images.insert(
             vm.id.clone(),
             ContentHash::from_bytes(vm.id.name.as_bytes()),
         );
@@ -73,22 +78,27 @@ fn permanently_failed_continuation() -> (ScenarioDefForm, ProductionVmHotForkWor
 
 fn active_multi_node_continuation() -> (ScenarioDefForm, ProductionVmHotForkWorldContinuation) {
     let (source, mut continuation) = permanently_failed_continuation();
-    assert!(continuation.nodes.len() >= 2);
+    assert!(continuation.nodes().len() >= 2);
 
     // The host continuation is captured through the production path. Test process
     // identities stand in for paused QEMU sources; no process is launched here.
-    for (index, boundary) in continuation.nodes.iter_mut().enumerate() {
-        let node = boundary.node.clone();
+    let node_count = continuation.nodes().len();
+    for index in 0..node_count {
+        let node = continuation.hot_ref().nodes[index].node.clone();
         let failed = continuation
+            .arena_mut()
             .failed_host_io
             .remove(&node)
             .unwrap_or_else(|| panic!("captured node should own failed host I/O"));
         continuation
+            .hot_mut()
             .active_host_io
             .insert(node.clone(), failed.host_io);
         continuation
+            .arena_mut()
             .node_service_states
             .insert(node, ProductionNodeServiceState::Running);
+        let boundary = &mut continuation.hot_mut().nodes[index];
         boundary.service_state = ProductionVmHotForkNodeServiceState::Running;
         boundary.physical_time = Some(boundary.scheduler_time);
         boundary.process = Some(QemuProcessIdentity {
@@ -110,12 +120,14 @@ fn active_multi_node_continuation() -> (ScenarioDefForm, ProductionVmHotForkWorl
 fn exact_boundary_from_continuation(
     continuation: &ProductionVmHotForkWorldContinuation,
 ) -> ProductionVmExactHotForkSourceBoundary {
-    let host_io = continuation
+    let arena = continuation.arena();
+    let hot = continuation.hot_ref();
+    let host_io = hot
         .active_host_io
         .iter()
         .map(|(node, checkpoint)| (node.clone(), checkpoint.clone()))
         .chain(
-            continuation
+            arena
                 .failed_host_io
                 .iter()
                 .map(|(node, failed)| (node.clone(), failed.host_io.clone())),
@@ -123,14 +135,14 @@ fn exact_boundary_from_continuation(
         .collect();
 
     ProductionVmExactHotForkSourceBoundary {
-        configuration: continuation.configuration.clone(),
-        scheduler: Arc::clone(&continuation.scheduler),
-        event_log_objects: Arc::clone(&continuation.event_log_objects),
-        signal_artifact_objects: Arc::clone(&continuation.signal_artifact_objects),
-        node_generations: continuation.node_generations.clone(),
-        node_service_states: continuation.node_service_states.clone(),
+        configuration: arena.configuration.clone(),
+        scheduler: Arc::clone(&arena.scheduler),
+        event_log_objects: Arc::clone(&arena.event_log_objects),
+        signal_artifact_objects: Arc::clone(&arena.signal_artifact_objects),
+        node_generations: arena.node_generations.clone(),
+        node_service_states: arena.node_service_states.clone(),
         host_io,
-        fault_checkpoint: continuation.fault_checkpoint.id(),
+        fault_checkpoint: continuation.fault_checkpoint_identity(),
     }
 }
 
@@ -146,7 +158,7 @@ fn exact_boundary_rejects_extra_active_and_failed_host_io_owners() {
     let mut extra_active = continuation
         .try_clone_for_branch()
         .unwrap_or_else(|error| panic!("clone active-host-I/O fixture: {error}"));
-    extra_active.active_host_io.insert(
+    extra_active.hot_mut().active_host_io.insert(
         foreign_node.clone(),
         QemuHostIoCheckpoint::without_devices(ContentHash::from_bytes(b"foreign-active")),
     );
@@ -156,6 +168,7 @@ fn exact_boundary_rejects_extra_active_and_failed_host_io_owners() {
         .try_clone_for_branch()
         .unwrap_or_else(|error| panic!("clone failed-host-I/O fixture: {error}"));
     extra_failed
+        .arena_mut()
         .failed_host_io
         .insert(foreign_node.clone(), failed_node_state(&foreign_node));
     assert!(!boundary.matches(&extra_failed));
@@ -166,7 +179,7 @@ fn sibling_continuations_share_captured_backing_until_one_branch_changes() {
     let (_source, mut captured) = permanently_failed_continuation();
     let original_bytes = vec![7; 4096];
     let original = ContentHash::from_bytes(&original_bytes);
-    Arc::make_mut(&mut captured.event_log_objects).insert(original, original_bytes);
+    Arc::make_mut(&mut captured.arena_mut().event_log_objects).insert(original, original_bytes);
 
     let mut first = captured
         .try_clone_for_branch()
@@ -176,32 +189,32 @@ fn sibling_continuations_share_captured_backing_until_one_branch_changes() {
         .unwrap_or_else(|error| panic!("clone second host branch: {error}"));
 
     assert!(Arc::ptr_eq(
-        &first.event_log_objects,
-        &second.event_log_objects
+        &first.arena().event_log_objects,
+        &second.arena().event_log_objects
     ));
     assert!(Arc::ptr_eq(
-        &first.signal_artifact_objects,
-        &second.signal_artifact_objects
+        &first.arena().signal_artifact_objects,
+        &second.arena().signal_artifact_objects
     ));
 
     let replacement_bytes = vec![9; 4096];
     let replacement = ContentHash::from_bytes(&replacement_bytes);
-    Arc::make_mut(&mut first.event_log_objects).insert(replacement, replacement_bytes);
+    Arc::make_mut(&mut first.arena_mut().event_log_objects).insert(replacement, replacement_bytes);
     assert!(!Arc::ptr_eq(
-        &first.event_log_objects,
-        &second.event_log_objects
+        &first.arena().event_log_objects,
+        &second.arena().event_log_objects
     ));
     assert_eq!(
-        first.event_log_objects.get(&replacement),
+        first.arena().event_log_objects.get(&replacement),
         Some(&vec![9; 4096])
     );
-    assert!(!second.event_log_objects.contains_key(&replacement));
+    assert!(!second.arena().event_log_objects.contains_key(&replacement));
     assert_eq!(
-        second.event_log_objects.get(&original),
+        second.arena().event_log_objects.get(&original),
         Some(&vec![7; 4096])
     );
     assert_eq!(
-        captured.event_log_objects.get(&original),
+        captured.arena().event_log_objects.get(&original),
         Some(&vec![7; 4096])
     );
 }
@@ -252,10 +265,10 @@ fn host_continuation_clone_cost_is_bounded_across_siblings() {
     let (source, mut captured) = active_multi_node_continuation();
     let event_bytes = vec![3; OBJECT_BYTES];
     let event = ContentHash::from_bytes(&event_bytes);
-    Arc::make_mut(&mut captured.event_log_objects).insert(event, event_bytes);
+    Arc::make_mut(&mut captured.arena_mut().event_log_objects).insert(event, event_bytes);
     let signal_bytes = vec![5; OBJECT_BYTES];
     let signal = ContentHash::from_bytes(&signal_bytes);
-    Arc::make_mut(&mut captured.signal_artifact_objects).insert(signal, signal_bytes);
+    Arc::make_mut(&mut captured.arena_mut().signal_artifact_objects).insert(signal, signal_bytes);
 
     let baseline_kib = host_private_dirty_kib();
     let (siblings, clone_elapsed_micros) = time_host_clone(|| {
@@ -276,24 +289,39 @@ fn host_continuation_clone_cost_is_bounded_across_siblings() {
         sibling
             .validate_world_io(source.world())
             .unwrap_or_else(|error| panic!("active sibling host I/O should validate: {error}"));
-        assert!(Arc::ptr_eq(&captured.scheduler, &sibling.scheduler));
         assert!(Arc::ptr_eq(
-            &captured.event_log_objects,
-            &sibling.event_log_objects
+            &captured.arena().scheduler,
+            &sibling.arena().scheduler
         ));
         assert!(Arc::ptr_eq(
-            &captured.signal_artifact_objects,
-            &sibling.signal_artifact_objects
+            &captured.arena().event_log_objects,
+            &sibling.arena().event_log_objects
         ));
-        assert_eq!(sibling.event_log_objects[&event].len(), OBJECT_BYTES);
-        assert_eq!(sibling.signal_artifact_objects[&signal].len(), OBJECT_BYTES);
-        assert_eq!(sibling.active_host_io, captured.active_host_io);
-        assert!(sibling.failed_host_io.is_empty());
+        assert!(Arc::ptr_eq(
+            &captured.arena().signal_artifact_objects,
+            &sibling.arena().signal_artifact_objects
+        ));
+        assert_eq!(
+            sibling.arena().event_log_objects[&event].len(),
+            OBJECT_BYTES
+        );
+        assert_eq!(
+            sibling.arena().signal_artifact_objects[&signal].len(),
+            OBJECT_BYTES
+        );
+        assert_eq!(
+            sibling.hot_ref().active_host_io,
+            captured.hot_ref().active_host_io
+        );
+        assert!(sibling.arena().failed_host_io.is_empty());
     }
-    assert_eq!(Arc::strong_count(&captured.scheduler), SIBLINGS + 1);
-    assert_eq!(Arc::strong_count(&captured.event_log_objects), SIBLINGS + 1);
+    assert_eq!(Arc::strong_count(&captured.arena().scheduler), SIBLINGS + 1);
     assert_eq!(
-        Arc::strong_count(&captured.signal_artifact_objects),
+        Arc::strong_count(&captured.arena().event_log_objects),
+        SIBLINGS + 1
+    );
+    assert_eq!(
+        Arc::strong_count(&captured.arena().signal_artifact_objects),
         SIBLINGS + 1
     );
     assert!(
@@ -302,31 +330,41 @@ fn host_continuation_clone_cost_is_bounded_across_siblings() {
     );
 
     let mut siblings = siblings;
-    let changed_node = captured.nodes[0].node.clone();
-    let original_host_io = captured.active_host_io[&changed_node].clone();
+    let changed_node = captured.hot_ref().nodes[0].node.clone();
+    let original_host_io = captured.hot_ref().active_host_io[&changed_node].clone();
     let replacement_host_io =
         QemuHostIoCheckpoint::without_devices(ContentHash::from_bytes(b"child-only-host-io"));
     siblings[0]
+        .hot_mut()
         .active_host_io
         .insert(changed_node.clone(), replacement_host_io.clone());
-    siblings[0].node_generations.insert(changed_node.clone(), 2);
-    siblings[0].nodes[0].generation = 2;
+    siblings[0]
+        .arena_mut()
+        .node_generations
+        .insert(changed_node.clone(), 2);
+    siblings[0].hot_mut().nodes[0].generation = 2;
 
     assert_eq!(
-        siblings[0].active_host_io[&changed_node],
+        siblings[0].hot_ref().active_host_io[&changed_node],
         replacement_host_io
     );
-    assert_eq!(siblings[0].node_generations[&changed_node], 2);
-    assert_eq!(captured.active_host_io[&changed_node], original_host_io);
-    assert_eq!(siblings[1].active_host_io[&changed_node], original_host_io);
-    assert_eq!(captured.node_generations[&changed_node], 1);
-    assert_eq!(siblings[1].node_generations[&changed_node], 1);
+    assert_eq!(siblings[0].arena().node_generations[&changed_node], 2);
+    assert_eq!(
+        captured.hot_ref().active_host_io[&changed_node],
+        original_host_io
+    );
+    assert_eq!(
+        siblings[1].hot_ref().active_host_io[&changed_node],
+        original_host_io
+    );
+    assert_eq!(captured.arena().node_generations[&changed_node], 1);
+    assert_eq!(siblings[1].arena().node_generations[&changed_node], 1);
     siblings[0]
         .validate_complete_internal_state()
         .unwrap_or_else(|error| panic!("mutated active sibling should remain complete: {error}"));
 
     println!("host_continuation_siblings={SIBLINGS}");
-    println!("host_active_nodes={}", captured.nodes.len());
+    println!("host_active_nodes={}", captured.nodes().len());
     println!("host_immutable_object_bytes={}", 2 * OBJECT_BYTES);
     println!("host_shared_backing_copies=1");
     println!("host_clone_private_growth_kib={private_growth_kib}");
@@ -359,32 +397,37 @@ fn child_materialization_retains_immutable_scheduler_and_closure_backing() {
     let (_source, mut captured) = permanently_failed_continuation();
     let event_bytes = vec![3; 4 * 1024 * 1024];
     let event = ContentHash::from_bytes(&event_bytes);
-    Arc::make_mut(&mut captured.event_log_objects).insert(event, event_bytes);
+    Arc::make_mut(&mut captured.arena_mut().event_log_objects).insert(event, event_bytes);
     let signal_bytes = vec![5; 4 * 1024 * 1024];
     let signal = ContentHash::from_bytes(&signal_bytes);
-    Arc::make_mut(&mut captured.signal_artifact_objects).insert(signal, signal_bytes);
+    Arc::make_mut(&mut captured.arena_mut().signal_artifact_objects).insert(signal, signal_bytes);
 
     let child = captured
         .try_clone_for_branch()
         .unwrap_or_else(|error| panic!("clone child host branch: {error}"));
-    let generations = child.node_generations.clone();
-    let restored = child.into_restore_parts(generations, "child-run-state");
+    let generations = child.arena().node_generations.clone();
+    let restored = child
+        .into_restore_parts(generations, "child-run-state")
+        .unwrap_or_else(|error| panic!("restore parts should unpack: {error}"));
 
     assert!(Arc::ptr_eq(
-        &captured.scheduler,
+        &captured.arena().scheduler,
         &restored.checkpoint.scheduler
     ));
-    assert_eq!(captured.event_log_objects[&event].len(), 4 * 1024 * 1024);
     assert_eq!(
-        captured.signal_artifact_objects[&signal].len(),
+        captured.arena().event_log_objects[&event].len(),
+        4 * 1024 * 1024
+    );
+    assert_eq!(
+        captured.arena().signal_artifact_objects[&signal].len(),
         4 * 1024 * 1024
     );
     assert!(Arc::ptr_eq(
-        &captured.event_log_objects,
+        &captured.arena().event_log_objects,
         &restored.checkpoint.event_log_objects
     ));
     assert!(Arc::ptr_eq(
-        &captured.signal_artifact_objects,
+        &captured.arena().signal_artifact_objects,
         &restored.checkpoint.signal_artifact_objects
     ));
 }
@@ -393,12 +436,14 @@ fn child_materialization_retains_immutable_scheduler_and_closure_backing() {
 fn failed_node_sampling_uses_the_original_terminal_boundary() {
     let (_source, mut lifecycle) = permanently_failed_loop();
     let node = lifecycle
+        .arena
         .failed_host_io
         .keys()
         .next()
         .cloned()
         .unwrap_or_else(|| panic!("fixture should contain a failed node"));
     let failed = lifecycle
+        .arena
         .failed_host_io
         .get_mut(&node)
         .unwrap_or_else(|| panic!("fixture should retain failed-node authority"));
@@ -416,13 +461,16 @@ fn failed_node_sampling_uses_the_original_terminal_boundary() {
 fn hot_fork_preserves_failed_node_fingerprint_authority() {
     let (_source, continuation) = permanently_failed_continuation();
     let expected = continuation
+        .arena()
         .failed_host_io
         .iter()
         .map(|(node, failed)| (node.clone(), failed.fingerprint.clone()))
         .collect::<BTreeMap<_, _>>();
-    let generations = continuation.node_generations.clone();
+    let generations = continuation.arena().node_generations.clone();
 
-    let restore = continuation.into_restore_parts(generations, "child-run-state");
+    let restore = continuation
+        .into_restore_parts(generations, "child-run-state")
+        .unwrap_or_else(|error| panic!("restore parts should unpack: {error}"));
     let observed = restore
         .checkpoint
         .failed_host_io
@@ -436,8 +484,8 @@ fn hot_fork_preserves_failed_node_fingerprint_authority() {
 #[test]
 fn committed_lifecycle_history_does_not_block_hot_fork_capture() {
     let (_source, mut lifecycle) = permanently_failed_loop();
-    lifecycle.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
-    lifecycle.lifecycle_journal.transaction = 1;
+    lifecycle.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
+    lifecycle.authority.lifecycle_journal.transaction = 1;
 
     let continuation = lifecycle
         .capture_hot_fork_world_continuation()
@@ -456,8 +504,8 @@ fn unfinished_lifecycle_phases_block_hot_fork_capture() {
         ProductionLifecycleJournalPhase::Quarantined,
     ] {
         let (_source, mut lifecycle) = permanently_failed_loop();
-        lifecycle.lifecycle_journal.phase = phase;
-        lifecycle.lifecycle_journal.transaction = 1;
+        lifecycle.authority.lifecycle_journal.phase = phase;
+        lifecycle.authority.lifecycle_journal.transaction = 1;
 
         assert!(lifecycle.capture_hot_fork_world_continuation().is_err());
     }
@@ -466,9 +514,9 @@ fn unfinished_lifecycle_phases_block_hot_fork_capture() {
 #[test]
 fn committed_lifecycle_with_a_staged_process_still_blocks_hot_fork_capture() {
     let (_source, mut lifecycle) = permanently_failed_loop();
-    lifecycle.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
-    lifecycle.lifecycle_journal.transaction = 1;
-    lifecycle.run_manifest.staged_processes = BTreeMap::from([(
+    lifecycle.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
+    lifecycle.authority.lifecycle_journal.transaction = 1;
+    lifecycle.authority.run_manifest.staged_processes = BTreeMap::from([(
         String::from("staged-node"),
         QemuProcessIdentity {
             process_id: 123,
@@ -484,9 +532,10 @@ fn committed_lifecycle_with_a_staged_process_still_blocks_hot_fork_capture() {
 #[test]
 fn committed_lifecycle_with_a_live_journal_owner_still_blocks_hot_fork_capture() {
     let (_source, mut lifecycle) = permanently_failed_loop();
-    lifecycle.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
-    lifecycle.lifecycle_journal.transaction = 1;
+    lifecycle.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
+    lifecycle.authority.lifecycle_journal.transaction = 1;
     lifecycle
+        .authority
         .lifecycle_journal
         .nodes
         .push(ProductionLifecycleJournalNode {
@@ -528,7 +577,12 @@ fn empty_backend_world_captures_complete_process_neutral_continuation() {
     }));
     assert_eq!(
         continuation.fault_checkpoint_identity(),
-        continuation.fault_checkpoint.id()
+        continuation
+            .arena()
+            .fault_checkpoint
+            .as_ref()
+            .unwrap_or_else(|| panic!("fault checkpoint should be present"))
+            .id()
     );
     continuation
         .validate_complete_internal_state()
@@ -553,7 +607,7 @@ fn permanently_failed_world_prepares_without_source_processes() {
     let recovered = source_world
         .recover()
         .unwrap_or_else(|error| panic!("empty source world should recover: {error}"));
-    assert_eq!(recovered.inner.backend().len(), 0);
+    assert_eq!(recovered.authority.inner.backend().len(), 0);
 }
 
 #[test]
@@ -567,25 +621,30 @@ fn source_world_forks_independent_process_neutral_continuations() {
         .fork_continuation()
         .unwrap_or_else(|error| panic!("process-neutral continuation should fork: {error}"));
     assert!(Arc::ptr_eq(
-        &sibling.scheduler,
-        &source_world.continuation().scheduler
+        &sibling.arena().scheduler,
+        &source_world.continuation().arena().scheduler
     ));
     let node = sibling
-        .nodes
+        .nodes()
         .first()
         .unwrap_or_else(|| panic!("fixture should contain a World node"))
         .node
         .clone();
     let original_generation = source_world
         .continuation()
+        .arena()
         .node_generations
         .get(&node)
         .copied();
-    sibling.node_generations.insert(node.clone(), 99);
+    sibling
+        .arena_mut()
+        .node_generations
+        .insert(node.clone(), 99);
 
     assert_eq!(
         source_world
             .continuation()
+            .arena()
             .node_generations
             .get(&node)
             .copied(),
@@ -629,6 +688,7 @@ fn child_held_source_world_reference_prevents_lifecycle_recovery() {
 fn retained_service_state_without_process_authority_fails_before_preparation() {
     let (_source, mut lifecycle) = permanently_failed_loop();
     let node = lifecycle
+        .inputs
         .source
         .world()
         .vm_nodes()
@@ -637,6 +697,7 @@ fn retained_service_state_without_process_authority_fails_before_preparation() {
         .id
         .clone();
     lifecycle
+        .arena
         .node_service_states
         .insert(node, ProductionNodeServiceState::PoweredOff);
 
@@ -650,13 +711,14 @@ fn retained_service_state_without_process_authority_fails_before_preparation() {
     let recovered = failure
         .into_recovered_lifecycle()
         .unwrap_or_else(|error| panic!("preparation did not mutate the lifecycle: {error}"));
-    assert_eq!(recovered.inner.backend().len(), 0);
+    assert_eq!(recovered.authority.inner.backend().len(), 0);
 }
 
 #[test]
 fn dropping_unreconciled_preparation_failure_quarantines_its_lifecycle_owner() {
     let (_source, mut lifecycle) = permanently_failed_loop();
     let node = lifecycle
+        .inputs
         .source
         .world()
         .vm_nodes()
@@ -666,7 +728,7 @@ fn dropping_unreconciled_preparation_failure_quarantines_its_lifecycle_owner() {
         .clone();
     let ownership = std::sync::Arc::new(());
     let retained_ownership = std::sync::Arc::downgrade(&ownership);
-    lifecycle.node_leases.insert(
+    lifecycle.authority.node_leases.insert(
         node.clone(),
         Box::new(RetainedOwnershipLease {
             identity: ProductionVmNodeGeneration::new(node.clone(), 1)
@@ -682,14 +744,16 @@ fn dropping_unreconciled_preparation_failure_quarantines_its_lifecycle_owner() {
 
     drop(failure);
 
-    assert!(retained_ownership.upgrade().is_some());
+    // Poisoned preparation failures drop their lifecycle cleanly rather than
+    // leaking Rust heap allocations for the daemon process lifetime.
+    assert!(retained_ownership.upgrade().is_none());
 }
 
 #[test]
 fn hot_fork_capture_rejects_unresolved_lifecycle_ownership() {
     let source = super::super::runtime::tests::nonterminal_signal_replay_scenario();
     let mut lifecycle = super::super::runtime::tests::production_loop_without_backends(&source);
-    lifecycle.node_lease_cleanup_failed = true;
+    lifecycle.authority.node_lease_cleanup_failed = true;
 
     let error = lifecycle
         .capture_hot_fork_world_continuation()
@@ -706,8 +770,8 @@ fn hot_fork_capture_rejects_unresolved_lifecycle_ownership() {
 #[test]
 fn hot_fork_capture_rejects_an_unfinished_checkpoint_transaction() {
     let (_source, mut lifecycle) = permanently_failed_loop();
-    let configuration = lifecycle.inner.loop_impl().configuration().id();
-    lifecycle.checkpoint_targets.insert(
+    let configuration = lifecycle.authority.inner.loop_impl().configuration().id();
+    lifecycle.caches.checkpoint_targets.insert(
         configuration,
         quantum_loop::ExactCheckpointPublicationState::Preparing,
     );
@@ -728,13 +792,13 @@ fn hot_fork_capture_rejects_an_unfinished_checkpoint_transaction() {
 fn hot_fork_continuation_rejects_a_cross_node_generation_map() {
     let (_source, mut continuation) = permanently_failed_continuation();
     let first = continuation
-        .nodes
+        .nodes()
         .first()
         .unwrap_or_else(|| panic!("fixture should contain a World node"))
         .node
         .clone();
-    continuation.node_generations.remove(&first);
-    continuation.node_generations.insert(
+    continuation.arena_mut().node_generations.remove(&first);
+    continuation.arena_mut().node_generations.insert(
         NodeId {
             name: String::from("foreign-hot-fork-node"),
         },
@@ -757,6 +821,7 @@ fn hot_fork_continuation_rejects_a_cross_node_generation_map() {
 fn hot_fork_adoption_inventory_requires_the_exact_next_generation() {
     let (_source, mut continuation) = permanently_failed_continuation();
     let boundary = continuation
+        .hot_mut()
         .nodes
         .first_mut()
         .unwrap_or_else(|| panic!("fixture should contain a World node"));
@@ -769,8 +834,12 @@ fn hot_fork_adoption_inventory_requires_the_exact_next_generation() {
         start_time_ticks: 456,
         executable: PathBuf::from("qemu-system-test"),
     });
-    continuation.node_generations.insert(node.clone(), 7);
     continuation
+        .arena_mut()
+        .node_generations
+        .insert(node.clone(), 7);
+    continuation
+        .arena_mut()
         .node_service_states
         .insert(node.clone(), ProductionNodeServiceState::Running);
 
@@ -794,6 +863,7 @@ fn hot_fork_adoption_inventory_requires_the_exact_next_generation() {
 fn hot_fork_adoption_inventory_rejects_missing_and_foreign_children() {
     let (_source, mut continuation) = permanently_failed_continuation();
     let boundary = continuation
+        .hot_mut()
         .nodes
         .first_mut()
         .unwrap_or_else(|| panic!("fixture should contain a World node"));
@@ -806,6 +876,7 @@ fn hot_fork_adoption_inventory_rejects_missing_and_foreign_children() {
         executable: PathBuf::from("qemu-system-test"),
     });
     continuation
+        .arena_mut()
         .node_service_states
         .insert(node, ProductionNodeServiceState::Running);
 
@@ -834,22 +905,27 @@ fn hot_fork_adoption_inventory_rejects_missing_and_foreign_children() {
 #[test]
 fn powered_off_continuation_requires_the_retained_process_boundary() {
     let (_source, mut continuation) = permanently_failed_continuation();
-    let boundary = &mut continuation.nodes[0];
+    let boundary = &mut continuation.hot_mut().nodes[0];
     let node = boundary.node.clone();
     boundary.service_state = ProductionVmHotForkNodeServiceState::PoweredOff;
     continuation
+        .arena_mut()
         .node_service_states
         .insert(node.clone(), ProductionNodeServiceState::PoweredOff);
     let failed = continuation
+        .arena_mut()
         .failed_host_io
         .remove(&node)
         .unwrap_or_else(|| panic!("fixture should retain failed-node state"));
-    continuation.active_host_io.insert(node, failed.host_io);
+    continuation
+        .hot_mut()
+        .active_host_io
+        .insert(node, failed.host_io);
 
     assert!(continuation.validate_complete_internal_state().is_err());
-    continuation.nodes[0].physical_time = Some(VirtualTime { ticks: 41 });
+    continuation.hot_mut().nodes[0].physical_time = Some(VirtualTime { ticks: 41 });
     assert!(continuation.validate_complete_internal_state().is_err());
-    continuation.nodes[0].process = Some(QemuProcessIdentity {
+    continuation.hot_mut().nodes[0].process = Some(QemuProcessIdentity {
         process_id: 123,
         start_time_ticks: 456,
         executable: PathBuf::from("qemu-system-test"),
@@ -864,8 +940,12 @@ fn powered_off_capture_does_not_silently_omit_a_missing_backend() {
     let source = super::super::runtime::tests::nonterminal_signal_replay_scenario();
     let mut lifecycle = super::super::runtime::tests::production_loop_without_backends(&source);
     for vm in source.world().vm_nodes() {
-        lifecycle.node_generations.insert(vm.id.clone(), 1);
         lifecycle
+            .authority
+            .node_generations
+            .insert(vm.id.clone(), 1);
+        lifecycle
+            .arena
             .node_service_states
             .insert(vm.id.clone(), ProductionNodeServiceState::PoweredOff);
     }
@@ -877,6 +957,7 @@ fn powered_off_capture_does_not_silently_omit_a_missing_backend() {
 fn hot_fork_adoption_inventory_requires_the_powered_off_child_and_next_generation() {
     let (_source, mut continuation) = permanently_failed_continuation();
     let boundary = continuation
+        .hot_mut()
         .nodes
         .first_mut()
         .unwrap_or_else(|| panic!("fixture should contain a World node"));
@@ -884,6 +965,7 @@ fn hot_fork_adoption_inventory_requires_the_powered_off_child_and_next_generatio
     boundary.service_state = ProductionVmHotForkNodeServiceState::PoweredOff;
     boundary.physical_time = Some(VirtualTime { ticks: 17 });
     continuation
+        .arena_mut()
         .node_service_states
         .insert(node.clone(), ProductionNodeServiceState::PoweredOff);
 
@@ -915,8 +997,11 @@ fn hot_fork_adoption_inventory_requires_the_powered_off_child_and_next_generatio
 #[test]
 fn hot_fork_restore_replaces_only_the_durable_run_root() {
     let (_source, continuation) = permanently_failed_continuation();
-    let expected_roots = continuation.immutable_root_images.clone();
-    let generations = continuation.node_generations.clone();
+    let expected_roots = continuation.hot_ref().immutable_root_images.clone();
+    let generations = continuation.arena().node_generations.clone();
+    let hot_state_root = continuation
+        .state_root_v0()
+        .unwrap_or_else(|error| panic!("hot continuation state root should compute: {error}"));
 
     let ProductionVmHotForkRestoreParts {
         config,
@@ -926,7 +1011,30 @@ fn hot_fork_restore_replaces_only_the_durable_run_root() {
         block_bindings: blocks,
         ninep_bindings: ninep,
         active_host_io,
-    } = continuation.into_restore_parts(generations.clone(), "child-run-state");
+        scheduler_identity: _,
+        hot_fork_scheduler: _,
+        journal_position: _,
+        inherited_exact_ram_rebase: _,
+    } = continuation
+        .into_restore_parts(generations.clone(), "child-run-state")
+        .unwrap_or_else(|error| panic!("restore parts should unpack: {error}"));
+
+    let exact_state_root = checkpoint
+        .state_root_v0()
+        .unwrap_or_else(|error| panic!("exact checkpoint state root should compute: {error}"));
+    assert_eq!(hot_state_root, exact_state_root);
+
+    let frozen = checkpoint
+        .into_frozen_run()
+        .unwrap_or_else(|error| panic!("exact checkpoint should convert to FrozenRun: {error}"));
+    assert_eq!(
+        frozen
+            .state_root_v0()
+            .unwrap_or_else(|error| panic!("frozen run state root should compute: {error}")),
+        hot_state_root
+    );
+    let checkpoint = ProductionVmExactCheckpointSet::from_frozen_run(frozen)
+        .unwrap_or_else(|error| panic!("FrozenRun should restore exact checkpoint: {error}"));
 
     assert_eq!(config.run_state_root(), Path::new("child-run-state"));
     assert_eq!(checkpoint.node_generations, generations);
@@ -935,4 +1043,69 @@ fn hot_fork_restore_replaces_only_the_durable_run_root() {
     assert!(blocks.is_empty());
     assert!(ninep.is_empty());
     assert!(active_host_io.is_empty());
+}
+
+#[test]
+fn state_root_v0_matches_across_live_hot_and_exact_and_ignores_process_generations() {
+    let (_source, mut lifecycle) = permanently_failed_loop();
+    let live_root = lifecycle
+        .compute_state_root_v0()
+        .unwrap_or_else(|error| panic!("live state root should compute: {error}"));
+
+    let mut continuation = lifecycle
+        .capture_hot_fork_world_continuation()
+        .unwrap_or_else(|error| panic!("hot continuation should capture: {error}"));
+    let hot_root = continuation
+        .state_root_v0()
+        .unwrap_or_else(|error| panic!("hot state root should compute: {error}"));
+    assert_eq!(live_root, hot_root);
+
+    // Process generation changes are authority metadata, never modeled state.
+    for generation in continuation.arena_mut().node_generations.values_mut() {
+        *generation = generation.saturating_add(42);
+    }
+    let bumped_gen_root = continuation
+        .state_root_v0()
+        .unwrap_or_else(|error| panic!("state root after generation bump should compute: {error}"));
+    assert_eq!(hot_root, bumped_gen_root);
+
+    // Changing modeled state MUST change StateRoot v0.
+    continuation
+        .arena_mut()
+        .initial_lifecycle_observations_pending =
+        !continuation.arena().initial_lifecycle_observations_pending;
+    let mutated_root = continuation
+        .state_root_v0()
+        .unwrap_or_else(|error| panic!("mutated state root should compute: {error}"));
+    assert_ne!(hot_root, mutated_root);
+}
+
+#[test]
+fn settle_and_unsettled_enforce_purpose_specific_invariants() {
+    let (_source, mut lifecycle) = permanently_failed_loop();
+    assert_eq!(
+        lifecycle.unsettled(SettlePurpose::ExactCheckpoint),
+        Ok(None)
+    );
+    assert_eq!(lifecycle.unsettled(SettlePurpose::HotFork), Ok(None));
+    assert_eq!(lifecycle.unsettled(SettlePurpose::DrainPause), Ok(None));
+    assert_eq!(lifecycle.unsettled(SettlePurpose::StateRootProbe), Ok(None));
+    assert!(lifecycle.settle(SettlePurpose::HotFork).is_ok());
+
+    // Active debug teardown blocks HotFork but not StateRootProbe.
+    lifecycle.authority.debug_gateway_teardown_required = true;
+    assert_eq!(
+        lifecycle.unsettled(SettlePurpose::HotFork),
+        Ok(Some(UnsettledBoundary::MutableDebugOrCheckpointOwnership))
+    );
+    assert!(lifecycle.settle(SettlePurpose::HotFork).is_err());
+    assert_eq!(lifecycle.unsettled(SettlePurpose::StateRootProbe), Ok(None));
+    lifecycle.authority.debug_gateway_teardown_required = false;
+
+    // Staged lifecycle journal blocks HotFork.
+    lifecycle.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Prepared;
+    assert_eq!(
+        lifecycle.unsettled(SettlePurpose::HotFork),
+        Ok(Some(UnsettledBoundary::UnsettledLifecycleJournal))
+    );
 }

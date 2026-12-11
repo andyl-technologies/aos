@@ -69,7 +69,6 @@ pub(super) fn cli_parse_error_exit_code(error: &clap::Error) -> i32 {
 
 pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
     let thin_plan = plan_cli_invocation(cli);
-    execute_cli_dispatch_plan(&thin_plan, &mut NullOperationRecorder)?;
     if let Commands::Campaign(args) = &cli.command {
         return run_campaign_invocation(cli, args);
     }
@@ -110,7 +109,11 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         _ => None,
     };
     let verify_plan = match &cli.command {
-        Commands::Verify(args) => Some(plan_verify_invocation(args, &run_store_root)?),
+        Commands::Verify(args) => {
+            let mut plan = plan_verify_invocation(args, &run_store_root)?;
+            plan.campaign_deployment = cli.campaign_deployment.clone();
+            Some(plan)
+        }
         _ => None,
     };
     let save_plan = match &cli.command {
@@ -168,17 +171,20 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         _ => None,
     };
     let emit_human = should_emit_human_dispatch_output(cli);
-    if let Some(plan) = &ergonomics_plan {
-        execute_determinism_ergonomics_plan(plan, &mut NullDeterminismErgonomicsRecorder)?;
-        if emit_human {
-            println!("{}", plan.seed_announcement());
-        }
+    if let Some(plan) = &ergonomics_plan
+        && emit_human
+    {
+        println!("{}", plan.seed_announcement());
     }
     if let Commands::Serve(args) = &cli.command {
         return run_serve_invocation(cli, args);
     }
     if let Some(backend_plan) = plan_backend_selection(cli)? {
-        execute_backend_selection_plan(&backend_plan, cli.quiet, &mut NullBackendRouteRecorder)?;
+        if !backend_plan.has_consistent_route() {
+            return Err(CliError::Backend(
+                "CLI backend selection is internally inconsistent".to_string(),
+            ));
+        }
         if let Some(plan) = &debug_plan {
             if cli.daemon.is_some() {
                 return run_remote_debug_relay(cli, plan);
@@ -192,7 +198,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                 None,
                 None,
                 None,
-                &mut NullBackendCommandRunner,
+                &mut LocalBackendCommandRunner,
             )?;
             for line in &lines {
                 let (kind, summary) = line.split_once('\t').unwrap_or(("debug", line));
@@ -351,7 +357,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                     .or_else(|| save_plan.as_ref().map(|plan| &plan.run_plan)),
                 verify_plan.as_ref(),
                 save_plan.as_ref(),
-                &mut NullBackendCommandRunner,
+                &mut LocalBackendCommandRunner,
             );
             let mut outcome = match execution {
                 Err(CliError::SaveWorkflowTrace { source, trace }) => {

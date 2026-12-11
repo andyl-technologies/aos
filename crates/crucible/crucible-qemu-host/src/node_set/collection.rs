@@ -11,6 +11,7 @@ impl QemuNodeSet {
         Self {
             nodes: BTreeMap::new(),
             permanently_closed: Vec::new(),
+            fault_time_offsets: BTreeMap::new(),
             fault_event_staging_budget: None,
             pending_selectable_requests: BTreeMap::new(),
             parked_campaign_markers: BTreeMap::new(),
@@ -35,6 +36,20 @@ impl QemuNodeSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Iterates over the live node identifiers in deterministic order.
+    pub fn node_ids(&self) -> impl Iterator<Item = &crucible_engine::NodeId> {
+        self.nodes.keys()
+    }
+
+    /// Drops every remaining live node handle during forced teardown.
+    ///
+    /// Dropping each [`QemuNode`](crate::QemuNode) force-kills and reaps any
+    /// surviving child process and closes its channel and host-I/O descriptors
+    /// before aggregate attempt storage is released.
+    pub fn drop_all_nodes(&mut self) {
+        self.nodes.clear();
     }
 }
 

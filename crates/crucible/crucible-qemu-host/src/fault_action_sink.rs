@@ -206,11 +206,15 @@ impl<'a> QemuFaultActionSink<'a> {
         if !admitted {
             return Err(FaultRuntimeError::AdapterActionMismatch);
         }
-        let current_tick = self
+        let target_tick = self
             .nodes
-            .fault_command_tick(&prepared.node)
+            .fault_command_target_tick(&prepared.node, action.coordinate.virtual_ticks)
             .map_err(|_source| FaultRuntimeError::AdapterActionMismatch)?;
-        let coordinate = qemu_execution_coordinate(action.coordinate.virtual_ticks, current_tick)?;
+        let (current_tick, idle_deadline) = self
+            .nodes
+            .fault_command_tick_and_idle_deadline(&prepared.node)
+            .map_err(|_source| FaultRuntimeError::AdapterActionMismatch)?;
+        let coordinate = qemu_execution_coordinate(target_tick, current_tick, idle_deadline)?;
         Ok(PreparedMemoryAction {
             action: prepared.action,
             action_id: action.id(),
@@ -252,11 +256,15 @@ impl<'a> QemuFaultActionSink<'a> {
         if !usize::try_from(maximum_payload_bytes).is_ok_and(|maximum| payload.len() <= maximum) {
             return Err(FaultRuntimeError::AdapterActionMismatch);
         }
-        let current_tick = self
+        let target_tick = self
             .nodes
-            .fault_command_tick(&node)
+            .fault_command_target_tick(&node, action.coordinate.virtual_ticks)
             .map_err(|_source| FaultRuntimeError::AdapterActionMismatch)?;
-        let coordinate = qemu_execution_coordinate(action.coordinate.virtual_ticks, current_tick)?;
+        let (current_tick, idle_deadline) = self
+            .nodes
+            .fault_command_tick_and_idle_deadline(&node)
+            .map_err(|_source| FaultRuntimeError::AdapterActionMismatch)?;
+        let coordinate = qemu_execution_coordinate(target_tick, current_tick, idle_deadline)?;
         Ok(PreparedTypedNodeAction {
             action: action.clone(),
             action_id: action.id(),
@@ -271,11 +279,20 @@ impl<'a> QemuFaultActionSink<'a> {
 fn qemu_execution_coordinate(
     target_tick: u64,
     current_tick: u64,
+    idle_deadline: Option<u64>,
 ) -> Result<u64, FaultRuntimeError> {
-    if target_tick != current_tick {
-        return Err(FaultRuntimeError::AdapterActionMismatch);
+    if target_tick == current_tick {
+        return Ok(target_tick);
     }
-    Ok(target_tick)
+    // When a node is authentically parked idle with its next timer deadline
+    // strictly beyond `target_tick`, zero guest instructions or interrupts
+    // occur between `current_tick` and `target_tick`. Stamp the fault command
+    // at `current_tick` so QEMU's boundary dispatcher matches its exact raw
+    // retired instruction count.
+    if current_tick < target_tick && idle_deadline.is_some_and(|deadline| deadline > target_tick) {
+        return Ok(current_tick);
+    }
+    Err(FaultRuntimeError::AdapterActionMismatch)
 }
 
 // crucible-lint: allow rust-allow -- the command header authenticates each independent memory action field.

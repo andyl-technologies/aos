@@ -733,15 +733,16 @@ fn render_archive_json(
     format: OutputFormat,
     label: &str,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| archive_error(format!("{label} JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| archive_error(format!("{label} JSON encoding failed: {error}"))),
-        OutputFormat::Table | OutputFormat::Markdown => Err(archive_error(format!(
-            "{label} JSON renderer received a human output format"
-        ))),
-    }
+    render_structured(
+        report,
+        format,
+        &format!("{label} JSON encoding failed"),
+        |_| {
+            Err(archive_error(format!(
+                "{label} JSON renderer received a human output format"
+            )))
+        },
+    )
 }
 
 fn render_class_table(class: &ArchiveByteReport) -> String {

@@ -14,15 +14,16 @@ use crate::BackendPhysicalStop;
 pub enum HeldHostStopKind {
     /// A retained guest selectable requires an authenticated host reply.
     GuestSelectable,
-    /// A retained campaign marker requires its committed atomic choice release.
-    CampaignMarker,
 }
 
 impl HeldHostStopKind {
     pub(super) const fn from_physical_stop(stop: BackendPhysicalStop) -> Option<Self> {
         match stop {
             BackendPhysicalStop::GuestSelectable => Some(Self::GuestSelectable),
-            BackendPhysicalStop::CampaignMarker => Some(Self::CampaignMarker),
+            // CampaignMarker is a multi-VM barrier pause: one VM parks while
+            // peers keep advancing quanta and exchanging frames until every VM
+            // reaches the barrier, and NextChoice checkpoints while parked.
+            BackendPhysicalStop::CampaignMarker => None,
             _ => None,
         }
     }
@@ -150,6 +151,32 @@ impl<B, I> BackendQuantumLoop<SingleScheduler, B, I> {
     #[must_use]
     pub fn has_unsettled_host_continuation(&self) -> bool {
         self.continuation_poisoned || self.held_host_continuation.is_some()
+    }
+
+    /// Reports whether held host continuation state cannot be represented by an
+    /// exact checkpoint or hot-fork template.
+    ///
+    /// A clean zero-peer `GuestSelectable` stop leaves every peer published in
+    /// the scheduler checkpoint and every VM paused at its exact architectural
+    /// coordinate, with QEMU VMState + shmem carrying the pending request.
+    /// Poisoned holds and unpublished peer RUNs cannot be captured. Multi-VM
+    /// `CampaignMarker` barrier parks do not create a held host continuation.
+    #[must_use]
+    pub fn has_non_checkpointable_host_continuation(&self) -> bool {
+        if self.continuation_poisoned {
+            return true;
+        }
+        let Some(state) = self.held_host_continuation.as_ref() else {
+            return false;
+        };
+        let clean_zero_peer_selectable = self.preselection.is_none()
+            && state.runs.is_empty()
+            && state.boundary_runs.is_empty()
+            && state
+                .source_stop
+                .as_ref()
+                .is_some_and(|stop| stop.kind == HeldHostStopKind::GuestSelectable);
+        !clean_zero_peer_selectable
     }
 
     /// Poisons a failed logical settlement before another RUN or checkpoint.

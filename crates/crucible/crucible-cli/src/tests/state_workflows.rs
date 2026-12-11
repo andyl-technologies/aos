@@ -522,6 +522,7 @@ pub(super) fn cli_resume_terminal_oracle_rejects_non_descendant_snapshot()
         schedule: source_schedule,
         configuration: source_configuration,
         checkpoint: source_checkpoint,
+        exact_checkpoint: None,
         replay_closure,
         source_observation_proof: None,
         source_observation_evidence: None,

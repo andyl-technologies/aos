@@ -238,50 +238,10 @@ pub(super) fn validate_debug_gdb_endpoint(
 }
 
 pub(super) fn count_app_random_decisions(schedule: &Schedule) -> u64 {
-    let decisions = schedule.decisions();
-    decisions
-        .iter()
-        .enumerate()
-        .filter(|(index, _decision)| {
-            crate::decision::is_app_random_schedule_decision(decisions, *index)
-        })
-        .count() as u64
+    schedule.app_random_count()
 }
 
-/// Selects adaptive exploration arms deterministically for `budget` steps.
-#[must_use]
-pub fn run_adaptive_strategy_selection(
-    config: &AdaptiveStrategyConfig,
-    graph: &BTreeSet<ContentHash>,
-    credits: &[AdaptiveStrategyCredit],
-    budget: SearchBudget,
-) -> AdaptiveStrategyRun {
-    let rewards = adaptive_strategy_rewards_from_credits(credits);
-    let graph_fingerprint = adaptive_strategy_graph_fingerprint(graph);
-    let mut pulls = BTreeMap::<AdaptiveStrategyArm, u64>::new();
-    let mut selections = Vec::new();
-    for sequence in 0..budget.max_expansions {
-        let arm =
-            select_adaptive_strategy_arm(config, graph_fingerprint, &rewards, &pulls, sequence);
-        let score = adaptive_strategy_arm_score(config, &rewards, &pulls, arm);
-        pulls
-            .entry(arm)
-            .and_modify(|count| *count = count.saturating_add(1))
-            .or_insert(1);
-        selections.push(AdaptiveStrategySelection {
-            sequence,
-            arm,
-            score,
-        });
-    }
-    AdaptiveStrategyRun {
-        campaign_identity: config.campaign_identity(),
-        graph_fingerprint,
-        selections,
-    }
-}
-
-/// Lints guidance/adaptive ordering source for forbidden floating-point tokens.
+/// Lints guidance ordering source for forbidden floating-point tokens.
 #[must_use]
 pub fn lint_guidance_determinism_source(source: &str) -> GuidanceDeterminismLintReport {
     // The forbidden token is assembled with `concat!` so this scanner's own
@@ -485,14 +445,14 @@ fn preemption_alternative_id(preemption: &PreemptionDecision) -> crucible_campai
 pub fn validate_preemption_branch_schedule(
     configuration: &Configuration,
 ) -> Result<(), EngineError> {
-    let decisions = configuration.schedule.decisions();
-    if !decisions.iter().enumerate().any(|(index, decision)| {
+    if !configuration.schedule.iter().enumerate().any(|(index, decision)| {
         matches!(decision, Decision::Selection(selection) if selection.preemption_config().is_some()
             || (selection.is_campaign_branch()
-                && matches!(decisions.get(index + 1), Some(Decision::Preemption(_)))))
+                && matches!(configuration.schedule.get(index + 1), Some(Decision::Preemption(_)))))
     }) {
         return Ok(());
     }
+    let decisions = configuration.schedule.decisions();
 
     let mut parent = Configuration::genesis(configuration.def.clone());
     for (index, decision) in decisions.iter().enumerate() {

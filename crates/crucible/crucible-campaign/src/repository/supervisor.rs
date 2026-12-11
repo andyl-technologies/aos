@@ -281,9 +281,9 @@ pub enum CampaignSupervisorError<P, E> {
     #[error(transparent)]
     Repository(#[from] CampaignRepositoryError),
     /// The bounded planner driver failed.
-    #[error("campaign planner driver failed")]
+    #[error("campaign planner driver failed: {0}")]
     Planner(#[source] CampaignPlannerDriverError<P>),
     /// The bounded executor driver failed.
-    #[error("campaign executor driver failed")]
+    #[error("campaign executor driver failed: {0}")]
     Executor(#[source] CampaignExecutorDriverError<E>),
 }

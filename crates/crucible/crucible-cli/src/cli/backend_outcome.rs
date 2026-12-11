@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(crate) trait BackendRouteRecorder {
     fn record_remote_daemon(&mut self, daemon: &str);
 
@@ -24,6 +25,7 @@ pub(crate) struct BackendCommandOutcome {
     pub(crate) savepoint_oracle: Option<SavepointOracleProof>,
     pub(crate) save_boundary_evidence: Option<SaveBoundaryEvidence>,
     pub(crate) savepoint_replay_closure: Option<Vec<u8>>,
+    pub(crate) savepoint_exact_checkpoint: Option<crucible_campaign::ExactCheckpointId>,
     pub(crate) reproduction_artifact: Option<Vec<u8>>,
     pub(crate) side_reproduction_artifacts: Vec<(String, Vec<u8>)>,
     pub(crate) host_scheduler_preemption: Vec<HostSchedulerPreemptionEvidence>,
@@ -96,6 +98,7 @@ impl BackendCommandStatus {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn non_passing_variants() -> [Self; 3] {
         [Self::Failed, Self::Crashed, Self::Timeout]
     }

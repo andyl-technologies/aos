@@ -263,13 +263,16 @@ static void poll_events(void)
 }
 
 static void submit(uint64_t sequence, uint64_t target_icount,
-                   bool prepare_only, const uint8_t precondition[32])
+                   uint64_t target_tick, bool prepare_only,
+                   const uint8_t precondition[32])
 {
     command.command_flags = prepare_only ?
         CRUCIBLE_FAULT_COMMAND_FLAG_PREPARE_ONLY : 0;
     command.command_sequence = sequence;
     command.target_icount = target_icount;
     command.authorization_ceiling_icount = target_icount;
+    command.target_tick = target_tick;
+    command.authorization_ceiling_tick = target_tick;
     if (precondition) {
         memcpy(command.expected_precondition_hash, precondition, 32);
     } else {
@@ -297,7 +300,10 @@ static void completion(void *opaque)
     }
     if (result.command_sequence == 1 &&
         result.status == CRUCIBLE_FAULT_STATUS_PREPARED) {
-        submit(2, result.observed_icount + 16, false, result.before_hash);
+        submit(2, result.observed_icount + 16,
+               result.observed_tick +
+                   16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+               false, result.before_hash);
     } else if (result.command_sequence == 2 &&
                result.status == CRUCIBLE_FAULT_STATUS_APPLIED) {
         result_applied = true;
@@ -319,13 +325,20 @@ static void tb_exec(unsigned int cpu_index, void *opaque)
     (void)opaque;
     if (initialized && !command_submitted) {
         uint64_t ready_address = architecture == 2 ? 0x102001 : 0x40300001;
+        int64_t tick;
 
         if (!qemu_plugin_read_memory_vaddr(ready_address, guest_ready, 1) ||
             guest_ready->data[0] != 0x5a) {
             return;
         }
+        tick = qemu_plugin_sim_tick_observed();
+        if (tick < 0) {
+            fail("hardware-error probe observed negative logical time");
+        }
         command_submitted = true;
-        submit(1, icount + 64, true, NULL);
+        submit(1, icount + 64,
+               (uint64_t)tick + 64 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+               true, NULL);
     }
     poll_events();
 }

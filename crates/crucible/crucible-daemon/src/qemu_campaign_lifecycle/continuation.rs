@@ -24,10 +24,12 @@ where
 {
     use crucible_campaign::ExecutionRetentionIntent;
 
+    let exact_findings = source.exact_findings_enabled(input, context);
+    let exact_user_pins = source.exact_user_pins_enabled(input, context);
     if !matches!(
         context.retention(),
         ExecutionRetentionIntent::RetainOnFailure | ExecutionRetentionIntent::RetainAlways
-    ) || !source.exact_findings_enabled(input, context)
+    ) || (!exact_findings && !exact_user_pins)
     {
         return None;
     }
@@ -38,13 +40,14 @@ where
     // The checkpoint cause describes the trigger verdict. A separately
     // checked property can fail even when that trigger passed or never fired.
     let terminal_cause = match lifecycle.terminal_verdict_for_stop() {
-        Some(QuantumTerminalVerdict::Failed(violations)) => {
+        Some(QuantumTerminalVerdict::Failed(violations)) if exact_findings => {
             Some(CheckpointTerminalCause::Failed(violations))
         }
-        Some(QuantumTerminalVerdict::Passed) if modeled_assertion_failure => {
+        Some(QuantumTerminalVerdict::Passed) if modeled_assertion_failure && exact_findings => {
             Some(CheckpointTerminalCause::Passed)
         }
-        None if modeled_assertion_failure => None,
+        None if modeled_assertion_failure && exact_findings => None,
+        None if exact_user_pins => None,
         _ => return None,
     };
     let (choices, event_count) = driver.terminal_checkpoint_choices(pending)?;
@@ -66,6 +69,98 @@ where
     source
         .retain_terminal_checkpoint(&capture, context, identity)
         .ok()
+}
+
+fn pre_failure_exact_retention_active(
+    source: &dyn FindingExactRetentionSource,
+    input: &CrucibleAttemptExecution,
+    context: &AttemptExecutionContext,
+) -> bool {
+    use crucible_campaign::ExecutionRetentionIntent;
+
+    matches!(
+        context.retention(),
+        ExecutionRetentionIntent::RetainOnFailure | ExecutionRetentionIntent::RetainAlways
+    ) && matches!(context.start_mode(), AttemptStartMode::Execute)
+        && (source.exact_findings_enabled(input, context)
+            || source.exact_user_pins_enabled(input, context))
+}
+
+fn schedule_selection_count(configuration: &Configuration) -> usize {
+    configuration
+        .schedule
+        .decisions()
+        .iter()
+        .filter(|decision| matches!(decision, crucible_engine::Decision::Selection(_)))
+        .count()
+}
+
+pub(super) fn retain_pre_failure_checkpoint(
+    source: &dyn FindingExactRetentionSource,
+    lifecycle: &mut (impl QemuFreshAttemptLifecycleOwner + ?Sized),
+    configuration: &Configuration,
+    discoveries: &BTreeMap<crucible_campaign::ChoiceOpportunityId, ChoiceDiscovery>,
+    event_count: u64,
+    input: &CrucibleAttemptExecution,
+    context: &AttemptExecutionContext,
+) -> bool {
+    if configuration.is_genesis()
+        || lifecycle.terminal_verdict_for_stop().is_some()
+        || !lifecycle.exact_checkpoint_ready().ok().unwrap_or(false)
+    {
+        return false;
+    }
+    let choices = QemuCheckpointChoiceProvenance::new(configuration.clone(), discoveries.clone());
+    let Ok(capture) = lifecycle.capture_attempt_checkpoint(context) else {
+        return false;
+    };
+    let identity = FindingTerminalCheckpointIdentity {
+        scenario: input.lineage().scenario(),
+        scenario_artifact: input.lineage().scenario_content(),
+        configuration: choices.configuration_id(),
+        event_count,
+    };
+    let Ok(capture) = choices.bind_capture(input.scenario(), capture) else {
+        return false;
+    };
+    source
+        .retain_terminal_checkpoint(&capture, context, identity)
+        .is_ok()
+}
+
+fn retain_materialized_start_checkpoint<L>(
+    source: &dyn FindingExactRetentionSource,
+    lifecycle: &mut L,
+    materialization: &QemuFreshStartMaterialization,
+    input: &CrucibleAttemptExecution,
+    context: &AttemptExecutionContext,
+) -> Option<ConfigurationId>
+where
+    L: QemuFreshAttemptLifecycleOwner,
+{
+    if !pre_failure_exact_retention_active(source, input, context) {
+        return None;
+    }
+    let configuration = materialization.restored_configuration.as_ref()?;
+    if schedule_selection_count(configuration) == 0 {
+        return None;
+    }
+    let event_count = u64::try_from(materialization.event_log.len()).ok()?;
+    if retain_pre_failure_checkpoint(
+        source,
+        lifecycle,
+        configuration,
+        &materialization.replayed_discoveries,
+        event_count,
+        input,
+        context,
+    ) {
+        Some(ConfigurationId::from_hash(CampaignHash::from_bytes(
+            configuration.id().bytes,
+        )))
+    } else {
+        None
+    }
 }
 
 pub(super) fn production_lifecycle_config_for_continuations(
@@ -488,10 +583,42 @@ where
                     .map(QemuFreshRunnerResult::Checkpoint)
                     .map_err(map_checkpoint_handoff_failure);
             }
+            let captured_pre_failure_configuration =
+                self.terminal_exact_retention.as_ref().and_then(|source| {
+                    // Optional pre-failure exact capture at the materialized start
+                    // boundary gives downstream finding debug both pre-failure and
+                    // post-failure candidates when exact findings are enabled.
+                    retain_materialized_start_checkpoint(
+                        source.as_ref(),
+                        &mut lifecycle,
+                        &materialization,
+                        input,
+                        context,
+                    )
+                });
             if input.attempt().stop().accepts_next_choice() {
                 lifecycle.enable_signal_fault_campaign_promotion();
             }
             let mut facade = QemuFreshAttemptLifecycle::new(&mut lifecycle);
+            if let Some(source) = self.terminal_exact_retention.as_ref()
+                && pre_failure_exact_retention_active(source.as_ref(), input, context)
+            {
+                let initial_captured_selections = if captured_pre_failure_configuration.is_some() {
+                    let start_configuration = materialization
+                        .restored_configuration
+                        .as_ref()
+                        .unwrap_or_else(|| input.start().configuration());
+                    schedule_selection_count(start_configuration)
+                } else {
+                    0
+                };
+                facade = facade.with_pre_failure_retention(
+                    source.as_ref(),
+                    input,
+                    context,
+                    initial_captured_selections,
+                );
+            }
             let outcome = self
                 .driver
                 .drive(&mut facade, input, context, materialization)

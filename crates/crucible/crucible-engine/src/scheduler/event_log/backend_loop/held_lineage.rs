@@ -11,11 +11,79 @@ use super::*;
 // exhausted. Retention cannot grow without bound under repeated physical waves.
 const MAX_CANONICAL_EXTENSIONS: u64 = 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::scheduler) struct LineageNodeSnapshot {
+    pub(in crate::scheduler) id: SchedulerNodeId,
+    pub(in crate::scheduler) time_mapping: NodeTimeMapping,
+    pub(in crate::scheduler) counter: NodeCounter,
+}
+
+/// Lightweight scheduler-authority snapshot inspected by held-run lineage and
+/// admission validation without cloning the event log or publication tables.
+#[derive(Clone, Debug)]
+pub(in crate::scheduler) struct LineageContext {
+    pub(in crate::scheduler) configuration: Configuration,
+    pub(in crate::scheduler) event_log_offset: EventLogOffset,
+    pub(in crate::scheduler) effective_topology: SchedulerLookaheadGraph,
+    pub(in crate::scheduler) topology_epoch: u64,
+    pub(in crate::scheduler) preemption_requests: Vec<PreemptionDecision>,
+    pub(in crate::scheduler) nodes: Vec<LineageNodeSnapshot>,
+}
+
+impl LineageContext {
+    pub(in crate::scheduler) fn capture(scheduler: &SingleScheduler) -> Self {
+        Self {
+            configuration: scheduler.configuration.clone(),
+            event_log_offset: scheduler.event_log.offset(),
+            effective_topology: scheduler.effective_topology.clone(),
+            topology_epoch: scheduler.topology_epoch,
+            preemption_requests: scheduler.preemption_requests.clone(),
+            nodes: scheduler
+                .nodes
+                .iter()
+                .map(|node| LineageNodeSnapshot {
+                    id: node.id.clone(),
+                    time_mapping: node.time_mapping,
+                    counter: node.counter,
+                })
+                .collect(),
+        }
+    }
+
+    pub(in crate::scheduler) fn matches_context(&self, other: &Self) -> bool {
+        self.topology_epoch == other.topology_epoch
+            && self.event_log_offset == other.event_log_offset
+            && self.nodes.len() == other.nodes.len()
+            && self.configuration == other.configuration
+            && self.effective_topology == other.effective_topology
+            && self.preemption_requests == other.preemption_requests
+            && self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .all(|(left, right)| left.id == right.id && left.time_mapping == right.time_mapping)
+    }
+
+    pub(in crate::scheduler) fn matches_scheduler(&self, scheduler: &SingleScheduler) -> bool {
+        self.topology_epoch == scheduler.topology_epoch
+            && self.event_log_offset == scheduler.event_log.offset()
+            && self.nodes.len() == scheduler.nodes.len()
+            && self.configuration == scheduler.configuration
+            && self.effective_topology == scheduler.effective_topology
+            && self.preemption_requests == scheduler.preemption_requests
+            && self
+                .nodes
+                .iter()
+                .zip(&scheduler.nodes)
+                .all(|(left, right)| left.id == right.id && left.time_mapping == right.time_mapping)
+    }
+}
+
 #[derive(Debug)]
 struct CanonicalExtension {
     previous: Option<Arc<CanonicalExtension>>,
-    before: Arc<SingleScheduler>,
-    after: Arc<SingleScheduler>,
+    before: LineageContext,
+    after: LineageContext,
     affected_node: NodeId,
     generation: u64,
 }
@@ -25,7 +93,7 @@ pub(in crate::scheduler) struct HeldRunLineage {
     controller: HeldHostStopController,
     union: Arc<()>,
     actor_generation: u64,
-    root: Arc<SingleScheduler>,
+    root: Arc<LineageContext>,
     tip: Option<Arc<CanonicalExtension>>,
 }
 
@@ -33,20 +101,6 @@ fn rejected(message: &str) -> SchedulerError {
     SchedulerError::BoundaryViolation {
         message: message.to_owned(),
     }
-}
-
-fn same_context(left: &SingleScheduler, right: &SingleScheduler) -> bool {
-    left.configuration == right.configuration
-        && left.event_log.offset() == right.event_log.offset()
-        && left.effective_topology == right.effective_topology
-        && left.topology_epoch == right.topology_epoch
-        && left.preemption_requests == right.preemption_requests
-        && left.nodes.len() == right.nodes.len()
-        && left
-            .nodes
-            .iter()
-            .zip(&right.nodes)
-            .all(|(left, right)| left.id == right.id && left.time_mapping == right.time_mapping)
 }
 
 impl HeldRunLineage {
@@ -59,17 +113,17 @@ impl HeldRunLineage {
             controller,
             union: Arc::new(()),
             actor_generation,
-            root: Arc::new(scheduler.clone()),
+            root: Arc::new(LineageContext::capture(scheduler)),
             tip: None,
         }
     }
 
-    pub(in crate::scheduler) fn current_source(&self) -> &SingleScheduler {
+    fn current_context(&self) -> &LineageContext {
         self.tip.as_ref().map_or(&self.root, |tip| &tip.after)
     }
 
-    pub(super) fn context_is_current(&self, scheduler: &SingleScheduler) -> bool {
-        same_context(self.current_source(), scheduler)
+    pub(super) fn context_matches(&self, context: &LineageContext) -> bool {
+        self.current_context().matches_context(context)
     }
 
     pub(super) fn authenticate(
@@ -92,7 +146,7 @@ impl HeldRunLineage {
             || self.actor_generation != actor_generation
             || !Arc::ptr_eq(&self.union, &retained.union)
             || !same_tip
-            || !same_context(self.current_source(), scheduler)
+            || !self.current_context().matches_scheduler(scheduler)
         {
             return Err(rejected(
                 "held RUN changed its canonical actor, union or extension tip",
@@ -103,17 +157,17 @@ impl HeldRunLineage {
 
     pub(super) fn extend_commit(
         &mut self,
-        before: &SingleScheduler,
+        before: LineageContext,
         after: &SingleScheduler,
         affected_node: &NodeId,
     ) -> Result<(), SchedulerError> {
         self.ensure_extension_room()?;
-        if !same_context(self.current_source(), before)
+        if !self.current_context().matches_context(&before)
             || before.configuration.def != after.configuration.def
             || before.effective_topology != after.effective_topology
             || before.topology_epoch != after.topology_epoch
-            || after.event_log.offset().events < before.event_log.offset().events
-            || after.event_log.offset().bytes < before.event_log.offset().bytes
+            || after.event_log.offset().events < before.event_log_offset.events
+            || after.event_log.offset().bytes < before.event_log_offset.bytes
             || before.nodes.len() != after.nodes.len()
             || before
                 .nodes
@@ -142,8 +196,8 @@ impl HeldRunLineage {
             .ok_or_else(|| rejected("canonical extension generation exhausted"))?;
         self.tip = Some(Arc::new(CanonicalExtension {
             previous: self.tip.clone(),
-            before: Arc::new(before.clone()),
-            after: Arc::new(after.clone()),
+            before,
+            after: LineageContext::capture(after),
             affected_node: affected_node.clone(),
             generation,
         }));
@@ -163,20 +217,20 @@ impl HeldRunLineage {
 
     pub(in crate::scheduler) fn validate_context(
         &self,
-        original: &SingleScheduler,
+        original: &LineageContext,
         scheduler: &SingleScheduler,
     ) -> bool {
         // Rewalk the retained chain rather than accepting a matching final
         // hash or numeric generation as authority for an unrelated mutation.
         let mut cursor = self.tip.as_ref();
-        let mut origin_bound = same_context(original, &self.root);
+        let mut origin_bound = original.matches_context(&self.root);
         while let Some(extension) = cursor {
-            origin_bound |= same_context(original, &extension.after);
+            origin_bound |= original.matches_context(&extension.after);
             let previous = extension
                 .previous
                 .as_ref()
-                .map_or(&self.root, |tip| &tip.after);
-            if !same_context(previous, &extension.before)
+                .map_or(self.root.as_ref(), |tip| &tip.after);
+            if !previous.matches_context(&extension.before)
                 || !extension
                     .after
                     .nodes
@@ -187,7 +241,7 @@ impl HeldRunLineage {
             }
             cursor = extension.previous.as_ref();
         }
-        origin_bound && same_context(self.current_source(), scheduler)
+        origin_bound && self.current_context().matches_scheduler(scheduler)
     }
 }
 
@@ -238,7 +292,7 @@ mod tests {
         let mut run = prepared.runs.remove(0);
         run.canonical_lineage = Some(lineage.clone());
         let peer = prepared.runs.remove(0);
-        let before = prepared.next.clone();
+        let before = LineageContext::capture(&prepared.next);
         // The physical reached coordinate models a backend stop. The actual
         // scheduler STEP and its immutable configuration/prefix are exercised.
         prepared
@@ -247,7 +301,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("actual canonical peer STEP: {error}"));
         lineage
             .extend_commit(
-                &before,
+                before,
                 &prepared.next,
                 &NodeId {
                     name: String::from("b"),

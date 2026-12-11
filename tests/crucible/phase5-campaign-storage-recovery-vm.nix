@@ -29,8 +29,9 @@ in
         name = "authenticate-live-storage-recovery";
         script = ''
           set -eu
-          serial=${flight}/serial.log
-          test -f "$serial"
+          test -f "${flight}/serial.log"
+          serial="$TMPDIR/serial.log"
+          tr -d '\r' < "${flight}/serial.log" > "$serial"
           require_line() {
             test "$(grep -Fxc "$1" "$serial" || true)" -eq 1
           }

@@ -3,6 +3,20 @@
 use super::*;
 
 impl ProductionFaultRuntime {
+    /// Returns the earliest future signal-fault boundary wakeup strictly after `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProductionFaultRuntimeError`] when the runtime is poisoned or
+    /// wakeup computation fails.
+    pub fn next_wakeup_after(&self, now: u64) -> Result<Option<u64>, ProductionFaultRuntimeError> {
+        self.require_usable()?;
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Ok(None);
+        };
+        Ok(runtime.next_wakeup_after(now)?)
+    }
+
     /// Evaluates one exact device or architectural opportunity.
     ///
     /// # Errors

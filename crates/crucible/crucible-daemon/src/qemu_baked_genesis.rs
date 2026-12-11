@@ -605,6 +605,7 @@ where
         exact_directory.path(),
         thin_directory.path(),
         exact.process_generation(),
+        exact.selectable_catalog_plan(),
     )?;
     // The thin leg cold-boots QEMU, so its pinned directory needs the same
     // guarded VMState and root-overlay preparation as an ordinary fresh launch.
@@ -660,6 +661,9 @@ fn replay_oracle_launch_configs(
     exact_directory: &Path,
     thin_directory: &Path,
     process_generation: u64,
+    restored_selectable_plan: Option<
+        &crucible_qemu_protocol::selectable_catalog_plan::SelectableCatalogPlan,
+    >,
 ) -> Result<(QemuLiveNodeStepGateConfig, QemuLiveNodeStepGateConfig), QemuVmRealizationError> {
     // The legs run sequentially in separate guarded directories. Their
     // lifecycle generation belongs to the authenticated continuation state.
@@ -670,10 +674,44 @@ fn replay_oracle_launch_configs(
         });
     }
 
-    Ok((
-        profile.for_generation(exact_directory, process_generation),
-        profile.for_generation(thin_directory, process_generation),
-    ))
+    let mut exact_config = profile
+        .for_generation(exact_directory, process_generation)
+        .with_fault_free_shmem_block_for_replay();
+    let thin_config = profile
+        .for_generation(thin_directory, process_generation)
+        .with_fault_free_shmem_block_for_replay();
+
+    // The exact leg restores from the checkpoint's continuation state, while
+    // the thin leg cold-replays from baked genesis; both must share the exact
+    // immutable declaration and limit basis.
+    match (
+        exact_config.selectable_catalog_plan(),
+        restored_selectable_plan,
+    ) {
+        (None, None) => {}
+        (Some(cold), Some(restored))
+            if restored.limits() == cold.limits()
+                && restored.declarations() == cold.declarations() =>
+        {
+            exact_config = exact_config.with_selectable_catalog_plan(restored.clone());
+        }
+        (Some(_), None) => {
+            return Err(QemuVmRealizationError::InvalidCheckpoint {
+                role: "replay-oracle selectable catalog plan",
+                message: String::from(
+                    "exact checkpoint has no selectable catalog continuation for node",
+                ),
+            });
+        }
+        (None, Some(_)) | (Some(_), Some(_)) => {
+            return Err(QemuVmRealizationError::InvalidCheckpoint {
+                role: "replay-oracle selectable catalog plan",
+                message: String::from("exact checkpoint selectable catalog basis differs"),
+            });
+        }
+    }
+
+    Ok((exact_config, thin_config))
 }
 
 fn map_replay_admission_error(error: LifecycleApiError) -> QemuVmRealizationError {
@@ -757,6 +795,7 @@ mod tests {
             Path::new("/run/exact"),
             Path::new("/run/thin"),
             2,
+            None,
         )
         .expect("authenticated generation");
 
@@ -770,6 +809,7 @@ mod tests {
                 Path::new("/run/exact"),
                 Path::new("/run/thin"),
                 0,
+                None,
             )
             .is_err()
         );

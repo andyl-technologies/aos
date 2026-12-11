@@ -110,6 +110,11 @@ pub(super) fn authenticated_replay_steps(
                         "resolved input has no declared producer link",
                     ));
                 }
+                let Some(physical) = entry.time().stamp.retired else {
+                    return Err(invalid_input(
+                        "resolved input lacks its exact physical node delivery icount",
+                    ));
+                };
                 if entry.at() != event.key.virtual_time()
                     || entry.time().stamp.node.as_ref() != Some(node)
                 {
@@ -117,7 +122,9 @@ pub(super) fn authenticated_replay_steps(
                         "resolved input lacks its exact node-local delivery stamp",
                     ));
                 }
-                let delivery = entry.time().stamp.tick;
+                let delivery = SimInstant {
+                    ticks: physical.retired,
+                };
                 inbound = inbound
                     .checked_add(1)
                     .ok_or_else(|| invalid_input("replay inbound sequence overflowed"))?;

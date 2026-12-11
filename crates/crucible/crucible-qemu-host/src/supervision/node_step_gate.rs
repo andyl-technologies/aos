@@ -143,6 +143,7 @@ pub struct QemuLiveNodeStepGateConfig {
     scenario_seed: u64,
     process_generation: u64,
     network_tx_next_sequence: u32,
+    ninep_next_request_id: u32,
     storage_completed_history_epochs: u64,
     storage_completed_history_gaps: u64,
     whitebox: QemuLaunchPluginSwitch,
@@ -161,6 +162,8 @@ pub struct QemuLiveNodeStepGateConfig {
     completion_timeout: Duration,
     unbounded_advance_completion: bool,
     console_capture: bool,
+    /// Sizes the TCG code buffer from guest RAM.
+    guest_derived_code_buffer: bool,
     rr_control_boundary_trace: bool,
     runtime_determinism_trace: bool,
     runtime_determinism_trace_budget_bytes: u64,
@@ -195,15 +198,34 @@ impl QemuLiveNodeStepGateConfig {
     /// Compares immutable replay inputs while excluding process-local fields.
     #[must_use]
     pub(crate) fn has_same_replay_profile(&self, other: &Self) -> bool {
+        // Exact-checkpoint replay restores the checkpoint's selectable
+        // continuation on the exact leg while the thin leg cold-replays from
+        // genesis; compare only the immutable declaration and limit basis.
+        let same_selectable_basis = match (
+            &self.selectable_catalog_plan,
+            &other.selectable_catalog_plan,
+        ) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.limits() == right.limits() && left.declarations() == right.declarations()
+            }
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !same_selectable_basis {
+            return false;
+        }
+
         let mut left = self.clone();
         left.run_directory = PathBuf::new();
         left.process_generation = 0;
         left.gdbstub = None;
+        left.selectable_catalog_plan = None;
 
         let mut right = other.clone();
         right.run_directory = PathBuf::new();
         right.process_generation = 0;
         right.gdbstub = None;
+        right.selectable_catalog_plan = None;
 
         left == right
     }
@@ -308,6 +330,7 @@ impl QemuLiveNodeStepGateConfig {
             scenario_seed: 0,
             process_generation: 1,
             network_tx_next_sequence: 0,
+            ninep_next_request_id: 0,
             storage_completed_history_epochs: FaultResourceLimits::compiled_maximum()
                 .storage_completed_history_epochs,
             storage_completed_history_gaps: FaultResourceLimits::compiled_maximum()
@@ -327,6 +350,7 @@ impl QemuLiveNodeStepGateConfig {
             completion_timeout: Duration::from_secs(240),
             unbounded_advance_completion: false,
             console_capture: false,
+            guest_derived_code_buffer: false,
             rr_control_boundary_trace: false,
             runtime_determinism_trace: false,
             runtime_determinism_trace_budget_bytes:
@@ -370,6 +394,7 @@ impl QemuLiveNodeStepGateConfig {
             scenario_seed: 0,
             process_generation: 1,
             network_tx_next_sequence: 0,
+            ninep_next_request_id: 0,
             storage_completed_history_epochs: FaultResourceLimits::compiled_maximum()
                 .storage_completed_history_epochs,
             storage_completed_history_gaps: FaultResourceLimits::compiled_maximum()
@@ -389,6 +414,7 @@ impl QemuLiveNodeStepGateConfig {
             completion_timeout: Duration::from_secs(240),
             unbounded_advance_completion: false,
             console_capture: false,
+            guest_derived_code_buffer: false,
             rr_control_boundary_trace: false,
             runtime_determinism_trace: false,
             runtime_determinism_trace_budget_bytes:
@@ -604,6 +630,16 @@ impl QemuLiveNodeStepGateConfig {
         self
     }
 
+    /// Marks any configured shared-memory block device fault-free for standalone
+    /// single-node replay validation without a live signal-fault coordinator.
+    #[must_use]
+    pub fn with_fault_free_shmem_block_for_replay(mut self) -> Self {
+        if let Some(block) = &mut self.shmem_block {
+            block.require_fault_directives = false;
+        }
+        self
+    }
+
     /// Retains the actual World binding for the configured 9p queue.
     #[must_use]
     pub fn with_world_shmem_ninep(
@@ -714,6 +750,16 @@ impl QemuLiveNodeStepGateConfig {
         }
         self.runtime_determinism_trace_budget_bytes = bytes;
         Ok(self)
+    }
+
+    /// Returns this configuration with a TCG code buffer sized from guest RAM.
+    ///
+    /// Production live nodes opt in so a forked child's code-buffer dirty
+    /// bound scales with its guest instead of QEMU's fixed 1 GiB default.
+    #[must_use]
+    pub const fn with_guest_derived_code_buffer(mut self) -> Self {
+        self.guest_derived_code_buffer = true;
+        self
     }
 
     /// Returns this configuration with fixed QMP monitor diagnostics.
@@ -1219,6 +1265,9 @@ fn build_live_node_with_authority(
     if config.console_capture {
         command = command.with_console_capture();
     }
+    if config.guest_derived_code_buffer {
+        command = command.with_guest_derived_code_buffer();
+    }
     command = config.apply_diagnostic_trace(command);
     let command = command
         .build()
@@ -1307,6 +1356,7 @@ fn build_live_node_with_authority(
             setup.region().region_len,
             GATE_SLOT,
         )
+        .map(|runtime| runtime.with_clamp_timeout(config.completion_timeout))
         .map_err(|source| QemuLiveNodeStepGateError::HostIoRuntime { source })
     );
     let mut runtime = match (console_observation, console_spool.as_ref()) {

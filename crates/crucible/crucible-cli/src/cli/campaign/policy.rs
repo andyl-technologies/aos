@@ -323,24 +323,23 @@ pub(super) fn render_campaign_policy_compilation(
     report: &CampaignPolicyCompilationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!("campaign policy JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!("campaign policy JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => Ok([
-            format!("{:<16} {}", "policy", report.policy),
-            format!("{:<16} {}", "encoded_bytes", report.encoded_bytes),
-            format!("{:<16} {}", "output", report.output),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| policy | {} |\n| encoded bytes | {} |\n| output | {} |",
-            report.policy, report.encoded_bytes, report.output
-        )),
-    }
+    render_structured(
+        report,
+        format,
+        "campaign policy JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok([
+                format!("{:<16} {}", "policy", report.policy),
+                format!("{:<16} {}", "encoded_bytes", report.encoded_bytes),
+                format!("{:<16} {}", "output", report.output),
+            ]
+            .join("\n")),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| policy | {} |\n| encoded bytes | {} |\n| output | {} |",
+                report.policy, report.encoded_bytes, report.output
+            )),
+        },
+    )
 }
 
 impl AuthoredCampaignPolicy {

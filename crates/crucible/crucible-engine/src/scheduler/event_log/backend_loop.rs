@@ -6,6 +6,7 @@ use crate::BackendEffect;
 mod admission;
 mod backend_shutdown;
 mod cap_boundary;
+mod custody_release;
 mod device_group;
 mod dispatch_boundary;
 mod fixed_input;
@@ -24,7 +25,7 @@ use admission::{BackendBoundaryEvidence, BackendOutcomeAdmission, complete_backe
 pub use cap_boundary::FailedCapNegotiation;
 pub use dispatch_boundary::FailedDispatchResolution;
 pub(in crate::scheduler) use held_delivery::HeldDeliveryCeiling;
-pub(in crate::scheduler) use held_lineage::HeldRunLineage;
+pub(in crate::scheduler) use held_lineage::{HeldRunLineage, LineageContext};
 use held_stop::HeldHostStopController;
 pub use held_stop::{HeldHostStopKind, HeldHostStopWitness};
 use host_concurrent::HeldHostContinuation;
@@ -102,6 +103,7 @@ pub struct BackendQuantumLoop<L, B, I = NoopBackendNetworkOutputInterceptor> {
     continuation_poisoned: bool,
     pause_before_live_network_choice: bool,
     parallel_choice_free_boot: bool,
+    serial_run_dispatch: bool,
     preselection: Option<BackendPendingPreselection>,
     held_host_continuation: Option<HeldHostContinuation>,
     failed_input_resolution: Option<FailedInputResolution>,
@@ -128,6 +130,7 @@ impl<L: Clone, B: Clone, I: Clone> Clone for BackendQuantumLoop<L, B, I> {
             continuation_poisoned: self.continuation_poisoned,
             pause_before_live_network_choice: self.pause_before_live_network_choice,
             parallel_choice_free_boot: self.parallel_choice_free_boot,
+            serial_run_dispatch: self.serial_run_dispatch,
             preselection: self.preselection.clone(),
             held_host_continuation: self.held_host_continuation.clone(),
             failed_input_resolution: self.failed_input_resolution.clone(),
@@ -217,6 +220,7 @@ impl<L, B> BackendQuantumLoop<L, B, NoopBackendNetworkOutputInterceptor> {
             continuation_poisoned: false,
             pause_before_live_network_choice: false,
             parallel_choice_free_boot: false,
+            serial_run_dispatch: false,
             preselection: None,
             held_host_continuation: None,
             failed_input_resolution: None,
@@ -275,6 +279,7 @@ impl<L, B, I> BackendQuantumLoop<L, B, I> {
             continuation_poisoned: false,
             pause_before_live_network_choice: false,
             parallel_choice_free_boot: false,
+            serial_run_dispatch: false,
             preselection: None,
             held_host_continuation: None,
             failed_input_resolution: None,
@@ -314,6 +319,7 @@ impl<L, B, I> BackendQuantumLoop<L, B, I> {
             continuation_poisoned: false,
             pause_before_live_network_choice: false,
             parallel_choice_free_boot: false,
+            serial_run_dispatch: false,
             preselection: None,
             held_host_continuation: None,
             failed_input_resolution: None,
@@ -390,10 +396,42 @@ impl<L, B, I> BackendQuantumLoop<L, B, I> {
         (&mut self.backend, &mut self.network_output_interceptor)
     }
 
+    /// Configures whether each host-concurrent quantum dispatches at most one
+    /// node RUN so selectable boundaries do not leave unpublished peer RUNs.
+    pub fn set_serial_run_dispatch(&mut self, enabled: bool) {
+        self.serial_run_dispatch = enabled;
+    }
+
     /// Returns the number of emitted frames awaiting global-frontier commitment.
     #[must_use]
     pub fn pending_network_output_count(&self) -> usize {
         self.pending_network_outputs.len()
+    }
+
+    /// Returns the number of retained pending network outputs not yet admitted
+    /// and deferred beyond the committed frontier by the fault adapter.
+    ///
+    /// Fault-deferred queue frames (`route.is_some()` and
+    /// `not_before_ticks > committed_frontier`) are persisted and restored by
+    /// `NetworkAdapterCheckpoint`, whereas unrouted or frontier-due frames must
+    /// settle before exact checkpoint capture or modeled-stop completion.
+    #[must_use]
+    pub fn unadmitted_pending_network_output_count(&self) -> usize {
+        self.pending_network_outputs
+            .iter()
+            .filter(|output| {
+                output.route.is_none()
+                    || output.fault_continuation.cursor().not_before_ticks()
+                        <= self.committed_frontier.ticks
+            })
+            .count()
+    }
+
+    /// Reports whether any retained pending network output has not yet been
+    /// admitted and deferred beyond the committed frontier by the fault adapter.
+    #[must_use]
+    pub fn has_unadmitted_pending_network_outputs(&self) -> bool {
+        self.unadmitted_pending_network_output_count() != 0
     }
 
     /// Returns mutable access to the authoritative loop and live backend together.
@@ -646,10 +684,11 @@ where
             if network_outputs.is_empty() {
                 continue;
             }
-            appends.extend(self.network_output_interceptor.intercept_network_outputs(
+            appends.extend(admission::intercept_at_release_times(
+                &mut self.network_output_interceptor,
                 &mut self.loop_impl,
                 &mut self.backend,
-                frontier,
+                &self.frozen_network_output_times,
                 &mut self.pending_network_outputs,
                 &mut network_outputs,
             )?);
@@ -793,6 +832,10 @@ where
             merged.scheduler_quiescence = outcome.scheduler_quiescence;
         }
         Ok(merged)
+    }
+
+    fn current_event_log_offset(&self) -> EventLogOffset {
+        self.loop_impl.current_event_log_offset()
     }
 
     fn sample_fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, SchedulerError> {

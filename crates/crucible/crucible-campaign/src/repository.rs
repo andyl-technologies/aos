@@ -29,16 +29,15 @@ use crate::{
     CanonicalPuctPlanner, CanonicalSearchPlanner, ChoiceDomain, ChoiceDomainId, ChoiceGroup,
     ChoiceGroupId, ChoiceOpportunity, ChoiceOpportunityId, ConfigurationArtifact,
     ConfigurationArtifactId, ConfigurationId, ContinuationProjection, ControlRequest,
-    CoverageProjection, CoverageProjectionId, DaemonEpoch, DebuggerAuthorityKey,
-    DebuggerSubmission, DiscoveryRequest, ExecutorCompatibilityProfile, ExecutorRejection,
-    ExpansionCredit, ExpansionState, ExpansionStateId, Finding, FindingCandidateBundle,
-    FindingCandidateBundleId, FindingCandidateOccurrenceSet, FindingId,
-    FindingMinimizationEvidence, FindingOccurrenceSet, FindingTriageReplayEvidence,
-    FindingTriageReplayEvidenceId, GetAttemptExecutionDisposition, GetAttemptExecutionRequest,
-    GetAttemptExecutionResponse, MeasurementSet, MeasurementSetId, MerkleMap, MerkleMapLookupProof,
-    MerkleMapPage, MerkleMapPageProof, MerkleMapRoot, NonModeledAttemptDisposition, ObjectEnvelope,
+    CoverageProjection, CoverageProjectionId, DaemonEpoch, DebuggerSubmission, DiscoveryRequest,
+    ExecutorCompatibilityProfile, ExecutorRejection, ExpansionCredit, ExpansionState,
+    ExpansionStateId, Finding, FindingCandidateBundle, FindingCandidateBundleId,
+    FindingCandidateOccurrenceSet, FindingId, FindingMinimizationEvidence, FindingOccurrenceSet,
+    FindingTriageReplayEvidence, FindingTriageReplayEvidenceId, GetAttemptExecutionDisposition,
+    GetAttemptExecutionRequest, GetAttemptExecutionResponse, MeasurementSet, MeasurementSetId,
+    MerkleMap, MerkleMapPage, MerkleMapRoot, NonModeledAttemptDisposition, ObjectEnvelope,
     ObjectiveEvaluation, ObjectiveEvaluationId, Observation, ObservationId, PinRequest,
-    PlannerAuthorityKey, PlannerDisposition, PlannerEngine, PlannerInvocation, PlannerInvocationId,
+    PlannerDisposition, PlannerEngine, PlannerInvocation, PlannerInvocationId,
     PlannerProposalDisposition, PlannerRequest, PlannerState, PlannerStep, PlannerStepId,
     PlannerStepProposal, PlanningAccounting, PlanningBudget, PlanningScanPage,
     PlanningScanPosition, PlanningUsage, PolicyActivation, PolicyArtifact, PropertyVerdict,
@@ -555,13 +554,11 @@ pub struct CampaignRepository {
     // Immutable heads are promoted only after a complete validation or from a
     // validated parent through one of the repository's exact owner mutations.
     // The map is optional bounded acceleration state, never campaign truth.
-    validated_heads: Mutex<BTreeMap<ContentId, ValidationCheckpoint>>,
+    validated_heads: Mutex<closure::ValidatedHeadsCache>,
     // Beam projection is immutable for one exact semantic view and policy.
     // Retaining only the latest entry bounds memory while allowing planner
     // pages and response preflight to share the expensive root scans.
     beam_projection_cache: Mutex<Option<projection::BeamProjectionCacheEntry>>,
-    planner_authority: Option<PlannerAuthorityKey>,
-    debugger_authority: Option<DebuggerAuthorityKey>,
 }
 
 struct RepositoryMutationGuard<'a> {

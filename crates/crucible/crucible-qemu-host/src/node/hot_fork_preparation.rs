@@ -145,9 +145,7 @@ impl QemuNode {
             return Err(QemuHotForkChildResourcePreparationError::InvalidTemplateState);
         }
 
-        let capture = self.capture_hot_fork_plugin_ring_image(maximum_ring_image_bytes)?;
-        let private = self.materialize_hot_fork_private_ring_mapping(capture)?;
-        self.stage_hot_fork_private_ring_mapping(private)?;
+        self.prepare_and_stage_hot_fork_private_ring_mapping(maximum_ring_image_bytes)?;
         self.stage_hot_fork_child_diagnostics()?;
         self.stage_hot_fork_child_qmp()?;
         self.stage_hot_fork_child_console()?;

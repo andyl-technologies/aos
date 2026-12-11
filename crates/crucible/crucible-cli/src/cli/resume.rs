@@ -1,8 +1,9 @@
 //! Resume and verification workflow realization.
 
 use super::*;
+use crucible_session::{LiveSnapshot, LiveSnapshotView};
+use tokio::sync::{mpsc, oneshot};
 
-#[cfg(any(test, feature = "test-double"))]
 const REQUESTED_PROPERTY_VIOLATION_REASON: &str = "requested property was violated";
 
 pub(super) fn resume_handle_evidence(
@@ -143,6 +144,7 @@ pub(super) fn savepoint_handle_evidence(
         schedule,
         configuration,
         checkpoint,
+        exact_checkpoint: handle.exact_checkpoint,
         replay_closure,
         source_observation_proof,
         source_observation_evidence,
@@ -270,9 +272,72 @@ pub(super) enum ResumeInteractiveCommandDriver<'a> {
     Stdin,
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) type ResumeCommandReply<T> =
     oneshot::Receiver<Result<T, crucible_session::SessionError>>;
+
+/// Drives an already-restored quantum loop through a resumed `SessionActor`.
+///
+/// Supports both interactive stdin command driving (`crucible resume --interactive`)
+/// and to-completion execution (`quiescence`, `virtual-time`, `stopped`, `property`)
+/// without requiring genesis replay.
+pub(crate) async fn run_resumed_loop_actor_with_driver_async<L>(
+    plan: &ResumeInvocationPlan,
+    evidence: ResumeHandleEvidence,
+    resumed_loop: L,
+    interactive_driver: ResumeInteractiveCommandDriver<'_>,
+) -> Result<ResumeWorkflowReport, CliError>
+where
+    L: crucible_engine::QuantumLoop + Send + 'static,
+{
+    let genesis_config = crucible_engine::Configuration::genesis(evidence.scenario.clone());
+    let genesis_checkpoint = if evidence.configuration.is_genesis() {
+        evidence.checkpoint.clone()
+    } else {
+        recorded_checkpoint_for_configuration(
+            &genesis_config,
+            crucible_engine::VirtualTime::default(),
+        )
+        .map_err(|error| CliError::Identity(format!("resume genesis checkpoint failed: {error}")))?
+    };
+    let mut graph = crucible_engine::TemporalGraph::empty()
+        .with_baked_genesis(
+            &evidence.scenario,
+            crucible_engine::GenesisCheckpoint {
+                checkpoint: genesis_checkpoint,
+            },
+        )
+        .map_err(|error| {
+            CliError::Identity(format!("resume temporal graph genesis failed: {error}"))
+        })?;
+    if !evidence.configuration.is_genesis() {
+        graph
+            .cache_snapshot(&evidence.configuration, evidence.checkpoint.clone())
+            .map_err(|error| {
+                CliError::Identity(format!("resume checkpoint cache admission failed: {error}"))
+            })?;
+    }
+    let engine = crucible_session::Engine::from_recorded_checkpoint(
+        graph,
+        resumed_loop,
+        evidence.checkpoint.id,
+    )
+    .map_err(|error| backend_error(format!("resume checkpoint instantiation failed: {error}")))?;
+    let (sender, receiver) = mpsc::channel(64);
+    let actor = crucible_session::SessionActor::new(engine, receiver);
+    let live = actor.live_snapshot();
+    let actor_task = tokio::task::spawn(async move { actor.run().await });
+    drive_resumed_actor_to_report(
+        plan,
+        evidence.checkpoint.id,
+        evidence.configuration.id(),
+        evidence,
+        sender,
+        live,
+        actor_task,
+        interactive_driver,
+    )
+    .await
+}
 
 #[cfg(any(test, feature = "test-double"))]
 pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
@@ -304,6 +369,32 @@ pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
     let live = resumed.session_actor.live_snapshot();
     let sender = resumed.session_sender.clone();
     let actor_task = tokio::task::spawn(async move { resumed.session_actor.run().await });
+    drive_resumed_actor_to_report(
+        plan,
+        source_checkpoint,
+        resumed_configuration,
+        evidence,
+        sender,
+        live,
+        actor_task,
+        interactive_driver,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_resumed_actor_to_report(
+    plan: &ResumeInvocationPlan,
+    source_checkpoint: crucible_engine::ContentHash,
+    resumed_configuration: crucible_engine::ContentHash,
+    evidence: ResumeHandleEvidence,
+    sender: mpsc::Sender<SessionCommand>,
+    live: Arc<LiveSnapshot>,
+    actor_task: tokio::task::JoinHandle<
+        Result<crucible_session::SessionRunReport, crucible_session::SessionError>,
+    >,
+    interactive_driver: ResumeInteractiveCommandDriver<'_>,
+) -> Result<ResumeWorkflowReport, CliError> {
     let mut acknowledged_commands = Vec::new();
     let mut state_updates = vec![format!("{:?}", live.read().state_kind).to_ascii_lowercase()];
     let mut watch_statuses = Vec::new();
@@ -327,17 +418,28 @@ pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
     } else {
         match plan.terminal_condition {
             RunTerminalCondition::Quiescence => {
-                send_resumed_actor_command(
+                set_resumed_actor_breakpoint(
                     &sender,
-                    SessionCommand::step(StepMode::Quantum),
+                    BreakpointSpec::suspend_once(crucible_engine::Predicate::quiescent()),
                     &mut acknowledged_commands,
                 )
                 .await?;
-                let boundary =
-                    wait_resumed_actor_boundary(&live, RUN_INTERACTIVE_ACK_QUANTA_BOUND, |view| {
-                        view.quanta_stepped > 0
-                    })
-                    .await?;
+                let before = live.read();
+                send_resumed_actor_command(
+                    &sender,
+                    SessionCommand::Continue,
+                    &mut acknowledged_commands,
+                )
+                .await?;
+                let boundary = wait_resumed_actor_boundary(
+                    &live,
+                    PRODUCTION_CLI_QUANTUM_BUDGET.max(RUN_INTERACTIVE_ACK_QUANTA_BOUND),
+                    |view| {
+                        view.state_kind == LiveStateKind::Paused
+                            && view.quanta_stepped > before.quanta_stepped
+                    },
+                )
+                .await?;
                 state_updates.push(format!("{:?}", boundary.state_kind).to_ascii_lowercase());
                 if plan.watch_streams_live_status {
                     watch_statuses.push(resume_watch_status(boundary));
@@ -389,16 +491,19 @@ pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
                 let before = live.read();
                 send_resumed_actor_command(
                     &sender,
-                    SessionCommand::step(StepMode::Quantum),
+                    SessionCommand::Continue,
                     &mut acknowledged_commands,
                 )
                 .await?;
-                let boundary =
-                    wait_resumed_actor_boundary(&live, RUN_INTERACTIVE_ACK_QUANTA_BOUND, |view| {
+                let boundary = wait_resumed_actor_boundary(
+                    &live,
+                    PRODUCTION_CLI_QUANTUM_BUDGET.max(RUN_INTERACTIVE_ACK_QUANTA_BOUND),
+                    |view| {
                         view.state_kind == LiveStateKind::Paused
                             && view.quanta_stepped > before.quanta_stepped
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 state_updates.push(format!("{:?}", boundary.state_kind).to_ascii_lowercase());
                 if plan.watch_streams_live_status {
                     watch_statuses.push(resume_watch_status(boundary));
@@ -420,6 +525,14 @@ pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
         .await
         .map_err(|error| backend_error(format!("resume actor task failed to join: {error}")))?
         .map_err(|error| backend_error(format!("resume actor failed: {error}")))?;
+    if let crucible_session::EngineState::Stopped {
+        outcome: crucible_session::Outcome::Crashed { detail },
+    } = &actor_report.final_snapshot.state
+    {
+        return Err(backend_error(format!(
+            "resumed session crashed before terminal savepoint: {detail}"
+        )));
+    }
     let terminal_oracle =
         validate_resume_terminal_savepoint(&evidence, &actor_report.final_snapshot)?;
     let final_view = live.read();
@@ -482,7 +595,6 @@ pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
     })
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn drive_resumed_actor_interactive_commands(
     sender: &mpsc::Sender<SessionCommand>,
     live: &Arc<LiveSnapshot>,
@@ -520,7 +632,6 @@ pub(super) async fn drive_resumed_actor_interactive_commands(
     }
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn drive_resumed_actor_interactive_stdin_commands(
     sender: &mpsc::Sender<SessionCommand>,
     live: &Arc<LiveSnapshot>,
@@ -542,7 +653,6 @@ pub(super) async fn drive_resumed_actor_interactive_stdin_commands(
     .await
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn drive_resumed_actor_interactive_command_reader<R, W>(
     sender: &mpsc::Sender<SessionCommand>,
     live: &Arc<LiveSnapshot>,
@@ -581,7 +691,6 @@ where
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn acknowledge_resumed_actor_command_kind(
     sender: &mpsc::Sender<SessionCommand>,
     live: &Arc<LiveSnapshot>,
@@ -600,7 +709,6 @@ pub(super) async fn acknowledge_resumed_actor_command_kind(
     observe_resumed_actor_interactive_boundary(live, command, before).await
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) fn resume_actor_interactive_command(
     command: SessionCommand,
 ) -> (SessionCommand, ResumeCommandReply<()>) {
@@ -611,7 +719,6 @@ pub(super) fn resume_actor_interactive_command(
     )
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn observe_resumed_actor_interactive_acceptance(
     command: SessionCommandKind,
     acknowledgement: ResumeCommandReply<()>,
@@ -620,7 +727,6 @@ pub(super) async fn observe_resumed_actor_interactive_acceptance(
     receive_resumed_actor_reply(acknowledgement, &context).await
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn observe_resumed_actor_interactive_boundary(
     live: &Arc<LiveSnapshot>,
     command: SessionCommandKind,
@@ -653,7 +759,6 @@ pub(super) async fn observe_resumed_actor_interactive_boundary(
     }
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn send_resumed_actor_command(
     sender: &mpsc::Sender<SessionCommand>,
     command: SessionCommand,
@@ -668,7 +773,6 @@ pub(super) async fn send_resumed_actor_command(
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn set_resumed_actor_breakpoint(
     sender: &mpsc::Sender<SessionCommand>,
     spec: BreakpointSpec,
@@ -684,7 +788,6 @@ pub(super) async fn set_resumed_actor_breakpoint(
     Ok(id)
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn query_resumed_actor_breakpoint_firings(
     sender: &mpsc::Sender<SessionCommand>,
     acknowledged_commands: &mut Vec<SessionCommandKind>,
@@ -707,7 +810,6 @@ pub(super) async fn query_resumed_actor_breakpoint_firings(
     }
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn receive_resumed_actor_reply<T>(
     receiver: tokio::sync::oneshot::Receiver<Result<T, crucible_session::SessionError>>,
     context: &str,
@@ -718,7 +820,6 @@ pub(super) async fn receive_resumed_actor_reply<T>(
         .map_err(|error| backend_error(format!("resume actor {context} failed: {error}")))
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) fn validate_resume_property_firing(
     breakpoint_id: BreakpointId,
     expected: &crucible_engine::Predicate,
@@ -893,7 +994,6 @@ where
         .map_err(|_| backend_error(format!("resume workflow did not reach {description}")))?
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) async fn wait_resumed_actor_boundary(
     live: &Arc<LiveSnapshot>,
     max_actor_yields: u64,
@@ -917,12 +1017,10 @@ pub(super) async fn wait_resumed_actor_boundary(
     )))
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) fn resume_actor_boundary_yield_budget(start_ticks: u64, target_ticks: u64) -> u64 {
     RUN_INTERACTIVE_ACK_QUANTA_BOUND.saturating_add(target_ticks.saturating_sub(start_ticks))
 }
 
-#[cfg(any(test, feature = "test-double"))]
 pub(super) fn resume_watch_status(view: LiveSnapshotView) -> String {
     format!(
         "state={}\tfrontier_ticks={}\tquanta={}\toutcome={}\tsavepoint={}",

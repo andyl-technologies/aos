@@ -26,6 +26,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod backend;
+pub(crate) mod chunked_vec;
 pub mod decision;
 pub mod device;
 pub mod device_subnode;
@@ -34,6 +35,7 @@ pub mod exact_checkpoint;
 pub mod example_corpus;
 mod local_backend;
 pub mod model;
+pub mod node_contract;
 pub mod node_time;
 pub mod scheduler;
 #[cfg(feature = "test-double")]
@@ -66,7 +68,10 @@ pub use decision::{
     SignalFaultSelectable, SignalFaultSelectableError, app_random_stream_belongs_to_node,
     validate_app_random_model_selection,
 };
-pub use device::{LinkEmitDecisionRecord, NetworkLinkDirection, device_overlay, device_stream_id};
+pub use device::{
+    LinkEmitDecisionRecord, LinkFrameDrawSite, NetworkLinkDirection, device_overlay,
+    device_stream_id,
+};
 pub use device_subnode::{
     DEFAULT_WORLD_IO_INBOX_CAPACITY, DEFAULT_WORLD_IO_OUTBOX_CAPACITY, DeviceDelivery,
     DeviceSchedulingSubNode, DeviceSchedulingSubNodeCheckpoint,
@@ -94,42 +99,37 @@ pub use example_corpus::{
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;
 pub use model::{
-    ADAPTIVE_UCB_SCORE_ONE_MICRO, APPLICATION_TRAFFIC_ORIGINATES_IN_GUEST, AdaptiveCampaignConfig,
-    AdaptiveCampaignRun, AdaptiveCampaignSelection, AdaptiveStrategyArm, AdaptiveStrategyConfig,
-    AdaptiveStrategyCredit, AdaptiveStrategyReward, AdaptiveStrategyRun, AdaptiveStrategySelection,
-    AppRandomBranchConfig, AppRandomBranchError, AppRandomBranchRun, AppRandomDrawSite,
-    AppRandomSampleBudget, AssertionDef, AssertionId, AssertionPhase,
-    AssertionProximityGuidanceSignal, BackendRngEvidence, Checkpoint, CheckpointKind,
-    CheckpointMeta, ChoiceTag, CodePoint, Configuration, ContentAddressedBlobRef, ContentHash,
-    CoverageGuidanceSignal, CoverageGuidedCorpus, CoverageGuidedCorpusAdmission,
+    APPLICATION_TRAFFIC_ORIGINATES_IN_GUEST, AppRandomBranchConfig, AppRandomBranchError,
+    AppRandomBranchRun, AppRandomDrawSite, AppRandomSampleBudget, AssertionDef, AssertionId,
+    AssertionPhase, AssertionProximityGuidanceSignal, BackendRngEvidence, Checkpoint,
+    CheckpointKind, CheckpointMeta, ChoiceTag, CodePoint, Configuration, ContentAddressedBlobRef,
+    ContentHash, CoverageGuidanceSignal, CoverageGuidedCorpus, CoverageGuidedCorpusAdmission,
     CoverageGuidedCorpusAdmissionDecision, CoverageGuidedCorpusConfig, CoverageGuidedCorpusEntry,
     CoverageGuidedCorpusEntryOrigin, CoverageGuidedCorpusError, CoverageGuidedCorpusRun,
     CoverageGuidedFuzzConfig, CoverageGuidedFuzzIteration, CoverageGuidedFuzzRun,
     CoverageGuidedFuzzThroughputReport, CoverageGuidedFuzzThroughputTarget,
     CoverageGuidedFuzzingEvidence, CowDeltaKind, CowDeltaRef, CowSharingStats,
-    DEFAULT_ADAPTIVE_UCB_EXPLORATION_WEIGHT_MICROS, DEFAULT_APP_RANDOM_DRAW_CAP,
-    DEFAULT_COVERAGE_GUIDED_FUZZ_THROUGHPUT_TARGET, DagStore, DagStoreError,
-    DagStoreReproductionArtifact, DebugAttachChannelKind, DebugAttachChannelSet, DebugAttachReport,
-    DebugAttachRequest, DebugBreakpointClientKind, DebugBreakpointMechanism, DebugBreakpointReport,
-    DebugBreakpointRequest, DebugBreakpointTarget, DebugCheckpointCadenceReport,
-    DebugCheckpointCadenceRequest, DebugCheckpointStride, DebugCliSurfaceContract, DebugCoordinate,
-    DebugDivergenceCoordinate, DebugGdbEndpoint, DebugGdbstubChannel, DebugGotoReport,
-    DebugGotoRequest, DebugGuestEdit, DebugGuestEditKind, DebugMultiVcpuPolicy,
-    DebugNonCanonicalBranch, DebugNonCanonicalBranchAction, DebugNonCanonicalBranchReport,
-    DebugNonCanonicalBranchRequest, DebugNonCanonicalBranchTrigger, DebugNonCanonicalForkMarker,
-    DebugNonCanonicalLiveStatus, DebugOperatorControlKind, DebugPerNodeGotoReport,
-    DebugPerNodeTimeTravelReport, DebugPerNodeTimeTravelRequest, DebugReadMutationBoundaryPolicy,
-    DebugReadOnlyCheckpointFootprint, DebugReadOnlyInspectionFootprint,
-    DebugReadOnlyInspectionKind, DebugReadOnlyInspectionReport, DebugReadOnlyInspectionRequest,
-    DebugReplayOracleBisectionRequest, DebugRetiredWorldCleanup, DebugReverseContinueMatch,
-    DebugReverseContinueReport, DebugReverseContinueRequest, DebugReverseLatencyPolicy,
-    DebugReverseStepGrain, DebugReverseStepReport, DebugReverseStepRequest,
-    DebugRuntimeRepositionReport, DebugRuntimeRepositionRequest, DebugSymbolResolutionPolicy,
-    DebugTargetResolverReport, DebugTargetResolverRequest, DebugTargetSelector,
-    DebugWholeWorldTarget, DebugWholeWorldTimeTravelReport, DebugWholeWorldTimeTravelRequest,
-    Decision, DecisionRngState, DeliveryOrderDecision, DeviceId, DeviceOverlayDelta,
-    DeviceRngState, EngineError, EventId, EventKey, EventLogOffset, EventSequenceKey,
-    EventSequenceState, FailureCausalCone, FailureCluster, FailureClusterFinding,
+    DEFAULT_APP_RANDOM_DRAW_CAP, DEFAULT_COVERAGE_GUIDED_FUZZ_THROUGHPUT_TARGET, DagStore,
+    DagStoreError, DagStoreReproductionArtifact, DebugAttachChannelKind, DebugAttachChannelSet,
+    DebugAttachReport, DebugAttachRequest, DebugBreakpointClientKind, DebugBreakpointMechanism,
+    DebugBreakpointReport, DebugBreakpointRequest, DebugBreakpointTarget,
+    DebugCheckpointCadenceReport, DebugCheckpointCadenceRequest, DebugCheckpointStride,
+    DebugCliSurfaceContract, DebugCoordinate, DebugDivergenceCoordinate, DebugGdbEndpoint,
+    DebugGdbstubChannel, DebugGotoReport, DebugGotoRequest, DebugGuestEdit, DebugGuestEditKind,
+    DebugMultiVcpuPolicy, DebugNonCanonicalBranch, DebugNonCanonicalBranchAction,
+    DebugNonCanonicalBranchReport, DebugNonCanonicalBranchRequest, DebugNonCanonicalBranchTrigger,
+    DebugNonCanonicalForkMarker, DebugNonCanonicalLiveStatus, DebugOperatorControlKind,
+    DebugPerNodeGotoReport, DebugPerNodeTimeTravelReport, DebugPerNodeTimeTravelRequest,
+    DebugReadMutationBoundaryPolicy, DebugReadOnlyCheckpointFootprint,
+    DebugReadOnlyInspectionFootprint, DebugReadOnlyInspectionKind, DebugReadOnlyInspectionReport,
+    DebugReadOnlyInspectionRequest, DebugReplayOracleBisectionRequest, DebugRetiredWorldCleanup,
+    DebugReverseContinueMatch, DebugReverseContinueReport, DebugReverseContinueRequest,
+    DebugReverseLatencyPolicy, DebugReverseStepGrain, DebugReverseStepReport,
+    DebugReverseStepRequest, DebugRuntimeRepositionReport, DebugRuntimeRepositionRequest,
+    DebugSymbolResolutionPolicy, DebugTargetResolverReport, DebugTargetResolverRequest,
+    DebugTargetSelector, Decision, DecisionRngState, DeliveryOrderDecision, DeviceId,
+    DeviceOverlayDelta, DeviceRngState, EngineError, EventId, EventKey, EventLogOffset,
+    EventSequenceKey, EventSequenceState, FailureCausalCone, FailureCluster, FailureClusterFinding,
     FailureClusterMember, FailureClusterReport, FailureClusterReportCausalStep,
     FailureClusterReportDivergence, FailureClusterReportFailure, FailureClusterReportFormat,
     FailureClusterReportReproduction, FailureClusterReportSet, FailureClusteringResult,
@@ -143,18 +143,16 @@ pub use model::{
     FailureTriageSignatureMismatch, FailureTriageSignatureSelfCheck,
     FailureTriageSignatureSelfCheckInput, FailureTriageStoredArtifact, FamilyParams, FamilySpace,
     FaultSignalPlan, FindingDiscoveryPath, FindingReproductionArtifact,
-    FindingReproductionArtifactError, FleetEquivalenceDivergence, FleetEquivalenceReport,
-    FleetFindingSetEntry, FleetWorkClaim, FleetWorkStealingConfig, FleetWorkStealingSearchRun,
-    FramePredicate, FrontierChild, FrontierCoveredChild, FrontierReductionPolicy,
-    FrontierReductionReason, FrontierReductionReport, GenesisCheckpoint, GuestWorkloadBinary,
-    GuestWorkloadConfigTreeDelivery, GuestWorkloadConfigTreeRef, GuestWorkloadLoadPatternFixture,
-    GuestWorkloadParameterKey, GuestWorkloadPattern, GuestWorkloadScalarParameter,
-    GuestWorkloadSeed, GuestWorkloadSpikeMode, GuestWorkloadTimeSource,
-    GuidanceDeterminismLintReport, GuidanceObservation, GuidanceRarityTable, GuidanceScore,
-    GuidanceSearchConfig, GuidanceSearchState, GuidanceSignal, GuidanceSignalComposition,
-    GuidanceSignalInput, GuidanceSignalKind, GuidanceSignalWeight, Icount,
-    InterestingScheduleWindow, InterestingScheduleWindowBasis, IoEventKind, IrqVector, LinkDef,
-    LinkId, LinkLossProbability, LocalDagStore, MAX_APP_RANDOM_SAMPLES_PER_DRAW,
+    FindingReproductionArtifactError, FramePredicate, FrontierChild, FrontierCoveredChild,
+    FrontierReductionPolicy, FrontierReductionReason, FrontierReductionReport, GenesisCheckpoint,
+    GuestWorkloadBinary, GuestWorkloadConfigTreeDelivery, GuestWorkloadConfigTreeRef,
+    GuestWorkloadLoadPatternFixture, GuestWorkloadParameterKey, GuestWorkloadPattern,
+    GuestWorkloadScalarParameter, GuestWorkloadSeed, GuestWorkloadSpikeMode,
+    GuestWorkloadTimeSource, GuidanceDeterminismLintReport, GuidanceObservation,
+    GuidanceRarityTable, GuidanceScore, GuidanceSearchConfig, GuidanceSearchState, GuidanceSignal,
+    GuidanceSignalComposition, GuidanceSignalInput, GuidanceSignalKind, GuidanceSignalWeight,
+    Icount, InterestingScheduleWindow, InterestingScheduleWindowBasis, IoEventKind, IrqVector,
+    LinkDef, LinkId, LinkLossProbability, LocalDagStore, MAX_APP_RANDOM_SAMPLES_PER_DRAW,
     MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS, MAX_FAILURE_TRIAGE_REPLAY_EVIDENCE_BYTES,
     MAX_MINIMIZATION_CANDIDATE_WORK_BYTES, MAX_MINIMIZATION_CANDIDATES, MIN_LINK_LATENCY, MarkerId,
     MaterializationPolicy, MaterializationTrigger, MaterializedSearchMutation,
@@ -168,10 +166,10 @@ pub use model::{
     PreemptionDecision, PreemptionKind, Properties, Property, PropertyKind,
     ReachabilityExpectation, ReachableDisposition, ReadyPoint, RegexProgram, ReplayOracleCheck,
     ReproductionArtifact, ReproductionEventLogArtifact, ReproductionEventLogReplay,
-    ReproductionReplay, ResolvedFaultTarget, RngDecision, RngStreamId, RngStreamPosition,
-    RuntimeState, SIM_TICKS_PER_INSTRUCTION, SIM_TICKS_PER_NS, ScenarioBuilder, ScenarioDef,
-    ScenarioDefForm, ScenarioFamily, ScenarioSelectableLimits, ScenarioSelectables, Schedule,
-    ScheduleError, SchedulerNodeId, SchedulerState, SchedulingNodeKind, SchedulingPoint,
+    ReproductionReplay, ResolvedFaultTarget, RngDecision, RngDrawAddress, RngStreamId,
+    RngStreamPosition, RuntimeState, SIM_TICKS_PER_INSTRUCTION, SIM_TICKS_PER_NS, ScenarioBuilder,
+    ScenarioDef, ScenarioDefForm, ScenarioFamily, ScenarioSelectableLimits, ScenarioSelectables,
+    Schedule, ScheduleError, SchedulerNodeId, SchedulerState, SchedulingNodeKind, SchedulingPoint,
     SearchAssertionFinding, SearchBudget, SearchDiscoveredFailure, SearchExpansion,
     SearchFailureOracle, SearchFrontierChoice, SearchFrontierChoices,
     SearchReplayOracleBisectionRequest, SearchReplayOracleSamplingConfig,
@@ -200,8 +198,13 @@ pub use model::{
     WorldIoCoreConfig, WorldIoNode, WorldIoNodeKind, WorldLookaheadEdge, WorldNinePLatency,
     WorldNode, WorldNodeDef, WorldStaticTopology, WorldVmNodes, WorldWorkloadConfigTree,
     app_random_branch_decisions, bake, instantiate, lint_guidance_determinism_source,
-    materialize_search_plans, preemption_branch_choices, reduce, run_adaptive_strategy_selection,
-    try_step, validate_preemption_branch_schedule,
+    materialize_search_plans, preemption_branch_choices, reduce, try_step,
+    validate_preemption_branch_schedule,
+};
+pub use node_contract::{
+    BarrierState, NodeCapabilities, NodeCheckpoint, NodeContractError, NodeStepOutcome,
+    SimulationNode, WorldActivationBarrier, WorldActivationFailure, WorldActivationReceipt,
+    WorldTimingSummary,
 };
 pub use node_time::NodeTimeMapping;
 #[cfg(feature = "test-double")]
@@ -226,7 +229,7 @@ pub use scheduler::{
     FailedCapNegotiation, FailedDispatchResolution, FailedInputResolution, HeldHostStopKind,
     HeldHostStopWitness, IoCompletion, LiveNetworkPreselection,
     MAX_SINGLE_SCHEDULER_CHECKPOINT_BYTES, NetworkDroppedFrameEvidence,
-    NetworkInFlightDropEvidence, NetworkLookahead, NodeTimelineProjection,
+    NetworkInFlightDropEvidence, NetworkLookahead, NetworkMessageDrop, NodeTimelineProjection,
     NoopBackendNetworkOutputInterceptor, PreparedDeviceGroupSelection, PreparedHostFixedInput,
     PreparedRunAdmission, PreparedRunInputInventory, QuantumLoop, QuantumOutcome, QuantumRequest,
     QuantumTerminalVerdict, SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA, ScheduledEvent,

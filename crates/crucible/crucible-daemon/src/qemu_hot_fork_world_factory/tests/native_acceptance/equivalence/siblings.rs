@@ -20,7 +20,11 @@ use crate::{
 
 const SIBLING_MEMORY_MIB: u32 = 512;
 const CHILD_PRIVATE_LIMIT_KIB: u64 = 512 * 256 + 32 * 1024;
-const SOURCE_PRIVATE_GROWTH_LIMIT_KIB: u64 = 16 * 1024;
+// Allow one-time COW of parent QEMU runtime state (including the 4 MiB
+// incremental BLAKE3 page-digest table and page-table/JIT COW for a 512 MiB
+// guest) while still failing closed on any per-sibling memory leak across 31
+// live forks.
+const SOURCE_PRIVATE_GROWTH_LIMIT_KIB: u64 = 48 * 1024;
 
 fn execution_input_for_scenario_with_qemu_build(
     scenario: crucible_engine::ScenarioDefForm,
@@ -89,9 +93,10 @@ fn production_managed_source_keeps_bounded_native_siblings_live() {
     };
 
     // The live matrix retains at most one 512-MiB source and sixteen COW
-    // children. Admission counts the retained source; each child's cgroup and
-    // the aggregate private-RSS assertions below bound the physical footprint.
-    let ceilings = HotCheckpointResourceProfile::new(16 << 30, 8 << 30, 16, 16, 16_384, 64)
+    // children. Admission counts the retained source plus per-child metadata
+    // overhead; each child's cgroup and the aggregate private-RSS assertions
+    // below bound the physical footprint.
+    let ceilings = HotCheckpointResourceProfile::new(16 << 30, 12 << 30, 17, 17, 16_384, 64)
         .expect("native sibling ceilings");
     let limits = HotCheckpointLimits::new(1, ceilings, 64, 1_000_000_000)
         .expect("native sibling lease limits");
@@ -144,9 +149,10 @@ fn production_managed_source_keeps_bounded_native_siblings_live() {
                     .expect("independent managed source provider"),
                 ComposedQemuAttemptResourceGuardFactory::new(target),
                 paths.run_state_root.join(&lane),
-                crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-                crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
-            );
+                native_shutdown_policy(),
+                native_async_driver_policy(),
+            )
+            .with_terminal_checkpoints(Arc::new(checkpoint_store()));
             let started = operational_monotonic_nanoseconds();
             let lifecycle = match factory
                 .try_start(&input, &context)
@@ -295,12 +301,12 @@ fn production_managed_source_keeps_bounded_native_siblings_live() {
         );
     }
 
+    let final_source_growth_kib = process_memory_evidence(&source_processes)
+        .private_dirty_kib
+        .saturating_sub(source_memory.private_dirty_kib);
     assert!(
-        process_memory_evidence(&source_processes)
-            .private_dirty_kib
-            .saturating_sub(source_memory.private_dirty_kib)
-            <= SOURCE_PRIVATE_GROWTH_LIMIT_KIB,
-        "retained source grew more than 16 MiB after five sibling cohorts"
+        final_source_growth_kib <= SOURCE_PRIVATE_GROWTH_LIMIT_KIB,
+        "retained source grew {final_source_growth_kib} KiB (limit {SOURCE_PRIVATE_GROWTH_LIMIT_KIB} KiB) after five sibling cohorts"
     );
     assert_eq!(
         shared

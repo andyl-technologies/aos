@@ -32,14 +32,29 @@ fn prepared_finding_publishes_and_authenticates_an_admitted_observation_closure(
     let scenario = crucible_engine::happy_path_scenario()
         .expect("happy-path scenario")
         .scenario;
+    let preemption_node = scenario
+        .world()
+        .vm_nodes()
+        .first()
+        .expect("happy-path scenario has at least one VM node")
+        .id
+        .clone();
     let schedule = Schedule::empty()
-        .appended(Decision::DeliveryOrder(DeliveryOrderDecision {
-            at: VirtualTime { ticks: 1 },
-            order: Vec::new(),
+        .appended(Decision::Preemption(crucible_engine::PreemptionDecision {
+            node: preemption_node.clone(),
+            at: crucible_engine::SimInstant { ticks: 1 },
+            kind: crucible_engine::PreemptionKind::InterruptAt {
+                target_vcpu: crucible_engine::VcpuId { index: 0 },
+                irq: crucible_engine::IrqVector { vector: 32 },
+            },
         }))
-        .appended(Decision::DeliveryOrder(DeliveryOrderDecision {
-            at: VirtualTime { ticks: 2 },
-            order: Vec::new(),
+        .appended(Decision::Preemption(crucible_engine::PreemptionDecision {
+            node: preemption_node,
+            at: crucible_engine::SimInstant { ticks: 2 },
+            kind: crucible_engine::PreemptionKind::InterruptAt {
+                target_vcpu: crucible_engine::VcpuId { index: 0 },
+                irq: crucible_engine::IrqVector { vector: 33 },
+            },
         }));
     let scenario_record = encode_crucible_scenario_artifact(&scenario).expect("scenario record");
     let genesis = encode_crucible_configuration_artifact(&scenario_record, &Schedule::empty())

@@ -485,12 +485,23 @@ impl QemuNode {
         capture: SnapshotCapture<'_>,
     ) -> Result<(crate::QemuVmSnapshot, Option<crate::QmpCheckpointCapture>), QemuNodeError> {
         self.validate_exact_snapshot_boundary(node, &checkpoint)?;
-        if terminal_lifecycle_stop {
-            // A terminal QEMU mutation installs its RR stop fence before its
-            // typed result becomes visible to the host. Requesting a second
-            // plugin pause can therefore strand behind the already-stopped
-            // main loop. Confirm that native stopped state first, then require
-            // the exact boundary's device marker to be quiescent.
+        let already_paused = if terminal_lifecycle_stop {
+            true
+        } else {
+            self.channels
+                .qmp_machine_control
+                .is_paused_for_hot_fork_template()
+                .map_err(|source| {
+                    QemuNodeError::from_channel(QemuNodeChannelPlane::QmpMachineControl, source)
+                })?
+        };
+        if already_paused {
+            // A terminal QEMU mutation, guest-selectable doorbell stop, parked
+            // campaign marker, or retained hot-fork template already stopped
+            // QEMU in RUN_STATE_PAUSED. Requesting a second plugin pause can
+            // therefore strand behind the already-stopped main loop. Confirm
+            // that native stopped state first, then require the exact
+            // boundary's device marker to be quiescent.
             if let Err(source) = self.channels.qmp_machine_control.stop_for_checkpoint() {
                 return self.handle_qmp_channel_error(source);
             }
@@ -502,14 +513,14 @@ impl QemuNode {
                 })?
             {
                 return Err(QemuNodeError::checkpoint(
-                    "terminal lifecycle stopped with active QEMU device I/O",
+                    "already-paused lifecycle stopped with active QEMU device I/O",
                 ));
             }
         } else {
             self.pause_at_exact_checkpoint_boundary_after_validation()?;
         }
         let capture_result = (|| {
-            if terminal_lifecycle_stop {
+            if already_paused {
                 let paused_icount = self.current_icount()?;
                 if paused_icount.retired != self.last_observed_time.ticks {
                     return Err(QemuNodeError::checkpoint(format!(
@@ -555,7 +566,10 @@ impl QemuNode {
                 last_observed_time: self.last_observed_time,
                 logical_time_calibration,
                 console_observation_boundary: self.console_observation_boundary,
-                pending_preemption: self.pending_preemption.clone(),
+                pending_preemption: self
+                    .pending_preemption
+                    .as_ref()
+                    .map(|pending| pending.decision().clone()),
                 pending_network_outputs: self.pending_network_outputs.clone(),
                 network_transport,
                 next_fault_command_sequence: self.next_fault_command_sequence,
@@ -566,7 +580,7 @@ impl QemuNode {
         })();
         let snapshot = match capture_result {
             Ok(snapshot) => snapshot,
-            Err(error) if !resume_after_pre_save_failure => return Err(error),
+            Err(error) if !resume_after_pre_save_failure || already_paused => return Err(error),
             Err(error) => {
                 let resume = self.channels.qmp_machine_control.resume_after_checkpoint();
                 return match resume {
@@ -625,6 +639,7 @@ impl QemuNode {
             }
         };
         if resume_after_capture
+            && !already_paused
             && let Err(source) = self.channels.qmp_machine_control.resume_after_checkpoint()
         {
             return self.handle_qmp_channel_error(source);

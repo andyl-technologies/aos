@@ -416,13 +416,15 @@ pub enum LookaheadGateError {
     },
 }
 
-pub(super) fn validated_capacity<T>(entries: &[T]) -> Result<u64, SpscRingError> {
-    if entries.is_empty() || !entries.len().is_power_of_two() {
-        return Err(SpscRingError::InvalidCapacity {
-            capacity: entries.len(),
-        });
+pub(super) fn validated_capacity_len(capacity: usize) -> Result<u64, SpscRingError> {
+    if capacity == 0 || !capacity.is_power_of_two() {
+        return Err(SpscRingError::InvalidCapacity { capacity });
     }
-    Ok(entries.len() as u64)
+    Ok(capacity as u64)
+}
+
+pub(super) fn validated_capacity<T>(entries: &[T]) -> Result<u64, SpscRingError> {
+    validated_capacity_len(entries.len())
 }
 
 pub(super) fn live_count(

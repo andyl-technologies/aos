@@ -490,6 +490,51 @@ where
         }
     }
 
+    /// Demotes idle retained hot-fork sources whose fallback roots are durably published.
+    ///
+    /// Used during graceful daemon draining: every available source with a
+    /// verified fallback slot in the durable catalog is reaped cleanly while
+    /// retaining its cold exact/thin fallback. Sources currently checked out or
+    /// leased to active workers are skipped so in-flight runs can finish
+    /// checkpointing to `Paused(Raw)` before final [`Self::orderly_shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagedQemuHotForkSourceWorldShutdownError`] if any eligible
+    /// published-boundary source fails fallback reauthentication or reap.
+    pub fn demote_published_boundaries(
+        &mut self,
+    ) -> Result<Vec<HotCheckpointDemotion>, ManagedQemuHotForkSourceWorldShutdownError<D::Error>>
+    {
+        let eligible_keys = self
+            .worlds
+            .iter()
+            .filter(|(key, world)| {
+                world.available()
+                    && self
+                        .active
+                        .get(key)
+                        .is_some_and(|slot| self.records.contains_key(slot))
+            })
+            .map(|(&key, _world)| key)
+            .collect::<Vec<_>>();
+        let mut demotions = Vec::with_capacity(eligible_keys.len());
+        let mut failures = Vec::new();
+
+        for key in eligible_keys {
+            match self.demote_manager_source(key, HotCheckpointDemotionReason::DaemonShutdown) {
+                Ok(demotion) => demotions.push(demotion),
+                Err(source) => failures.push((key, source)),
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(demotions)
+        } else {
+            Err(ManagedQemuHotForkSourceWorldShutdownError::new(failures))
+        }
+    }
+
     fn reserve_fallback(
         &mut self,
         record: HotCheckpointFallbackRecord,
@@ -633,7 +678,10 @@ where
         match source.into_exclusive_source() {
             Ok(source) => self.restore_for(DIRECT_SOURCE_WORLD_PROVIDER_ID, source),
             Err(source) => {
-                let _retained_for_process_lifetime = Box::leak(source);
+                if let Ok(mut guard) = source.source.try_lock() {
+                    guard.poison();
+                }
+                drop(source);
                 self.abandon_for(DIRECT_SOURCE_WORLD_PROVIDER_ID);
             }
         }
@@ -821,7 +869,10 @@ where
 
     pub(super) fn restore_lease_for(&mut self, provider: u64, lease: QemuHotForkSourceWorldLease) {
         let Some(record) = self.leased_out.get(&provider) else {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+            if let Ok(mut guard) = lease.source.try_lock() {
+                guard.poison();
+            }
+            drop(lease);
             return;
         };
         let record_lease = record.lease;
@@ -836,7 +887,10 @@ where
             .upgrade()
             .is_some_and(|source| Arc::ptr_eq(&source, &lease.source));
         if !matching_receipt || !matching_source {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+            if let Ok(mut guard) = lease.source.try_lock() {
+                guard.poison();
+            }
+            drop(lease);
             self.abandon_lease_for(provider);
             return;
         }
@@ -852,7 +906,10 @@ where
             .remove(&provider)
             .is_none_or(|record| record.lease != record_lease)
         {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+            if let Ok(mut guard) = lease.source.try_lock() {
+                guard.poison();
+            }
+            drop(lease);
             if let Some(world) = self.worlds.get_mut(&template) {
                 world.invalidate();
             }
@@ -864,7 +921,10 @@ where
                 if let Some(world) = self.worlds.get_mut(&template) {
                     world.invalidate();
                 }
-                let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+                if let Ok(mut guard) = lease.source.try_lock() {
+                    guard.poison();
+                }
+                drop(lease);
                 return;
             }
         };

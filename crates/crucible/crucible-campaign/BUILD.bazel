@@ -13,6 +13,7 @@ PACKAGE = aos_rust_package(
 )
 
 CAMPAIGN_DEPS = [
+    "//crates/crucible/crucible-sqlite-heap:crucible_sqlite_heap",
     "//crates/crucible/crucible-store:crucible_store",
     "@aos_crates//:blake3",
     "@aos_crates//:ed25519-dalek",

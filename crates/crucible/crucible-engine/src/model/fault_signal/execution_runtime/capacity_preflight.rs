@@ -302,7 +302,7 @@ impl Serialize for CapacityRecord<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::*;
+    use super::super::tests::support::*;
     use super::*;
 
     #[test]

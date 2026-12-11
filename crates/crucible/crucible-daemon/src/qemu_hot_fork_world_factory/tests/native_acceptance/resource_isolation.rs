@@ -54,7 +54,10 @@ pub(super) fn assert_live_children_are_physically_private(
     }
 
     for child in &children {
-        assert_private_device_arguments(child)?;
+        assert_private_device_arguments(child, true, false)?;
+    }
+    if !children.iter().any(child_has_private_ninep_device) {
+        return Err("no live child retained the private 9p device".into());
     }
 
     eprintln!(
@@ -85,21 +88,84 @@ pub(super) fn assert_live_sibling_lanes_are_physically_private(
             return Err(format!("sibling lane {lane} must own exactly one QEMU process").into());
         };
         let child = inspect_child(*pid, &storage_root.join(lane))?;
-        assert_private_device_arguments(&child)?;
+        assert_private_device_arguments(&child, false, true)?;
         children.push(child);
     }
 
     for (index, first) in children.iter().enumerate() {
         for second in &children[index + 1..] {
-            if first.pid == second.pid
-                || first.shmem == second.shmem
-                || first.wake_eventfd_id == second.wake_eventfd_id
-                || first.root_overlay == second.root_overlay
-                || !first.socket_inodes.is_disjoint(&second.socket_inodes)
-                || !first.temporary_files.is_disjoint(&second.temporary_files)
-            {
+            if first.pid == second.pid {
+                return Err(format!("live siblings share pid {}", first.pid).into());
+            }
+            if first.shmem == second.shmem {
                 return Err(format!(
-                    "live siblings {} and {} share a process or writable resource",
+                    "live siblings {} and {} share one setup-region memfd",
+                    first.pid, second.pid
+                )
+                .into());
+            }
+            if first.wake_eventfd_id == second.wake_eventfd_id {
+                return Err(format!(
+                    "live siblings {} and {} share one plugin wake eventfd",
+                    first.pid, second.pid
+                )
+                .into());
+            }
+            if first.root_overlay == second.root_overlay {
+                return Err(format!(
+                    "live siblings {} and {} share one writable qcow2 root",
+                    first.pid, second.pid
+                )
+                .into());
+            }
+            if !first.socket_inodes.is_disjoint(&second.socket_inodes) {
+                let shared = first
+                    .socket_inodes
+                    .intersection(&second.socket_inodes)
+                    .copied()
+                    .collect::<Vec<_>>();
+                let describe = |pid: u32| -> String {
+                    let mut out = Vec::new();
+                    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+                        for entry in entries.flatten() {
+                            if let Ok(target) = fs::read_link(entry.path()) {
+                                let text = target.to_string_lossy();
+                                if let Some(inode) = text
+                                    .strip_prefix("socket:[")
+                                    .and_then(|v| v.strip_suffix(']'))
+                                    .and_then(|v| v.parse::<u64>().ok())
+                                    && shared.contains(&inode)
+                                {
+                                    out.push(format!(
+                                        "fd={}->socket:[{inode}]",
+                                        entry.file_name().to_string_lossy()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    out.join(",")
+                };
+                let unix_lines = fs::read_to_string("/proc/net/unix")
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| shared.iter().any(|inode| line.contains(&inode.to_string())))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                return Err(format!(
+                    "live siblings {} ({}) and {} ({}) share socket inode(s) {:?}; unix=[{}]",
+                    first.pid,
+                    describe(first.pid),
+                    second.pid,
+                    describe(second.pid),
+                    shared,
+                    unix_lines
+                )
+                .into());
+            }
+            if !first.temporary_files.is_disjoint(&second.temporary_files) {
+                return Err(format!(
+                    "live siblings {} and {} share a writable temporary file",
                     first.pid, second.pid
                 )
                 .into());
@@ -180,8 +246,12 @@ fn inspect_child(
             socket_inodes.insert(inode.parse::<u64>()?);
         }
         if target.starts_with("/tmp") {
-            let identity = descriptor_identity(&entry.path())?;
-            temporary_files.insert(identity);
+            let fd_name = entry.file_name();
+            let fdinfo_path = process_root.join("fdinfo").join(fd_name);
+            if descriptor_is_writable(&fdinfo_path)? {
+                let identity = descriptor_identity(&entry.path())?;
+                temporary_files.insert(identity);
+            }
         }
         if target.starts_with(storage_root)
             && target
@@ -189,8 +259,18 @@ fn inspect_child(
                 .is_some_and(|name| name == crucible_qemu_host::DEFAULT_ROOT_OVERLAY_FILE_NAME)
         {
             let identity = descriptor_identity(&entry.path())?;
-            if root_overlay.replace(identity).is_some() {
-                return Err(format!("QEMU child {pid} opened multiple root overlays").into());
+            // QEMU's file-posix block driver may retain multiple descriptors
+            // (data and lock fds) to the same writable root overlay inode.
+            if let Some(existing) = root_overlay {
+                if existing != identity {
+                    return Err(format!(
+                        "QEMU child {pid} opened multiple distinct root overlays: {existing:?} vs {identity:?} ({})",
+                        target.display(),
+                    )
+                    .into());
+                }
+            } else {
+                root_overlay = Some(identity);
             }
         }
     }
@@ -210,21 +290,28 @@ fn inspect_child(
     })
 }
 
+fn child_has_private_ninep_device(child: &ChildResources) -> bool {
+    child.command.iter().any(|argument| {
+        argument.contains("virtio-9p-pci") && argument.contains("crucible-9p-device0")
+    })
+}
+
 fn assert_private_device_arguments(
     child: &ChildResources,
+    require_network: bool,
+    require_ninep: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let has_network = child.command.iter().any(|argument| {
-        argument.contains("virtio-net-pci") && argument.contains("crucible-net-device0")
-    });
-    let has_ninep = child.command.iter().any(|argument| {
-        argument.contains("virtio-9p-pci") && argument.contains("crucible-9p-device0")
-    });
+    let has_network = !require_network
+        || child.command.iter().any(|argument| {
+            argument.contains("virtio-net-pci") && argument.contains("crucible-net-device0")
+        });
+    let has_ninep = !require_ninep || child_has_private_ninep_device(child);
     let has_private_serial = child.command.iter().any(|argument| {
         argument.contains("socket,id=crucible-console") && argument.contains("server=on")
     });
     if !has_network || !has_ninep || !has_private_serial {
         return Err(format!(
-            "live child {} omitted the network, 9p, or private serial device",
+            "live child {} omitted a required private device (network={has_network}, ninep={has_ninep}, serial={has_private_serial})",
             child.pid
         )
         .into());
@@ -274,4 +361,21 @@ fn eventfd_id(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
         .find_map(|line| line.strip_prefix("eventfd-id:"))
         .ok_or_else(|| format!("{} omitted eventfd-id", path.display()).into())
         .and_then(|value| value.trim().parse::<u64>().map_err(Into::into))
+}
+
+fn descriptor_is_writable(path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let flags = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let raw_flags = flags
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .ok_or_else(|| format!("{} omitted flags", path.display()))?
+        .trim();
+    let parsed = u64::from_str_radix(raw_flags, 8)?;
+    // Linux O_ACCMODE (0o3): 0 is O_RDONLY (shared CoW backing files are read-only),
+    // while 1 (O_WRONLY) and 2 (O_RDWR) are writable descriptors.
+    Ok((parsed & 0o3) != 0)
 }

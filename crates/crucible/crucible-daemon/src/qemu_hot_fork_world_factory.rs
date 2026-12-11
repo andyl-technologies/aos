@@ -63,7 +63,7 @@ pub(crate) struct QemuHotForkSourceWorldKey {
 
 /// Authenticated semantic boundary represented by one retained source world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QemuHotForkSourceWorldBoundary {
+pub enum QemuHotForkSourceWorldBoundary {
     /// The source is at the lineage's canonical scenario-genesis boundary.
     CanonicalGenesis,
     /// The source is at one completely authenticated exact-checkpoint boundary.
@@ -322,7 +322,8 @@ impl QemuHotForkSourceWorldProvider for QemuSingleHotForkSourceWorldProvider {
         let source = match source.into_exclusive_source() {
             Ok(source) => source,
             Err(source) => {
-                let _retained_for_process_lifetime = Box::leak(source);
+                poison_source_world_owner(&source.source_owner());
+                drop(source);
                 return;
             }
         };
@@ -341,8 +342,9 @@ impl QemuHotForkSourceWorldProvider for QemuSingleHotForkSourceWorldProvider {
         }
         match source.into_reusable() {
             Ok(source) => self.source = Some(source),
-            Err(failure) => {
-                let _retained_for_process_lifetime = Box::leak(Box::new(failure));
+            Err(mut failure) => {
+                failure.poison();
+                drop(failure);
             }
         }
     }
@@ -781,7 +783,7 @@ where
             Ok(source) => source,
             Err(_error) => {
                 self.sources.abandon();
-                let _retained_source_lease = Box::leak(Box::new(source_lease));
+                drop(source_lease);
                 return Err(AttemptWorkerFailure::Retryable(Self::Error::Source(
                     String::from("retained source-world lock is poisoned"),
                 )));
@@ -801,7 +803,8 @@ where
             Err(error) => {
                 drop(source);
                 drop(source_world);
-                self.sources.restore(source_lease);
+                self.sources.abandon();
+                drop(source_lease);
                 return Err(AttemptWorkerFailure::Retryable(Self::Error::Source(
                     error.to_string(),
                 )));
@@ -877,7 +880,7 @@ where
     fn quarantine(&mut self, mut lifecycle: Self::Lifecycle) {
         lifecycle.quarantine();
         self.sources.abandon();
-        let _retained_for_process_lifetime = Box::leak(Box::new(lifecycle));
+        drop(lifecycle);
     }
 }
 
@@ -935,7 +938,7 @@ where
             }
             None => self.async_policy.with_unbounded_advance_completion(),
         };
-        let mut staged: Vec<ProductionStagedChild<R::Guard>> = Vec::new();
+        let mut prepared_nodes: Vec<ProductionStagedChild<R::Guard>> = Vec::new();
         for (node, (service_state, generation)) in boundaries {
             match service_state {
                 ProductionVmHotForkNodeServiceState::PermanentlyFailed => continue,
@@ -996,24 +999,13 @@ where
                         source_world,
                         resources,
                         assembly,
-                        staged,
+                        prepared_nodes,
                         None,
                         error.to_string(),
                     );
                 }
             };
-            let prepared = target
-                .prepare_generation_run_directory(launch_resources)
-                .and_then(|mut directory| {
-                    directory
-                        .provision_hot_fork_child_files(target.child_process_contract()?)
-                        .map_err(|source| QemuVmRealizationError::Executor {
-                            operation: "provision private hot-fork child files",
-                            message: source.to_string(),
-                        })?;
-                    Ok(directory)
-                });
-            let run_directory = match prepared {
+            let run_directory = match target.prepare_generation_run_directory(launch_resources) {
                 Ok(directory) => directory,
                 Err(error) => {
                     return self.recover_preflight_rejection(
@@ -1022,14 +1014,30 @@ where
                         source_world,
                         resources,
                         assembly,
-                        staged,
+                        prepared_nodes,
                         Some(target),
                         error.to_string(),
                     );
                 }
             };
-            staged.push((node, target, run_directory));
+            prepared_nodes.push((node, target, run_directory));
         }
+
+        let staged = match provision_staged_child_files(prepared_nodes) {
+            Ok(staged) => staged,
+            Err((staged, message)) => {
+                return self.recover_preflight_rejection(
+                    &checkout_identity,
+                    source_lease.take(),
+                    source_world,
+                    resources,
+                    assembly,
+                    staged,
+                    None,
+                    message,
+                );
+            }
+        };
 
         let launch_token = assembly.child_launch_token();
         let operations = staged
@@ -1059,6 +1067,42 @@ where
             Err(message) => {
                 quarantine_failed_assembly(source_world, resources, assembly, None);
                 return ProductionLifecycleStartOutcome::failed(
+                    AttemptWorkerFailure::Retryable(
+                        QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
+                    ),
+                    CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,
+                );
+            }
+        };
+
+        let mut ok_children = Vec::with_capacity(launched.len());
+        let mut launch_failures = Vec::new();
+        for (node, (child, elapsed)) in launched {
+            #[cfg(not(test))]
+            let _ = elapsed;
+            #[cfg(test)]
+            self.node_launch_nanoseconds
+                .push((node.name.clone(), elapsed));
+            match child {
+                Ok(child) => ok_children.push((node, child)),
+                Err(error) => launch_failures.push(error),
+            }
+        }
+
+        let admitted_children = match admit_and_install_launched_children(
+            ok_children,
+            self.shutdown_policy,
+            async_policy,
+        ) {
+            Ok(children) => children,
+            Err((children, message)) => {
+                quarantine_failed_assembly_with_children(
+                    source_world,
+                    resources,
+                    assembly,
+                    children,
+                );
+                return ProductionLifecycleStartOutcome::failed(
                     AttemptWorkerFailure::Terminal(
                         QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
                     ),
@@ -1067,49 +1111,20 @@ where
             }
         };
 
-        let mut launch_failures = Vec::new();
-        for (node, (child, elapsed)) in launched {
-            #[cfg(not(test))]
-            let _ = elapsed;
-            #[cfg(test)]
-            self.node_launch_nanoseconds
-                .push((node.name.clone(), elapsed));
-            let mut child = match child {
-                Ok(child) => child,
-                Err(error) => {
-                    launch_failures.push(error);
-                    continue;
-                }
-            };
-            if let Err(error) = child.admit_child() {
-                let message = error.to_string();
-                quarantine_failed_assembly(source_world, resources, assembly, Some(child));
-                return ProductionLifecycleStartOutcome::failed(
-                    AttemptWorkerFailure::Terminal(
-                        QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
-                    ),
-                    CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,
-                );
-            }
-            if let Err(error) = child.install_scheduler_node(
-                node.clone(),
-                self.shutdown_policy,
-                async_policy,
-                QemuCrashDetector::new(node.name.clone()),
-            ) {
-                let message = error.to_string();
-                quarantine_failed_assembly(source_world, resources, assembly, Some(child));
-                return ProductionLifecycleStartOutcome::failed(
-                    AttemptWorkerFailure::Terminal(
-                        QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
-                    ),
-                    CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,
-                );
-            }
+        let mut admitted_iter = admitted_children.into_iter();
+        while let Some((node, child)) = admitted_iter.next() {
             if let Err(error) = assembly.admit_child(node, child) {
                 let message = error.to_string();
                 let (_node, child, _failure) = error.into_parts();
-                quarantine_failed_assembly(source_world, resources, assembly, Some(child));
+                let mut unowned = Vec::with_capacity(1 + admitted_iter.len());
+                unowned.push(child);
+                unowned.extend(admitted_iter.map(|(_node, remaining)| remaining));
+                quarantine_failed_assembly_with_children(
+                    source_world,
+                    resources,
+                    assembly,
+                    unowned,
+                );
                 return ProductionLifecycleStartOutcome::failed(
                     AttemptWorkerFailure::Terminal(
                         QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1169,7 +1184,8 @@ where
         let Some(source_lease) = source_lease.take() else {
             complete.quarantine();
             resources.quarantine();
-            let _retained_source_owner = Box::leak(Box::new(source_world));
+            poison_source_world_owner(&source_world);
+            drop((source_world, resources));
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Terminal(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(String::from(
@@ -1256,9 +1272,9 @@ where
                     CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,
                 );
             };
-            let retained = (source_lease, source_world, resources);
-            let _retained_for_process_lifetime = Box::leak(Box::new(retained));
-            drop(assembly);
+            resources.quarantine();
+            poison_source_world_owner(&source_world);
+            drop((source_lease, source_world, resources, assembly));
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Retryable(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1281,7 +1297,8 @@ where
             message.push_str(
                 "; exact source-world checkout identity changed during preflight rollback",
             );
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Retryable(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1292,7 +1309,8 @@ where
         if !source_lease.reauthenticates_source() {
             message
                 .push_str("; exact source-world reauthentication failed after preflight rollback");
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Retryable(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1388,12 +1406,14 @@ where
             failure_message.push_str(
                 "; exact source-world checkout identity changed before rollback recovery",
             );
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine;
         }
         if !source_lease.reauthenticates_source() {
             failure_message.push_str("; exact source-world reauthentication failed after rollback");
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine;
         }
         self.sources.restore(source_lease);
@@ -1532,23 +1552,10 @@ where
     Ok(())
 }
 
-struct QuarantinedHotForkWorld<G>
-where
-    G: QemuAttemptProcessResourceGuard,
-{
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _resources: QemuHotForkWorldResourceOwner<G>,
-    _assembly: ProductionAssembly<G>,
-}
-
-struct QuarantinedHotForkRollbackWorld<G>
-where
-    G: QemuAttemptProcessResourceGuard,
-{
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _recovered_source: Option<Arc<Mutex<ProductionVmHotForkSourceWorld>>>,
-    _resources: QemuHotForkWorldResourceOwner<G>,
-    _children: BTreeMap<crucible_engine::NodeId, ProductionChild<G>>,
+fn poison_source_world_owner(source_world: &Arc<Mutex<ProductionVmHotForkSourceWorld>>) {
+    if let Ok(mut guard) = source_world.try_lock() {
+        guard.poison();
+    }
 }
 
 fn quarantine_failed_rollback<G>(
@@ -1563,13 +1570,213 @@ fn quarantine_failed_rollback<G>(
         child.quarantine_rollback();
     }
     resources.quarantine();
-    let quarantine = QuarantinedHotForkRollbackWorld {
-        _source_world: source_world,
-        _recovered_source: recovered_source,
-        _resources: resources,
-        _children: children,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world_owner(&source_world);
+    if let Some(recovered) = recovered_source.as_ref() {
+        poison_source_world_owner(recovered);
+    }
+    drop((source_world, recovered_source, resources, children));
+}
+
+fn provision_one_child_files<G>(
+    (node, target, mut directory): ProductionStagedChild<G>,
+) -> (ProductionStagedChild<G>, Result<(), String>)
+where
+    G: QemuAttemptProcessResourceGuard,
+{
+    let result = target
+        .child_process_contract()
+        .and_then(|contract| {
+            directory
+                .provision_hot_fork_child_files(contract)
+                .map_err(|source| QemuVmRealizationError::Executor {
+                    operation: "provision private hot-fork child files",
+                    message: source.to_string(),
+                })
+        })
+        .map_err(|error| error.to_string());
+    ((node, target, directory), result)
+}
+
+fn provision_staged_child_files<G>(
+    mut prepared_nodes: Vec<ProductionStagedChild<G>>,
+) -> Result<Vec<ProductionStagedChild<G>>, (Vec<ProductionStagedChild<G>>, String)>
+where
+    G: QemuAttemptProcessResourceGuard + Send + 'static,
+{
+    if prepared_nodes.len() <= 1 {
+        let mut staged = Vec::with_capacity(prepared_nodes.len());
+        let mut first_error = None;
+        for item in prepared_nodes {
+            let (entry, result) = provision_one_child_files(item);
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+            staged.push(entry);
+        }
+        return match first_error {
+            Some(error) => Err((staged, error)),
+            None => Ok(staged),
+        };
+    }
+
+    let first = prepared_nodes.remove(0);
+    let mut staged = Vec::with_capacity(1 + prepared_nodes.len());
+    let mut first_error = None;
+
+    std::thread::scope(|scope| {
+        let handles = prepared_nodes
+            .into_iter()
+            .map(|item| scope.spawn(move || provision_one_child_files(item)))
+            .collect::<Vec<_>>();
+
+        let (first_entry, first_result) = provision_one_child_files(first);
+        if let Err(error) = first_result {
+            first_error = Some(error);
+        }
+        staged.push(first_entry);
+
+        for handle in handles {
+            match handle.join() {
+                Ok((entry, result)) => {
+                    if let Err(error) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                    staged.push(entry);
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(String::from(
+                            "hot-fork child file provisioning worker panicked",
+                        ));
+                    }
+                }
+            }
+        }
+    });
+
+    match first_error {
+        Some(error) => Err((staged, error)),
+        None => Ok(staged),
+    }
+}
+
+fn admit_and_install_one_child<G>(
+    node: crucible_engine::NodeId,
+    mut child: ProductionChild<G>,
+    shutdown_policy: QemuShutdownPolicy,
+    async_policy: QemuAsyncDriverPolicy,
+) -> (
+    crucible_engine::NodeId,
+    ProductionChild<G>,
+    Result<(), String>,
+)
+where
+    G: QemuAttemptProcessResourceGuard
+        + QemuHotForkChildProcessOwner<Authority = LinuxQemuHotForkChildProcessAuthority>
+        + Send
+        + 'static,
+{
+    let result = child
+        .admit_child()
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            child
+                .install_scheduler_node(
+                    node.clone(),
+                    shutdown_policy,
+                    async_policy,
+                    QemuCrashDetector::new(node.name.clone()),
+                )
+                .map_err(|error| error.to_string())
+        });
+    (node, child, result)
+}
+
+fn admit_and_install_launched_children<G>(
+    mut ok_children: Vec<(crucible_engine::NodeId, ProductionChild<G>)>,
+    shutdown_policy: QemuShutdownPolicy,
+    async_policy: QemuAsyncDriverPolicy,
+) -> Result<Vec<(crucible_engine::NodeId, ProductionChild<G>)>, (Vec<ProductionChild<G>>, String)>
+where
+    G: QemuAttemptProcessResourceGuard
+        + QemuHotForkChildProcessOwner<Authority = LinuxQemuHotForkChildProcessAuthority>
+        + Send
+        + 'static,
+{
+    if ok_children.len() <= 1 {
+        let mut admitted = Vec::with_capacity(ok_children.len());
+        let mut first_error = None;
+        for (node, child) in ok_children {
+            let (node, child, result) =
+                admit_and_install_one_child(node, child, shutdown_policy, async_policy);
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+            admitted.push((node, child));
+        }
+        return match first_error {
+            Some(error) => Err((
+                admitted.into_iter().map(|(_node, child)| child).collect(),
+                error,
+            )),
+            None => Ok(admitted),
+        };
+    }
+
+    let (first_node, first_child) = ok_children.remove(0);
+    let mut admitted = Vec::with_capacity(1 + ok_children.len());
+    let mut first_error = None;
+
+    std::thread::scope(|scope| {
+        let handles = ok_children
+            .into_iter()
+            .map(|(node, child)| {
+                scope.spawn(move || {
+                    admit_and_install_one_child(node, child, shutdown_policy, async_policy)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let (node, child, result) =
+            admit_and_install_one_child(first_node, first_child, shutdown_policy, async_policy);
+        if let Err(error) = result {
+            first_error = Some(error);
+        }
+        admitted.push((node, child));
+
+        for handle in handles {
+            match handle.join() {
+                Ok((node, child, result)) => {
+                    if let Err(error) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                    admitted.push((node, child));
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error =
+                            Some(String::from("hot-fork child admission worker panicked"));
+                    }
+                }
+            }
+        }
+    });
+
+    match first_error {
+        Some(error) => Err((
+            admitted.into_iter().map(|(_node, child)| child).collect(),
+            error,
+        )),
+        None => Ok(admitted),
+    }
 }
 
 fn quarantine_failed_assembly<G>(
@@ -1586,16 +1793,27 @@ fn quarantine_failed_assembly<G>(
 {
     if let Some(mut child) = child {
         child.quarantine();
-        let _retained_child = Box::leak(Box::new(child));
+        drop(child);
     }
     assembly.quarantine();
     resources.quarantine();
-    let quarantine = QuarantinedHotForkWorld {
-        _source_world: source_world,
-        _resources: resources,
-        _assembly: assembly,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world_owner(&source_world);
+    drop((source_world, resources, assembly));
+}
+
+fn quarantine_failed_assembly_with_children<G>(
+    source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
+    resources: QemuHotForkWorldResourceOwner<G>,
+    assembly: ProductionAssembly<G>,
+    children: Vec<ProductionChild<G>>,
+) where
+    G: QemuAttemptProcessResourceGuard + Send + 'static,
+{
+    for mut child in children {
+        child.quarantine();
+        drop(child);
+    }
+    quarantine_failed_assembly(source_world, resources, assembly, None);
 }
 
 mod runner;

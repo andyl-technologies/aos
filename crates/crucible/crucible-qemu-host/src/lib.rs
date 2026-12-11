@@ -35,8 +35,9 @@
 
 mod artifact_identity;
 mod async_driver;
+// Per-node cancellation eventfds shared by the cgroup authority and contracts.
 #[cfg(target_os = "linux")]
-mod block_realization_gate;
+mod cancellation_fanout;
 mod checkpoint;
 mod console_observation;
 mod coverage;
@@ -72,6 +73,7 @@ mod mapped_quantum;
 mod node;
 #[cfg(target_os = "linux")]
 mod node_factory;
+pub mod node_provider;
 mod node_set;
 mod plugin_control;
 mod production_fault_runtime;
@@ -79,6 +81,9 @@ mod production_fault_sink;
 mod qmp;
 mod quantum;
 mod quantum_boundary;
+#[cfg(target_os = "linux")]
+pub mod ram_paging;
+pub mod ram_policy;
 mod realization;
 mod shutdown;
 #[cfg(target_os = "linux")]
@@ -100,11 +105,6 @@ pub use async_driver::{
     QemuAsyncQuantumCompletion, QemuAsyncWait, QemuAsyncWaitOutcome, QemuHostIoRuntime,
     assert_async_driver_quantum_hot_path_is_shmem_only, await_bounded_lifecycle_event,
     run_bounded_qemu_node_step,
-};
-#[cfg(target_os = "linux")]
-pub use block_realization_gate::{
-    BlockRealizationGateConfig, BlockRealizationGateError, BlockRealizationReport,
-    run_block_realization_gate,
 };
 pub use checkpoint::{
     QemuHostIoCheckpoint, QemuHostIoCheckpointCodecError, QemuLive9pIoServicerCheckpoint,
@@ -167,6 +167,8 @@ pub use linux_attempt_process::{
     LinuxQemuHotForkChildProcessAuthority, MAX_LINUX_QEMU_PROCESS_FINISH_TIMEOUT,
     MIN_LINUX_QEMU_PROCESS_FINISH_TIMEOUT,
 };
+#[cfg(target_os = "linux")]
+pub use linux_cgroup::{LinuxQemuCgroupError, LinuxQemuCgroupLimits};
 #[cfg(target_os = "linux")]
 pub use live_plugin_gate::{
     LivePluginInstallAdmission, LivePluginInstallGateConfig, LivePluginInstallGateError,
@@ -232,6 +234,7 @@ pub(crate) use node_factory::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) use node_factory::{QemuNodeFactoryRuntime, QemuQmpExactSnapshotControlChannel};
+pub use node_provider::{QemuNodeSetProvider, QemuNodeTarget, QemuSimulationNode};
 #[cfg(target_os = "linux")]
 pub use node_set::QemuNodeSetPreparedHotForkSource;
 pub use node_set::{
@@ -249,9 +252,10 @@ pub use production_fault_runtime::{
 };
 pub use production_fault_sink::ProductionFaultActionSink;
 pub use qmp::{
-    QMP_CAPABILITIES_COMMAND, QMP_CLOSEFD_COMMAND, QMP_COMMAND_TIMEOUT, QMP_CONT_COMMAND,
-    QMP_DEBUG_GUEST_ACTIVATION_TOKEN, QMP_DESCRIPTOR_NAME_MAX_BYTES, QMP_GETFD_COMMAND,
-    QMP_GREETING_TIMEOUT, QMP_HOT_FORK_ASYNC_WORKER_BARRIER_COMMAND,
+    CRUCRAM2_MAGIC, CRUCRAM2_VERSION, CrucramLayer, CrucramParseError, CrucramRecord,
+    CrucramRegion, QMP_CAPABILITIES_COMMAND, QMP_CLOSEFD_COMMAND, QMP_COMMAND_TIMEOUT,
+    QMP_CONT_COMMAND, QMP_DEBUG_GUEST_ACTIVATION_TOKEN, QMP_DESCRIPTOR_NAME_MAX_BYTES,
+    QMP_GETFD_COMMAND, QMP_GREETING_TIMEOUT, QMP_HOT_FORK_ASYNC_WORKER_BARRIER_COMMAND,
     QMP_HOT_FORK_ASYNC_WORKER_BARRIER_SCHEMA_VERSION, QMP_HOT_FORK_BLOCK_BARRIER_COMMAND,
     QMP_HOT_FORK_BLOCK_BARRIER_SCHEMA_VERSION, QMP_HOT_FORK_BLOCK_NODE_NAME_MAX_BYTES,
     QMP_HOT_FORK_BLOCK_SEAL_COMMAND, QMP_HOT_FORK_BLOCK_SEAL_SCHEMA_VERSION,
@@ -294,7 +298,8 @@ pub use qmp::{
     QmpHotForkSourceGraphMember, QmpHotForkSourceGraphReceipt, QmpHotForkState,
     QmpHotForkTemplateFailureStage, QmpHotForkTemplateOutcome,
     QmpHotForkTemplateResourceStageState, QmpHotForkTemplateState, QmpIoTimeoutPolicy,
-    QmpJobPollPolicy, QmpRunState, QmpRunStateKind, QmpTimeoutStream,
+    QmpJobPollPolicy, QmpRunState, QmpRunStateKind, QmpTimeoutStream, parse_crucram_layer,
+    read_crucram_layer_bounded,
 };
 pub(crate) use qmp::{QmpCheckpointCapture, QmpCheckpointCaptureRequest};
 pub(crate) use qmp::{QmpCheckpointRestoreLayer, QmpCheckpointRestoreRequest};
@@ -303,6 +308,16 @@ pub use quantum::{
     QemuPendingQuantum, QemuQuantumError, QemuQuantumOperation, QemuQuantumOperationPlane,
     QemuQuantumReport, QemuQuantumShmemConfig, QemuQuantumShmemHotPath, QemuQuantumShmemView,
     assert_qemu_quantum_hot_path_is_shmem_only,
+};
+#[cfg(target_os = "linux")]
+pub use ram_paging::{
+    EvictionReport, FaultServiceStats, HOST_PAGE_SIZE, PageResidencyBitset, PagedRamRegion,
+    PausedRestoreMode, RamPagingError, RestoreReport, UserfaultfdAvailability, UserfaultfdPager,
+    probe_userfaultfd, select_paused_restore_mode,
+};
+pub use ram_policy::{
+    CgroupMemoryControls, MemoryBudget, MemoryBudgetError, MemoryBudgetPermit, RamPolicy,
+    RamPolicyError, SwapMode,
 };
 pub use realization::{
     QemuBakedGenesisSnapshot, QemuReplayOracleEvidence, QemuReplayOracleMatch,

@@ -268,30 +268,25 @@ pub(super) fn render_campaign_choice_value(
     report: &CampaignChoiceValueReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("choice-value JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("choice-value JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(format!(
-            "campaign    {}\nsnapshot    {}\nopportunity {}\ndomain      {}\ngroup       {}\nvalue       {}",
-            report.campaign,
-            report.snapshot,
-            report.opportunity,
-            report.domain,
-            report.group,
-            report.value,
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| campaign | {} |\n| snapshot | {} |\n| opportunity | {} |\n| domain | {} |\n| group | {} |\n| value | {} |",
-            report.campaign,
-            report.snapshot,
-            report.opportunity,
-            report.domain,
-            report.group,
-            report.value,
-        )),
-    }
+    render_structured(
+        report,
+        format,
+        "choice-value JSON encoding failed",
+        |human| {
+            Ok(render_field_rows(
+                [
+                    ("campaign", report.campaign.as_str()),
+                    ("snapshot", report.snapshot.as_str()),
+                    ("opportunity", report.opportunity.as_str()),
+                    ("domain", report.domain.as_str()),
+                    ("group", report.group.as_str()),
+                    ("value", report.value.as_str()),
+                ],
+                human,
+                11,
+            ))
+        },
+    )
 }
 
 #[cfg(test)]

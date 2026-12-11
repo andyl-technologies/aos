@@ -1074,6 +1074,26 @@ impl QemuPreparedRunDirectory {
             })
     }
 
+    /// Duplicates the pinned run-directory descriptor for hot-fork child adoption.
+    ///
+    /// Revalidates the directory and VMState identities before duplicating the
+    /// directory handle so an adopted child can rebind its working directory
+    /// to its own prepared generation directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuSpawnError`] if the named directory or VMState inode
+    /// differs from the prepared generation or the descriptor cannot be cloned.
+    pub fn open_directory_for_hot_fork_adoption(&self) -> Result<OwnedFd, QemuSpawnError> {
+        self.revalidate_identity()?;
+        self.directory
+            .try_clone()
+            .map_err(|source| QemuSpawnError::Io {
+                operation: "duplicate pinned hot-fork adoption directory",
+                source,
+            })
+    }
+
     /// Invalidates destinations after any fork exchange without a success token.
     ///
     /// This operation can only remove launch authority. It is safe after an

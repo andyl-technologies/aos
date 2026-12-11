@@ -288,9 +288,9 @@ fn selected_link_down_is_a_typed_bounded_availability_outage() -> Result<(), Cam
     ));
     assert_eq!(
         replay.active_outages(&topology, 11_000)?,
-        vec![(frame("segment-primary")?.target().clone(), 1_010_000)]
+        vec![(frame("segment-primary")?.target().clone(), 1_000_010_000)]
     );
-    assert!(replay.active_outages(&topology, 1_010_000)?.is_empty());
+    assert!(replay.active_outages(&topology, 1_000_010_000)?.is_empty());
     Ok(())
 }
 

@@ -194,28 +194,9 @@ fn current_exploration_index_anchors_are_required_without_writes() {
 fn survivor_decision_publication_is_failure_atomic_and_replayable() {
     let (repository, lineage, base, blobs) = counted_fixture();
     let objective_name = "latency";
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base.scenario(),
-            base.campaign_seed(),
-            base.mode(),
-            base.explorer().clone(),
-        ),
-        CampaignPolicy::rules(
-            base.choice_policies().clone(),
-            BTreeMap::from([(
-                objective_name.to_owned(),
-                Objective::new(objective_name, ObjectiveGoal::Minimize, 1_000_000)
-                    .expect("objective"),
-            )]),
-            base.guidance().clone(),
-            base.stop_conditions().clone(),
-            base.fairness(),
-            base.retention(),
-            base.admits_scenario_defaults(),
-        ),
-    )
-    .expect("objective policy");
+    let policy = TestCampaignBuilder::from_policy(&base)
+        .minimize_objective(objective_name, 1_000_000)
+        .build_policy();
     repository.publish_policy(&policy).expect("publish policy");
     let campaign_observations = (0_u64..16)
         .map(|ordinal| {
@@ -302,28 +283,9 @@ fn survivor_decision_publication_is_failure_atomic_and_replayable() {
 fn objective_evaluation_publication_is_snapshot_owned_replayable_and_failure_atomic() {
     let (repository, lineage, base, blobs) = counted_fixture();
     let objective_name = "latency";
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base.scenario(),
-            base.campaign_seed(),
-            base.mode(),
-            base.explorer().clone(),
-        ),
-        CampaignPolicy::rules(
-            base.choice_policies().clone(),
-            BTreeMap::from([(
-                objective_name.to_owned(),
-                Objective::new(objective_name, ObjectiveGoal::Minimize, 1_000_000)
-                    .expect("objective"),
-            )]),
-            base.guidance().clone(),
-            base.stop_conditions().clone(),
-            base.fairness(),
-            base.retention(),
-            base.admits_scenario_defaults(),
-        ),
-    )
-    .expect("objective policy");
+    let policy = TestCampaignBuilder::from_policy(&base)
+        .minimize_objective(objective_name, 1_000_000)
+        .build_policy();
     repository.publish_policy(&policy).expect("publish policy");
     let name = "objective-evaluation-owner";
     let (_genesis, admitted, observation) =
@@ -393,18 +355,15 @@ fn objective_evaluation_publication_is_snapshot_owned_replayable_and_failure_ato
         )
         .expect("forge wrong objective index key")
         .content_id();
-    let forged_snapshot = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         observed.new_snapshot,
         published_snapshot.snapshot.lineage(),
         published_snapshot.snapshot.active_policy(),
         forged_roots,
         transition,
         published_snapshot.snapshot.budget_ledger(),
-    )
-    .expect("forged objective successor");
-    let forged_content = repository
-        .put_snapshot(&forged_snapshot)
-        .expect("put forged objective successor");
+    );
     assert!(matches!(
         repository.validate_complete_head(forged_content),
         Err(CampaignRepositoryError::Integrity {
@@ -468,28 +427,10 @@ fn objective_evaluation_publication_is_snapshot_owned_replayable_and_failure_ato
 #[test]
 fn objective_scan_cursor_tracks_a_late_lower_ordinal_observation() {
     let (repository, lineage, base_policy) = fixture();
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            CampaignMode::Streaming,
-            base_policy.explorer().clone(),
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            base_policy.objectives().clone(),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("streaming policy");
     let name = "objective-scan-late-observation";
-    let genesis = repository
-        .create_funded(name, &lineage, &policy, &BTreeMap::new())
-        .expect("create objective scan campaign");
+    let (policy, genesis) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, name)
+        .mode(CampaignMode::Streaming)
+        .create_funded();
     let request = branch_request(
         &repository,
         &lineage,
@@ -497,74 +438,43 @@ fn objective_scan_cursor_tracks_a_late_lower_ordinal_observation() {
         lineage.genesis(),
         name,
     );
-    let requested = repository
-        .submit_known_branch_request(name, genesis.snapshot_id(), &request)
-        .expect("submit objective scan request");
-
-    let first_proposal = finite_proposal(
+    let (_, first) = submit_and_admit_attempt(
+        &repository,
+        name,
+        genesis.snapshot_id(),
         &request,
         &policy,
-        &repository.head(name).expect("first proposal head"),
         ChoiceValue::Boolean(false),
         1,
     );
-    let first_issued = repository
-        .issue_proposal(name, requested.new_snapshot, &first_proposal)
-        .expect("issue first proposal");
-    let (first_selection, first_path, first_attempt) =
-        branch_attempt(&repository, &request, &first_proposal);
-    let first_admission = repository
-        .admit_proposal(
-            name,
-            first_issued.new_snapshot,
-            first_issued.proposal,
-            &first_selection,
-            &first_path,
-            &first_attempt,
-        )
-        .expect("admit first proposal");
-
-    let second_proposal = finite_proposal(
+    let second = issue_and_admit_finite_proposal(
+        &repository,
+        name,
+        first.admission.new_snapshot,
         &request,
         &policy,
-        &repository.head(name).expect("second proposal head"),
         ChoiceValue::Boolean(true),
         2,
     );
-    let second_issued = repository
-        .issue_proposal(name, first_admission.new_snapshot, &second_proposal)
-        .expect("issue second proposal");
-    let (second_selection, second_path, second_attempt) =
-        branch_attempt(&repository, &request, &second_proposal);
-    let second_admission = repository
-        .admit_proposal(
-            name,
-            second_issued.new_snapshot,
-            second_issued.proposal,
-            &second_selection,
-            &second_path,
-            &second_attempt,
-        )
-        .expect("admit second proposal");
 
     let first_observation = generated_observation(
         &repository,
         &lineage,
-        &first_admission,
-        &first_path,
+        &first.admission,
+        &first.path,
         request.opportunity(),
         "late-first",
     );
     let second_observation = generated_observation(
         &repository,
         &lineage,
-        &second_admission,
-        &second_path,
+        &second.admission,
+        &second.path,
         request.opportunity(),
         "early-second",
     );
     repository
-        .publish_observation(name, second_admission.new_snapshot, &second_observation)
+        .publish_observation(name, second.admission.new_snapshot, &second_observation)
         .expect("publish second observation first");
 
     let first_page = repository
@@ -632,31 +542,10 @@ fn objective_scan_cursor_tracks_a_late_lower_ordinal_observation() {
 #[test]
 fn objective_scan_work_is_linear_as_completed_history_grows() {
     let (repository, lineage, base_policy) = fixture();
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            base_policy.mode(),
-            ExplorerPolicy::Beam {
-                width: 1,
-                novelty_reserve: 0,
-            },
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            base_policy.objectives().clone(),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("Beam objective scan policy");
     let name = "objective-scan-linear-growth";
-    repository
-        .create_funded(name, &lineage, &policy, &BTreeMap::new())
-        .expect("create objective scan campaign");
+    let (policy, _) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, name)
+        .beam(1, 0)
+        .create_funded();
     let mut cursor = None;
     let mut visited = 0_u64;
     const ATTEMPTS: u64 = 64;
@@ -684,34 +573,16 @@ fn objective_scan_work_is_linear_as_completed_history_grows() {
             request.stop().clone(),
         )
         .expect("closed single-candidate Beam request");
-        let requested = repository
-            .submit_known_branch_request(
-                name,
-                repository.head(name).expect("request head").snapshot_id(),
-                &request,
-            )
-            .expect("submit objective scan request");
-        let proposal = finite_proposal(
+        let head = repository.head(name).expect("request head").snapshot_id();
+        let (_, admitted) = submit_and_admit_attempt(
+            &repository,
+            name,
+            head,
             &request,
             &policy,
-            &repository.head(name).expect("proposal head"),
             ChoiceValue::Boolean(false),
             1,
         );
-        let proposed = repository
-            .issue_proposal(name, requested.new_snapshot, &proposal)
-            .expect("issue objective scan proposal");
-        let (selection, path, attempt) = branch_attempt(&repository, &request, &proposal);
-        let admitted = repository
-            .admit_proposal(
-                name,
-                proposed.new_snapshot,
-                proposed.proposal,
-                &selection,
-                &path,
-                &attempt,
-            )
-            .expect("admit objective scan attempt");
 
         let pending_page = repository
             .scan_objective_evaluation_inputs(name, cursor, 8)
@@ -723,8 +594,8 @@ fn objective_scan_work_is_linear_as_completed_history_grows() {
         let observation = generated_observation(
             &repository,
             &lineage,
-            &admitted,
-            &path,
+            &admitted.admission,
+            &admitted.path,
             request.opportunity(),
             &label,
         );
@@ -1079,56 +950,20 @@ fn generated_integer_request(
     label: &str,
     budget: u64,
 ) -> (ChoiceDomain, BranchRequest) {
-    let declaration = SelectableDeclaration::new(
-        format!("generated.integer.{label}"),
-        ChoiceSource::Workload {
-            producer: "generated-integer".to_owned(),
-        },
-        domain.clone(),
-        ChoiceValue::Integer(default),
-        ChoiceClassContext::new(BTreeSet::new()).expect("choice class"),
-        BTreeSet::new(),
-        true,
-    )
-    .expect("declaration");
-    repository
-        .publish_choice_domain(&domain)
-        .expect("publish domain");
-    repository
-        .publish_selectable(&declaration)
-        .expect("publish declaration");
-    let opportunity = ChoiceOpportunity::new(
-        lineage.scenario(),
-        &declaration,
-        &domain,
-        ChoiceCoordinate {
-            scheduler: CampaignHash::derive("test", label.as_bytes()),
-            producer: CampaignHash::derive("test", b"generated-integer-producer"),
-        },
-        label,
-        None,
-    )
-    .expect("opportunity");
-    repository
-        .publish_choice_opportunity(&opportunity)
-        .expect("publish opportunity");
-    let request = BranchRequest::new(
-        BranchRequest::identity(
-            opportunity.branch_point_id(lineage.genesis()),
-            lineage.genesis_content(),
-            opportunity.id().expect("opportunity id"),
-            domain.id().expect("domain id"),
+    generated_branch_request(
+        repository,
+        lineage,
+        (
+            "generated.integer",
+            "generated-integer",
+            b"generated-integer-producer",
         ),
-        CandidateSource::generated(generator),
-        BranchRequestCause::Operator(crate::CampaignCommandId::from_hash(CampaignHash::derive(
-            "test",
-            format!("{label}-request").as_bytes(),
-        ))),
-        BranchBudget::new(budget, budget).expect("budget"),
-        StopCondition::NextChoice,
+        domain,
+        ChoiceValue::Integer(default),
+        generator,
+        label,
+        budget,
     )
-    .expect("request");
-    (domain, request)
 }
 
 fn generated_discrete_request(
@@ -1140,56 +975,20 @@ fn generated_discrete_request(
     label: &str,
     budget: u64,
 ) -> (ChoiceDomain, BranchRequest) {
-    let declaration = SelectableDeclaration::new(
-        format!("generated.discrete.{label}"),
-        ChoiceSource::Workload {
-            producer: "generated-discrete".to_owned(),
-        },
-        domain.clone(),
-        ChoiceValue::Discrete(default),
-        ChoiceClassContext::new(BTreeSet::new()).expect("choice class"),
-        BTreeSet::new(),
-        true,
-    )
-    .expect("declaration");
-    repository
-        .publish_choice_domain(&domain)
-        .expect("publish domain");
-    repository
-        .publish_selectable(&declaration)
-        .expect("publish declaration");
-    let opportunity = ChoiceOpportunity::new(
-        lineage.scenario(),
-        &declaration,
-        &domain,
-        ChoiceCoordinate {
-            scheduler: CampaignHash::derive("test", label.as_bytes()),
-            producer: CampaignHash::derive("test", b"generated-discrete-producer"),
-        },
-        label,
-        None,
-    )
-    .expect("opportunity");
-    repository
-        .publish_choice_opportunity(&opportunity)
-        .expect("publish opportunity");
-    let request = BranchRequest::new(
-        BranchRequest::identity(
-            opportunity.branch_point_id(lineage.genesis()),
-            lineage.genesis_content(),
-            opportunity.id().expect("opportunity id"),
-            domain.id().expect("domain id"),
+    generated_branch_request(
+        repository,
+        lineage,
+        (
+            "generated.discrete",
+            "generated-discrete",
+            b"generated-discrete-producer",
         ),
-        CandidateSource::generated(generator),
-        BranchRequestCause::Operator(crate::CampaignCommandId::from_hash(CampaignHash::derive(
-            "test",
-            format!("{label}-request").as_bytes(),
-        ))),
-        BranchBudget::new(budget, budget).expect("budget"),
-        StopCondition::NextChoice,
+        domain,
+        ChoiceValue::Discrete(default),
+        generator,
+        label,
+        budget,
     )
-    .expect("request");
-    (domain, request)
 }
 
 fn generated_observation(
@@ -1220,34 +1019,23 @@ fn generated_observation_with_coverage(
     label: &str,
     coverage_identities: BTreeSet<CampaignHash>,
 ) -> Observation {
-    let child = ConfigurationId::from_hash(CampaignHash::derive(
+    let (child, child_content) = publish_child_configuration(
+        repository,
+        lineage,
         "test-progressive-child",
         label.as_bytes(),
-    ));
-    let child_content = repository
-        .publish_configuration_artifact(
-            lineage.scenario(),
-            lineage.scenario_content(),
-            child,
-            1,
-            format!("progressive child:{label}").into_bytes(),
-        )
-        .expect("publish progressive child");
-    let measurements = repository
-        .publish_measurement_set(
-            &MeasurementSet::test_evaluation(b"empty", BTreeSet::new()).expect("measurements"),
-        )
-        .expect("publish measurements");
-    let properties = repository
-        .publish_property_verdict_set(
-            &PropertyVerdictSet::new(BTreeMap::new()).expect("properties"),
-        )
-        .expect("publish properties");
-    let coverage = repository
-        .publish_coverage_projection(
-            &CoverageProjection::new(coverage_identities, BTreeSet::new()).expect("coverage"),
-        )
-        .expect("publish coverage");
+        format!("progressive child:{label}").into_bytes(),
+    );
+    let artifacts = publish_empty_observation_artifacts(repository);
+    let coverage = if coverage_identities.is_empty() {
+        artifacts.coverage
+    } else {
+        repository
+            .publish_coverage_projection(
+                &CoverageProjection::new(coverage_identities, BTreeSet::new()).expect("coverage"),
+            )
+            .expect("publish coverage")
+    };
     Observation::new(
         admission.attempt,
         Observation::outcome(
@@ -1255,8 +1043,8 @@ fn generated_observation_with_coverage(
             child_content,
             path.id().expect("path id"),
             StopOutcome::Reached(StopCondition::NextChoice),
-            measurements,
-            properties,
+            artifacts.measurements,
+            artifacts.properties_id,
             coverage,
         ),
         BTreeSet::from([opportunity]),
@@ -1319,18 +1107,15 @@ fn cold_ancestry_rejects_a_forged_branch_acceptance_summary() {
             summary: forged_summary,
         })
         .expect("put forged acceptance fact");
-    let forged_snapshot = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         discovered.new_snapshot,
         accepted_snapshot.snapshot.lineage(),
         accepted_snapshot.snapshot.active_policy(),
         accepted_snapshot.snapshot.roots(),
         CampaignFactId::from_content_id(forged_fact).expect("forged fact ID"),
         accepted_snapshot.snapshot.budget_ledger(),
-    )
-    .expect("forge acceptance successor");
-    let forged_content = repository
-        .put_snapshot(&forged_snapshot)
-        .expect("put forged acceptance snapshot");
+    );
 
     repository
         .validated_heads
@@ -1444,18 +1229,15 @@ fn ancestry_rejects_branch_request_with_an_unrelated_root_change() {
         )
         .expect("forged accounting root")
         .content_id();
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         discovered.new_snapshot,
         parent.snapshot.lineage(),
         parent.snapshot.active_policy(),
         roots,
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
+    );
 
     let result = repository.validate_complete_head(forged_content);
     assert!(
@@ -1552,18 +1334,15 @@ fn ancestry_rejects_a_forged_initial_frontier_projection() {
     roots.coordination = repository
         .coordination_with_parent_result(discovered.new_snapshot.content_id(), &parent)
         .expect("coordination root");
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         discovered.new_snapshot,
         parent.snapshot.lineage(),
         parent.snapshot.active_policy(),
         roots,
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
+    );
 
     let validation = repository.validate_complete_head(forged_content);
     assert!(
@@ -1615,23 +1394,21 @@ fn imported_ancestry_rejects_cross_type_mutation_command_reuse() {
         )
         .expect("accounting root")
         .content_id();
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         accepted.new_snapshot,
         head.snapshot().lineage(),
         head.snapshot().active_policy(),
         roots,
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
-    let campaign_ref = campaign_ref("duplicate-command").expect("campaign ref");
-    repository
-        .refs
-        .compare_exchange(&campaign_ref, Some(head.content_id()), forged_content)
-        .expect("forge ref");
+    );
+    install_forged_ref(
+        &repository,
+        "duplicate-command",
+        Some(head.content_id()),
+        forged_content,
+    );
 
     assert!(matches!(
         repository.head("duplicate-command"),
@@ -1682,12 +1459,13 @@ fn pin_command_projects_retention_and_replays_exactly_after_later_mutation() {
     let genesis = repository
         .create("pin-replay", &lineage, &policy, &BTreeMap::new())
         .expect("create");
-    let request = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"pin-command")),
-        expected_snapshot: genesis.snapshot_id(),
-        change: PinChange::new(lineage.genesis(), Some(PinRetention::Thin), "triage")
-            .expect("pin change"),
-    };
+    let request = test_pin_request(
+        b"pin-command",
+        genesis.snapshot_id(),
+        lineage.genesis(),
+        Some(PinRetention::Thin),
+        "triage",
+    );
 
     let accepted = repository
         .apply_pin("pin-replay", &request)
@@ -1707,14 +1485,12 @@ fn pin_command_projects_retention_and_replays_exactly_after_later_mutation() {
         CampaignFact::PinCommandAccepted(request.clone())
     );
 
-    let resume = command(
-        "pin-replay-resume",
+    resume_campaign(
+        &repository,
+        "pin-replay",
         accepted.new_snapshot,
-        CampaignControlAction::Resume,
+        "pin-replay-resume",
     );
-    repository
-        .apply_control("pin-replay", &resume)
-        .expect("later mutation");
 
     let replay = repository
         .apply_pin("pin-replay", &request)
@@ -1748,11 +1524,13 @@ fn pin_command_projects_retention_and_replays_exactly_after_later_mutation() {
     ));
 
     let current = repository.head("pin-replay").expect("head before unpin");
-    let unpin = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"unpin-command")),
-        expected_snapshot: current.snapshot_id(),
-        change: PinChange::new(lineage.genesis(), None, "resolved").expect("unpin change"),
-    };
+    let unpin = test_pin_request(
+        b"unpin-command",
+        current.snapshot_id(),
+        lineage.genesis(),
+        None,
+        "resolved",
+    );
     repository
         .apply_pin("pin-replay", &unpin)
         .expect("accept unpin");
@@ -1777,16 +1555,13 @@ fn pin_retention_inventory_is_snapshot_bound_and_reconstructs_after_cache_evicti
     let genesis = repository
         .create("pin-retention", &lineage, &policy, &BTreeMap::new())
         .expect("create");
-    let thin = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"pin-retention-thin")),
-        expected_snapshot: genesis.snapshot_id(),
-        change: PinChange::new(
-            lineage.genesis(),
-            Some(PinRetention::Thin),
-            "retain semantic replay inputs",
-        )
-        .expect("thin pin"),
-    };
+    let thin = test_pin_request(
+        b"pin-retention-thin",
+        genesis.snapshot_id(),
+        lineage.genesis(),
+        Some(PinRetention::Thin),
+        "retain semantic replay inputs",
+    );
     let accepted = repository
         .apply_pin("pin-retention", &thin)
         .expect("accept thin pin");
@@ -1807,16 +1582,13 @@ fn pin_retention_inventory_is_snapshot_bound_and_reconstructs_after_cache_evicti
     assert_eq!(roots[0].configuration_artifact(), lineage.genesis_content());
     assert_eq!(roots[0].scenario_artifact(), lineage.scenario_content());
 
-    let exact = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"pin-retention-exact")),
-        expected_snapshot: accepted.new_snapshot,
-        change: PinChange::new(
-            lineage.genesis(),
-            Some(PinRetention::Exact),
-            "retain a portable exact closure",
-        )
-        .expect("exact pin"),
-    };
+    let exact = test_pin_request(
+        b"pin-retention-exact",
+        accepted.new_snapshot,
+        lineage.genesis(),
+        Some(PinRetention::Exact),
+        "retain a portable exact closure",
+    );
     let exact_accepted = repository
         .apply_pin("pin-retention", &exact)
         .expect("upgrade pin to exact");
@@ -1833,12 +1605,13 @@ fn pin_retention_inventory_is_snapshot_bound_and_reconstructs_after_cache_evicti
     assert_eq!(roots[0].request(), &exact);
     assert_eq!(roots[0].retention(), PinRetention::Exact);
 
-    let unpin = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"pin-retention-unpin")),
-        expected_snapshot: exact_accepted.new_snapshot,
-        change: PinChange::new(lineage.genesis(), None, "retention no longer required")
-            .expect("unpin"),
-    };
+    let unpin = test_pin_request(
+        b"pin-retention-unpin",
+        exact_accepted.new_snapshot,
+        lineage.genesis(),
+        None,
+        "retention no longer required",
+    );
     let unpinned = repository
         .apply_pin("pin-retention", &unpin)
         .expect("accept unpin");
@@ -1861,11 +1634,13 @@ fn pin_rejects_stale_or_nonauthoritative_configuration_before_writes() {
         .create("pin-invalid", &lineage, &policy, &BTreeMap::new())
         .expect("create");
     let missing = ConfigurationId::from_hash(CampaignHash::derive("test", b"missing-config"));
-    let request = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"missing-pin")),
-        expected_snapshot: genesis.snapshot_id(),
-        change: PinChange::new(missing, Some(PinRetention::Thin), "missing").expect("pin change"),
-    };
+    let request = test_pin_request(
+        b"missing-pin",
+        genesis.snapshot_id(),
+        missing,
+        Some(PinRetention::Thin),
+        "missing",
+    );
     let before = blobs.object_count().expect("objects before rejection");
 
     assert!(matches!(
@@ -1883,16 +1658,18 @@ fn pin_rejects_stale_or_nonauthoritative_configuration_before_writes() {
         genesis.snapshot_id()
     );
 
-    let stale = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"stale-pin")),
-        expected_snapshot: CampaignSnapshotId::from_content_id(ContentId::for_bytes(
+    let stale = test_pin_request(
+        b"stale-pin",
+        CampaignSnapshotId::from_content_id(ContentId::for_bytes(
             ObjectKind::CampaignSnapshot,
             3,
             b"stale-pin-snapshot",
         ))
         .expect("stale snapshot id"),
-        change: PinChange::new(lineage.genesis(), None, "stale").expect("unpin change"),
-    };
+        lineage.genesis(),
+        None,
+        "stale",
+    );
     assert!(matches!(
         repository.apply_pin("pin-invalid", &stale),
         Err(CampaignRepositoryError::Stale { .. })
@@ -1912,12 +1689,13 @@ fn imported_pin_transition_requires_the_exact_pin_projection() {
     repository
         .create("pin-forged", &lineage, &policy, &BTreeMap::new())
         .expect("create target");
-    let request = PinRequest {
-        command: CampaignCommandId::from_hash(CampaignHash::derive("test", b"imported-pin")),
-        expected_snapshot: source.snapshot_id(),
-        change: PinChange::new(lineage.genesis(), Some(PinRetention::Exact), "reproduce")
-            .expect("pin change"),
-    };
+    let request = test_pin_request(
+        b"imported-pin",
+        source.snapshot_id(),
+        lineage.genesis(),
+        Some(PinRetention::Exact),
+        "reproduce",
+    );
     let accepted = repository
         .apply_pin("pin-source", &request)
         .expect("accept source pin");
@@ -1928,23 +1706,21 @@ fn imported_pin_transition_requires_the_exact_pin_projection() {
         .expect("pin transition");
     let mut roots = accepted_head.snapshot().roots();
     roots.pins = source.snapshot().roots().pins;
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         source.snapshot_id(),
         source.snapshot().lineage(),
         source.snapshot().active_policy(),
         roots,
         transition,
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
-    let target_ref = campaign_ref("pin-forged").expect("target ref");
-    repository
-        .refs
-        .compare_exchange(&target_ref, Some(source.content_id()), forged_content)
-        .expect("advance forged ref");
+    );
+    install_forged_ref(
+        &repository,
+        "pin-forged",
+        Some(source.content_id()),
+        forged_content,
+    );
     repository.evict_local_checkpoint(forged_content);
 
     assert!(matches!(
@@ -2231,23 +2007,21 @@ fn head_rejects_forged_control_successors_and_noncontrol_transitions() {
     let mut changed_roots = created.snapshot().roots();
     changed_roots.accounting = accounting.content_id();
     changed_roots.coverage = changed_roots.graph;
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         created.snapshot_id(),
         created.snapshot().lineage(),
         created.snapshot().active_policy(),
         changed_roots,
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
-    let forged_ref = campaign_ref("forged").expect("campaign ref");
-    repository
-        .refs
-        .compare_exchange(&forged_ref, Some(created.content_id()), forged_content)
-        .expect("advance ref");
+    );
+    install_forged_ref(
+        &repository,
+        "forged",
+        Some(created.content_id()),
+        forged_content,
+    );
     assert!(matches!(
         repository.head("forged"),
         Err(CampaignRepositoryError::Integrity {
@@ -2261,23 +2035,21 @@ fn head_rejects_forged_control_successors_and_noncontrol_transitions() {
         .expect("create");
     let noncontrol = CampaignFact::BudgetGranted(BudgetGrant::new(1, 0).expect("grant"));
     let transition_content = repository.put_fact(&noncontrol).expect("put fact");
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         created.snapshot_id(),
         created.snapshot().lineage(),
         created.snapshot().active_policy(),
         created.snapshot().roots(),
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
-    let noncontrol_ref = campaign_ref("noncontrol").expect("campaign ref");
-    repository
-        .refs
-        .compare_exchange(&noncontrol_ref, Some(created.content_id()), forged_content)
-        .expect("advance ref");
+    );
+    install_forged_ref(
+        &repository,
+        "noncontrol",
+        Some(created.content_id()),
+        forged_content,
+    );
     assert!(matches!(
         repository.head("noncontrol"),
         Err(CampaignRepositoryError::Integrity {
@@ -2306,26 +2078,16 @@ fn imported_derivation_rejects_changed_semantic_roots() {
         .coordination_with_parent_result(source.content_id(), &loaded_source)
         .expect("coordination root");
     roots.coverage = roots.graph;
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         source.snapshot_id(),
         source.snapshot().lineage(),
         source.snapshot().active_policy(),
         roots,
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged derivation");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged derivation");
-    repository
-        .refs
-        .compare_exchange(
-            &campaign_ref("forged-derive-target").expect("target ref"),
-            None,
-            forged_content,
-        )
-        .expect("install forged target");
+    );
+    install_forged_ref(&repository, "forged-derive-target", None, forged_content);
 
     let restarted = CampaignRepository::new(repository.blobs.clone(), repository.refs.clone());
     assert!(matches!(
@@ -2390,26 +2152,16 @@ fn imported_derivation_enforces_the_bounded_generator_closure() {
     roots.coordination = repository
         .coordination_with_parent_result(source.content_id(), &loaded_source)
         .expect("coordination root");
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         source.snapshot_id(),
         source.snapshot().lineage(),
         oversized_policy_id,
         roots,
         CampaignFactId::from_content_id(transition_content).expect("transition id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged derivation");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged derivation");
-    repository
-        .refs
-        .compare_exchange(
-            &campaign_ref("bounded-derive-target").expect("target ref"),
-            None,
-            forged_content,
-        )
-        .expect("install forged target");
+    );
+    install_forged_ref(&repository, "bounded-derive-target", None, forged_content);
     let objects_before = blobs.object_count().expect("objects before validation");
 
     let restarted = CampaignRepository::new(repository.blobs.clone(), repository.refs.clone());

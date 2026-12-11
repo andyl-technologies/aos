@@ -164,6 +164,41 @@ fn ready_capture_status_remains_bound_after_a_later_selection_snapshot() {
             .result(),
         response.result()
     );
+
+    // Background replay-oracle promotion transitions a Ready capture from
+    // Paused(Raw) through CheckpointPromoting with a durable promoted root.
+    let promoting = CampaignAttemptRuntime::new(
+        CampaignAttemptPhase::CheckpointPromoting,
+        CampaignAttemptOrigin::Initial,
+        crate::ExecutionId::from_bytes([0xc3; 16]).expect("capture execution"),
+        Some(checkpoint),
+        None,
+        None,
+    )
+    .expect("promoting capture");
+    let promoting_response =
+        CampaignSavepointResponse::new(&request, status(Some(Box::new(promoting))))
+            .expect("Ready certificate remains valid during CheckpointPromoting");
+    assert_eq!(
+        CampaignSavepointResponse::from_canonical_bytes(&promoting_response.canonical_bytes())
+            .expect("strict promoting response")
+            .result(),
+        promoting_response.result()
+    );
+
+    let promoting_without_root = CampaignAttemptRuntime::new(
+        CampaignAttemptPhase::CheckpointPromoting,
+        CampaignAttemptOrigin::Initial,
+        crate::ExecutionId::from_bytes([0xc3; 16]).expect("capture execution"),
+        None,
+        None,
+        None,
+    )
+    .expect("promoting capture without checkpoint");
+    assert!(
+        CampaignSavepointResponse::new(&request, status(Some(Box::new(promoting_without_root))))
+            .is_err()
+    );
     assert!(CampaignSavepointResponse::new(&request, status(None)).is_err());
 }
 

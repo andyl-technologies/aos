@@ -51,7 +51,10 @@ fn final_preemption_clip_seals_actual_publication_and_semantic_horizon() {
     assert_eq!(run.plan.target_counter, 20);
     assert_eq!(run.admission.dispatch_horizon().icount.retired, 20);
     assert_eq!(run.admission.semantic_horizon().icount.retired, 20);
-    assert_eq!(prepared.next.ceiling_publications[0], run.plan.ceiling);
+    assert_eq!(
+        prepared.next.run_ceiling_publications()[0],
+        run.plan.ceiling
+    );
     assert_eq!(run.preemptions[0].decision, command);
     assert_eq!(run.admission.control_token().get(), 1);
 }

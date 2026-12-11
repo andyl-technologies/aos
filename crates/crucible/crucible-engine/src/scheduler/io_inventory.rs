@@ -135,7 +135,7 @@ impl SingleScheduler {
         // Validation and canonical sequence allocation are one actor transaction.
         // A refused later queue must not leave the earlier queue's event behind.
         let mut staged = self.clone();
-        let previous = staged.imported_io.remove(&inventory.node);
+        let previous = Arc::make_mut(&mut staged.imported_io).remove(&inventory.node);
         if previous
             .as_ref()
             .is_some_and(|previous| previous.world != world.id())
@@ -148,7 +148,7 @@ impl SingleScheduler {
         for queue in inventory.queues {
             staged.import_io_queue(&inventory.node, &mut queues, queue)?;
         }
-        staged.imported_io.insert(
+        Arc::make_mut(&mut staged.imported_io).insert(
             inventory.node.clone(),
             ImportedIoNode {
                 world: world.id(),
@@ -330,7 +330,10 @@ impl SingleScheduler {
         let ScheduledEventPayload::IoCompletion(completion) = &event.payload else {
             return Ok(());
         };
-        let Some(node) = self.imported_io.get_mut(&completion.target) else {
+        if !self.imported_io.contains_key(&completion.target) {
+            return Ok(());
+        }
+        let Some(node) = Arc::make_mut(&mut self.imported_io).get_mut(&completion.target) else {
             return Ok(());
         };
         let delivery = node
@@ -357,7 +360,7 @@ impl SingleScheduler {
         let layout =
             crate::WorldIoInstantiationLayout::derive(world, WorldIoLayoutPolicy::default())
                 .map_err(|error| inventory_error(&error.to_string()))?;
-        for (target, node) in &self.imported_io {
+        for (target, node) in self.imported_io.iter() {
             let index = self.vm_node_index(target)?;
             validate_native_caps(node.observed, node.native_caps)?;
             if node.world != world.id() || node.observed > self.nodes[index].counter {

@@ -10,13 +10,17 @@ pub(in crate::vm_lifecycle::quantum_loop) trait RestoredGenerationRelease {
 
 impl RestoredGenerationRelease for ProductionVmLifecycleLoop {
     fn require_runnable_publication(&mut self, node: &NodeId) -> Result<(), SchedulerError> {
-        self.inner
+        self.authority
+            .inner
             .loop_impl()
             .require_vm_node_activity(node, SchedulerNodeActivity::Runnable)
     }
 
     fn resume_restored_generation(&mut self, node: &NodeId) -> Result<(), SchedulerError> {
-        self.inner.backend_mut().resume_restored_generation(node)?;
+        self.authority
+            .inner
+            .backend_mut()
+            .resume_restored_generation(node)?;
         Ok(())
     }
 }

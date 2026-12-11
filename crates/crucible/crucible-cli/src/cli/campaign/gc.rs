@@ -481,162 +481,159 @@ fn render_store_status(
     report: &StoreStatusReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            maintenance_error(format!("store status JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            maintenance_error(format!("store status JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => {
-            let mut lines = vec![
-                format!("{:<20} {}", "configuration", report.configuration),
-                format!("{:<20} {}", "root", report.root),
-                format!(
-                    "{:<20} {}",
-                    "admitted-kinds",
-                    report.admitted_kinds.join(",")
-                ),
-            ];
-            lines.extend(report.nodes.iter().map(|node| {
-                let capabilities = node.capabilities;
-                format!(
-                    "{:<20} {} kind={} durable={} deferred-write={} range-read={} streaming-read={} conditional-create={} streaming-put={} repair-inventory={} planned-delete={}",
-                    "node",
-                    node.id,
-                    node.kind,
-                    capabilities.durable,
-                    capabilities.deferred_write,
-                    capabilities.range_read,
-                    capabilities.streaming_read,
-                    capabilities.conditional_create,
-                    capabilities.streaming_put,
-                    capabilities.repair_inventory,
-                    capabilities.planned_delete,
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-        OutputFormat::Markdown => {
-            let mut lines = vec![
-                String::from("| field | value |"),
-                String::from("|---|---|"),
-                format!("| configuration | `{}` |", report.configuration),
-                format!("| root | `{}` |", report.root),
-                format!("| admitted kinds | {} |", report.admitted_kinds.join(", ")),
-            ];
-            lines.extend(report.nodes.iter().map(|node| {
-                let capabilities = node.capabilities;
-                format!(
-                    "| node `{}` | kind={} durable={} deferred-write={} range-read={} streaming-read={} conditional-create={} streaming-put={} repair-inventory={} planned-delete={} |",
-                    node.id,
-                    node.kind,
-                    capabilities.durable,
-                    capabilities.deferred_write,
-                    capabilities.range_read,
-                    capabilities.streaming_read,
-                    capabilities.conditional_create,
-                    capabilities.streaming_put,
-                    capabilities.repair_inventory,
-                    capabilities.planned_delete,
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-    }
+    render_structured(
+        report,
+        format,
+        "store status JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => {
+                let mut lines = vec![
+                    format!("{:<20} {}", "configuration", report.configuration),
+                    format!("{:<20} {}", "root", report.root),
+                    format!(
+                        "{:<20} {}",
+                        "admitted-kinds",
+                        report.admitted_kinds.join(",")
+                    ),
+                ];
+                lines.extend(report.nodes.iter().map(|node| {
+                    let capabilities = node.capabilities;
+                    format!(
+                        "{:<20} {} kind={} durable={} deferred-write={} range-read={} streaming-read={} conditional-create={} streaming-put={} repair-inventory={} planned-delete={}",
+                        "node",
+                        node.id,
+                        node.kind,
+                        capabilities.durable,
+                        capabilities.deferred_write,
+                        capabilities.range_read,
+                        capabilities.streaming_read,
+                        capabilities.conditional_create,
+                        capabilities.streaming_put,
+                        capabilities.repair_inventory,
+                        capabilities.planned_delete,
+                    )
+                }));
+                Ok(lines.join("\n"))
+            }
+            _ => {
+                let mut lines = vec![
+                    String::from("| field | value |"),
+                    String::from("|---|---|"),
+                    format!("| configuration | `{}` |", report.configuration),
+                    format!("| root | `{}` |", report.root),
+                    format!("| admitted kinds | {} |", report.admitted_kinds.join(", ")),
+                ];
+                lines.extend(report.nodes.iter().map(|node| {
+                    let capabilities = node.capabilities;
+                    format!(
+                        "| node `{}` | kind={} durable={} deferred-write={} range-read={} streaming-read={} conditional-create={} streaming-put={} repair-inventory={} planned-delete={} |",
+                        node.id,
+                        node.kind,
+                        capabilities.durable,
+                        capabilities.deferred_write,
+                        capabilities.range_read,
+                        capabilities.streaming_read,
+                        capabilities.conditional_create,
+                        capabilities.streaming_put,
+                        capabilities.repair_inventory,
+                        capabilities.planned_delete,
+                    )
+                }));
+                Ok(lines.join("\n"))
+            }
+        },
+    )
 }
 
 fn render_store_ensure(
     report: &StoreEnsureReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            maintenance_error(format!("store ensure JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            maintenance_error(format!("store ensure JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => Ok([
-            format!("{:<20} {}", "configuration", report.configuration),
-            format!("{:<20} {}", "content", report.content),
-            format!("{:<20} {}", "logical-bytes", report.logical_bytes),
-            format!("{:<20} {}", "authenticated", report.authenticated),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok([
-            String::from("| field | value |"),
-            String::from("|---|---|"),
-            format!("| configuration | `{}` |", report.configuration),
-            format!("| content | `{}` |", report.content),
-            format!("| logical bytes | {} |", report.logical_bytes),
-            format!("| authenticated | {} |", report.authenticated),
-        ]
-        .join("\n")),
-    }
+    render_structured(
+        report,
+        format,
+        "store ensure JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok([
+                format!("{:<20} {}", "configuration", report.configuration),
+                format!("{:<20} {}", "content", report.content),
+                format!("{:<20} {}", "logical-bytes", report.logical_bytes),
+                format!("{:<20} {}", "authenticated", report.authenticated),
+            ]
+            .join("\n")),
+            _ => Ok([
+                String::from("| field | value |"),
+                String::from("|---|---|"),
+                format!("| configuration | `{}` |", report.configuration),
+                format!("| content | `{}` |", report.content),
+                format!("| logical bytes | {} |", report.logical_bytes),
+                format!("| authenticated | {} |", report.authenticated),
+            ]
+            .join("\n")),
+        },
+    )
 }
 
 fn render_store_verify(
     report: &StoreVerifyReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            maintenance_error(format!("store verify JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            maintenance_error(format!("store verify JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => {
-            let mut lines = vec![
-                format!("{:<24} {}", "configuration", report.configuration),
-                format!("{:<24} {}", "maximum-placements", report.maximum_placements),
-                format!(
-                    "{:<24} {}",
-                    "maximum-logical-bytes", report.maximum_logical_bytes
-                ),
-                format!("{:<24} {}", "placements", report.placements),
-                format!("{:<24} {}", "logical-bytes", report.logical_bytes),
-                format!("{:<24} {}", "authenticated", report.authenticated),
-            ];
-            lines.extend(report.physical.iter().map(|physical| {
-                format!(
-                    "{:<24} {} generation={} placements={} logical-bytes={}",
-                    "physical",
-                    physical.backend,
-                    physical.generation,
-                    physical.placements,
-                    physical.logical_bytes,
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-        OutputFormat::Markdown => {
-            let mut lines = vec![
-                String::from("| field | value |"),
-                String::from("|---|---|"),
-                format!("| configuration | `{}` |", report.configuration),
-                format!("| maximum placements | {} |", report.maximum_placements),
-                format!(
-                    "| maximum logical bytes | {} |",
-                    report.maximum_logical_bytes
-                ),
-                format!("| placements | {} |", report.placements),
-                format!("| logical bytes | {} |", report.logical_bytes),
-                format!("| authenticated | {} |", report.authenticated),
-            ];
-            lines.extend(report.physical.iter().map(|physical| {
-                format!(
-                    "| physical `{}` | generation `{}` / {} placements / {} logical bytes |",
-                    physical.backend,
-                    physical.generation,
-                    physical.placements,
-                    physical.logical_bytes,
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-    }
+    render_structured(
+        report,
+        format,
+        "store verify JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => {
+                let mut lines = vec![
+                    format!("{:<24} {}", "configuration", report.configuration),
+                    format!("{:<24} {}", "maximum-placements", report.maximum_placements),
+                    format!(
+                        "{:<24} {}",
+                        "maximum-logical-bytes", report.maximum_logical_bytes
+                    ),
+                    format!("{:<24} {}", "placements", report.placements),
+                    format!("{:<24} {}", "logical-bytes", report.logical_bytes),
+                    format!("{:<24} {}", "authenticated", report.authenticated),
+                ];
+                lines.extend(report.physical.iter().map(|physical| {
+                    format!(
+                        "{:<24} {} generation={} placements={} logical-bytes={}",
+                        "physical",
+                        physical.backend,
+                        physical.generation,
+                        physical.placements,
+                        physical.logical_bytes,
+                    )
+                }));
+                Ok(lines.join("\n"))
+            }
+            _ => {
+                let mut lines = vec![
+                    String::from("| field | value |"),
+                    String::from("|---|---|"),
+                    format!("| configuration | `{}` |", report.configuration),
+                    format!("| maximum placements | {} |", report.maximum_placements),
+                    format!(
+                        "| maximum logical bytes | {} |",
+                        report.maximum_logical_bytes
+                    ),
+                    format!("| placements | {} |", report.placements),
+                    format!("| logical bytes | {} |", report.logical_bytes),
+                    format!("| authenticated | {} |", report.authenticated),
+                ];
+                lines.extend(report.physical.iter().map(|physical| {
+                    format!(
+                        "| physical `{}` | generation `{}` / {} placements / {} logical bytes |",
+                        physical.backend,
+                        physical.generation,
+                        physical.placements,
+                        physical.logical_bytes,
+                    )
+                }));
+                Ok(lines.join("\n"))
+            }
+        },
+    )
 }
 
 const fn journal_phase(phase: CampaignGcJournalPhase) -> &'static str {
@@ -652,116 +649,115 @@ fn render_campaign_store_gc(
     report: &CampaignStoreGcReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            maintenance_error(format!("campaign GC JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            maintenance_error(format!("campaign GC JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => {
-            let mut lines = vec![
-                format!("{:<24} {}", "operation", report.operation),
-                format!("{:<24} {}", "plan-version", report.plan_version),
-                format!("{:<24} {}", "plan", report.plan),
-                format!("{:<24} {}", "journal", report.journal),
-                format!(
-                    "{:<24} {}",
-                    "journal-disposition", report.journal_disposition
-                ),
-                format!("{:<24} {}", "phase", report.phase),
-                format!("{:<24} {}", "roots", report.roots),
-                format!("{:<24} {}", "candidates", report.candidates),
-                format!(
-                    "{:<24} {}",
-                    "unreachable-candidates", report.unreachable_candidates
-                ),
-                format!(
-                    "{:<24} {}",
-                    "reachable-cache-candidates", report.reachable_cache_candidates
-                ),
-                format!(
-                    "{:<24} {}",
-                    "candidate-logical-bytes", report.candidate_logical_bytes
-                ),
-            ];
-            if let Some(status) = report.apply_status {
-                lines.push(format!("{:<24} {status}", "apply-status"));
+    render_structured(
+        report,
+        format,
+        "campaign GC JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => {
+                let mut lines = vec![
+                    format!("{:<24} {}", "operation", report.operation),
+                    format!("{:<24} {}", "plan-version", report.plan_version),
+                    format!("{:<24} {}", "plan", report.plan),
+                    format!("{:<24} {}", "journal", report.journal),
+                    format!(
+                        "{:<24} {}",
+                        "journal-disposition", report.journal_disposition
+                    ),
+                    format!("{:<24} {}", "phase", report.phase),
+                    format!("{:<24} {}", "roots", report.roots),
+                    format!("{:<24} {}", "candidates", report.candidates),
+                    format!(
+                        "{:<24} {}",
+                        "unreachable-candidates", report.unreachable_candidates
+                    ),
+                    format!(
+                        "{:<24} {}",
+                        "reachable-cache-candidates", report.reachable_cache_candidates
+                    ),
+                    format!(
+                        "{:<24} {}",
+                        "candidate-logical-bytes", report.candidate_logical_bytes
+                    ),
+                ];
+                if let Some(status) = report.apply_status {
+                    lines.push(format!("{:<24} {status}", "apply-status"));
+                }
+                if let Some(reachable) = report.reachable_objects {
+                    lines.push(format!("{:<24} {reachable}", "reachable-objects"));
+                }
+                lines.extend(report.physical.iter().map(|physical| {
+                    format!(
+                        "{:<24} {} objects={} logical-bytes={}",
+                        "physical", physical.backend, physical.objects, physical.logical_bytes
+                    )
+                }));
+                lines.extend(report.cache_required_copies.iter().map(|required| {
+                    format!(
+                        "{:<24} {}:{} -> {} identity={} generation={} logical-bytes={}",
+                        "cache-required-copy",
+                        required.candidate_backend,
+                        required.content,
+                        required.required_backend,
+                        required.required_storage_identity,
+                        required.required_generation,
+                        required.logical_bytes,
+                    )
+                }));
+                Ok(lines.join("\n"))
             }
-            if let Some(reachable) = report.reachable_objects {
-                lines.push(format!("{:<24} {reachable}", "reachable-objects"));
+            _ => {
+                let mut lines = vec![
+                    String::from("| field | value |"),
+                    String::from("|---|---|"),
+                    format!("| operation | {} |", report.operation),
+                    format!("| plan version | {} |", report.plan_version),
+                    format!("| plan | `{}` |", report.plan),
+                    format!("| journal | `{}` |", report.journal),
+                    format!("| journal disposition | {} |", report.journal_disposition),
+                    format!("| phase | {} |", report.phase),
+                    format!("| roots | {} |", report.roots),
+                    format!("| candidates | {} |", report.candidates),
+                    format!(
+                        "| unreachable candidates | {} |",
+                        report.unreachable_candidates
+                    ),
+                    format!(
+                        "| reachable cache candidates | {} |",
+                        report.reachable_cache_candidates
+                    ),
+                    format!(
+                        "| candidate logical bytes | {} |",
+                        report.candidate_logical_bytes
+                    ),
+                ];
+                if let Some(status) = report.apply_status {
+                    lines.push(format!("| apply status | {status} |"));
+                }
+                if let Some(reachable) = report.reachable_objects {
+                    lines.push(format!("| reachable objects | {reachable} |"));
+                }
+                lines.extend(report.physical.iter().map(|physical| {
+                    format!(
+                        "| physical `{}` | {} objects / {} logical bytes |",
+                        physical.backend, physical.objects, physical.logical_bytes
+                    )
+                }));
+                lines.extend(report.cache_required_copies.iter().map(|required| {
+                    format!(
+                        "| cache required copy | `{}` `{}` -> `{}` / identity `{}` / generation `{}` / {} logical bytes |",
+                        required.candidate_backend,
+                        required.content,
+                        required.required_backend,
+                        required.required_storage_identity,
+                        required.required_generation,
+                        required.logical_bytes,
+                    )
+                }));
+                Ok(lines.join("\n"))
             }
-            lines.extend(report.physical.iter().map(|physical| {
-                format!(
-                    "{:<24} {} objects={} logical-bytes={}",
-                    "physical", physical.backend, physical.objects, physical.logical_bytes
-                )
-            }));
-            lines.extend(report.cache_required_copies.iter().map(|required| {
-                format!(
-                    "{:<24} {}:{} -> {} identity={} generation={} logical-bytes={}",
-                    "cache-required-copy",
-                    required.candidate_backend,
-                    required.content,
-                    required.required_backend,
-                    required.required_storage_identity,
-                    required.required_generation,
-                    required.logical_bytes,
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-        OutputFormat::Markdown => {
-            let mut lines = vec![
-                String::from("| field | value |"),
-                String::from("|---|---|"),
-                format!("| operation | {} |", report.operation),
-                format!("| plan version | {} |", report.plan_version),
-                format!("| plan | `{}` |", report.plan),
-                format!("| journal | `{}` |", report.journal),
-                format!("| journal disposition | {} |", report.journal_disposition),
-                format!("| phase | {} |", report.phase),
-                format!("| roots | {} |", report.roots),
-                format!("| candidates | {} |", report.candidates),
-                format!(
-                    "| unreachable candidates | {} |",
-                    report.unreachable_candidates
-                ),
-                format!(
-                    "| reachable cache candidates | {} |",
-                    report.reachable_cache_candidates
-                ),
-                format!(
-                    "| candidate logical bytes | {} |",
-                    report.candidate_logical_bytes
-                ),
-            ];
-            if let Some(status) = report.apply_status {
-                lines.push(format!("| apply status | {status} |"));
-            }
-            if let Some(reachable) = report.reachable_objects {
-                lines.push(format!("| reachable objects | {reachable} |"));
-            }
-            lines.extend(report.physical.iter().map(|physical| {
-                format!(
-                    "| physical `{}` | {} objects / {} logical bytes |",
-                    physical.backend, physical.objects, physical.logical_bytes
-                )
-            }));
-            lines.extend(report.cache_required_copies.iter().map(|required| {
-                format!(
-                    "| cache required copy | `{}` `{}` -> `{}` / identity `{}` / generation `{}` / {} logical bytes |",
-                    required.candidate_backend,
-                    required.content,
-                    required.required_backend,
-                    required.required_storage_identity,
-                    required.required_generation,
-                    required.logical_bytes,
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-    }
+        },
+    )
 }
 
 fn validate_gc_paths(args: &CampaignStoreGcArgs) -> Result<(), CliError> {

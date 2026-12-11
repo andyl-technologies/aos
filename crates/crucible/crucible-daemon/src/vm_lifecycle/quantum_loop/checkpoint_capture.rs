@@ -335,6 +335,7 @@ impl ProductionVmLifecycleLoop {
         self.capture_fresh_exact_checkpoint_set_with_terminal_nodes(
             configuration,
             &BTreeSet::new(),
+            None,
             boundary,
         )
     }
@@ -343,12 +344,13 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, SchedulerError> {
         self.require_published_host_continuation()?;
         boundary()?;
         let configuration_id = configuration.id();
-        let previous = match self.checkpoint_targets.get(&configuration_id) {
+        let previous = match self.caches.checkpoint_targets.get(&configuration_id) {
             Some(ExactCheckpointPublicationState::Published(identity)) => Some(*identity),
             _ => None,
         };
@@ -356,6 +358,7 @@ impl ProductionVmLifecycleLoop {
             return self.capture_exact_checkpoint_set_with_terminal_nodes(
                 configuration,
                 terminal_nodes,
+                lifecycle_work,
                 boundary,
             );
         };
@@ -365,6 +368,7 @@ impl ProductionVmLifecycleLoop {
         // until the fresh transaction has a definitive published outcome.
         self.retain_exact_ram_parent_from_closure(configuration_id, previous)?;
         let previous_parent = self
+            .caches
             .exact_ram_parents
             .get(&configuration_id)
             .filter(|parent| parent.closure == previous)
@@ -374,23 +378,25 @@ impl ProductionVmLifecycleLoop {
                     "published exact checkpoint has no matching retained RAM parent",
                 ),
             })?;
-        self.checkpoint_targets.remove(&configuration_id);
+        self.caches.checkpoint_targets.remove(&configuration_id);
         let result = self.capture_exact_checkpoint_set_with_terminal_nodes(
             configuration,
             terminal_nodes,
+            lifecycle_work,
             boundary,
         );
         if result.is_err()
             && matches!(
-                self.checkpoint_targets.get(&configuration_id),
+                self.caches.checkpoint_targets.get(&configuration_id),
                 None | Some(ExactCheckpointPublicationState::Preparing)
             )
         {
-            self.checkpoint_targets.insert(
+            self.caches.checkpoint_targets.insert(
                 configuration_id,
                 ExactCheckpointPublicationState::Published(previous),
             );
-            self.exact_ram_parents
+            self.caches
+                .exact_ram_parents
                 .insert(configuration_id, previous_parent);
         }
         result
@@ -404,6 +410,7 @@ impl ProductionVmLifecycleLoop {
         self.capture_exact_checkpoint_set_with_terminal_nodes(
             configuration,
             &BTreeSet::new(),
+            None,
             boundary,
         )
     }
@@ -412,6 +419,7 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, SchedulerError> {
         self.require_published_host_continuation()?;
@@ -420,13 +428,14 @@ impl ProductionVmLifecycleLoop {
         // state. Pending requests remain retained by the node set, while
         // registration, freeze, and completion markers update the exact plan.
         let _pending = self
+            .authority
             .inner
             .backend_mut()
             .drain_pending_selectable_requests()?;
         let configuration_id = configuration.id();
         let mut retry_cleanup = None;
         let mut retry_publication = None;
-        match self.checkpoint_targets.entry(configuration_id) {
+        match self.caches.checkpoint_targets.entry(configuration_id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(ExactCheckpointPublicationState::Preparing);
             }
@@ -462,6 +471,7 @@ impl ProductionVmLifecycleLoop {
             let disposition = if let Some(identity) = publication {
                 if let Err(error) = boundary() {
                     let state = self
+                        .caches
                         .checkpoint_targets
                         .get_mut(&configuration_id)
                         .ok_or_else(missing_publication_owner)?;
@@ -472,9 +482,9 @@ impl ProductionVmLifecycleLoop {
                     return Err(error);
                 }
                 match checkpoint_store::reconcile_indeterminate_publication(
-                    &self.config.run_state_root,
-                    &self.scenario,
-                    &self.source,
+                    &self.inputs.config.run_state_root,
+                    &self.inputs.scenario,
+                    &self.inputs.source,
                     identity,
                 ) {
                     Ok(Some(observed)) if observed == configuration_id => {
@@ -482,6 +492,7 @@ impl ProductionVmLifecycleLoop {
                     }
                     Ok(Some(observed)) => {
                         let state = self
+                            .caches
                             .checkpoint_targets
                             .get_mut(&configuration_id)
                             .ok_or_else(missing_publication_owner)?;
@@ -501,6 +512,7 @@ impl ProductionVmLifecycleLoop {
                     Ok(None) => ExactCaptureDisposition::Unpublished,
                     Err(error) => {
                         let state = self
+                            .caches
                             .checkpoint_targets
                             .get_mut(&configuration_id)
                             .ok_or_else(missing_publication_owner)?;
@@ -526,6 +538,7 @@ impl ProductionVmLifecycleLoop {
                         self.retain_exact_ram_parent_from_closure(configuration_id, identity)
                     {
                         let state = self
+                            .caches
                             .checkpoint_targets
                             .get_mut(&configuration_id)
                             .ok_or_else(missing_publication_owner)?;
@@ -537,11 +550,12 @@ impl ProductionVmLifecycleLoop {
                     }
                 }
                 ExactCaptureDisposition::Unpublished => {
-                    self.exact_ram_parents.remove(&configuration_id);
+                    self.caches.exact_ram_parents.remove(&configuration_id);
                 }
             }
             if let Err(error) = self.release_exact_captures(&mut captures, disposition) {
                 let state = self
+                    .caches
                     .checkpoint_targets
                     .get_mut(&configuration_id)
                     .ok_or_else(missing_publication_owner)?;
@@ -558,22 +572,24 @@ impl ProductionVmLifecycleLoop {
                     ),
                 })?;
                 let state = self
+                    .caches
                     .checkpoint_targets
                     .get_mut(&configuration_id)
                     .ok_or_else(missing_publication_owner)?;
                 *state = ExactCheckpointPublicationState::Published(identity);
-                self.exact_ram_parents
+                self.caches
+                    .exact_ram_parents
                     .retain(|candidate, _| *candidate == configuration_id);
-                self.repository_exact_ram_rebase = None;
+                self.caches.repository_exact_ram_rebase = None;
                 return Ok(identity);
             }
         }
         boundary()?;
         if let Some(identity) = retry_publication {
             match checkpoint_store::reconcile_indeterminate_publication(
-                &self.config.run_state_root,
-                &self.scenario,
-                &self.source,
+                &self.inputs.config.run_state_root,
+                &self.inputs.scenario,
+                &self.inputs.source,
                 identity,
             ) {
                 Ok(Some(observed_configuration)) if observed_configuration == configuration_id => {
@@ -581,6 +597,7 @@ impl ProductionVmLifecycleLoop {
                         self.retain_exact_ram_parent_from_closure(configuration_id, identity)
                     {
                         let state = self
+                            .caches
                             .checkpoint_targets
                             .get_mut(&configuration_id)
                             .ok_or_else(missing_publication_owner)?;
@@ -589,16 +606,17 @@ impl ProductionVmLifecycleLoop {
                         return Err(error);
                     }
                     let published = finish_reconciled_exact_ram_publication(
-                        &mut self.checkpoint_targets,
-                        &mut self.exact_ram_parents,
+                        &mut self.caches.checkpoint_targets,
+                        &mut self.caches.exact_ram_parents,
                         configuration_id,
                         identity,
                     )?;
-                    self.repository_exact_ram_rebase = None;
+                    self.caches.repository_exact_ram_rebase = None;
                     return Ok(published);
                 }
                 Ok(Some(observed_configuration)) => {
                     let state = self
+                        .caches
                         .checkpoint_targets
                         .get_mut(&configuration_id)
                         .ok_or_else(missing_publication_owner)?;
@@ -615,6 +633,7 @@ impl ProductionVmLifecycleLoop {
                 Ok(None) => {}
                 Err(error) => {
                     let state = self
+                        .caches
                         .checkpoint_targets
                         .get_mut(&configuration_id)
                         .ok_or_else(missing_publication_owner)?;
@@ -625,9 +644,17 @@ impl ProductionVmLifecycleLoop {
         }
 
         boundary()?;
-        let result =
-            self.capture_reserved_exact_checkpoint_set(configuration, terminal_nodes, boundary);
-        finish_exact_checkpoint_transaction(&mut self.checkpoint_targets, configuration_id, result)
+        let result = self.capture_reserved_exact_checkpoint_set(
+            configuration,
+            terminal_nodes,
+            lifecycle_work,
+            boundary,
+        );
+        finish_exact_checkpoint_transaction(
+            &mut self.caches.checkpoint_targets,
+            configuration_id,
+            result,
+        )
     }
 
     /// Deletes every snapshot and resumes each previously running node.
@@ -647,14 +674,29 @@ impl ProductionVmLifecycleLoop {
                     self.resolve_exact_checkpoint_candidate(&capture.node, candidate, disposition)?;
                     capture.exact_checkpoint = None;
                 } else if capture.snapshot_cleanup_pending {
-                    self.inner
+                    self.authority
+                        .inner
                         .backend_mut()
                         .delete_exact_snapshot(&capture.node, &capture.snapshot)
                         .map_err(SchedulerError::from)?;
                     capture.snapshot_cleanup_pending = false;
                 }
                 if capture.resume_pending {
-                    self.inner
+                    if let Some(paging) = self.authority.ram_paging.as_mut() {
+                        paging
+                            .restore_node_before_resume(
+                                &capture.node,
+                                &mut self.caches.ram_paging_stats,
+                            )
+                            .map_err(|error| SchedulerError::BoundaryViolation {
+                                message: format!(
+                                    "restore paged host RAM before resuming `{}`: {error}",
+                                    capture.node.name
+                                ),
+                            })?;
+                    }
+                    self.authority
+                        .inner
                         .backend_mut()
                         .resume_after_exact_snapshot(&capture.node)
                         .map_err(SchedulerError::from)?;
@@ -677,6 +719,7 @@ impl ProductionVmLifecycleLoop {
         disposition: ExactCaptureDisposition,
     ) -> Result<(), SchedulerError> {
         let state = self
+            .authority
             .inner
             .backend_mut()
             .query_exact_checkpoint_epoch(node)?;
@@ -702,10 +745,12 @@ impl ProductionVmLifecycleLoop {
 
         let resolved = match disposition {
             ExactCaptureDisposition::Published => self
+                .authority
                 .inner
                 .backend_mut()
                 .commit_exact_checkpoint(node, candidate.identity)?,
             ExactCaptureDisposition::Unpublished => self
+                .authority
                 .inner
                 .backend_mut()
                 .abort_exact_checkpoint(node, candidate.identity, candidate.parent)?,
@@ -734,13 +779,13 @@ impl ProductionVmLifecycleLoop {
         configuration: ContentHash,
         closure: ContentHash,
     ) -> Result<(), SchedulerError> {
-        if self.exact_ram_parents.contains_key(&configuration) {
+        if self.caches.exact_ram_parents.contains_key(&configuration) {
             return Ok(());
         }
         let checkpoint = load_exact_checkpoint_set(
-            &self.config.run_state_root,
-            &self.scenario,
-            &self.source,
+            &self.inputs.config.run_state_root,
+            &self.inputs.scenario,
+            &self.inputs.source,
             closure,
         )
         .map_err(|error| SchedulerError::BoundaryViolation {
@@ -769,7 +814,7 @@ impl ProductionVmLifecycleLoop {
             };
             targets.insert(node, *exact_ram);
         }
-        self.exact_ram_parents.insert(
+        self.caches.exact_ram_parents.insert(
             configuration,
             ProductionExactRamPublishedParent { closure, targets },
         );
@@ -1369,9 +1414,9 @@ mod tests {
         let previous = fixture.closure().identity();
         let mut lifecycle =
             crate::vm_lifecycle::runtime::tests::production_loop_without_backends(fixture.source());
-        lifecycle.config =
+        lifecycle.inputs.config =
             ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", root.path());
-        lifecycle.checkpoint_targets.insert(
+        lifecycle.caches.checkpoint_targets.insert(
             configuration,
             ExactCheckpointPublicationState::Published(previous),
         );
@@ -1392,17 +1437,19 @@ mod tests {
                 .capture_fresh_exact_checkpoint_set_with_terminal_nodes(
                     fixture.configuration(),
                     &terminal_nodes,
+                    None,
                     &mut || Ok(())
                 )
                 .is_err(),
             "fresh capture must reach the unavailable live backend, not reuse the snapshot"
         );
         assert!(matches!(
-            lifecycle.checkpoint_targets.get(&configuration),
+            lifecycle.caches.checkpoint_targets.get(&configuration),
             Some(ExactCheckpointPublicationState::Published(identity)) if *identity == previous
         ));
         assert_eq!(
             lifecycle
+                .caches
                 .exact_ram_parents
                 .get(&configuration)
                 .map(|parent| parent.closure),
@@ -1425,24 +1472,25 @@ mod tests {
         };
         let mut lifecycle =
             crate::vm_lifecycle::runtime::tests::production_loop_without_backends(fixture.source());
-        lifecycle.config =
+        lifecycle.inputs.config =
             ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", root.path());
-        lifecycle.checkpoint_targets = BTreeMap::from([(
+        lifecycle.caches.checkpoint_targets = BTreeMap::from([(
             configuration,
             ExactCheckpointPublicationState::PublicationIndeterminate(identity),
         )]);
-        assert!(lifecycle.exact_ram_parents.is_empty());
+        assert!(lifecycle.caches.exact_ram_parents.is_empty());
 
         let committed_closure = lifecycle
             .capture_exact_checkpoint_set(fixture.configuration())
             .unwrap_or_else(|error| panic!("retry indeterminate v9 publication: {error}"));
         assert_eq!(committed_closure, identity);
         assert!(matches!(
-            lifecycle.checkpoint_targets.get(&configuration),
+            lifecycle.caches.checkpoint_targets.get(&configuration),
             Some(ExactCheckpointPublicationState::Published(observed)) if *observed == identity
         ));
 
         let committed = lifecycle
+            .caches
             .exact_ram_parents
             .get(&configuration)
             .and_then(|parent| parent.targets.get(&node))
@@ -1451,7 +1499,7 @@ mod tests {
         assert_eq!(committed.checkpoint(), configuration);
 
         let (parent_closure, parent) = retained_exact_ram_parent_for_committed(
-            &lifecycle.exact_ram_parents,
+            &lifecycle.caches.exact_ram_parents,
             None,
             &node,
             Some(committed),

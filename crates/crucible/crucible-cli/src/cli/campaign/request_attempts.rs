@@ -149,43 +149,44 @@ pub(super) fn render_campaign_request_attempts(
     report: &CampaignRequestAttemptsReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => {
-            let mut lines = vec![
-                format!("campaign {}", report.campaign),
-                format!("snapshot {}", report.snapshot),
-                format!("request {}", report.request),
-                format!("complete {}", report.complete),
-            ];
-            lines.extend(report.entries.iter().map(|entry| {
-                format!(
-                    "{} {} {} {} {}",
-                    entry.attempt, entry.admission, entry.proposal, entry.role, entry.value
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-        OutputFormat::Markdown => {
-            let mut lines = vec![
-                format!(
-                    "Request `{}` at snapshot `{}`",
-                    report.request, report.snapshot
-                ),
-                String::new(),
-                "| Attempt | Admission | Proposal | Role | Value |".to_owned(),
-                "| --- | --- | --- | --- | --- |".to_owned(),
-            ];
-            lines.extend(report.entries.iter().map(|entry| {
-                format!(
-                    "| {} | {} | {} | {} | {} |",
-                    entry.attempt, entry.admission, entry.proposal, entry.role, entry.value
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-    }
+    render_structured(
+        report,
+        format,
+        "campaign JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => {
+                let mut lines = vec![
+                    format!("campaign {}", report.campaign),
+                    format!("snapshot {}", report.snapshot),
+                    format!("request {}", report.request),
+                    format!("complete {}", report.complete),
+                ];
+                lines.extend(report.entries.iter().map(|entry| {
+                    format!(
+                        "{} {} {} {} {}",
+                        entry.attempt, entry.admission, entry.proposal, entry.role, entry.value
+                    )
+                }));
+                Ok(lines.join("\n"))
+            }
+            _ => {
+                let mut lines = vec![
+                    format!(
+                        "Request `{}` at snapshot `{}`",
+                        report.request, report.snapshot
+                    ),
+                    String::new(),
+                    "| Attempt | Admission | Proposal | Role | Value |".to_owned(),
+                    "| --- | --- | --- | --- | --- |".to_owned(),
+                ];
+                lines.extend(report.entries.iter().map(|entry| {
+                    format!(
+                        "| {} | {} | {} | {} | {} |",
+                        entry.attempt, entry.admission, entry.proposal, entry.role, entry.value
+                    )
+                }));
+                Ok(lines.join("\n"))
+            }
+        },
+    )
 }

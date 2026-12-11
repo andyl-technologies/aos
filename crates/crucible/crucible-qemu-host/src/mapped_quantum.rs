@@ -250,6 +250,22 @@ impl QemuMappedQuantumShmemHotPath {
             let _view = mapped_view(&mut region, &self.config)?;
         }
 
+        // A paused selectable request may already have been mirrored out of
+        // `self.pending_selectable_requests` into `QemuNodeSet`; repopulate it
+        // from `selectable_catalog_plan` unless a reply is already queued or
+        // the request is still buffered locally, matching exact restoration.
+        let pending_selectable_requests = if !self.pending_selectable_requests.is_empty()
+            || self.queued_selectable_reply.is_some()
+        {
+            self.pending_selectable_requests.clone()
+        } else {
+            self.selectable_catalog_plan
+                .as_ref()
+                .and_then(|plan| plan.continuation().pending().cloned())
+                .into_iter()
+                .collect()
+        };
+
         Ok(Self {
             config: self.config.clone(),
             region,
@@ -267,11 +283,24 @@ impl QemuMappedQuantumShmemHotPath {
             last_marker_tick_ps: self.last_marker_tick_ps,
             pending_marker_events: self.pending_marker_events.clone(),
             pending_rng_evidence: self.pending_rng_evidence.clone(),
-            pending_selectable_requests: self.pending_selectable_requests.clone(),
+            pending_selectable_requests,
             selectable_catalog_plan: self.selectable_catalog_plan.clone(),
             queued_selectable_reply: self.queued_selectable_reply.clone(),
             send_authorizer: Arc::clone(&self.send_authorizer),
         })
+    }
+
+    fn node_slot_snapshot(
+        &self,
+        operation: &'static str,
+    ) -> Result<NodeSlotSnapshot, QemuNodeChannelError> {
+        self.region
+            .node_slot(self.config.vm_slot)
+            .map(|slot| slot.snapshot())
+            .map_err(|source| {
+                QemuMappedQuantumShmemHotPathError::RegionAccess { source }
+                    .into_channel_error(operation)
+            })
     }
 
     fn with_hot_path<T>(
@@ -290,6 +319,30 @@ impl QemuMappedQuantumShmemHotPath {
             mapped_view(region, config).map_err(|source| source.into_channel_error(operation))?;
         let mut hot_path = QemuQuantumShmemHotPath::new_with_inbound_delivery_ledger(
             config.clone(),
+            view,
+            inbound_delivery_ledger,
+            send_authorizer.as_ref(),
+        )
+        .map_err(QemuNodeChannelError::from)?;
+        run(&mut hot_path)
+    }
+
+    fn with_slot_hot_path<T>(
+        &mut self,
+        operation: &'static str,
+        run: impl FnOnce(&mut QemuQuantumShmemHotPath<'_>) -> Result<T, QemuNodeChannelError>,
+    ) -> Result<T, QemuNodeChannelError> {
+        let Self {
+            config,
+            region,
+            inbound_delivery_ledger,
+            send_authorizer,
+            ..
+        } = self;
+        let view =
+            mapped_view(region, config).map_err(|source| source.into_channel_error(operation))?;
+        let mut hot_path = QemuQuantumShmemHotPath::new_with_inbound_delivery_ledger(
+            slot_only_config(config),
             view,
             inbound_delivery_ledger,
             send_authorizer.as_ref(),
@@ -491,6 +544,11 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         self.region.hot_fork_ring_io_snapshot().map_err(|source| {
             QemuNodeChannelError::new("query hot-fork ring I/O barrier", source.to_string())
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hot_fork_mapped_setup_region(&self) -> Option<&crucible_qemu_shmem::MappedSetupRegion> {
+        Some(&self.region)
     }
 
     fn capture_hot_fork_ring_image(
@@ -728,25 +786,29 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
     }
 
     fn current_icount(&mut self) -> Result<Icount, QemuNodeChannelError> {
-        self.with_hot_path("current_icount", |hot_path| {
-            QemuShmemHotPathChannel::current_icount(hot_path)
+        let snapshot = self.node_slot_snapshot("current_icount")?;
+        Ok(Icount {
+            retired: snapshot.current_icount,
         })
     }
 
     fn logical_time_calibration(
         &mut self,
     ) -> Result<crate::QemuLogicalTimeCalibration, QemuNodeChannelError> {
-        self.with_hot_path("logical-time calibration", |hot_path| {
-            QemuShmemHotPathChannel::logical_time_calibration(hot_path)
-        })
+        let snapshot = self.node_slot_snapshot("logical-time calibration")?;
+        let calibration = crate::QemuLogicalTimeCalibration {
+            logical_icount: snapshot.current_icount,
+            raw_icount: snapshot.logical_time_raw_icount,
+        };
+        let _offset = calibration.offset()?;
+        Ok(calibration)
     }
 
     fn virtual_timer_fire_witness(
         &mut self,
     ) -> Result<Option<crate::node::QemuVirtualTimerFireWitness>, QemuNodeChannelError> {
-        self.with_hot_path("virtual-timer fire witness", |hot_path| {
-            QemuShmemHotPathChannel::virtual_timer_fire_witness(hot_path)
-        })
+        let snapshot = self.node_slot_snapshot("virtual-timer fire witness")?;
+        Ok(snapshot.virtual_timer_witness)
     }
 
     fn start_quantum(
@@ -754,22 +816,54 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         horizon: ExecutionHorizon,
         stop_condition: crate::QemuQuantumStopCondition,
     ) -> Result<QemuNodePendingQuantum, QemuNodeChannelError> {
-        self.with_hot_path("start_quantum", |hot_path| {
-            let pending = QemuQuantumShmemHotPath::start_quantum(hot_path, horizon, stop_condition)
-                .map_err(QemuNodeChannelError::from)?;
-            let start_operations = hot_path.operation_log().to_vec();
-            assert_qemu_quantum_hot_path_is_shmem_only(&start_operations)
-                .map_err(QemuNodeChannelError::from)?;
-            let completion_fence = pending.completion_fence;
-            let mapped = QemuMappedPendingQuantum {
-                pending,
-                start_operations,
-            };
-            Ok(match completion_fence {
-                Some(fence) => QemuNodePendingQuantum::new_with_completion_fence(mapped, fence),
-                None => QemuNodePendingQuantum::new(mapped),
-            })
+        let (pending, start_operations, completion_fence) =
+            self.with_slot_hot_path("start_quantum", |hot_path| {
+                let pending =
+                    QemuQuantumShmemHotPath::start_quantum(hot_path, horizon, stop_condition)
+                        .map_err(QemuNodeChannelError::from)?;
+                let start_operations = StartOperations::from_slice(hot_path.operation_log());
+                assert_qemu_quantum_hot_path_is_shmem_only(start_operations.as_slice())
+                    .map_err(QemuNodeChannelError::from)?;
+                let completion_fence = pending.completion_fence;
+                Ok((pending, start_operations, completion_fence))
+            })?;
+        let (_, _, settlement_sequence) = self
+            .region
+            .node_slot(self.config.vm_slot)
+            .map_err(|source| {
+                QemuMappedQuantumShmemHotPathError::RegionAccess { source }
+                    .into_channel_error("start_quantum")
+            })?
+            .load_scheduler_advance_publication()
+            .map_err(|source| {
+                QemuNodeChannelError::from(QemuQuantumError::NodeSlot {
+                    operation: "read published scheduler advance",
+                    source,
+                })
+            })?;
+        let mapped = QemuMappedPendingQuantum {
+            pending,
+            stop_condition,
+            settlement_sequence,
+            start_operations,
+        };
+        Ok(match completion_fence {
+            Some(fence) => QemuNodePendingQuantum::new_with_completion_fence(mapped, fence),
+            None => QemuNodePendingQuantum::new(mapped),
         })
+    }
+
+    fn observe_completed_settlement(
+        &mut self,
+        pending: &mut QemuNodePendingQuantum,
+        snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+        if let Some(snapshot) = snapshot
+            && let Ok(pending) =
+                pending.downcast_mut::<QemuMappedPendingQuantum>("observe_completed_settlement")
+        {
+            pending.pending.discovery_settlement_snapshot = Some(snapshot);
+        }
     }
 
     fn poll_quantum(
@@ -777,25 +871,79 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         pending: &mut QemuNodePendingQuantum,
     ) -> Result<QemuAsyncQuantumCompletion, QemuNodeChannelError> {
         let pending = pending.downcast_mut::<QemuMappedPendingQuantum>("finish_quantum")?;
-        self.with_hot_path("finish_quantum", |hot_path| {
-            let mut report = QemuQuantumShmemHotPath::poll_quantum(hot_path, &pending.pending)
-                .map_err(QemuNodeChannelError::from)?;
-            let mut operations = pending.start_operations.clone();
-            operations.extend(report.operations);
-            report.operations = operations;
-            assert_qemu_quantum_hot_path_is_shmem_only(&report.operations)
-                .map_err(QemuNodeChannelError::from)?;
-            Ok(QemuAsyncQuantumCompletion::from(report))
-        })
+        let snapshot = self.node_slot_snapshot("finish_quantum")?;
+        if !quantum_report_is_published(pending, snapshot) {
+            return Err(QemuNodeChannelError::from(
+                QemuQuantumError::PluginReportNotPublished {
+                    current_icount: snapshot.current_icount,
+                    ceiling: pending.pending.ceiling.retired,
+                },
+            ));
+        }
+
+        let Self {
+            config,
+            region,
+            inbound_delivery_ledger,
+            send_authorizer,
+            ..
+        } = self;
+        let pair = region
+            .node_directed_ring_pair_mut(
+                config.vm_slot,
+                config.router_slot,
+                config.vm_slot,
+                config.vm_slot,
+                config.router_slot,
+            )
+            .map_err(|source| {
+                QemuMappedQuantumShmemHotPathError::RegionAccess { source }
+                    .into_channel_error("finish_quantum")
+            })?;
+        // The Acquire snapshot above already established that the plugin is
+        // parked at the completed boundary and cannot enqueue additional
+        // outbound frames until the next quantum starts. Skip cloning the
+        // NodeId strings whenever the outbound ring is empty.
+        let outbound_non_empty =
+            pair.second.header.read_index() != pair.second.header.write_index();
+        let view = view_from_ring_pair(pair)
+            .map_err(|source| source.into_channel_error("finish_quantum"))?;
+        let hot_path_config = if outbound_non_empty {
+            config.clone()
+        } else {
+            slot_only_config(config)
+        };
+        let mut hot_path = QemuQuantumShmemHotPath::new_with_inbound_delivery_ledger(
+            hot_path_config,
+            view,
+            inbound_delivery_ledger,
+            send_authorizer.as_ref(),
+        )
+        .map_err(QemuNodeChannelError::from)?;
+        let mut report = QemuQuantumShmemHotPath::poll_quantum(&mut hot_path, &pending.pending)
+            .map_err(QemuNodeChannelError::from)?;
+
+        let start_ops = pending.start_operations.as_slice();
+        let mut operations = Vec::with_capacity(start_ops.len() + report.operations.len());
+        operations.extend_from_slice(start_ops);
+        operations.extend(report.operations);
+        report.operations = operations;
+        assert_qemu_quantum_hot_path_is_shmem_only(&report.operations)
+            .map_err(QemuNodeChannelError::from)?;
+        Ok(QemuAsyncQuantumCompletion::from(report))
     }
 
     fn publish_preemption_command(
         &mut self,
         command: crucible_qemu_shmem::SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError> {
+    ) -> Result<u32, QemuNodeChannelError> {
         QemuMappedQuantumShmemHotPath::publish_preemption_command(self, command)
-            .map(|_| ())
             .map_err(|source| source.into_channel_error("publish_preemption_command"))
+    }
+
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError> {
+        QemuMappedQuantumShmemHotPath::consumed_preemption_sequence(self)
+            .map_err(|source| source.into_channel_error("consumed_preemption_sequence"))
     }
 
     fn enqueue_fault_command(
@@ -880,9 +1028,7 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
     }
 
     fn drain_observable_events(&mut self) -> Result<Vec<ObservableEvent>, QemuNodeChannelError> {
-        let boundary = self.with_hot_path("observation boundary", |hot_path| {
-            Ok(hot_path.node_snapshot())
-        })?;
+        let boundary = self.node_slot_snapshot("observation boundary")?;
         let mut events = self.drain_coverage_at_quantum_boundary(boundary.current_icount)?;
         self.drain_markers_at_quantum_boundary(boundary)?;
         events.append(&mut self.pending_marker_events);
@@ -892,8 +1038,7 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
 
     // crucible-lint: allow host-nondeterminism-state -- callers must validate this untrusted causal batch before another quantum.
     fn drain_rng_evidence(&mut self) -> Result<Vec<BackendRngEvidence>, QemuNodeChannelError> {
-        let boundary =
-            self.with_hot_path("causal boundary", |hot_path| Ok(hot_path.node_snapshot()))?;
+        let boundary = self.node_slot_snapshot("causal boundary")?;
         self.drain_markers_at_quantum_boundary(boundary)?;
         Ok(std::mem::take(&mut self.pending_rng_evidence))
     }
@@ -901,9 +1046,7 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
     fn drain_pending_selectable_requests(
         &mut self,
     ) -> Result<Vec<SelectablePlanPendingRequest>, QemuNodeChannelError> {
-        let boundary = self.with_hot_path("selectable boundary", |hot_path| {
-            Ok(hot_path.node_snapshot())
-        })?;
+        let boundary = self.node_slot_snapshot("selectable boundary")?;
         self.drain_markers_at_quantum_boundary(boundary)?;
         Ok(std::mem::take(&mut self.pending_selectable_requests))
     }
@@ -952,9 +1095,9 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
                 ),
             ));
         }
-        let boundary_tick_ps = self.with_hot_path("selectable reply boundary", |hot_path| {
-            Ok(hot_path.node_snapshot().current_icount)
-        })?;
+        let boundary_tick_ps = self
+            .node_slot_snapshot("selectable reply boundary")?
+            .current_icount;
         let stopped_tick_ps = pending
             .trap_tick_ps()
             .checked_add(SELECTABLE_NATIVE_HANDOFF_TICKS_PS)
@@ -1009,11 +1152,12 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
     }
 
     fn deliver_frame(&mut self, input: BackendInput) -> Result<(), QemuNodeChannelError> {
-        let delivery_icount = self.with_hot_path("delivery icount", |hot_path| {
-            Ok(Icount {
-                retired: hot_path.node_snapshot().current_icount.saturating_add(1),
-            })
-        })?;
+        let delivery_icount = Icount {
+            retired: self
+                .node_slot_snapshot("delivery icount")?
+                .current_icount
+                .saturating_add(1),
+        };
         self.deliver_frame_at(input, delivery_icount)
     }
 
@@ -1026,7 +1170,7 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         let sequence = self.next_router_inbound_sequence()?;
         let router_slot = self.config.router_slot;
         let payload = input.payload;
-        self.with_hot_path("deliver_frame", move |hot_path| {
+        self.with_slot_hot_path("deliver_frame", move |hot_path| {
             hot_path
                 .enqueue_inbound_frame(QemuInboundFrame {
                     delivery_icount,
@@ -1040,21 +1184,49 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
     }
 
     fn emit_frame(&mut self) -> Result<Option<QemuNodeEmittedFrame>, QemuNodeChannelError> {
-        self.with_hot_path("emit_frame", |hot_path| {
-            QemuShmemHotPathChannel::emit_frame(hot_path)
-        })
+        let Self {
+            config,
+            region,
+            inbound_delivery_ledger,
+            send_authorizer,
+            ..
+        } = self;
+        let pair = region
+            .node_directed_ring_pair_mut(
+                config.vm_slot,
+                config.router_slot,
+                config.vm_slot,
+                config.vm_slot,
+                config.router_slot,
+            )
+            .map_err(|source| {
+                QemuMappedQuantumShmemHotPathError::RegionAccess { source }
+                    .into_channel_error("emit_frame")
+            })?;
+        if pair.second.header.read_index() == pair.second.header.write_index() {
+            return Ok(None);
+        }
+        let view =
+            view_from_ring_pair(pair).map_err(|source| source.into_channel_error("emit_frame"))?;
+        let mut hot_path = QemuQuantumShmemHotPath::new_with_inbound_delivery_ledger(
+            config.clone(),
+            view,
+            inbound_delivery_ledger,
+            send_authorizer.as_ref(),
+        )
+        .map_err(QemuNodeChannelError::from)?;
+        QemuShmemHotPathChannel::emit_frame(&mut hot_path)
     }
 
     fn idle_state(&mut self) -> Result<QemuNodeIdleState, QemuNodeChannelError> {
-        self.with_hot_path("idle_state", |hot_path| {
-            QemuShmemHotPathChannel::idle_state(hot_path)
-        })
+        let snapshot = self.node_slot_snapshot("idle_state")?;
+        Ok(crate::quantum::idle_state_from_snapshot(snapshot))
     }
 
     fn execution_fingerprint(&mut self) -> Result<ExecutionFingerprint, QemuNodeChannelError> {
-        let current_icount = self.with_hot_path("execution_fingerprint", |hot_path| {
-            Ok(hot_path.node_snapshot().current_icount)
-        })?;
+        let current_icount = self
+            .node_slot_snapshot("execution_fingerprint")?
+            .current_icount;
         let sample = QemuMappedQuantumShmemHotPath::fingerprint_sample(self)
             .map_err(|source| {
                 QemuNodeChannelError::new("execution_fingerprint", source.to_string())
@@ -1101,7 +1273,153 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
 #[derive(Debug)]
 struct QemuMappedPendingQuantum {
     pending: QemuPendingQuantum,
-    start_operations: Vec<QemuQuantumOperation>,
+    stop_condition: crate::QemuQuantumStopCondition,
+    settlement_sequence: u64,
+    start_operations: StartOperations,
+}
+
+/// Inline storage for the fixed 5-operation `start_quantum` log, avoiding a
+/// per-quantum `Vec` allocation while preserving arbitrary log lengths.
+#[derive(Debug)]
+enum StartOperations {
+    Fixed([QemuQuantumOperation; 5]),
+    Dynamic(Vec<QemuQuantumOperation>),
+}
+
+impl StartOperations {
+    fn from_slice(operations: &[QemuQuantumOperation]) -> Self {
+        match operations {
+            [op0, op1, op2, op3, op4] => Self::Fixed([
+                op0.clone(),
+                op1.clone(),
+                op2.clone(),
+                op3.clone(),
+                op4.clone(),
+            ]),
+            _ => Self::Dynamic(operations.to_vec()),
+        }
+    }
+
+    fn as_slice(&self) -> &[QemuQuantumOperation] {
+        match self {
+            Self::Fixed(operations) => operations.as_slice(),
+            Self::Dynamic(operations) => operations.as_slice(),
+        }
+    }
+}
+
+/// Builds a slot-only config with empty `NodeId` names so hot-path calls that
+/// never read logical node names perform zero `String` heap allocations.
+fn slot_only_config(config: &QemuQuantumShmemConfig) -> QemuQuantumShmemConfig {
+    QemuQuantumShmemConfig {
+        node: crucible_engine::NodeId {
+            name: String::new(),
+        },
+        router: crucible_engine::NodeId {
+            name: String::new(),
+        },
+        vm_slot: config.vm_slot,
+        router_slot: config.router_slot,
+        coverage: config.coverage,
+    }
+}
+
+fn view_from_ring_pair(
+    pair: MappedNodeRingPairMut<'_>,
+) -> Result<QemuQuantumShmemView<'_>, QemuMappedQuantumShmemHotPathError> {
+    let MappedNodeRingPairMut {
+        node_slot,
+        fingerprint_sample,
+        first,
+        second,
+    } = pair;
+    let MappedDirectedRingMut {
+        header: inbound_ring,
+        entries: inbound_entries,
+        ..
+    } = first;
+    let MappedDirectedRingMut {
+        header: outbound_ring,
+        entries: outbound_entries,
+        ..
+    } = second;
+    QemuQuantumShmemView::new(
+        node_slot,
+        fingerprint_sample,
+        inbound_ring,
+        inbound_entries,
+        outbound_ring,
+        outbound_entries,
+    )
+    .map_err(|source| QemuMappedQuantumShmemHotPathError::Quantum { source })
+}
+
+fn completed_quantum_clamp_is_attested(
+    pending: &QemuPendingQuantum,
+    snapshot: &NodeSlotSnapshot,
+) -> bool {
+    let acknowledgement_distance = snapshot
+        .control_boundary_ack
+        .wrapping_sub(pending.initial_control_boundary_ack);
+    let acknowledgement_is_new = snapshot.control_boundary_ack & 1 == 1
+        && acknowledgement_distance != 0
+        && acknowledgement_distance < (1_u32 << 31);
+    let status_is_settled =
+        snapshot.status == STATUS_IDLE || snapshot.status == crucible_qemu_shmem::STATUS_RUNNING;
+
+    acknowledgement_is_new
+        && snapshot.publish_gen != pending.report_generation
+        && snapshot.current_icount >= pending.initial_state.current_icount.retired
+        && snapshot.current_icount <= pending.ceiling.retired
+        && snapshot.max_advance_icount == snapshot.current_icount
+        && snapshot.device_io_active == 0
+        && status_is_settled
+}
+
+fn quantum_report_is_published(
+    mapped: &QemuMappedPendingQuantum,
+    final_snapshot: NodeSlotSnapshot,
+) -> bool {
+    let pending = &mapped.pending;
+    let completed_clamp = completed_quantum_clamp_is_attested(pending, &final_snapshot);
+    let mut final_state = crate::quantum::idle_state_from_snapshot(final_snapshot);
+    if completed_clamp
+        && final_state.next_deadline.is_none()
+        && final_snapshot.idle_wake_icount > final_snapshot.current_icount
+        && final_snapshot.idle_wake_icount != crucible_qemu_shmem::IDLE_WAKE_NONE
+    {
+        final_state.next_deadline = Some(Icount {
+            retired: final_snapshot.idle_wake_icount,
+        });
+    }
+    let settled = final_snapshot.settles(pending.ceiling.retired, mapped.settlement_sequence)
+        || (final_snapshot.max_advance_icount == pending.ceiling.retired
+            && final_snapshot.settles_current_advance())
+        || pending
+            .discovery_settlement_snapshot
+            .is_some_and(|discovery| {
+                discovery.settles(pending.ceiling.retired, mapped.settlement_sequence)
+                    || (discovery.max_advance_icount == pending.ceiling.retired
+                        && discovery.settles_current_advance())
+            });
+    let boundary = crate::quantum_boundary::classify_quantum_boundary(
+        &final_state,
+        pending.ceiling.retired,
+        mapped.stop_condition,
+        settled,
+    );
+    let stale_next_idle_boundary = mapped.stop_condition
+        == crate::QemuQuantumStopCondition::NextAuthenticatedIdle
+        && final_snapshot.publish_gen == pending.report_generation;
+    let stale_quiesced_boundary = matches!(
+        boundary,
+        crate::quantum_boundary::QuantumBoundary::Paused { at, deadline } if at == deadline
+    ) && final_snapshot.publish_gen == pending.report_generation;
+
+    !(stale_next_idle_boundary
+        || ((matches!(boundary, crate::quantum_boundary::QuantumBoundary::Pending)
+            || stale_quiesced_boundary)
+            && !completed_clamp))
 }
 
 mod support;

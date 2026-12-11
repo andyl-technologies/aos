@@ -174,6 +174,26 @@ pub(super) fn decode_golden_state(bytes: &[u8]) -> Result<GoldenState, String> {
                 bytes,
                 GOLDEN_NODE_SLOT_BASE + NODE_SLOT_TIMER_WITNESS_RESERVED_OFFSET,
             ),
+            settled_ceiling_tick: read_u64(
+                bytes,
+                GOLDEN_NODE_SLOT_BASE + NODE_SLOT_SETTLED_CEILING_TICK_OFFSET,
+            ),
+            settled_publication_sequence: read_u32(
+                bytes,
+                GOLDEN_NODE_SLOT_BASE + NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET,
+            ),
+            answered_advance_sequence: read_u32(
+                bytes,
+                GOLDEN_NODE_SLOT_BASE + NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET,
+            ),
+            host_publication_signal: read_u32(
+                bytes,
+                GOLDEN_NODE_SLOT_BASE + NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET,
+            ),
+            host_publication_waiters: read_u32(
+                bytes,
+                GOLDEN_NODE_SLOT_BASE + NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET,
+            ),
         },
         ring: RingHeaderState {
             read_idx: read_u64(bytes, GOLDEN_RING_HEADER_BASE + RING_HEADER_READ_IDX_OFFSET),
@@ -289,6 +309,10 @@ pub(super) fn decode_golden_state(bytes: &[u8]) -> Result<GoldenState, String> {
             service_units: read_u64(
                 bytes,
                 GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET,
+            ),
+            submit_icount: read_u64(
+                bytes,
+                GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET,
             ),
             data: bytes[GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_DATA_OFFSET
                 ..GOLDEN_ACCELERATOR_ENTRY_BASE

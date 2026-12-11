@@ -11,6 +11,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +20,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crucible_campaign::{ExecutorCapabilityService, ExecutorControlService, ExecutorResumeService};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::io::Errno;
+use rustix::time::Timespec;
 
 use crate::campaign_endpoint::{LocalEndpointGuard, ManagedExecutorLoopbackListener};
 use crate::{
@@ -314,13 +318,14 @@ where
         config: ExecutorLoopbackServerConfig,
     ) -> Result<Self, ExecutorLoopbackListenerError> {
         listener.set_nonblocking(true)?;
+        let state = Arc::new(ExecutorLoopbackServerState::new()?);
         Ok(Self {
             listener,
             _endpoint_guard: endpoint_guard,
             service,
             peer,
             config,
-            state: Arc::new(ExecutorLoopbackServerState::default()),
+            state,
         })
     }
 
@@ -394,7 +399,14 @@ where
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(self.config.accept_poll_interval);
+                    if let Err(error) = poll_listener_or_shutdown(
+                        &self.listener,
+                        &self.state.shutdown_wake,
+                        self.config.accept_poll_interval,
+                    ) {
+                        accept_error = Some(error);
+                        self.state.shutdown();
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
@@ -434,9 +446,9 @@ pub enum ExecutorLoopbackListenerError {
     WorkerPanicked,
 }
 
-#[derive(Default)]
 struct ExecutorLoopbackServerState {
     stopped: AtomicBool,
+    shutdown_wake: OwnedFd,
     connections: Mutex<Option<Arc<ConnectionQueue>>>,
     active: Mutex<BTreeMap<usize, UnixStream>>,
     accepted_connections: AtomicU64,
@@ -448,8 +460,26 @@ struct ExecutorLoopbackServerState {
 }
 
 impl ExecutorLoopbackServerState {
+    fn new() -> io::Result<Self> {
+        let shutdown_wake =
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(io::Error::from)?;
+        Ok(Self {
+            stopped: AtomicBool::new(false),
+            shutdown_wake,
+            connections: Mutex::new(None),
+            active: Mutex::new(BTreeMap::new()),
+            accepted_connections: AtomicU64::new(0),
+            capacity_rejections: AtomicU64::new(0),
+            completed_connections: AtomicU64::new(0),
+            peer_rejections: AtomicU64::new(0),
+            protocol_failures: AtomicU64::new(0),
+            service_failures: AtomicU64::new(0),
+        })
+    }
+
     fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _ = rustix::io::write(&self.shutdown_wake, &1_u64.to_ne_bytes());
         if let Some(connections) = lock_recover(&self.connections).as_ref() {
             connections.close();
         }
@@ -691,6 +721,23 @@ impl ConnectionQueue {
 
     fn is_closed(&self) -> bool {
         lock_recover(&self.inner).closed
+    }
+}
+
+fn poll_listener_or_shutdown(
+    listener: &UnixListener,
+    shutdown_wake: &OwnedFd,
+    timeout: Duration,
+) -> io::Result<()> {
+    let timeout = Timespec::try_from(timeout)
+        .map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
+    let mut descriptors = [
+        PollFd::new(listener, PollFlags::IN),
+        PollFd::new(shutdown_wake, PollFlags::IN),
+    ];
+    match poll(&mut descriptors, Some(&timeout)) {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(source) => Err(io::Error::from(source)),
     }
 }
 

@@ -20,7 +20,7 @@
 //! namespace must be owned exclusively by the daemon operator.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -512,24 +512,21 @@ fn read_bounded_file(
     operation: &'static str,
 ) -> Result<Vec<u8>, CampaignGcJournalError> {
     let file = open_read(path, operation)?;
-    let limit = u64::try_from(maximum)
-        .map_err(|_| CampaignGcJournalError::InvalidState)?
-        .saturating_add(1);
-    let mut bytes = Vec::with_capacity(maximum.min(64 * 1024));
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error(operation, path, source))?;
-    if bytes.len() > maximum {
-        return Err(CampaignGcJournalError::InvalidState);
-    }
-    Ok(bytes)
+    let max_bytes = u64::try_from(maximum).map_err(|_| CampaignGcJournalError::InvalidState)?;
+    crate::anchored_fs::read_bounded_reader(file, max_bytes, maximum.min(64 * 1024)).map_err(
+        |error| match error {
+            crate::anchored_fs::BoundedReadFileError::TooLarge => {
+                CampaignGcJournalError::InvalidState
+            }
+            crate::anchored_fs::BoundedReadFileError::Io { source, .. } => {
+                io_error(operation, path, source)
+            }
+        },
+    )
 }
 
 fn sync_directory(path: &Path, operation: &'static str) -> Result<(), CampaignGcJournalError> {
-    let directory = File::open(path).map_err(|source| io_error(operation, path, source))?;
-    directory
-        .sync_all()
-        .map_err(|source| io_error(operation, path, source))
+    crate::anchored_fs::sync_directory(path).map_err(|source| io_error(operation, path, source))
 }
 
 fn sync_parent(path: &Path, operation: &'static str) -> Result<(), CampaignGcJournalError> {

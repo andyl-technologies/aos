@@ -193,6 +193,11 @@ where
     }
 
     /// Reserves one child generation with a duplicated concurrent launch contract.
+    ///
+    /// Each node's contract carries its own cancellation eventfd. Its source
+    /// QEMU validates that descriptor as a nonblocking eventfd while sibling
+    /// nodes stage theirs concurrently, and QEMU's descriptor receive resets
+    /// the nonblocking flag of the open file description it was handed.
     pub(crate) fn reserve_process_node(
         &mut self,
         identity: ProductionVmNodeGeneration,
@@ -207,7 +212,7 @@ where
             state
                 .guard
                 .child_process_contract()?
-                .try_clone_for_attempt_generation()
+                .try_clone_for_concurrent_node()
                 .map_err(|source| {
                     world_resource_error(format!(
                         "duplicate concurrent hot-fork node process contract: {source}"
@@ -331,12 +336,12 @@ where
             state.terminal_failure = Some(message.clone());
             return Err(world_resource_error(message));
         }
-        let result = state.guard.finish();
+        // Leave the owner non-terminal on a transient guard finish failure so
+        // reconciliation can retry aggregate release, while Drop still
+        // quarantines the guard if cleanup is abandoned.
+        state.guard.finish()?;
         state.terminal = true;
-        if let Err(error) = &result {
-            state.terminal_failure = Some(error.to_string());
-        }
-        result
+        Ok(())
     }
 
     /// Transfers the complete aggregate guard to fail-closed quarantine.

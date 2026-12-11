@@ -1,7 +1,9 @@
 //! RNG, materialized scheduler state, checkpoints, and checkpoint policy.
 
 use super::*;
+mod rng_draw;
 mod seed;
+pub use rng_draw::{RngDecision, RngDrawAddress};
 pub use seed::{Seed, SeededRngStream};
 
 /// A deterministic decision-stream identifier.
@@ -85,15 +87,6 @@ pub struct DeliveryOrderDecision {
     pub at: VirtualTime,
     /// The ordered event keys.
     pub order: Vec<EventKey>,
-}
-
-/// A decision-stream draw payload.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct RngDecision {
-    /// The stream that produced the value.
-    pub stream: RngStreamId,
-    /// The drawn value.
-    pub value: u64,
 }
 
 /// A search or fuzzing override payload.
@@ -575,7 +568,9 @@ impl SchedulerState {
     #[must_use]
     pub fn from_schedule(schedule: &Schedule) -> Self {
         let mut state = Self::empty();
-        state.apply_decisions(schedule.decisions());
+        for decision in schedule.iter() {
+            state.apply_decision(decision);
+        }
         state
     }
 
@@ -968,11 +963,15 @@ impl Checkpoint {
         node_blobs: BTreeMap<NodeId, NodeBlobRef>,
     ) -> Result<Self, EngineError> {
         let (parent, schedule_delta) = checkpoint_edge(configuration, parent)?;
+        let scheduler_state = match kind {
+            CheckpointKind::Thin => SchedulerState::empty(),
+            CheckpointKind::Fat => scheduler_state_for_configuration(configuration),
+        };
         let state = materialized_state_for_kind_with_scheduler(
             kind,
             &node_icounts,
             &node_blobs,
-            scheduler_state_for_configuration(configuration),
+            scheduler_state,
         );
         Ok(Self {
             id: configuration.id(),
@@ -1120,7 +1119,7 @@ impl Checkpoint {
     /// Serializes this checkpoint as compact canonical bytes.
     #[must_use]
     pub fn to_compact_binary(&self) -> Vec<u8> {
-        let mut writer = ScenarioBinaryWriter::new(CHECKPOINT_BINARY_MAGIC_V6);
+        let mut writer = ScenarioBinaryWriter::new(CHECKPOINT_BINARY_MAGIC_V7);
         write_checkpoint_binary(self, &mut writer);
         writer.finish()
     }
@@ -1134,7 +1133,7 @@ impl Checkpoint {
     /// match their decoded components, or when the outer checkpoint shape is
     /// internally inconsistent.
     pub fn from_compact_binary(bytes: &[u8]) -> Result<Self, EngineError> {
-        let mut reader = ScenarioBinaryReader::new(bytes, CHECKPOINT_BINARY_MAGIC_V6)?;
+        let mut reader = ScenarioBinaryReader::new(bytes, CHECKPOINT_BINARY_MAGIC_V7)?;
         let checkpoint = read_checkpoint_binary(&mut reader)?;
         validate_checkpoint_binary_shape(&checkpoint)?;
         reader.finish()?;

@@ -29,7 +29,7 @@ pub struct QemuHotForkNodeStateContinuation {
     last_step_final_state: Option<QemuNodeIdleState>,
     last_step_inbound_frames_consumed: usize,
     console_observation_boundary: VirtualTime,
-    pending_preemption: Option<crucible_engine::PreemptionDecision>,
+    pending_preemption: Option<super::stepping::QemuScheduledPreemption>,
     next_network_output_sequence: u64,
     fault_capabilities: Vec<FaultCapabilityRowV1>,
     ready_markers: std::collections::BTreeSet<crucible_engine::model::FaultObjectId>,
@@ -295,6 +295,7 @@ impl QemuHotForkSchedulerNodeContinuation {
             channels,
             checkpoint_cancellation: Some(checkpoint_cancellation),
             hot_fork_private_ring_stage: None,
+            hot_fork_ring_template: None,
             hot_fork_child_diagnostic_stage: None,
             hot_fork_child_qmp_stage: None,
             hot_fork_child_console_stage: None,
@@ -330,6 +331,7 @@ impl QemuHotForkSchedulerNodeContinuation {
             setup_fault_command_sequence_floor: state.setup_fault_command_sequence_floor,
             next_fault_event_sequence: state.next_fault_event_sequence,
             fault_event_terminal_failure: None,
+            fault_coordinator_installed: false,
         })
     }
 }

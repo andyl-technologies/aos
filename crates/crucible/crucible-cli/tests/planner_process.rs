@@ -12,10 +12,9 @@ use std::time::Duration;
 use crucible_campaign::{
     AuthorizedPlannerService, AuthorizedPlannerServiceError, CampaignHash, CampaignMode,
     CampaignPlanningBundle, CampaignPlanningView, CampaignPolicy, CampaignSeed, CampaignSnapshotId,
-    CanonicalFrontierPlanner, ExplorerPolicy, FairnessPolicy, PlannerAuthorityKey,
-    PlannerInvocation, PlannerProposalDisposition, PlannerRequest, PlannerService, PlanningBudget,
-    PlanningScanPage, PolicyArtifact, ProgressiveWideningPolicy, PuctPolicy, RetentionPolicy,
-    ScenarioDefId,
+    CanonicalFrontierPlanner, ExplorerPolicy, FairnessPolicy, PlannerInvocation,
+    PlannerProposalDisposition, PlannerRequest, PlannerService, PlanningBudget, PlanningScanPage,
+    PolicyArtifact, ProgressiveWideningPolicy, PuctPolicy, RetentionPolicy, ScenarioDefId,
 };
 use crucible_daemon::{
     CanonicalPlannerProcessConfig, CanonicalPlannerProcessError, CanonicalPlannerProcessSupervisor,
@@ -25,17 +24,14 @@ use crucible_store::content_store::{ContentId, ObjectKind};
 #[test]
 fn packaged_worker_is_killable_supervised_and_parent_authenticated() {
     let request = canonical_request(0x61);
-    let authority = PlannerAuthorityKey::from_bytes([0x71; 32]).expect("planner authority");
     let (_executable_directory, executable) = protected_packaged_executable();
     let config = CanonicalPlannerProcessConfig::new(executable.clone(), Duration::from_secs(5))
         .expect("process config");
     let (supervisor, _cancellation) = CanonicalPlannerProcessSupervisor::new(config);
-    let mut service =
-        AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor, authority.clone());
+    let mut service = AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor);
 
     let response = service.plan(&request).expect("supervised response");
     response.validate_for(&request).expect("request binding");
-    assert!(response.verify(&authority));
     assert_eq!(response.submission().measured_usage().fuel, 1);
     assert!(matches!(
         response.submission().proposal().disposition(),
@@ -56,14 +52,12 @@ fn packaged_worker_is_killable_supervised_and_parent_authenticated() {
 #[test]
 fn sticky_cancellation_rejects_evaluation_before_launch() {
     let request = canonical_request(0x62);
-    let authority = PlannerAuthorityKey::from_bytes([0x72; 32]).expect("planner authority");
     let config =
         CanonicalPlannerProcessConfig::new(env!("CARGO_BIN_EXE_crucible"), Duration::from_secs(5))
             .expect("process config");
     let (supervisor, cancellation) = CanonicalPlannerProcessSupervisor::new(config);
     cancellation.cancel();
-    let mut service =
-        AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor, authority);
+    let mut service = AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor);
 
     assert!(matches!(
         service.plan(&request),
@@ -76,13 +70,11 @@ fn sticky_cancellation_rejects_evaluation_before_launch() {
 #[test]
 fn minimum_deadline_kills_and_reaps_the_packaged_worker() {
     let request = canonical_request(0x63);
-    let authority = PlannerAuthorityKey::from_bytes([0x73; 32]).expect("planner authority");
     let (_executable_directory, executable) = protected_packaged_executable();
     let config = CanonicalPlannerProcessConfig::new(executable, Duration::from_millis(1))
         .expect("process config");
     let (supervisor, _cancellation) = CanonicalPlannerProcessSupervisor::new(config);
-    let mut service =
-        AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor, authority);
+    let mut service = AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor);
 
     assert!(matches!(
         service.plan(&request),

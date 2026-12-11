@@ -18,6 +18,79 @@ pub(super) use custody_and_payload::*;
 pub(super) use frame_policy::*;
 pub(super) use random_and_selection::*;
 
+/// Reports whether `topology` declares no network or spatial fault objects.
+fn network_topology_is_inert(topology: &crucible_engine::model::WorldFaultTopology) -> bool {
+    topology.network_interfaces.is_empty()
+        && topology.network_segments.is_empty()
+        && topology.network_media.is_empty()
+        && topology.network_forwarders.is_empty()
+        && topology.network_queues.is_empty()
+        && topology.network_paths.is_empty()
+        && topology.network_attachments.is_empty()
+        && topology.network_contact_plans.is_empty()
+        && topology.network_policy_artifacts.is_empty()
+        && topology.mobile_endpoints.is_empty()
+}
+
+/// Reports whether the network adapter holds no active runtime effect state.
+fn network_effect_state_is_inert(state: &NetworkEffectRuntimeState) -> bool {
+    state.token_buckets.is_empty()
+        && state.queues.is_empty()
+        && state.burst_states.is_empty()
+        && state.state_machines.is_empty()
+        && state.connection_tables.is_empty()
+        && state.shared_media.is_empty()
+        && state.backpressure.is_empty()
+        && state.custody_queues.is_empty()
+        && state.contact_services.is_empty()
+        && state.boundary.is_empty()
+}
+
+/// Allocation-free check matching `FaultObjectId::parse` validity rules.
+fn is_valid_fault_object_id(value: &str) -> bool {
+    const MAX_BYTES: usize = 96;
+    if value.is_empty() || value.len() > MAX_BYTES || !value.is_ascii() {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_lowercase() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut previous_hyphen = false;
+    for byte in bytes {
+        let hyphen = *byte == b'-';
+        if !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || hyphen)
+            || (hyphen && previous_hyphen)
+        {
+            return false;
+        }
+        previous_hyphen = hyphen;
+    }
+    true
+}
+
+/// Reports whether every frame in `outputs` requires no fault-path processing
+/// when the interceptor itself is completely inert.
+fn outputs_allow_inert_fast_path(
+    outputs: &[crucible_engine::BackendNetworkOutput],
+    frontier: VirtualTime,
+) -> bool {
+    outputs.iter().all(|output| {
+        frontier.ticks >= output.fault_continuation.cursor().not_before_ticks()
+            && output
+                .fault_continuation
+                .cursor()
+                .route_path_version()
+                .is_none()
+            && output
+                .fault_continuation
+                .forced_route_destination()
+                .is_none()
+            && output.payload.len() >= 6
+            && is_valid_fault_object_id(&output.source.name)
+    })
+}
+
 impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
     for ProductionFaultNetworkInterceptor
 {
@@ -35,27 +108,106 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault evaluation cursor lock is poisoned"),
             })?;
-        let cursor_before = *cursor;
         let shared_runtime = Arc::clone(&self.runtime);
         let mut runtime = shared_runtime
             .lock()
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault runtime lock is poisoned"),
             })?;
+
+        // Fast path: when there are no frames to intercept, or when the network
+        // fault runtime, campaign replay, effect state, and topology/spatial
+        // registries are completely inert, avoid cloning the scheduler, pending
+        // queue, cursor, and frame payloads.
+        let is_empty_outputs = outputs.is_empty();
+        let is_inert_batch = !is_empty_outputs
+            && self.campaign_replay.is_none()
+            && self.campaign_effect_replay.is_none()
+            && network_topology_is_inert(&self.topology)
+            && network_effect_state_is_inert(&self.effect_state)
+            && runtime.scenario_seed().is_none()
+            && runtime.host_state().is_empty()
+            && outputs_allow_inert_fast_path(outputs, frontier);
+        if is_empty_outputs || is_inert_batch {
+            let search_choices = runtime.drain_search_choices();
+            if search_choices.is_empty() {
+                let mut journal =
+                    self.observations
+                        .lock()
+                        .map_err(|_| SchedulerError::BoundaryViolation {
+                            message: String::from(
+                                "production fault observation journal lock is poisoned",
+                            ),
+                        })?;
+                let observations =
+                    journal.drain_ready(loop_impl.condition_event_log_prefix().point().at().ticks);
+                if observations.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut staged_scheduler = loop_impl.clone();
+                let append = staged_scheduler.append_fault_observations(observations)?;
+                *loop_impl = staged_scheduler;
+                return Ok(vec![append]);
+            }
+
+            let mut staged_scheduler = loop_impl.clone();
+            staged_scheduler.record_pending_signal_fault_search_frontiers(search_choices)?;
+            let mut journal =
+                self.observations
+                    .lock()
+                    .map_err(|_| SchedulerError::BoundaryViolation {
+                        message: String::from(
+                            "production fault observation journal lock is poisoned",
+                        ),
+                    })?;
+            let observations = journal.drain_ready(
+                staged_scheduler
+                    .condition_event_log_prefix()
+                    .point()
+                    .at()
+                    .ticks,
+            );
+            let appends = if observations.is_empty() {
+                Vec::new()
+            } else {
+                vec![staged_scheduler.append_fault_observations(observations)?]
+            };
+            *loop_impl = staged_scheduler;
+            return Ok(appends);
+        }
+
+        let mut cursor_rollback = cursor.begin_rollback();
         let mut staged_scheduler = loop_impl.clone();
         let mut staged_pending = pending_outputs.clone();
         let source_outputs = outputs.clone();
-        let mut routed = Vec::new();
+        let mut routed = Vec::with_capacity(source_outputs.len());
+        let mut dropped_messages = Vec::new();
         let mut observation_batches = Vec::new();
         let mut next_wakeup_ticks = None;
         let mut runtime_committed = false;
-        let mut staged_effect_state = self.effect_state.clone();
+        let mut staged_effect_state = Arc::clone(&self.effect_state);
         let mut staged_campaign_records = Vec::new();
         let mut staged_campaign_replay_cursor = self.campaign_effect_replay_cursor;
         let staged = (|| {
             for output in source_outputs {
-                'route: for route in staged_scheduler.resolve_backend_network_routes(&output)? {
-                    let mut output = output.clone();
+                let routes = staged_scheduler.resolve_backend_network_routes(&output)?;
+                let route_count = routes.len();
+                let mut output_slot = Some(output);
+                'route: for (route_index, route) in routes.into_iter().enumerate() {
+                    let mut output = if route_index + 1 == route_count {
+                        output_slot
+                            .take()
+                            .ok_or_else(|| SchedulerError::BoundaryViolation {
+                                message: String::from("network output route ownership exhausted"),
+                            })?
+                    } else {
+                        output_slot
+                            .as_ref()
+                            .ok_or_else(|| SchedulerError::BoundaryViolation {
+                                message: String::from("network output route ownership exhausted"),
+                            })?
+                            .clone()
+                    };
                     output.route = Some(route.clone());
                     let mut stages = self
                     .topology
@@ -139,6 +291,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                     let mut admitted = true;
                     let mut resolved_effects =
                         output.fault_continuation.resolved_frame_effects().clone();
+                    let mut cached_destination: Option<FaultObjectId> = None;
                     for stage in &stages {
                         for phase in stage.phases().iter().copied() {
                             if output
@@ -148,6 +301,20 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                             {
                                 continue;
                             }
+                            let destination = match cached_destination.as_ref() {
+                                Some(destination) => destination.clone(),
+                                None => {
+                                    let parsed = FaultObjectId::parse(&route.destination.name)
+                                        .map_err(|error| SchedulerError::BoundaryViolation {
+                                            message: format!(
+                                                "network frame recipient `{}` is not a canonical fault object: {error}",
+                                                route.destination.name
+                                            ),
+                                        })?;
+                                    cached_destination = Some(parsed.clone());
+                                    parsed
+                                }
+                            };
                             let length_bytes =
                                 u64::try_from(output.payload.len()).map_err(|_error| {
                                     SchedulerError::BoundaryViolation {
@@ -156,17 +323,10 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                         ),
                                     }
                                 })?;
+                            let payload_digest = ContentHash::from_bytes(&output.payload);
                             let payload = OpportunityPayload::NetworkFrame {
                                 producer: producer.clone(),
-                                destination: FaultObjectId::parse(&route.destination.name)
-                                    .map_err(|error| {
-                                        SchedulerError::BoundaryViolation {
-                                        message: format!(
-                                            "network frame recipient `{}` is not a canonical fault object: {error}",
-                                            route.destination.name
-                                        ),
-                                        }
-                                    })?,
+                                destination,
                                 producer_sequence: output.sequence,
                                 protocol_expansion_path: output
                                     .fault_continuation
@@ -183,7 +343,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                     .forwarding_mutation_path()
                                     .to_vec(),
                                 length_bytes,
-                                payload_digest: ContentHash::from_bytes(&output.payload),
+                                payload_digest,
                             };
                             let opportunity = FaultOpportunity::new(
                                 stage.target.clone(),
@@ -195,7 +355,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                 },
                                 output.sequence,
                                 Some(stage.direction),
-                                payload.clone(),
+                                payload,
                             )
                             .map_err(|error| {
                                 SchedulerError::BoundaryViolation {
@@ -204,7 +364,8 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                     ),
                                 }
                             })?;
-                            let sequence = cursor.next_sequence(frontier.ticks)?;
+                            let sequence = cursor
+                                .next_sequence_recorded(frontier.ticks, &mut cursor_rollback)?;
                             let host_before = runtime.host_state().clone();
                             let evaluation = runtime
                                 .evaluate_opportunity(
@@ -240,15 +401,22 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                 )?;
                             let mut evaluation_observations = evaluation.observations;
                             evaluation_observations.extend(transition_observations);
-                            observation_batches.push((sequence.journal, evaluation_observations));
+                            if !evaluation_observations.is_empty() {
+                                observation_batches
+                                    .push((sequence.journal, evaluation_observations));
+                            }
                             let mut frame_actions = Vec::new();
-                            staged_effect_state.boundary.apply_frame(
-                                opportunity.target(),
-                                output.fault_continuation.cursor().route_path_version(),
-                                &self.topology,
-                                frontier.ticks,
-                                &mut resolved_effects,
-                            )?;
+                            if !staged_effect_state.boundary.is_empty() {
+                                Arc::make_mut(&mut staged_effect_state)
+                                    .boundary
+                                    .apply_frame(
+                                        opportunity.target(),
+                                        output.fault_continuation.cursor().route_path_version(),
+                                        &self.topology,
+                                        frontier.ticks,
+                                        &mut resolved_effects,
+                                    )?;
+                            }
                             for action in runtime.host_state().matching(opportunity.target(), phase)
                             {
                                 if output.fault_continuation.preserves_availability(
@@ -324,7 +492,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                     "active network frame action is absent from the production implementation registry: {error}"
                                 ),
                             })?;
-                            let campaign_precondition = ContentHash::from_bytes(&output.payload);
+                            let campaign_precondition = payload_digest;
                             let application = if !frame_actions.is_empty() {
                                 let base_rate_bps = output
                                     .route
@@ -359,7 +527,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                         }
                                         })?,
                                     &self.topology,
-                                    &mut staged_effect_state,
+                                    Arc::make_mut(&mut staged_effect_state),
                                     &mut staged_pending,
                                     base_rate_bps,
                                     repeated_phase_effect,
@@ -485,6 +653,13 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                 )?;
                                 next_wakeup_ticks =
                                     earliest_wakeup(next_wakeup_ticks, response_wakeup);
+                                dropped_messages.push(crucible_engine::NetworkMessageDrop {
+                                    at: frontier,
+                                    from: output.source.clone(),
+                                    to: route.destination.clone(),
+                                    link: route.link.clone(),
+                                    reason: String::from("typed-reject"),
+                                });
                                 continue 'route;
                             }
                             if let Some(recipients) = application.forwarding_recipients.as_ref() {
@@ -556,6 +731,14 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                             self.resource_limits,
                                         )?;
                                     }
+                                } else {
+                                    dropped_messages.push(crucible_engine::NetworkMessageDrop {
+                                        at: frontier,
+                                        from: output.source.clone(),
+                                        to: route.destination.clone(),
+                                        link: route.link.clone(),
+                                        reason: String::from("fault-drop"),
+                                    });
                                 }
                                 continue 'route;
                             }
@@ -601,12 +784,40 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                             .fault_continuation
                             .set_resolved_frame_effects(resolved_effects);
                         routed.push(output);
+                    } else {
+                        dropped_messages.push(crucible_engine::NetworkMessageDrop {
+                            at: frontier,
+                            from: output.source.clone(),
+                            to: route.destination.clone(),
+                            link: route.link.clone(),
+                            reason: String::from("network-availability"),
+                        });
                     }
                 }
             }
-            if next_wakeup_ticks.is_some() {
-                staged_scheduler.set_signal_fault_wakeup(next_wakeup_ticks)?;
-            }
+            let frontier_ticks = staged_scheduler.frontier().ticks;
+            let runtime_wakeup = runtime.next_wakeup_after(frontier_ticks).map_err(|error| {
+                SchedulerError::BoundaryViolation {
+                    message: format!("compute signal fault wakeup after network routing: {error}"),
+                }
+            })?;
+            let boundary_wakeup = staged_effect_state
+                .boundary
+                .next_wakeup_ticks(frontier_ticks)
+                .filter(|ticks| *ticks > frontier_ticks);
+            let pending_network_wakeup = staged_pending
+                .iter()
+                .map(|output| output.fault_continuation.cursor().not_before_ticks())
+                .filter(|ticks| *ticks > frontier_ticks)
+                .min();
+            let merged_wakeup = earliest_wakeup(
+                runtime_wakeup,
+                earliest_wakeup(
+                    boundary_wakeup,
+                    earliest_wakeup(pending_network_wakeup, next_wakeup_ticks),
+                ),
+            );
+            staged_scheduler.set_signal_fault_wakeup(merged_wakeup)?;
             staged_scheduler
                 .record_pending_signal_fault_search_frontiers(runtime.drain_search_choices())?;
             let mut journal =
@@ -629,11 +840,13 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                     .at()
                     .ticks,
             );
-            let appends = if observations.is_empty() {
-                Vec::new()
-            } else {
-                vec![staged_scheduler.append_fault_observations(observations)?]
-            };
+            let mut appends = Vec::new();
+            if !observations.is_empty() {
+                appends.push(staged_scheduler.append_fault_observations(observations)?);
+            }
+            if !dropped_messages.is_empty() {
+                appends.push(staged_scheduler.append_message_dropped_events(dropped_messages)?);
+            }
             Ok(appends)
         })();
         let appends = match staged {
@@ -642,7 +855,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                 if runtime_committed {
                     runtime.poison();
                 } else {
-                    *cursor = cursor_before;
+                    cursor.rollback(cursor_rollback);
                     runtime.set_external_effect_count(
                         u64::try_from(self.campaign_records.len()).map_err(|_| {
                             SchedulerError::BoundaryViolation {
@@ -1132,3 +1345,270 @@ fn apply_network_frame_actions_with_limits(
 #[cfg(test)]
 #[path = "route_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+// crucible-lint: allow panic-shortcut -- unit tests use expect for failure localization.
+#[allow(clippy::expect_used)]
+mod inert_fast_path_tests {
+    use super::*;
+    use crucible_engine::model::{SignalBoundarySnapshot, SignalId, WorldNetworkSegmentKind};
+    use crucible_engine::{
+        BackendNetworkOutput, Icount, LinkDef, MemoryDagStore, NodeId, NodeTemplate, ReadyPoint,
+        SchedulerLivenessScenario, SimInstant, VmArchitecture, WhiteBoxPolicy, World,
+        WorldIoLayoutPolicy, WorldNode, deterministic_node_mac,
+    };
+    use crucible_qemu_host::ProductionFaultRuntime;
+
+    fn test_vm_node(name: &str) -> WorldNode {
+        WorldNode {
+            id: NodeId {
+                name: String::from(name),
+            },
+            arch: VmArchitecture::X86_64,
+            memory_mib: 128,
+            cmdline: String::from("console=ttyS0"),
+            kernel: None,
+            initrd: None,
+            root_image: None,
+            smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+            ready_point: ReadyPoint::AgentSignal,
+            white_box: WhiteBoxPolicy::Enabled,
+        }
+    }
+
+    fn inert_world_and_scheduler() -> (World, SingleScheduler) {
+        let left = test_vm_node("left");
+        let right = test_vm_node("right");
+        let link = LinkDef::new(left.id.clone(), right.id.clone()).expect("link");
+        let world = World::from_nodes_and_links(vec![left, right], vec![link]).expect("world");
+        let scenario = SchedulerLivenessScenario::from_runnable_world(
+            "inert-network-fast-path",
+            16,
+            SimInstant {
+                ticks: 128 * crucible_engine::model::SIM_TICKS_PER_NS,
+            },
+            0,
+            &world,
+        );
+        let scheduler = SingleScheduler::from_world(
+            scenario,
+            &world,
+            &MemoryDagStore::new(),
+            WorldIoLayoutPolicy::default(),
+        )
+        .expect("scheduler");
+        (world, scheduler)
+    }
+
+    fn test_frame(source: &str, destination: &str, sequence: u64) -> BackendNetworkOutput {
+        let dest = NodeId {
+            name: String::from(destination),
+        };
+        let mut payload = vec![0_u8; 14];
+        payload[..6].copy_from_slice(&deterministic_node_mac(&dest));
+        BackendNetworkOutput {
+            source: NodeId {
+                name: String::from(source),
+            },
+            destination: dest,
+            emit_icount: Icount { retired: 0 },
+            sequence,
+            payload,
+            route: None,
+            fault_continuation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn fault_object_id_fast_validator_matches_canonical_parser() {
+        let max_valid = "a".repeat(96);
+        let over_max = "a".repeat(97);
+        let cases = [
+            "",
+            "a",
+            "left",
+            "router-a",
+            "node-01",
+            "1-leading-digit",
+            "-leading-hyphen",
+            "trailing-hyphen-",
+            "double--hyphen",
+            "UpperCase",
+            "under_score",
+            "non-ascii-\u{00e9}",
+            max_valid.as_str(),
+            over_max.as_str(),
+        ];
+        for candidate in cases {
+            assert_eq!(
+                is_valid_fault_object_id(candidate),
+                FaultObjectId::parse(candidate).is_ok(),
+                "mismatch for candidate `{candidate}`"
+            );
+        }
+    }
+
+    #[test]
+    fn inert_fast_path_handles_empty_and_valid_batches_without_cursor_or_frame_mutation() {
+        let (world, mut scheduler) = inert_world_and_scheduler();
+        let mut nodes = QemuNodeSet::new();
+        let runtime = ProductionFaultRuntime::new(
+            crucible_engine::model::FaultSignalPlan::empty(),
+            None,
+            SignalBoundarySnapshot::default(),
+            ContentHash::from_bytes(b"inert-fast-path"),
+            super::super::fault_implementation::test_host_manifests(),
+            &nodes,
+        )
+        .expect("inert runtime");
+        let mut interceptor = ProductionFaultNetworkInterceptor::new(
+            runtime,
+            world.fault_topology().clone(),
+            world.links().to_vec(),
+        );
+        let mut pending = Vec::new();
+
+        // Empty batch returns immediately with zero appends and untouched cursor.
+        let mut empty_outputs = Vec::new();
+        let empty_appends = interceptor
+            .intercept_network_outputs(
+                &mut scheduler,
+                &mut nodes,
+                VirtualTime { ticks: 10 },
+                &mut pending,
+                &mut empty_outputs,
+            )
+            .expect("empty batch succeeds");
+        assert!(empty_appends.is_empty());
+        assert!(
+            interceptor
+                .shared_cursor()
+                .lock()
+                .expect("cursor")
+                .last_coordinate()
+                .is_none()
+        );
+
+        // Non-empty valid batch on an inert interceptor passes through untouched.
+        let frame = test_frame("left", "right", 1);
+        let expected_payload = frame.payload.clone();
+        let mut outputs = vec![frame];
+        let appends = interceptor
+            .intercept_network_outputs(
+                &mut scheduler,
+                &mut nodes,
+                VirtualTime { ticks: 10 },
+                &mut pending,
+                &mut outputs,
+            )
+            .expect("inert batch succeeds");
+        assert!(appends.is_empty());
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].payload, expected_payload);
+        assert!(pending.is_empty());
+        assert!(
+            interceptor
+                .shared_cursor()
+                .lock()
+                .expect("cursor")
+                .last_coordinate()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn inert_fast_path_falls_through_and_fails_closed_for_early_resume_and_truncated_frame() {
+        let (world, mut scheduler) = inert_world_and_scheduler();
+        let mut nodes = QemuNodeSet::new();
+        let runtime = ProductionFaultRuntime::new(
+            crucible_engine::model::FaultSignalPlan::empty(),
+            None,
+            SignalBoundarySnapshot::default(),
+            ContentHash::from_bytes(b"inert-fail-closed"),
+            super::super::fault_implementation::test_host_manifests(),
+            &nodes,
+        )
+        .expect("inert runtime");
+        let mut interceptor = ProductionFaultNetworkInterceptor::new(
+            runtime,
+            world.fault_topology().clone(),
+            world.links().to_vec(),
+        );
+        let mut pending = Vec::new();
+
+        // A frame resumed before its adapter release coordinate must fail closed.
+        let mut early = test_frame("left", "right", 1);
+        early
+            .fault_continuation
+            .cursor_mut()
+            .defer_until(50, ContentHash::from_bytes(b"defer"));
+        let mut early_outputs = vec![early];
+        let early_err = interceptor
+            .intercept_network_outputs(
+                &mut scheduler,
+                &mut nodes,
+                VirtualTime { ticks: 10 },
+                &mut pending,
+                &mut early_outputs,
+            )
+            .expect_err("early frame must fail closed");
+        assert!(
+            early_err
+                .to_string()
+                .contains("before its adapter release coordinate"),
+            "unexpected error: {early_err}"
+        );
+
+        // A frame shorter than an Ethernet header must fail closed.
+        let mut short = test_frame("left", "right", 2);
+        short.payload = vec![0_u8; 3];
+        let mut short_outputs = vec![short];
+        let short_err = interceptor
+            .intercept_network_outputs(
+                &mut scheduler,
+                &mut nodes,
+                VirtualTime { ticks: 10 },
+                &mut pending,
+                &mut short_outputs,
+            )
+            .expect_err("truncated frame must fail closed");
+        assert!(
+            short_err
+                .to_string()
+                .contains("shorter than an Ethernet header"),
+            "unexpected error: {short_err}"
+        );
+    }
+
+    #[test]
+    fn active_network_or_spatial_topology_disables_inert_fast_path() {
+        let default_topology = crucible_engine::model::WorldFaultTopology::default();
+        assert!(network_topology_is_inert(&default_topology));
+
+        let mut spatial_topology = default_topology.clone();
+        spatial_topology
+            .mobile_endpoints
+            .push(crucible_engine::model::WorldMobileEndpoint {
+                id: SignalId::parse("mobile-left").expect("id"),
+                node: SignalId::parse("left").expect("node"),
+                truth_trajectory: SignalId::parse("traj-sig").expect("signal"),
+            });
+        assert!(!network_topology_is_inert(&spatial_topology));
+
+        let mut segment_topology = default_topology;
+        segment_topology
+            .network_segments
+            .push(crucible_engine::model::WorldNetworkSegment {
+                id: SignalId::parse("seg-a").expect("seg"),
+                kind: WorldNetworkSegmentKind::Ethernet,
+                interface_a: SignalId::parse("left-nic").expect("a"),
+                interface_b: SignalId::parse("right-nic").expect("b"),
+                minimum_latency_nanos: 1,
+                mtu_bytes: 1500,
+                medium: None,
+                forwarders: Vec::new(),
+                fault_domains: Vec::new(),
+            });
+        assert!(!network_topology_is_inert(&segment_topology));
+    }
+}

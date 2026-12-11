@@ -42,7 +42,7 @@ pub const MAX_FINDING_MINIMIZATION_ATTEMPTS: usize = 4_096;
 /// Maximum execution-model policy bytes retained by one minimization trace.
 pub const MAX_FINDING_MINIMIZATION_POLICY_BYTES: usize = 64 * 1024;
 /// Maximum unique static bytes retained by one finding's replay captures.
-pub const MAX_FINDING_REPLAY_PUBLICATION_STATIC_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_FINDING_REPLAY_PUBLICATION_STATIC_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 /// Role-tagged exact-checkpoint accelerators retained by one finding cluster.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

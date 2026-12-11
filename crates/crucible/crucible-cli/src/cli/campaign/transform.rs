@@ -428,35 +428,38 @@ fn render_packed_repack(
     report: &PackedRepackReportView,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| transform_error(format!("encode packed repack report: {error}"))),
-        OutputFormat::Table => Ok(format!(
-            "operation={} phase={:?} configuration={} node={} plan={} journal={} replayed={} before-generation={} after-generation={}",
-            report.operation,
-            report.phase,
-            report.configuration,
-            report.node,
-            report.plan,
-            report.journal,
-            report.replayed,
-            report.before.generation,
-            report
-                .after
-                .map(|accounting| accounting.generation.to_string())
-                .unwrap_or_else(|| String::from("none")),
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| operation | {} |\n| phase | {:?} |\n| configuration | `{}` |\n| node | `{}` |\n| plan | `{}` |\n| journal | `{}` |\n| replayed | {} |",
-            report.operation,
-            report.phase,
-            report.configuration,
-            report.node,
-            report.plan,
-            report.journal,
-            report.replayed,
-        )),
-    }
+    render_compact_structured(
+        report,
+        format,
+        "encode packed repack report",
+        |human| match human {
+            OutputFormat::Table => Ok(format!(
+                "operation={} phase={:?} configuration={} node={} plan={} journal={} replayed={} before-generation={} after-generation={}",
+                report.operation,
+                report.phase,
+                report.configuration,
+                report.node,
+                report.plan,
+                report.journal,
+                report.replayed,
+                report.before.generation,
+                report
+                    .after
+                    .map(|accounting| accounting.generation.to_string())
+                    .unwrap_or_else(|| String::from("none")),
+            )),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| operation | {} |\n| phase | {:?} |\n| configuration | `{}` |\n| node | `{}` |\n| plan | `{}` |\n| journal | `{}` |\n| replayed | {} |",
+                report.operation,
+                report.phase,
+                report.configuration,
+                report.node,
+                report.plan,
+                report.journal,
+                report.replayed,
+            )),
+        },
+    )
 }
 
 fn encode_bytes(bytes: &[u8]) -> String {

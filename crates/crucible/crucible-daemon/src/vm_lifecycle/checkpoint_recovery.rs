@@ -151,14 +151,12 @@ fn remove_staging_directories(
         removed = true;
     }
     if removed {
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                loop_factory_error(format!(
-                    "flush reconciled {role} staging directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
+        crate::anchored_fs::sync_directory(parent).map_err(|error| {
+            loop_factory_error(format!(
+                "flush reconciled {role} staging directory {}: {error}",
+                parent.display()
+            ))
+        })?;
     }
     Ok(())
 }

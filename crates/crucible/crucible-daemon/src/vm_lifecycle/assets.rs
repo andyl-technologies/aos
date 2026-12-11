@@ -204,6 +204,82 @@ pub(super) fn validate_guest_asset_references(
     )
 }
 
+/// Validates declared kernel and root-image references and returns the
+/// authenticated BLAKE3 digest of `guest_assets.root_image` in a single read.
+pub(super) fn validate_guest_assets_and_hash_root(
+    vm: &crucible_engine::WorldNode,
+    guest_assets: &ProductionVmGuestAssets,
+) -> Result<ContentHash, LifecycleApiError> {
+    validate_guest_asset_reference(&vm.id, "kernel", vm.kernel, &guest_assets.kernel)?;
+    let actual = hash_file(&guest_assets.root_image).map_err(|error| {
+        loop_factory_error(format!(
+            "hash immutable root image for production node `{}` from {}: {error}",
+            vm.id.name,
+            guest_assets.root_image.display()
+        ))
+    })?;
+    if let Some(expected) = vm.root_image
+        && expected.hash() != actual
+    {
+        return Err(loop_factory_error(format!(
+            "production node `{}` declares root image {} but selected file {} hashes to blake3:{}",
+            vm.id.name,
+            expected.to_uri(),
+            guest_assets.root_image.display(),
+            actual.to_hex()
+        )));
+    }
+    Ok(actual)
+}
+
+/// Validates guest assets on hot-fork child adoption when the large immutable
+/// root image has already been authenticated via its pinned disk basis.
+///
+/// The scenario's `ScenarioDef` identity and the source world's guest config
+/// have already been authenticated before child construction. For large
+/// kernels (`> IMMUTABLE_STAT_FAST_PATH_MIN_BYTES`), verifying that the kernel
+/// path still resolves to a regular file avoids re-hashing tens of megabytes
+/// on every fork; small kernels and any declared root-image mismatch are still
+/// validated fail-closed.
+#[cfg(target_os = "linux")]
+pub(super) fn validate_hot_fork_guest_assets_with_authenticated_boot(
+    vm: &crucible_engine::WorldNode,
+    guest_assets: &ProductionVmGuestAssets,
+    authenticated_boot_content: ContentHash,
+) -> Result<ContentHash, LifecycleApiError> {
+    if vm.kernel.is_some() {
+        let metadata = fs::metadata(&guest_assets.kernel).map_err(|error| {
+            loop_factory_error(format!(
+                "read kernel for production node `{}` from {}: {error}",
+                vm.id.name,
+                guest_assets.kernel.display()
+            ))
+        })?;
+        if !metadata.is_file() {
+            return Err(loop_factory_error(format!(
+                "kernel for production node `{}` at {} is not a regular file",
+                vm.id.name,
+                guest_assets.kernel.display()
+            )));
+        }
+        if metadata.len() <= hot_fork::disk_basis::IMMUTABLE_STAT_FAST_PATH_MIN_BYTES {
+            validate_guest_asset_reference(&vm.id, "kernel", vm.kernel, &guest_assets.kernel)?;
+        }
+    }
+    if let Some(expected) = vm.root_image
+        && expected.hash() != authenticated_boot_content
+    {
+        return Err(loop_factory_error(format!(
+            "production node `{}` declares root image {} but selected file {} hashes to blake3:{}",
+            vm.id.name,
+            expected.to_uri(),
+            guest_assets.root_image.display(),
+            authenticated_boot_content.to_hex()
+        )));
+    }
+    Ok(authenticated_boot_content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +480,92 @@ mod tests {
             Seed::from_u64(3),
         )?;
         assert!(config.portable_replay_asset_paths(&scenario).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn single_pass_and_hot_fork_asset_validation_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let kernel = directory.path().join("kernel");
+        let root_image = directory.path().join("root.img");
+        fs::write(&kernel, b"kernel-bytes")?;
+        fs::write(&root_image, b"root-image-bytes")?;
+        let assets = ProductionVmGuestAssets {
+            kernel: kernel.clone(),
+            root_image: root_image.clone(),
+            kernel_cmdline_prefix: None,
+        };
+
+        let matching = test_node(b"kernel-bytes", b"root-image-bytes");
+        let expected_root = ContentHash::from_bytes(b"root-image-bytes");
+        assert_eq!(
+            validate_guest_assets_and_hash_root(&matching, &assets)?,
+            expected_root
+        );
+
+        let wrong_root = test_node(b"kernel-bytes", b"different-root");
+        let error = validate_guest_assets_and_hash_root(&wrong_root, &assets)
+            .err()
+            .ok_or("mismatched root image unexpectedly passed single-pass check")?;
+        assert!(error.to_string().contains("declares root image blake3:"));
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                validate_hot_fork_guest_assets_with_authenticated_boot(
+                    &matching,
+                    &assets,
+                    expected_root
+                )?,
+                expected_root
+            );
+            assert!(
+                validate_hot_fork_guest_assets_with_authenticated_boot(
+                    &wrong_root,
+                    &assets,
+                    expected_root
+                )
+                .is_err()
+            );
+            let wrong_small_kernel = test_node(b"different-kernel", b"root-image-bytes");
+            assert!(
+                validate_hot_fork_guest_assets_with_authenticated_boot(
+                    &wrong_small_kernel,
+                    &assets,
+                    expected_root
+                )
+                .is_err()
+            );
+
+            // Missing or non-regular kernel must always fail closed.
+            let dir_kernel = ProductionVmGuestAssets {
+                kernel: directory.path().to_path_buf(),
+                root_image: root_image.clone(),
+                kernel_cmdline_prefix: None,
+            };
+            assert!(
+                validate_hot_fork_guest_assets_with_authenticated_boot(
+                    &matching,
+                    &dir_kernel,
+                    expected_root
+                )
+                .is_err()
+            );
+            let missing_kernel = ProductionVmGuestAssets {
+                kernel: directory.path().join("missing-kernel"),
+                root_image,
+                kernel_cmdline_prefix: None,
+            };
+            assert!(
+                validate_hot_fork_guest_assets_with_authenticated_boot(
+                    &matching,
+                    &missing_kernel,
+                    expected_root
+                )
+                .is_err()
+            );
+        }
         Ok(())
     }
 }

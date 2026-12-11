@@ -443,13 +443,6 @@ impl CampaignRepository {
         request: &crate::PlannerRequest,
         response: &crate::PlannerResponse,
     ) -> Result<PlannerStepResult, CampaignRepositoryError> {
-        let authority = self
-            .planner_authority
-            .as_ref()
-            .ok_or_else(|| integrity("planner-authority-is-not-configured"))?;
-        if !response.verify(authority) || !response.submission().verify(authority) {
-            return Err(integrity("planner-response-authentication-failed"));
-        }
         response.validate_for(request)?;
         let submission = response.submission();
         self.accept_request_bound_planner_step(

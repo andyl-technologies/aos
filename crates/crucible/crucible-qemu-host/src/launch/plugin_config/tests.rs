@@ -193,3 +193,19 @@ fn selectable_catalog_requires_whitebox_mode() -> Result<(), Box<dyn std::error:
     );
     Ok(())
 }
+
+#[test]
+fn ninep_next_request_id_is_omitted_when_zero_and_appended_when_nonzero() {
+    let cold = QemuLaunchPluginConfig::new("/nix/store/plugin.so", 0);
+    assert_eq!(cold.ninep_next_request_id(), 0);
+    let cold_args = cold.plugin_args_raw();
+    assert!(!cold_args.contains("ninep_next_request_id"));
+
+    let restored = cold.with_ninep_next_request_id(7);
+    assert_eq!(restored.ninep_next_request_id(), 7);
+    assert_eq!(
+        restored.plugin_args_raw(),
+        format!("{cold_args},ninep_next_request_id=7")
+    );
+    assert_eq!(restored.validate(), Ok(()));
+}

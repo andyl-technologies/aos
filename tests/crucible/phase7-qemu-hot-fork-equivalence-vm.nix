@@ -3,7 +3,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.qemuHotForkEquivalenceVm",
-  campaignComposition ? null,
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
   source = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
@@ -66,20 +65,8 @@
       }
     ];
   };
-  cgroupRoot =
-    if campaignComposition == null
-    then "/sys/fs/cgroup/crucible"
-    else "/sys/fs/cgroup/crucible-phase9-hot-fork-equivalence";
-  resultPath =
-    if campaignComposition == null
-    then "/tmp/hot-fork-equivalence-result"
-    else "$out/result";
-  runtimeInputs = [
-    pkgs.coreutils
-    pkgs.e2fsprogs
-    pkgs.grep
-    pkgs.util-linux
-  ];
+  cgroupRoot = "/sys/fs/cgroup/crucible";
+  resultPath = "/tmp/hot-fork-equivalence-result";
   runtimeScript = ''
     set -eu
     cleanup_attempt_mount() {
@@ -91,7 +78,7 @@
       ${pkgs.grep}/bin/grep -Fxq "CONFIG_$option=y" ${pkgs.linux}/boot/config-*
     done
     mkdir -p /sys/fs/cgroup
-    ${lib.optionalString (campaignComposition == null) "${pkgs.util-linux}/bin/mount -t cgroup2 none /sys/fs/cgroup"}
+    ${pkgs.util-linux}/bin/mount -t cgroup2 none /sys/fs/cgroup
     echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
     mkdir ${cgroupRoot}
     echo '+cpu +memory +pids' > ${cgroupRoot}/cgroup.subtree_control
@@ -141,7 +128,7 @@
     ${pkgs.crucible}/bin/crucible-e2e-determinism-scenario \
       --populate-store /tmp/artifacts
 
-    for kernel in ${pkgs.linux}/boot/vmlinuz-*; do
+    for kernel in ${pkgs.linux-crucible}/boot/vmlinuz-*; do
       export CRUCIBLE_ATOMIC_WORLD_KERNEL="$kernel"
     done
     export CRUCIBLE_ATOMIC_WORLD_QEMU=${pkgs.qemu-crucible}/bin/qemu-system-x86_64
@@ -249,9 +236,11 @@
     ${pkgs.util-linux}/bin/umount /tmp/attempts
     trap - EXIT HUP INT TERM
   '';
-  authoritativeGate = testing.mkVMTest {
+in
+  testing.mkVMTest {
     name = "crucible-qemu-hot-fork-equivalence";
     memory = 8192;
+    headlessVcpuCount = 6;
     rootfsDeps = [
       flight
       guest
@@ -260,36 +249,11 @@
       pkgs.qemu-crucible
       pkgs.crucible-qemu-plugin
       pkgs.linux
+      pkgs.linux-crucible
       pkgs.e2fsprogs
       pkgs.coreutils
       pkgs.util-linux
       pkgs.grep
     ];
     testScript = runtimeScript;
-  };
-in
-  if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeInputs runtimeScript;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:hot-fork-equivalence";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "hot-fork-equivalence";
-      runtimeClosures = [
-        flight
-        guest
-        scenario
-        pkgs.crucible
-        pkgs.qemu-crucible
-        pkgs.crucible-qemu-plugin
-        pkgs.linux
-      ];
-      # Three 30-minute cases plus a bounded 30-minute boot, setup, and
-      # evidence-retention margin.
-      timeout = 7200;
-      memoryMiB = 8192;
-      varSizeMiB = 16384;
-    }
-  else authoritativeGate
+  }

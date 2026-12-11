@@ -1,10 +1,62 @@
 //! Real exact-restored guest progress after S3 outage and credential recovery.
 
-use super::super::super::live_s3_product::{GaragePauseGuard, write_credentials, write_store};
+use super::super::super::live_s3_product::{GaragePauseGuard, write_credentials};
 use super::*;
 use crucible_daemon::campaign_store_composition::{AwsSdkS3Client, AwsSdkS3ClientConfig};
 use crucible_qemu_host::QemuLaunchArtifactIdentity;
 use crucible_store::content_store::{S3BlobBackend, S3BlobBackendConfig, StoreS3EndpointId};
+
+fn write_streaming_s3_store(
+    fixture: &FlightFixture,
+    endpoint: &str,
+    bucket: &str,
+    prefix: &str,
+    credentials: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let refs = fixture._temporary.path().join("refs");
+    let objects = format!("{prefix}/product-{}", std::process::id());
+    fs::write(
+        &fixture.store,
+        format!(
+            r#"schema = "crucible.campaign-repository-store"
+version = 2
+root = "verified"
+admitted_kinds = ["campaign-fact", "campaign-snapshot", "merkle-node", "scenario", "configuration", "policy", "exact-manifest", "ram-extent", "disk-extent", "device-state", "observation", "finding", "projection", "trace"]
+ref_directory = {refs:?}
+
+[[s3_endpoints]]
+id = "live-product"
+region = "garage"
+endpoint_url = {endpoint:?}
+force_path_style = true
+credential_path = {credentials:?}
+maximum_queued_commands = 8
+maximum_in_flight_operations = 2
+maximum_retained_command_bytes = 134217728
+operation_timeout_ms = 30000
+strong_cas_conformance = true
+
+[[nodes]]
+id = "s3"
+[nodes.spec]
+kind = "s3"
+endpoint = "live-product"
+bucket = {bucket:?}
+prefix = {objects:?}
+maximum_logical_object_bytes = 67108864
+multipart_part_bytes = 5242880
+
+[[nodes]]
+id = "verified"
+[nodes.spec]
+kind = "verified"
+child = "s3"
+"#,
+        ),
+    )?;
+    fs::set_permissions(&fixture.store, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires packaged QEMU, exclusive Garage, cgroup-v2 and project quota inside the VM check"]
@@ -15,7 +67,7 @@ fn public_exact_paused_guest_recovers_from_s3_outage_and_expired_credentials()
     let access_key = std::env::var("AWS_ACCESS_KEY_ID")?;
     let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")?;
     write_credentials(&credentials, &access_key, &secret_key, None)?;
-    write_store(
+    write_streaming_s3_store(
         &fixture,
         &std::env::var("CRUCIBLE_S3_TEST_ENDPOINT")?,
         &std::env::var("CRUCIBLE_S3_TEST_BUCKET")?,
@@ -55,8 +107,13 @@ fn public_exact_paused_guest_recovers_from_s3_outage_and_expired_credentials()
         0x91,
     )?;
     let fast_request = accepted_branch_request(&fast)?;
-    let fast_attempt =
-        wait_for_new_completed_attempt(&fixture, &mut service, &known, &fast_request)?;
+    let fast_attempt = wait_for_new_completed_attempt_with_timeout(
+        &fixture,
+        &mut service,
+        &known,
+        &fast_request,
+        GUEST_CHOICE_ATTEMPT_WAIT,
+    )?;
     known.insert(fast_attempt);
     let fast_explanation = wait_for_attempt_observation(&fixture, fast_attempt)?;
     let fast_parent = json_string(&fast_explanation["observation"], "child_artifact")?;

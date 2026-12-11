@@ -77,10 +77,17 @@ Foundations:
 QEMU integration and transport:
 
 - [QEMU integration](qemu-integration.md): host-side launch and supervision.
+- [Bounded host RAM, paging, and scalable store](host-paged-ram.md):
+  `RamPolicy`, cgroup memory limits, SQLite heap controls, B-tree packed index,
+  `DecodeBudget`, bounded RPC resume payloads, and paused-boundary RAM paging.
 - [QEMU patch](qemu-patch.md): the atomic QEMU integration patch.
 - [QEMU plugin](qemu-plugin.md): the in-QEMU plugin.
 - [Shared-memory ABI](shmem-abi.md): the public data-plane layout.
 - [Control protocol](control-protocol.md): the host/plugin socket protocol.
+- [Universal simulation node contract (CNP/1)](node-contract.md): CNP/1
+  framing, exact versus quantized timing, `SimulationNode`,
+  `WorldActivationBarrier`, and the QEMU-SIM, `gem5 + DMTCP`, and opt-in KVM
+  providers.
 - [I/O sub-nodes](io-subnodes.md): deterministic disk, 9p, and network devices.
 - [Guest/host channel](guest-host-channel.md): the optional guest doorbell.
 
@@ -111,9 +118,8 @@ Exploration and debugging:
 
 Building and qualifying:
 
-- [Testing and gates](testing-and-gates.md): the layered determinism harness.
-- [Gate evidence scope](gate-evidence.md): component tests versus live QEMU
-  evidence.
+- [Testing and gates](testing-and-gates.md): the layered determinism harness
+  and live QEMU verification scope.
 - [Engineering standards](engineering-standards.md): Crucible-specific checks.
 - [Crate structure](crate-structure.md): crates, layers, and dependencies.
 - [Performance](performance.md): the cost model and measured checks.

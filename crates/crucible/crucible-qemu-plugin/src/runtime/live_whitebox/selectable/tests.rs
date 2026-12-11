@@ -421,7 +421,7 @@ fn deferred_transport_bound_rejects_before_catalog_mutation_or_forced_exit()
 }
 
 #[test]
-fn logical_restore_discards_priming_catalog_and_recovers_exact_continuation()
+fn logical_restore_discards_priming_catalog_and_recovers_exact_continuation_repeatedly()
 -> Result<(), Box<dyn std::error::Error>> {
     let plan = restored_plan()?;
     let mut state = live_state(&plan, reply_input())?;
@@ -432,12 +432,10 @@ fn logical_restore_discards_priming_catalog_and_recovers_exact_continuation()
     state.freeze()?;
     assert_eq!(state.catalog().total_completed_requests(), 0);
 
-    state.restore_continuation()?;
-    assert_eq!(state.catalog().to_plan()?, plan);
-    assert!(matches!(
-        state.restore_continuation(),
-        Err(LiveWhiteboxError::SelectableRestoreAlreadyApplied)
-    ));
+    for _generation in 1..=3 {
+        state.restore_continuation()?;
+        assert_eq!(state.catalog().to_plan()?, plan);
+    }
     Ok(())
 }
 

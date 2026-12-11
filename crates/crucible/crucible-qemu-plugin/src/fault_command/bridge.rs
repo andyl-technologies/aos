@@ -8,6 +8,12 @@ mod results;
 use initialization::initialization_stage;
 
 impl FaultCommandBridge {
+    /// Returns the shared-memory command ring header for lock-free unread checks.
+    #[must_use]
+    pub(crate) const fn command_ring_header(&self) -> NonNull<RingHeader> {
+        self.commands.ring
+    }
+
     /// Retains correlation until QEMU publishes a terminal command result.
     pub(super) fn retain_prepared_correlation(&mut self, result: &QemuFaultResult) -> bool {
         if result.status != FaultResultStatus::Prepared as u16 {

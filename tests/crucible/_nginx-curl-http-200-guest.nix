@@ -120,10 +120,58 @@ in
           ''}
 
           ip link set lo up
-          ip link set eth0 up
+          if ip link show eth0 >/dev/null 2>&1; then
+            ip link set eth0 up
+          fi
 
           cmdline=" $(cat /proc/cmdline) "
           case "$cmdline" in
+            *" crucible.hot_fork_mode=single "*)
+              block_prefix=$(dd if=/dev/vdb bs=18 count=1 2>/dev/null)
+              test "$block_prefix" = CRUCIBLE-BLOCK-OK
+              mount -t 9p -o trans=virtio,version=9p2000.L,msize=8192 crucible /mnt
+              ninep_content=$(cat /mnt/probe.txt)
+              test "$ninep_content" = CRUCIBLE-9P-OK
+
+              crucible-guest selectable register-u64 \
+                1 hot-fork.retry-quanta 1 9 2 3 quanta
+              crucible-guest setup-complete
+              crucible-guest measurement-begin hot-fork-window instance-1
+              crucible-guest semantic-marker hot-fork-window-begin instance-1
+              selection=$(crucible-guest selectable choose-u64 \
+                1 hot-fork.retry-quanta continuation/one 1 9 2)
+              test "$selection" = u64=7
+              mkdir -p /known-dirty
+              mount -t tmpfs -o size=8m tmpfs /known-dirty
+              dd if=/dev/zero of=/known-dirty/pages bs=4096 count=1024 2>/dev/null
+              crucible-guest metric-sample \
+                hot-fork-window instance-1 selected-retry u64 7
+              crucible-guest measurement-end hot-fork-window instance-1
+              crucible-guest semantic-marker hot-fork-window-end instance-1
+              crucible-guest sometimes \
+                hot-fork-continuation-complete \
+                'The selected continuation completed' \
+                1
+              while :; do
+                sleep 3600
+              done
+              ;;
+            *" crucible.hot_fork_mode=scaling "*)
+              crucible-guest selectable register-u64 \
+                1 hot-fork.retry-quanta 1 9 2 3 quanta
+              crucible-guest setup-complete
+              crucible-guest measurement-begin hot-fork-window instance-1
+              crucible-guest semantic-marker hot-fork-window-begin instance-1
+              for sequence in 1 2 3 4; do
+                selection=$(crucible-guest selectable choose-u64 \
+                  "$sequence" hot-fork.retry-quanta \
+                  "scaling/$sequence" 1 9 2)
+                test "$selection" = u64=7
+              done
+              while :; do
+                sleep 3600
+              done
+              ;;
             *" crucible.workload=httpd "*)
               ip address add 10.0.0.2/24 dev eth0
               ${pkgs.lib.optionalString strictHttpResponse ''
@@ -191,6 +239,26 @@ in
                   fi
                   if [ "${hotForkEquivalenceEnabled}" = 1 ] \
                     && [ "$selection_complete" = 0 ]; then
+                    # Allow peer VMs (such as io-probe) and shared-frontier
+                    # assertion observations to settle before pausing at the
+                    # pre-fault choice boundary.
+                    sleep 4
+                    # Populate the volatile block write cache before entering
+                    # the selectable choice boundary.
+                    dd if=/dev/zero of=/dev/vdb \
+                      bs=512 count=1 seek=8 conv=notrunc 2>/dev/null
+                    # Launch concurrent background HTTP requests so frames
+                    # remain queued in `shared-egress` when `choose-u64` pauses.
+                    for _n in 1 2 3 4 5; do
+                      (
+                        curl \
+                          --connect-timeout 30 \
+                          --max-time 60 \
+                          --output /dev/null \
+                          --silent \
+                          http://10.0.0.2:8080/ || true
+                      ) &
+                    done
                     (
                       while :; do
                         curl \
@@ -199,13 +267,11 @@ in
                           --output /dev/null \
                           --silent \
                           http://10.0.0.2:8080/ || true
-                        dd if=/dev/zero of=/dev/vdb \
-                          bs=512 count=1 seek=8 conv=notrunc 2>/dev/null
                       done
                     ) &
                     # Leave the routed queue and volatile cache live while the
                     # guest stops at the exact pre-fault choice boundary.
-                    sleep 2
+                    sleep 1
                     selection=$(crucible-guest selectable choose-u64 \
                       1 hot-fork.retry-quanta continuation/one 1 9 2)
                     test "$selection" = u64=7
@@ -223,13 +289,17 @@ in
                     selection_complete=1
                   fi
                   case "$cmdline" in
-                    *" continue=1 "*) ;;
+                    *" continue=1 "*)
+                      sleep 1
+                      ;;
                     *)
                       while :; do
                         sleep 3600
                       done
                       ;;
                   esac
+                else
+                  sleep 1
                 fi
               done
               ;;
@@ -253,52 +323,6 @@ in
                   break
                 fi
                 sleep 1
-              done
-              while :; do
-                sleep 3600
-              done
-              ;;
-            *" crucible.workload=hot-fork-single "*)
-              block_prefix=$(dd if=/dev/vdb bs=18 count=1 2>/dev/null)
-              test "$block_prefix" = CRUCIBLE-BLOCK-OK
-              mount -t 9p -o trans=virtio,version=9p2000.L,msize=8192 crucible /mnt
-              ninep_content=$(cat /mnt/probe.txt)
-              test "$ninep_content" = CRUCIBLE-9P-OK
-
-              crucible-guest selectable register-u64 \
-                1 hot-fork.retry-quanta 1 9 2 3 quanta
-              crucible-guest setup-complete
-              crucible-guest measurement-begin hot-fork-window instance-1
-              crucible-guest semantic-marker hot-fork-window-begin instance-1
-              selection=$(crucible-guest selectable choose-u64 \
-                1 hot-fork.retry-quanta continuation/one 1 9 2)
-              test "$selection" = u64=7
-              mkdir -p /known-dirty
-              mount -t tmpfs -o size=8m tmpfs /known-dirty
-              dd if=/dev/zero of=/known-dirty/pages bs=4096 count=1024 2>/dev/null
-              crucible-guest metric-sample \
-                hot-fork-window instance-1 selected-retry u64 7
-              crucible-guest measurement-end hot-fork-window instance-1
-              crucible-guest semantic-marker hot-fork-window-end instance-1
-              crucible-guest sometimes \
-                hot-fork-continuation-complete \
-                'The selected continuation completed' \
-                1
-              while :; do
-                sleep 3600
-              done
-              ;;
-            *" crucible.workload=hot-fork-scaling "*)
-              crucible-guest selectable register-u64 \
-                1 hot-fork.retry-quanta 1 9 2 3 quanta
-              crucible-guest setup-complete
-              crucible-guest measurement-begin hot-fork-window instance-1
-              crucible-guest semantic-marker hot-fork-window-begin instance-1
-              for sequence in 1 2 3 4; do
-                selection=$(crucible-guest selectable choose-u64 \
-                  "$sequence" hot-fork.retry-quanta \
-                  "scaling/$sequence" 1 9 2)
-                test "$selection" = u64=7
               done
               while :; do
                 sleep 3600

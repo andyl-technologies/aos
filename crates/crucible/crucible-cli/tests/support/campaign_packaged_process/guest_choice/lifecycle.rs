@@ -97,17 +97,10 @@ fn public_packaged_campaign_lifecycle_uses_only_cli() -> Result<(), Box<dyn Erro
     let running_snapshot = json_string(&running, "snapshot")?;
     let running_report = campaign_report(&fixture, &running_snapshot)?;
     assert!(json_u64(&running_report, "explored_attempts")? >= 3);
-    run_json(
-        connected_campaign(&fixture).args([
-            "pause",
-            CAMPAIGN,
-            "--expected",
-            &running_snapshot,
-            "--command",
-            &"a3".repeat(32),
-            "--active",
-            "drain",
-        ]),
+    pause_campaign_retrying_stale_snapshot(
+        &fixture,
+        &running_snapshot,
+        &"a3".repeat(32),
         "pause public campaign after finite branches",
     )?;
     let paused = campaign_status(&fixture)?;
@@ -142,17 +135,10 @@ fn public_packaged_campaign_lifecycle_uses_only_cli() -> Result<(), Box<dyn Erro
         LIFECYCLE_SELECTABLE_WAIT,
     )?;
     let resumed = campaign_status(&fixture)?;
-    run_json(
-        connected_campaign(&fixture).args([
-            "pause",
-            CAMPAIGN,
-            "--expected",
-            &json_string(&resumed, "snapshot")?,
-            "--command",
-            &"a5".repeat(32),
-            "--active",
-            "drain",
-        ]),
+    pause_campaign_retrying_stale_snapshot(
+        &fixture,
+        &json_string(&resumed, "snapshot")?,
+        &"a5".repeat(32),
         "pause resumed campaign before bounded expansion",
     )?;
     assert_eq!(campaign_status(&fixture)?["state"], "paused");
@@ -182,17 +168,10 @@ fn public_packaged_campaign_lifecycle_uses_only_cli() -> Result<(), Box<dyn Erro
         "terminal-success"
     );
     let pressure_running = campaign_status(&fixture)?;
-    run_json(
-        connected_campaign(&fixture).args([
-            "pause",
-            CAMPAIGN,
-            "--expected",
-            &json_string(&pressure_running, "snapshot")?,
-            "--command",
-            &"aa".repeat(32),
-            "--active",
-            "drain",
-        ]),
+    pause_campaign_retrying_stale_snapshot(
+        &fixture,
+        &json_string(&pressure_running, "snapshot")?,
+        &"aa".repeat(32),
         "pause after one budgeted campaign attempt",
     )?;
 
@@ -597,6 +576,46 @@ fn submit_bounded_choices(
     }
 
     Err("bounded branch remained stale across bounded snapshot reads".into())
+}
+
+fn pause_campaign_retrying_stale_snapshot(
+    fixture: &FlightFixture,
+    initial_snapshot: &str,
+    command_id: &str,
+    description: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut expected_snapshot = initial_snapshot.to_owned();
+    for attempt in 0..8 {
+        let output = connected_campaign(fixture)
+            .args([
+                "pause",
+                CAMPAIGN,
+                "--expected",
+                &expected_snapshot,
+                "--command",
+                command_id,
+                "--active",
+                "drain",
+            ])
+            .output()?;
+        if output.status.success() {
+            let _ = parse_json_output(output, description)?;
+            return Ok(());
+        }
+        if attempt < 7 && is_stale_snapshot_response(&output) {
+            let refreshed = campaign_status(fixture)?;
+            expected_snapshot = json_string(&refreshed, "snapshot")?;
+            continue;
+        }
+        return Err(format!(
+            "{description} failed with {}; stdout={}; stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Err(format!("{description} remained stale across snapshot reads").into())
 }
 
 fn acceptance_count_minimum(count: &Value) -> Result<u64, Box<dyn Error>> {

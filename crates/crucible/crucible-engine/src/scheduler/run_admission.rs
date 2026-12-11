@@ -17,34 +17,37 @@ mod input_replan;
 pub struct PreparedRunInputInventory {
     generation: NonZeroU64,
     next_input: Option<NodeCounter>,
-    // Retains every actual queue, device/link state, control record and cap,
-    // including sources that presently have no queued delivery.
-    _source: Arc<SingleScheduler>,
+    world: Option<ContentHash>,
+    node_time_mapping: Option<NodeTimeMapping>,
 }
 
 impl PreparedRunInputInventory {
     pub(super) fn complete_source(
-        source: Arc<SingleScheduler>,
+        source: &SingleScheduler,
+        node: &NodeId,
         generation: NonZeroU64,
         next_input: Option<NodeCounter>,
     ) -> Self {
+        let world = source.inventory_world.as_ref().map(|world| world.id());
+        let node_time_mapping = source
+            .vm_node_index(node)
+            .ok()
+            .map(|index| source.nodes[index].time_mapping);
         Self {
             generation,
             next_input,
-            _source: source,
+            world,
+            node_time_mapping,
         }
     }
 
     pub(super) fn fixed_input(
-        source: Arc<SingleScheduler>,
+        source: &SingleScheduler,
+        node: &NodeId,
         generation: NonZeroU64,
         at: NodeCounter,
     ) -> Self {
-        Self {
-            generation,
-            next_input: Some(at),
-            _source: source,
-        }
+        Self::complete_source(source, node, generation, Some(at))
     }
 
     /// Returns the checked publication revision that owns this enumeration.
@@ -59,10 +62,7 @@ impl PreparedRunInputInventory {
     /// modeled inputs; it does not authenticate native Source or RUN permission.
     #[must_use]
     pub fn world(&self) -> Option<ContentHash> {
-        self._source
-            .inventory_world
-            .as_ref()
-            .map(|world| world.id())
+        self.world
     }
 
     /// Returns the earliest known input in the backend's node-local logical ticks.
@@ -83,9 +83,10 @@ struct PreparedRunOwner {
     command: Option<PreemptionDecision>,
     control_token: NonZeroU64,
     context: [u64; 4],
-    // Keeps the original Configuration, authored Plan, effective topology,
-    // event-log prefix and complete planner state alive across internal waves.
-    _source: Arc<SingleScheduler>,
+    // Retains the original Configuration, authored Plan, effective topology,
+    // event-log offset, preemption requests, and node time mappings without
+    // cloning the event log or ceiling publication tables.
+    original_context: event_log::LineageContext,
 }
 
 /// Sealed semantic RUN authority and its current scheduler dispatch bounds.
@@ -151,13 +152,14 @@ impl PreparedRunAdmission {
             });
         }
 
-        let mapped = self
-            .input_inventory
-            ._source
-            .backend_effect_time(self.node(), key.virtual_time())
-            .map_err(|error| crate::BackendError::Rejected {
-                message: format!("input delivery coordinate cannot be projected: {error}"),
-            })?;
+        let mapped = project_vm_backend_effect_time(
+            self.node(),
+            self.input_inventory.node_time_mapping,
+            key.virtual_time(),
+        )
+        .map_err(|error| crate::BackendError::Rejected {
+            message: format!("input delivery coordinate cannot be projected: {error}"),
+        })?;
         if mapped.ticks != at.ticks {
             return Err(crate::BackendError::Rejected {
                 message: String::from(
@@ -266,7 +268,6 @@ impl SingleScheduler {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or_else(|| admission_error("RUN admission revision is exhausted"))?;
-        let source = Arc::new(self.clone());
         let next_input = self.prepared_run_next_input(node)?;
         if next_input.is_some_and(|input| input <= plan.before) {
             return Err(admission_error(
@@ -282,7 +283,7 @@ impl SingleScheduler {
             ));
         }
         let retained = previous.filter(|previous| {
-            let original = &previous.owner._source;
+            let original = &previous.owner.original_context;
             previous.owner.plan.node == plan.node
                 && previous.owner.command.as_ref() == command
                 && plan.before >= previous.owner.plan.before
@@ -291,7 +292,7 @@ impl SingleScheduler {
                 && original.configuration == self.configuration
                 && original.effective_topology == self.effective_topology
                 && original.topology_epoch == self.topology_epoch
-                && original.event_log.offset() == self.event_log.offset()
+                && original.event_log_offset == self.event_log.offset()
         });
         let owner = if let Some(previous) = retained {
             Arc::clone(&previous.owner)
@@ -305,8 +306,9 @@ impl SingleScheduler {
                 .map(|edge| (&edge.from, &edge.to, edge.minimum_latency.ticks))
                 .collect::<Vec<_>>();
             let material = serde_json::to_vec(&(
-                self.configuration.id(),
                 self.configuration.def.id(),
+                self.configuration.def.seed().bytes(),
+                self.configuration.schedule.rolling_digest(),
                 edges,
                 self.topology_epoch,
                 self.event_log.offset(),
@@ -328,16 +330,17 @@ impl SingleScheduler {
                 command: command.cloned(),
                 control_token: revision,
                 context,
-                _source: Arc::clone(&source),
+                original_context: event_log::LineageContext::capture(self),
             })
         };
         Ok(PreparedRunAdmission {
             owner,
-            input_inventory: PreparedRunInputInventory {
-                generation: revision,
+            input_inventory: PreparedRunInputInventory::complete_source(
+                self,
+                &plan.node.node,
+                revision,
                 next_input,
-                _source: source,
-            },
+            ),
             dispatch_horizon: ExecutionHorizon {
                 icount: Icount {
                     retired: plan.target_counter,
@@ -394,11 +397,12 @@ impl SingleScheduler {
             .ok_or_else(|| admission_error("cap readmission revision exhausted"))?;
         let admission = PreparedRunAdmission {
             owner: Arc::clone(&run.admission.owner),
-            input_inventory: PreparedRunInputInventory {
-                generation: revision,
+            input_inventory: PreparedRunInputInventory::complete_source(
+                self,
+                &run.plan.node.node,
+                revision,
                 next_input,
-                _source: Arc::new(self.clone()),
-            },
+            ),
             dispatch_horizon: ExecutionHorizon {
                 icount: Icount { retired: target },
             },
@@ -451,9 +455,7 @@ impl SingleScheduler {
         }
         // The planner's device horizon must still match the actual complete
         // device/link enumeration. A stale cache cannot mint known absence.
-        let mut checked = self.clone();
-        checked.refresh_device_horizons()?;
-        if checked.device_horizons != self.device_horizons {
+        if self.compute_device_horizons()? != self.device_horizons {
             return Err(admission_error(
                 "RUN input inventory has stale device horizons",
             ));
@@ -477,6 +479,34 @@ impl SingleScheduler {
             .collect::<Result<Vec<_>, _>>()
             .map(|values| values.into_iter().min())
     }
+}
+
+fn project_vm_backend_effect_time(
+    node: &NodeId,
+    time_mapping: Option<NodeTimeMapping>,
+    at: VirtualTime,
+) -> Result<VirtualTime, SchedulerError> {
+    let time_mapping = time_mapping.ok_or_else(|| SchedulerError::BoundaryViolation {
+        message: format!("node timing fault targets missing VM node: {}", node.name),
+    })?;
+    let target = SimInstant { ticks: at.ticks };
+    let counter = time_mapping
+        .counter_for_logical_time_ceil(target)
+        .map_err(SchedulerError::from)?;
+    let projected = time_mapping
+        .logical_time(counter)
+        .map_err(SchedulerError::from)?;
+    if projected != target {
+        return Err(SchedulerError::BoundaryViolation {
+            message: format!(
+                "backend effect for node `{}` at scheduler time {} has no exact physical counter (next counter {} projects to {})",
+                node.name, at.ticks, counter.ticks, projected.ticks
+            ),
+        });
+    }
+    Ok(VirtualTime {
+        ticks: counter.ticks,
+    })
 }
 
 fn admission_error(message: &str) -> SchedulerError {

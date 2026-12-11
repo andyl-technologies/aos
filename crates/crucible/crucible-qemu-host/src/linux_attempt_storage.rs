@@ -262,6 +262,7 @@ impl LinuxQemuAttemptStorageFactory {
             next_generation: Some(1),
             removed: false,
             released: false,
+            poisoned: false,
         };
         if let Err(source) = owner.install(limits) {
             return Err(LinuxQemuAttemptStorageCreateError::with_owner(
@@ -288,6 +289,7 @@ pub(crate) struct LinuxQemuAttemptStorageOwner {
     next_generation: Option<u64>,
     removed: bool,
     released: bool,
+    poisoned: bool,
 }
 
 impl LinuxQemuAttemptStorageOwner {
@@ -530,8 +532,6 @@ impl LinuxQemuAttemptStorageOwner {
         fchown(directory, Some(child_user), Some(child_group)).map_err(|source| {
             io_error("assign QEMU run-directory ownership", &self.path, source)
         })?;
-        fsync(directory)
-            .map_err(|source| io_error("synchronize QEMU run directory", &self.path, source))?;
         verify_directory_policy(
             directory,
             &self.path,
@@ -545,6 +545,8 @@ impl LinuxQemuAttemptStorageOwner {
             })?
             .verify_usage()
             .map_err(LinuxQemuAttemptStorageError::ProjectQuota)?;
+        // One journal barrier on the parent directory commits the ext4
+        // transaction covering run-directory creation, mode, and ownership.
         fsync(self.parent_directory()?)
             .map_err(|source| io_error("synchronize QEMU run-root creation", &self.path, source))
     }
@@ -633,18 +635,17 @@ impl LinuxQemuAttemptStorageOwner {
 
 impl Drop for LinuxQemuAttemptStorageOwner {
     fn drop(&mut self) {
-        if self.released {
+        if self.released || self.poisoned {
             return;
         }
-        if let Some(directory) = self.directory.take() {
-            std::mem::forget(directory);
-        }
-        if let Some(parent_directory) = self.parent_directory.take() {
-            std::mem::forget(parent_directory);
-        }
-        if let Some(quota) = self.quota.take() {
-            std::mem::forget(quota);
-        }
+        // Mark poisoned and leave the committed project ID reserved without
+        // unlinking the directory or recycling quota capacity, while still
+        // releasing owned file descriptors and Rust heap allocations cleanly.
+        self.poisoned = true;
+        self.project_id.poison();
+        self.directory = None;
+        self.parent_directory = None;
+        self.quota = None;
     }
 }
 
@@ -847,6 +848,7 @@ impl ProjectIdPool {
                     index,
                     committed: false,
                     recycled: false,
+                    poisoned: false,
                 });
             }
         }
@@ -873,12 +875,17 @@ struct ProjectIdLease {
     index: u32,
     committed: bool,
     recycled: bool,
+    poisoned: bool,
 }
 
 impl ProjectIdLease {
     fn commit(mut self) -> Self {
         self.committed = true;
         self
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
     }
 
     fn project_id(&self) -> u32 {
@@ -897,7 +904,7 @@ impl ProjectIdLease {
 
 impl Drop for ProjectIdLease {
     fn drop(&mut self) {
-        if !self.committed && !self.recycled {
+        if !self.committed && !self.recycled && !self.poisoned {
             let _ = self.pool.release(self.index);
             self.recycled = true;
         }

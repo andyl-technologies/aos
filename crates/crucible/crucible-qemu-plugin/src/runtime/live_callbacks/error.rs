@@ -126,21 +126,6 @@ pub enum LiveVcpuTimeCallbackError {
         /// Pending generation independently visible in the fingerprint slot.
         observed: Option<u32>,
     },
-    /// The dedicated fingerprint digest worker could not be created.
-    #[error("fingerprint digest worker could not start: {message}")]
-    FingerprintWorkerSpawn {
-        /// Host thread-spawn diagnostic.
-        message: String,
-    },
-    /// The fingerprint digest worker is no longer accepting captures.
-    #[error("fingerprint digest worker is unavailable")]
-    FingerprintWorkerUnavailable,
-    /// The fingerprint digest worker failed while publishing a prior sample.
-    #[error("fingerprint digest worker failed: {message}")]
-    FingerprintWorkerFailed {
-        /// Stable publication failure diagnostic.
-        message: String,
-    },
     /// A mapped callback ring unexpectedly had no backing entries.
     #[error("mapped callback ring {ring_index} has no backing entries")]
     MappedDirectedRingEmpty {

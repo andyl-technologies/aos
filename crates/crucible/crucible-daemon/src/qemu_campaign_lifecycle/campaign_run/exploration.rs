@@ -14,9 +14,8 @@ use crucible_campaign::{
     CampaignMode, CampaignPlannerDriver, CampaignPolicy, CampaignRepository,
     CampaignRepositoryError, CampaignSeed, CampaignSnapshotId, CandidateGeneratorAlgorithm,
     CandidateGeneratorSpec, CandidateSource, ExplorerPolicy, FairnessPolicy, Observation,
-    ObservationId, PlannerAuthorityKey, PlannerClient, PlannerRequest, PlannerResponse,
-    PlannerService, PlanningBudget, PropertyVerdict, PuctPolicy, RetentionPolicy, StopCondition,
-    SubmitCampaignBranchResponse,
+    ObservationId, PlannerClient, PlannerRequest, PlannerResponse, PlannerService, PlanningBudget,
+    PropertyVerdict, PuctPolicy, RetentionPolicy, StopCondition, SubmitCampaignBranchResponse,
 };
 use crucible_engine::Seed;
 
@@ -331,7 +330,6 @@ where
 
 pub(super) fn local_campaign_planner<E>(
     repository: &std::sync::Arc<CampaignRepository>,
-    planner_authority: PlannerAuthorityKey,
     exploration: Option<GuardedCampaignExploration>,
 ) -> Result<CampaignPlannerDriver<LocalCampaignPlannerService>, GuardedDefaultCampaignRunError<E>>
 where
@@ -353,7 +351,6 @@ where
                 LocalCampaignPlannerService::Search(AuthorizedPlannerService::new(
                     crucible_campaign::CanonicalSearchPlanner::new(strategy),
                     LocalPlannerMeter,
-                    planner_authority.clone(),
                 )),
             )
         }
@@ -368,7 +365,6 @@ where
                 LocalCampaignPlannerService::Puct(AuthorizedPlannerService::new(
                     crucible_campaign::CanonicalPuctPlanner,
                     LocalPlannerMeter,
-                    planner_authority.clone(),
                 )),
             )
         }
@@ -383,14 +379,13 @@ where
                 LocalCampaignPlannerService::Beam(AuthorizedPlannerService::new(
                     crucible_campaign::CanonicalBeamPlanner,
                     LocalPlannerMeter,
-                    planner_authority.clone(),
                 )),
             )
         }
     };
     let planner = CampaignPlannerDriver::new(
         std::sync::Arc::clone(repository),
-        PlannerClient::new(service, planner_authority),
+        PlannerClient::new(service),
         engine,
         artifact,
         initial_state,

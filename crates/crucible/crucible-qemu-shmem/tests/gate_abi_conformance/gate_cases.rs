@@ -77,6 +77,12 @@ fn generated_header_carries_static_asserts_for_every_shared_struct() {
         "offsetof(crucible_shmem_node_slot, timer_witness_fired_raw_icount)",
         "offsetof(crucible_shmem_node_slot, timer_witness_completed)",
         "offsetof(crucible_shmem_node_slot, timer_witness_reserved)",
+        "offsetof(crucible_shmem_node_slot, settled_ceiling_tick)",
+        "offsetof(crucible_shmem_node_slot, settled_publication_sequence)",
+        "offsetof(crucible_shmem_node_slot, answered_advance_sequence)",
+        "offsetof(crucible_shmem_node_slot, host_publication_signal)",
+        "offsetof(crucible_shmem_node_slot, host_publication_waiters)",
+        "offsetof(crucible_shmem_accelerator_entry, submit_icount)",
         "CRUCIBLE_SHMEM_STATIC_ASSERT(sizeof(crucible_shmem_ring_header)",
         "CRUCIBLE_SHMEM_STATIC_ASSERT(_Alignof(crucible_shmem_ring_header)",
         "offsetof(crucible_shmem_ring_header, read_idx)",
@@ -274,6 +280,11 @@ fn assert_structure_aware_fuzz_corpus(fixture: &Fixture, decoded: &GoldenState) 
     assert_eq!(decoded.node.timer_witness_fired_raw_icount, 60);
     assert_eq!(decoded.node.timer_witness_completed, 1);
     assert_eq!(decoded.node.timer_witness_reserved, 0);
+    assert_eq!(decoded.node.settled_ceiling_tick, 256);
+    assert_eq!(decoded.node.settled_publication_sequence, 5);
+    assert_eq!(decoded.node.answered_advance_sequence, 4);
+    assert_eq!(decoded.node.host_publication_signal, 3);
+    assert_eq!(decoded.node.host_publication_waiters, 1);
     assert_eq!(decoded.frame.payload, b"PING");
     assert_eq!(decoded.frame.delivery_state, FRAME_DELIVERY_RETAINED);
     assert_eq!(decoded.frame.delivery_attempts, 3);
@@ -299,6 +310,7 @@ fn assert_structure_aware_fuzz_corpus(fixture: &Fixture, decoded: &GoldenState) 
     assert_eq!(decoded.accelerator.job_kind, 1);
     assert_eq!(decoded.accelerator.queue_id, 7);
     assert_eq!(decoded.accelerator.service_units, 16);
+    assert_eq!(decoded.accelerator.submit_icount, 512);
     assert_eq!(decoded.accelerator.data, b"TENS");
 
     let mut payload_mutation = fixture.bytes.clone();

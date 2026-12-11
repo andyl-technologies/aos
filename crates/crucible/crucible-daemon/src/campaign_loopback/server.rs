@@ -1,5 +1,15 @@
 //! Authenticated repository-backed campaign connection serving.
 
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+
+use crucible_campaign::{
+    CampaignOperationalStatusProvider, CampaignPrincipalAuthorizer, CampaignRepository,
+    RepositoryCampaignService,
+};
+
+use crate::{CampaignDebugControlService, CampaignRuntimeControlService};
+
 use super::*;
 
 /// Serves one authenticated repository connection with bounded controls.

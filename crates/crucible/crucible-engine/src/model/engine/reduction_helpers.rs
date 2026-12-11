@@ -23,20 +23,35 @@ pub(in crate::model) fn checkpoint_edge(
                     reason: "parent-scenario-mismatch",
                 });
             }
-            let prefix = configuration
+            let parent_len = parent.schedule.len();
+            if parent_len > configuration.schedule.len() {
+                return Err(EngineError::SchedulePrefix(ScheduleError::PrefixTooLong {
+                    requested: parent_len,
+                    available: configuration.schedule.len(),
+                }));
+            }
+            if !configuration
                 .schedule
-                .prefix(parent.schedule.len())
-                .map_err(EngineError::SchedulePrefix)?;
-            if prefix != parent.schedule {
+                .iter()
+                .take(parent_len)
+                .eq(parent.schedule.iter())
+            {
                 return Err(EngineError::CheckpointTopologyMismatch {
                     checkpoint: configuration.id(),
                     reason: "parent-not-schedule-prefix",
                 });
             }
-            let delta = configuration
-                .schedule
-                .suffix_from(parent.schedule.len())
-                .map_err(EngineError::SchedulePrefix)?;
+            let delta = if parent_len + 1 == configuration.schedule.len() {
+                match configuration.schedule.get(parent_len) {
+                    Some(decision) => Schedule::from_decisions([decision.clone()]),
+                    None => Schedule::empty(),
+                }
+            } else {
+                configuration
+                    .schedule
+                    .suffix_from(parent_len)
+                    .map_err(EngineError::SchedulePrefix)?
+            };
             if delta.is_empty() {
                 return Err(EngineError::CheckpointTopologyMismatch {
                     checkpoint: configuration.id(),

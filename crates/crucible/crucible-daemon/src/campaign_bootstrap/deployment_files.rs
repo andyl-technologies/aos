@@ -16,7 +16,7 @@ pub(super) fn load_policy(
     {
         return Err(CampaignLocalServiceError::InvalidPolicyFile);
     }
-    let mut file: File = rustix::fs::open(
+    let file: File = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
@@ -45,22 +45,27 @@ pub(super) fn load_policy(
         return Err(UnixPeerCampaignPolicyLoadError::TooLarge.into());
     }
 
-    let mut bytes = Vec::with_capacity(file_metadata.len() as usize);
-    Read::by_ref(&mut file)
-        .take((MAX_CAMPAIGN_POLICY_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error("read-policy-file", path, source))?;
-    if bytes.len() > MAX_CAMPAIGN_POLICY_BYTES {
-        return Err(UnixPeerCampaignPolicyLoadError::TooLarge.into());
-    }
+    let bytes = crate::anchored_fs::read_bounded_reader(
+        file,
+        MAX_CAMPAIGN_POLICY_BYTES as u64,
+        file_metadata.len() as usize,
+    )
+    .map_err(|error| match error {
+        crate::anchored_fs::BoundedReadFileError::TooLarge => {
+            UnixPeerCampaignPolicyLoadError::TooLarge.into()
+        }
+        crate::anchored_fs::BoundedReadFileError::Io { source, .. } => {
+            io_error("read-policy-file", path, source)
+        }
+    })?;
     UnixPeerCampaignPolicy::from_toml_bytes(&bytes).map_err(Into::into)
 }
 
-pub(super) fn load_component_authorities(
+pub(super) fn validate_component_authority_file(
     path: &Path,
     user_id: u32,
     group_id: u32,
-) -> Result<(PlannerAuthorityKey, DebuggerAuthorityKey), CampaignLocalServiceError> {
+) -> Result<(), CampaignLocalServiceError> {
     let path_metadata = fs::symlink_metadata(path)
         .map_err(|source| io_error("stat-component-authority-file", path, source))?;
     if !path_metadata.is_file()
@@ -111,14 +116,13 @@ pub(super) fn load_component_authorities(
     let debugger_bytes: [u8; 32] = bytes[40..72]
         .try_into()
         .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?;
-    let planner = PlannerAuthorityKey::from_bytes(planner_bytes)
-        .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?;
-    let debugger = DebuggerAuthorityKey::from_bytes(debugger_bytes)
-        .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?;
-    if planner_bytes == debugger_bytes {
+    if planner_bytes.iter().all(|&b| b == 0)
+        || debugger_bytes.iter().all(|&b| b == 0)
+        || planner_bytes == debugger_bytes
+    {
         return Err(CampaignLocalServiceError::InvalidComponentAuthorityFile);
     }
-    Ok((planner, debugger))
+    Ok(())
 }
 
 pub(super) fn prepare_subdirectory(

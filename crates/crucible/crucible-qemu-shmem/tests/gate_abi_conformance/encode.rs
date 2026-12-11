@@ -232,6 +232,31 @@ pub(super) fn encode_golden_state(state: &GoldenState) -> Vec<u8> {
         GOLDEN_NODE_SLOT_BASE + NODE_SLOT_TIMER_WITNESS_RESERVED_OFFSET,
         state.node.timer_witness_reserved,
     );
+    write_u64(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_SETTLED_CEILING_TICK_OFFSET,
+        state.node.settled_ceiling_tick,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET,
+        state.node.settled_publication_sequence,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET,
+        state.node.answered_advance_sequence,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET,
+        state.node.host_publication_signal,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET,
+        state.node.host_publication_waiters,
+    );
 
     write_u64(
         &mut bytes,
@@ -395,6 +420,11 @@ pub(super) fn encode_golden_state(state: &GoldenState) -> Vec<u8> {
         &mut bytes,
         GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET,
         state.accelerator.service_units,
+    );
+    write_u64(
+        &mut bytes,
+        GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET,
+        state.accelerator.submit_icount,
     );
     bytes[GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_DATA_OFFSET
         ..GOLDEN_ACCELERATOR_ENTRY_BASE

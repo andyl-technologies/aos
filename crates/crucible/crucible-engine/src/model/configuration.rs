@@ -325,7 +325,8 @@ impl Configuration {
     /// materialized checkpoints do not contribute to this identity.
     #[must_use]
     pub fn content_hash(&self) -> ContentHash {
-        canonical::configuration_hash(self)
+        self.schedule
+            .memoized_configuration_hash(&self.def, || canonical::configuration_hash(self))
     }
 
     /// Computes the content-addressed configuration id.
@@ -527,18 +528,103 @@ impl Decision {
     }
 }
 
-/// A totally ordered sequence of [`Decision`] values.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Debug)]
+struct ScheduleInner {
+    decisions: crate::chunked_vec::ChunkedVec<Decision, 128>,
+    app_random_count: u64,
+    selections: crate::chunked_vec::ChunkedVec<SelectionDecision, 32>,
+    rolling_digest: ContentHash,
+    cached_hash: std::sync::OnceLock<ContentHash>,
+    cached_configuration_hash: std::sync::OnceLock<(ContentHash, Seed, ContentHash)>,
+}
+
+static EMPTY_SCHEDULE_INNER: std::sync::LazyLock<std::sync::Arc<ScheduleInner>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(ScheduleInner {
+            decisions: crate::chunked_vec::ChunkedVec::new(),
+            app_random_count: 0,
+            selections: crate::chunked_vec::ChunkedVec::new(),
+            rolling_digest: canonical::empty_schedule_rolling_digest(),
+            cached_hash: std::sync::OnceLock::new(),
+            cached_configuration_hash: std::sync::OnceLock::new(),
+        })
+    });
+
+/// A totally ordered sequence of [`Decision`] values with memoized identity caches.
+///
+/// The memoized caches are derived purely from `decisions` (plus the scenario
+/// identity and seed when computing a configuration ID) and are excluded from
+/// equality, hashing, and serialization.
+#[derive(Clone, Debug)]
 pub struct Schedule {
-    pub(super) decisions: Vec<Decision>,
+    inner: std::sync::Arc<ScheduleInner>,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for Schedule {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+            || self.inner.decisions == other.inner.decisions
+    }
+}
+
+impl Eq for Schedule {}
+
+impl std::hash::Hash for Schedule {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner.decisions.hash(state);
+    }
 }
 
 impl Schedule {
+    pub(super) fn from_vec(decisions: Vec<Decision>) -> Self {
+        if decisions.is_empty() {
+            return Self::empty();
+        }
+        Self::from_chunked(crate::chunked_vec::ChunkedVec::from_vec(decisions))
+    }
+
+    fn from_chunked(decisions: crate::chunked_vec::ChunkedVec<Decision, 128>) -> Self {
+        if decisions.is_empty() {
+            return Self::empty();
+        }
+        let mut app_random_count = 0_u64;
+        let mut selections = crate::chunked_vec::ChunkedVec::new();
+        let mut rolling_digest = canonical::empty_schedule_rolling_digest();
+        let mut previous: Option<&Decision> = None;
+        for (index, decision) in decisions.iter().enumerate() {
+            if crate::decision::is_app_random_schedule_decision_with_prev(previous, decision) {
+                app_random_count = app_random_count.saturating_add(1);
+            }
+            if let Decision::Selection(selection) = decision {
+                selections.push(selection.clone());
+            }
+            rolling_digest =
+                canonical::advance_schedule_rolling_digest(rolling_digest, index + 1, decision);
+            previous = Some(decision);
+        }
+        Self {
+            inner: std::sync::Arc::new(ScheduleInner {
+                decisions,
+                app_random_count,
+                selections,
+                rolling_digest,
+                cached_hash: std::sync::OnceLock::new(),
+                cached_configuration_hash: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
     /// Builds an empty schedule.
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            decisions: Vec::new(),
+            inner: std::sync::Arc::clone(&EMPTY_SCHEDULE_INNER),
         }
     }
 
@@ -551,29 +637,38 @@ impl Schedule {
     where
         I: IntoIterator<Item = Decision>,
     {
-        decisions
-            .into_iter()
-            .fold(Self::empty(), |schedule, decision| {
-                schedule.appended(decision)
-            })
+        Self::from_vec(decisions.into_iter().collect())
     }
 
     /// Returns whether the schedule has no decisions.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.decisions.is_empty()
+        self.inner.decisions.is_empty()
     }
 
     /// Returns the number of decisions in this schedule.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.decisions.len()
+        self.inner.decisions.len()
     }
 
     /// Returns the decisions in their canonical order.
     #[must_use]
     pub fn decisions(&self) -> &[Decision] {
-        &self.decisions
+        self.inner.decisions.as_slice()
+    }
+
+    /// Iterates over the decisions in canonical order without materializing a flat slice.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = &Decision> + DoubleEndedIterator + ExactSizeIterator + '_ {
+        self.inner.decisions.iter()
+    }
+
+    /// Returns the decision at `index`, if in bounds.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&Decision> {
+        self.inner.decisions.get(index)
     }
 
     /// Returns the latest virtual-time coordinate carried by recorded decisions.
@@ -582,20 +677,23 @@ impl Schedule {
     /// boundary. A schedule containing only timeless decisions returns `None`.
     #[must_use]
     pub fn recorded_virtual_time(&self) -> Option<VirtualTime> {
-        self.decisions.iter().fold(None, |recorded, decision| {
-            let at = match decision {
-                Decision::DeliveryOrder(decision) => Some(decision.at),
-                Decision::RngDraw(_)
-                | Decision::Override(_)
-                | Decision::Preemption(_)
-                | Decision::Selection(_) => None,
-            };
-            match (recorded, at) {
-                (Some(current), Some(at)) => Some(current.max(at)),
-                (None, Some(at)) => Some(at),
-                (recorded, None) => recorded,
-            }
-        })
+        self.inner
+            .decisions
+            .iter()
+            .fold(None, |recorded, decision| {
+                let at = match decision {
+                    Decision::DeliveryOrder(decision) => Some(decision.at),
+                    Decision::RngDraw(_)
+                    | Decision::Override(_)
+                    | Decision::Preemption(_)
+                    | Decision::Selection(_) => None,
+                };
+                match (recorded, at) {
+                    (Some(current), Some(at)) => Some(current.max(at)),
+                    (None, Some(at)) => Some(at),
+                    (recorded, None) => recorded,
+                }
+            })
     }
 
     /// Returns a schedule containing the first `len` decisions.
@@ -605,16 +703,17 @@ impl Schedule {
     /// Returns [`ScheduleError::PrefixTooLong`] when `len` is greater than the
     /// number of decisions in this schedule.
     pub fn prefix(&self, len: usize) -> Result<Self, ScheduleError> {
-        if len > self.decisions.len() {
+        if len > self.inner.decisions.len() {
             return Err(ScheduleError::PrefixTooLong {
                 requested: len,
-                available: self.decisions.len(),
+                available: self.inner.decisions.len(),
             });
         }
+        if len == self.inner.decisions.len() {
+            return Ok(self.clone());
+        }
 
-        Ok(Self {
-            decisions: self.decisions[..len].to_vec(),
-        })
+        Ok(Self::from_chunked(self.inner.decisions.prefix(len)))
     }
 
     /// Returns the suffix after the first `len` decisions.
@@ -624,39 +723,121 @@ impl Schedule {
     /// Returns [`ScheduleError::PrefixTooLong`] when `len` is greater than the
     /// number of decisions in this schedule.
     pub fn suffix_from(&self, len: usize) -> Result<Self, ScheduleError> {
-        if len > self.decisions.len() {
+        if len > self.inner.decisions.len() {
             return Err(ScheduleError::PrefixTooLong {
                 requested: len,
-                available: self.decisions.len(),
+                available: self.inner.decisions.len(),
             });
         }
+        if len == 0 {
+            return Ok(self.clone());
+        }
 
-        Ok(Self {
-            decisions: self.decisions[len..].to_vec(),
-        })
+        Ok(Self::from_vec(
+            self.inner.decisions.iter().skip(len).cloned().collect(),
+        ))
+    }
+
+    /// Returns the number of standardized app-random selection decisions in this schedule.
+    #[must_use]
+    pub fn app_random_count(&self) -> u64 {
+        self.inner.app_random_count
+    }
+
+    /// Returns the number of [`Decision::Selection`] entries in this schedule.
+    #[must_use]
+    pub fn selection_count(&self) -> usize {
+        self.inner.selections.len()
+    }
+
+    /// Iterates over the [`SelectionDecision`] entries in canonical order without
+    /// scanning non-selection decisions or materializing a flat slice.
+    pub fn selections_iter(
+        &self,
+    ) -> impl Iterator<Item = &SelectionDecision> + DoubleEndedIterator + ExactSizeIterator + '_
+    {
+        self.inner.selections.iter()
+    }
+
+    /// Returns the incrementally maintained canonical rolling digest of this schedule.
+    #[must_use]
+    pub(crate) fn rolling_digest(&self) -> ContentHash {
+        self.inner.rolling_digest
     }
 
     /// Returns a new schedule with `decision` appended.
     #[must_use]
     pub fn appended(&self, decision: Decision) -> Self {
-        let mut decisions = self.decisions.clone();
+        let app_random_count = self.inner.app_random_count.saturating_add(u64::from(
+            crate::decision::is_app_random_schedule_decision_with_prev(
+                self.inner.decisions.last(),
+                &decision,
+            ),
+        ));
+        let mut selections = self.inner.selections.clone();
+        if let Decision::Selection(selection) = &decision {
+            selections.push(selection.clone());
+        }
+        let rolling_digest = canonical::advance_schedule_rolling_digest(
+            self.inner.rolling_digest,
+            self.inner.decisions.len() + 1,
+            &decision,
+        );
+        let mut decisions = self.inner.decisions.clone();
         decisions.push(decision);
-        Self { decisions }
+        Self {
+            inner: std::sync::Arc::new(ScheduleInner {
+                decisions,
+                app_random_count,
+                selections,
+                rolling_digest,
+                cached_hash: std::sync::OnceLock::new(),
+                cached_configuration_hash: std::sync::OnceLock::new(),
+            }),
+        }
     }
 
-    /// Computes the canonical identity of this schedule.
+    /// Computes and memoizes the canonical identity of this schedule.
     ///
     /// The hash includes every decision in order and changes when a decision is
     /// reordered, inserted, or modified.
     #[must_use]
     pub fn content_hash(&self) -> ContentHash {
-        canonical::schedule_hash(self)
+        *self
+            .inner
+            .cached_hash
+            .get_or_init(|| canonical::schedule_hash(self))
+    }
+
+    pub(super) fn memoized_configuration_hash<F>(
+        &self,
+        def: &ScenarioDef,
+        compute: F,
+    ) -> ContentHash
+    where
+        F: FnOnce() -> ContentHash,
+    {
+        let def_id = def.id();
+        let seed = def.seed();
+        if let Some(&(cached_def_id, cached_seed, cached_config_id)) =
+            self.inner.cached_configuration_hash.get()
+            && cached_def_id == def_id
+            && cached_seed == seed
+        {
+            return cached_config_id;
+        }
+        let computed = compute();
+        let _ = self
+            .inner
+            .cached_configuration_hash
+            .set((def_id, seed, computed));
+        computed
     }
 
     /// Serializes this schedule as compact canonical bytes.
     #[must_use]
     pub fn to_compact_binary(&self) -> Vec<u8> {
-        let mut writer = ScenarioBinaryWriter::new(SCHEDULE_BINARY_MAGIC_V4);
+        let mut writer = ScenarioBinaryWriter::new(SCHEDULE_BINARY_MAGIC_V5);
         write_schedule_binary(self, &mut writer);
         writer.finish()
     }
@@ -666,9 +847,9 @@ impl Schedule {
     /// # Errors
     ///
     /// Returns [`EngineError::ScenarioSerialization`] for malformed input, a
-    /// schedule identity mismatch, or any schema other than current version 4.
+    /// schedule identity mismatch, or any schema other than current version 5.
     pub fn from_compact_binary(bytes: &[u8]) -> Result<Self, EngineError> {
-        let mut reader = ScenarioBinaryReader::new(bytes, SCHEDULE_BINARY_MAGIC_V4)?;
+        let mut reader = ScenarioBinaryReader::new(bytes, SCHEDULE_BINARY_MAGIC_V5)?;
         let schedule = read_schedule_binary(&mut reader)?;
         reader.finish()?;
         Ok(schedule)

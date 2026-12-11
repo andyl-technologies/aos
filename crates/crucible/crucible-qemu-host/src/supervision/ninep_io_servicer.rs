@@ -517,13 +517,13 @@ impl QemuLive9pIoServicer {
             (expected.opportunity.clone(), false),
         );
         pair.node_slot
+            .store_device_completion_deadline_tick(next_completion_icount.unwrap_or(0));
+        pair.node_slot
             .wake_for_device_io_release()
             .map_err(DeviceError::from)
             .map_err(|source| {
                 QemuLive9pIoCommitFailure::after(QemuLive9pIoServicerError::Device { source })
             })?;
-        pair.node_slot
-            .store_device_completion_deadline_tick(next_completion_icount.unwrap_or(0));
         Ok(QemuLive9pIoServiceStep {
             processed: 1,
             delivered: 0,
@@ -762,6 +762,21 @@ impl QemuLive9pIoServicer {
         &mut self,
         guest_icount: u64,
     ) -> Result<QemuLive9pIoServiceStep, QemuLive9pIoCommitFailure> {
+        self.deliver_due_with_completions(guest_icount)
+            .map(|(step, _completed_ticks)| step)
+    }
+
+    /// Delivers due replies after the coordinator authorized their phases and
+    /// returns each delivered reply's exact deterministic completion tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for ring access, publication failure, or inconsistent
+    /// pending-opportunity accounting.
+    pub fn deliver_due_with_completions(
+        &mut self,
+        guest_icount: u64,
+    ) -> Result<(QemuLive9pIoServiceStep, Vec<u64>), QemuLive9pIoCommitFailure> {
         let due = self
             .pending_fault_opportunities
             .range(
@@ -819,12 +834,7 @@ impl QemuLive9pIoServicer {
                 })
             })?;
         let delivery = device
-            .advance_to_shmem_with_commit_status(
-                guest_icount,
-                pair.second.header,
-                pair.second.entries,
-                pair.node_slot,
-            )
+            .advance_to_mapped_ring_with_commit_status(guest_icount, pair.second, pair.node_slot)
             .map_err(|failure| QemuLive9pIoCommitFailure {
                 shared_transition_started: failure.published > 0,
                 source: QemuLive9pIoServicerError::Device {
@@ -844,13 +854,16 @@ impl QemuLive9pIoServicer {
         let next_completion_icount = device.core().next_exact_local_event();
         pair.node_slot
             .store_device_completion_deadline_tick(next_completion_icount.unwrap_or(0));
-        Ok(QemuLive9pIoServiceStep {
-            processed: 0,
-            delivered: delivery.delivered,
-            first_request_icount: None,
-            computed_completion_icount: None,
-            next_completion_icount,
-        })
+        Ok((
+            QemuLive9pIoServiceStep {
+                processed: 0,
+                delivered: delivery.delivered,
+                first_request_icount: None,
+                computed_completion_icount: None,
+                next_completion_icount,
+            },
+            delivery.delivered_completion_ticks,
+        ))
     }
 
     /// Reports whether either 9p transport ring or device queue is nonempty.
@@ -954,11 +967,6 @@ impl QemuLive9pIoServicer {
             entries: request_entries,
             ..
         } = first;
-        let MappedDirectedRingMut {
-            header: response_header,
-            entries: response_entries,
-            ..
-        } = second;
 
         let inbox = device
             .process_shmem_inbox(request_header, request_entries, node_slot)
@@ -981,7 +989,7 @@ impl QemuLive9pIoServicer {
         // until intake computes a canonical completion.
         let delivered = if device.core().next_exact_local_event().is_some() {
             device
-                .advance_to_shmem(guest_icount, response_header, response_entries, node_slot)
+                .advance_to_mapped_ring(guest_icount, second, node_slot)
                 .map_err(|source| QemuLive9pIoServicerError::Device { source })?
                 .delivered
         } else {
@@ -995,6 +1003,12 @@ impl QemuLive9pIoServicer {
         // any stale deadline.
         let next_completion_icount = device.core().next_exact_local_event();
         node_slot.store_device_completion_deadline_tick(next_completion_icount.unwrap_or(0));
+        if inbox.processed > 0 && next_completion_icount.is_some() {
+            node_slot
+                .wake_for_device_io_release()
+                .map_err(DeviceError::from)
+                .map_err(|source| QemuLive9pIoServicerError::Device { source })?;
+        }
 
         Ok(QemuLive9pIoServiceStep {
             processed: inbox.processed,

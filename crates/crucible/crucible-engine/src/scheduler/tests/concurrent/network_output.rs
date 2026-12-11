@@ -10,6 +10,15 @@ mod topology;
 #[path = "network_output/preemption.rs"]
 mod preemption;
 
+#[path = "network_output/delayed_release.rs"]
+mod delayed_release;
+
+#[path = "network_output/admission_coordinate.rs"]
+mod admission_coordinate;
+
+#[path = "network_output/same_tick_delivery.rs"]
+mod same_tick_delivery;
+
 // The peer's RUN ceiling stays before either TX's earliest possible delivery.
 const NETWORK_PREFIX_TEST_MINIMUM_LATENCY: u64 = 64;
 
@@ -199,7 +208,7 @@ fn omitted_producer_gets_a_fresh_ceiling_after_its_watermark_catchup() {
             .map(|name| {
                 test_scenario_node(
                     name,
-                    0,
+                    if name == "z-peer" { 1 } else { 0 },
                     SchedulerNodeActivity::Runnable,
                     if name == "z-peer" {
                         NetworkLookahead::Infinite

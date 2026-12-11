@@ -118,29 +118,13 @@ impl QueryCampaignGraphRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-graph", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-graph-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(QueryCampaignGraphRequest, "query-campaign-graph");
+impl_canonical_service_message!(
+    QueryCampaignGraphRequest,
+    "query-campaign-graph-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignGraphRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -177,7 +161,6 @@ pub struct QueryCampaignGraphResponse {
     snapshot_body: CampaignSnapshot,
     pub(super) entries: Vec<CampaignGraphEntry>,
     pub(super) next_after: Option<CampaignHash>,
-    proof: MerkleMapPageProof,
 }
 
 impl QueryCampaignGraphResponse {
@@ -192,7 +175,6 @@ impl QueryCampaignGraphResponse {
         snapshot_body: CampaignSnapshot,
         entries: Vec<CampaignGraphEntry>,
         next_after: Option<CampaignHash>,
-        proof: MerkleMapPageProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: CAMPAIGN_SERVICE_SCHEMA_VERSION,
@@ -201,7 +183,6 @@ impl QueryCampaignGraphResponse {
             snapshot_body,
             entries,
             next_after,
-            proof,
         };
         response.validate_page_for(request)?;
         ensure_message_size(&response, "query-campaign-graph-response-encoded-bytes")?;
@@ -246,22 +227,6 @@ impl QueryCampaignGraphResponse {
         self.validate_page_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-graph-response-encoded-bytes")
-    }
-
     fn validate_page_for(
         &self,
         request: &QueryCampaignGraphRequest,
@@ -278,28 +243,31 @@ impl QueryCampaignGraphResponse {
                 reason: "campaign graph response snapshot or page limit mismatch",
             });
         }
-        let verified = MerkleMap::verify_scan_proof(
-            self.snapshot_body.roots().graph,
-            request.after(),
-            request_limit,
-            &self.proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign graph response Merkle proof is invalid",
-        })?;
-        let verified_entries = verified
-            .entries()
-            .iter()
-            .map(|(key, object)| CampaignGraphEntry::new(*key, *object))
-            .collect::<Vec<_>>();
-        if self.entries != verified_entries || self.next_after != verified.next_after() {
+        let mut previous = request.after();
+        for entry in &self.entries {
+            if previous.is_some_and(|prior| entry.key() <= prior) {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "campaign graph response entries are out of order",
+                });
+            }
+            previous = Some(entry.key());
+        }
+        if let Some(next_after) = self.next_after
+            && (self.entries.len() != request_limit
+                || self.entries.last().map(|entry| entry.key()) != Some(next_after))
+        {
             return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign graph response differs from its Merkle proof",
+                reason: "campaign graph response cursor is inconsistent",
             });
         }
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignGraphResponse,
+    "query-campaign-graph-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignGraphResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -309,7 +277,6 @@ impl Canonical for QueryCampaignGraphResponse {
         self.snapshot_body.encode(encoder);
         self.entries.encode(encoder);
         self.next_after.encode(encoder);
-        self.proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -329,7 +296,6 @@ impl Canonical for QueryCampaignGraphResponse {
                 CampaignGraphEntry::decode,
             )?,
             next_after: Option::<CampaignHash>::decode(decoder)?,
-            proof: MerkleMapPageProof::decode(decoder)?,
         };
         ensure_message_size(&response, "query-campaign-graph-response-encoded-bytes")?;
         Ok(response)
@@ -393,29 +359,13 @@ impl GetCampaignGraphObjectRequest {
     pub const fn key(&self) -> CampaignHash {
         self.key
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-graph-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph-object request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-graph-object-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignGraphObjectRequest, "get-campaign-graph-object");
+impl_canonical_service_message!(
+    GetCampaignGraphObjectRequest,
+    "get-campaign-graph-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignGraphObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -437,35 +387,32 @@ impl Canonical for GetCampaignGraphObjectRequest {
     }
 }
 
-/// Request-bound graph object plus exact snapshot-membership proof.
+/// Request-bound graph object response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetCampaignGraphObjectResponse {
     schema_version: u32,
     request_digest: CampaignHash,
     snapshot_body: CampaignSnapshot,
     pub(super) object: ObjectEnvelope,
-    proof: MerkleMapLookupProof,
 }
 
 impl GetCampaignGraphObjectResponse {
-    /// Builds one authenticated graph-object response.
+    /// Builds one graph-object response.
     ///
     /// # Errors
     ///
-    /// Returns [`CampaignCodecError`] when the snapshot, proof, object kind,
-    /// key membership, or encoded-size contract is invalid.
+    /// Returns [`CampaignCodecError`] when the snapshot, object kind,
+    /// or encoded-size contract is invalid.
     pub fn new(
         request: &GetCampaignGraphObjectRequest,
         snapshot_body: CampaignSnapshot,
         object: ObjectEnvelope,
-        proof: MerkleMapLookupProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: CAMPAIGN_SERVICE_SCHEMA_VERSION,
             request_digest: request.request_digest(),
             snapshot_body,
             object,
-            proof,
         };
         response.validate_body_for(request)?;
         ensure_message_size(
@@ -501,22 +448,6 @@ impl GetCampaignGraphObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph-object response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-graph-object-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignGraphObjectRequest,
@@ -531,22 +462,14 @@ impl GetCampaignGraphObjectResponse {
                 reason: "campaign graph object response snapshot or record kind mismatch",
             });
         }
-        let value = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().graph,
-            request.key(),
-            &self.proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign graph object response Merkle proof is invalid",
-        })?;
-        if value != Some(self.object.content_id()) {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign graph object differs from its Merkle proof",
-            });
-        }
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignGraphObjectResponse,
+    "get-campaign-graph-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignGraphObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -554,7 +477,6 @@ impl Canonical for GetCampaignGraphObjectResponse {
         self.request_digest.encode(encoder);
         self.snapshot_body.encode(encoder);
         self.object.canonical_bytes().encode(encoder);
-        self.proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -568,7 +490,6 @@ impl Canonical for GetCampaignGraphObjectResponse {
                 "get-campaign-graph-object-envelope-bytes",
                 u8::decode,
             )?)?,
-            proof: MerkleMapLookupProof::decode(decoder)?,
         };
         ensure_message_size(
             &response,

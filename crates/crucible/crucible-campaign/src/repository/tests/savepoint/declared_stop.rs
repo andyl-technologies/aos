@@ -339,6 +339,40 @@ fn public_exact_stop_operations_preserve_authorization_snapshot_and_ready_guards
     ));
 
     let paused = resolve_capture(&repository, &lineage, &capture);
+
+    let promoting = PausedCapture {
+        runtime: CampaignAttemptRuntime::new(
+            CampaignAttemptPhase::CheckpointPromoting,
+            CampaignAttemptOrigin::Initial,
+            paused.runtime.execution(),
+            paused.runtime.checkpoint(),
+            None,
+            None,
+        )
+        .expect("promoting capture runtime"),
+        ..paused
+    };
+    let status_request = public_request(
+        paused.snapshot,
+        CampaignSavepointAction::Status {
+            request: capture.request,
+        },
+    );
+    let status_response = RepositoryCampaignService::new(&repository, AllowCampaignQueries)
+        .with_operational_status(&promoting)
+        .campaign_savepoint(&status_request)
+        .expect("Ready capture status must succeed while checkpoint promotion is active");
+    assert!(matches!(
+        status_response.result(),
+        CampaignSavepointResult::Status {
+            resolution: Some(resolution),
+            runtime: Some(runtime),
+            ..
+        } if resolution.outcome == SavepointCaptureOutcome::Ready
+            && runtime.phase() == CampaignAttemptPhase::CheckpointPromoting
+            && runtime.checkpoint() == paused.runtime.checkpoint()
+    ));
+
     let request = public_request(paused.snapshot, selection_action(capture.request));
     assert!(matches!(
         RepositoryCampaignService::new(&repository, DenySavepoint)

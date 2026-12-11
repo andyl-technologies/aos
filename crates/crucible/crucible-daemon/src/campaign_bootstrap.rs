@@ -22,7 +22,7 @@ use crucible_campaign::{
     CampaignAuthorizationError, CampaignCodecError, CampaignHash, CampaignName, CampaignPrincipal,
     CampaignPrincipalAuthorizer, CampaignRepository, CampaignRepositoryError,
     CampaignServiceFailure, CampaignServiceOperation, CandidateGeneratorSpec,
-    CandidateGeneratorSpecId, ConfigurationArtifactId, DebuggerAuthorityKey, PlannerAuthorityKey,
+    CandidateGeneratorSpecId, ConfigurationArtifactId,
 };
 use crucible_engine::{ScenarioDefForm, Schedule};
 use crucible_store::content_store::{
@@ -75,8 +75,7 @@ const CAMPAIGN_REPOSITORY_OBJECT_KINDS: [ObjectKind; 14] = [
 ];
 const COMPONENT_AUTHORITY_MAGIC: &[u8; 8] = b"CRUCCA01";
 const COMPONENT_AUTHORITY_FILE_BYTES: usize = 8 + 32 + 32;
-type CampaignComponentAuthorities = Option<(PlannerAuthorityKey, DebuggerAuthorityKey)>;
-type AuthenticatedCampaignDeployment = (Arc<UnixPeerCampaignPolicy>, CampaignComponentAuthorities);
+type AuthenticatedCampaignDeployment = (Arc<UnixPeerCampaignPolicy>, bool);
 
 mod deployment_files;
 mod maintenance;
@@ -432,18 +431,18 @@ impl CampaignLocalServiceConfig {
             self.endpoint.owner_user_id(),
             self.endpoint.owner_group_id(),
         )?);
-        let component_authorities = self
-            .component_authority_path
-            .as_deref()
-            .map(|path| {
-                load_component_authorities(
+        let runtime_authorized = match self.component_authority_path.as_deref() {
+            Some(path) => {
+                validate_component_authority_file(
                     path,
                     self.endpoint.owner_user_id(),
                     self.endpoint.owner_group_id(),
-                )
-            })
-            .transpose()?;
-        Ok((policy, component_authorities))
+                )?;
+                true
+            }
+            None => false,
+        };
+        Ok((policy, runtime_authorized))
     }
 
     fn prepare_repository(
@@ -451,7 +450,7 @@ impl CampaignLocalServiceConfig {
         store: CampaignLocalRepositoryStore,
         state: CampaignStateOwner,
         policy: Arc<UnixPeerCampaignPolicy>,
-        component_authorities: CampaignComponentAuthorities,
+        runtime_authorized: bool,
     ) -> Result<PreparedCampaignLocalService, CampaignLocalServiceError> {
         let (blobs, refs, maintenance) = store.into_parts();
         let hot_fork_retention =
@@ -462,26 +461,12 @@ impl CampaignLocalServiceConfig {
             self.state_directory.join(CAMPAIGN_TRANSFER_DIRECTORY),
         )?;
         let transfer_identity = state.transfer_identity().to_owned();
-        let (repository, planner_authority) = match component_authorities {
-            Some((planner, debugger)) => {
-                let retained_planner = planner.clone();
-                (
-                    Arc::new(
-                        CampaignRepository::with_component_authorities(
-                            blobs, refs, planner, debugger,
-                        )
-                        .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?,
-                    ),
-                    Some(retained_planner),
-                )
-            }
-            None => (Arc::new(CampaignRepository::new(blobs, refs)), None),
-        };
+        let repository = Arc::new(CampaignRepository::new(blobs, refs));
         Ok(PreparedCampaignLocalService {
             endpoint: self.endpoint.clone(),
             server: self.server,
             repository,
-            planner_authority,
+            runtime_authorized,
             policy,
             mode: self.mode,
             state,
@@ -519,7 +504,7 @@ pub struct PreparedCampaignLocalService {
     endpoint: CampaignLoopbackEndpointConfig,
     server: CampaignLoopbackServerConfig,
     repository: Arc<CampaignRepository>,
-    planner_authority: Option<PlannerAuthorityKey>,
+    runtime_authorized: bool,
     policy: Arc<UnixPeerCampaignPolicy>,
     mode: CampaignLocalServiceMode,
     state: CampaignStateOwner,
@@ -998,7 +983,7 @@ impl PreparedCampaignLocalService {
         if self.mode == CampaignLocalServiceMode::ReadOnly {
             return Err(CampaignLocalServiceError::RuntimeReadOnly);
         }
-        if self.planner_authority.is_none() {
+        if !self.runtime_authorized {
             return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
         }
         self.runtime_control_planner = Some(planner_process);
@@ -1145,17 +1130,11 @@ impl PreparedCampaignLocalService {
         if self.mode == CampaignLocalServiceMode::ReadOnly {
             return Err(CampaignLocalServiceError::RuntimeReadOnly);
         }
-        let planner_authority = self
-            .planner_authority
-            .as_ref()
-            .ok_or(CampaignLocalServiceError::RuntimeAuthorityUnavailable)?;
-        prepare_canonical_campaign_runtime(
-            Arc::clone(&self.repository),
-            planner_authority.clone(),
-            executor_stream,
-            config,
-        )
-        .map_err(Into::into)
+        if !self.runtime_authorized {
+            return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
+        }
+        prepare_canonical_campaign_runtime(Arc::clone(&self.repository), executor_stream, config)
+            .map_err(Into::into)
     }
 
     /// Prepares one named runtime with a reconnectable executor endpoint.
@@ -1179,17 +1158,11 @@ impl PreparedCampaignLocalService {
         if self.mode == CampaignLocalServiceMode::ReadOnly {
             return Err(CampaignLocalServiceError::RuntimeReadOnly);
         }
-        let planner_authority = self
-            .planner_authority
-            .as_ref()
-            .ok_or(CampaignLocalServiceError::RuntimeAuthorityUnavailable)?;
-        prepare_canonical_campaign_runtime_endpoint(
-            Arc::clone(&self.repository),
-            planner_authority.clone(),
-            endpoint,
-            config,
-        )
-        .map_err(Into::into)
+        if !self.runtime_authorized {
+            return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
+        }
+        prepare_canonical_campaign_runtime_endpoint(Arc::clone(&self.repository), endpoint, config)
+            .map_err(Into::into)
     }
 
     /// Binds the managed endpoint and consumes pre-bind import authority.
@@ -1264,7 +1237,7 @@ impl PreparedCampaignLocalService {
             endpoint,
             server: server_config,
             repository,
-            planner_authority,
+            runtime_authorized,
             policy,
             mode,
             state,
@@ -1278,6 +1251,36 @@ impl PreparedCampaignLocalService {
         } = self;
         let endpoint_owner_user_id = endpoint.owner_user_id();
         let endpoint_owner_group_id = endpoint.owner_group_id();
+        // Recover durable debug sessions before binding the loopback socket so
+        // clients waiting on socket readiness cannot connect and time out while
+        // multi-VM checkpoint restoration is still in progress.
+        let debug_inventory = Arc::new(
+            crate::CampaignDebugSessionInventory::open(state.debug_session_inventory_path())
+                .map_err(CampaignLocalServiceError::DebugSessionInventory)?,
+        );
+        let debug_controller = if let (Some(lifecycle), Some(executor)) =
+            (campaign_debug_lifecycle, executor.as_ref())
+        {
+            Some(Arc::new(
+                crate::CanonicalCampaignDebugController::new(
+                    Arc::clone(&repository),
+                    executor.campaign_debug_capability(),
+                    lifecycle,
+                    Arc::clone(&debug_inventory),
+                )
+                .map_err(CampaignLocalServiceError::DebugSessionRecovery)?,
+            ))
+        } else if !debug_inventory
+            .records()
+            .map_err(CampaignLocalServiceError::DebugSessionInventory)?
+            .is_empty()
+        {
+            return Err(CampaignLocalServiceError::DebugSessionRecovery(
+                CampaignServiceFailure::Unavailable,
+            ));
+        } else {
+            None
+        };
         let listener = endpoint.bind()?;
         let mut server = CampaignLoopbackServer::from_managed_listener(
             listener,
@@ -1292,27 +1295,8 @@ impl PreparedCampaignLocalService {
         {
             server = server.with_operational_status(operational_status);
         }
-        let debug_inventory = Arc::new(
-            crate::CampaignDebugSessionInventory::open(state.debug_session_inventory_path())
-                .map_err(CampaignLocalServiceError::DebugSessionInventory)?,
-        );
-        if let (Some(lifecycle), Some(executor)) = (campaign_debug_lifecycle, executor.as_ref()) {
-            let controller = crate::CanonicalCampaignDebugController::new(
-                Arc::clone(&repository),
-                executor.campaign_debug_capability(),
-                lifecycle,
-                Arc::clone(&debug_inventory),
-            )
-            .map_err(CampaignLocalServiceError::DebugSessionRecovery)?;
-            server = server.with_debug_control(Arc::new(controller));
-        } else if !debug_inventory
-            .records()
-            .map_err(CampaignLocalServiceError::DebugSessionInventory)?
-            .is_empty()
-        {
-            return Err(CampaignLocalServiceError::DebugSessionRecovery(
-                CampaignServiceFailure::Unavailable,
-            ));
+        if let Some(controller) = debug_controller {
+            server = server.with_debug_control(controller);
         }
         let packaged_scope = executor.as_ref().map(|executor| {
             (
@@ -1322,12 +1306,15 @@ impl PreparedCampaignLocalService {
         });
         let runtime_registry = CampaignRuntimeRegistryOwner::new(
             repository,
-            planner_authority,
+            runtime_authorized,
             mode,
             server.shutdown_handle(),
             state,
             packaged_scope,
         );
+        if let Some(executor) = executor.as_ref() {
+            executor.set_attempt_completion_wake(Some(runtime_registry.wake_notifier()));
+        }
         if let Some(planner_process) = runtime_control_planner {
             let controller = CanonicalCampaignRuntimeController::new(
                 runtime_registry.handle(),
@@ -1606,7 +1593,7 @@ pub enum CampaignLocalServiceError {
     #[error("campaign runtime belongs to another repository instance")]
     RuntimeRepositoryMismatch,
     /// Authenticated campaign-catalog traversal failed during fixed discovery.
-    #[error("campaign runtime catalog authentication failed")]
+    #[error("campaign runtime catalog authentication failed: {0}")]
     CampaignCatalog(#[source] CampaignRepositoryError),
     /// A stored campaign ref could not be represented by the service name grammar.
     #[error("campaign runtime catalog contains an invalid campaign name")]
@@ -1841,8 +1828,7 @@ fn load_or_create_state_identity(
             )
             .map_err(io::Error::from)
             .map_err(|source| io_error("publish-state-identity", &path, source))?;
-            File::open(root)
-                .and_then(|directory| directory.sync_all())
+            crate::anchored_fs::sync_directory(root)
                 .map_err(|source| io_error("sync-state-identity-parent", root, source))?;
             file.rewind()
                 .map_err(|source| io_error("rewind-state-identity", &path, source))?;

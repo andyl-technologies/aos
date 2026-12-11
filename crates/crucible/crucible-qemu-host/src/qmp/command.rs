@@ -249,6 +249,7 @@ pub(super) enum QmpCommand<'a> {
     HotForkTemplate {
         action: HotForkTemplateAction,
         block_snapshot_bindings: Option<&'a [QmpHotForkBlockSnapshotBinding]>,
+        working_directory_fdname: Option<&'a QmpDescriptorName>,
     },
     HotFork {
         request: QmpHotForkRequest,
@@ -502,6 +503,7 @@ impl QmpCommand<'_> {
             Self::HotForkTemplate {
                 action,
                 block_snapshot_bindings,
+                working_directory_fdname,
             } => {
                 let mut arguments = serde_json::Map::new();
                 arguments.insert(
@@ -517,6 +519,12 @@ impl QmpCommand<'_> {
                                 .map(QmpHotForkBlockSnapshotBinding::wire_value)
                                 .collect(),
                         ),
+                    );
+                }
+                if let Some(fdname) = working_directory_fdname {
+                    arguments.insert(
+                        String::from("working-directory-fdname"),
+                        Value::String(fdname.as_str().to_owned()),
                     );
                 }
                 json!({

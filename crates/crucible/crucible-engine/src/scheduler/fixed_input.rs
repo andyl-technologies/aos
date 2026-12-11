@@ -172,8 +172,9 @@ impl SingleScheduler {
             .collect::<Vec<_>>();
         let material = serde_json::to_vec(&(
             "crucible.scheduler.fixed-input.v1",
-            self.configuration.id(),
             self.configuration.def.id(),
+            self.configuration.def.seed().bytes(),
+            self.configuration.schedule.rolling_digest(),
             edges,
             self.topology_epoch,
             self.event_log.offset(),
@@ -191,8 +192,9 @@ impl SingleScheduler {
             *word = u64::from_be_bytes(*bytes);
         }
         self.fixed_input_generation = generation.get();
+        let inventory =
+            PreparedRunInputInventory::fixed_input(self, &consumer.node, generation, at);
         let source = Arc::new(self.clone());
-        let inventory = PreparedRunInputInventory::fixed_input(Arc::clone(&source), generation, at);
         let owner = Arc::new(FixedInputOwner {
             node: consumer,
             at,

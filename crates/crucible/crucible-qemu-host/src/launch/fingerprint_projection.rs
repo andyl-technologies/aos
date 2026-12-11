@@ -137,6 +137,14 @@ const UI_INPUT_QUEUE: ProjectionRow = row!(
     "ui-input-queue"
 );
 const TIMER: ProjectionRow = versioned_row!("timer", 0, "timer", 2, VOLATILE, "cpu-timers", 6);
+const GUEST_RANDOM: ProjectionRow = row!(
+    "crucible/guest-random",
+    0,
+    "crucible/guest-random",
+    1,
+    DEVICE,
+    "guest-random"
+);
 const CPU_COMMON: ProjectionRow = row!("cpu_common", 0, "cpu_common", 1, VOLATILE, "cpu-common");
 const X86_CPU: ProjectionRow = versioned_row!("cpu", 0, "cpu", 12, VOLATILE, "x86-cpu", 2);
 const AARCH64_CPU: ProjectionRow = versioned_row!("cpu", 0, "cpu", 22, VOLATILE, "aarch64-cpu", 2);
@@ -147,7 +155,7 @@ const VIRTIO_RNG: ProjectionRow = versioned_row!(
     3,
     DEVICE,
     "virtio-rng",
-    5
+    6
 );
 
 const Q35_BODY_BEFORE_SERIAL: &[ProjectionRow] = &[
@@ -334,6 +342,7 @@ fn expected_manifest_for_shape(
             );
             rows.push(SIM_PREEMPTION);
             rows.push(TIMER);
+            rows.push(GUEST_RANDOM);
             if shape.shmem_block {
                 rows.push(SHMEM_CONTROL);
             }
@@ -360,6 +369,7 @@ fn expected_manifest_for_shape(
         FaultCapabilityScope::Aarch64 => {
             rows.push(SIM_PREEMPTION);
             rows.push(TIMER);
+            rows.push(GUEST_RANDOM);
             if shape.shmem_block {
                 rows.push(SHMEM_CONTROL);
             }
@@ -446,18 +456,18 @@ mod tests {
     fn base_manifests_match_real_qemu_registry() -> Result<(), &'static str> {
         let q35 = expected_manifest_for_shape(base_shape(FaultCapabilityScope::X86_64))
             .ok_or("missing x86 manifest")?;
-        assert_eq!(q35.sections, 40);
+        assert_eq!(q35.sections, 41);
         assert_eq!(
             q35.digest,
-            "4b3df49d1b4658595065b7c10ba0dac8d12b86552c64735da9aad02ce5d589f2"
+            "66322782be2bf2d8de2239c5d5a7f27a5e69edf3eaf06e9c34e1df7d5a89b5bf"
         );
 
         let aarch64 = expected_manifest_for_shape(base_shape(FaultCapabilityScope::Aarch64))
             .ok_or("missing AArch64 manifest")?;
-        assert_eq!(aarch64.sections, 19);
+        assert_eq!(aarch64.sections, 20);
         assert_eq!(
             aarch64.digest,
-            "15dd503eb70f3a9ab73bf9f79236a6703fa607d3da852d6d9f8ffcb5d0f68f88"
+            "42af32fd54fe3616479cefa8ecfb5f21281be50ee476b70f07d2f7234210b1b1"
         );
         assert_projection_row(
             &aarch64,
@@ -501,10 +511,10 @@ mod tests {
         })
         .ok_or("missing Envoy manifest")?;
 
-        assert_eq!(manifest.sections, 44);
+        assert_eq!(manifest.sections, 45);
         assert_eq!(
             manifest.digest,
-            "00c14a5774c6c27963aa8eb655d370c854454b9e0010ecbd8974db5f0a34fba1"
+            "207adeed768dff2b3fd1edb32e46749c7575ce9a77e12f4fa36ec702e11b9c73"
         );
         Ok(())
     }
@@ -557,7 +567,9 @@ mod tests {
             .collect::<Vec<_>>();
 
         let expected_provider_versions = virtio_rows.iter().all(|row| {
-            if matches!(row.vmsd_name.as_str(), "virtio-rng" | "virtio-net") {
+            if row.vmsd_name == "virtio-rng" {
+                row.projection_schema.ends_with(".v6") && row.projection_version == 6
+            } else if row.vmsd_name == "virtio-net" {
                 row.projection_schema.ends_with(".v5") && row.projection_version == 5
             } else {
                 row.projection_schema.ends_with(".v3") && row.projection_version == 3
@@ -588,10 +600,10 @@ mod tests {
         })
         .ok_or("missing combined q35 manifest")?;
 
-        assert_eq!(manifest.sections, 48);
+        assert_eq!(manifest.sections, 49);
         assert_eq!(
             manifest.digest,
-            "3666338bd7d614539114f9c9e9b8a3220ac75093523ce65709b298ba6a927034"
+            "fbd6c8faea945116aea0c72009b2ac6bb466a531c81d9f87c9e6c38ab8481e76"
         );
         Ok(())
     }
@@ -611,10 +623,10 @@ mod tests {
         })
         .ok_or("missing production q35 manifest")?;
 
-        assert_eq!(manifest.sections, 51);
+        assert_eq!(manifest.sections, 52);
         assert_eq!(
             manifest.digest,
-            "5410ca98de5664cf9920c64f9c72040e16348f7878608197b0881e0e232dbec4"
+            "e914d66417aef61653f4ff4c323ec82152a91fc534f9a5adf641a92577686727"
         );
         Ok(())
     }
@@ -634,10 +646,10 @@ mod tests {
         })
         .ok_or("missing combined AArch64 manifest")?;
 
-        assert_eq!(manifest.sections, 26);
+        assert_eq!(manifest.sections, 27);
         assert_eq!(
             manifest.digest,
-            "0645d338114ec5305f6dc68acb452339f6fe39ba14e7c6f41c1032eb2259c2bc"
+            "63c16427399e5401e440bc3727f8e80abe0357b1e28392c3c550eaa757babd5a"
         );
         Ok(())
     }
@@ -649,16 +661,16 @@ mod tests {
             ..base_shape(FaultCapabilityScope::X86_64)
         })
         .ok_or("missing four-vCPU x86 manifest")?;
-        assert_eq!(q35.sections, 49);
+        assert_eq!(q35.sections, 50);
         assert_eq!(
             q35.digest,
-            "546ea4e3ec33f5be75999484b08f9c8e03d454cb98f4e4d26200aacbc6659096"
+            "048510e5daf216790b66c628128b69c938d2bd4fafb8c1cd527770274e2f11cf"
         );
 
         let identities = q35
             .rows
             .iter()
-            .take(15)
+            .take(16)
             .map(|row| (row.id.as_str(), row.instance))
             .collect::<Vec<_>>();
         assert_eq!(
@@ -670,6 +682,7 @@ mod tests {
                 ("apic", 3),
                 ("crucible/sim-preemption", 0),
                 ("timer", 0),
+                ("crucible/guest-random", 0),
                 ("cpu_common", 0),
                 ("cpu", 0),
                 ("kvm-tpr-opt", 0),
@@ -691,10 +704,10 @@ mod tests {
             ..base_shape(FaultCapabilityScope::Aarch64)
         })
         .ok_or("missing four-vCPU AArch64 manifest")?;
-        assert_eq!(aarch64.sections, 25);
+        assert_eq!(aarch64.sections, 26);
         assert_eq!(
             aarch64.digest,
-            "e842bcaedece3242e0bbd334d19697265564388dcfe2c9ee2f8cb83c5097073d"
+            "64b188540d0f45105a7aa691911364d34a36a295241d353542af71ec34d11d4d"
         );
         assert_eq!(
             aarch64.rows.last().map(|row| row.id.as_str()),
@@ -741,6 +754,15 @@ mod tests {
             "crucible.qemu.sim-preemption.v1",
             1,
         );
+        assert_projection_row(
+            &envoy,
+            3,
+            "crucible/guest-random",
+            0,
+            1,
+            "crucible.qemu.guest-random.v1",
+            1,
+        );
         for (index, instance) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
             assert_projection_row(
                 &production,
@@ -761,8 +783,17 @@ mod tests {
             "crucible.qemu.sim-preemption.v1",
             1,
         );
+        assert_projection_row(
+            &production,
+            6,
+            "crucible/guest-random",
+            0,
+            1,
+            "crucible.qemu.guest-random.v1",
+            1,
+        );
 
-        for (manifest, offset) in [(&envoy, 0), (&production, 9)] {
+        for (manifest, offset) in [(&envoy, 1), (&production, 10)] {
             assert_projection_row(
                 manifest,
                 6 + offset,
@@ -821,16 +852,16 @@ mod tests {
 
         assert_projection_row(
             &envoy,
-            37,
+            38,
             "0000:00:01.0/virtio-rng",
             0,
             3,
-            "crucible.qemu.virtio-rng.v5",
-            5,
+            "crucible.qemu.virtio-rng.v6",
+            6,
         );
         assert_projection_row(
             &envoy,
-            41,
+            42,
             "crucible-fault",
             0,
             1,
@@ -839,16 +870,16 @@ mod tests {
         );
         assert_projection_row(
             &production,
-            46,
+            47,
             "0000:00:01.0/virtio-rng",
             0,
             3,
-            "crucible.qemu.virtio-rng.v5",
-            5,
+            "crucible.qemu.virtio-rng.v6",
+            6,
         );
         assert_projection_row(
             &production,
-            48,
+            49,
             "crucible-fault",
             0,
             1,
@@ -959,11 +990,11 @@ mod tests {
         );
 
         let mut stale_rng_rows = expected.rows.clone();
-        stale_rng_rows[46].vmsd_version = 2;
-        stale_rng_rows[46].projection_schema = "crucible.qemu.virtio-rng.v4".to_owned();
-        stale_rng_rows[46].projection_version = 4;
+        stale_rng_rows[47].vmsd_version = 2;
+        stale_rng_rows[47].projection_schema = "crucible.qemu.virtio-rng.v5".to_owned();
+        stale_rng_rows[47].projection_version = 5;
         let stale_rng = QmpFingerprintProjectionManifest::from_rows(stale_rng_rows);
-        assert!(expected.first_difference(&stale_rng).contains("row 46:"));
+        assert!(expected.first_difference(&stale_rng).contains("row 47:"));
         Ok(())
     }
 

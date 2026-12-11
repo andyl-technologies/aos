@@ -61,10 +61,7 @@ fn try_step_appends_decision_without_mutating_parent() {
         "crucible.test.step",
         "scenario=stub",
     ));
-    let decision = Decision::RngDraw(RngDecision {
-        stream: RngStreamId::from_name("root"),
-        value: 42,
-    });
+    let decision = Decision::RngDraw(RngDecision::ordinal(RngStreamId::from_name("root"), 0, 42));
 
     let child = accepted_step!(&config, decision.clone());
 
@@ -82,7 +79,7 @@ fn campaign_selection_decision_is_strict_and_changes_schedule_identity()
 
     let schedule = Schedule::empty().appended(Decision::Selection(decision.clone()));
     let encoded = schedule.to_compact_binary();
-    assert!(encoded.starts_with(b"crucible.schedule.v4\0"));
+    assert!(encoded.starts_with(b"crucible.schedule.v5\0"));
     assert_eq!(Schedule::from_compact_binary(&encoded)?, schedule);
     assert_ne!(schedule.content_hash(), Schedule::empty().content_hash());
 
@@ -97,8 +94,76 @@ fn campaign_selection_decision_is_strict_and_changes_schedule_identity()
     assert!(SelectionDecision::from_canonical_bytes(&corrupted).is_err());
 
     let mut noncurrent = encoded;
-    noncurrent[..b"crucible.schedule.v4\0".len()].copy_from_slice(b"crucible.schedule.v0\0");
+    noncurrent[..b"crucible.schedule.v5\0".len()].copy_from_slice(b"crucible.schedule.v4\0");
     assert!(Schedule::from_compact_binary(&noncurrent).is_err());
+    Ok(())
+}
+
+#[test]
+fn draw_addresses_round_trip_and_refuse_retired_encodings() -> Result<(), Box<dyn std::error::Error>>
+{
+    let addressed = [
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::for_node("draw-address-test"),
+            41,
+            7,
+        )),
+        Decision::RngDraw(RngDecision {
+            stream: RngStreamId::for_link("draw-address-test"),
+            address: RngDrawAddress::LinkFrame {
+                direction: crate::NetworkLinkDirection::EndpointBToEndpointA,
+                producer_sequence: 9,
+                role: 3,
+            },
+            value: 11,
+        }),
+    ];
+    let schedule = Schedule::from_decisions(addressed.clone());
+
+    let transport = Schedule::from_compact_binary(&schedule.to_compact_binary())?;
+    assert_eq!(transport, schedule);
+    assert_eq!(transport.decisions(), addressed.as_slice());
+
+    let json = serde_json::to_vec(&addressed)?;
+    let parsed: Vec<Decision> = serde_json::from_slice(&json)?;
+    assert_eq!(parsed, addressed);
+
+    // Draws with equal streams and values at different addresses are distinct decisions.
+    let recorded = Decision::RngDraw(RngDecision::ordinal(
+        RngStreamId::for_node("draw-address-test"),
+        1,
+        7,
+    ));
+    let replayed = Decision::RngDraw(RngDecision::ordinal(
+        RngStreamId::for_node("draw-address-test"),
+        0,
+        7,
+    ));
+    assert_ne!(recorded, replayed);
+    assert_ne!(
+        Schedule::from_decisions([recorded]).content_hash(),
+        Schedule::from_decisions([replayed]).content_hash()
+    );
+
+    // Hand-encode a v5 schedule containing the retired address-free tag 1.
+    let mut unaddressed = Vec::new();
+    unaddressed.extend_from_slice(b"crucible.schedule.v5\0");
+    unaddressed.extend_from_slice(&[0_u8; 32]);
+    unaddressed.extend_from_slice(&1_u64.to_le_bytes());
+    unaddressed.push(1_u8);
+    let domain = b"crucible.decision-rng.node-stream.v1";
+    unaddressed.extend_from_slice(&(domain.len() as u64).to_le_bytes());
+    unaddressed.extend_from_slice(domain);
+    let name = b"draw-address-test";
+    unaddressed.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    unaddressed.extend_from_slice(name);
+    unaddressed.extend_from_slice(&7_u64.to_le_bytes());
+
+    let refusal = Schedule::from_compact_binary(&unaddressed);
+    assert!(
+        matches!(&refusal, Err(error) if error.to_string().contains("without a draw address")),
+        "{refusal:?}"
+    );
     Ok(())
 }
 
@@ -129,10 +194,11 @@ fn try_step_is_pure_temporal_graph_edge_constructor() {
 
 #[test]
 fn schedule_prefix_bounds_are_checked() {
-    let schedule = Schedule::empty().appended(Decision::RngDraw(RngDecision {
-        stream: RngStreamId::from_name("root"),
-        value: 1,
-    }));
+    let schedule = Schedule::empty().appended(Decision::RngDraw(RngDecision::ordinal(
+        RngStreamId::from_name("root"),
+        0,
+        1,
+    )));
 
     let prefix = schedule.prefix(1);
     assert!(prefix.is_ok());
@@ -151,6 +217,45 @@ fn schedule_prefix_bounds_are_checked() {
     assert_eq!(
         error.to_string(),
         "schedule prefix length 2 exceeds available length 1"
+    );
+}
+
+#[test]
+fn schedule_incremental_metadata_matches_bulk_construction() {
+    let decisions = vec![
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::new("default", "scheduler"),
+            0,
+            11,
+        )),
+        Decision::DeliveryOrder(DeliveryOrderDecision {
+            at: VirtualTime { ticks: 50 },
+            order: Vec::new(),
+        }),
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::new("default", "app-random/node-a"),
+            0,
+            42,
+        )),
+    ];
+    let bulk = Schedule::from_decisions(decisions.clone());
+    let mut incremental = Schedule::empty();
+    for decision in &decisions {
+        incremental = incremental.appended(decision.clone());
+    }
+
+    assert_eq!(incremental, bulk);
+    assert_eq!(incremental.rolling_digest(), bulk.rolling_digest());
+    assert_eq!(incremental.app_random_count(), bulk.app_random_count());
+    assert_eq!(incremental.selection_count(), bulk.selection_count());
+    assert_eq!(
+        incremental.selections_iter().collect::<Vec<_>>(),
+        bulk.selections_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(incremental.content_hash(), bulk.content_hash());
+    assert_ne!(
+        incremental.rolling_digest(),
+        Schedule::empty().rolling_digest()
     );
 }
 
@@ -430,10 +535,11 @@ fn configuration_id_is_content_addressed_by_def_and_schedule() {
         ScenarioDef::from_canonical_material("crucible.test.configuration", "node=a\nseed=1");
     let same_scenario =
         ScenarioDef::from_canonical_material("crucible.test.configuration", "node=a\nseed=1");
-    let base_schedule = Schedule::empty().appended(Decision::RngDraw(RngDecision {
-        stream: RngStreamId::for_node("node-a/faults"),
-        value: 7,
-    }));
+    let base_schedule = Schedule::empty().appended(Decision::RngDraw(RngDecision::ordinal(
+        RngStreamId::for_node("node-a/faults"),
+        0,
+        7,
+    )));
     let same = Configuration {
         def: same_scenario,
         schedule: base_schedule.clone(),
@@ -521,10 +627,11 @@ fn reduce_is_pure_over_scenario_and_schedule() {
     let scenario = ScenarioDef::from_canonical_material("crucible.test.reduce", "node=a\nseed=1");
     let other_scenario =
         ScenarioDef::from_canonical_material("crucible.test.reduce", "node=a\nseed=2");
-    let first_decision = Decision::RngDraw(RngDecision {
-        stream: RngStreamId::for_node("node-a/faults"),
-        value: 7,
-    });
+    let first_decision = Decision::RngDraw(RngDecision::ordinal(
+        RngStreamId::for_node("node-a/faults"),
+        0,
+        7,
+    ));
     let second_decision = Decision::Override(OverrideDecision {
         point: SchedulingPoint {
             key: String::from("link-a-b/frame-10"),
@@ -564,10 +671,11 @@ fn reduce_is_prefix_closed_by_schedule_hash() {
     );
     let grandchild = accepted_step!(
         &child,
-        Decision::RngDraw(RngDecision {
-            stream: RngStreamId::for_node("app/request"),
-            value: 0xace,
-        }),
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::for_node("app/request"),
+            0,
+            0xace
+        )),
     );
     let child_prefix = match grandchild.schedule.prefix(1) {
         Ok(prefix) => prefix,
@@ -819,7 +927,7 @@ fn compact_checkpoint_round_trips_concrete_execution_closure() {
     );
     let checkpoint = fat_checkpoint_for(&config).with_execution_closure(closure);
     let bytes = checkpoint.to_compact_binary();
-    assert!(bytes.starts_with(b"crucible.checkpoint.v6\0"));
+    assert!(bytes.starts_with(b"crucible.checkpoint.v7\0"));
     let restored = Checkpoint::from_compact_binary(&bytes)
         .unwrap_or_else(|error| panic!("checkpoint closure should decode: {error}"));
     assert_eq!(restored, checkpoint);
@@ -837,7 +945,7 @@ fn compact_checkpoint_versions_campaign_selection_grammar() {
     };
     let checkpoint = fat_checkpoint_for(&config);
     let bytes = checkpoint.to_compact_binary();
-    assert!(bytes.starts_with(b"crucible.checkpoint.v6\0"));
+    assert!(bytes.starts_with(b"crucible.checkpoint.v7\0"));
     assert_eq!(
         Checkpoint::from_compact_binary(&bytes)
             .unwrap_or_else(|error| panic!("V5 selection checkpoint should decode: {error}")),

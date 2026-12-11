@@ -3,19 +3,15 @@
 #[cfg(target_os = "linux")]
 use std::fmt;
 #[cfg(target_os = "linux")]
-use std::fs::File;
-#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, OwnedFd};
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::FileExt;
 
 use crucible_qemu_shmem::{
     HotForkRingImage, MappedRingIoBarrierSnapshot, SetupRegionBackingIdentity,
 };
 #[cfg(target_os = "linux")]
 use crucible_qemu_shmem::{
-    HotForkRingImageError, MappedSetupRegion, RegionAllocation, RegionLayoutError,
-    RegionSerializationError, SetupRegionMapError, mmap_setup_region,
+    HotForkRingImageError, HotForkSparseRingTemplate, MappedSetupRegion, RegionLayout,
+    RegionLayoutError, SetupRegionMapError, mmap_setup_region, validate_layout_target,
 };
 #[cfg(target_os = "linux")]
 use thiserror::Error;
@@ -100,6 +96,9 @@ pub struct QemuHotForkPrivateRingMapping {
     source_host_barrier: MappedRingIoBarrierSnapshot,
     image_digest: [u8; 32],
     image_canonical_len: usize,
+    // Set once this descriptor has been transferred to QEMU so re-staging a
+    // previously released mapping always re-hashes its complete backing.
+    ever_transferred: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -207,29 +206,17 @@ impl QemuHotForkPrivateRingMapping {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Error)]
 enum QemuHotForkPrivateRingMappingError {
-    /// The captured geometry could not allocate a fresh setup region.
-    #[error("branch-private hot-fork setup-region allocation failed: {source}")]
+    /// The captured geometry could not validate a fresh setup layout.
+    #[error("branch-private hot-fork setup-region layout failed: {source}")]
     RegionLayout {
         /// Underlying shared-memory layout failure.
         source: RegionLayoutError,
-    },
-    /// The fresh non-ring setup state could not be serialized.
-    #[error("branch-private hot-fork setup-region serialization failed: {source}")]
-    RegionSerialization {
-        /// Underlying shared-memory serialization failure.
-        source: RegionSerializationError,
     },
     /// The private memfd could not be created, sized, or shrink-sealed.
     #[error("branch-private hot-fork memfd creation failed: {source}")]
     Memfd {
         /// Underlying descriptor preparation failure.
         source: QemuSpawnError,
-    },
-    /// Initial setup bytes could not be written to the private memfd.
-    #[error("branch-private hot-fork setup-region write failed: {source}")]
-    Write {
-        /// Underlying positional-write failure.
-        source: std::io::Error,
     },
     /// The private descriptor could not be mapped under the setup ABI.
     #[error("branch-private hot-fork setup-region mapping failed: {source}")]
@@ -243,7 +230,7 @@ enum QemuHotForkPrivateRingMappingError {
     /// The image geometry and captured source descriptor length disagree.
     #[error("branch-private hot-fork image length differs from captured source mapping")]
     SourceLengthMismatch,
-    /// Holding, restoring, or recapturing the exact ring image failed.
+    /// Holding, restoring, or verifying the exact ring image failed.
     #[error("branch-private hot-fork ring image restore failed: {source}")]
     Image {
         /// Underlying image or mapped-region failure.
@@ -252,9 +239,6 @@ enum QemuHotForkPrivateRingMappingError {
     /// The destination barrier did not match the exact captured ring set.
     #[error("branch-private hot-fork ring barrier differs from captured source")]
     BarrierMismatch,
-    /// Destination recapture did not reproduce the exact authenticated image.
-    #[error("branch-private hot-fork ring image differs after restore")]
-    ImageMismatch,
     /// The exact destination identity could not form a bounded QMP name.
     #[error("branch-private hot-fork descriptor name failed: {source}")]
     DescriptorName {
@@ -675,7 +659,10 @@ impl QemuNode {
         }
 
         match self.hot_fork_private_ring_stage.take() {
-            Some(QemuHotForkPrivateRingStage::Installed(mapping)) => Ok(mapping),
+            Some(QemuHotForkPrivateRingStage::Installed(mut mapping)) => {
+                mapping.ever_transferred = true;
+                Ok(mapping)
+            }
             Some(QemuHotForkPrivateRingStage::TransferUncertain(_)) | None => {
                 Err(QemuNodeChannelError::new(
                     "release hot-fork private ring mapping",
@@ -683,6 +670,148 @@ impl QemuNode {
                 ))
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn prepare_and_stage_hot_fork_private_ring_mapping(
+        &mut self,
+        maximum_bytes: usize,
+    ) -> Result<(), super::QemuHotForkChildResourcePreparationError> {
+        if self
+            .channels
+            .shmem_hot_path
+            .hot_fork_mapped_setup_region()
+            .is_none()
+        {
+            let capture = self.capture_hot_fork_plugin_ring_image(maximum_bytes)?;
+            let private = self.materialize_hot_fork_private_ring_mapping(capture)?;
+            self.stage_hot_fork_private_ring_mapping(private)?;
+            return Ok(());
+        }
+
+        if self.lifecycle_state != crate::QemuNodeLifecycleState::Running {
+            return Err(QemuNodeChannelError::new(
+                "stage hot-fork private ring mapping",
+                "descriptor staging requires a running node",
+            )
+            .into());
+        }
+        if self.hot_fork_private_ring_stage.is_some() {
+            return Err(QemuNodeChannelError::new(
+                "stage hot-fork private ring mapping",
+                "node already retains a private ring descriptor stage",
+            )
+            .into());
+        }
+
+        let resources_before = self
+            .channels
+            .qmp_machine_control
+            .query_hot_fork_plugin_resource_inventory()?;
+        let barrier_before = self
+            .channels
+            .qmp_machine_control
+            .query_hot_fork_plugin_barrier()?;
+        validate_plugin_barrier(barrier_before)?;
+
+        let (mapping, host_after, updated_template) = {
+            let source_region = self
+                .channels
+                .shmem_hot_path
+                .hot_fork_mapped_setup_region()
+                .ok_or_else(|| {
+                    QemuNodeChannelError::new(
+                        "materialize hot-fork private ring mapping",
+                        "source setup-region mapping disappeared during preparation",
+                    )
+                })?;
+            let setup_region = source_region.backing_identity();
+            validate_setup_region(&resources_before, setup_region)?;
+            let host_before = source_region
+                .hot_fork_ring_io_snapshot()
+                .map_err(|source| {
+                    QemuNodeChannelError::new("query hot-fork ring I/O barrier", source.to_string())
+                })?;
+            validate_matching_barriers(barrier_before, host_before)?;
+
+            let (mapping, updated_template) = materialize_private_ring_mapping_from_source(
+                source_region,
+                maximum_bytes,
+                resources_before.clone(),
+                setup_region,
+                barrier_before,
+                host_before,
+                self.hot_fork_ring_template.as_ref(),
+            )
+            .map_err(|error| {
+                QemuNodeChannelError::new(
+                    "materialize hot-fork private ring mapping",
+                    error.to_string(),
+                )
+            })?;
+
+            let host_after = source_region
+                .hot_fork_ring_io_snapshot()
+                .map_err(|source| {
+                    QemuNodeChannelError::new("query hot-fork ring I/O barrier", source.to_string())
+                })?;
+            if host_after != host_before {
+                return Err(QemuNodeChannelError::new(
+                    "materialize hot-fork private ring mapping",
+                    "source host ring barrier changed during private mapping creation",
+                )
+                .into());
+            }
+            (mapping, host_after, updated_template)
+        };
+
+        if let Some(template) = updated_template {
+            self.hot_fork_ring_template = Some(template);
+        }
+
+        let resources_after = self
+            .channels
+            .qmp_machine_control
+            .query_hot_fork_plugin_resource_inventory()?;
+        if resources_after != resources_before {
+            return Err(QemuNodeChannelError::new(
+                "materialize hot-fork private ring mapping",
+                "QEMU plugin resource inventory changed during private mapping creation",
+            )
+            .into());
+        }
+        validate_setup_region(&resources_after, mapping.source_setup_region())?;
+        let barrier_after = self
+            .channels
+            .qmp_machine_control
+            .query_hot_fork_plugin_barrier()?;
+        if barrier_after != barrier_before {
+            return Err(QemuNodeChannelError::new(
+                "materialize hot-fork private ring mapping",
+                "QEMU plugin barrier changed during private mapping creation",
+            )
+            .into());
+        }
+        validate_plugin_barrier(barrier_after)?;
+        validate_matching_barriers(barrier_after, host_after)?;
+
+        let transfer = self
+            .channels
+            .qmp_machine_control
+            .install_hot_fork_private_ring_descriptor(
+                mapping.descriptor_name(),
+                mapping.descriptor(),
+                mapping.backing_identity(),
+            );
+        if let Err(source) = transfer {
+            self.hot_fork_private_ring_stage =
+                Some(QemuHotForkPrivateRingStage::TransferUncertain(mapping));
+            self.lifecycle_state = crate::QemuNodeLifecycleState::Quarantined;
+            return Err(QemuHotForkPrivateRingStageError::TransferUncertain { source }.into());
+        }
+
+        self.hot_fork_private_ring_stage = Some(QemuHotForkPrivateRingStage::Installed(mapping));
+        Ok(())
     }
 
     fn require_matching_private_ring_mapping(
@@ -729,19 +858,49 @@ impl QemuNode {
         validate_plugin_barrier(plugin)?;
         validate_matching_barriers(plugin, host)?;
 
-        let recaptured = mapping
-            .capture_ring_image(mapping.image_canonical_len())
+        let destination_layout = mapping.region.layout().map_err(|source| {
+            QemuNodeChannelError::new(
+                "stage hot-fork private ring mapping",
+                format!("destination ring layout check failed: {source}"),
+            )
+        })?;
+        if destination_layout.region_size != mapping.backing_identity().length() {
+            return Err(QemuNodeChannelError::new(
+                "stage hot-fork private ring mapping",
+                "destination ring layout length differs from private backing identity",
+            ));
+        }
+        let destination_barrier = mapping
+            .region
+            .hot_fork_ring_io_snapshot()
             .map_err(|source| {
                 QemuNodeChannelError::new(
                     "stage hot-fork private ring mapping",
-                    format!("destination ring recapture failed: {source}"),
+                    format!("destination ring barrier check failed: {source}"),
                 )
             })?;
-        if recaptured.digest() != mapping.image_digest() {
+        if destination_barrier != mapping.host_barrier() {
             return Err(QemuNodeChannelError::new(
                 "stage hot-fork private ring mapping",
-                "destination ring image changed before descriptor transfer",
+                "destination ring barrier changed before descriptor transfer",
             ));
+        }
+        if mapping.ever_transferred {
+            let summary = mapping
+                .region
+                .hot_fork_ring_image_summary(mapping.image_canonical_len())
+                .map_err(|source| {
+                    QemuNodeChannelError::new(
+                        "stage hot-fork private ring mapping",
+                        format!("destination ring verification failed: {source}"),
+                    )
+                })?;
+            if summary.digest() != mapping.image_digest() {
+                return Err(QemuNodeChannelError::new(
+                    "stage hot-fork private ring mapping",
+                    "destination ring image changed before descriptor transfer",
+                ));
+            }
         }
         Ok(())
     }
@@ -809,29 +968,18 @@ fn materialize_private_ring_mapping(
     if image.region_size() != source_setup_region.length() {
         return Err(QemuHotForkPrivateRingMappingError::SourceLengthMismatch);
     }
-    let allocation = RegionAllocation::new(image.region_config())
+    validate_layout_target()
         .map_err(|source| QemuHotForkPrivateRingMappingError::RegionLayout { source })?;
-    if allocation.layout().region_size != image.region_size() {
+    let layout = RegionLayout::for_config(image.region_config())
+        .map_err(|source| QemuHotForkPrivateRingMappingError::RegionLayout { source })?;
+    if layout.region_size != image.region_size() {
         return Err(QemuHotForkPrivateRingMappingError::Image {
             source: HotForkRingImageError::LayoutMismatch,
         });
     }
-    let setup_bytes = allocation
-        .setup_region_bytes()
-        .map_err(|source| QemuHotForkPrivateRingMappingError::RegionSerialization { source })?;
+
     let descriptor = memfd_region(image.region_size())
         .map_err(|source| QemuHotForkPrivateRingMappingError::Memfd { source })?;
-    let writer = File::from(
-        descriptor
-            .try_clone()
-            .map_err(|source| QemuHotForkPrivateRingMappingError::Write { source })?,
-    );
-    writer
-        .write_all_at(&setup_bytes, 0)
-        .map_err(|source| QemuHotForkPrivateRingMappingError::Write { source })?;
-    drop(writer);
-    drop(setup_bytes);
-    drop(allocation);
     let mut region = mmap_setup_region(descriptor.as_fd(), image.region_size())
         .map_err(|source| QemuHotForkPrivateRingMappingError::Map { source })?;
     let destination = region.backing_identity();
@@ -841,22 +989,9 @@ fn materialize_private_ring_mapping(
         return Err(QemuHotForkPrivateRingMappingError::SourceAliased);
     }
 
-    let held = region.hold_hot_fork_ring_io().map_err(|source| {
-        QemuHotForkPrivateRingMappingError::Image {
-            source: HotForkRingImageError::RegionAccess { source },
-        }
-    })?;
-    if held != source_host_barrier {
-        return Err(QemuHotForkPrivateRingMappingError::BarrierMismatch);
-    }
-    region
-        .restore_hot_fork_ring_image(&image)
+    let restored_barrier = region
+        .restore_hot_fork_ring_image_into_fresh_mapping(&image)
         .map_err(|source| QemuHotForkPrivateRingMappingError::Image { source })?;
-    let restored_barrier = region.hot_fork_ring_io_snapshot().map_err(|source| {
-        QemuHotForkPrivateRingMappingError::Image {
-            source: HotForkRingImageError::RegionAccess { source },
-        }
-    })?;
     if restored_barrier != source_host_barrier {
         return Err(QemuHotForkPrivateRingMappingError::BarrierMismatch);
     }
@@ -864,13 +999,6 @@ fn materialize_private_ring_mapping(
     let maximum_bytes = image
         .canonical_len()
         .map_err(|source| QemuHotForkPrivateRingMappingError::Image { source })?;
-    let recaptured = region
-        .capture_hot_fork_ring_image(maximum_bytes)
-        .map_err(|source| QemuHotForkPrivateRingMappingError::Image { source })?;
-    if recaptured != image {
-        return Err(QemuHotForkPrivateRingMappingError::ImageMismatch);
-    }
-
     let image_digest = image.digest();
     let descriptor_name = private_ring_descriptor_name(destination, image_digest)
         .map_err(|source| QemuHotForkPrivateRingMappingError::DescriptorName { source })?;
@@ -885,7 +1013,73 @@ fn materialize_private_ring_mapping(
         source_host_barrier,
         image_digest,
         image_canonical_len: maximum_bytes,
+        ever_transferred: false,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn materialize_private_ring_mapping_from_source(
+    source_region: &MappedSetupRegion,
+    maximum_bytes: usize,
+    plugin_resources: QmpHotForkPluginResourceInventory,
+    source_setup_region: SetupRegionBackingIdentity,
+    source_plugin_barrier: QmpHotForkPluginBarrierState,
+    source_host_barrier: MappedRingIoBarrierSnapshot,
+    cached_template: Option<&HotForkSparseRingTemplate>,
+) -> Result<
+    (
+        QemuHotForkPrivateRingMapping,
+        Option<HotForkSparseRingTemplate>,
+    ),
+    QemuHotForkPrivateRingMappingError,
+> {
+    if source_region.region_len() != source_setup_region.length() {
+        return Err(QemuHotForkPrivateRingMappingError::SourceLengthMismatch);
+    }
+    validate_layout_target()
+        .map_err(|source| QemuHotForkPrivateRingMappingError::RegionLayout { source })?;
+
+    let descriptor = memfd_region(source_region.region_len())
+        .map_err(|source| QemuHotForkPrivateRingMappingError::Memfd { source })?;
+    let mut region = mmap_setup_region(descriptor.as_fd(), source_region.region_len())
+        .map_err(|source| QemuHotForkPrivateRingMappingError::Map { source })?;
+    let destination = region.backing_identity();
+    if destination.device() == source_setup_region.device()
+        && destination.inode() == source_setup_region.inode()
+    {
+        return Err(QemuHotForkPrivateRingMappingError::SourceAliased);
+    }
+
+    let (summary, updated_template) = source_region
+        .clone_hot_fork_ring_image_into_fresh_mapping_with_template(
+            &mut region,
+            maximum_bytes,
+            cached_template,
+        )
+        .map_err(|source| QemuHotForkPrivateRingMappingError::Image { source })?;
+    if summary.barrier() != source_host_barrier {
+        return Err(QemuHotForkPrivateRingMappingError::BarrierMismatch);
+    }
+
+    let image_digest = summary.digest();
+    let descriptor_name = private_ring_descriptor_name(destination, image_digest)
+        .map_err(|source| QemuHotForkPrivateRingMappingError::DescriptorName { source })?;
+
+    Ok((
+        QemuHotForkPrivateRingMapping {
+            descriptor,
+            region,
+            descriptor_name,
+            plugin_resources,
+            source_setup_region,
+            source_plugin_barrier,
+            source_host_barrier,
+            image_digest,
+            image_canonical_len: summary.canonical_len(),
+            ever_transferred: false,
+        },
+        updated_template,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -971,4 +1165,99 @@ fn validate_matching_barriers(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crucible_qemu_shmem::{CoverageEntry, FrameEntry, RegionConfig, SLOT_NET_ROUTER};
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn materialize_private_ring_mapping_from_source_reproduces_45_mib_production_region_under_20ms()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = RegionConfig::new(1, 1_024);
+        let layout = RegionLayout::for_config(config)?;
+        assert!(layout.region_size > 40 * 1024 * 1024);
+
+        let source_fd = memfd_region(layout.region_size)?;
+        let prefix = layout.setup_region_prefix_bytes()?;
+        let writer = std::fs::File::from(source_fd.try_clone()?);
+        std::os::unix::fs::FileExt::write_all_at(&writer, &prefix, 0)?;
+        drop(writer);
+
+        let mut source = mmap_setup_region(source_fd.as_fd(), layout.region_size)?;
+        let frame = FrameEntry::new(19, 0, 1, b"hot-fork-production-frame")?;
+        {
+            let view = source.node_directed_ring_pair_mut(
+                0,
+                SLOT_NET_ROUTER as u32,
+                0,
+                0,
+                SLOT_NET_ROUTER as u32,
+            )?;
+            view.second.header.enqueue(view.second.entries, &frame)?;
+        }
+        {
+            let coverage = source.coverage_ring_mut(0)?;
+            coverage
+                .header
+                .enqueue_coverage(coverage.entries, CoverageEntry::new(19, 0, 0x4000, 8, 3)?)?;
+        }
+        let host_barrier = source.hold_hot_fork_ring_io()?;
+        let source_identity = source.backing_identity();
+        let plugin_resources = QmpHotForkPluginResourceInventory::one_complete_with_bindings(
+            1,
+            source_identity.device(),
+            source_identity.inode(),
+            source_identity.length(),
+            10,
+            11,
+        );
+        let plugin_barrier =
+            QmpHotForkPluginBarrierState::one_quiescent(7, host_barrier.ring_count());
+
+        let (first_mapping, template) = materialize_private_ring_mapping_from_source(
+            &source,
+            usize::MAX,
+            plugin_resources.clone(),
+            source_identity,
+            plugin_barrier,
+            host_barrier,
+            None,
+        )?;
+        let template = template.ok_or("expected bounded sparse template from production region")?;
+
+        let started = Instant::now();
+        let (rearm_mapping, refreshed) = materialize_private_ring_mapping_from_source(
+            &source,
+            usize::MAX,
+            plugin_resources,
+            source_identity,
+            plugin_barrier,
+            host_barrier,
+            Some(&template),
+        )?;
+        let elapsed = started.elapsed();
+
+        assert!(refreshed.is_none());
+        assert_ne!(first_mapping.backing_identity(), source_identity);
+        assert_ne!(rearm_mapping.backing_identity(), source_identity);
+        assert_ne!(
+            first_mapping.backing_identity(),
+            rearm_mapping.backing_identity()
+        );
+        assert_eq!(first_mapping.image_digest(), rearm_mapping.image_digest());
+
+        let expected = source.capture_hot_fork_ring_image(usize::MAX)?;
+        assert_eq!(first_mapping.capture_ring_image(usize::MAX)?, expected);
+        assert_eq!(rearm_mapping.capture_ring_image(usize::MAX)?, expected);
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "45.8 MiB private ring materialization took {:?}, exceeding 20 ms budget",
+            elapsed
+        );
+        Ok(())
+    }
 }

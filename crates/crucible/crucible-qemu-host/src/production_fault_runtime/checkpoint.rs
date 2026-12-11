@@ -63,6 +63,14 @@ impl ProductionFaultRuntime {
         &self,
         nodes: &mut QemuNodeSet,
     ) -> Result<ProductionFaultRuntimeCheckpoint, ProductionFaultRuntimeError> {
+        self.checkpoint_inner(nodes, None)
+    }
+
+    fn checkpoint_inner(
+        &self,
+        nodes: &mut QemuNodeSet,
+        in_flight_lifecycle_work: Option<&QemuNodeLifecycleWork>,
+    ) -> Result<ProductionFaultRuntimeCheckpoint, ProductionFaultRuntimeError> {
         self.require_usable()?;
         if nodes.has_pending_fault_events()?
             || !self.pending_node_lifecycle.is_empty()
@@ -70,8 +78,19 @@ impl ProductionFaultRuntime {
         {
             return Err(ProductionFaultRuntimeError::PendingQemuFaultEvents);
         }
-        if self.lifecycle_work_in_flight.is_some() || self.lifecycle_release_in_flight.is_some() {
+        if self.lifecycle_release_in_flight.is_some() {
             return Err(ProductionFaultRuntimeError::PendingNodeLifecycleWork);
+        }
+        match in_flight_lifecycle_work {
+            None if self.lifecycle_work_in_flight.is_some() => {
+                return Err(ProductionFaultRuntimeError::PendingNodeLifecycleWork);
+            }
+            Some(work) => {
+                if work.token.is_none() || self.lifecycle_work_in_flight != work.token {
+                    return Err(ProductionFaultRuntimeError::PendingNodeLifecycleWork);
+                }
+            }
+            None => {}
         }
         if !self.pending_search_choices.is_empty() {
             return Err(ProductionFaultRuntimeError::PendingSearchChoices);
@@ -240,7 +259,37 @@ impl ProductionFaultRuntime {
         nodes: &mut QemuNodeSet,
         network_state: ProductionNetworkStateCheckpoint,
     ) -> Result<ProductionFaultRuntimeCheckpoint, ProductionFaultRuntimeError> {
-        let mut checkpoint = self.checkpoint(nodes)?;
+        self.checkpoint_with_network_state_inner(nodes, network_state, None)
+    }
+
+    /// Captures the complete continuation with scheduler-owned network state
+    /// while presenting the active [`QemuNodeLifecycleWork`] capability token.
+    ///
+    /// Terminal crash/power-off replacement captures a pre-restart checkpoint
+    /// before releasing the in-flight lifecycle batch. Requiring the exact
+    /// owned token preserves fail-closed rejection for external callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProductionFaultRuntimeError`] under the same conditions as
+    /// [`Self::checkpoint`], or [`ProductionFaultRuntimeError::PendingNodeLifecycleWork`]
+    /// when `work` does not match the active in-flight lifecycle batch.
+    pub fn checkpoint_with_network_state_for_lifecycle_work(
+        &self,
+        nodes: &mut QemuNodeSet,
+        network_state: ProductionNetworkStateCheckpoint,
+        work: &QemuNodeLifecycleWork,
+    ) -> Result<ProductionFaultRuntimeCheckpoint, ProductionFaultRuntimeError> {
+        self.checkpoint_with_network_state_inner(nodes, network_state, Some(work))
+    }
+
+    fn checkpoint_with_network_state_inner(
+        &self,
+        nodes: &mut QemuNodeSet,
+        network_state: ProductionNetworkStateCheckpoint,
+        in_flight_lifecycle_work: Option<&QemuNodeLifecycleWork>,
+    ) -> Result<ProductionFaultRuntimeCheckpoint, ProductionFaultRuntimeError> {
+        let mut checkpoint = self.checkpoint_inner(nodes, in_flight_lifecycle_work)?;
         checkpoint.network_state = Some(network_state);
         checkpoint.identity = production_checkpoint_identity(
             self.plan_id,

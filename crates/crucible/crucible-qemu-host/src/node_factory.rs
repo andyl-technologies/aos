@@ -174,8 +174,10 @@ where
 
     fn adopt_hot_fork_child_as_template_source(
         &mut self,
+        working_directory: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> Result<crate::QmpHotForkTemplateState, QemuNodeChannelError> {
-        self.vmstate.adopt_hot_fork_child_as_template_source()
+        self.vmstate
+            .adopt_hot_fork_child_as_template_source(working_directory)
     }
 
     fn prepare_hot_fork_template_barriers(

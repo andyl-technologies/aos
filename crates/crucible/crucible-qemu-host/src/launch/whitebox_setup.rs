@@ -324,7 +324,9 @@ fn is_root_overlay_drive(value: &str) -> bool {
         && *file_driver == "backing.file.driver=file"
         && backing_file
             .strip_prefix("backing.file.filename=")
-            .is_some_and(|path| path.starts_with("/nix/store/") && path.len() > "/nix/store/".len())
+            .is_some_and(|path| {
+                super::validate_guest_artifact_path("root_image_path", path).is_ok()
+            })
         && *interface == "if=none"
         && *format == "format=qcow2"
         && *cache == "cache=none"
@@ -675,6 +677,36 @@ mod tests {
                 probe_storage_argument("-drive", &rejected),
                 Err(QemuWhiteboxSetupError::UnsupportedProbeStorageArgument { option: "-drive" })
             ));
+        }
+    }
+
+    #[test]
+    fn setup_probe_accepts_canonical_materialized_root_backing_paths_and_rejects_noncanonical() {
+        let accepted = format!(
+            "id={ROOT_DRIVE_ID},node-name={ROOT_OVERLAY_NODE_NAME},file=crucible-root-overlay.qcow2,backing.driver=qcow2,backing.file.driver=file,backing.file.filename=/tmp/crucible-finding-replay-abc/root.img,if=none,format=qcow2,cache=none,aio=threads,discard=unmap"
+        );
+        assert!(probe_storage_argument("-drive", &accepted).is_ok());
+
+        for bad_backing in [
+            "/",
+            "/tmp/crucible-finding-replay-abc/",
+            "/tmp//crucible-finding-replay-abc/root.img",
+            "/tmp/crucible-finding-replay-abc/../root.img",
+            "/tmp/crucible-finding-replay-abc/./root.img",
+            "relative/root.img",
+        ] {
+            let rejected = format!(
+                "id={ROOT_DRIVE_ID},node-name={ROOT_OVERLAY_NODE_NAME},file=crucible-root-overlay.qcow2,backing.driver=qcow2,backing.file.driver=file,backing.file.filename={bad_backing},if=none,format=qcow2,cache=none,aio=threads,discard=unmap"
+            );
+            assert!(
+                matches!(
+                    probe_storage_argument("-drive", &rejected),
+                    Err(QemuWhiteboxSetupError::UnsupportedProbeStorageArgument {
+                        option: "-drive"
+                    })
+                ),
+                "probe accepted noncanonical backing path {bad_backing:?}"
+            );
         }
     }
 

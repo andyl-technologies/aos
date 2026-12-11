@@ -363,7 +363,8 @@ impl DeviceGroupSelectionController {
         });
         let source = Arc::new(scheduler.clone());
         let input = PreparedRunInputInventory::complete_source(
-            Arc::clone(&source),
+            scheduler,
+            &observation.input.node,
             observation.input.generation,
             next_input,
         );

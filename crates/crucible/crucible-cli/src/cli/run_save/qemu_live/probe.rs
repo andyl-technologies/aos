@@ -100,12 +100,23 @@ impl LiveQemuProbeRunner for ProductionLiveQemuProbeRunner {
     }
 }
 
-/// Executes the live backend admission required by the delegated debug wrapper.
+#[path = "local_debug.rs"]
+mod local_debug;
+
+/// Executes local QEMU debugging via an ephemeral in-process `LifecycleControlPlane`
+/// and `crucible-qemu-debug-gateway` listener on `127.0.0.1:0`.
 pub(crate) fn run_local_qemu_debug_workflow(
-    _backend: &ResolvedLocalBackend,
+    backend: &ResolvedLocalBackend,
     plan: &DebugInvocationPlan,
 ) -> Result<Vec<String>, CliError> {
-    let artifact_context = artifact_debug_context(plan)?;
+    if matches!(plan.target, DebugPlanTarget::Session(_)) {
+        return reject_remote_only_local_debug(plan);
+    }
+    let target = local_debug::load_local_debug_target(plan)?;
+    local_debug::run_ephemeral_local_qemu_debug(backend, plan, target)
+}
+
+fn reject_remote_only_local_debug(plan: &DebugInvocationPlan) -> Result<Vec<String>, CliError> {
     let target = match &plan.target {
         DebugPlanTarget::Artifact(path) => {
             format!(
@@ -124,15 +135,7 @@ pub(crate) fn run_local_qemu_debug_workflow(
         DebugPlanCoordinate::Current => String::from("current"),
         DebugPlanCoordinate::At(coordinate) => debug_coordinate_label(coordinate),
         DebugPlanCoordinate::AtEvent(sequence) => format!("event:{sequence}"),
-        DebugPlanCoordinate::AtFailure => {
-            let context = artifact_context.as_ref().ok_or_else(|| {
-                artifact_error("failure coordinate requires a reproduction artifact")
-            })?;
-            format!(
-                "failure:vtime:{}:quanta:{}",
-                context.frontier_ticks, context.quanta
-            )
-        }
+        DebugPlanCoordinate::AtFailure => String::from("failure"),
         DebugPlanCoordinate::AtCheckpoint(hash) => {
             format!("checkpoint:{}", format_content_hash_ref(*hash))
         }
@@ -158,47 +161,10 @@ pub(crate) fn run_local_qemu_debug_workflow(
     )))
 }
 
-struct ArtifactFailureContext {
-    frontier_ticks: u64,
-    quanta: u64,
-}
-
-fn artifact_debug_context(
-    plan: &DebugInvocationPlan,
-) -> Result<Option<ArtifactFailureContext>, CliError> {
-    let DebugPlanTarget::Artifact(path) = &plan.target else {
-        return Ok(None);
-    };
-    let bytes = std::fs::read(path).map_err(|error| {
-        artifact_error(format!(
-            "debug artifact `{}` could not be read: {error}",
-            path.display()
-        ))
-    })?;
-    let artifact = decode_reproduction_artifact(&bytes)?;
-    if !matches!(plan.coordinate, DebugPlanCoordinate::AtFailure) {
-        return Ok(None);
-    }
-    let component = artifact
-        .components
-        .iter()
-        .find(|component| component.media_type == LIVE_QEMU_REPLAY_CONTRACT_MEDIA_TYPE)
-        .ok_or_else(|| artifact_error("debug artifact has no live-QEMU replay contract"))?;
-    let payload = artifact
-        .payloads
-        .iter()
-        .find(|payload| payload.digest == component.digest)
-        .ok_or_else(|| artifact_error("debug artifact has no embedded live-QEMU contract"))?;
-    let contract = LiveQemuReplayContract::decode(&payload.bytes)?;
-    Ok(Some(ArtifactFailureContext {
-        frontier_ticks: contract.final_frontier_ticks,
-        quanta: contract.final_quanta,
-    }))
-}
-
 fn reverse_step_grain_label(grain: crucible_engine::DebugReverseStepGrain) -> &'static str {
     match grain {
         crucible_engine::DebugReverseStepGrain::Instruction => "instruction",
+        crucible_engine::DebugReverseStepGrain::Decision => "decision",
         crucible_engine::DebugReverseStepGrain::Quantum => "quantum",
         crucible_engine::DebugReverseStepGrain::Event => "event",
         crucible_engine::DebugReverseStepGrain::Assertion => "assertion",

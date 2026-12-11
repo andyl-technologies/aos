@@ -372,6 +372,7 @@ fn live_node_plugin_base(config: &QemuLiveNodeStepGateConfig) -> QemuLaunchPlugi
     QemuLaunchPluginConfig::new(path_text(&config.plugin), GATE_SLOT)
         .with_process_generation(config.process_generation)
         .with_network_tx_next_sequence(config.network_tx_next_sequence)
+        .with_ninep_next_request_id(config.ninep_next_request_id)
         .with_storage_completed_history_limits(
             config.storage_completed_history_epochs,
             config.storage_completed_history_gaps,

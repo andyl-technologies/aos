@@ -23,13 +23,9 @@ fn accepted_step(
     }
 }
 
-#[path = "tests/actor_runtime.rs"]
 mod actor_runtime;
-#[path = "tests/breakpoint_metadata.rs"]
 mod breakpoint_metadata;
-#[path = "tests/engine_state.rs"]
 mod engine_state;
-#[path = "tests/terminal_verdict.rs"]
 mod terminal_verdict;
 
 use actor_runtime::*;

@@ -23,12 +23,11 @@ impl<'a> FaultBindingRuntime<'a> {
             virtual_ticks: coordinate.virtual_ticks,
             same_coordinate_sequence,
         };
-        self.ensure_monotone(cursor)?;
-        if opportunity.is_some()
-            && !self.boundary_completed_cursor.is_some_and(|boundary| {
-                boundary.virtual_ticks < cursor.virtual_ticks || boundary <= cursor
-            })
-        {
+        if opportunity.is_none() {
+            self.ensure_monotone_boundary(cursor)?;
+        } else if !self.boundary_completed_cursor.is_some_and(|boundary| {
+            boundary.virtual_ticks < cursor.virtual_ticks || boundary <= cursor
+        }) {
             return Err(BindingRuntimeError::OpportunityBeforeBoundary);
         }
         if opportunity.is_some()
@@ -65,7 +64,15 @@ impl<'a> FaultBindingRuntime<'a> {
             .as_deref()
             .is_some_and(|trace| !matches!(trace.mode, FaultReplayMode::RecomputedCause));
         let mut model_evaluation = if authoritative_replay {
-            Ok(BindingEvaluation::default())
+            if opportunity.is_none() {
+                self.next_wakeup_after(coordinate.virtual_ticks)
+                    .map(|next_wakeup_ticks| BindingEvaluation {
+                        next_wakeup_ticks,
+                        ..BindingEvaluation::default()
+                    })
+            } else {
+                Ok(BindingEvaluation::default())
+            }
         } else {
             self.evaluate_matching_inner(coordinate, same_coordinate_sequence, opportunity)
         };
@@ -181,7 +188,10 @@ impl<'a> FaultBindingRuntime<'a> {
         };
         match outcome {
             Ok(evaluation) => {
-                self.scheduler_cursor = Some(cursor);
+                self.scheduler_cursor = Some(
+                    self.scheduler_cursor
+                        .map_or(cursor, |previous| previous.max(cursor)),
+                );
                 if opportunity.is_none() {
                     self.boundary_completed_cursor = Some(cursor);
                 }
@@ -225,6 +235,20 @@ impl<'a> FaultBindingRuntime<'a> {
     pub(super) fn ensure_usable(&self) -> Result<(), BindingRuntimeError> {
         if self.poisoned {
             Err(BindingRuntimeError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn ensure_monotone_boundary(
+        &self,
+        cursor: FaultSchedulerCursor,
+    ) -> Result<(), BindingRuntimeError> {
+        if self
+            .boundary_completed_cursor
+            .is_some_and(|previous| previous > cursor)
+        {
+            Err(BindingRuntimeError::NonMonotoneBoundary)
         } else {
             Ok(())
         }

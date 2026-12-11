@@ -28,6 +28,7 @@ pub(super) struct DaemonMutualTlsPaths {
 }
 
 impl BackendSelectionPlan {
+    #[cfg(test)]
     pub(super) fn satisfies_hermetic_discovery(&self) -> bool {
         match (&self.target, &self.resolved_backend, self.requested_backend) {
             (BackendExecutionTarget::RemoteDaemon, None, _) => true,
@@ -147,6 +148,7 @@ pub(super) enum QemuDiscoverySource {
 }
 
 impl QemuDiscoverySource {
+    #[cfg(test)]
     const fn is_hermetic(self) -> bool {
         matches!(self, Self::Flag | Self::Environment | Self::AosPackageSet)
     }
@@ -196,17 +198,6 @@ pub(super) enum BackendSelectionReason {
     AutoFallbackDouble,
 }
 
-#[derive(Default)]
-pub(super) struct NullBackendRouteRecorder;
-
-impl BackendRouteRecorder for NullBackendRouteRecorder {
-    fn record_remote_daemon(&mut self, _daemon: &str) {}
-
-    fn record_local_backend(&mut self, _backend: &ResolvedLocalBackend) {}
-
-    fn record_backend_announcement(&mut self, _message: &str) {}
-}
-
 #[cfg(not(test))]
 pub(super) fn plan_backend_selection(cli: &Cli) -> Result<Option<BackendSelectionPlan>, CliError> {
     plan_backend_selection_with_discovery(
@@ -225,6 +216,28 @@ pub(super) fn plan_backend_selection(cli: &Cli) -> Result<Option<BackendSelectio
     )
 }
 
+#[cfg(not(test))]
+pub(super) fn plan_backend_selection_for_live_replay(
+    cli: &Cli,
+) -> Result<BackendSelectionPlan, CliError> {
+    plan_backend_selection_unconditional_with_discovery(
+        cli,
+        &ProcessQemuDiscoveryEnvironment,
+        &CompileTimeAosQemuPackageSet,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn plan_backend_selection_for_live_replay(
+    cli: &Cli,
+) -> Result<BackendSelectionPlan, CliError> {
+    plan_backend_selection_unconditional_with_discovery(
+        cli,
+        &ProcessQemuDiscoveryEnvironment,
+        &NoAosQemuPackageSet,
+    )
+}
+
 pub(super) fn plan_backend_selection_with_discovery(
     cli: &Cli,
     environment: &impl QemuDiscoveryEnvironment,
@@ -233,6 +246,14 @@ pub(super) fn plan_backend_selection_with_discovery(
     if !subcommand_uses_backend_selection(&cli.command) {
         return Ok(None);
     }
+    plan_backend_selection_unconditional_with_discovery(cli, environment, package_set).map(Some)
+}
+
+fn plan_backend_selection_unconditional_with_discovery(
+    cli: &Cli,
+    environment: &impl QemuDiscoveryEnvironment,
+    package_set: &impl AosQemuPackageSet,
+) -> Result<BackendSelectionPlan, CliError> {
     let subcommand = CliSubcommand::from_command(&cli.command);
     if matches!(cli.command, Commands::Serve(_)) && cli.daemon.is_some() {
         return Err(usage_error(
@@ -255,7 +276,7 @@ pub(super) fn plan_backend_selection_with_discovery(
                 "cleartext daemon access requires explicit --trusted-unauthenticated-daemon or a complete --daemon-ca/--daemon-cert/--daemon-key mutual-TLS configuration",
             ));
         }
-        return Ok(Some(BackendSelectionPlan {
+        return Ok(BackendSelectionPlan {
             subcommand,
             target: BackendExecutionTarget::RemoteDaemon,
             requested_backend: cli.backend,
@@ -266,7 +287,7 @@ pub(super) fn plan_backend_selection_with_discovery(
             remote_uses_control_api: true,
             local_uses_simulation_backend: false,
             local_remote_equivalence_contract: true,
-        }));
+        });
     }
 
     let (resolved_backend, reason) = match cli.backend {
@@ -295,7 +316,7 @@ pub(super) fn plan_backend_selection_with_discovery(
         },
     };
 
-    Ok(Some(BackendSelectionPlan {
+    Ok(BackendSelectionPlan {
         subcommand,
         target: BackendExecutionTarget::Local,
         requested_backend: cli.backend,
@@ -306,7 +327,7 @@ pub(super) fn plan_backend_selection_with_discovery(
         remote_uses_control_api: false,
         local_uses_simulation_backend: true,
         local_remote_equivalence_contract: true,
-    }))
+    })
 }
 
 fn daemon_mutual_tls_paths(cli: &Cli) -> Result<Option<DaemonMutualTlsPaths>, CliError> {
@@ -1118,6 +1139,7 @@ pub(super) fn subcommand_uses_backend_selection(command: &Commands) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(super) fn execute_backend_selection_plan(
     plan: &BackendSelectionPlan,
     quiet: bool,
@@ -1155,9 +1177,9 @@ pub(super) fn execute_backend_selection_plan(
 }
 
 #[derive(Default)]
-pub(super) struct NullBackendCommandRunner;
+pub(super) struct LocalBackendCommandRunner;
 
-impl BackendCommandRunner for NullBackendCommandRunner {
+impl BackendCommandRunner for LocalBackendCommandRunner {
     fn run_local(
         &mut self,
         backend: &ResolvedLocalBackend,

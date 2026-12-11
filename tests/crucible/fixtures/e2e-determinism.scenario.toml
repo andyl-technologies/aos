@@ -1,7 +1,7 @@
 schema = "crucible.scenario.v9"
 
 [scenario]
-id = "blake3:3bbf19d1234f676747150122f2a2ea169c9ee84bb1f189416353acb06ecbb1ba"
+id = "blake3:77ca972cdc600b65b3e648f95af5d926e9695737c056c7f00f5d54c5ff617ca4"
 seed = "0x2e0e000000000000000000000000000000000000000000000000000000000000"
 app_random_draw_cap = 0
 selectable_declarations_per_node = 4096
@@ -10,7 +10,7 @@ selectable_requests_per_selectable = 1000000
 selectable_requests_per_node = 1000000
 
 [world]
-id = "blake3:116d1d690692b43eeef85864838f97d18a92b489def82dd806234fd509b701b3"
+id = "blake3:e5f767e4e908be11ec0b838b889f62f3d96a97f4623a2d6d5ec74c2ce517fb2b"
 
 [[world.node]]
 id = "curl"
@@ -78,24 +78,24 @@ per_byte_ns = 1
 [[world.link]]
 endpoint_a = "curl"
 endpoint_b = "io-probe"
-latency_nanos = 5000000
-jitter_nanos = 500000
+latency_nanos = 50000000
+jitter_nanos = 5000000
 loss_millionths = 0
 bandwidth_bps = 1000000000
 
 [[world.link]]
 endpoint_a = "curl"
 endpoint_b = "nginx"
-latency_nanos = 5000000
-jitter_nanos = 500000
+latency_nanos = 50000000
+jitter_nanos = 5000000
 loss_millionths = 0
 bandwidth_bps = 1000000000
 
 [[world.link]]
 endpoint_a = "io-probe"
 endpoint_b = "nginx"
-latency_nanos = 5000000
-jitter_nanos = 500000
+latency_nanos = 50000000
+jitter_nanos = 5000000
 loss_millionths = 0
 bandwidth_bps = 1000000000
 
@@ -238,7 +238,7 @@ kind = "ram"
 page_bytes = 4096
 
 [plan]
-id = "blake3:312760a71001cc7d960e0eaad7a3c09538e4e36df60fa693fbcd665fd26f7bf6"
+id = "blake3:82fba2dbb981d9442fddb1c8cb6fe3ffb5ffa3783f5361581b6948db65c6d66b"
 fault_model = "signal_bindings_v2"
 fault_signal_semantic_version = 2
 
@@ -318,7 +318,7 @@ signals = ["probe-crash"]
 
 [plan.fault_binding.effect]
 device_state_policy = "clear"
-downtime_nanos = 100000000
+downtime_nanos = 0
 kind = "node.lifecycle"
 lifetime = "impulse"
 semantic_version = 1
@@ -531,21 +531,33 @@ policy = "once"
 kind = "all_of"
 
 [[plan.event.trigger.predicates]]
+kind = "once"
+
+[plan.event.trigger.predicates.predicate]
 kind = "assertion_state"
 name = "curl-receives-http-200"
 state = "satisfied"
 
 [[plan.event.trigger.predicates]]
+kind = "once"
+
+[plan.event.trigger.predicates.predicate]
 kind = "assertion_state"
 name = "io-probe-eventually-restarts"
 state = "satisfied"
 
 [[plan.event.trigger.predicates]]
+kind = "once"
+
+[plan.event.trigger.predicates.predicate]
 kind = "assertion_state"
 name = "io-probe-complete"
 state = "satisfied"
 
 [[plan.event.trigger.predicates]]
+kind = "once"
+
+[plan.event.trigger.predicates.predicate]
 kind = "assertion_state"
 name = "curl-block-read-complete"
 state = "satisfied"
@@ -575,11 +587,9 @@ node = "io-probe"
 state = "crashed"
 
 [[plan.event.trigger.predicates]]
-kind = "node_state"
-node = "io-probe"
-state = "started"
+kind = "once"
 
-[[plan.event.trigger.predicates]]
+[plan.event.trigger.predicates.predicate]
 kind = "at"
 at_ticks = 15000000000000
 
@@ -587,11 +597,11 @@ at_ticks = 15000000000000
 kind = "pass"
 
 [properties]
-id = "blake3:8d4ba91659afb90bd12ab2f01f4aa95880426770677f5f93ed5408853bccbc65"
+id = "blake3:442475edc4b0cb376e785916d461d61351e2f0bc3b29b68493678c088506346d"
 
 [[properties.assertion]]
 id = "curl-block-read-complete"
-message = "Curl reports a successful read from its block sub-node"
+message = "Curl read its block sub-node"
 
 [properties.assertion.property]
 kind = "sometimes"
@@ -602,7 +612,7 @@ marker = "curl-block-read-complete"
 
 [[properties.assertion]]
 id = "curl-receives-http-200"
-message = "Curl receives an HTTP 200 response during the fault campaign"
+message = "Curl receives an HTTP 200 response from Nginx"
 
 [properties.assertion.property]
 kind = "sometimes"
@@ -613,7 +623,7 @@ marker = "curl-receives-http-200"
 
 [[properties.assertion]]
 id = "io-probe-complete"
-message = "The I/O probe reports a successful read from its 9p sub-node"
+message = "The I/O probe read its 9p sub-node"
 
 [properties.assertion.property]
 kind = "sometimes"

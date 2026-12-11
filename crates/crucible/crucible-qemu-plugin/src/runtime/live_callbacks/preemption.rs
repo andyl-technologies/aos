@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crucible_qemu_shmem::SchedulerPreemptionKind;
 
-use super::{LiveVcpuTimeCallbackError, LiveVcpuTimeCallbackState};
+use super::{BoundaryIcountPublication, LiveVcpuTimeCallbackError, LiveVcpuTimeCallbackState};
 use crate::{
     IdleHotLoopError, PluginPreemptionDecision, PluginShmemOrdering, PreemptionWindow,
     SchedulerCeiling,
@@ -68,15 +68,18 @@ impl LiveVcpuTimeCallbackState {
         if let Some(raw_icount_at_request) = self.pending_idle_advance_clamp(raw_icount)? {
             return Ok(raw_icount_at_request);
         }
-        let _fault_pump_drained = self.pump_fault_commands(raw_icount)?;
+        let (_fault_pump_drained, observed_time) =
+            self.pump_fault_commands_observing_logical_icount(raw_icount)?;
         let (ceiling, _) =
             PluginShmemOrdering::load_scheduler_advance(self.slot.get()).map_err(|source| {
                 LiveVcpuTimeCallbackError::IdleHotLoop {
                     source: IdleHotLoopError::AdvanceStopCondition { source },
                 }
             })?;
-        let current_icount = self.logical_icount_for_raw(raw_icount)?;
-        let offset = self.logical_icount_offset.load(Ordering::Acquire);
+        let (current_icount, offset) = match observed_time {
+            Some(observed) => observed,
+            None => self.logical_icount_and_offset_for_raw(raw_icount)?,
+        };
         if current_icount > ceiling {
             return Err(LiveVcpuTimeCallbackError::IcountBeyondCeiling {
                 current_icount,
@@ -86,7 +89,7 @@ impl LiveVcpuTimeCallbackState {
         let effective_ceiling = if PluginShmemOrdering::device_io_active(self.slot.get()) {
             match PluginShmemOrdering::device_completion_deadline_tick(self.slot.get()) {
                 0 => ceiling.min(self.last_icount.load(Ordering::Acquire)),
-                deadline => ceiling.min(deadline),
+                deadline => ceiling.min(first_boundary_at_or_after(current_icount, deadline)),
             }
         } else {
             ceiling
@@ -98,6 +101,7 @@ impl LiveVcpuTimeCallbackState {
             // owner and its still-pending mailbox command untouched.
             return Ok(raw_ceiling);
         }
+        self.answer_zero_length_advance(raw_icount, current_icount)?;
         if !self.slot.get().has_pending_preemption_command() {
             // The host publishes a command before its owning RUN grant. An
             // empty acquire observation leaves later publication pending for
@@ -161,4 +165,62 @@ impl LiveVcpuTimeCallbackState {
         // budget must retain the scheduler grant, not round the command down.
         Ok(raw_ceiling)
     }
+
+    /// Publishes the current boundary once for an advance that ends where the
+    /// node already is.
+    ///
+    /// A zero-length advance gives no retirement and no time to move, so no
+    /// later publication would answer it, yet the host waits for one. An event
+    /// due at the current coordinate, such as a frame delivered there, is taken
+    /// at this boundary: the publication injects it without moving the clock.
+    /// Each advance publication is answered at most once.
+    ///
+    /// The host's post-quantum clamp is such an advance, and it follows an
+    /// all-halted idle publication. The answer retires nothing and wakes no vCPU,
+    /// so it keeps that idle classification and wake deadline; a vCPU an
+    /// injected event makes runnable republishes running through its resume.
+    fn answer_zero_length_advance(
+        &self,
+        raw_icount: u64,
+        current_icount: u64,
+    ) -> Result<(), LiveVcpuTimeCallbackError> {
+        let (ceiling, _stop_condition, sequence) = self
+            .slot
+            .get()
+            .load_scheduler_advance_publication()
+            .map_err(|source| LiveVcpuTimeCallbackError::IdleHotLoop {
+                source: IdleHotLoopError::AdvanceStopCondition { source },
+            })?;
+        // Sequence zero is the slot's initial state, not a host advance.
+        let marker = sequence.wrapping_add(1);
+        if sequence == 0
+            || ceiling != current_icount
+            || self.answered_zero_length_advance.load(Ordering::Acquire) == marker
+        {
+            return Ok(());
+        }
+        self.answered_zero_length_advance
+            .store(marker, Ordering::Release);
+        self.publish_boundary_icount_as(
+            raw_icount,
+            true,
+            "zero-length-advance",
+            BoundaryIcountPublication::RetainingIdle,
+        )
+    }
+}
+
+/// Returns the first instruction boundary at or after `tick`.
+///
+/// Retirements move the logical clock in steps of
+/// [`crucible_qemu_shmem::TICKS_PER_INSTRUCTION`] from `current_icount`, so the
+/// boundaries are exactly `current_icount + k * step`. A tick at or below the
+/// clock is returned unchanged: it is already due and leaves no budget.
+fn first_boundary_at_or_after(current_icount: u64, tick: u64) -> u64 {
+    if tick <= current_icount {
+        return tick;
+    }
+    let step = crucible_qemu_shmem::TICKS_PER_INSTRUCTION;
+    let instructions = (tick - current_icount).div_ceil(step);
+    current_icount.saturating_add(instructions.saturating_mul(step))
 }

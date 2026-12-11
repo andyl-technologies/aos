@@ -27,7 +27,10 @@ use super::{
 mod views;
 
 pub use views::*;
-use views::{AcceleratorRingPairMut, GuestIntrospectionRawRingMut, GuestIntrospectionRingPairMut};
+use views::{
+    AcceleratorRawRing, AcceleratorRingPairMut, GuestIntrospectionRawRingMut,
+    GuestIntrospectionRingPairMut,
+};
 
 #[path = "mapped_setup_region/basic_access.rs"]
 mod basic_access;
@@ -40,7 +43,7 @@ mod hot_fork;
 pub use hot_fork::{
     HOT_FORK_RING_IMAGE_SCHEMA_VERSION, HotForkChildMappingInstallError,
     HotForkMappingDispositionError, HotForkRingImage, HotForkRingImageError,
-    MappedRingIoBarrierSnapshot,
+    HotForkRingImageSummary, HotForkSparseRingTemplate, MappedRingIoBarrierSnapshot,
 };
 
 impl Drop for MappedSetupRegion {
@@ -153,6 +156,7 @@ mod tests {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
     use super::*;
+    use crate::{RegionAllocation, RegionConfig, SLOT_NET_ROUTER};
 
     #[test]
     fn owned_mapping_can_move_to_a_session_thread() {
@@ -318,6 +322,129 @@ mod tests {
         assert_eq!(destination_byte, 0x5a);
         assert_eq!(mapped.backing_identity(), source_identity);
         mapped.restore_hot_fork_parent_inheritance()?;
+        Ok(())
+    }
+
+    #[test]
+    fn setup_region_prefix_bytes_match_full_allocation_and_tail_is_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = RegionConfig::new(1, 16);
+        let allocation = RegionAllocation::new_model(config)?;
+        let full = allocation.setup_region_bytes()?;
+        let prefix = allocation.layout().setup_region_prefix_bytes()?;
+
+        assert_eq!(prefix.as_slice(), &full[..prefix.len()]);
+        assert!(full[prefix.len()..].iter().all(|&byte| byte == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_hot_fork_clone_matches_canonical_image_on_production_45_mib_region()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Production queue capacity (1024) yields a ~45.8 MiB setup region.
+        let config = RegionConfig::new(1, 1_024);
+        let layout = RegionLayout::for_config(config)?;
+        assert!(layout.region_size > 40 * 1024 * 1024);
+
+        let source_fd = prepared_test_memfd(layout.region_size)?;
+        let mut source = mmap_setup_region(source_fd.as_fd(), layout.region_size)?;
+        let prefix = layout.setup_region_prefix_bytes()?;
+        // SAFETY: `source` is exclusively owned in this test and `prefix.len() <= source.len`.
+        unsafe {
+            core::slice::from_raw_parts_mut(source.base_ptr(), prefix.len())
+                .copy_from_slice(&prefix);
+        }
+
+        let frame = FrameEntry::new(42, 0, 1, b"sparse-clone-frame-payload")?;
+        {
+            let view = source.node_directed_ring_pair_mut(
+                0,
+                SLOT_NET_ROUTER as u32,
+                0,
+                0,
+                SLOT_NET_ROUTER as u32,
+            )?;
+            view.second.header.enqueue(view.second.entries, &frame)?;
+        }
+        {
+            let coverage = source.coverage_ring_mut(0)?;
+            let entry = CoverageEntry::new(42, 0, 0x8000, 16, 7)?;
+            coverage.header.enqueue_coverage(coverage.entries, entry)?;
+        }
+        {
+            let marker = source.whitebox_marker_ring_mut(0)?;
+            let entry = WhiteboxMarkerEntry::new(42, 0, 3, b"marker-bytes")?;
+            marker
+                .header
+                .enqueue_whitebox_marker(marker.entries, entry)?;
+        }
+        let held = source.hold_hot_fork_ring_io()?;
+        assert!(held.quiescent());
+
+        // First clone computes the exact BLAKE3 digest once and captures the
+        // sparse non-zero page blueprint; subsequent rearm clones verify every
+        // byte of the live source against that blueprint while sparsely copying
+        // into a fresh 45.8 MiB memfd.
+        let expected_summary = source.hot_fork_ring_image_summary(usize::MAX)?;
+        let first_fd = prepared_test_memfd(layout.region_size)?;
+        let mut first_destination = mmap_setup_region(first_fd.as_fd(), layout.region_size)?;
+        let (first_summary, template) = source
+            .clone_hot_fork_ring_image_into_fresh_mapping_with_template(
+                &mut first_destination,
+                expected_summary.canonical_len(),
+                None,
+            )?;
+        assert_eq!(first_summary, expected_summary);
+        let template = template.ok_or_else(|| io::Error::other("sparse template should fit"))?;
+
+        let started = std::time::Instant::now();
+        let destination_fd = prepared_test_memfd(layout.region_size)?;
+        let mut destination = mmap_setup_region(destination_fd.as_fd(), layout.region_size)?;
+        let (summary, refreshed) = source
+            .clone_hot_fork_ring_image_into_fresh_mapping_with_template(
+                &mut destination,
+                expected_summary.canonical_len(),
+                Some(&template),
+            )?;
+        let elapsed = started.elapsed();
+
+        assert_eq!(summary, expected_summary);
+        assert!(refreshed.is_none());
+        let source_image = source.capture_hot_fork_ring_image(usize::MAX)?;
+        let first_image = first_destination.capture_hot_fork_ring_image(usize::MAX)?;
+        let destination_image = destination.capture_hot_fork_ring_image(usize::MAX)?;
+        assert_eq!(first_image, source_image);
+        assert_eq!(destination_image, source_image);
+        assert_eq!(summary.digest(), source_image.digest());
+        assert_eq!(summary.canonical_len(), source_image.canonical_len()?);
+        assert!(
+            elapsed < std::time::Duration::from_millis(20),
+            "45.8 MiB verified sparse hot-fork clone took {:?}, exceeding 20 ms budget",
+            elapsed
+        );
+
+        // Mutating a single byte in a previously zero source page must be
+        // detected fail-closed and trigger full BLAKE3 recomputation.
+        let mutated_offset = usize::try_from(layout.ring_data_off)? + 100 * 4096 + 17;
+        // SAFETY: `mutated_offset` lies inside `source` frame-entry backing.
+        unsafe {
+            source.base_ptr().add(mutated_offset).write(0xA5);
+        }
+        let fallback_fd = prepared_test_memfd(layout.region_size)?;
+        let mut fallback_destination = mmap_setup_region(fallback_fd.as_fd(), layout.region_size)?;
+        let (mutated_summary, updated_template) = source
+            .clone_hot_fork_ring_image_into_fresh_mapping_with_template(
+                &mut fallback_destination,
+                expected_summary.canonical_len(),
+                Some(&template),
+            )?;
+        assert_ne!(mutated_summary.digest(), expected_summary.digest());
+        assert!(updated_template.is_some());
+        let mutated_source_image = source.capture_hot_fork_ring_image(usize::MAX)?;
+        let mutated_destination_image =
+            fallback_destination.capture_hot_fork_ring_image(usize::MAX)?;
+        assert_eq!(mutated_destination_image, mutated_source_image);
+        assert_eq!(mutated_summary.digest(), mutated_source_image.digest());
         Ok(())
     }
 

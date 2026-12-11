@@ -174,8 +174,7 @@ fn corpus_mutation_generator_tracks_retained_values_by_portable_proposal_set() {
                         .exploration,
                     mutation_id,
                 )
-                .expect("mutation frontier lookup")
-                .0,
+                .expect("mutation frontier lookup"),
         )
         .expect("mutation frontier projection");
     assert_eq!(ready.state(), ContinuationState::Ready);
@@ -530,8 +529,7 @@ fn corpus_mutation_generator_enforces_exact_owner_bounds_before_writes() {
                             .exploration,
                         empty_corpus_request.id().expect("empty-corpus request id"),
                     )
-                    .expect("empty-corpus frontier lookup")
-                    .0,
+                    .expect("empty-corpus frontier lookup"),
             )
             .expect("empty-corpus frontier projection")
             .state(),

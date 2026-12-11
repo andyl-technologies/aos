@@ -11,7 +11,7 @@ use crate::{
 
 const MAX_FINDING_EXACT_PIN_ROOT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FINDING_EXACT_PIN_ROOT_BYTES_TOTAL: u64 = 64 * 1024 * 1024;
-const MAX_FINDING_ASSERTION_TRACE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FINDING_ASSERTION_TRACE_BYTES: u64 = 512 * 1024 * 1024;
 
 mod recovery;
 mod replay_evidence;
@@ -76,19 +76,24 @@ impl CampaignRepository {
         let mut pending = pins
             .all()
             .iter()
-            .map(|checkpoint| checkpoint.content_id())
+            .map(|checkpoint| (checkpoint.content_id(), false))
             .collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         let mut manifest_bytes = 0_u64;
 
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some((id, exact_leaf)) = pending.pop() {
+            if !visited.insert((id, exact_leaf)) {
                 continue;
             }
             if visited.len() > MAX_CAMPAIGN_CLOSURE_OBJECTS {
                 return Err(integrity("finding-exact-pin-closure-object-limit"));
             }
-            if id.kind() != ObjectKind::ExactManifest && !is_opaque_campaign_leaf(id.kind()) {
+            if exact_leaf {
+                if id.kind() != ObjectKind::Observation || id.schema_version() != 1 {
+                    return Err(integrity("finding-exact-pin-closure-kind"));
+                }
+            } else if id.kind() != ObjectKind::ExactManifest && !is_opaque_campaign_leaf(id.kind())
+            {
                 return Err(integrity("finding-exact-pin-closure-kind"));
             }
 
@@ -103,6 +108,12 @@ impl CampaignRepository {
             }
 
             let handle = self.blobs.read(id, None)?;
+            if exact_leaf {
+                if ContentId::for_source(id.kind(), id.schema_version(), &handle)? != id {
+                    return Err(integrity("finding-exact-pin-closure-envelope-id-mismatch"));
+                }
+                continue;
+            }
             if is_opaque_campaign_leaf(id.kind()) {
                 handle.copy_to(&mut std::io::sink())?;
                 continue;
@@ -123,8 +134,11 @@ impl CampaignRepository {
             if envelope.content_id(ObjectKind::ExactManifest) != id {
                 return Err(integrity("finding-exact-pin-closure-envelope-id-mismatch"));
             }
+            let exact_root = is_exact_checkpoint_root_v5(&envelope);
             for child in envelope.children() {
-                pending.push(child.id());
+                let child_exact_leaf =
+                    exact_root && is_exact_checkpoint_root_leaf_role(child.role());
+                pending.push((child.id(), child_exact_leaf));
             }
         }
 
@@ -550,13 +564,13 @@ impl CampaignRepository {
         let mut pending = pins
             .all()
             .iter()
-            .map(|checkpoint| checkpoint.content_id())
+            .map(|checkpoint| (checkpoint.content_id(), false))
             .collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         let mut manifest_bytes = 0_u64;
 
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some((id, exact_leaf)) = pending.pop() {
+            if !visited.insert((id, exact_leaf)) {
                 continue;
             }
             if visited.len() > MAX_CAMPAIGN_CLOSURE_OBJECTS {
@@ -564,6 +578,15 @@ impl CampaignRepository {
             }
 
             let handle = self.blobs.read(id, None)?;
+            if exact_leaf {
+                if id.kind() != ObjectKind::Observation || id.schema_version() != 1 {
+                    return Err(integrity("finding-exact-pin-closure-kind"));
+                }
+                if ContentId::for_source(id.kind(), id.schema_version(), &handle)? != id {
+                    return Err(integrity("finding-exact-pin-closure-envelope-id-mismatch"));
+                }
+                continue;
+            }
             if is_opaque_campaign_leaf(id.kind()) {
                 handle.copy_to(&mut std::io::sink())?;
                 continue;
@@ -587,13 +610,22 @@ impl CampaignRepository {
             if envelope.content_id(ObjectKind::ExactManifest) != id {
                 return Err(integrity("finding-exact-pin-closure-envelope-id-mismatch"));
             }
+            let exact_root = is_exact_checkpoint_root_v5(&envelope);
             for child in envelope.children() {
-                if child.id().kind() != ObjectKind::ExactManifest
+                let child_exact_leaf =
+                    exact_root && is_exact_checkpoint_root_leaf_role(child.role());
+                if child_exact_leaf {
+                    if child.id().kind() != ObjectKind::Observation
+                        || child.id().schema_version() != 1
+                    {
+                        return Err(integrity("finding-exact-pin-closure-kind"));
+                    }
+                } else if child.id().kind() != ObjectKind::ExactManifest
                     && !is_opaque_campaign_leaf(child.id().kind())
                 {
                     return Err(integrity("finding-exact-pin-closure-kind"));
                 }
-                pending.push(child.id());
+                pending.push((child.id(), child_exact_leaf));
             }
         }
 
@@ -980,4 +1012,13 @@ fn exact_pins_contain(retained: &FindingExactPins, requested: &FindingExactPins)
             .is_subset(retained.measurement_boundary())
         && requested.post_failure().is_subset(retained.post_failure())
         && requested.additional().is_subset(retained.additional())
+}
+
+fn is_exact_checkpoint_root_v5(envelope: &ContentEnvelope) -> bool {
+    envelope.schema_name() == "crucible.executor.exact-checkpoint-root"
+        && envelope.schema_version() == 5
+}
+
+fn is_exact_checkpoint_root_leaf_role(role: &str) -> bool {
+    matches!(role, "checkpoint-choice-closure" | "replay-oracle-evidence")
 }

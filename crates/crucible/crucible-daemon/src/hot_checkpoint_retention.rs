@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
@@ -702,10 +702,15 @@ fn read_record(
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(io_error("open-record", path, source)),
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_RECORD_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error("read-record", path, source))?;
+    let bytes =
+        crate::anchored_fs::read_bounded_reader(file, MAX_RECORD_BYTES, 0).map_err(|error| {
+            match error {
+                crate::anchored_fs::BoundedReadFileError::TooLarge => corrupt("record-size"),
+                crate::anchored_fs::BoundedReadFileError::Io { source, .. } => {
+                    io_error("read-record", path, source)
+                }
+            }
+        })?;
     decode_record(&bytes, slot).map(Some)
 }
 
@@ -854,8 +859,7 @@ fn open_existing_writer_lock(path: &Path) -> Result<File, HotCheckpointFallbackR
 }
 
 fn sync_directory(path: &Path) -> Result<(), HotCheckpointFallbackRetentionError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
+    crate::anchored_fs::sync_directory(path)
         .map_err(|source| io_error("sync-directory", path, source))
 }
 

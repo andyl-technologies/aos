@@ -186,6 +186,30 @@ pub(in super::super) fn finish_run_workflow_outcome(
     run_plan: &RunInvocationPlan,
     report: RunWorkflowReport,
 ) -> Result<BackendCommandOutcome, CliError> {
+    let mut outcome = finish_run_workflow_outcome_without_artifact(
+        thin_plan,
+        backend_plan,
+        ergonomics_plan,
+        run_plan,
+        &report,
+    )?;
+    attach_run_reproduction_artifact(
+        backend_plan,
+        ergonomics_plan,
+        run_plan,
+        &report,
+        &mut outcome,
+    )?;
+    Ok(outcome)
+}
+
+pub(in super::super) fn finish_run_workflow_outcome_without_artifact(
+    thin_plan: &CliThinWrapperPlan,
+    backend_plan: &BackendSelectionPlan,
+    ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
+    run_plan: &RunInvocationPlan,
+    report: &RunWorkflowReport,
+) -> Result<BackendCommandOutcome, CliError> {
     let mut outcome = backend_command_outcome(thin_plan, backend_plan, ergonomics_plan);
     outcome.status = report.status;
     outcome.exit_code = report.status.exit_code();
@@ -206,8 +230,8 @@ pub(in super::super) fn finish_run_workflow_outcome(
     for status in &report.watch_statuses {
         outcome.stdout.push(format!("run-watch\t{status}"));
     }
-    append_local_double_run_entries(&mut outcome, run_plan, &report);
-    if let Some(savepoint) = run_terminal_savepoint_for_policy(run_plan, &report)? {
+    append_local_double_run_entries(&mut outcome, run_plan, report);
+    if let Some(savepoint) = run_terminal_savepoint_for_policy(run_plan, report)? {
         outcome.terminal_savepoint = Some(savepoint);
         let savepoint = format_content_hash_ref(savepoint);
         outcome.stdout.push(format!(
@@ -231,11 +255,27 @@ pub(in super::super) fn finish_run_workflow_outcome(
         });
         outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
     }
+    Ok(outcome)
+}
+
+pub(in super::super) fn attach_run_reproduction_artifact(
+    backend_plan: &BackendSelectionPlan,
+    ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
+    run_plan: &RunInvocationPlan,
+    report: &RunWorkflowReport,
+    outcome: &mut BackendCommandOutcome,
+) -> Result<(), CliError> {
     let captures_interactive_session = run_plan.execution_mode == RunExecutionMode::Interactive
         && report.execution_owner == RunExecutionOwner::Session;
-    if (outcome.status.is_non_passing() || captures_interactive_session)
-        && backend_plan.target == BackendExecutionTarget::Local
-    {
+    if outcome.status.is_non_passing() || captures_interactive_session {
+        if backend_plan.target != BackendExecutionTarget::Local {
+            if outcome.status.is_non_passing() {
+                outcome.stdout.push(String::from(
+                    "run-reproduction-artifacts\tskipped=producer-provenance-unavailable",
+                ));
+            }
+            return Ok(());
+        }
         let producer = match (
             backend_plan.resolved_backend.as_ref(),
             report.execution_owner,
@@ -258,13 +298,13 @@ pub(in super::super) fn finish_run_workflow_outcome(
             backend_plan.resolved_backend.as_ref(),
             producer,
             run_plan,
-            &report,
+            report,
             &outcome.canonical_log,
         )?;
         outcome.artifact_digest = content_address_bytes(&artifact);
         outcome.reproduction_artifact = Some(artifact);
     }
-    Ok(outcome)
+    Ok(())
 }
 
 pub(in super::super) fn finish_save_workflow_outcome(
@@ -278,6 +318,7 @@ pub(in super::super) fn finish_save_workflow_outcome(
         run,
         oracle,
         boundary_evidence,
+        exact_checkpoint,
     } = report;
     let savepoint_replay_closure = run.campaign_replay_closure.clone();
     let mut outcome = finish_run_workflow_outcome(
@@ -324,6 +365,7 @@ pub(in super::super) fn finish_save_workflow_outcome(
     outcome.savepoint_oracle = Some(oracle);
     outcome.save_boundary_evidence = Some(boundary_evidence);
     outcome.savepoint_replay_closure = savepoint_replay_closure;
+    outcome.savepoint_exact_checkpoint = exact_checkpoint;
     Ok(outcome)
 }
 

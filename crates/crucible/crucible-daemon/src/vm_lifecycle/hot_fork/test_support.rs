@@ -225,24 +225,26 @@ fn prepared_multi_node_hot_fork_source_world_with_time_limit_and_powered_off_for
         let retained_node = vm.id.clone();
         let generation = ProductionVmNodeGeneration::new(retained_node.clone(), 1)?;
         let node_directory = lifecycle
+            .authority
             ._run_directory
             .path()
             .join(format!("retained-hot-fork-source-{index}"));
-        let assets = &lifecycle.config.guest_assets[&vm.arch];
-        lifecycle.launch_configs.insert(
+        let assets = &lifecycle.inputs.config.guest_assets[&vm.arch];
+        lifecycle.caches.launch_configs.insert(
             retained_node.clone(),
             QemuLiveNodeStepGateConfig::new_with_root_image(
-                &lifecycle.config.executable,
-                &lifecycle.config.plugin,
+                &lifecycle.inputs.config.executable,
+                &lifecycle.inputs.config.plugin,
                 &assets.kernel,
                 &assets.root_image,
                 &node_directory,
             ),
         );
         lifecycle
+            .authority
             .node_run_directories
             .insert(retained_node.clone(), node_directory);
-        lifecycle.node_leases.insert(
+        lifecycle.authority.node_leases.insert(
             retained_node.clone(),
             Box::new(TestNodeLease {
                 identity: generation.clone(),
@@ -255,10 +257,12 @@ fn prepared_multi_node_hot_fork_source_world_with_time_limit_and_powered_off_for
             ProductionNodeServiceState::Running
         };
         lifecycle
+            .arena
             .node_service_states
             .insert(retained_node.clone(), service_state);
-        lifecycle.failed_host_io.remove(&retained_node);
+        lifecycle.arena.failed_host_io.remove(&retained_node);
         lifecycle
+            .authority
             .inner
             .loop_impl_mut()
             .set_vm_node_activity(
@@ -276,6 +280,7 @@ fn prepared_multi_node_hot_fork_source_world_with_time_limit_and_powered_off_for
         // Production admits the primed physical counter at scheduler epoch zero.
         let ready_point = crucible_engine::SimulationBackend::now(&source_node);
         lifecycle
+            .authority
             .inner
             .loop_impl_mut()
             .rebase_restarted_backend_counter(
@@ -286,6 +291,7 @@ fn prepared_multi_node_hot_fork_source_world_with_time_limit_and_powered_off_for
             )
             .map_err(|error| test_support_error("anchor scripted ready point", error))?;
         lifecycle
+            .authority
             .inner
             .backend_mut()
             .insert(retained_node.clone(), source_node);
@@ -317,6 +323,19 @@ pub fn production_permanently_failed_loop_for_test()
     Ok((source, lifecycle))
 }
 
+/// Builds a process-free production lifecycle with every VM permanently failed
+/// for any caller-supplied multi-node scenario (for example, a 5-node Envoy topology).
+///
+/// # Errors
+///
+/// Returns [`LifecycleApiError::LoopFactory`] when the scenario cannot construct
+/// a settled production lifecycle boundary.
+pub fn production_permanently_failed_loop_for_scenario_for_test(
+    source: &ScenarioDefForm,
+) -> Result<ProductionVmLifecycleLoop, LifecycleApiError> {
+    lifecycle_with_permanently_failed_nodes(source)
+}
+
 fn lifecycle_with_permanently_failed_nodes(
     source: &ScenarioDefForm,
 ) -> Result<ProductionVmLifecycleLoop, LifecycleApiError> {
@@ -332,16 +351,20 @@ fn lifecycle_with_permanently_failed_nodes_with_time_limit(
 ) -> Result<ProductionVmLifecycleLoop, LifecycleApiError> {
     let mut lifecycle = lifecycle_without_backends(source, time_limit_ticks)?;
     for vm in source.world().vm_nodes() {
-        let root_image = &lifecycle.config.guest_assets[&vm.arch].root_image;
+        let root_image = &lifecycle.inputs.config.guest_assets[&vm.arch].root_image;
         let root_image = std::fs::File::open(root_image)
             .map_err(|error| test_support_error("open scripted root image", error))?;
         let root_image_hash = ContentHash::from_reader(root_image)
             .map_err(|error| test_support_error("hash scripted root image", error))?;
-        lifecycle.node_generations.insert(vm.id.clone(), 1);
         lifecycle
+            .authority
+            .node_generations
+            .insert(vm.id.clone(), 1);
+        lifecycle
+            .arena
             .node_service_states
             .insert(vm.id.clone(), ProductionNodeServiceState::PermanentlyFailed);
-        lifecycle.failed_host_io.insert(
+        lifecycle.arena.failed_host_io.insert(
             vm.id.clone(),
             ProductionFailedNodeState::new(
                 &vm.id,
@@ -363,11 +386,13 @@ fn lifecycle_with_permanently_failed_nodes_with_time_limit(
             .map_err(|error| test_support_error("construct failed-node fixture", error))?,
         );
         lifecycle
+            .authority
             .inner
             .loop_impl_mut()
             .set_vm_node_activity(&vm.id, SchedulerNodeActivity::Done)
             .map_err(|error| test_support_error("retire absent scripted VM", error))?;
         lifecycle
+            .inputs
             .immutable_root_images
             .insert(vm.id.clone(), root_image_hash);
     }
@@ -458,78 +483,99 @@ fn lifecycle_without_backends(
     );
 
     let mut lifecycle = ProductionVmLifecycleLoop {
-        runtime_progress: runtime::progress::RuntimeProgress::default(),
-        inner: BackendQuantumLoop::with_network_output_interceptor(scheduler, nodes, interceptor),
-        trigger_graph,
-        trigger_state: EventGraphState::default(),
-        trigger_world: source.world().clone(),
-        assertion_evaluator: HostAssertionEvaluator::new(source.properties())
-            .with_world_white_box_policies(source.world()),
-        assertion_oracle: BlackBoxHostOracle,
-        terminal_verdict: None,
-        checkpoint_terminal_cause: None,
-        initial_lifecycle_observations_pending: true,
-        branch: None,
-        continuation_branches: VecDeque::new(),
-        signal_fault_branches: VecDeque::new(),
-        promote_signal_fault_campaign_choices: false,
-        pending_live_network_prefix: None,
-        pending_held_host_outcomes: None,
-        launch_configs: BTreeMap::new(),
-        block_bindings: BTreeMap::new(),
-        ninep_bindings: BTreeMap::new(),
-        block_devices: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        failed_host_io: BTreeMap::new(),
-        storage_fault_observations,
-        fault_runtime,
-        fault_replay_installed: false,
-        fault_search_overrides_installed: false,
-        node_indexes: BTreeMap::new(),
-        node_run_directories: BTreeMap::new(),
-        immutable_root_images: BTreeMap::new(),
-        node_generations: BTreeMap::new(),
-        node_leases: BTreeMap::new(),
-        node_lease_cleanup_failed: false,
-        node_service_states: BTreeMap::new(),
-        lifecycle_journal: ProductionLifecycleJournal {
-            version: 1,
-            transaction: 0,
-            phase: ProductionLifecycleJournalPhase::Idle,
-            nodes: Vec::new().into(),
-            completed_exits: Vec::new().into(),
+        arena: RunArena {
+            trigger_state: EventGraphState::default(),
+            assertion_evaluator: HostAssertionEvaluator::new(source.properties())
+                .with_world_white_box_policies(source.world()),
+            terminal_verdict: None,
+            checkpoint_terminal_cause: None,
+            initial_lifecycle_observations_pending: true,
+            branch: None,
+            continuation_branches: VecDeque::new(),
+            signal_fault_branches: VecDeque::new(),
+            promote_signal_fault_campaign_choices: false,
+            failed_host_io: BTreeMap::new(),
+            fault_runtime,
+            fault_replay_installed: false,
+            fault_search_overrides_installed: false,
+            node_service_states: BTreeMap::new(),
+            recorded_controls: Arc::new(Vec::new()),
         },
-        lifecycle_persistence: LifecycleStatePersistence::new(run_directory.path())
-            .map_err(|error| test_support_error("construct test lifecycle persistence", error))?,
-        run_manifest: ProductionRunManifest {
-            version: 2,
-            scenario: scenario.id().to_hex(),
-            owner: linux_process_identity(std::process::id())
-                .map_err(|error| test_support_error("identify test process", error))?
-                .ok_or_else(|| loop_factory_error("test process has no Linux identity"))?,
-            processes: process_owners::ProductionProcessOwners::new(),
-            staged_processes: process_owners::ProductionProcessOwners::new(),
-            clean_shutdown: false,
-            recovered_after_host_exit: false,
+        inputs: RunInputs {
+            scenario,
+            source: source.clone(),
+            config,
+            trigger_world: source.world().clone(),
+            block_bindings: BTreeMap::new(),
+            ninep_bindings: BTreeMap::new(),
+            immutable_root_images: BTreeMap::new(),
+            signal_artifact_objects: Arc::new(BTreeMap::new()),
         },
-        scenario,
-        source: source.clone(),
-        config,
-        checkpoint_targets: BTreeMap::new(),
-        exact_ram_parents: BTreeMap::new(),
-        repository_exact_ram_rebase: None,
-        recorded_controls: Vec::new(),
-        signal_artifact_objects: Arc::new(BTreeMap::new()),
-        debug_backend_paths: BTreeMap::new(),
-        debug_gateway: None,
-        debug_attach: None,
-        debug_gateway_teardown_required: false,
-        indeterminate_debug_candidate: None,
-        debug_runtime_evidence: Vec::new(),
-        node_launcher: Box::new(PackagedProductionVmNodeLauncher),
-        _run_directory: run_directory,
-        retained_hot_fork_disk_owners: Vec::new(),
-        retained_resource_owners: Vec::new(),
-        hot_fork_backing_files: BTreeMap::new(),
+        authority: RunAuthority {
+            inner: BackendQuantumLoop::with_network_output_interceptor(
+                scheduler,
+                nodes,
+                interceptor,
+            ),
+            block_devices: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            node_run_directories: BTreeMap::new(),
+            node_generations: BTreeMap::new(),
+            node_leases: BTreeMap::new(),
+            node_lease_cleanup_failed: false,
+            lifecycle_journal: ProductionLifecycleJournal {
+                version: 1,
+                transaction: 0,
+                phase: ProductionLifecycleJournalPhase::Idle,
+                nodes: Vec::new().into(),
+                completed_exits: Vec::new().into(),
+            },
+            lifecycle_persistence: LifecycleStatePersistence::new(run_directory.path()).map_err(
+                |error| test_support_error("construct test lifecycle persistence", error),
+            )?,
+            run_manifest: ProductionRunManifest {
+                version: 2,
+                scenario: source.scenario_def().id().to_hex(),
+                owner: linux_process_identity(std::process::id())
+                    .map_err(|error| test_support_error("identify test process", error))?
+                    .ok_or_else(|| loop_factory_error("test process has no Linux identity"))?,
+                processes: process_owners::ProductionProcessOwners::new(),
+                staged_processes: process_owners::ProductionProcessOwners::new(),
+                clean_shutdown: false,
+                recovered_after_host_exit: false,
+            },
+            debug_backend_paths: BTreeMap::new(),
+            debug_gateway: None,
+            debug_attach: None,
+            debug_gateway_teardown_required: false,
+            indeterminate_debug_candidate: None,
+            node_launcher: Box::new(PackagedProductionVmNodeLauncher),
+            ram_paging: None,
+            _run_directory: run_directory,
+            retained_hot_fork_disk_owners: Vec::new(),
+            retained_resource_owners: Vec::new(),
+            hot_fork_backing_files: BTreeMap::new(),
+        },
+        caches: RunCaches {
+            trigger_graph,
+            assertion_oracle: BlackBoxHostOracle,
+            launch_configs: BTreeMap::new(),
+            node_indexes: BTreeMap::new(),
+            checkpoint_targets: BTreeMap::new(),
+            exact_ram_parents: BTreeMap::new(),
+            repository_exact_ram_rebase: None,
+            debug_runtime_evidence: Vec::new(),
+            ram_snapshot_manifests: BTreeMap::new(),
+            ram_paging_stats: ram_paging::ProductionVmRamPagingStats::default(),
+            last_settled_trigger_key: None,
+            #[cfg(test)]
+            trigger_settle_evaluations: 0,
+        },
+        transients: RunTransients {
+            runtime_progress: runtime::progress::RuntimeProgress::default(),
+            pending_live_network_prefix: None,
+            pending_held_host_outcomes: None,
+            storage_fault_observations,
+        },
     };
     lifecycle
         .reserve_lifecycle_state_encoding(source.plan().fault_signals().resource_limits(), 0, 0)

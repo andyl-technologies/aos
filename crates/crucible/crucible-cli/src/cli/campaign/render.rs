@@ -6,122 +6,98 @@ pub(super) fn render_campaign_list(
     report: &CampaignListReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => {
-            let mut lines = vec![
-                format!(
-                    "{:<12} {}",
-                    "start_after",
-                    report.start_after.as_deref().unwrap_or("-")
-                ),
-                format!("{:<12} {}", "page_limit", report.page_limit),
-                format!("{:<12} {}", "page_budget", report.page_budget),
-                format!("{:<12} {}", "pages", report.pages_scanned),
-                format!("{:<12} {}", "bytes", report.response_bytes),
-                format!("{:<12} {}", "complete", report.complete),
-                format!(
-                    "{:<12} {}",
-                    "next_after",
-                    report.next_after.as_deref().unwrap_or("-")
-                ),
-                format!("{:<12} {}", "entries", report.entries.len()),
-                String::new(),
-                String::from("campaign\tsnapshot\tlineage\tpolicy\tstate"),
-            ];
-            lines.extend(report.entries.iter().map(|entry| {
-                format!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    entry.campaign, entry.snapshot, entry.lineage, entry.policy, entry.state
-                )
-            }));
-            Ok(lines.join("\n"))
-        }
-        OutputFormat::Markdown => {
-            let mut output = format!(
-                "| Field | Value |\n| --- | --- |\n| start_after | {} |\n| page_limit | {} |\n| page_budget | {} |\n| pages | {} |\n| response_bytes | {} |\n| complete | {} |\n| next_after | {} |\n| entries | {} |\n\n| Campaign | Snapshot | Lineage | Policy | State |\n| --- | --- | --- | --- | --- |\n",
-                report.start_after.as_deref().unwrap_or("-"),
-                report.page_limit,
-                report.page_budget,
-                report.pages_scanned,
-                report.response_bytes,
-                report.complete,
-                report.next_after.as_deref().unwrap_or("-"),
-                report.entries.len(),
-            );
-            for entry in &report.entries {
-                output.push_str(&format!(
-                    "| {} | {} | {} | {} | {} |\n",
-                    entry.campaign, entry.snapshot, entry.lineage, entry.policy, entry.state
-                ));
+    render_structured(
+        report,
+        format,
+        "campaign JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => {
+                let mut lines = vec![
+                    format!(
+                        "{:<12} {}",
+                        "start_after",
+                        report.start_after.as_deref().unwrap_or("-")
+                    ),
+                    format!("{:<12} {}", "page_limit", report.page_limit),
+                    format!("{:<12} {}", "page_budget", report.page_budget),
+                    format!("{:<12} {}", "pages", report.pages_scanned),
+                    format!("{:<12} {}", "bytes", report.response_bytes),
+                    format!("{:<12} {}", "complete", report.complete),
+                    format!(
+                        "{:<12} {}",
+                        "next_after",
+                        report.next_after.as_deref().unwrap_or("-")
+                    ),
+                    format!("{:<12} {}", "entries", report.entries.len()),
+                    String::new(),
+                    String::from("campaign\tsnapshot\tlineage\tpolicy\tstate"),
+                ];
+                lines.extend(report.entries.iter().map(|entry| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        entry.campaign, entry.snapshot, entry.lineage, entry.policy, entry.state
+                    )
+                }));
+                Ok(lines.join("\n"))
             }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+            _ => {
+                let mut output = format!(
+                    "| Field | Value |\n| --- | --- |\n| start_after | {} |\n| page_limit | {} |\n| page_budget | {} |\n| pages | {} |\n| response_bytes | {} |\n| complete | {} |\n| next_after | {} |\n| entries | {} |\n\n| Campaign | Snapshot | Lineage | Policy | State |\n| --- | --- | --- | --- | --- |\n",
+                    report.start_after.as_deref().unwrap_or("-"),
+                    report.page_limit,
+                    report.page_budget,
+                    report.pages_scanned,
+                    report.response_bytes,
+                    report.complete,
+                    report.next_after.as_deref().unwrap_or("-"),
+                    report.entries.len(),
+                );
+                for entry in &report.entries {
+                    output.push_str(&format!(
+                        "| {} | {} | {} | {} | {} |\n",
+                        entry.campaign, entry.snapshot, entry.lineage, entry.policy, entry.state
+                    ));
+                }
+                Ok(output.trim_end().to_owned())
+            }
+        },
+    )
 }
 
 pub(super) fn render_campaign_runtime_attachment(
     report: &CampaignRuntimeAttachmentReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!(
-                "campaign runtime-attachment JSON encoding failed: {error}"
+    render_structured(
+        report,
+        format,
+        "campaign runtime-attachment JSON encoding failed",
+        |human| {
+            Ok(render_field_rows(
+                [
+                    ("campaign", report.campaign.as_str()),
+                    ("operation", report.operation),
+                    ("request_digest", report.request_digest.as_str()),
+                    ("disposition", report.disposition),
+                    (
+                        "attached_runtimes",
+                        &report.attached_runtime_count.to_string(),
+                    ),
+                ],
+                human,
+                18,
             ))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!(
-                "campaign runtime-attachment JSON encoding failed: {error}"
-            ))
-        }),
-        OutputFormat::Table => Ok([
-            format!("{:<18} {}", "campaign", report.campaign),
-            format!("{:<18} {}", "operation", report.operation),
-            format!("{:<18} {}", "request_digest", report.request_digest),
-            format!("{:<18} {}", "disposition", report.disposition),
-            format!(
-                "{:<18} {}",
-                "attached_runtimes", report.attached_runtime_count
-            ),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| campaign | {} |\n| operation | {} |\n| request_digest | {} |\n| disposition | {} |\n| attached_runtimes | {} |",
-            report.campaign,
-            report.operation,
-            report.request_digest,
-            report.disposition,
-            report.attached_runtime_count,
-        )),
-    }
+        },
+    )
 }
 
 pub(super) fn render_campaign_head(
     report: &CampaignHeadReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(campaign_head_rows(report)
-            .into_iter()
-            .map(|(field, value)| format!("{field:<10} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in campaign_head_rows(report) {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(campaign_head_rows(report), human, 10))
+    })
 }
 
 fn campaign_head_rows(report: &CampaignHeadReport) -> Vec<(&'static str, String)> {
@@ -219,54 +195,34 @@ pub(super) fn render_campaign_mutation(
     report: &CampaignMutationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok([
-            format!("{:<15} {}", "campaign", report.campaign),
-            format!("{:<15} {}", "operation", report.operation),
-            format!("{:<15} {}", "command", report.command),
-            format!("{:<15} {}", "prior_snapshot", report.prior_snapshot),
-            format!("{:<15} {}", "new_snapshot", report.new_snapshot),
-            format!("{:<15} {}", "replayed", report.replayed),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| campaign | {} |\n| operation | {} |\n| command | {} |\n| prior_snapshot | {} |\n| new_snapshot | {} |\n| replayed | {} |",
-            report.campaign,
-            report.operation,
-            report.command,
-            report.prior_snapshot,
-            report.new_snapshot,
-            report.replayed
-        )),
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        let replayed = report.replayed.to_string();
+        Ok(render_field_rows(
+            [
+                ("campaign", report.campaign.as_str()),
+                ("operation", report.operation),
+                ("command", report.command.as_str()),
+                ("prior_snapshot", report.prior_snapshot.as_str()),
+                ("new_snapshot", report.new_snapshot.as_str()),
+                ("replayed", replayed.as_str()),
+            ],
+            human,
+            15,
+        ))
+    })
 }
 
 pub(super) fn render_campaign_acceptance(
     report: &CampaignAcceptanceReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(campaign_acceptance_fields(report)
-            .into_iter()
-            .map(|(field, value)| format!("{field:<16} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in campaign_acceptance_fields(report) {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(
+            campaign_acceptance_fields(report),
+            human,
+            16,
+        ))
+    })
 }
 
 fn campaign_acceptance_fields(report: &CampaignAcceptanceReport) -> Vec<(&'static str, String)> {
@@ -342,14 +298,15 @@ pub(super) fn render_campaign_page(
     report: &CampaignPageReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => render_campaign_page_table(report),
-        OutputFormat::Markdown => Ok(render_campaign_page_markdown(report)),
-    }
+    render_structured(
+        report,
+        format,
+        "campaign JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => render_campaign_page_table(report),
+            _ => Ok(render_campaign_page_markdown(report)),
+        },
+    )
 }
 
 fn render_campaign_page_table(report: &CampaignPageReport) -> Result<String, CliError> {

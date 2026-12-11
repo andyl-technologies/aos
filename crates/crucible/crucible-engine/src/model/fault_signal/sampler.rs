@@ -113,7 +113,7 @@ impl InverseCdfTable {
     pub fn encode(&self) -> Vec<u8> {
         let mut output = Vec::with_capacity(32 + self.points.len() * 16);
         output.extend_from_slice(MAGIC);
-        output.extend_from_slice(&INVERSE_CDF_CODEC_VERSION.to_be_bytes());
+        put_u16(&mut output, INVERSE_CDF_CODEC_VERSION);
         match self.distribution {
             InverseCdfDistribution::Exponential { rate } => {
                 output.push(0);
@@ -122,17 +122,16 @@ impl InverseCdfTable {
             InverseCdfDistribution::Weibull { shape, scale_nanos } => {
                 output.push(1);
                 put_ratio(&mut output, shape);
-                output.extend_from_slice(&scale_nanos.to_be_bytes());
+                put_u64(&mut output, scale_nanos);
             }
         }
-        output.extend_from_slice(
-            &u32::try_from(self.points.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
+        put_u32(
+            &mut output,
+            u32::try_from(self.points.len()).unwrap_or(u32::MAX),
         );
         for point in &self.points {
-            output.extend_from_slice(&point.quantile_upper.to_be_bytes());
-            output.extend_from_slice(&point.duration_nanos.to_be_bytes());
+            put_u64(&mut output, point.quantile_upper);
+            put_u64(&mut output, point.duration_nanos);
         }
         output
     }
@@ -201,9 +200,11 @@ fn validate_distribution(distribution: InverseCdfDistribution) -> Result<(), Inv
     }
 }
 
+use super::codec_util::{put_i64, put_u16, put_u32, put_u64};
+
 fn put_ratio(output: &mut Vec<u8>, ratio: ExactRatio) {
-    output.extend_from_slice(&ratio.numerator().to_be_bytes());
-    output.extend_from_slice(&ratio.denominator().to_be_bytes());
+    put_i64(output, ratio.numerator());
+    put_u64(output, ratio.denominator());
 }
 
 struct TableReader<'a> {

@@ -1,5 +1,7 @@
 //! Cross-process futex wait/wake decisions, result types, and syscall wrappers.
 
+use std::time::Duration;
+
 use super::*;
 
 impl NodeSlot {
@@ -91,6 +93,88 @@ impl NodeSlot {
     ) -> Result<FutexWaitOutcome, FutexError> {
         futex_wait_nonprivate(&self.wake_signal, expected)
     }
+
+    /// Registers one host waiter on `host_publication_signal` with `SeqCst` ordering.
+    #[must_use]
+    pub fn register_host_publication_waiter(&self) -> u32 {
+        self.host_publication_waiters
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    /// Unregisters one host waiter from `host_publication_signal` with `SeqCst` ordering.
+    #[must_use]
+    pub fn unregister_host_publication_waiter(&self) -> u32 {
+        self.host_publication_waiters
+            .fetch_sub(1, Ordering::SeqCst)
+            .wrapping_sub(1)
+    }
+
+    /// Issues a non-private `FUTEX_WAKE` on this slot's host-publication signal word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when the Linux futex syscall fails for an
+    /// unexpected reason. Non-Linux developer-tooling builds return a no-op
+    /// success with zero woken waiters.
+    pub fn futex_wake_host_publication_nonprivate(
+        &self,
+        max_waiters: u32,
+    ) -> Result<FutexWakeResult, FutexError> {
+        futex_wake_nonprivate(&self.host_publication_signal, max_waiters)
+    }
+
+    /// Calls non-private `FUTEX_WAIT` on this slot's host-publication signal word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when the Linux futex syscall fails for an
+    /// unexpected reason. Non-Linux developer-tooling builds return
+    /// [`FutexWaitOutcome::Noop`].
+    pub fn futex_wait_host_publication_nonprivate(
+        &self,
+        expected: u32,
+    ) -> Result<FutexWaitOutcome, FutexError> {
+        futex_wait_nonprivate(&self.host_publication_signal, expected)
+    }
+
+    /// Waits once for a hostward node publication after `observed`, bounded by `backstop`.
+    ///
+    /// Registers as a waiter with `SeqCst` ordering before re-reading the signal
+    /// word so a concurrent publication either completes before the kernel wait
+    /// or observes the waiter and issues `FUTEX_WAKE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when the timeout cannot be represented or the
+    /// Linux futex syscall fails unexpectedly.
+    pub fn wait_host_publication(
+        &self,
+        observed: u32,
+        backstop: Duration,
+    ) -> Result<HostPublicationWaitOutcome, FutexError> {
+        self.host_publication_waiters.fetch_add(1, Ordering::SeqCst);
+        let outcome = if self.host_publication_signal.load(Ordering::SeqCst) == observed {
+            futex_wait_nonprivate_timeout(&self.host_publication_signal, observed, backstop)
+        } else {
+            Ok(HostPublicationWaitOutcome::AlreadyPublished)
+        };
+        self.host_publication_waiters.fetch_sub(1, Ordering::SeqCst);
+        outcome
+    }
+}
+
+/// Result of one bounded wait for the next hostward node publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPublicationWaitOutcome {
+    /// A publication completed after `observed` was sampled; no wait occurred.
+    AlreadyPublished,
+    /// A publication woke the waiter; the caller must re-read the slot.
+    Woken,
+    /// A signal interrupted the wait; the caller's deadline remains in force.
+    Interrupted,
+    /// The liveness backstop elapsed without a publication wake.
+    TimedOut,
 }
 
 /// A scheduler wake action for a parked node.
@@ -253,6 +337,64 @@ fn futex_wait_nonprivate(
     _expected: u32,
 ) -> Result<FutexWaitOutcome, FutexError> {
     Ok(FutexWaitOutcome::Noop)
+}
+
+#[cfg(target_os = "linux")]
+fn futex_wait_nonprivate_timeout(
+    signal: &AtomicU32,
+    expected: u32,
+    backstop: Duration,
+) -> Result<HostPublicationWaitOutcome, FutexError> {
+    const OPERATION: &str = "host publication FUTEX_WAIT";
+    let tv_sec = libc::time_t::try_from(backstop.as_secs()).map_err(|_| FutexError::Syscall {
+        operation: OPERATION,
+        errno: libc::EOVERFLOW,
+    })?;
+    let tv_nsec = i32::try_from(backstop.subsec_nanos()).map_err(|_| FutexError::Syscall {
+        operation: OPERATION,
+        errno: libc::EOVERFLOW,
+    })?;
+    let timeout = libc::timespec {
+        tv_sec,
+        tv_nsec: libc::c_long::from(tv_nsec),
+    };
+
+    // SAFETY: `signal` is an aligned live `AtomicU32` and `timeout` lives for
+    // the duration of this non-private `FUTEX_WAIT` syscall.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            signal.as_ptr(),
+            libc::FUTEX_WAIT,
+            expected,
+            &timeout as *const libc::timespec,
+        )
+    };
+    if raw == 0 {
+        return Ok(HostPublicationWaitOutcome::Woken);
+    }
+
+    match last_errno() {
+        libc::EAGAIN => Ok(HostPublicationWaitOutcome::AlreadyPublished),
+        libc::EINTR => Ok(HostPublicationWaitOutcome::Interrupted),
+        libc::ETIMEDOUT => Ok(HostPublicationWaitOutcome::TimedOut),
+        errno => Err(FutexError::Syscall {
+            operation: OPERATION,
+            errno,
+        }),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn futex_wait_nonprivate_timeout(
+    _signal: &AtomicU32,
+    _expected: u32,
+    _backstop: Duration,
+) -> Result<HostPublicationWaitOutcome, FutexError> {
+    Err(FutexError::Syscall {
+        operation: "host publication FUTEX_WAIT",
+        errno: libc::ENOSYS,
+    })
 }
 
 #[cfg(target_os = "linux")]

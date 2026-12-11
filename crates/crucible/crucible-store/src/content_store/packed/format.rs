@@ -8,55 +8,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
+use crate::decode_budget::DecodeBudget;
+
 use super::{
-    ContentId, INDEX_CHECKSUM_DOMAIN, INDEX_DIGEST_DOMAIN, INDEX_MAGIC, IndexEntry, IndexState,
-    MAX_INDEX_BYTES, MAX_LOGICAL_OBJECTS, MAX_PACK_BYTES, MAX_PACK_ENTRIES, MAX_PACKS,
-    PACK_ID_DOMAIN, PACK_MAGIC, PACK_MANIFEST_DOMAIN, PackId, PackManifestEntry, PackedRepackPlan,
-    PackedRepackPlanId, PackedStorageAccounting, REPACK_PLAN_CHECKSUM_DOMAIN,
-    REPACK_PLAN_ID_DOMAIN, REPACK_PLAN_MAGIC, StoreError,
+    ContentId, INDEX_CHECKSUM_DOMAIN, INDEX_MAGIC, IndexEntry, LegacyIndexState, MAX_INDEX_BYTES,
+    MAX_LOGICAL_OBJECTS, MAX_PACK_BYTES, MAX_PACK_ENTRIES, MAX_PACKS, PACK_ID_DOMAIN, PACK_MAGIC,
+    PACK_MANIFEST_DOMAIN, PackId, PackManifestEntry, PackedRepackPlan, PackedRepackPlanId,
+    PackedStorageAccounting, REPACK_PLAN_CHECKSUM_DOMAIN, REPACK_PLAN_ID_DOMAIN, REPACK_PLAN_MAGIC,
+    StoreError,
 };
 
-pub(super) fn encode_index(
-    index: &IndexState,
-    configuration: [u8; 32],
-) -> Result<Vec<u8>, StoreError> {
-    if index.entries.len() > MAX_LOGICAL_OBJECTS || index.pack_ids().len() > MAX_PACKS {
-        return Err(StoreError::Quota);
-    }
-    let entry_count = u32::try_from(index.entries.len()).map_err(|_| StoreError::Quota)?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(INDEX_MAGIC);
-    bytes.extend_from_slice(&configuration);
-    bytes.extend_from_slice(&index.instance);
-    bytes.extend_from_slice(&index.generation.to_be_bytes());
-    match index.last_repack_plan {
-        None => bytes.push(0),
-        Some(plan) => {
-            bytes.push(1);
-            bytes.extend_from_slice(&plan.0);
-        }
-    }
-    bytes.extend_from_slice(&entry_count.to_be_bytes());
-    for (id, entry) in &index.entries {
-        let id = id.to_string();
-        let id_length = u16::try_from(id.len()).map_err(|_| StoreError::Quota)?;
-        bytes.extend_from_slice(&id_length.to_be_bytes());
-        bytes.extend_from_slice(id.as_bytes());
-        bytes.extend_from_slice(&entry.pack.0);
-        bytes.extend_from_slice(&entry.offset.to_be_bytes());
-        bytes.extend_from_slice(&entry.length.to_be_bytes());
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(INDEX_CHECKSUM_DOMAIN);
-    hasher.update(&bytes);
-    bytes.extend_from_slice(hasher.finalize().as_bytes());
-    Ok(bytes)
-}
-
-pub(super) fn decode_index(
+pub(super) fn decode_legacy_v1_index(
     bytes: &[u8],
     configuration: [u8; 32],
-) -> Result<IndexState, StoreError> {
+) -> Result<LegacyIndexState, StoreError> {
     let fixed = INDEX_MAGIC.len() + 32 + 32 + 8 + 1 + 4 + 32;
     if bytes.len() < fixed || bytes.len() as u64 > MAX_INDEX_BYTES {
         return Err(StoreError::Incompatible);
@@ -113,23 +78,12 @@ pub(super) fn decode_index(
     {
         return Err(StoreError::Quota);
     }
-    Ok(IndexState {
+    Ok(LegacyIndexState {
         instance,
         generation,
         last_repack_plan,
         entries,
     })
-}
-
-pub(super) fn packed_index_digest(
-    index: &IndexState,
-    configuration: [u8; 32],
-) -> Result<[u8; 32], StoreError> {
-    let bytes = encode_index(index, configuration)?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(INDEX_DIGEST_DOMAIN);
-    hasher.update(&bytes);
-    Ok(*hasher.finalize().as_bytes())
 }
 
 pub(super) fn new_repack_plan(
@@ -316,6 +270,13 @@ pub(super) fn read_pack_header(
     {
         return Err(StoreError::Incompatible);
     }
+    let mut budget = DecodeBudget::for_packed_index();
+    budget
+        .charge_bytes(u64::try_from(manifest_length).map_err(|_| StoreError::Quota)?)
+        .map_err(|_| StoreError::Quota)?;
+    budget
+        .charge_items(u64::try_from(count).map_err(|_| StoreError::Quota)?)
+        .map_err(|_| StoreError::Quota)?;
     let mut manifest = vec![0_u8; manifest_length];
     input
         .read_exact(&mut manifest)

@@ -1,25 +1,16 @@
-//! `crucible-test-support` owns cross-crate determinism gate scaffolding.
+//! `crucible-test-support` owns cross-crate determinism test helpers.
 //!
 //! This test-only workspace member hosts the fingerprint comparator, divergence
 //! bisector, replay-oracle checker, ABI golden-vector runner, adversarial-host
-//! driver, and mock e2e gate driver used by the determinism gates documented
+//! driver, and reproduction-artifact helpers used by Crucible tests documented
 //! in `docs/engineering/crucible/testing-and-gates.md`.
 //!
-//! The crate also exposes the canonical gate catalog used by the gate-catalog
-//! check and the isolable Cargo targets used by gate wiring. It is not an L0-L4 runtime
-//! layer and is not a shipped crate.
-//!
 //! Module map: [`abi`] compares golden vectors, [`adversarial`] compares
-//! hostile-profile runs, [`divergence`] localizes mismatches, [`e2e`] runs the
-//! mock end-to-end determinism gate, [`fingerprint`] compares fingerprint
-//! streams, [`campaign_gates`] records campaign gate contracts,
-//! [`gate_targets`] indexes Cargo gate targets, [`perf`] owns the
-//! cost-model perf-bench gate substrate, [`phase_plan`] records the ordered gate
-//! occurrences, [`replay_oracle`] compares replay hashes, [`reproduction`] owns
-//! the versioned reproduction artifact format, [`segment_replay`] coordinates
-//! checkpoint-parallel replay, [`schema_registry`] owns the canonical
-//! versioned-schema registry, and [`workspace_crates`] lists the Crucible
-//! crates that workspace-wide lints iterate.
+//! hostile-profile runs, [`divergence`] localizes mismatches, [`e2e`] supplies
+//! mock reproduction fixtures, [`fingerprint`] compares fingerprint streams,
+//! [`gate_targets`] indexes Cargo gate targets, [`replay_oracle`] compares
+//! replay hashes, [`reproduction`] owns the versioned reproduction artifact
+//! format, and [`segment_replay`] coordinates checkpoint-parallel replay.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -27,18 +18,13 @@
 
 pub mod abi;
 pub mod adversarial;
-pub mod campaign_gates;
 pub mod divergence;
 pub mod e2e;
 pub mod fingerprint;
 pub mod gate_targets;
-pub mod perf;
-pub mod phase_plan;
 pub mod replay_oracle;
 pub mod reproduction;
-pub mod schema_registry;
 pub mod segment_replay;
-pub mod workspace_crates;
 
 /// A cross-crate harness component hosted by `crucible-test-support`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +294,3 @@ pub fn canonical_gates() -> &'static [GateSpec] {
 pub fn find_gate(name: &str) -> Option<&'static GateSpec> {
     CANONICAL_GATES.iter().find(|gate| gate.name == name)
 }
-
-/// Declarative determinism gate assertions.
-pub mod assertion;

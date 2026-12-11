@@ -51,29 +51,13 @@ impl SubmitCampaignDiscoveryRequest {
     pub const fn command(&self) -> &DiscoveryRequest {
         &self.command
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("submit-campaign-discovery", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "submit-campaign-discovery-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(SubmitCampaignDiscoveryRequest, "submit-campaign-discovery");
+impl_canonical_service_message!(
+    SubmitCampaignDiscoveryRequest,
+    "submit-campaign-discovery-request-encoded-bytes"
+);
 
 impl Canonical for SubmitCampaignDiscoveryRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -190,23 +174,12 @@ impl SubmitCampaignDiscoveryResponse {
             })
         }
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "submit-campaign-discovery-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    SubmitCampaignDiscoveryResponse,
+    "submit-campaign-discovery-response-encoded-bytes"
+);
 
 impl Canonical for SubmitCampaignDiscoveryResponse {
     fn encode(&self, encoder: &mut Encoder) {

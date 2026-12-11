@@ -17,6 +17,13 @@ impl QemuLiveNodeStepGateConfig {
         self
     }
 
+    /// Returns this configuration with the restored plugin 9p request id cursor.
+    #[must_use]
+    pub const fn with_ninep_next_request_id(mut self, next_request_id: u32) -> Self {
+        self.ninep_next_request_id = next_request_id;
+        self
+    }
+
     /// Returns this configuration with authored completed block-history limits.
     #[must_use]
     pub const fn with_storage_completed_history_limits(mut self, epochs: u64, gaps: u64) -> Self {

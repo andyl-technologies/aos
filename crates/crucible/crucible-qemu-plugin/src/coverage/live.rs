@@ -9,18 +9,20 @@ pub(super) static LIVE_COVERAGE_STATE: AtomicPtr<LiveCoverageInner> =
 ///
 /// The logical-time restore callback invokes this operation while QEMU is
 /// stopped and before it release-publishes the matching restore
-/// acknowledgement. A disabled coverage configuration is an idempotent no-op.
-/// Enabled coverage clears both the QEMU per-vCPU conditional scoreboard and
-/// the plugin's process-local novelty map, then discards setup-era ring entries
-/// at the consumer's current cursor. Translated callbacks retain the same
+/// acknowledgement. Restore generations must be strictly monotonic and
+/// non-zero, permitting repeated sequential restores in one QEMU process. A
+/// disabled coverage configuration is an idempotent no-op. Enabled coverage
+/// clears both the QEMU per-vCPU conditional scoreboard and the plugin's
+/// process-local novelty map, then discards prior-generation ring entries at
+/// the consumer's current cursor. Translated callbacks retain the same
 /// scoreboard allocation and therefore become eligible again without dangling
 /// their generated-code metadata.
 ///
 /// # Errors
 ///
-/// Returns [`CoverageError`] when `generation` is zero or reused, QEMU reports
-/// no configured vCPU, callback teardown has begun, or the shared coverage ring
-/// is malformed.
+/// Returns [`CoverageError`] when `generation` is zero or not strictly greater
+/// than the last applied generation, QEMU reports no configured vCPU, callback
+/// teardown has begun, or the shared coverage ring is malformed.
 pub(crate) fn reset_live_coverage_for_restore(generation: u32) -> Result<(), CoverageError> {
     if generation == 0 {
         return Err(CoverageError::InvalidRestoreGeneration { generation });
@@ -37,7 +39,7 @@ pub(crate) fn reset_live_coverage_for_restore(generation: u32) -> Result<(), Cov
     let Some(_in_flight) = state.quiescence.enter() else {
         return Err(CoverageError::RestoreDuringTeardown);
     };
-    if state.restore_generation != 0 {
+    if generation == 0 || generation <= state.restore_generation {
         return Err(CoverageError::RestoreGenerationReused {
             applied: state.restore_generation,
             requested: generation,
@@ -360,6 +362,22 @@ extern "C" fn live_coverage_tb_translate(tb: *mut QemuPluginTb, userdata: *mut c
     if let Some(whitebox) = state.whitebox_translation {
         whitebox.dispatch(tb);
     }
+    let guest_pc = (state.apis.tb_vaddr)(tb.cast_const());
+    let map_index = fold_basic_block_pc(guest_pc, state.callback.map_entries());
+    // Skip TB instruction iteration, per-block metadata allocation, and
+    // conditional scoreboard IR once this bucket is already seen in the
+    // current generation. Checkpoint restore runs
+    // `tb_flush__exclusive_or_serial()` and resets `state.map`, so every
+    // post-restore block re-translates against a cleared map.
+    if state
+        .map
+        .entries()
+        .get(map_index)
+        .copied()
+        .is_some_and(|seen| seen != 0)
+    {
+        return;
+    }
     let instruction_count = (state.apis.tb_n_insns)(tb.cast_const());
     if instruction_count == 0 {
         abort_live_coverage_callback(CoverageError::EmptyTranslatedBlock);
@@ -370,8 +388,6 @@ extern "C" fn live_coverage_tb_translate(tb: *mut QemuPluginTb, userdata: *mut c
             abort_live_coverage_callback(CoverageError::TranslatedBlockInstructionCountOverflow)
         }
     };
-    let guest_pc = (state.apis.tb_vaddr)(tb.cast_const());
-    let map_index = fold_basic_block_pc(guest_pc, state.callback.map_entries());
     let block_len = (0..instruction_count).try_fold(0_usize, |length, index| {
         let insn = (state.apis.tb_get_insn)(tb.cast_const(), index);
         if insn.is_null() {

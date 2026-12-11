@@ -177,7 +177,7 @@ fn same_tick_tx_and_preemption_preserve_complete_choice_log_across_worker_counts
                     entries
                         .iter()
                         .filter(|entry| matches!(
-                            entry.payload,
+                            entry.payload(),
                             SchedulerEventLogPayload::Decision(Decision::Preemption(_))
                         ))
                         .count(),

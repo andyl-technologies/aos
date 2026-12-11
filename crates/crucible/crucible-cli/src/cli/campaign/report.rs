@@ -300,16 +300,15 @@ pub(super) fn render_campaign_report(
     report: &CampaignReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!("campaign report JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!("campaign report JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => Ok(render_table(report)),
-        OutputFormat::Markdown => Ok(render_markdown(report)),
-    }
+    render_structured(
+        report,
+        format,
+        "campaign report JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(render_table(report)),
+            _ => Ok(render_markdown(report)),
+        },
+    )
 }
 
 fn render_table(report: &CampaignReport) -> String {

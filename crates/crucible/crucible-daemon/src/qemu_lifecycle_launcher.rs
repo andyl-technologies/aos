@@ -32,6 +32,10 @@ struct TerminalCheckpointImport {
     published_root: Option<crucible_engine::ContentHash>,
 }
 
+/// Factory that allocates an independent guarded replay launcher for interactive debugging.
+pub(crate) type DebugReplayCandidateFactory =
+    Arc<dyn Fn() -> Result<Box<dyn ProductionVmNodeLauncher>, LifecycleApiError> + Send + Sync>;
+
 /// Guarded production lifecycle launcher for one admitted QEMU attempt.
 #[must_use = "finish the lifecycle launcher or transfer its aggregate owner to quarantine"]
 pub(crate) struct QemuAttemptProductionVmNodeLauncher<G>
@@ -42,6 +46,7 @@ where
     run_directories: Arc<Mutex<BTreeMap<ProductionVmNodeGeneration, QemuPreparedRunDirectory>>>,
     image_helpers: Arc<Mutex<ImageHelperCleanupDebt>>,
     terminal_checkpoint: Option<TerminalCheckpointImport>,
+    replay_candidate_factory: Option<DebugReplayCandidateFactory>,
 }
 
 impl<G> QemuAttemptProductionVmNodeLauncher<G>
@@ -55,7 +60,17 @@ where
             run_directories: Arc::new(Mutex::new(BTreeMap::new())),
             image_helpers: Arc::new(Mutex::new(ImageHelperCleanupDebt::default())),
             terminal_checkpoint: None,
+            replay_candidate_factory: None,
         }
+    }
+
+    /// Admits independent guarded replay worlds for interactive debugger repositioning.
+    pub(crate) fn with_replay_candidate_factory(
+        mut self,
+        factory: DebugReplayCandidateFactory,
+    ) -> Self {
+        self.replay_candidate_factory = Some(factory);
+        self
     }
 
     /// Installs the selected campaign store for a recoverable terminal restart.
@@ -462,6 +477,9 @@ where
     }
 
     fn replay_candidate(&self) -> Result<Box<dyn ProductionVmNodeLauncher>, LifecycleApiError> {
+        if let Some(factory) = &self.replay_candidate_factory {
+            return factory();
+        }
         Err(launcher_message(
             "attempt resource contract does not admit an independent debugger replay world",
         ))

@@ -6,18 +6,15 @@
 
 use crucible_store::content_store::{ContentId, ObjectKind};
 
-use crate::codec::{self, Canonical, Decoder, Encoder};
+use crate::codec::{Canonical, Decoder, Encoder};
 use crate::{
     CampaignCodecError, CampaignHash, CampaignName, CampaignPrincipal, CampaignSnapshot,
     CampaignSnapshotId, Finding, FindingCandidateBundle, FindingCandidateBundleId, FindingId,
     FindingTriageReplayEvidenceId, FindingTriageReplayStorageDescription,
-    MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES, MerkleMap, MerkleMapLookupProof,
+    MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES,
 };
 
-use super::{
-    CAMPAIGN_SERVICE_SCHEMA_VERSION, decode_message, ensure_message_size, require_service_version,
-    service_request_digest,
-};
+use super::{CAMPAIGN_SERVICE_SCHEMA_VERSION, ensure_message_size, require_service_version};
 
 const MAX_STORAGE_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_STORAGE_OBJECT_ORDINAL: u32 = 3;
@@ -127,24 +124,6 @@ impl CampaignFindingTriageReplaySegment {
             object_ordinal,
             object,
             segment_index,
-        }
-    }
-}
-
-/// Merkle proofs that bind one replay response to its finding occurrence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CampaignFindingTriageReplayProofs {
-    finding: MerkleMapLookupProof,
-    occurrence: MerkleMapLookupProof,
-}
-
-impl CampaignFindingTriageReplayProofs {
-    /// Groups the finding and occurrence lookup proofs for one response.
-    #[must_use]
-    pub fn new(finding: MerkleMapLookupProof, occurrence: MerkleMapLookupProof) -> Self {
-        Self {
-            finding,
-            occurrence,
         }
     }
 }
@@ -285,32 +264,16 @@ impl GetCampaignFindingTriageReplaySegmentRequest {
     pub const fn segment_index(&self) -> u32 {
         self.segment_index
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-finding-triage-replay-segment", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded segment request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-triage-replay-segment-request-encoded-bytes",
-        )
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignFindingTriageReplaySegmentRequest,
+    "get-campaign-finding-triage-replay-segment"
+);
+impl_canonical_service_message!(
+    GetCampaignFindingTriageReplaySegmentRequest,
+    "get-campaign-finding-triage-replay-segment-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingTriageReplaySegmentRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -362,17 +325,15 @@ pub struct GetCampaignFindingTriageReplaySegmentResponse {
     range_offset: u64,
     range_length: u64,
     range_bytes: Vec<u8>,
-    finding_proof: MerkleMapLookupProof,
-    occurrence_proof: MerkleMapLookupProof,
 }
 
 impl GetCampaignFindingTriageReplaySegmentResponse {
-    /// Builds one authenticated canonical storage-segment response.
+    /// Builds one canonical storage-segment response.
     ///
     /// # Errors
     ///
     /// Returns [`CampaignCodecError`] when the request basis, role binding,
-    /// storage description, segment boundary, proof, or message size is invalid.
+    /// storage description, segment boundary, or message size is invalid.
     pub fn new(
         request: &GetCampaignFindingTriageReplaySegmentRequest,
         snapshot_body: CampaignSnapshot,
@@ -380,7 +341,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
         bundle: FindingCandidateBundle,
         description: FindingTriageReplayStorageDescription,
         range_bytes: Vec<u8>,
-        proofs: CampaignFindingTriageReplayProofs,
     ) -> Result<Self, CampaignCodecError> {
         let (range_offset, range_length) = canonical_segment(&description, request)?;
         let response = Self {
@@ -396,8 +356,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
             range_offset,
             range_length,
             range_bytes,
-            finding_proof: proofs.finding,
-            occurrence_proof: proofs.occurrence,
         };
         response.validate_body_for(request)?;
         ensure_message_size(
@@ -480,25 +438,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded segment response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-triage-replay-segment-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignFindingTriageReplaySegmentRequest,
@@ -515,31 +454,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
         {
             return Err(CampaignCodecError::InvalidValue {
                 reason: "campaign finding triage replay segment response basis mismatch",
-            });
-        }
-
-        let indexed_finding = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().findings,
-            crate::repository::finding_signature_key(self.finding.signature().cluster_key()),
-            &self.finding_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding triage replay finding proof is invalid",
-        })?;
-        let occurrence_root = self.finding.candidate_occurrences();
-        let indexed_bundle = MerkleMap::verify_lookup_proof(
-            occurrence_root,
-            crate::repository::finding_candidate_occurrence_key(request.bundle()),
-            &self.occurrence_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding triage replay occurrence proof is invalid",
-        })?;
-        if indexed_finding != Some(request.finding().content_id())
-            || indexed_bundle != Some(request.bundle().content_id())
-        {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign finding triage replay ownership is not authenticated",
             });
         }
 
@@ -561,6 +475,11 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
     }
 }
 
+impl_canonical_service_message!(
+    GetCampaignFindingTriageReplaySegmentResponse,
+    "get-campaign-finding-triage-replay-segment-response-encoded-bytes"
+);
+
 impl Canonical for GetCampaignFindingTriageReplaySegmentResponse {
     fn encode(&self, encoder: &mut Encoder) {
         self.schema_version.encode(encoder);
@@ -575,8 +494,6 @@ impl Canonical for GetCampaignFindingTriageReplaySegmentResponse {
         self.range_offset.encode(encoder);
         self.range_length.encode(encoder);
         encoder.bytes(&self.range_bytes);
-        self.finding_proof.encode(encoder);
-        self.occurrence_proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -615,8 +532,6 @@ impl Canonical for GetCampaignFindingTriageReplaySegmentResponse {
                 MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES as usize,
                 "campaign-finding-triage-replay-segment-bytes",
             )?,
-            finding_proof: MerkleMapLookupProof::decode(decoder)?,
-            occurrence_proof: MerkleMapLookupProof::decode(decoder)?,
         };
         ensure_message_size(
             &response,

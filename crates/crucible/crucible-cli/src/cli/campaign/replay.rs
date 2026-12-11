@@ -6,6 +6,37 @@ use serde::Serialize;
 
 const CAMPAIGN_REPLAY_REPORT_SCHEMA: &str = "crucible.cli.campaign-replay.v2";
 
+/// Selected execution mode for `crucible campaign replay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CampaignReplayDispatchPlan {
+    /// Execute real production QEMU replay (default).
+    LiveQemu {
+        /// Whether bounded host scheduler preemption is required.
+        bounded_scheduler_preemption: bool,
+    },
+    /// Verify only the authenticated model reproduction hash without launching QEMU.
+    HashOnly,
+}
+
+impl CampaignReplayDispatchPlan {
+    pub(super) const fn from_args(args: &CampaignReplayArgs) -> Self {
+        if args.hash_only {
+            Self::HashOnly
+        } else {
+            Self::LiveQemu {
+                bounded_scheduler_preemption: args.bounded_scheduler_preemption,
+            }
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::LiveQemu { .. } => "live-qemu",
+            Self::HashOnly => "hash-only",
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct CampaignReplayReport {
     schema: &'static str,
@@ -15,11 +46,14 @@ pub(super) struct CampaignReplayReport {
     finding: String,
     reproduction: String,
     minimized: bool,
+    replay_mode: &'static str,
     artifact: String,
     scenario: String,
     configuration: String,
     replayed_state: String,
     authenticated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_qemu: Option<CampaignLiveQemuReplayProof>,
 }
 
 pub(super) fn validate_campaign_replay_command(command: &CampaignCommand) -> Result<(), CliError> {
@@ -28,6 +62,11 @@ pub(super) fn validate_campaign_replay_command(command: &CampaignCommand) -> Res
             "non-replay campaign command reached replay validation",
         ));
     };
+    if args.hash_only && args.bounded_scheduler_preemption {
+        return Err(usage_error(
+            "--hash-only cannot be combined with --bounded-scheduler-preemption",
+        ));
+    }
     campaign_name(&args.name)?;
     crucible_campaign::CampaignSnapshotId::parse(&args.snapshot)
         .map_err(|error| usage_error(format!("invalid campaign replay snapshot: {error}")))?;
@@ -37,6 +76,7 @@ pub(super) fn validate_campaign_replay_command(command: &CampaignCommand) -> Res
 }
 
 pub(super) fn query_campaign_replay<S>(
+    cli: &Cli,
     client: &crucible_campaign::CampaignClient<S>,
     principal: crucible_campaign::CampaignPrincipal,
     command: &CampaignCommand,
@@ -50,6 +90,7 @@ where
             "non-replay campaign command reached replay execution",
         ));
     };
+    validate_campaign_replay_command(command)?;
     let campaign = campaign_name(&args.name)?;
     let snapshot = crucible_campaign::CampaignSnapshotId::parse(&args.snapshot)
         .map_err(|error| usage_error(format!("invalid campaign replay snapshot: {error}")))?;
@@ -61,7 +102,7 @@ where
         crucible_campaign::CampaignFindingObjectKind::Reproduction
     };
     let request = crucible_campaign::GetCampaignFindingObjectRequest::new(
-        principal,
+        principal.clone(),
         campaign.clone(),
         snapshot,
         finding,
@@ -81,7 +122,55 @@ where
         }
     };
 
-    replay_finding_object(&campaign, snapshot, finding, args.minimized, reproduction)
+    let plan = CampaignReplayDispatchPlan::from_args(args);
+    let mut report =
+        replay_finding_object(&campaign, snapshot, finding, args.minimized, reproduction)?;
+    match plan {
+        CampaignReplayDispatchPlan::HashOnly => {
+            report.replay_mode = plan.label();
+            Ok(report)
+        }
+        CampaignReplayDispatchPlan::LiveQemu {
+            bounded_scheduler_preemption,
+        } => {
+            let model = crucible_engine::ReproductionArtifact::from_compact_binary(
+                reproduction.payload(),
+            )
+            .map_err(|error| {
+                backend_error(format!(
+                    "campaign reproduction payload is not a current replay artifact: {error}"
+                ))
+            })?;
+            let observation_request = crucible_campaign::GetCampaignFindingObjectRequest::new(
+                principal,
+                campaign.clone(),
+                snapshot,
+                finding,
+                crucible_campaign::CampaignFindingObjectKind::Observation,
+            )
+            .map_err(|error| usage_error(format!("invalid campaign observation query: {error}")))?;
+            let observation = client
+                .get_campaign_finding_object(&observation_request)
+                .ok()
+                .and_then(|response| match response.object() {
+                    crucible_campaign::CampaignFindingObject::Observation(value) => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                });
+            let live_proof = replay_campaign_finding_in_live_qemu(
+                cli,
+                &model,
+                &report.configuration,
+                observation.as_ref(),
+                None,
+                bounded_scheduler_preemption,
+            )?;
+            report.replay_mode = plan.label();
+            report.live_qemu = Some(live_proof);
+            Ok(report)
+        }
+    }
 }
 
 /// Replays one authenticated reproduction and constructs its CLI report.
@@ -111,11 +200,13 @@ pub(super) fn replay_finding_object(
         finding: finding.to_string(),
         reproduction: reproduction_id.to_string(),
         minimized,
+        replay_mode: CampaignReplayDispatchPlan::HashOnly.label(),
         artifact: replayed.artifact,
         scenario: replayed.scenario,
         configuration: replayed.configuration,
         replayed_state: replayed.replayed_state,
         authenticated: true,
+        live_qemu: None,
     })
 }
 
@@ -174,36 +265,41 @@ pub(super) fn render_campaign_replay(
     report: &CampaignReplayReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign replay encoding failed: {error}"))),
-        OutputFormat::Table => Ok(format!(
-            "campaign={} snapshot={} finding={} reproduction={} minimized={} artifact={} scenario={} configuration={} replayed-state={} authenticated={}",
-            report.campaign,
-            report.snapshot,
-            report.finding,
-            report.reproduction,
-            report.minimized,
-            report.artifact,
-            report.scenario,
-            report.configuration,
-            report.replayed_state,
-            report.authenticated,
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| campaign | `{}` |\n| snapshot | `{}` |\n| finding | `{}` |\n| reproduction | `{}` |\n| minimized | {} |\n| artifact | `{}` |\n| scenario | `{}` |\n| configuration | `{}` |\n| replayed state | `{}` |\n| authenticated | {} |",
-            report.campaign,
-            report.snapshot,
-            report.finding,
-            report.reproduction,
-            report.minimized,
-            report.artifact,
-            report.scenario,
-            report.configuration,
-            report.replayed_state,
-            report.authenticated,
-        )),
-    }
+    render_compact_structured(
+        report,
+        format,
+        "campaign replay encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(format!(
+                "campaign={} snapshot={} finding={} reproduction={} minimized={} replay-mode={} artifact={} scenario={} configuration={} replayed-state={} authenticated={}",
+                report.campaign,
+                report.snapshot,
+                report.finding,
+                report.reproduction,
+                report.minimized,
+                report.replay_mode,
+                report.artifact,
+                report.scenario,
+                report.configuration,
+                report.replayed_state,
+                report.authenticated,
+            )),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| campaign | `{}` |\n| snapshot | `{}` |\n| finding | `{}` |\n| reproduction | `{}` |\n| minimized | {} |\n| replay mode | `{}` |\n| artifact | `{}` |\n| scenario | `{}` |\n| configuration | `{}` |\n| replayed state | `{}` |\n| authenticated | {} |",
+                report.campaign,
+                report.snapshot,
+                report.finding,
+                report.reproduction,
+                report.minimized,
+                report.replay_mode,
+                report.artifact,
+                report.scenario,
+                report.configuration,
+                report.replayed_state,
+                report.authenticated,
+            )),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -323,6 +419,130 @@ mod tests {
             .err()
             .ok_or("wrong-schema campaign replay unexpectedly authenticated")?;
         assert!(error.to_string().contains("unsupported schema"));
+        Ok(())
+    }
+
+    #[test]
+    fn campaign_replay_flags_default_to_live_qemu_and_support_hash_only_and_preemption()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = format!(
+            "crucible.campaign.snapshot@{}",
+            crucible_daemon::campaign_store_composition::ContentId::for_bytes(
+                crucible_daemon::campaign_store_composition::ObjectKind::CampaignSnapshot,
+                3,
+                b"snapshot-flag-test",
+            )
+        );
+        let finding = format!(
+            "crucible.campaign.finding@{}",
+            crucible_daemon::campaign_store_composition::ContentId::for_bytes(
+                crucible_daemon::campaign_store_composition::ObjectKind::Finding,
+                1,
+                b"finding-flag-test",
+            )
+        );
+
+        let default_cli = Cli::try_parse_from([
+            "crucible",
+            "campaign",
+            "--socket",
+            "/tmp/campaign.sock",
+            "--principal",
+            "operator",
+            "replay",
+            "alpha",
+            "--snapshot",
+            &snapshot,
+            "--finding",
+            &finding,
+        ])?;
+        let Commands::Campaign(campaign_args) = &default_cli.command else {
+            panic!("expected campaign command");
+        };
+        let CampaignCommand::Replay(args) = &campaign_args.command else {
+            panic!("expected campaign replay command");
+        };
+        assert_eq!(
+            CampaignReplayDispatchPlan::from_args(args),
+            CampaignReplayDispatchPlan::LiveQemu {
+                bounded_scheduler_preemption: false,
+            }
+        );
+
+        let preempt_cli = Cli::try_parse_from([
+            "crucible",
+            "campaign",
+            "--socket",
+            "/tmp/campaign.sock",
+            "--principal",
+            "operator",
+            "replay",
+            "alpha",
+            "--snapshot",
+            &snapshot,
+            "--finding",
+            &finding,
+            "--bounded-scheduler-preemption",
+        ])?;
+        let Commands::Campaign(campaign_args) = &preempt_cli.command else {
+            panic!("expected campaign command");
+        };
+        let CampaignCommand::Replay(args) = &campaign_args.command else {
+            panic!("expected campaign replay command");
+        };
+        assert_eq!(
+            CampaignReplayDispatchPlan::from_args(args),
+            CampaignReplayDispatchPlan::LiveQemu {
+                bounded_scheduler_preemption: true,
+            }
+        );
+
+        let hash_only_cli = Cli::try_parse_from([
+            "crucible",
+            "campaign",
+            "--socket",
+            "/tmp/campaign.sock",
+            "--principal",
+            "operator",
+            "replay",
+            "alpha",
+            "--snapshot",
+            &snapshot,
+            "--finding",
+            &finding,
+            "--hash-only",
+        ])?;
+        let Commands::Campaign(campaign_args) = &hash_only_cli.command else {
+            panic!("expected campaign command");
+        };
+        let CampaignCommand::Replay(args) = &campaign_args.command else {
+            panic!("expected campaign replay command");
+        };
+        assert_eq!(
+            CampaignReplayDispatchPlan::from_args(args),
+            CampaignReplayDispatchPlan::HashOnly
+        );
+
+        // Combining --hash-only and --bounded-scheduler-preemption is rejected at parse time.
+        assert!(
+            Cli::try_parse_from([
+                "crucible",
+                "campaign",
+                "--socket",
+                "/tmp/campaign.sock",
+                "--principal",
+                "operator",
+                "replay",
+                "alpha",
+                "--snapshot",
+                &snapshot,
+                "--finding",
+                &finding,
+                "--hash-only",
+                "--bounded-scheduler-preemption",
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }

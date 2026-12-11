@@ -452,7 +452,7 @@ fn failure_triage_replay_evidence_round_trips_and_enforces_bounds() -> Result<()
         "signature-material tampering must be rejected"
     );
 
-    let too_many_entries = vec![causal_entries[0].clone(); 65_537];
+    let too_many_entries = vec![causal_entries[0].clone(); 262_145];
     assert!(
         FailureTriageReplayEvidence::new(
             finding.clone(),

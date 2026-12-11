@@ -42,6 +42,8 @@ impl LiveVcpuTimeCallbackState {
             .map_err(|source| LiveVcpuTimeCallbackError::InboundFrames { source })?
         };
         if preview.frames().is_empty() {
+            self.last_network_rx_floor_icount
+                .store(current_icount, Ordering::Release);
             return Ok(());
         }
 
@@ -52,7 +54,10 @@ impl LiveVcpuTimeCallbackState {
             &preview,
             current_icount,
             passed_delivery_floor_icount,
-        )
+        )?;
+        self.last_network_rx_floor_icount
+            .store(current_icount, Ordering::Release);
+        Ok(())
     }
 
     #[inline(never)]

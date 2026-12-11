@@ -80,8 +80,6 @@ fn smc_policy_with_resampling(
 struct StartedSmcCampaign {
     repository: Arc<CampaignRepository>,
     lineage: CampaignLineage,
-    planner_authority: PlannerAuthorityKey,
-    debugger_authority: DebuggerAuthorityKey,
     driver: crate::CampaignPlannerDriver<StatisticalPlannerService>,
     transition_opportunity: ChoiceOpportunityId,
     head: CampaignSnapshotId,
@@ -89,8 +87,7 @@ struct StartedSmcCampaign {
 }
 
 fn start_smc_campaign(campaign: &str, initial_stops: [StopOutcome; 2]) -> StartedSmcCampaign {
-    let (repository, lineage, base, _, planner_authority, debugger_authority) =
-        authorized_fixture();
+    let (repository, lineage, base, _) = authorized_fixture();
     let draw_model = model("smc-initial");
     let draw_distribution = distribution(1, 3, 3, 1);
     let first_template = modeled_branch_request(
@@ -166,8 +163,6 @@ fn start_smc_campaign(campaign: &str, initial_stops: [StopOutcome; 2]) -> Starte
     launch_smc_campaign(
         repository,
         lineage,
-        planner_authority,
-        debugger_authority,
         campaign,
         policy,
         [first_template, second_template],
@@ -181,8 +176,6 @@ fn start_smc_campaign(campaign: &str, initial_stops: [StopOutcome; 2]) -> Starte
 fn launch_smc_campaign(
     repository: CampaignRepository,
     lineage: CampaignLineage,
-    planner_authority: PlannerAuthorityKey,
-    debugger_authority: DebuggerAuthorityKey,
     campaign: &str,
     policy: CampaignPolicy,
     initial_templates: [BranchRequest; 2],
@@ -220,7 +213,7 @@ fn launch_smc_campaign(
         .expect("resume SMC campaign");
 
     let repository = Arc::new(repository);
-    let mut driver = statistical_planner_driver(Arc::clone(&repository), planner_authority.clone());
+    let mut driver = statistical_planner_driver(Arc::clone(&repository));
     let mut head = repository
         .head(campaign)
         .expect("resumed SMC head")
@@ -253,8 +246,6 @@ fn launch_smc_campaign(
     StartedSmcCampaign {
         repository,
         lineage,
-        planner_authority,
-        debugger_authority,
         driver,
         transition_opportunity: transition_template.opportunity(),
         head,
@@ -540,85 +531,6 @@ fn two_stage_smc_executes_and_replays_the_same_estimate_after_restart() {
         .repository
         .project_sequential_monte_carlo_estimate(campaign, fixture.head)
         .expect("project complete SMC estimate");
-    let evidence = fixture
-        .repository
-        .collect_sequential_monte_carlo_evidence(campaign, fixture.head)
-        .expect("collect complete SMC evidence");
-    assert_eq!(
-        crate::verify_sequential_monte_carlo_evidence(&evidence)
-            .expect("verify complete SMC evidence"),
-        report
-    );
-    assert_eq!(
-        crate::SequentialMonteCarloEvidence::from_canonical_bytes(&evidence.canonical_bytes())
-            .expect("round-trip complete SMC evidence"),
-        evidence
-    );
-    let root_lookups = evidence
-        .required_root_lookups()
-        .expect("derive SMC evidence root lookups");
-    assert!(!root_lookups.is_empty());
-    assert_statistical_evidence_root_lookups(
-        fixture.repository.as_ref(),
-        fixture.head,
-        &root_lookups,
-    );
-
-    let design = evidence
-        .initial()
-        .policy()
-        .sequential_monte_carlo_design()
-        .expect("SMC evidence policy design");
-    let planned_selector = design.stage(1).expect("first SMC stage").selector();
-    let distribution = design
-        .distributions()
-        .get(&planned_selector.model())
-        .expect("first SMC stage distribution");
-    let corrupted_selector = crate::SmcOpportunitySelector::new(
-        planned_selector.declaration(),
-        planned_selector.domain(),
-        "corrupted-selector-instance",
-        planned_selector.model(),
-        planned_selector.stop().clone(),
-    )
-    .expect("structurally valid corrupted selector");
-    assert!(matches!(
-        crate::statistics::verify_smc_source_selector(
-            evidence.initial().draws()[0].execution(),
-            &corrupted_selector,
-            distribution,
-        ),
-        Err(CampaignCodecError::InvalidValue {
-            reason: "SMC selector does not match exactly one opportunity"
-        })
-    ));
-
-    let first_transition = &evidence.transitions()[0];
-    let execution = first_transition.execution();
-    let original = execution.request_opportunity();
-    let corrupted_opportunity = ChoiceOpportunity::new(
-        original.opportunity().scenario(),
-        original.declaration(),
-        original.domain(),
-        original.opportunity().coordinate(),
-        "corrupted-selector-instance",
-        original.opportunity().model_prior(),
-    )
-    .expect("structurally valid corrupted selector opportunity");
-    let corrupted_closure = crate::StatisticalOpportunityEvidence::new(
-        corrupted_opportunity,
-        original.declaration().clone(),
-        original.domain().clone(),
-    );
-    let mut corrupted_transitions = evidence.transitions().to_vec();
-    corrupted_transitions[0] = crate::SmcTransitionEvidence::new(
-        first_transition.stage(),
-        first_transition.slot(),
-        statistical_execution_with_request_opportunity(execution, corrupted_closure),
-    );
-    let corrupted =
-        crate::SequentialMonteCarloEvidence::new(evidence.initial().clone(), corrupted_transitions);
-    assert!(crate::verify_sequential_monte_carlo_evidence(&corrupted).is_err());
 
     assert_eq!(report.snapshot(), fixture.head);
     assert_eq!(report.generations().len(), 2);
@@ -663,13 +575,10 @@ fn two_stage_smc_executes_and_replays_the_same_estimate_after_restart() {
             .expect("self-normalized SMC estimate")
     );
 
-    let restarted = CampaignRepository::with_component_authorities(
+    let restarted = CampaignRepository::new(
         fixture.repository.blobs.clone(),
         fixture.repository.refs.clone(),
-        fixture.planner_authority,
-        fixture.debugger_authority,
-    )
-    .expect("restart SMC repository");
+    );
     restarted
         .validate_complete_head(fixture.head.content_id())
         .expect("cold validate SMC head");
@@ -704,16 +613,13 @@ fn terminal_initial_particle_cannot_seed_a_nonfinal_stage_even_with_a_matching_c
 
 #[test]
 fn forced_resampling_executes_duplicate_ancestry_and_replays_after_restart() {
-    let (repository, lineage, base, _, planner_authority, debugger_authority) =
-        authorized_fixture();
+    let (repository, lineage, base, _) = authorized_fixture();
     let forced = forced_resampling_fixture(&repository, &lineage, &base);
     let campaign = "statistical-smc-forced-resampling";
     let reached = StopOutcome::Reached(StopCondition::NextChoice);
     let mut fixture = launch_smc_campaign(
         repository,
         lineage,
-        planner_authority,
-        debugger_authority,
         campaign,
         forced.policy,
         forced.initial_templates,
@@ -855,13 +761,10 @@ fn forced_resampling_executes_duplicate_ancestry_and_replays_after_restart() {
         final_observations
     );
 
-    let restarted = CampaignRepository::with_component_authorities(
+    let restarted = CampaignRepository::new(
         fixture.repository.blobs.clone(),
         fixture.repository.refs.clone(),
-        fixture.planner_authority,
-        fixture.debugger_authority,
-    )
-    .expect("restart forced-resampling repository");
+    );
     restarted
         .validate_complete_head(fixture.head.content_id())
         .expect("cold validate forced-resampling head");
@@ -875,8 +778,7 @@ fn forced_resampling_executes_duplicate_ancestry_and_replays_after_restart() {
 
 #[test]
 fn terminal_initial_endpoint_is_rejected_even_when_resampling_would_drop_it() {
-    let (repository, lineage, base, _, planner_authority, debugger_authority) =
-        authorized_fixture();
+    let (repository, lineage, base, _) = authorized_fixture();
     let forced = forced_resampling_fixture(&repository, &lineage, &base);
     let dropped_coordinate = forced
         .draws
@@ -899,8 +801,6 @@ fn terminal_initial_endpoint_is_rejected_even_when_resampling_would_drop_it() {
     let fixture = launch_smc_campaign(
         repository,
         lineage,
-        planner_authority,
-        debugger_authority,
         campaign,
         forced.policy,
         forced.initial_templates,

@@ -449,14 +449,12 @@ pub(super) fn render_campaign_rankings(
     report: &CampaignRankingReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(render_ranking_rows(report, false)),
-        OutputFormat::Markdown => Ok(render_ranking_rows(report, true)),
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_ranking_rows(
+            report,
+            matches!(human, OutputFormat::Markdown),
+        ))
+    })
 }
 
 fn render_ranking_rows(report: &CampaignRankingReport, markdown: bool) -> String {

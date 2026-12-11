@@ -13,7 +13,7 @@ pub const HOT_FORK_RING_IMAGE_SCHEMA_VERSION: u32 = 2;
 pub(super) const HOT_FORK_RING_IMAGE_SEGMENT_COUNT: usize = 3;
 const HOT_FORK_RING_IMAGE_FIXED_BYTES: usize = 8 + 4 + 4 + 8 + 4 + 4 + 4 + 4 + 32;
 const HOT_FORK_RING_IMAGE_SEGMENT_METADATA_BYTES: usize = 16;
-const HOT_FORK_RING_IMAGE_HELD_STATE: u64 = 1_u64 << 63;
+pub(super) const HOT_FORK_RING_IMAGE_HELD_STATE: u64 = 1_u64 << 63;
 
 /// One bounded transport image of every queue-backed shared-memory segment.
 ///
@@ -366,15 +366,34 @@ fn image_layout(
     Ok(layout)
 }
 
-pub(super) fn image_digest(image: &HotForkRingImage) -> Result<[u8; 32], HotForkRingImageError> {
+pub(super) fn image_digest_hasher(
+    abi_version: u32,
+    region_size: u64,
+    vm_node_count: u32,
+    queue_capacity: u32,
+    ticks_per_ns: u32,
+    fault_payload_arena_bytes: u32,
+) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new_derive_key("crucible.shmem.hot-fork-ring-image.v2");
     hasher.update(&HOT_FORK_RING_IMAGE_SCHEMA_VERSION.to_le_bytes());
-    hasher.update(&image.abi_version.to_le_bytes());
-    hasher.update(&image.region_size.to_le_bytes());
-    hasher.update(&image.vm_node_count.to_le_bytes());
-    hasher.update(&image.queue_capacity.to_le_bytes());
-    hasher.update(&image.ticks_per_ns.to_le_bytes());
-    hasher.update(&image.fault_payload_arena_bytes.to_le_bytes());
+    hasher.update(&abi_version.to_le_bytes());
+    hasher.update(&region_size.to_le_bytes());
+    hasher.update(&vm_node_count.to_le_bytes());
+    hasher.update(&queue_capacity.to_le_bytes());
+    hasher.update(&ticks_per_ns.to_le_bytes());
+    hasher.update(&fault_payload_arena_bytes.to_le_bytes());
+    hasher
+}
+
+pub(super) fn image_digest(image: &HotForkRingImage) -> Result<[u8; 32], HotForkRingImageError> {
+    let mut hasher = image_digest_hasher(
+        image.abi_version,
+        image.region_size,
+        image.vm_node_count,
+        image.queue_capacity,
+        image.ticks_per_ns,
+        image.fault_payload_arena_bytes,
+    );
     for segment in &image.segments {
         hasher.update(&segment.offset.to_le_bytes());
         let length = u64::try_from(segment.bytes.len())

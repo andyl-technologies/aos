@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -28,12 +28,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 
+use crate::decode_budget::DecodeBudget;
+
+mod btree_index;
 mod format;
 
+use btree_index::{
+    BTREE_ROOT_MAGIC, BTreeRootState, build_compacted, cleanup_stale_page_files,
+    decode_root_superblock, for_each_entry, insert_cow, lookup, maybe_compact,
+    publish_root_superblock, remove_cow, root_digest,
+};
 use format::{
-    decode_index, decode_repack_plan, encode_index, encode_pack_manifest, encode_repack_plan,
-    new_repack_plan, pack_fixed_header_length, pack_id, packed_index_digest, read_pack_header,
-    write_pack_header,
+    decode_legacy_v1_index, decode_repack_plan, encode_pack_manifest, encode_repack_plan,
+    new_repack_plan, pack_fixed_header_length, pack_id, read_pack_header, write_pack_header,
 };
 
 use super::admin::{
@@ -65,8 +72,8 @@ const LIFECYCLE_LOCK_FILE: &str = "lifecycle.lock";
 const STATE_LOCK_FILE: &str = "state.lock";
 const PACK_SUFFIX: &str = ".pack";
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_LOGICAL_OBJECTS: usize = 65_536;
-const MAX_PACKS: usize = 65_536;
+const MAX_LOGICAL_OBJECTS: usize = 16_777_216;
+const MAX_PACKS: usize = 16_777_216;
 const MAX_PACK_ENTRIES: usize = 4_096;
 const MAX_PACK_BYTES: u64 = 128 * 1024 * 1024;
 const MIN_TARGET_PACK_BYTES: u64 = 64 * 1024;
@@ -174,9 +181,9 @@ impl PackedBlobBackend {
     pub fn accounting(&self) -> Result<PackedStorageAccounting, StoreError> {
         let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
         let _state = self.lock_state()?;
-        let index = self.load_index()?;
-        self.validate_index_packs(&index)?;
-        self.accounting_for(&index)
+        let root = self.load_root()?;
+        self.validate_root_packs(&root)?;
+        self.accounting_for(&root)
     }
 
     /// Plans a deterministic replacement of the exact current index generation.
@@ -192,14 +199,14 @@ impl PackedBlobBackend {
     pub fn plan_repack(&self) -> Result<PackedRepackPlan, StoreError> {
         let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
         let _state = self.lock_state()?;
-        let index = self.load_index()?;
-        self.validate_index_packs(&index)?;
-        let before = self.accounting_for(&index)?;
-        let index_digest = packed_index_digest(&index, self.configuration)?;
+        let root = self.load_root()?;
+        self.validate_root_packs(&root)?;
+        let before = self.accounting_for(&root)?;
+        let index_digest = root_digest(&root, self.configuration);
         Ok(new_repack_plan(
             self.configuration,
-            index.instance,
-            index.generation,
+            root.instance,
+            root.generation,
             index_digest,
             before,
         ))
@@ -221,23 +228,24 @@ impl PackedBlobBackend {
     pub fn apply_repack(&self, plan: &PackedRepackPlan) -> Result<PackedRepackReport, StoreError> {
         let _lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
         let _state = self.lock_state()?;
-        let index = self.load_index()?;
-        self.validate_index_packs(&index)?;
+        let root = self.load_root()?;
+        self.validate_root_packs(&root)?;
 
-        if plan.configuration != self.configuration || plan.instance != index.instance {
+        if plan.configuration != self.configuration || plan.instance != root.instance {
             return Err(StoreError::Incompatible);
         }
-        if index.last_repack_plan == Some(plan.id) {
+        if root.last_repack_plan == Some(plan.id) {
             let expected_generation = plan
                 .generation
                 .checked_add(1)
                 .ok_or(StoreError::Incompatible)?;
-            if index.generation != expected_generation {
+            if root.generation != expected_generation {
                 return Err(StoreError::Incompatible);
             }
             self.cleanup_staging_packs()?;
-            let removed_before = self.cleanup_unreferenced_packs(&index)?;
-            let after = self.accounting_for(&index)?;
+            let removed_before = self.cleanup_unreferenced_packs(&root)?;
+            cleanup_stale_page_files(&self.admin, root.btree_file_generation)?;
+            let after = self.accounting_for(&root)?;
             return Ok(PackedRepackReport {
                 plan: plan.id,
                 before: plan.before,
@@ -247,33 +255,29 @@ impl PackedBlobBackend {
             });
         }
 
-        let before = self.accounting_for(&index)?;
-        if index.generation != plan.generation
+        let before = self.accounting_for(&root)?;
+        if root.generation != plan.generation
             || before != plan.before
-            || packed_index_digest(&index, self.configuration)? != plan.index_digest
+            || root_digest(&root, self.configuration) != plan.index_digest
         {
             return Err(StoreError::Incompatible);
         }
         self.cleanup_staging_packs()?;
-        let removed_before = self.cleanup_unreferenced_packs(&index)?;
+        let removed_before = self.cleanup_unreferenced_packs(&root)?;
 
-        let groups = self.repack_groups(&index)?;
+        let old_packs = self.pack_ids_for(&root)?;
+        let groups = self.repack_groups(&root)?;
         let mut candidates = Vec::with_capacity(groups.len());
         for group in groups {
             let mut sources = Vec::with_capacity(group.len());
-            for id in group {
-                let entry = index.entries.get(&id).ok_or(StoreError::Incompatible)?;
-                sources.push((id, self.open_entry(id, entry)?));
+            for (id, entry) in group {
+                sources.push((id, self.open_entry(id, &entry)?));
             }
             candidates.push(self.build_pack(&sources)?);
         }
 
-        let mut next_entries = BTreeMap::new();
         for candidate in &candidates {
             self.publish_pack(candidate)?;
-            for (id, entry) in candidate.entries_with_pack() {
-                next_entries.insert(id, entry);
-            }
         }
         if !candidates.is_empty() {
             #[cfg(feature = "destructive-recovery-faults")]
@@ -285,17 +289,25 @@ impl PackedBlobBackend {
             sync_directory(&self.packs)?;
         }
 
-        let next = IndexState {
-            instance: index.instance,
-            generation: index.generation.checked_add(1).ok_or(StoreError::Quota)?,
-            last_repack_plan: Some(plan.id),
-            entries: next_entries,
-        };
-        self.publish_index_reconciled(&next)?;
+        let next_generation = root.generation.checked_add(1).ok_or(StoreError::Quota)?;
+        let next_file_generation = root
+            .btree_file_generation
+            .checked_add(1)
+            .ok_or(StoreError::Quota)?;
+        let next = build_compacted(
+            &self.admin,
+            root.instance,
+            next_generation,
+            Some(plan.id),
+            next_file_generation,
+            candidates.iter().flat_map(PackCandidate::entries_with_pack),
+        )?;
+        self.publish_root_reconciled(&next)?;
+        cleanup_stale_page_files(&self.admin, next.btree_file_generation)?;
 
-        let retained = next.pack_ids();
+        let retained = self.pack_ids_for(&next)?;
         let mut removed_packs = removed_before;
-        for pack in index.pack_ids().difference(&retained) {
+        for pack in old_packs.difference(&retained) {
             if self.remove_pack(*pack)? {
                 removed_packs = removed_packs.checked_add(1).ok_or(StoreError::Quota)?;
             }
@@ -325,13 +337,14 @@ impl PackedBlobBackend {
     pub fn cleanup_incomplete_packs(&self) -> Result<PackedIncompleteCleanupReport, StoreError> {
         let _lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
         let _state = self.lock_state()?;
-        let index = self.load_index()?;
-        self.validate_index_packs(&index)?;
+        let root = self.load_root()?;
+        self.validate_root_packs(&root)?;
 
-        let removed_unreferenced_packs = self.cleanup_unreferenced_packs(&index)?;
+        let removed_unreferenced_packs = self.cleanup_unreferenced_packs(&root)?;
         let removed_staging_packs = self.cleanup_staging_packs()?;
+        cleanup_stale_page_files(&self.admin, root.btree_file_generation)?;
         Ok(PackedIncompleteCleanupReport {
-            index_generation: index.generation,
+            index_generation: root.generation,
             removed_unreferenced_packs,
             removed_staging_packs,
         })
@@ -343,8 +356,8 @@ impl PackedBlobBackend {
         let path = self.index_path();
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                let index = self.load_index()?;
-                self.validate_index_packs(&index)?;
+                let root = self.load_root()?;
+                self.validate_root_packs(&root)?;
             }
             Ok(_) => {
                 return Err(StoreError::InvalidComposition {
@@ -352,13 +365,18 @@ impl PackedBlobBackend {
                 });
             }
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                let initial = IndexState {
+                let initial = BTreeRootState {
                     instance: new_instance(&self.root)?,
                     generation: 0,
                     last_repack_plan: None,
-                    entries: BTreeMap::new(),
+                    btree_file_generation: 0,
+                    root_page_id: None,
+                    root_page_digest: [0_u8; 32],
+                    tree_height: 0,
+                    entry_count: 0,
+                    logical_bytes: 0,
                 };
-                self.publish_index(&initial)?;
+                self.publish_root(&initial)?;
             }
             Err(source) => return Err(io_error("inspect packed index", &path, source)),
         }
@@ -392,42 +410,55 @@ impl PackedBlobBackend {
         Ok(file)
     }
 
-    fn load_index(&self) -> Result<IndexState, StoreError> {
+    fn load_root(&self) -> Result<BTreeRootState, StoreError> {
         let path = self.index_path();
         let bytes = read_bounded_file(&path, MAX_INDEX_BYTES, "read packed index")?;
-        let index = decode_index(&bytes, self.configuration)?;
+        let root = if bytes.starts_with(BTREE_ROOT_MAGIC) {
+            decode_root_superblock(&bytes, self.configuration)?
+        } else if bytes.starts_with(INDEX_MAGIC) {
+            let legacy = decode_legacy_v1_index(&bytes, self.configuration)?;
+            let upgraded = build_compacted(
+                &self.admin,
+                legacy.instance,
+                legacy.generation,
+                legacy.last_repack_plan,
+                1,
+                legacy.entries,
+            )?;
+            self.publish_root(&upgraded)?;
+            upgraded
+        } else {
+            return Err(StoreError::Incompatible);
+        };
         sync_directory(&self.admin)?;
-        Ok(index)
+        Ok(root)
     }
 
-    fn publish_index(&self, index: &IndexState) -> Result<(), StoreError> {
-        let bytes = encode_index(index, self.configuration)?;
-        if bytes.len() as u64 > MAX_INDEX_BYTES {
-            return Err(StoreError::Quota);
-        }
-        let (temporary, mut output) = self.create_temporary(&self.admin, "index")?;
-        let result = (|| {
-            output
-                .write_all(&bytes)
-                .and_then(|()| output.sync_all())
-                .map_err(|source| io_error("write packed index", &temporary, source))?;
-            let path = self.index_path();
-            fs::rename(&temporary, &path)
-                .map_err(|source| io_error("publish packed index", &path, source))?;
-            sync_directory(&self.admin)
-        })();
-        remove_temporary(&temporary, result.is_ok())?;
-        result
+    fn publish_root(&self, root: &BTreeRootState) -> Result<(), StoreError> {
+        let (temporary, output) = self.create_temporary(&self.admin, "index")?;
+        publish_root_superblock(&self.admin, self.configuration, root, &temporary, output)
     }
 
-    fn publish_index_reconciled(&self, index: &IndexState) -> Result<(), StoreError> {
-        match self.publish_index(index) {
+    fn publish_root_reconciled(&self, root: &BTreeRootState) -> Result<(), StoreError> {
+        match self.publish_root(root) {
             Ok(()) => Ok(()),
-            Err(error) => match self.load_index() {
-                Ok(current) if current == *index => Ok(()),
+            Err(error) => match self.load_root() {
+                Ok(current) if current == *root => Ok(()),
                 Ok(_) | Err(_) => Err(error),
             },
         }
+    }
+
+    /// Compacts the B-tree page file if dead CoW pages exceed the compaction
+    /// threshold, atomically publishes the updated root, and removes superseded
+    /// `.pages` files once publication succeeds.
+    fn commit_btree_root(&self, next: BTreeRootState) -> Result<BTreeRootState, StoreError> {
+        let (next, compacted) = maybe_compact(&self.admin, next)?;
+        self.publish_root_reconciled(&next)?;
+        if compacted {
+            cleanup_stale_page_files(&self.admin, next.btree_file_generation)?;
+        }
+        Ok(next)
     }
 
     fn create_temporary(
@@ -622,12 +653,17 @@ impl PackedBlobBackend {
         ))
     }
 
-    fn accounting_for(&self, index: &IndexState) -> Result<PackedStorageAccounting, StoreError> {
-        let logical_objects = u64::try_from(index.entries.len()).map_err(|_| StoreError::Quota)?;
-        let logical_bytes = index.entries.values().try_fold(0_u64, |total, entry| {
-            total.checked_add(entry.length).ok_or(StoreError::Quota)
+    fn pack_ids_for(&self, root: &BTreeRootState) -> Result<BTreeSet<PackId>, StoreError> {
+        let mut packs = BTreeSet::new();
+        for_each_entry(&self.admin, root, &mut |_id, entry| {
+            packs.insert(entry.pack);
+            Ok(())
         })?;
-        let packs = index.pack_ids();
+        Ok(packs)
+    }
+
+    fn accounting_for(&self, root: &BTreeRootState) -> Result<PackedStorageAccounting, StoreError> {
+        let packs = self.pack_ids_for(root)?;
         let physical_bytes = packs.iter().try_fold(0_u64, |total, pack| {
             let path = self.pack_path(*pack);
             let length = fs::metadata(&path)
@@ -636,17 +672,18 @@ impl PackedBlobBackend {
             total.checked_add(length).ok_or(StoreError::Quota)
         })?;
         Ok(PackedStorageAccounting {
-            generation: index.generation,
-            logical_objects,
-            logical_bytes,
+            generation: root.generation,
+            logical_objects: root.entry_count,
+            logical_bytes: root.logical_bytes,
             packs: u64::try_from(packs.len()).map_err(|_| StoreError::Quota)?,
             physical_bytes,
         })
     }
 
-    fn validate_index_packs(&self, index: &IndexState) -> Result<(), StoreError> {
+    fn validate_root_packs(&self, root: &BTreeRootState) -> Result<(), StoreError> {
+        let packs = self.pack_ids_for(root)?;
         let mut manifests = BTreeMap::new();
-        for pack in index.pack_ids() {
+        for pack in packs {
             let entries = self.load_pack_manifest(pack)?;
             manifests.insert(
                 pack,
@@ -656,23 +693,26 @@ impl PackedBlobBackend {
                     .collect::<BTreeMap<_, _>>(),
             );
         }
-        for (id, entry) in &index.entries {
+        for_each_entry(&self.admin, root, &mut |id, entry| {
             let manifest = manifests
                 .get(&entry.pack)
-                .and_then(|manifest| manifest.get(id))
+                .and_then(|manifest| manifest.get(&id))
                 .ok_or(StoreError::Incompatible)?;
             if manifest.offset != entry.offset || manifest.length != entry.length {
                 return Err(StoreError::Incompatible);
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    fn repack_groups(&self, index: &IndexState) -> Result<Vec<Vec<ContentId>>, StoreError> {
+    fn repack_groups(
+        &self,
+        root: &BTreeRootState,
+    ) -> Result<Vec<Vec<(ContentId, IndexEntry)>>, StoreError> {
         let mut groups = Vec::new();
         let mut current = Vec::new();
         let mut current_bytes = pack_fixed_header_length();
-        for (id, entry) in &index.entries {
+        for_each_entry(&self.admin, root, &mut |id, entry| {
             let entry_bytes = 2_u64
                 .checked_add(id.to_string().len() as u64)
                 .and_then(|value| value.checked_add(16))
@@ -686,11 +726,12 @@ impl PackedBlobBackend {
                 groups.push(std::mem::take(&mut current));
                 current_bytes = pack_fixed_header_length();
             }
-            current.push(*id);
+            current.push((id, entry));
             current_bytes = current_bytes
                 .checked_add(entry_bytes)
                 .ok_or(StoreError::Quota)?;
-        }
+            Ok(())
+        })?;
         if !current.is_empty() {
             groups.push(current);
         }
@@ -709,8 +750,8 @@ impl PackedBlobBackend {
         }
     }
 
-    fn cleanup_unreferenced_packs(&self, index: &IndexState) -> Result<u64, StoreError> {
-        let retained = index.pack_ids();
+    fn cleanup_unreferenced_packs(&self, root: &BTreeRootState) -> Result<u64, StoreError> {
+        let retained = self.pack_ids_for(root)?;
         let mut observed = 0_usize;
         let mut removed = 0_u64;
         for entry in fs::read_dir(&self.packs)
@@ -726,7 +767,7 @@ impl PackedBlobBackend {
                 continue;
             }
             observed = observed.checked_add(1).ok_or(StoreError::Quota)?;
-            if observed > MAX_PACKS * 2 {
+            if observed > MAX_PACKS.saturating_mul(2) {
                 return Err(StoreError::Quota);
             }
             let digest = name
@@ -819,9 +860,11 @@ impl ImmutableBlobBackend for PackedBlobBackend {
     fn read(&self, id: ContentId, range: Option<ByteRange>) -> Result<BlobHandle, StoreError> {
         let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
         let _state = self.lock_state()?;
-        let index = self.load_index()?;
-        let entry = index.entries.get(&id).ok_or(StoreError::NotFound { id })?;
-        self.open_entry(id, entry)?.slice(range)
+        let root = self.load_root()?;
+        let mut budget = DecodeBudget::for_packed_index();
+        let entry =
+            lookup(&self.admin, &root, id, &mut budget)?.ok_or(StoreError::NotFound { id })?;
+        self.open_entry(id, &entry)?.slice(range)
     }
 
     fn put_if_absent(&self, id: ContentId, source: &BlobHandle) -> Result<PutReceipt, StoreError> {
@@ -829,13 +872,14 @@ impl ImmutableBlobBackend for PackedBlobBackend {
         let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
         {
             let _state = self.lock_state()?;
-            let index = self.load_index()?;
-            if let Some(entry) = index.entries.get(&id) {
-                self.open_entry(id, entry)?.copy_to(&mut io::sink())?;
+            let root = self.load_root()?;
+            let mut budget = DecodeBudget::for_packed_index();
+            if let Some(entry) = lookup(&self.admin, &root, id, &mut budget)? {
+                self.open_entry(id, &entry)?.copy_to(&mut io::sink())?;
                 source.verified_as(id)?;
                 return Ok(packed_receipt(&self.name, id, source.logical_length()));
             }
-            if index.entries.len() >= MAX_LOGICAL_OBJECTS {
+            if root.entry_count >= MAX_LOGICAL_OBJECTS as u64 {
                 return Err(StoreError::Quota);
             }
         }
@@ -843,15 +887,16 @@ impl ImmutableBlobBackend for PackedBlobBackend {
         let candidate = self.build_pack(&[(id, source.clone())])?;
         let result = (|| {
             let _state = self.lock_state()?;
-            let mut index = self.load_index()?;
-            if let Some(existing) = index.entries.get(&id) {
+            let root = self.load_root()?;
+            let mut budget = DecodeBudget::for_packed_index();
+            if let Some(existing) = lookup(&self.admin, &root, id, &mut budget)? {
                 if existing.length != source.logical_length() {
                     return Err(StoreError::Incompatible);
                 }
-                self.open_entry(id, existing)?.copy_to(&mut io::sink())?;
+                self.open_entry(id, &existing)?.copy_to(&mut io::sink())?;
                 return Ok(packed_receipt(&self.name, id, source.logical_length()));
             }
-            if index.entries.len() >= MAX_LOGICAL_OBJECTS || index.pack_ids().len() >= MAX_PACKS {
+            if root.entry_count >= MAX_LOGICAL_OBJECTS as u64 {
                 return Err(StoreError::Quota);
             }
             self.publish_pack(&candidate)?;
@@ -860,10 +905,8 @@ impl ImmutableBlobBackend for PackedBlobBackend {
                 .first()
                 .ok_or(StoreError::Incompatible)?
                 .to_index_entry(candidate.id);
-            index.entries.insert(id, entry);
-            index.generation = index.generation.checked_add(1).ok_or(StoreError::Quota)?;
-            index.last_repack_plan = None;
-            self.publish_index_reconciled(&index)?;
+            let next = insert_cow(&self.admin, &root, id, entry)?;
+            let _ = self.commit_btree_root(next)?;
             Ok(packed_receipt(&self.name, id, source.logical_length()))
         })();
         remove_temporary(&candidate.temporary, result.is_ok())?;
@@ -875,14 +918,14 @@ impl BlobStoreAdmin for PackedBlobBackend {
     fn acquire_inventory_fence(&self) -> Result<Box<dyn BlobInventoryFence + '_>, StoreError> {
         let lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
         let state_lock = self.lock_state()?;
-        let index = self.load_index()?;
-        self.validate_index_packs(&index)?;
-        self.cleanup_unreferenced_packs(&index)?;
+        let root = self.load_root()?;
+        self.validate_root_packs(&root)?;
+        self.cleanup_unreferenced_packs(&root)?;
         Ok(Box::new(PackedInventoryFence {
             backend: self,
             _lifecycle: lifecycle,
             _state_lock: state_lock,
-            index,
+            root,
         }))
     }
 }
@@ -891,7 +934,7 @@ struct PackedInventoryFence<'a> {
     backend: &'a PackedBlobBackend,
     _lifecycle: File,
     _state_lock: File,
-    index: IndexState,
+    root: BTreeRootState,
 }
 
 impl BlobInventoryFence for PackedInventoryFence<'_> {
@@ -901,36 +944,34 @@ impl BlobInventoryFence for PackedInventoryFence<'_> {
     ) -> Result<BlobInventorySummary, StoreError> {
         let generation = persistent_inventory_generation(
             &self.backend.name,
-            self.index.instance,
-            self.index.generation,
+            self.root.instance,
+            self.root.generation,
         )?;
         let mut inventory =
-            InventoryCounter::new(physical_storage_identity(self.index.instance), generation);
-        for (id, entry) in &self.index.entries {
-            let record = BlobInventoryRecord::new(*id, entry.length);
+            InventoryCounter::new(physical_storage_identity(self.root.instance), generation);
+        for_each_entry(&self.backend.admin, &self.root, &mut |id, entry| {
+            let record = BlobInventoryRecord::new(id, entry.length);
             visitor(record)?;
-            inventory.push(record)?;
-        }
+            inventory.push(record)
+        })?;
         Ok(inventory.finish(self.backend.name.clone()))
     }
 
     fn delete_candidate(&mut self, id: ContentId) -> Result<PlannedDeleteDisposition, StoreError> {
-        let Some(removed) = self.index.entries.get(&id).copied() else {
-            self.backend.cleanup_unreferenced_packs(&self.index)?;
+        let Some((removed, next)) = remove_cow(&self.backend.admin, &self.root, id)? else {
+            self.backend.cleanup_unreferenced_packs(&self.root)?;
             return Ok(PlannedDeleteDisposition::AlreadyAbsent);
         };
-        let mut next = self.index.clone();
-        next.entries.remove(&id);
-        next.generation = next.generation.checked_add(1).ok_or(StoreError::Quota)?;
-        next.last_repack_plan = None;
-        self.backend.publish_index_reconciled(&next)?;
-        self.index = next;
-        if !self
-            .index
-            .entries
-            .values()
-            .any(|entry| entry.pack == removed.pack)
-        {
+        let next = self.backend.commit_btree_root(next)?;
+        self.root = next;
+        let mut still_referenced = false;
+        for_each_entry(&self.backend.admin, &self.root, &mut |_id, entry| {
+            if entry.pack == removed.pack {
+                still_referenced = true;
+            }
+            Ok(())
+        })?;
+        if !still_referenced {
             self.backend.remove_pack(removed.pack)?;
         }
         Ok(PlannedDeleteDisposition::Deleted)
@@ -942,9 +983,10 @@ impl BlobInventoryFence for PackedInventoryFence<'_> {
         id: ContentId,
         source: &BlobHandle,
     ) -> Result<PutReceipt, StoreError> {
-        if let Some(existing) = self.index.entries.get(&id) {
+        let mut budget = DecodeBudget::for_packed_index();
+        if let Some(existing) = lookup(&self.backend.admin, &self.root, id, &mut budget)? {
             self.backend
-                .open_entry(id, existing)?
+                .open_entry(id, &existing)?
                 .copy_to(&mut io::sink())?;
             source.verified_as(id)?;
             return Ok(packed_receipt(
@@ -953,9 +995,7 @@ impl BlobInventoryFence for PackedInventoryFence<'_> {
                 source.logical_length(),
             ));
         }
-        if self.index.entries.len() >= MAX_LOGICAL_OBJECTS
-            || self.index.pack_ids().len() >= MAX_PACKS
-        {
+        if self.root.entry_count >= MAX_LOGICAL_OBJECTS as u64 {
             return Err(StoreError::Quota);
         }
 
@@ -967,12 +1007,9 @@ impl BlobInventoryFence for PackedInventoryFence<'_> {
                 .first()
                 .ok_or(StoreError::Incompatible)?
                 .to_index_entry(candidate.id);
-            let mut next = self.index.clone();
-            next.entries.insert(id, entry);
-            next.generation = next.generation.checked_add(1).ok_or(StoreError::Quota)?;
-            next.last_repack_plan = None;
-            self.backend.publish_index_reconciled(&next)?;
-            self.index = next;
+            let next = insert_cow(&self.backend.admin, &self.root, id, entry)?;
+            let next = self.backend.commit_btree_root(next)?;
+            self.root = next;
             Ok(packed_receipt(
                 &self.backend.name,
                 id,
@@ -1039,17 +1076,11 @@ impl Drop for PackCandidate {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct IndexState {
+struct LegacyIndexState {
     instance: [u8; 32],
     generation: u64,
     last_repack_plan: Option<PackedRepackPlanId>,
     entries: BTreeMap<ContentId, IndexEntry>,
-}
-
-impl IndexState {
-    fn pack_ids(&self) -> BTreeSet<PackId> {
-        self.entries.values().map(|entry| entry.pack).collect()
-    }
 }
 
 struct PackedBlobSource {

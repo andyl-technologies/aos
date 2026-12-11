@@ -71,29 +71,16 @@ impl GetCampaignPlannerRankingsRequest {
     pub const fn step(&self) -> PlannerStepId {
         self.step
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-planner-rankings", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded planner-ranking request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-planner-rankings-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignPlannerRankingsRequest,
+    "get-campaign-planner-rankings"
+);
+impl_canonical_service_message!(
+    GetCampaignPlannerRankingsRequest,
+    "get-campaign-planner-rankings-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignPlannerRankingsRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -128,22 +115,20 @@ pub struct GetCampaignPlannerRankingsResponse {
     snapshot_body: CampaignSnapshot,
     step: PlannerStep,
     planner_request: PlannerRequest,
-    proof: MerkleMapLookupProof,
 }
 
 impl GetCampaignPlannerRankingsResponse {
-    /// Builds one proof-bearing planner-ranking page.
+    /// Builds one planner-ranking page.
     ///
     /// # Errors
     ///
     /// Returns [`CampaignCodecError`] when the snapshot, step, retained
-    /// request, proof, ranking basis, or encoded-size contract is invalid.
+    /// request, ranking basis, or encoded-size contract is invalid.
     pub fn new(
         request: &GetCampaignPlannerRankingsRequest,
         snapshot_body: CampaignSnapshot,
         step: PlannerStep,
         planner_request: PlannerRequest,
-        proof: MerkleMapLookupProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: PLANNER_RANKINGS_RESPONSE_SCHEMA_VERSION,
@@ -151,7 +136,6 @@ impl GetCampaignPlannerRankingsResponse {
             snapshot_body,
             step,
             planner_request,
-            proof,
         };
         response.validate_body_for(request)?;
         ensure_message_size(
@@ -209,25 +193,6 @@ impl GetCampaignPlannerRankingsResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded planner-ranking response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-planner-rankings-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignPlannerRankingsRequest,
@@ -246,23 +211,15 @@ impl GetCampaignPlannerRankingsResponse {
                 reason: "campaign planner-ranking response basis mismatch",
             });
         }
-        let indexed = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().coordination,
-            crate::repository::planner_step_key(request.step()),
-            &self.proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign planner-ranking response Merkle proof is invalid",
-        })?;
-        if indexed != Some(request.step().content_id()) {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign planner-ranking step differs from its Merkle proof",
-            });
-        }
         self.planner_request.ranked_candidates()?;
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignPlannerRankingsResponse,
+    "get-campaign-planner-rankings-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignPlannerRankingsResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -271,7 +228,6 @@ impl Canonical for GetCampaignPlannerRankingsResponse {
         self.snapshot_body.encode(encoder);
         self.step.encode(encoder);
         self.planner_request.encode(encoder);
-        self.proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -286,7 +242,6 @@ impl Canonical for GetCampaignPlannerRankingsResponse {
             snapshot_body: CampaignSnapshot::decode(decoder)?,
             step: PlannerStep::decode(decoder)?,
             planner_request: PlannerRequest::decode(decoder)?,
-            proof: MerkleMapLookupProof::decode(decoder)?,
         };
         ensure_message_size(
             &response,

@@ -7,6 +7,7 @@ const PLUGIN_ARG_SLOT: &str = "slot";
 const PLUGIN_ARG_FAULT_NODE_HASH: &str = "fault_node_hash";
 const PLUGIN_ARG_PROCESS_GENERATION: &str = "process_generation";
 const PLUGIN_ARG_NETWORK_TX_NEXT_SEQ: &str = "network_tx_next_seq";
+const PLUGIN_ARG_NINEP_NEXT_REQUEST_ID: &str = "ninep_next_request_id";
 const PLUGIN_ARG_STORAGE_COMPLETED_HISTORY_EPOCHS: &str = "storage_completed_history_epochs";
 const PLUGIN_ARG_STORAGE_COMPLETED_HISTORY_GAPS: &str = "storage_completed_history_gaps";
 const PLUGIN_ARG_SHMEMFD: &str = "shmemfd";
@@ -157,6 +158,7 @@ pub struct QemuLaunchPluginConfig {
     fault_node_hash: [u8; 32],
     process_generation: u64,
     network_tx_next_seq: u32,
+    ninep_next_request_id: u32,
     storage_completed_history_epochs: u64,
     storage_completed_history_gaps: u64,
     whitebox: QemuLaunchPluginSwitch,
@@ -181,6 +183,7 @@ impl QemuLaunchPluginConfig {
             fault_node_hash: qemu_fault_target_hash(&standalone_identity),
             process_generation: 1,
             network_tx_next_seq: 0,
+            ninep_next_request_id: 0,
             storage_completed_history_epochs: resource_limits.storage_completed_history_epochs,
             storage_completed_history_gaps: resource_limits.storage_completed_history_gaps,
             whitebox: QemuLaunchPluginSwitch::Off,
@@ -230,6 +233,22 @@ impl QemuLaunchPluginConfig {
     #[must_use]
     pub const fn network_tx_next_sequence(&self) -> u32 {
         self.network_tx_next_seq
+    }
+
+    /// Returns a config continuing the plugin-owned 9p request id sequence.
+    ///
+    /// The `ninep_next_request_id` argument is emitted only when nonzero so a
+    /// cold launch at `0` keeps a byte-identical plugin argument string.
+    #[must_use]
+    pub const fn with_ninep_next_request_id(mut self, next_request_id: u32) -> Self {
+        self.ninep_next_request_id = next_request_id;
+        self
+    }
+
+    /// Returns the next plugin-owned 9p request id.
+    #[must_use]
+    pub const fn ninep_next_request_id(&self) -> u32 {
+        self.ninep_next_request_id
     }
 
     /// Returns a config carrying the authored completed block-history limits.
@@ -464,6 +483,14 @@ impl QemuLaunchPluginConfig {
         // treats an absent fingerprint key as off).
         if self.fingerprint == QemuLaunchPluginSwitch::On {
             args.push(format!("{PLUGIN_ARG_FINGERPRINT}={}", self.fingerprint));
+        }
+        // Emit ninep_next_request_id only when nonzero so cold launches keep
+        // a byte-identical plugin argument string.
+        if self.ninep_next_request_id != 0 {
+            args.push(format!(
+                "{PLUGIN_ARG_NINEP_NEXT_REQUEST_ID}={}",
+                self.ninep_next_request_id
+            ));
         }
         args.join(",")
     }

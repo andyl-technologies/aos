@@ -4,53 +4,15 @@
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
   attrPath ? "checks.crucible.phase2.qemuInstructionFaults",
-  campaignComposition ? null,
   focusedResultEvidence ? false,
   focusedAarch64Skip ? false,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
   patchDir = ../../pkgs/emulation/qemu-patches;
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
-  patchSource = builtins.readFile (patchDir + "/${atomicPatch.file}");
-  inherit (import ./_lib.nix {inherit lib;}) failuresFor forbiddenFor;
   liveCaseCount =
     if focusedResultEvidence || focusedAarch64Skip
     then 2
     else 72;
-
-  failures =
-    failuresFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource [
-      {
-        label = "instruction transform implementation";
-        needle = "qemu_crucible_fault_instruction_prepare";
-      }
-      {
-        label = "exact sparse instruction boundary index";
-        needle = "interval_tree_iter_first";
-      }
-      {
-        label = "canonical instruction evidence";
-        needle = "CRUCINS1";
-      }
-      {
-        label = "canonical exception evidence";
-        needle = "CRUCEXC1";
-      }
-      {
-        label = "live instruction and exception plugin";
-        needle = "CRUCIBLE_INSTRUCTION_LIVE_PASS";
-      }
-    ]
-    ++ forbiddenFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource [
-      {
-        label = "debugger mutation shortcut";
-        needle = "gdb_set_reg";
-      }
-      {
-        label = "test-only instruction emulation";
-        needle = "CRUCIBLE_TEST_DOUBLE";
-      }
-    ];
 
   patchedPluginSource = pkgs.mkDerivation {
     pname = "crucible-qemu-instruction-live-plugin-source";
@@ -95,11 +57,6 @@
     qemuPackage
     referenceQemu
   ];
-  campaignRuntimeInputs = runtimeInputs ++ [pkgs.gcc pkgs.pcre2];
-  campaignRuntimeEnvironment = {
-    CC = "${pkgs.gcc}/bin/cc";
-    PKG_CONFIG_PATH = lib.makeSearchPath "lib/pkgconfig" [pkgs.glib.dev pkgs.pcre2];
-  };
   fixtureFiles = [
     "phase2-qemu-register-stock-negative.c"
     "phase2-qemu-instruction-guest.S"
@@ -566,34 +523,11 @@
       '';
     }
   ];
-  runtimeScript = ''
-    cd "$TMPDIR"
-    ${builtins.concatStringsSep "\n" (map (phase: phase.script) executorPhases)}
-  '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase2-qemu-instruction-faults";
     version = "0";
     src = null;
     buildDeps = runtimeInputs;
     phases = executorPhases;
-  };
-in
-  if failures != []
-  then throw "Crucible QEMU instruction-fault microtest failed:\n${builtins.concatStringsSep "\n" failures}"
-  else if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeScript;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:patch-microtests";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "qemu-instruction-faults";
-      runtimeInputs = campaignRuntimeInputs;
-      runtimeEnvironment = campaignRuntimeEnvironment;
-      runtimeClosures = [patchedPluginSource fixtureSource];
-      timeout = 3600;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  }

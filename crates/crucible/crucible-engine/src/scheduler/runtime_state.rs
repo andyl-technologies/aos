@@ -381,11 +381,16 @@ impl WorldNetworkLinkRuntime {
         frame: &crucible_device::Frame,
         policy: crucible_device::PastDeliveryPolicy,
     ) -> Result<crate::LinkEmitDecisionRecord, crucible_device::DeviceError> {
-        crate::device::emit_link_frame_with_recorded_stream_at_position(
+        // A directed link has one producer, so the frame id it stamped is
+        // that producer's own sequence and names the frame's draws.
+        crate::device::emit_link_frame_with_keyed_draws(
             seed,
-            &self.rng_stream,
-            &self.fault_id,
-            rng_position,
+            crate::LinkFrameDrawSite {
+                stream: &self.rng_stream,
+                direction: self.direction,
+                producer_sequence: u64::from(frame.frame_id),
+                rng_position,
+            },
             &mut self.link,
             frame,
             policy,
@@ -399,10 +404,14 @@ impl WorldNetworkLinkRuntime {
         draws: crucible_device::FrameDraws,
         policy: crucible_device::PastDeliveryPolicy,
     ) -> Result<crate::LinkEmitDecisionRecord, crucible_device::DeviceError> {
+        // The injected draws replace the seeded ones at the same addresses.
         crate::device::emit_link_frame_with_injected_draws_at_position(
-            &self.rng_stream,
-            &self.fault_id,
-            rng_position,
+            crate::LinkFrameDrawSite {
+                stream: &self.rng_stream,
+                direction: self.direction,
+                producer_sequence: u64::from(frame.frame_id),
+                rng_position,
+            },
             &mut self.link,
             frame,
             draws,
@@ -434,7 +443,7 @@ pub struct SingleScheduler {
     pub(super) control_applications: Vec<SchedulerControlApplication>,
     pub(super) pending_events: Vec<ScheduledEvent>,
     /// Physical queue origins and canonical publication history retained for replay.
-    pub(super) imported_io: BTreeMap<NodeId, super::io_inventory::ImportedIoNode>,
+    pub(super) imported_io: Arc<BTreeMap<NodeId, super::io_inventory::ImportedIoNode>>,
     /// Exact immutable World used by the production device instantiation owner.
     pub(super) inventory_world: Option<Arc<World>>,
     /// Checked actor issuance sequence for nonexecution fixed-input owners.
@@ -513,20 +522,21 @@ pub struct SingleScheduler {
     /// after the live guest request and selected value validate successfully.
     pub(super) app_random_branch_selections: BTreeMap<ContentHash, SelectionDecision>,
     /// Live World-network frontiers captured in execution order.
-    pub(super) search_frontiers: Vec<SearchRuntimeFrontier>,
+    pub(super) search_frontiers: crate::chunked_vec::ChunkedVec<SearchRuntimeFrontier, 64>,
     pub(super) event_log: EventLog,
-    pub(super) trigger_actions: TriggerActionState,
-    pub(super) trigger_static_topology: Option<WorldStaticTopology>,
+    pub(super) trigger_actions: Arc<TriggerActionState>,
+    pub(super) trigger_static_topology: Option<Arc<WorldStaticTopology>>,
     /// Canonical VM, device, and network-link scheduler identities consumed from
     /// the World projection at instantiation.
-    pub(super) world_scheduling_nodes: BTreeSet<SchedulerNodeId>,
+    pub(super) world_scheduling_nodes: Arc<BTreeSet<SchedulerNodeId>>,
     pub(super) frontier: VirtualTime,
     pub(super) quanta: u64,
     pub(super) topology_epoch: u64,
     pub(super) topology_change_applications: Vec<SchedulerTopologyChangeApplication>,
-    pub(super) rendezvous_records: Vec<SchedulerRendezvousRecord>,
+    pub(super) rendezvous_records: crate::chunked_vec::ChunkedVec<SchedulerRendezvousRecord, 256>,
     pub(super) boundary_yields: u64,
-    pub(super) ceiling_publications: Vec<SchedulerRunCeilingPublication>,
+    pub(super) ceiling_publications:
+        crate::chunked_vec::ChunkedVec<SchedulerRunCeilingPublication, 256>,
     pub(super) lock_held: bool,
     pub(super) last_advance: Option<NodeAdvance>,
     pub(super) last_topology_recompute: bool,

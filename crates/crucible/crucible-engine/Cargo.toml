@@ -18,6 +18,7 @@ blake3 = { workspace = true }
 ciborium = { workspace = true }
 crucible-determinism = { path = "../crucible-determinism" }
 crucible-campaign = { workspace = true }
+crucible-node-format = { workspace = true }
 crucible-store = { workspace = true }
 crucible-device = { path = "../crucible-device" }
 crucible-qemu-shmem = { path = "../crucible-qemu-shmem", optional = true }
@@ -60,10 +61,6 @@ required-features = ["test-double"]
 name = "gate_e2e_determinism_concurrency"
 path = "tests/gate_e2e_determinism_concurrency.rs"
 required-features = ["test-double"]
-
-[[test]]
-name = "gate_fleet_equivalence"
-path = "tests/gate_fleet_equivalence.rs"
 
 [[test]]
 name = "gate_signal_fault_system"

@@ -30,6 +30,8 @@ pub type PackagedQemuHotForkSourceShutdownError =
 pub(super) trait PackagedQemuHotForkSourceOwner: Send {
     fn orderly_shutdown(&self) -> Result<(), PackagedQemuHotForkSourceShutdownError>;
 
+    fn demote_published_boundaries(&self) -> Result<usize, PackagedQemuHotForkSourceShutdownError>;
+
     fn retention_admin(&self) -> Arc<dyn crate::HotCheckpointFallbackRetentionAdmin>;
 }
 
@@ -82,6 +84,12 @@ where
             })
     }
 
+    fn demote_published_boundaries(&self) -> Result<usize, PackagedQemuHotForkSourceShutdownError> {
+        self.pool
+            .demote_published_boundaries()
+            .map(|demotions| demotions.len())
+    }
+
     fn retention_admin(&self) -> Arc<dyn crate::HotCheckpointFallbackRetentionAdmin> {
         Arc::clone(&self.retention)
     }
@@ -114,6 +122,106 @@ where
     }
 }
 
+type SharedHotForkAnchorCatalog =
+    Arc<std::sync::Mutex<crate::qemu_hot_fork_world::HotForkAnchorCatalog>>;
+
+/// Wraps source-world demotion to evict retired coordinates from the shared anchor catalog.
+struct CatalogTrackingHotForkSourceWorldDemoter {
+    inner: QemuHotForkSourceWorldDemoter,
+    anchors: SharedHotForkAnchorCatalog,
+}
+
+impl crate::HotCheckpointSourceDemoter<crate::ManagedQemuHotForkSourceWorld>
+    for CatalogTrackingHotForkSourceWorldDemoter
+{
+    type Error = QemuHotForkSourceWorldDemotionError;
+
+    fn demote_source(
+        &mut self,
+        world: crate::ManagedQemuHotForkSourceWorld,
+        plan: crate::HotCheckpointPlannedDemotion,
+    ) -> Result<
+        (),
+        crate::HotCheckpointTemplateDemotionFailure<
+            crate::ManagedQemuHotForkSourceWorld,
+            Self::Error,
+        >,
+    > {
+        let key = world.key().clone();
+        let result = self.inner.demote_source(world, plan);
+        if result.is_ok() {
+            remove_anchor_for_key(&self.anchors, &key);
+        }
+        result
+    }
+}
+
+fn register_canonical_basis_anchor(
+    anchors: &SharedHotForkAnchorCatalog,
+    basis: &crate::AuthenticatedQemuHotForkSourceBasis,
+) {
+    let node_ids = basis
+        .scenario()
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| node.id.clone())
+        .collect::<Vec<_>>();
+    let Ok(anchor) = crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+        basis.lineage_id(),
+        basis.source().clone(),
+        QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+        crate::vm_lifecycle::StateRootV0::from_hash(basis.source().id()),
+        node_ids,
+    ) else {
+        return;
+    };
+    if let Ok(mut guard) = anchors.lock() {
+        guard.register(anchor);
+    }
+}
+
+fn register_anchor_from_lease(
+    anchors: &SharedHotForkAnchorCatalog,
+    key: &QemuHotForkSourceWorldKey,
+    lease: &QemuHotForkSourceWorldLease,
+) {
+    let lineage = key.template_key().lineage();
+    if anchors.lock().is_ok_and(|guard| {
+        guard.contains_boundary(lineage, key.scenario(), key.configuration(), key.boundary())
+    }) {
+        return;
+    }
+
+    let source_owner = lease.source_owner();
+    let Ok(source) = source_owner.lock() else {
+        return;
+    };
+    let Ok(anchor) = crate::qemu_hot_fork_world::HotForkAnchorRoot::from_continuation(
+        lineage,
+        source.continuation(),
+        key.boundary(),
+    ) else {
+        return;
+    };
+    drop(source);
+
+    if let Ok(mut guard) = anchors.lock() {
+        guard.register(anchor);
+    }
+}
+
+fn remove_anchor_for_key(anchors: &SharedHotForkAnchorCatalog, key: &QemuHotForkSourceWorldKey) {
+    if let Ok(mut guard) = anchors.lock() {
+        guard.remove_if_boundary(
+            key.template_key().lineage(),
+            key.scenario(),
+            key.configuration(),
+            key.boundary(),
+        );
+    }
+}
+
 struct PackagedDemandedQemuHotForkSourceProvider<D, R, G>
 where
     D: crate::HotCheckpointTemplateDemotionSink<crate::ManagedQemuHotForkSourceWorld>,
@@ -124,6 +232,7 @@ where
     checkpoints: Arc<ExactCheckpointStore>,
     factories: BTreeMap<CampaignLineageId, ProductionQemuHotForkSourceFactory<G>>,
     signals: HotCheckpointHotnessSignals,
+    anchors: SharedHotForkAnchorCatalog,
 }
 
 impl<D, R, G> crate::qemu_hot_fork_world_factory::source_world_provider_sealed::Sealed
@@ -187,7 +296,11 @@ where
         &mut self,
         key: &QemuHotForkSourceWorldKey,
     ) -> Result<Option<QemuHotForkSourceWorldLease>, Self::Error> {
-        self.provider.checkout(key).map_err(Into::into)
+        let checked_out = self.provider.checkout(key).map_err(Self::Error::from)?;
+        if let Some(lease) = &checked_out {
+            register_anchor_from_lease(&self.anchors, key, lease);
+        }
+        Ok(checked_out)
     }
 
     fn checkout_for_attempt(
@@ -197,11 +310,22 @@ where
         key: &QemuHotForkSourceWorldKey,
     ) -> Result<Option<QemuHotForkSourceWorldLease>, Self::Error> {
         if let Some(source) = self.provider.checkout(key)? {
+            register_anchor_from_lease(&self.anchors, key, &source);
             return Ok(Some(source));
         }
         let QemuHotForkSourceWorldBoundary::ExactCheckpoint(checkpoint) = key.boundary() else {
+            remove_anchor_for_key(&self.anchors, key);
             return Ok(None);
         };
+        // Speculative catalog lookups for unpinned executions must not invoke cold
+        // exact capture without supervisor authorization; prune the stale entry and
+        // decline cleanly so the router can fall back.
+        if context.execution_origin().checkpoint() != Some(checkpoint)
+            && !context.selected_checkpoint_authorizes(checkpoint)
+        {
+            remove_anchor_for_key(&self.anchors, key);
+            return Ok(None);
+        }
         let lineage = key.template_key().lineage();
         let Some(factory) = self.factories.get_mut(&lineage) else {
             return Ok(None);
@@ -211,7 +335,7 @@ where
             .map_err(|source| {
                 let class = source.failure_class(context.cancellation().is_canceled());
                 let diagnostic = source.to_string();
-                let _retained_for_process_lifetime = Box::leak(Box::new(source));
+                drop(source);
                 Self::Error::Capture { class, diagnostic }
             })?
         else {
@@ -222,7 +346,13 @@ where
             .pool
             .admit_authenticated_exact_source(source, self.signals)
         {
-            Ok(_commit) => self.provider.checkout(key).map_err(Into::into),
+            Ok(_commit) => {
+                let checked_out = self.provider.checkout(key).map_err(Self::Error::from)?;
+                if let Some(lease) = &checked_out {
+                    register_anchor_from_lease(&self.anchors, key, lease);
+                }
+                Ok(checked_out)
+            }
             Err(
                 crate::managed_qemu_hot_fork_source_world_pool::SharedManagedQemuHotForkExactAdmissionFailure::Poisoned,
             ) => Err(Self::Error::AdmissionPoisoned),
@@ -299,7 +429,14 @@ where
             )
         {
             retire_managed_demanded_source(candidate)?;
-            return self.provider.checkout(key).map_err(Into::into);
+            let checked_out = self
+                .provider
+                .checkout(key)
+                .map_err(PackagedDemandedQemuHotForkSourceProviderError::from)?;
+            if let Some(lease) = &checked_out {
+                register_anchor_from_lease(&self.anchors, key, lease);
+            }
+            return Ok(checked_out);
         }
         if cleanup_slot.is_none()
             && matches!(
@@ -312,7 +449,7 @@ where
                 .pool
                 .retain_cold_fallback(key.template_key(), HotCheckpointFallback::Exact(checkpoint))
             {
-                let _retained_for_process_lifetime = Box::leak(Box::new(candidate));
+                quarantine_managed_source_candidate(candidate);
                 return Err(PackagedDemandedQemuHotForkSourceProviderError::Retention(
                     Box::new(source),
                 ));
@@ -321,7 +458,7 @@ where
             return Ok(None);
         }
 
-        let _retained_for_process_lifetime = Box::leak(Box::new(candidate));
+        quarantine_managed_source_candidate(candidate);
         let error = ManagedQemuHotForkAuthenticatedAdmissionError::Admission {
             cleanup_slot,
             source: error,
@@ -332,11 +469,23 @@ where
     }
 }
 
+fn quarantine_managed_source_candidate(candidate: crate::ManagedQemuHotForkSourceWorld) {
+    match candidate.into_source() {
+        Ok(mut source) => {
+            source.poison();
+            drop(source);
+        }
+        Err(candidate) => {
+            drop(candidate);
+        }
+    }
+}
+
 fn retire_managed_demanded_source(
     candidate: crate::ManagedQemuHotForkSourceWorld,
 ) -> Result<(), PackagedDemandedQemuHotForkSourceProviderError> {
     let source = candidate.into_source().map_err(|candidate| {
-        let _retained_for_process_lifetime = Box::leak(candidate);
+        drop(candidate);
         PackagedDemandedQemuHotForkSourceProviderError::AdmissionPoisoned
     })?;
     source
@@ -571,6 +720,9 @@ where
 
             let retention_admin: Arc<dyn crate::HotCheckpointFallbackRetentionAdmin> =
                 Arc::new(hot_fork_retention.clone());
+            let anchors = Arc::new(std::sync::Mutex::new(
+                crate::qemu_hot_fork_world::HotForkAnchorCatalog::new(),
+            ));
             let authenticator = QemuHotCheckpointFallbackAuthenticator::new(
                 store.clone(),
                 Arc::clone(checkpoints),
@@ -578,7 +730,10 @@ where
             );
             let demotions = AuthenticatedHotCheckpointDemotionSink::new(
                 authenticator,
-                QemuHotForkSourceWorldDemoter,
+                CatalogTrackingHotForkSourceWorldDemoter {
+                    inner: QemuHotForkSourceWorldDemoter,
+                    anchors: Arc::clone(&anchors),
+                },
             );
             let mut source_factories = Vec::with_capacity(source_bases.len());
             for basis in &source_bases {
@@ -600,7 +755,7 @@ where
                     lifecycles,
                     hot_fork.launch_identity().qemu_build_id(),
                 )?;
-                source_factories.push((lineage, fallback, factory));
+                source_factories.push((basis.clone(), lineage, fallback, factory));
             }
 
             let mut pool = ManagedQemuHotForkSourceWorldPool::open(
@@ -616,7 +771,7 @@ where
                 ExecutionCheckpointRequest::default(),
                 crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
             );
-            for (lineage, fallback, mut source_factory) in source_factories {
+            for (basis, lineage, fallback, mut source_factory) in source_factories {
                 let source = match source_factory.capture(&capture_context) {
                     Ok(source) => source,
                     Err(source) => {
@@ -627,10 +782,12 @@ where
                         return Err(cleanup_captured_sources(source, &mut pool));
                     }
                 };
-                if let Err(failure) =
-                    pool.admit_authenticated_source(source, hot_fork.initial_signals(), fallback)
+                match pool.admit_authenticated_source(source, hot_fork.initial_signals(), fallback)
                 {
-                    reconcile_source_admission_failure(lineage, fallback, failure, &mut pool)?;
+                    Ok(_commit) => register_canonical_basis_anchor(&anchors, &basis),
+                    Err(failure) => {
+                        reconcile_source_admission_failure(lineage, fallback, failure, &mut pool)?;
+                    }
                 }
             }
 
@@ -700,6 +857,7 @@ where
                     checkpoints: Arc::clone(checkpoints),
                     factories: demanded_factories,
                     signals: hot_fork.initial_signals(),
+                    anchors: Arc::clone(&anchors),
                 };
                 let hot_factory = QemuProductionHotForkWorldLifecycleFactory::new(
                     provider,
@@ -722,7 +880,8 @@ where
                     QemuHotForkWorldExecutionRunner::new(hot_factory, QemuFreshModeledDriver);
                 runners.push((
                     PackagedQemuInitialExecutionRunner::HotFork(
-                        crate::QemuHotFirstExecutionRouter::new(hot_runner, fallback),
+                        crate::QemuHotFirstExecutionRouter::new(hot_runner, fallback)
+                            .with_anchor_catalog(Arc::clone(&anchors)),
                     ),
                     evidence,
                 ));
@@ -771,7 +930,7 @@ where
         &error,
         ManagedQemuHotForkSourceWorldAdmissionError::Rejected(_)
     ) {
-        let _retained_for_process_lifetime = Box::leak(Box::new(candidate));
+        quarantine_managed_source_candidate(candidate);
         let source = PackagedQemuExecutorError::HotForkSourceAdmission {
             lineage,
             source: Box::new(ManagedQemuHotForkAuthenticatedAdmissionError::Admission {
@@ -815,7 +974,7 @@ where
     let source_world = match candidate.into_source() {
         Ok(source_world) => source_world,
         Err(candidate) => {
-            let _retained_for_process_lifetime = Box::leak(candidate);
+            drop(candidate);
             let source = PackagedQemuExecutorError::HotForkSourceAdmission {
                 lineage,
                 source: Box::new(ManagedQemuHotForkAuthenticatedAdmissionError::Admission {
@@ -839,7 +998,7 @@ fn cleanup_policy_declined_candidate(
     match candidate.into_source() {
         Ok(source_world) => (source_world.retire().err().map(Box::new), false),
         Err(candidate) => {
-            let _retained_for_process_lifetime = Box::leak(candidate);
+            drop(candidate);
             (None, true)
         }
     }
@@ -877,5 +1036,133 @@ fn cleanup_shared_sources(
             source: Box::new(source),
             cleanup: Box::new(cleanup),
         },
+    }
+}
+
+#[cfg(test)]
+// crucible-lint: allow panic-shortcut -- unit tests use expect for failure localization.
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crucible_campaign::{CampaignRecordKind, ExactCheckpointId};
+    use crucible_engine::{Configuration, ContentHash};
+    use crucible_store::content_store::{ContentId, ObjectKind};
+
+    fn test_lineage(byte: u8) -> CampaignLineageId {
+        CampaignLineageId::parse(&format!(
+            "crucible.campaign.lineage@campaign-fact.{}.{}",
+            CampaignRecordKind::Lineage.schema_version(),
+            format!("{byte:02x}").repeat(32)
+        ))
+        .expect("lineage id")
+    }
+
+    fn test_checkpoint(byte: u8) -> ExactCheckpointId {
+        ExactCheckpointId::try_from(ContentId::for_bytes(
+            ObjectKind::ExactManifest,
+            5,
+            &[byte; 16],
+        ))
+        .expect("checkpoint id")
+    }
+
+    #[test]
+    fn shared_anchor_catalog_key_removal_scopes_by_boundary_and_lineage() {
+        let scenario = crucible_engine::crash_restart_scenario()
+            .expect("built-in scenario")
+            .scenario;
+        let genesis = Configuration::genesis(scenario.scenario_def());
+        let node_ids = scenario
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|vm| vm.id.clone())
+            .collect::<Vec<_>>();
+        let lineage_a = test_lineage(0xa1);
+        let lineage_b = test_lineage(0xb2);
+        let profile = ExecutorCompatibilityProfile::new(
+            "crucible-test",
+            "qemu-test",
+            BTreeMap::from([(String::from("control"), 1)]),
+            1,
+            1,
+        )
+        .expect("profile");
+        let exact_cp = test_checkpoint(0xc3);
+
+        let anchors: SharedHotForkAnchorCatalog = Arc::new(std::sync::Mutex::new(
+            crate::qemu_hot_fork_world::HotForkAnchorCatalog::new(),
+        ));
+        let worker_view = Arc::clone(&anchors);
+
+        {
+            let mut guard = anchors.lock().expect("catalog lock");
+            guard.register(
+                crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                    lineage_a,
+                    genesis.clone(),
+                    QemuHotForkSourceWorldBoundary::ExactCheckpoint(exact_cp),
+                    crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"a")),
+                    node_ids.clone(),
+                )
+                .expect("lineage_a anchor"),
+            );
+            guard.register(
+                crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                    lineage_b,
+                    genesis.clone(),
+                    QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+                    crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"b")),
+                    node_ids,
+                )
+                .expect("lineage_b anchor"),
+            );
+        }
+
+        // Retiring CanonicalGenesis for lineage_a does not remove its ExactCheckpoint anchor
+        // or lineage_b's anchor.
+        let genesis_key_a = QemuHotForkSourceWorldKey::new(
+            lineage_a,
+            genesis.def.id(),
+            genesis.id(),
+            profile.clone(),
+        );
+        remove_anchor_for_key(&anchors, &genesis_key_a);
+        assert!(worker_view.lock().expect("worker view").contains_boundary(
+            lineage_a,
+            genesis.def.id(),
+            genesis.id(),
+            QemuHotForkSourceWorldBoundary::ExactCheckpoint(exact_cp),
+        ));
+        assert!(worker_view.lock().expect("worker view").contains_boundary(
+            lineage_b,
+            genesis.def.id(),
+            genesis.id(),
+            QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+        ));
+
+        // Retiring the matching ExactCheckpoint key removes only lineage_a's entry.
+        let exact_key_a = QemuHotForkSourceWorldKey::new_exact(
+            lineage_a,
+            genesis.def.id(),
+            genesis.id(),
+            profile,
+            exact_cp,
+        );
+        remove_anchor_for_key(&anchors, &exact_key_a);
+        assert!(
+            worker_view
+                .lock()
+                .expect("worker view")
+                .select_deepest_ancestor(lineage_a, &genesis)
+                .is_none()
+        );
+        assert!(
+            worker_view
+                .lock()
+                .expect("worker view")
+                .select_deepest_ancestor(lineage_b, &genesis)
+                .is_some()
+        );
     }
 }

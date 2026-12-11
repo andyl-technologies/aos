@@ -136,6 +136,32 @@ impl ProductionFaultNetworkInterceptor {
         })
     }
 
+    pub(in crate::vm_lifecycle) fn stage_default_campaign_branch(
+        &self,
+        branch: crucible_engine::NetworkFaultCampaignBranch,
+    ) -> Result<crucible_engine::NetworkFaultCampaignReplayPlan, SchedulerError> {
+        let mut branches = self
+            .campaign_replay
+            .as_ref()
+            .map(|plan| plan.branches().to_vec())
+            .unwrap_or_default();
+        let target = branch.selected().clone();
+        branches.push(branch);
+        crucible_engine::NetworkFaultCampaignReplayPlan::new(target, branches).map_err(|error| {
+            SchedulerError::BoundaryViolation {
+                message: format!("default network fault branch violates replay plan: {error}"),
+            }
+        })
+    }
+
+    pub(in crate::vm_lifecycle) fn commit_default_campaign_replay(
+        &mut self,
+        plan: crucible_engine::NetworkFaultCampaignReplayPlan,
+    ) {
+        self.campaign_replay_identity = Some(plan.identity());
+        self.campaign_replay = Some(plan);
+    }
+
     pub(in crate::vm_lifecycle) fn validate_campaign_marker_release(
         &self,
         node: &NodeId,
@@ -145,7 +171,30 @@ impl ProductionFaultNetworkInterceptor {
         physical_icount: Icount,
         selected: ContentHash,
     ) -> Result<(), SchedulerError> {
-        let valid_selection = self.campaign_replay.as_ref().is_some_and(|plan| {
+        self.validate_campaign_marker_release_for_plan(
+            self.campaign_replay.as_ref(),
+            node,
+            marker,
+            marker_icount,
+            physical_raw_icount,
+            physical_icount,
+            selected,
+        )
+    }
+
+    // crucible-lint: allow rust-allow -- validates the exact 8-field physical park contract against a staged replay plan.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::vm_lifecycle) fn validate_campaign_marker_release_for_plan(
+        &self,
+        replay: Option<&crucible_engine::NetworkFaultCampaignReplayPlan>,
+        node: &NodeId,
+        marker: &str,
+        marker_icount: Icount,
+        physical_raw_icount: Icount,
+        physical_icount: Icount,
+        selected: ContentHash,
+    ) -> Result<(), SchedulerError> {
+        let valid_selection = replay.is_some_and(|plan| {
             plan.branches().iter().any(|branch| {
                 branch.selected().id() == selected
                     && match branch.phase() {
@@ -159,8 +208,15 @@ impl ProductionFaultNetworkInterceptor {
             })
         });
         if !valid_selection
-            || marker_icount.retired.checked_add(1) != Some(physical_raw_icount.retired)
-            || physical_icount.retired < physical_raw_icount.retired
+            || marker_icount
+                .retired
+                .checked_add(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
+                != Some(physical_icount.retired)
+            || physical_raw_icount.retired == 0
+            || physical_raw_icount
+                .retired
+                .checked_mul(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
+                .is_none_or(|raw_ps| physical_icount.retired < raw_ps)
             || self
                 .campaign_marker_releases
                 .iter()

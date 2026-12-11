@@ -19,7 +19,8 @@ static int snapshot_destination;
 static int interrupt_mode;
 static int advance_requested;
 static int control_requested;
-static uint64_t logical_grant = 10;
+static uint64_t logical_grant = 50;
+static uint64_t expected_target_tick = 50;
 
 static int expect_rejection(const char *name, uint64_t at_tick,
                             uint64_t deadline_tick, uint64_t ceiling_tick,
@@ -41,26 +42,26 @@ static int expect_rejection(const char *name, uint64_t at_tick,
     return 0;
 }
 
-static int check_rejections(void)
+static int check_rejections(uint64_t target)
 {
-    return expect_rejection("before-deadline", 9, 10, 10,
+    return expect_rejection("before-deadline", target - 1, target, target,
                             QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH,
                             0, 1, 0, -2) ||
-           expect_rejection("beyond-ceiling", 11, 10, 10,
+           expect_rejection("beyond-ceiling", target + 1, target, target,
                             QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH,
                             0, 1, 0, -2) ||
-           expect_rejection("invalid-window", 10, 11, 10,
+           expect_rejection("invalid-window", target, target + 1, target,
                             QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH,
                             0, 1, 0, -2) ||
-           expect_rejection("unpublished-ceiling", 10, 10, 11,
+           expect_rejection("unpublished-ceiling", target, target, target + 1,
                             QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH,
                             0, 1, 0, -2) ||
-           expect_rejection("invalid-kind", 10, 10, 10, 99,
+           expect_rejection("invalid-kind", target, target, target, 99,
                             0, 1, 0, -6) ||
-           expect_rejection("invalid-switch", 10, 10, 10,
+           expect_rejection("invalid-switch", target, target, target,
                             QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH,
                             0, 0, 0, -4) ||
-           expect_rejection("invalid-interrupt", 10, 10, 10,
+           expect_rejection("invalid-interrupt", target, target, target,
                             QEMU_PLUGIN_PREEMPTION_KIND_INTERRUPT_AT,
                             1, 256, 0, -5);
 }
@@ -72,18 +73,19 @@ static void submit_and_pause(void)
         QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH;
     uint32_t arg0 = interrupt_mode ? 1 : 0;
     uint32_t arg1 = interrupt_mode ? 32 : 1;
+    uint64_t target = expected_target_tick;
     int rc;
 
-    if (check_rejections()) {
+    if (check_rejections(target)) {
         return;
     }
     if (snapshot_source &&
-        expect_rejection("past-current", 6, 6, 10,
+        expect_rejection("past-current", 6, 6, target,
                          QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH,
                          0, 1, 0, -2)) {
         return;
     }
-    rc = qemu_plugin_inject_preemption(10, 10, 10, kind,
+    rc = qemu_plugin_inject_preemption(target, target, target, kind,
                                        arg0, arg1, 0);
     fprintf(stderr, "PREEMPTION_SUBMIT rc=%d raw=%" PRIu64
             " tick=%" PRId64 "\n", rc, qemu_plugin_icount_raw(),
@@ -93,7 +95,7 @@ static void submit_and_pause(void)
         qemu_plugin_request_shutdown(31);
         return;
     }
-    if (expect_rejection("duplicate-pending", 10, 10, 10, kind,
+    if (expect_rejection("duplicate-pending", target, target, target, kind,
                          arg0, arg1, 0, -3)) {
         return;
     }
@@ -119,26 +121,31 @@ static void advance_complete(int status, int64_t time, void *opaque)
         qemu_plugin_sim_tick_observed() != 7) {
         qemu_plugin_request_shutdown(34);
     } else {
-        logical_grant = 10;
+        logical_grant = 57;
+        expected_target_tick = 57;
         submit_and_pause();
     }
 }
 
 static uint64_t raw_ceiling(void *opaque)
 {
-    if (snapshot_source && !advance_requested) {
-        advance_requested = 1;
-        int rc = qemu_plugin_advance_time_ticks(7);
-        fprintf(stderr, "PREEMPTION_QUEUE_ADVANCE rc=%d\n", rc);
-        fflush(stderr);
-        if (rc != 0) {
-            qemu_plugin_request_shutdown(35);
+    if (snapshot_source) {
+        if (!advance_requested) {
+            advance_requested = 1;
+            int rc = qemu_plugin_advance_time_ticks(7);
+            fprintf(stderr, "PREEMPTION_QUEUE_ADVANCE rc=%d\n", rc);
+            fflush(stderr);
+            if (rc != 0) {
+                qemu_plugin_request_shutdown(35);
+            }
         }
-    } else if (!snapshot_source && !submitted && !snapshot_destination) {
+        return 0;
+    }
+    if (!submitted && !snapshot_destination) {
         submitted = 1;
         submit_and_pause();
     }
-    return 0;
+    return 1;
 }
 
 static uint64_t logical_ceiling(void *opaque)
@@ -152,7 +159,7 @@ static void publish(uint64_t raw, void *opaque)
             raw, qemu_plugin_sim_tick_observed());
     fflush(stderr);
     if (interrupt_mode && !control_requested &&
-        qemu_plugin_sim_tick_observed() == 10) {
+        qemu_plugin_sim_tick_observed() == (int64_t)expected_target_tick) {
         int rc;
 
         control_requested = 1;
@@ -165,6 +172,19 @@ static void publish(uint64_t raw, void *opaque)
     }
 }
 
+static void publish_settled(uint64_t raw, uint64_t settled_ceiling,
+                            void *opaque)
+{
+    (void)settled_ceiling;
+    publish(raw, opaque);
+}
+
+static uint64_t exact_event(void *opaque)
+{
+    (void)opaque;
+    return UINT64_MAX;
+}
+
 static void control_boundary(unsigned int vcpu, uint64_t raw, void *opaque)
 {
     int64_t tick = qemu_plugin_sim_tick_observed();
@@ -173,7 +193,7 @@ static void control_boundary(unsigned int vcpu, uint64_t raw, void *opaque)
     fprintf(stderr, "PREEMPTION_INTERRUPT_BOUNDARY vcpu=%u raw=%" PRIu64
             " tick=%" PRId64 " vmstop=%d\n", vcpu, raw, tick, rc);
     fflush(stderr);
-    if (tick != 10 || raw != 0 || rc != 0) {
+    if (tick != (int64_t)expected_target_tick || raw != 1 || rc != 0) {
         qemu_plugin_request_shutdown(38);
     }
 }
@@ -188,8 +208,9 @@ static void handoff(unsigned int from, unsigned int to, uint64_t quantum,
             " tick=%" PRId64 " retired=%" PRIu64 "\n",
             from, to, raw, tick, retired);
     fflush(stderr);
-    qemu_plugin_request_shutdown(from == 0 && to == 1 && raw == 0 &&
-                                 tick == 10 && retired == 0 ? 0 : 32);
+    qemu_plugin_request_shutdown(from == 0 && to == 1 && raw == 1 &&
+                                 tick == (int64_t)expected_target_tick &&
+                                 retired == 1 ? 0 : 32);
 }
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
@@ -203,6 +224,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     }
     if (snapshot_source) {
         logical_grant = 7;
+        expected_target_tick = 57;
+    } else if (snapshot_destination) {
+        logical_grant = 57;
+        expected_target_tick = 57;
     }
     if (snapshot_source &&
         (!qemu_plugin_request_time_control() ||
@@ -211,6 +236,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     }
     qemu_plugin_register_sim_shmem_dispatch_cb(publish, raw_ceiling,
                                                 logical_ceiling, NULL);
+    qemu_plugin_register_sim_shmem_settlement_cb(publish_settled,
+                                                  exact_event, NULL);
     qemu_plugin_register_rr_handoff_cb(handoff, NULL);
     if (interrupt_mode) {
         qemu_plugin_register_control_boundary_cb(control_boundary, NULL);

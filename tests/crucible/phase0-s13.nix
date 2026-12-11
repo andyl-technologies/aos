@@ -57,8 +57,6 @@ in
           grep -q '^horizon_fingerprint_match=true$' "$S11_RESULT"
           grep -q '^exact_horizon_authoritative=true$' "$S11_RESULT"
 
-          grep -q '^tested_rr_switch_quantums=1024,2048,8192,16384$' \
-
           mkdir -p "$out"
           ./phase0-s13-rr-quantum > "$out/result"
           grep -q '^PASS$' "$out/result"

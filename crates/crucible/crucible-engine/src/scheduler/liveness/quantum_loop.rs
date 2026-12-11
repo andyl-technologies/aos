@@ -113,6 +113,10 @@ impl QuantumLoop for SingleScheduler {
         self.drive_authoritative_quantum(request)
     }
 
+    fn current_event_log_offset(&self) -> EventLogOffset {
+        self.event_log_offset()
+    }
+
     fn backend_step_ceiling(
         &self,
         outcome: &QuantumOutcome,
@@ -273,7 +277,7 @@ impl QuantumLoop for SingleScheduler {
         ),
         SchedulerError,
     > {
-        let original_len = self.configuration.schedule.decisions().len();
+        let original_len = self.configuration.schedule.len();
         let mut recorder = DecisionRecorder::from_seed_and_positions(
             self.configuration.clone(),
             self.decision_seed,
@@ -315,7 +319,9 @@ impl QuantumLoop for SingleScheduler {
             discovered_choices.push(discovery);
         }
         let configuration = recorder.into_configuration();
-        let recorded = configuration.schedule.decisions()[original_len..].to_vec();
+        let recorded = (original_len..configuration.schedule.len())
+            .filter_map(|index| configuration.schedule.get(index).cloned())
+            .collect::<Vec<_>>();
         let advanced_streams = recorded
             .iter()
             .filter_map(|decision| match decision {
@@ -467,7 +473,9 @@ impl SingleScheduler {
             .frontier
             .max(self.event_log.condition_prefix().point().at());
         let mut recorded = Vec::new();
+        let mut branch_configuration = self.configuration.clone();
         let mut discovered_choices = Vec::new();
+        let mut dropped_messages = Vec::new();
         for (output_index, output) in outputs.iter().enumerate() {
             let source_index = self.vm_node_index(&output.source)?;
             let source_counter = self.nodes[source_index].counter.ticks;
@@ -491,7 +499,6 @@ impl SingleScheduler {
                     ),
                 })?;
             for (route_index, route) in routes.iter().enumerate() {
-                let branch_configuration = self.step_quantum(&recorded)?;
                 let emit_time = self.network_output_emit_time(output, emission_times)?;
                 let logical_emit_tick = self.network_tick_for_time(emit_time);
                 let frame = crucible_device::Frame::new(
@@ -528,7 +535,14 @@ impl SingleScheduler {
                     let at = SimInstant {
                         ticks: admission_boundary.ticks,
                     };
-                    let append = self.emit_quantum_event_log(&[], &recorded, &[], at, true)?;
+                    let append = self.emit_quantum_event_log_with_drops(
+                        &[],
+                        &recorded,
+                        &[],
+                        &dropped_messages,
+                        at,
+                        true,
+                    )?;
                     self.configuration = branch_configuration.clone();
                     return Ok(BackendNetworkAdmission::Preselection {
                         decisions: recorded,
@@ -560,6 +574,20 @@ impl SingleScheduler {
                     branch_choices,
                     discovery,
                 } = resolution;
+                if record.outcome.deliveries.is_empty() {
+                    let reason = if frame.resolved_effects().is_dropped() {
+                        "resolved-fault-drop"
+                    } else {
+                        "modeled-loss"
+                    };
+                    dropped_messages.push(NetworkMessageDrop {
+                        at: admission_boundary,
+                        from: output.source.clone(),
+                        to: route.destination.clone(),
+                        link: route.link.clone(),
+                        reason: String::from(reason),
+                    });
+                }
                 let mut projected = record.decisions;
                 if let Some((_, selection)) = selected_here
                     && projected.first() != Some(&Decision::Selection(selection.clone()))
@@ -575,13 +603,21 @@ impl SingleScheduler {
                 }
                 if selected_here.is_none() && !branch_choices.is_empty() {
                     self.search_frontiers.push(SearchRuntimeFrontier {
-                        configuration: branch_configuration,
+                        configuration: branch_configuration.clone(),
                         at: admission_boundary,
                         choices: SearchFrontierChoices::from_decision_sequences(branch_choices),
                     });
                 }
                 if let Some(discovery) = discovery.filter(|_| selected_here.is_none()) {
                     discovered_choices.push(discovery);
+                }
+                for decision in &projected {
+                    branch_configuration = try_step(&branch_configuration, decision.clone())
+                        .map_err(|source| SchedulerError::BoundaryViolation {
+                            message: format!(
+                                "scheduler decision violated the scenario model: {source}"
+                            ),
+                        })?;
                 }
                 recorded.extend(projected);
             }
@@ -592,11 +628,18 @@ impl SingleScheduler {
                 self.advance_decision_rng_cursor_for(draw.stream.clone());
             }
         }
-        let configuration = self.step_quantum(&recorded)?;
+        let configuration = branch_configuration;
         let at = SimInstant {
             ticks: admission_boundary.ticks,
         };
-        let append = self.emit_quantum_event_log(&[], &recorded, &[], at, true)?;
+        let append = self.emit_quantum_event_log_with_drops(
+            &[],
+            &recorded,
+            &[],
+            &dropped_messages,
+            at,
+            true,
+        )?;
         self.configuration = configuration.clone();
         Ok(BackendNetworkAdmission::Settled {
             decisions: recorded,
@@ -722,18 +765,19 @@ impl SingleScheduler {
                     runtime_key.0.name
                 ),
             })?;
-        // The link direction and logical RNG position identify one causal
-        // emission. Do not include the live guest's raw TX icount: QEMU may
-        // report a slightly different instruction count for the same hostless
-        // probe across fresh process launches, while the scheduler-owned stream
-        // ordinal and frame correlation remain the canonical replay identity.
+        // The link direction and the producer's frame sequence identify one
+        // causal emission and key its draws. The shared stream cursor is left
+        // out: it counts both directions' draws, so it would tie the
+        // opportunity to how the two producers' frames interleaved. Do not
+        // include the live guest's raw TX icount either: QEMU may report a
+        // slightly different instruction count for the same hostless probe
+        // across fresh process launches.
         let point = SchedulingPoint {
             key: format!(
-                "live-world-network/{}/{}/{}/{}",
+                "live-world-network/{}/{}/{}",
                 runtime_key.0.name,
                 network_direction_label(direction),
-                frame.frame_id,
-                rng_position
+                frame.frame_id
             ),
         };
         let preview = {

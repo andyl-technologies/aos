@@ -542,3 +542,72 @@ fn packed_store_graph_is_admitted_and_requires_an_isolated_persistent_root() {
         })
     ));
 }
+
+#[test]
+fn packed_btree_auto_compacts_under_put_delete_churn() {
+    let temp = TempDir::new().expect("temporary directory");
+    let root = temp.path().join("packed-churn");
+    let store = PackedBlobBackend::open("packed-churn", &root, 64 * 1024).expect("packed backend");
+
+    // Seed a persistent baseline entry that must survive all churn and compactions.
+    let anchor_bytes = b"anchor-live-entry";
+    let anchor_id = ContentId::for_bytes(ObjectKind::RamExtent, 1, anchor_bytes);
+    put_bytes(&store, anchor_id, anchor_bytes).expect("put anchor");
+
+    // Churn far more than `MIN_COMPACT_PAGES` (64) CoW page appends via repeated
+    // put + delete cycles on short-lived objects.
+    for round in 0_u64..150 {
+        let payload = format!("ephemeral-churn-payload-{round:04}");
+        let id = ContentId::for_bytes(ObjectKind::RamExtent, 1, payload.as_bytes());
+        put_bytes(&store, id, payload.as_bytes()).expect("put ephemeral");
+        let mut fence = store
+            .acquire_inventory_fence()
+            .expect("acquire inventory fence");
+        assert_eq!(
+            fence.delete_candidate(id).expect("delete ephemeral"),
+            PlannedDeleteDisposition::Deleted
+        );
+    }
+
+    // Automatic compaction must have rotated past generation 0, cleaned up stale
+    // `.pages` files so at most one remains, and kept its size strictly bounded.
+    let admin_dir = root.join(".packed-admin");
+    let page_files: Vec<_> = fs::read_dir(&admin_dir)
+        .expect("list admin dir")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("index-btree-") && name.ends_with(".pages"))
+        })
+        .collect();
+    assert_eq!(
+        page_files.len(),
+        1,
+        "stale B-tree .pages files must be cleaned after auto-compaction"
+    );
+    let active_name = page_files[0].file_name();
+    assert_ne!(
+        active_name.to_str(),
+        Some("index-btree-0.pages"),
+        "churn must trigger automatic B-tree file generation rotation"
+    );
+    let active_bytes = page_files[0].metadata().expect("stat active pages").len();
+    // 150 put+delete rounds = 300 CoW appends (~2.4 MiB uncompacted); auto-compaction
+    // must keep the active `.pages` file bounded at or below (64 + 1) * 8 KiB.
+    assert!(
+        active_bytes <= 65 * 8_192,
+        "active .pages file should remain bounded after auto-compaction, got {active_bytes} bytes"
+    );
+
+    // Anchor entry remains intact across reopen and compaction rotations.
+    let reopened =
+        PackedBlobBackend::open("packed-churn", &root, 64 * 1024).expect("reopen after churn");
+    assert_eq!(
+        read_bytes(&reopened, anchor_id, None).expect("read anchor after churn"),
+        anchor_bytes
+    );
+    let accounting = reopened.accounting().expect("accounting after churn");
+    assert_eq!(accounting.logical_objects(), 1);
+}

@@ -782,8 +782,9 @@ impl GetattrReply {
         frame.extend_from_slice(&self.size.to_le_bytes());
         frame.extend_from_slice(&self.blksize.to_le_bytes());
         frame.extend_from_slice(&self.blocks.to_le_bytes());
-        // atime, mtime, ctime (sec+nsec) and btime/gen/data_version: fixed epoch.
-        for _ in 0..9 {
+        // atime, mtime, ctime, btime (sec+nsec each = 8 u64s) plus gen and
+        // data_version (2 u64s) = 10 trailing u64 words at fixed epoch zero.
+        for _ in 0..10 {
             frame.extend_from_slice(&0u64.to_le_bytes());
         }
         finish_frame(frame)

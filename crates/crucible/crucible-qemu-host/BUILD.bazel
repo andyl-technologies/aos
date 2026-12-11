@@ -16,6 +16,8 @@ HOST_SRCS = glob(["src/**/*.rs"])
 
 COMMON_DEPS = [
     "//crates/crucible/crucible-device:crucible_device",
+    "//crates/crucible/crucible-node-format:crucible_node_format",
+    "//crates/crucible/crucible-node-transport:crucible_node_transport",
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
     "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
     "//crates/linux/aos-linux-project-quota:aos_linux_project_quota",

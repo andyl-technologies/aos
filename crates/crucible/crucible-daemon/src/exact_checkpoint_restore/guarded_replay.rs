@@ -6,7 +6,9 @@
 
 use std::fmt::{self, Write as _};
 
-use crucible_campaign::{CampaignHash, ConfigurationId, ScenarioDefId, SelectionOrigin};
+use crucible_campaign::{
+    CampaignHash, ChoiceSource, ConfigurationId, ScenarioDefId, SelectionOrigin,
+};
 use crucible_engine::{
     AdvanceOutcome, Configuration, Decision, Icount, SIM_TICKS_PER_INSTRUCTION, ScenarioDefForm,
     SingleSchedulerCheckpoint,
@@ -30,11 +32,13 @@ mod network_inputs;
 
 use network_inputs::{ReplayStep, authenticated_replay_steps};
 
-// Runnable work retains the original 10us ceiling so the host can drain the
-// bounded guest TX ring. A completed idle observation may skip farther, but
-// never past its exact next deadline or the authenticated replay target.
-const MAX_GUARDED_REPLAY_ADVANCE_ICOUNT: u64 = 10_000_000;
-const MAX_GUARDED_REPLAY_PARKED_ADVANCE_ICOUNT: u64 = 1_000_000_000;
+// Runnable work steps up to 50 ms per quantum (matching the live scheduler's
+// rendezvous cadence); guest TX emissions and selectable traps still pause
+// immediately at their exact instruction boundaries. A completed idle
+// observation may skip up to 1 s, never past its exact next deadline or the
+// authenticated replay target.
+const MAX_GUARDED_REPLAY_ADVANCE_ICOUNT: u64 = 50_000_000_000;
+const MAX_GUARDED_REPLAY_PARKED_ADVANCE_ICOUNT: u64 = 1_000_000_000_000;
 const MAX_REPLAY_STALLED_REISSUES: u8 = 2;
 
 /// Root-bound scheduler evidence required to reconstruct physical replay.
@@ -186,20 +190,33 @@ where
                 .map_err(|error| invalid_replay_selection(error.to_string()))?;
             match recorded {
                 Some(recorded) => {
-                    let owner = recorded.guest_owner().ok_or_else(|| {
-                        invalid_replay_selection("QEMU replay selection has no guest owner")
-                    })?;
-                    if owner == self.executor.node().name.as_str() {
-                        thin = replay_one_local_guest_choice(
-                            self,
-                            thin,
-                            target_icount,
-                            source,
-                            &current,
-                            recorded,
-                        )?;
-                    } else {
-                        reject_unrecorded_local_request(self)?;
+                    match recorded.opportunity().source() {
+                        ChoiceSource::Guest { node, .. } => {
+                            if node == self.executor.node().name.as_str() {
+                                thin = replay_one_local_guest_choice(
+                                    self,
+                                    thin,
+                                    target_icount,
+                                    source,
+                                    &current,
+                                    recorded,
+                                )?;
+                            } else {
+                                reject_unrecorded_local_request(self)?;
+                            }
+                        }
+                        ChoiceSource::Environment { .. } => {
+                            // Environment choices (such as `fault.network`) are
+                            // host-owned and never issue a guest selectable
+                            // request; their routed effects are already carried
+                            // in each node's authenticated inbound frame stream.
+                            reject_unrecorded_local_request(self)?;
+                        }
+                        _ => {
+                            return Err(invalid_replay_selection(
+                                "QEMU replay selection has no guest owner",
+                            ));
+                        }
                     }
                     let result = self.executor.apply_materialized_replay_decision(
                         thin,
@@ -366,9 +383,9 @@ impl<G: QemuAttemptProcessResourceGuard> GuardedReplayPhysicalNode
         ceiling: Icount,
     ) -> Result<ReplayPhysicalAdvance<Self::Observation>, QemuVmRealizationError> {
         self.guard.check_operational_boundary()?;
-        // Each call consumes one operational quantum. A longer parked ceiling
-        // authorizes no guest work before its observed wake deadline; runnable
-        // calls retain the original short ceiling and TX-drain cadence.
+        // Each call consumes one operational quantum. QEMU pauses early on
+        // guest TX output, selectable requests, and idle deadlines, while
+        // parked ceilings clip to the observed wake deadline.
         self.guard.charge_execution_quantum()?;
         let result = self
             .executor
@@ -421,9 +438,11 @@ fn replay_one_nonselection_decision_boundary<T: GuardedReplayPhysicalNode>(
     target_icount: Icount,
     decision: &Decision,
 ) -> Result<T::Observation, QemuVmRealizationError> {
-    if matches!(decision, Decision::DeliveryOrder(_)) {
-        // Input delivery and its ordering record are one scheduler boundary.
-        // Retiring another instruction could cross the next stamped input.
+    if matches!(decision, Decision::DeliveryOrder(_) | Decision::RngDraw(_)) {
+        // Input delivery, ordering, and host RNG draws (such as link jitter or
+        // frame-loss rolls) are scheduler-side boundaries that retire zero
+        // local guest instructions. Retiring another instruction could cross
+        // the next stamped input or exact target count.
         reject_unrecorded_local_request(node)?;
         Ok(state)
     } else {

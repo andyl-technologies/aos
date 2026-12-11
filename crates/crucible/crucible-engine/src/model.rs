@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crucible_determinism::{
-    DECISION_RNG_LINK_STREAM_DOMAIN, DECISION_RNG_NAME_HASH_DOMAIN,
+    DECISION_RNG_ALGORITHM, DECISION_RNG_LINK_STREAM_DOMAIN, DECISION_RNG_NAME_HASH_DOMAIN,
     DECISION_RNG_NODE_STREAM_DOMAIN, DecisionRng, DecisionStream,
 };
 use serde::de;
@@ -49,7 +49,7 @@ static LOCAL_DAG_STORE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The stable domain used for device-scoped decision streams.
 ///
 /// A device (block / 9p / network sub-node) draws its probabilistic effects from a
-/// stream forked by name-hash in this fixed domain, so a device named `"disk"` and
+/// stream keyed by name in this fixed domain, so a device named `"disk"` and
 /// a node named `"disk"` never collide and adding or renaming an unrelated device
 /// never perturbs another device's draws.
 pub const DECISION_RNG_DEVICE_STREAM_DOMAIN: &str = "crucible.decision-rng.device-stream.v1";
@@ -85,7 +85,6 @@ const FAILURE_TRIAGE_RESULT_DIFF_DOMAIN: &str = "crucible.failure-triage.result-
 const FAILURE_COVERAGE_CLASS_ALGORITHM: &str = "crucible.failure-signature.coverage-class.top16.v1";
 const SIGNATURE_POLICY_SCHEMA_VERSION: u16 = 1;
 const GUIDANCE_SCORE_ONE_MICRO: u64 = 1_000_000;
-const ADAPTIVE_CONFIRMED_FAILURE_REWARD: u64 = 1_000_000_000_000;
 
 mod dag_store;
 
@@ -145,8 +144,8 @@ pub use runtime::*;
 pub use scenario::*;
 pub use scenario_selectables::*;
 use store_artifacts::*;
+use temporal_graph::maps_equal_except_key;
 pub use temporal_graph::*;
-use temporal_graph::{debug_configuration_prefix, maps_equal_except_key};
 pub use time::*;
 use toml_codec::*;
 pub use topology_faults::*;

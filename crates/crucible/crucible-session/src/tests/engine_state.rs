@@ -1,9 +1,12 @@
 //! Engine-state transition, stepping, checkpoint, and replay unit tests.
 
+use std::ops::{Deref, DerefMut};
+
 use super::*;
 
-#[path = "engine_state/guest_introspection.rs"]
+mod budget_exhaustion;
 mod guest_introspection;
+mod runtime_smoke;
 
 struct RejectingGuestWriteGatewayLoop;
 
@@ -27,21 +30,209 @@ impl QuantumLoop for RejectingGuestWriteGatewayLoop {
     }
 }
 
+/// Shared harness for engine- and actor-level session tests.
+struct SessionTestRig<L> {
+    engine: Engine<L>,
+}
+
+impl<L: QuantumLoop> SessionTestRig<L> {
+    fn from_engine(engine: Engine<L>) -> Self {
+        Self { engine }
+    }
+
+    fn from_seed(seed: u64, quantum_loop: L) -> Self {
+        let scenario = generated_scenario(seed);
+        let config = Configuration::genesis(scenario.clone());
+        let graph = graph_with_baked_genesis(&scenario);
+        Self {
+            engine: Engine::new(config, graph, quantum_loop),
+        }
+    }
+
+    fn started(seed: u64, quantum_loop: L) -> Self {
+        let mut rig = Self::from_seed(seed, quantum_loop);
+        rig.start();
+        rig
+    }
+
+    fn running(seed: u64, quantum_loop: L) -> Self {
+        let mut rig = Self::started(seed, quantum_loop);
+        rig.cont();
+        rig
+    }
+
+    fn apply(&mut self, command: SessionCommand) -> EngineSnapshot {
+        self.engine
+            .apply_command(command)
+            .unwrap_or_else(|error| panic!("session command should succeed: {error}"))
+    }
+
+    fn start(&mut self) -> EngineSnapshot {
+        self.apply(SessionCommand::Start)
+    }
+
+    fn cont(&mut self) -> EngineSnapshot {
+        self.apply(SessionCommand::Continue)
+    }
+
+    async fn apply_reply<T: fmt::Debug>(
+        &mut self,
+        build: impl FnOnce(CommandReply<T>) -> SessionCommand,
+    ) -> T {
+        let (reply, receiver) = CommandReply::channel();
+        self.apply(build(reply));
+        receive_reply(receiver).await
+    }
+
+    async fn set_breakpoint(&mut self, spec: BreakpointSpec) -> BreakpointId {
+        self.apply_reply(|reply| SessionCommand::SetBreakpoint { spec, reply })
+            .await
+    }
+
+    async fn attach_gdb(&mut self, node: &str, listen: &str) -> DebugAttachReport {
+        self.apply_reply(|reply| SessionCommand::AttachGdb {
+            node: node_id(node),
+            listen: gdb_listen(listen),
+            debug_genesis: None,
+            reply,
+        })
+        .await
+    }
+
+    fn into_actor(self, capacity: usize) -> ActorTestRig<L> {
+        let (sender, receiver) = mpsc::channel(capacity);
+        ActorTestRig {
+            sender,
+            actor: SessionActor::new(self.engine, receiver),
+        }
+    }
+
+    fn into_running_actor(mut self, capacity: usize) -> ActorTestRig<L> {
+        self.cont();
+        self.into_actor(capacity)
+    }
+}
+
+impl<L> Deref for SessionTestRig<L> {
+    type Target = Engine<L>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl<L> DerefMut for SessionTestRig<L> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.engine
+    }
+}
+
+/// Shared harness for driving a [`SessionActor`] and its command channel.
+struct ActorTestRig<L> {
+    sender: mpsc::Sender<SessionCommand>,
+    actor: SessionActor<L>,
+}
+
+impl<L: QuantumLoop + Send + 'static> ActorTestRig<L> {
+    async fn run_once(&mut self) {
+        self.actor
+            .run_once()
+            .await
+            .unwrap_or_else(|error| panic!("actor iteration should succeed: {error}"));
+    }
+
+    async fn send(&self, command: SessionCommand) {
+        self.sender
+            .send(command)
+            .await
+            .unwrap_or_else(|error| panic!("actor command should enqueue: {error}"));
+    }
+
+    async fn send_and_run_once<T: fmt::Debug>(
+        &mut self,
+        build: impl FnOnce(CommandReply<T>) -> SessionCommand,
+    ) -> T {
+        let (reply, receiver) = CommandReply::channel();
+        self.send(build(reply)).await;
+        self.run_once().await;
+        receive_reply(receiver).await
+    }
+
+    async fn apply_without_spawning_forks_reply<T: fmt::Debug>(
+        &mut self,
+        build: impl FnOnce(CommandReply<T>) -> SessionCommand,
+    ) -> T {
+        let (reply, receiver) = CommandReply::channel();
+        self.actor
+            .apply_command_without_spawning_forks(build(reply))
+            .await
+            .unwrap_or_else(|error| panic!("actor command should succeed: {error}"));
+        receive_reply(receiver).await
+    }
+
+    fn fired_ids(&self) -> Vec<BreakpointId> {
+        self.actor
+            .engine()
+            .breakpoint_firings()
+            .iter()
+            .map(|firing| firing.id)
+            .collect()
+    }
+}
+
+impl<L> Deref for ActorTestRig<L> {
+    type Target = SessionActor<L>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.actor
+    }
+}
+
+impl<L> DerefMut for ActorTestRig<L> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.actor
+    }
+}
+
+fn trace_once(predicate: Predicate) -> BreakpointSpec {
+    BreakpointSpec {
+        predicate,
+        disposition: BreakpointDisposition::Trace,
+        policy: BreakpointPolicy::OneShot,
+    }
+}
+
+fn trace_repeatable(predicate: Predicate) -> BreakpointSpec {
+    BreakpointSpec {
+        predicate,
+        disposition: BreakpointDisposition::Trace,
+        policy: BreakpointPolicy::Repeatable,
+    }
+}
+
+fn close_guest_introspection_record() -> GuestIntrospectionRecord {
+    GuestIntrospectionRecord::new(
+        1,
+        crucible_qemu_protocol::guest_introspection::GuestIntrospectionMessage::Close,
+    )
+    .unwrap_or_else(|error| panic!("guest-introspection fixture must be valid: {error}"))
+}
+
 #[test]
 fn failed_guest_write_unlock_leaves_a_paused_noncanonical_branch() {
     let (_, _, configuration, graph) = debug_time_travel_fixture();
-    let mut engine = Engine::new(configuration.clone(), graph, RejectingGuestWriteGatewayLoop);
-    engine
-        .apply_command(SessionCommand::Start)
-        .expect("debug session start");
-    engine
-        .apply_command(SessionCommand::AttachGdb {
-            node: node_id("guest-a"),
-            listen: gdb_listen("127.0.0.1:9000"),
-            debug_genesis: None,
-            reply: CommandReply::discard(),
-        })
-        .expect("debugger attach");
+    let mut engine = SessionTestRig::from_engine(Engine::new(
+        configuration.clone(),
+        graph,
+        RejectingGuestWriteGatewayLoop,
+    ));
+    engine.start();
+    engine.apply(SessionCommand::AttachGdb {
+        node: node_id("guest-a"),
+        listen: gdb_listen("127.0.0.1:9000"),
+        debug_genesis: None,
+        reply: CommandReply::discard(),
+    });
     let request = DebugNonCanonicalBranchRequest::new(
         configuration.clone(),
         engine.frontier(),
@@ -122,23 +313,16 @@ fn step_modes_are_expressible_as_one_shot_breakpoints() {
                 Condition::At {
                     at: VirtualTime { ticks },
                 },
-            ) => {
-                assert_eq!(*ticks, start.ticks.saturating_add(duration.ticks));
-            }
-            (StepMode::Quantum, Condition::Named { name, nodes }) => {
-                assert_eq!(name, "session.step.quantum");
-                assert!(nodes.is_empty());
-            }
-            (StepMode::Event, Condition::Named { name, nodes }) => {
-                assert_eq!(name, "session.step.event");
-                assert!(nodes.is_empty());
-            }
-            (StepMode::Assertion, Condition::Named { name, nodes }) => {
-                assert_eq!(name, "session.step.assertion");
-                assert!(nodes.is_empty());
-            }
-            (StepMode::Timer, Condition::Named { name, nodes }) => {
-                assert_eq!(name, "session.step.timer");
+            ) => assert_eq!(*ticks, start.ticks.saturating_add(duration.ticks)),
+            (mode, Condition::Named { name, nodes }) => {
+                let expected = match mode {
+                    StepMode::Quantum => "session.step.quantum",
+                    StepMode::Event => "session.step.event",
+                    StepMode::Assertion => "session.step.assertion",
+                    StepMode::Timer => "session.step.timer",
+                    StepMode::Duration(_) => panic!("duration must use Condition::At"),
+                };
+                assert_eq!(name, expected);
                 assert!(nodes.is_empty());
             }
             other => panic!("unexpected step stop condition: {other:?}"),
@@ -152,14 +336,10 @@ fn engine_step_modes_start_bounded_execution_for_forward_vocabulary() {
     let config = Configuration::genesis(scenario.clone());
     let graph = graph_with_baked_genesis(&scenario);
     for mode in StepMode::ALL {
-        let mut engine = Engine::new(config.clone(), graph.clone(), StubLoop);
-        if let Err(error) = engine.apply_command(SessionCommand::Start) {
-            panic!("start should instantiate runtime: {error}");
-        }
-        let snapshot = match engine.apply_command(SessionCommand::Step { mode }) {
-            Ok(snapshot) => snapshot,
-            Err(error) => panic!("{mode:?} step should be accepted: {error}"),
-        };
+        let mut engine =
+            SessionTestRig::from_engine(Engine::new(config.clone(), graph.clone(), StubLoop));
+        engine.start();
+        let snapshot = engine.apply(SessionCommand::Step { mode });
         assert_eq!(snapshot.state, EngineState::Running);
         assert_eq!(engine.quanta(), 0);
         assert_eq!(
@@ -171,7 +351,7 @@ fn engine_step_modes_start_bounded_execution_for_forward_vocabulary() {
 
 #[test]
 fn engine_step_modes_complete_from_quantum_outcomes() {
-    let cases = vec![
+    let cases = [
         (
             22,
             StepMode::Event,
@@ -238,27 +418,18 @@ fn duration_step_uses_global_frontier_instead_of_event_timestamp() {
 
 #[test]
 fn timer_step_ignores_timer_actions_without_timer_predicate_fire() {
-    let scenario = generated_scenario(26);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut engine = SessionTestRig::started(
+        26,
         ScriptedStepLoop::with_payload(2, timer_action_payload(2)),
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("start should instantiate runtime before timer action test: {error}");
-    }
-    if let Err(error) = engine.apply_command(SessionCommand::Step {
+    engine.apply(SessionCommand::Step {
         mode: StepMode::Timer,
-    }) {
-        panic!("timer step should start bounded execution: {error}");
-    }
+    });
 
     for iteration in 0..2 {
-        if let Err(error) = engine.step_quantum() {
-            panic!("timer action test quantum {iteration} should run: {error}");
-        }
+        engine.step_quantum().unwrap_or_else(|error| {
+            panic!("timer action test quantum {iteration} should run: {error}")
+        });
     }
 
     assert_eq!(engine.quanta(), 2);
@@ -365,56 +536,57 @@ fn lifecycle_transition_model_is_total_for_representative_commands() {
 
 #[test]
 fn lifecycle_transition_model_matches_transition_table_cells() {
-    assert_eq!(
-        lifecycle_transition(LifecycleStateKind::Loaded, SessionCommandKind::Start),
-        LifecycleTransition::Accepted {
-            to: LifecycleStateKind::Paused,
-        }
-    );
-    assert_eq!(
-        lifecycle_transition(LifecycleStateKind::Running, SessionCommandKind::StepQuantum),
-        LifecycleTransition::Accepted {
-            to: LifecycleStateKind::Running,
-        }
-    );
-    assert_eq!(
-        lifecycle_transition(LifecycleStateKind::Running, SessionCommandKind::Fork),
-        LifecycleTransition::Accepted {
-            to: LifecycleStateKind::Paused,
-        }
-    );
-    assert_eq!(
-        lifecycle_transition(
-            LifecycleStateKind::Running,
-            SessionCommandKind::CreateSavepoint
-        ),
-        LifecycleTransition::Accepted {
-            to: LifecycleStateKind::Running,
-        }
-    );
-    assert_eq!(
-        lifecycle_transition(
-            LifecycleStateKind::Paused,
-            SessionCommandKind::SetBreakpoint
-        ),
-        LifecycleTransition::Accepted {
-            to: LifecycleStateKind::Paused,
-        }
-    );
-    assert_eq!(
-        lifecycle_transition(
-            LifecycleStateKind::Stopped,
-            SessionCommandKind::RemoveBreakpoint
-        ),
-        LifecycleTransition::Rejected
-    );
-    assert_eq!(
-        lifecycle_transition(
+    let cases = [
+        (
             LifecycleStateKind::Loaded,
-            SessionCommandKind::CreateSavepoint
+            SessionCommandKind::Start,
+            LifecycleTransition::Accepted {
+                to: LifecycleStateKind::Paused,
+            },
         ),
-        LifecycleTransition::Rejected
-    );
+        (
+            LifecycleStateKind::Running,
+            SessionCommandKind::StepQuantum,
+            LifecycleTransition::Accepted {
+                to: LifecycleStateKind::Running,
+            },
+        ),
+        (
+            LifecycleStateKind::Running,
+            SessionCommandKind::Fork,
+            LifecycleTransition::Accepted {
+                to: LifecycleStateKind::Paused,
+            },
+        ),
+        (
+            LifecycleStateKind::Running,
+            SessionCommandKind::CreateSavepoint,
+            LifecycleTransition::Accepted {
+                to: LifecycleStateKind::Running,
+            },
+        ),
+        (
+            LifecycleStateKind::Paused,
+            SessionCommandKind::SetBreakpoint,
+            LifecycleTransition::Accepted {
+                to: LifecycleStateKind::Paused,
+            },
+        ),
+        (
+            LifecycleStateKind::Stopped,
+            SessionCommandKind::RemoveBreakpoint,
+            LifecycleTransition::Rejected,
+        ),
+        (
+            LifecycleStateKind::Loaded,
+            SessionCommandKind::CreateSavepoint,
+            LifecycleTransition::Rejected,
+        ),
+    ];
+
+    for (state, command, expected) in cases {
+        assert_eq!(lifecycle_transition(state, command), expected);
+    }
 }
 
 #[test]
@@ -480,25 +652,14 @@ fn engine_transition_table_matches_lifecycle_model_for_current_commands() {
 
             match model {
                 LifecycleTransition::Accepted { to } => {
-                    let snapshot = match result {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            panic!("{state:?} + {command_kind:?} should be accepted: {error}");
-                        }
-                    };
+                    let snapshot = result.unwrap_or_else(|error| {
+                        panic!("{state:?} + {command_kind:?} should be accepted: {error}")
+                    });
                     assert_eq!(LifecycleStateKind::from(&snapshot.state), to);
                     assert_eq!(LifecycleStateKind::from(engine.state()), to);
                 }
                 LifecycleTransition::Rejected => {
-                    let error = match result {
-                        Ok(snapshot) => {
-                            panic!(
-                                "{state:?} + {command_kind:?} should reject, got {:?}",
-                                snapshot.state
-                            );
-                        }
-                        Err(error) => error,
-                    };
+                    let error = result.expect_err("lifecycle transition model expects rejection");
                     assert_eq!(engine.snapshot(), before);
                     assert_rejection_names_state_and_command(error, before.state, command);
                 }
@@ -509,58 +670,39 @@ fn engine_transition_table_matches_lifecycle_model_for_current_commands() {
 
 #[tokio::test]
 async fn session_command_payloads_return_replies_through_engine_boundary() {
-    let scenario = generated_scenario(26);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, StubLoop);
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("start should instantiate runtime before command replies: {error}");
-    }
+    let mut engine = SessionTestRig::started(26, StubLoop);
 
-    let (state_reply, state_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::Query {
-        kind: QueryKind::State,
-        reply: state_reply,
-    }) {
-        panic!("state query should complete at a paused boundary: {error}");
-    }
     assert_eq!(
-        receive_reply(state_receiver).await,
+        engine
+            .apply_reply(|reply| SessionCommand::Query {
+                kind: QueryKind::State,
+                reply,
+            })
+            .await,
         QueryResult::State(LifecycleStateKind::Paused)
     );
 
     let breakpoint = BreakpointSpec::suspend_once(Condition::Quiescent);
-    let (breakpoint_reply, breakpoint_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint.clone(),
-        reply: breakpoint_reply,
-    }) {
-        panic!("set breakpoint should return an actor-owned id: {error}");
-    }
-    let breakpoint_id = receive_reply(breakpoint_receiver).await;
+    let breakpoint_id = engine.set_breakpoint(breakpoint.clone()).await;
     assert_eq!(engine.breakpoints().get(breakpoint_id), Some(&breakpoint));
 
-    let (remove_reply, remove_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::RemoveBreakpoint {
-        id: breakpoint_id,
-        reply: remove_reply,
-    }) {
-        panic!("remove breakpoint should return removal status: {error}");
-    }
-    assert!(receive_reply(remove_receiver).await);
+    assert!(
+        engine
+            .apply_reply(|reply| SessionCommand::RemoveBreakpoint {
+                id: breakpoint_id,
+                reply,
+            })
+            .await
+    );
     assert!(engine.breakpoints().is_empty());
 
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("continue should enter the running command boundary: {error}");
-    }
-    let (savepoint_reply, savepoint_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::CreateSavepoint {
-        label: String::from("session-command-savepoint"),
-        reply: savepoint_reply,
-    }) {
-        panic!("create savepoint should materialize through the temporal graph: {error}");
-    }
-    let savepoint = receive_reply(savepoint_receiver).await;
+    engine.cont();
+    let savepoint = engine
+        .apply_reply(|reply| SessionCommand::CreateSavepoint {
+            label: String::from("session-command-savepoint"),
+            reply,
+        })
+        .await;
     assert_eq!(savepoint.label, "session-command-savepoint");
     assert_eq!(savepoint.configuration, engine.configuration().id());
     assert_eq!(
@@ -568,30 +710,24 @@ async fn session_command_payloads_return_replies_through_engine_boundary() {
         engine.configuration().id()
     );
 
-    let (query_reply, query_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::Query {
-        kind: QueryKind::EventLogLength,
-        reply: query_reply,
-    }) {
-        panic!("event-log query should complete at a running boundary: {error}");
-    }
     assert_eq!(
-        receive_reply(query_receiver).await,
+        engine
+            .apply_reply(|reply| SessionCommand::Query {
+                kind: QueryKind::EventLogLength,
+                reply,
+            })
+            .await,
         QueryResult::EventLogLength(0)
     );
     assert_eq!(engine.pending_control_len(), 1);
 
-    if let Err(error) = engine.apply_command(SessionCommand::Pause) {
-        panic!("pause should return to a forkable boundary: {error}");
-    }
-    let (fork_reply, fork_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::Fork {
-        from: CheckpointRef::Current,
-        reply: fork_reply,
-    }) {
-        panic!("fork should resolve through the current graph checkpoint: {error}");
-    }
-    let fork = receive_reply(fork_receiver).await;
+    engine.apply(SessionCommand::Pause);
+    let fork = engine
+        .apply_reply(|reply| SessionCommand::Fork {
+            from: CheckpointRef::Current,
+            reply,
+        })
+        .await;
     assert_eq!(fork.checkpoint, engine.configuration().id());
     assert_eq!(fork.configuration, engine.configuration().id());
 }
@@ -599,57 +735,40 @@ async fn session_command_payloads_return_replies_through_engine_boundary() {
 #[tokio::test]
 async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
     let (root, first, second, graph) = debug_time_travel_fixture();
-    let mut engine = Engine::new(second.clone(), graph, DebugGdbLoop).with_white_box_policies([
-        (node_id("guest-a"), WhiteBoxPolicy::Enabled),
-        (node_id("node-a"), WhiteBoxPolicy::Enabled),
-    ]);
+    let mut engine = SessionTestRig::from_engine(
+        Engine::new(second.clone(), graph, DebugGdbLoop).with_white_box_policies([
+            (node_id("guest-a"), WhiteBoxPolicy::Enabled),
+            (node_id("node-a"), WhiteBoxPolicy::Enabled),
+        ]),
+    );
+    engine.start();
 
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("debug fixture should instantiate: {error}");
-    }
-    let (attach_reply, attach_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::AttachGdb {
-        node: node_id("guest-a"),
-        listen: gdb_listen("127.0.0.1:9000"),
-        debug_genesis: None,
-        reply: attach_reply,
-    }) {
-        panic!("attach-gdb should use the loop gdbstub capability: {error}");
-    }
-    let attach = receive_reply(attach_receiver).await;
+    let attach = engine.attach_gdb("guest-a", "127.0.0.1:9000").await;
     assert_eq!(attach.configuration, second.id());
     assert!(attach.has_four_channel_debug_boundary());
     assert!(engine.boundary_control_log().is_empty());
 
-    let (reverse_continue_reply, reverse_continue_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::DebugReverseContinue {
-        request: DebugReverseContinueRequest::new(
-            second.clone(),
-            Condition::At {
-                at: VirtualTime { ticks: 1 },
-            },
-            Vec::new(),
-        ),
-        reply: reverse_continue_reply,
-    }) {
-        panic!("reverse-continue with no matching prefix should complete: {error}");
-    }
-    assert!(
-        receive_reply(reverse_continue_receiver)
-            .await
-            .matched
-            .is_none()
-    );
+    let reverse_continue = engine
+        .apply_reply(|reply| SessionCommand::DebugReverseContinue {
+            request: DebugReverseContinueRequest::new(
+                second.clone(),
+                Condition::At {
+                    at: VirtualTime { ticks: 1 },
+                },
+                Vec::new(),
+            ),
+            reply,
+        })
+        .await;
+    assert!(reverse_continue.matched.is_none());
     assert!(!engine.debug_branch_required());
 
-    let (goto_reply, goto_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::DebugGoto {
-        request: DebugGotoRequest::at_configuration(second.clone(), first.clone()),
-        reply: goto_reply,
-    }) {
-        panic!("debug goto should delegate to restore-plus-replay: {error}");
-    }
-    let goto = receive_reply(goto_receiver).await;
+    let goto = engine
+        .apply_reply(|reply| SessionCommand::DebugGoto {
+            request: DebugGotoRequest::at_configuration(second.clone(), first.clone()),
+            reply,
+        })
+        .await;
     assert_eq!(goto.target_configuration, first.id());
     assert_eq!(engine.configuration().id(), first.id());
     assert_eq!(
@@ -668,20 +787,11 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
             operation: "continue"
         }
     ));
-    let canonical_guest = match GuestIntrospectionRecord::new(
-        1,
-        crucible_qemu_protocol::guest_introspection::GuestIntrospectionMessage::Close,
-    ) {
-        Ok(record) => record,
-        Err(error) => panic!("guest-introspection fixture must be valid: {error}"),
-    };
     let canonical_guest_error = engine
         .apply_command(SessionCommand::GuestIntrospection {
-            node: NodeId {
-                name: String::from("node-a"),
-            },
+            node: node_id("node-a"),
             channel_id: 1,
-            request: Some(canonical_guest),
+            request: Some(close_guest_introspection_record()),
             reply: CommandReply::discard(),
         })
         .expect_err("canonical guest introspection must require an explicit debug fork");
@@ -700,14 +810,12 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
     .with_action(DebugNonCanonicalBranchAction::guest_introspection(node_id(
         "node-a",
     )));
-    let (branch_reply, branch_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::DebugForkNonCanonical {
-        request: branch_request,
-        reply: branch_reply,
-    }) {
-        panic!("non-canonical debug branch should clear forward guard: {error}");
-    }
-    let branch = receive_reply(branch_receiver).await;
+    let branch = engine
+        .apply_reply(|reply| SessionCommand::DebugForkNonCanonical {
+            request: branch_request,
+            reply,
+        })
+        .await;
     assert!(branch.proves_non_canonical_debug_branch());
     assert!(
         branch
@@ -719,18 +827,21 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
     assert_eq!(branch_entries.len(), 1);
     assert_eq!(branch_entries[0].sequence(), 0);
     let branch_count = engine.graph.debug_non_canonical_branch_count();
+
+    let frontier = engine.frontier();
+    let operator_continue_branch = || SessionCommand::DebugForkNonCanonical {
+        request: DebugNonCanonicalBranchRequest::new(
+            first.clone(),
+            frontier,
+            DebugNonCanonicalBranchTrigger::OperatorContinue,
+        )
+        .with_action(DebugNonCanonicalBranchAction::operator_control(
+            DebugOperatorControlKind::Continue,
+        )),
+        reply: CommandReply::discard(),
+    };
     let stale_prefix_error = engine
-        .apply_command(SessionCommand::DebugForkNonCanonical {
-            request: DebugNonCanonicalBranchRequest::new(
-                first.clone(),
-                engine.frontier(),
-                DebugNonCanonicalBranchTrigger::OperatorContinue,
-            )
-            .with_action(DebugNonCanonicalBranchAction::operator_control(
-                DebugOperatorControlKind::Continue,
-            )),
-            reply: CommandReply::discard(),
-        })
+        .apply_command(operator_continue_branch())
         .expect_err("direct branch without a nonzero event-log prefix must fail first");
     assert!(matches!(
         stale_prefix_error,
@@ -745,21 +856,9 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
         branch_count,
         "prefix mismatch must not mutate graph branch metadata"
     );
+
     let malformed_prefix_error = engine
-        .apply_command_with_event_log(
-            SessionCommand::DebugForkNonCanonical {
-                request: DebugNonCanonicalBranchRequest::new(
-                    first.clone(),
-                    engine.frontier(),
-                    DebugNonCanonicalBranchTrigger::OperatorContinue,
-                )
-                .with_action(DebugNonCanonicalBranchAction::operator_control(
-                    DebugOperatorControlKind::Continue,
-                )),
-                reply: CommandReply::discard(),
-            },
-            &[test_event_log_entry(7)],
-        )
+        .apply_command_with_event_log(operator_continue_branch(), &[test_event_log_entry(7)])
         .expect_err("same-length malformed branch prefix must fail before graph mutation");
     assert!(matches!(
         malformed_prefix_error,
@@ -774,17 +873,13 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
         branch_count,
         "malformed same-length prefix must not mutate graph branch metadata"
     );
-    let unauthorized_record = GuestIntrospectionRecord::new(
-        1,
-        crucible_qemu_protocol::guest_introspection::GuestIntrospectionMessage::Close,
-    )
-    .unwrap_or_else(|error| panic!("guest-introspection fixture must be valid: {error}"));
+
     let unauthorized_error = engine
         .apply_command_with_event_log(
             SessionCommand::GuestIntrospection {
                 node: node_id("guest-disabled"),
                 channel_id: 1,
-                request: Some(unauthorized_record),
+                request: Some(close_guest_introspection_record()),
                 reply: CommandReply::discard(),
             },
             &branch_entries,
@@ -792,24 +887,15 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
         .expect_err("guest introspection must require explicit white-box authorization");
     assert!(matches!(
         unauthorized_error,
-        SessionError::GuestIntrospectionNotAuthorized { node }
-            if node == "guest-disabled"
+        SessionError::GuestIntrospectionNotAuthorized { node } if node == "guest-disabled"
     ));
-    let guest_record = match GuestIntrospectionRecord::new(
-        1,
-        crucible_qemu_protocol::guest_introspection::GuestIntrospectionMessage::Close,
-    ) {
-        Ok(record) => record,
-        Err(error) => panic!("guest-introspection fixture must be valid: {error}"),
-    };
+
     let guest_error = engine
         .apply_command_with_event_log(
             SessionCommand::GuestIntrospection {
-                node: NodeId {
-                    name: String::from("node-a"),
-                },
+                node: node_id("node-a"),
                 channel_id: 1,
-                request: Some(guest_record),
+                request: Some(close_guest_introspection_record()),
                 reply: CommandReply::discard(),
             },
             &branch_entries,
@@ -821,30 +907,25 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
             capability: "send_guest_introspection"
         }))
     ));
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("continue after non-canonical branch marker should be accepted: {error}");
-    }
+    engine.cont();
 
-    let (reverse_step_reply, reverse_step_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::DebugReverseStep {
-        request: DebugReverseStepRequest::new(
-            first.clone(),
-            DebugReverseStepGrain::Instruction,
-            Vec::new(),
-        ),
-        reply: reverse_step_reply,
-    }) {
-        panic!("reverse-step should delegate through debug goto: {error}");
-    }
-    let reverse_step = receive_reply(reverse_step_receiver).await;
+    let reverse_step = engine
+        .apply_reply(|reply| SessionCommand::DebugReverseStep {
+            request: DebugReverseStepRequest::new(
+                first.clone(),
+                DebugReverseStepGrain::Instruction,
+                Vec::new(),
+            ),
+            reply,
+        })
+        .await;
     assert_eq!(reverse_step.target_configuration, root.id());
     assert!(reverse_step.realized_by_goto());
     assert_eq!(engine.configuration().id(), root.id());
     assert!(engine.debug_branch_required());
     assert!(engine.boundary_control_log().is_empty());
-    if let Err(error) = engine.apply_command(SessionCommand::Stop) {
-        panic!("stop after debug reposition should be accepted: {error}");
-    }
+
+    engine.apply(SessionCommand::Stop);
     let terminal_continue = engine
         .apply_command(SessionCommand::Continue)
         .expect_err("terminal continue should fail as invalid transition, not debug guard");
@@ -857,7 +938,7 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
 #[tokio::test]
 async fn rejected_debug_runtime_reposition_preserves_session_transaction() {
     let (_root, first, second, graph) = debug_time_travel_fixture();
-    let mut engine = Engine::new(
+    let mut engine = SessionTestRig::from_engine(Engine::new(
         second.clone(),
         graph,
         RejectingDebugRepositionLoop {
@@ -865,21 +946,10 @@ async fn rejected_debug_runtime_reposition_preserves_session_transaction() {
             acquire_attempts: 0,
             release_attempts: 0,
         },
-    );
+    ));
+    engine.start();
+    let _attach = engine.attach_gdb("guest-a", "127.0.0.1:9000").await;
 
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("debug fixture should instantiate: {error}");
-    }
-    let (attach_reply, attach_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::AttachGdb {
-        node: node_id("guest-a"),
-        listen: gdb_listen("127.0.0.1:9000"),
-        debug_genesis: None,
-        reply: attach_reply,
-    }) {
-        panic!("attach-gdb should use the loop gdbstub capability: {error}");
-    }
-    let _attach = receive_reply(attach_receiver).await;
     let active_guest_channel = (node_id("guest-a"), 41);
     engine
         .begin_guest_channel_run()
@@ -916,21 +986,13 @@ async fn rejected_debug_runtime_reposition_preserves_session_transaction() {
 #[tokio::test]
 async fn mismatched_debug_runtime_evidence_fails_closed_without_committing_model_state() {
     let (_root, first, second, graph) = debug_time_travel_fixture();
-    let mut engine = Engine::new(second.clone(), graph, MismatchingDebugRepositionLoop);
-
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("debug fixture should instantiate: {error}");
-    }
-    let (attach_reply, attach_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::AttachGdb {
-        node: node_id("guest-a"),
-        listen: gdb_listen("127.0.0.1:9000"),
-        debug_genesis: None,
-        reply: attach_reply,
-    }) {
-        panic!("attach-gdb should use the loop gdbstub capability: {error}");
-    }
-    let _attach = receive_reply(attach_receiver).await;
+    let mut engine = SessionTestRig::from_engine(Engine::new(
+        second.clone(),
+        graph,
+        MismatchingDebugRepositionLoop,
+    ));
+    engine.start();
+    let _attach = engine.attach_gdb("guest-a", "127.0.0.1:9000").await;
 
     let before_snapshot = engine.snapshot();
     let before_runtime = engine.runtime.clone();
@@ -960,29 +1022,21 @@ async fn mismatched_debug_runtime_evidence_fails_closed_without_committing_model
 #[tokio::test]
 async fn actor_debug_noncanonical_branch_appends_visible_event_log_marker() {
     let (root, first, second, graph) = debug_time_travel_fixture();
-    let engine = Engine::new(second.clone(), graph, DebugGdbLoop);
-    let (_sender, receiver) = mpsc::channel(4);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor =
+        SessionTestRig::from_engine(Engine::new(second.clone(), graph, DebugGdbLoop)).into_actor(4);
 
-    if let Err(error) = actor
+    actor
         .apply_command_without_spawning_forks(SessionCommand::Start)
         .await
-    {
-        panic!("debug actor fixture should instantiate: {error}");
-    }
-    let (attach_reply, attach_receiver) = CommandReply::channel();
-    if let Err(error) = actor
-        .apply_command_without_spawning_forks(SessionCommand::AttachGdb {
+        .unwrap_or_else(|error| panic!("debug actor fixture should instantiate: {error}"));
+    let attach = actor
+        .apply_without_spawning_forks_reply(|reply| SessionCommand::AttachGdb {
             node: node_id("guest-a"),
             listen: gdb_listen("127.0.0.1:9000"),
             debug_genesis: None,
-            reply: attach_reply,
+            reply,
         })
-        .await
-    {
-        panic!("debug actor should attach gdb: {error}");
-    }
-    let attach = receive_reply(attach_receiver).await;
+        .await;
     assert_eq!(attach.configuration, second.id());
 
     let mut unread_stream = actor.event_log_stream(EventLogCursor::new(0));
@@ -1003,19 +1057,14 @@ async fn actor_debug_noncanonical_branch_appends_visible_event_log_marker() {
     }
     assert_eq!(past_stream.cursor(), EventLogCursor::new(2));
 
-    let (goto_reply, goto_receiver) = CommandReply::channel();
-    if let Err(error) = actor
-        .apply_command_without_spawning_forks(SessionCommand::DebugGoto {
+    let goto = actor
+        .apply_without_spawning_forks_reply(|reply| SessionCommand::DebugGoto {
             // The actor replaces this stale caller-supplied current coordinate
             // with its authoritative engine configuration before dispatch.
             request: DebugGotoRequest::at_configuration(root.clone(), first.clone()),
-            reply: goto_reply,
+            reply,
         })
-        .await
-    {
-        panic!("debug goto should rewind actor to first prefix: {error}");
-    }
-    let goto = receive_reply(goto_receiver).await;
+        .await;
     assert_eq!(goto.target_configuration, first.id());
     assert_eq!(actor.engine.event_log_len(), 0);
 
@@ -1027,52 +1076,28 @@ async fn actor_debug_noncanonical_branch_appends_visible_event_log_marker() {
     .with_action(DebugNonCanonicalBranchAction::operator_control(
         DebugOperatorControlKind::Continue,
     ));
-    let (branch_reply, branch_receiver) = CommandReply::channel();
-    if let Err(error) = actor
-        .apply_command_without_spawning_forks(SessionCommand::DebugForkNonCanonical {
+    let branch = actor
+        .apply_without_spawning_forks_reply(|reply| SessionCommand::DebugForkNonCanonical {
             request: branch_request,
-            reply: branch_reply,
+            reply,
         })
-        .await
-    {
-        panic!("debug branch should append through actor event log: {error}");
-    }
-    let branch = receive_reply(branch_receiver).await;
+        .await;
     assert!(branch.proves_non_canonical_debug_branch());
     let marker = branch.branch.fork_marker.entry.clone();
     let mut replay = actor.event_log_stream(EventLogCursor::new(0));
-    let frame = replay
-        .recv()
-        .await
-        .expect("event-log stream should not lag")
-        .expect("debug branch marker should be visible after stale future truncation");
-    assert_eq!(frame.cursor, EventLogCursor::new(0));
-    assert!(frame.generation > 0);
-    assert_eq!(frame.entry, marker);
-    assert_ne!(frame.entry, test_event_log_entry(0));
-    assert_ne!(frame.entry, test_event_log_entry(1));
 
-    let unread_frame = unread_stream
-        .recv()
-        .await
-        .expect("unread active stream should not lag")
-        .expect("unread active stream should receive the replacement marker");
-    assert_eq!(unread_frame.cursor, EventLogCursor::new(0));
-    assert!(unread_frame.generation > 0);
-    assert_eq!(unread_frame.entry, marker);
-    assert_ne!(unread_frame.entry, test_event_log_entry(0));
-    assert_ne!(unread_frame.entry, test_event_log_entry(1));
-
-    let past_frame = past_stream
-        .recv()
-        .await
-        .expect("past active stream should not lag")
-        .expect("past active stream should receive the replacement marker");
-    assert_eq!(past_frame.cursor, EventLogCursor::new(0));
-    assert!(past_frame.generation > 0);
-    assert_eq!(past_frame.entry, marker);
-    assert_ne!(past_frame.entry, test_event_log_entry(0));
-    assert_ne!(past_frame.entry, test_event_log_entry(1));
+    for stream in [&mut replay, &mut unread_stream, &mut past_stream] {
+        let frame = stream
+            .recv()
+            .await
+            .expect("stream should not lag")
+            .expect("stream should receive replacement marker");
+        assert_eq!(frame.cursor, EventLogCursor::new(0));
+        assert!(frame.generation > 0);
+        assert_eq!(frame.entry, marker);
+        assert_ne!(frame.entry, test_event_log_entry(0));
+        assert_ne!(frame.entry, test_event_log_entry(1));
+    }
 
     assert_eq!(actor.event_log.len(), 1);
     assert_eq!(actor.condition_event_log.len(), 1);
@@ -1086,9 +1111,8 @@ async fn actor_debug_noncanonical_branch_appends_visible_event_log_marker() {
 #[test]
 fn actor_debug_history_indexes_each_emitted_decision_prefix() {
     let (root, first, second, graph) = debug_time_travel_fixture();
-    let engine = Engine::new(second.clone(), graph, DebugGdbLoop);
-    let (_sender, receiver) = mpsc::channel(4);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor =
+        SessionTestRig::from_engine(Engine::new(second.clone(), graph, DebugGdbLoop)).into_actor(4);
     actor.debug_index_configuration = root.clone();
     let decisions = second.schedule.decisions();
     let entries = vec![
@@ -1129,9 +1153,8 @@ fn actor_debug_history_indexes_each_emitted_decision_prefix() {
 #[test]
 fn actor_non_advancing_command_preserves_future_coordinate_indexes() {
     let (_root, _first, second, graph) = debug_time_travel_fixture();
-    let engine = Engine::new(second.clone(), graph, DebugGdbLoop);
-    let (_sender, receiver) = mpsc::channel(4);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor =
+        SessionTestRig::from_engine(Engine::new(second.clone(), graph, DebugGdbLoop)).into_actor(4);
     actor.condition_event_log = vec![test_event_log_entry(0), test_event_log_entry(1)];
     actor.debug_event_coordinates = BTreeMap::from([(0, second.clone()), (1, second)]);
     actor.engine.event_log_len = 1;
@@ -1149,8 +1172,7 @@ async fn resumed_actor_rejects_reverse_event_history_before_its_floor() {
     let (_root, _first, second, graph) = debug_time_travel_fixture();
     let mut engine = Engine::new(second.clone(), graph, DebugGdbLoop);
     engine.event_log_len = 7;
-    let (_sender, receiver) = mpsc::channel(4);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor = SessionTestRig::from_engine(engine).into_actor(4);
     let (reply, receiver) = CommandReply::channel();
     let error = actor
         .apply_command_without_spawning_forks(SessionCommand::DebugReverseStep {
@@ -1178,12 +1200,7 @@ async fn resumed_actor_rejects_reverse_event_history_before_its_floor() {
 
 #[tokio::test]
 async fn session_command_rejections_complete_reply_oneshots_without_side_effects() {
-    let scenario = generated_scenario(27);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let engine = Engine::new(config, graph, StubLoop);
-    let (_sender, receiver) = mpsc::channel(4);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor = SessionTestRig::from_seed(27, StubLoop).into_actor(4);
     let before = actor.engine().snapshot();
     let (reply, reply_receiver) = CommandReply::channel();
     let command = SessionCommand::Fork {
@@ -1205,11 +1222,7 @@ async fn session_command_rejections_complete_reply_oneshots_without_side_effects
 
 #[tokio::test]
 async fn session_command_terminal_drain_completes_queued_replies() {
-    let scenario = generated_scenario(28);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let engine = Engine::new(config, graph, StubLoop);
-    let (sender, receiver) = mpsc::channel(8);
+    let actor_rig = SessionTestRig::from_seed(28, StubLoop).into_actor(8);
     let (fork_reply, fork_receiver) = CommandReply::channel();
     let (set_reply, set_receiver) = CommandReply::channel();
     let (remove_reply, remove_receiver) = CommandReply::channel();
@@ -1238,34 +1251,28 @@ async fn session_command_terminal_drain_completes_queued_replies() {
         rejected_remove.clone(),
         rejected_savepoint.clone(),
     ] {
-        if let Err(error) = sender.send(command).await {
-            panic!("terminal-drain command should enqueue: {error}");
-        }
+        actor_rig.send(command).await;
     }
 
-    let report = match SessionActor::new(engine, receiver).run().await {
-        Ok(report) => report,
-        Err(error) => panic!("actor should report after draining terminal commands: {error}"),
-    };
+    let report = actor_rig.actor.run().await.unwrap_or_else(|error| {
+        panic!("actor should report after draining terminal commands: {error}")
+    });
 
     let fork = receive_reply(fork_receiver).await;
     assert_eq!(fork.checkpoint, report.final_snapshot.configuration.id());
     assert_eq!(fork.configuration, report.final_snapshot.configuration.id());
-    let error = receive_reply_error::<BreakpointId>(set_receiver).await;
     assert_rejection_names_state_and_command(
-        error,
+        receive_reply_error::<BreakpointId>(set_receiver).await,
         report.final_snapshot.state.clone(),
         rejected_set,
     );
-    let error = receive_reply_error::<bool>(remove_receiver).await;
     assert_rejection_names_state_and_command(
-        error,
+        receive_reply_error::<bool>(remove_receiver).await,
         report.final_snapshot.state.clone(),
         rejected_remove,
     );
-    let error = receive_reply_error::<SavepointInfo>(savepoint_receiver).await;
     assert_rejection_names_state_and_command(
-        error,
+        receive_reply_error::<SavepointInfo>(savepoint_receiver).await,
         report.final_snapshot.state,
         rejected_savepoint,
     );
@@ -1273,68 +1280,34 @@ async fn session_command_terminal_drain_completes_queued_replies() {
 
 #[tokio::test]
 async fn session_command_running_actor_acknowledges_local_boundary_replies_immediately() {
-    let scenario = generated_scenario(29);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, StubLoop);
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("start should instantiate runtime: {error}");
-    }
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("continue should enter running state: {error}");
-    }
-    let (sender, receiver) = mpsc::channel(4);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor = SessionTestRig::running(29, StubLoop).into_actor(4);
 
-    let breakpoint = BreakpointSpec::suspend_once(Condition::Quiescent);
-    let (set_reply, set_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::SetBreakpoint {
-            spec: breakpoint,
-            reply: set_reply,
+    let breakpoint_id = actor
+        .send_and_run_once(|reply| SessionCommand::SetBreakpoint {
+            spec: BreakpointSpec::suspend_once(Condition::Quiescent),
+            reply,
         })
-        .await
-    {
-        panic!("set-breakpoint command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running set-breakpoint should complete locally: {error}");
-    }
-    let breakpoint_id = receive_reply(set_receiver).await;
+        .await;
     assert_eq!(actor.control_acknowledgements(), 1);
     assert_eq!(actor.engine().quanta(), 0);
 
-    let (remove_reply, remove_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::RemoveBreakpoint {
-            id: breakpoint_id,
-            reply: remove_reply,
-        })
-        .await
-    {
-        panic!("remove-breakpoint command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running remove-breakpoint should complete locally: {error}");
-    }
-    assert!(receive_reply(remove_receiver).await);
+    assert!(
+        actor
+            .send_and_run_once(|reply| SessionCommand::RemoveBreakpoint {
+                id: breakpoint_id,
+                reply,
+            })
+            .await
+    );
     assert_eq!(actor.control_acknowledgements(), 2);
     assert_eq!(actor.engine().quanta(), 0);
 
-    let (savepoint_reply, savepoint_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::CreateSavepoint {
+    let savepoint = actor
+        .send_and_run_once(|reply| SessionCommand::CreateSavepoint {
             label: String::from("running-local-savepoint"),
-            reply: savepoint_reply,
+            reply,
         })
-        .await
-    {
-        panic!("savepoint command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running savepoint should complete locally: {error}");
-    }
-    let savepoint = receive_reply(savepoint_receiver).await;
+        .await;
     assert_eq!(savepoint.label, "running-local-savepoint");
     assert_eq!(actor.control_acknowledgements(), 3);
     assert_eq!(actor.engine().quanta(), 0);
@@ -1343,92 +1316,43 @@ async fn session_command_running_actor_acknowledges_local_boundary_replies_immed
 
 #[tokio::test]
 async fn running_boundary_commands_record_deterministic_control_log() {
-    let scenario = generated_scenario(35);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
     let control_batches = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = Engine::new(
-        config,
-        graph,
-        RecordingLoop::new(Arc::clone(&control_batches)),
-    );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("start should instantiate runtime: {error}");
-    }
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("continue should enter running state: {error}");
-    }
-    let (sender, receiver) = mpsc::channel(16);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut actor = SessionTestRig::running(35, RecordingLoop::new(Arc::clone(&control_batches)))
+        .into_actor(16);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("initial running iteration should establish a nonzero boundary: {error}");
-    }
+    actor.run_once().await;
     assert_eq!(actor.engine().quanta(), 1);
 
-    let breakpoint = BreakpointSpec::suspend_once(Condition::Quiescent);
-    let (set_reply, set_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::SetBreakpoint {
-            spec: breakpoint,
-            reply: set_reply,
+    let breakpoint_id = actor
+        .send_and_run_once(|reply| SessionCommand::SetBreakpoint {
+            spec: BreakpointSpec::suspend_once(Condition::Quiescent),
+            reply,
         })
-        .await
-    {
-        panic!("set-breakpoint command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running set-breakpoint should be applied at a boundary: {error}");
-    }
-    let breakpoint_id = receive_reply(set_receiver).await;
-
-    let (remove_reply, remove_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::RemoveBreakpoint {
-            id: breakpoint_id,
-            reply: remove_reply,
-        })
-        .await
-    {
-        panic!("remove-breakpoint command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running remove-breakpoint should be applied at a boundary: {error}");
-    }
-    assert!(receive_reply(remove_receiver).await);
-
-    let (savepoint_reply, savepoint_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::CreateSavepoint {
-            label: String::from("boundary-log-savepoint"),
-            reply: savepoint_reply,
-        })
-        .await
-    {
-        panic!("savepoint command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running savepoint should be applied at a boundary: {error}");
-    }
+        .await;
+    assert!(
+        actor
+            .send_and_run_once(|reply| SessionCommand::RemoveBreakpoint {
+                id: breakpoint_id,
+                reply,
+            })
+            .await
+    );
     assert_eq!(
-        receive_reply(savepoint_receiver).await.label,
+        actor
+            .send_and_run_once(|reply| SessionCommand::CreateSavepoint {
+                label: String::from("boundary-log-savepoint"),
+                reply,
+            })
+            .await
+            .label,
         "boundary-log-savepoint"
     );
-
-    let (fork_reply, fork_receiver) = CommandReply::channel();
-    if let Err(error) = sender
-        .send(SessionCommand::Fork {
+    let fork = actor
+        .send_and_run_once(|reply| SessionCommand::Fork {
             from: CheckpointRef::Current,
-            reply: fork_reply,
+            reply,
         })
-        .await
-    {
-        panic!("fork command should enqueue: {error}");
-    }
-    if let Err(error) = actor.run_once().await {
-        panic!("running fork should pause and resolve at a boundary: {error}");
-    }
-    let fork = receive_reply(fork_receiver).await;
+        .await;
     assert_eq!(fork.checkpoint, actor.engine().configuration().id());
     assert_eq!(fork.configuration, actor.engine().configuration().id());
 
@@ -1460,21 +1384,10 @@ async fn running_boundary_commands_record_deterministic_control_log() {
 
 #[tokio::test]
 async fn paused_boundary_mutators_apply_and_record_control_log() {
-    let scenario = generated_scenario(43);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
     let control_batches = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = Engine::new(
-        config,
-        graph,
-        RecordingLoop::new(Arc::clone(&control_batches)),
-    );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("start should instantiate runtime: {error}");
-    }
+    let engine = SessionTestRig::started(43, RecordingLoop::new(Arc::clone(&control_batches)));
 
-    let log = engine.boundary_control_log();
-    assert!(log.is_empty());
+    assert!(engine.boundary_control_log().is_empty());
     assert!(recorded_control_batches(&control_batches).is_empty());
     assert_eq!(engine.pending_control_len(), 0);
     assert!(matches!(
@@ -1489,17 +1402,16 @@ async fn paused_boundary_mutators_apply_and_record_control_log() {
 fn control_replay_artifact_rejects_final_snapshot_mismatch() {
     let scenario = generated_scenario(46);
     let initial = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut interactive = Engine::new(initial.clone(), graph, ControlSensitiveLoop::default());
-    if let Err(error) = interactive.apply_command(SessionCommand::Start) {
-        panic!("interactive replay producer should instantiate: {error}");
-    }
-    if let Err(error) = interactive.apply_command(SessionCommand::Continue) {
-        panic!("interactive replay producer should run: {error}");
-    }
-    if let Err(error) = interactive.step_quantum() {
-        panic!("producer quantum should establish a replay boundary: {error}");
-    }
+    let mut interactive = SessionTestRig::from_engine(Engine::new(
+        initial.clone(),
+        graph_with_baked_genesis(&scenario),
+        ControlSensitiveLoop::default(),
+    ));
+    interactive.start();
+    interactive.cont();
+    interactive.step_quantum().unwrap_or_else(|error| {
+        panic!("producer quantum should establish a replay boundary: {error}")
+    });
     let mut artifact = interactive.control_replay_artifact(initial);
     artifact.final_snapshot.event_log_len += 1;
 
@@ -1508,12 +1420,9 @@ fn control_replay_artifact_rejects_final_snapshot_mismatch() {
         graph_with_baked_genesis(&scenario),
         ControlSensitiveLoop::default(),
     );
-    let error = match replay_engine.replay_control_replay_artifact(&artifact) {
-        Ok(snapshot) => {
-            panic!("final-snapshot-mismatched artifact should reject, got {snapshot:?}")
-        }
-        Err(error) => error,
-    };
+    let error = replay_engine
+        .replay_control_replay_artifact(&artifact)
+        .expect_err("final-snapshot-mismatched artifact should reject");
 
     let SessionError::ControlReplayFinalSnapshotMismatch { expected, actual } = error else {
         panic!("expected final snapshot mismatch, got {error:?}");
@@ -1531,13 +1440,10 @@ fn control_replay_reconstructs_every_step_mode_without_partial_dispatch() {
     let graph = graph_with_baked_genesis(&scenario);
 
     for mode in StepMode::ALL {
-        let mut producer = Engine::new(initial.clone(), graph.clone(), StubLoop);
-        if let Err(error) = producer.apply_command(SessionCommand::Start) {
-            panic!("{mode:?} replay producer should instantiate: {error}");
-        }
-        if let Err(error) = producer.apply_command(SessionCommand::Step { mode }) {
-            panic!("{mode:?} replay producer should accept the step: {error}");
-        }
+        let mut producer =
+            SessionTestRig::from_engine(Engine::new(initial.clone(), graph.clone(), StubLoop));
+        producer.start();
+        producer.apply(SessionCommand::Step { mode });
         let artifact = producer.control_replay_artifact(initial.clone());
 
         let mut replay = Engine::new(initial.clone(), graph.clone(), StubLoop);
@@ -1554,23 +1460,17 @@ fn control_replay_reconstructs_every_step_mode_without_partial_dispatch() {
 async fn actor_control_replay_publishes_exact_logs_and_stays_terminal_observable() {
     let scenario = generated_scenario(4_604);
     let initial = Configuration::genesis(scenario.clone());
-    let mut producer = Engine::new(
+    let mut producer = SessionTestRig::from_engine(Engine::new(
         initial.clone(),
         graph_with_baked_genesis(&scenario),
         ControlSensitiveLoop::default(),
-    );
-    if let Err(error) = producer.apply_command(SessionCommand::Start) {
-        panic!("interactive replay producer should instantiate: {error}");
-    }
-    if let Err(error) = producer.apply_command(SessionCommand::Continue) {
-        panic!("interactive replay producer should run: {error}");
-    }
-    if let Err(error) = producer.step_quantum() {
-        panic!("interactive replay producer should establish a boundary: {error}");
-    }
-    if let Err(error) = producer.apply_command(SessionCommand::Stop) {
-        panic!("interactive replay producer should stop: {error}");
-    }
+    ));
+    producer.start();
+    producer.cont();
+    producer.step_quantum().unwrap_or_else(|error| {
+        panic!("interactive replay producer should establish a boundary: {error}")
+    });
+    producer.apply(SessionCommand::Stop);
     let artifact = producer.control_replay_artifact(initial.clone());
 
     let replay_engine = Engine::new(
@@ -1620,36 +1520,17 @@ async fn actor_control_replay_publishes_exact_logs_and_stays_terminal_observable
 
 #[tokio::test]
 async fn pause_and_stop_take_effect_at_boundary_without_extra_quantum() {
-    for command in [SessionCommand::Pause, SessionCommand::Stop] {
-        let scenario = generated_scenario(36);
-        let config = Configuration::genesis(scenario.clone());
-        let graph = graph_with_baked_genesis(&scenario);
+    for (command, expected_shutdowns) in [(SessionCommand::Pause, 0), (SessionCommand::Stop, 1)] {
         let shutdowns = Arc::new(AtomicU64::new(0));
-        let mut engine = Engine::new(config, graph, ShutdownLoop::new(Arc::clone(&shutdowns)));
-        if let Err(error) = engine.apply_command(SessionCommand::Start) {
-            panic!("start should instantiate runtime: {error}");
-        }
-        if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-            panic!("continue should enter running state: {error}");
-        }
-        let (sender, receiver) = mpsc::channel(2);
-        let mut actor = SessionActor::new(engine, receiver);
-        if let Err(error) = sender.send(command.clone()).await {
-            panic!("boundary command should enqueue: {error}");
-        }
-
-        if let Err(error) = actor.run_once().await {
-            panic!("{command:?} should be serviced at the next boundary check: {error}");
-        }
+        let mut actor =
+            SessionTestRig::running(36, ShutdownLoop::new(Arc::clone(&shutdowns))).into_actor(2);
+        actor.send(command.clone()).await;
+        actor.run_once().await;
 
         assert_eq!(actor.engine().quanta(), 0);
         let log = actor.engine().boundary_control_log();
         assert_eq!(log.len(), 1);
         assert_boundary_log_entry(&log[0], 1, SessionCommandKind::from(&command), None);
-        let expected_shutdowns = match &command {
-            SessionCommand::Stop => 1,
-            _ => 0,
-        };
         match &command {
             SessionCommand::Pause => assert!(matches!(
                 actor.engine().state(),
@@ -1672,53 +1553,22 @@ async fn pause_and_stop_take_effect_at_boundary_without_extra_quantum() {
 #[tokio::test]
 async fn breakpoint_suspend_uses_shared_condition_and_preserves_canonical_log() {
     let baseline_entries = {
-        let scenario = generated_scenario(38);
-        let config = Configuration::genesis(scenario.clone());
-        let graph = graph_with_baked_genesis(&scenario);
-        let mut engine = Engine::new(config, graph, ScriptedStepLoop::default());
-        if let Err(error) = engine.apply_command(SessionCommand::Start) {
-            panic!("baseline start should instantiate runtime: {error}");
-        }
-        if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-            panic!("baseline continue should enter running state: {error}");
-        }
-        let (_sender, receiver) = mpsc::channel(1);
-        let mut actor = SessionActor::new(engine, receiver);
-        if let Err(error) = actor.run_once().await {
-            panic!("baseline actor should drive one quantum: {error}");
-        }
+        let mut actor = SessionTestRig::running(38, ScriptedStepLoop::default()).into_actor(1);
+        actor.run_once().await;
         actor.event_log.lock_entries().clone()
     };
 
-    let scenario = generated_scenario(38);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, ScriptedStepLoop::default());
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("breakpoint start should instantiate runtime: {error}");
-    }
+    let mut rig = SessionTestRig::started(38, ScriptedStepLoop::default());
     let predicate = Predicate::all_of(vec![
         Predicate::once(Predicate::at(VirtualTime { ticks: 1 })),
         Predicate::not(Predicate::at(VirtualTime { ticks: 2 })),
     ]);
-    let breakpoint = BreakpointSpec::suspend_once(predicate.clone());
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint.clone(),
-        reply,
-    }) {
-        panic!("breakpoint should register before continue: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let breakpoint_id = rig
+        .set_breakpoint(BreakpointSpec::suspend_once(predicate.clone()))
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("breakpoint actor should drive one quantum: {error}");
-    }
+    actor.run_once().await;
 
     assert_eq!(
         actor.engine().state(),
@@ -1747,150 +1597,67 @@ async fn breakpoint_suspend_uses_shared_condition_and_preserves_canonical_log() 
 
 #[tokio::test]
 async fn repeatable_trace_breakpoint_fires_on_false_to_true_transitions() {
-    let scenario = generated_scenario(39);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, ScriptedStepLoop::default());
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("trace breakpoint start should instantiate runtime: {error}");
-    }
-    let predicate = Predicate::any_of(vec![
-        Predicate::at(VirtualTime { ticks: 1 }),
-        Predicate::at(VirtualTime { ticks: 3 }),
-    ]);
-    let breakpoint = BreakpointSpec {
-        predicate,
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::Repeatable,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("trace breakpoint should register before continue: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("trace breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut rig = SessionTestRig::started(39, ScriptedStepLoop::default());
+    let breakpoint_id = rig
+        .set_breakpoint(trace_repeatable(Predicate::any_of(vec![
+            Predicate::at(VirtualTime { ticks: 1 }),
+            Predicate::at(VirtualTime { ticks: 3 }),
+        ])))
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("first trace quantum should run: {error}");
-    }
+    actor.run_once().await;
     assert_eq!(actor.engine().breakpoint_firings().len(), 1);
     assert!(matches!(actor.engine().state(), EngineState::Running));
 
-    if let Err(error) = actor.run_once().await {
-        panic!("second trace quantum should run: {error}");
-    }
+    actor.run_once().await;
     assert_eq!(actor.engine().breakpoint_firings().len(), 1);
     assert!(actor.engine().breakpoints().get(breakpoint_id).is_some());
 
-    if let Err(error) = actor.run_once().await {
-        panic!("third trace quantum should run: {error}");
-    }
-    assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
-        vec![breakpoint_id, breakpoint_id]
-    );
+    actor.run_once().await;
+    assert_eq!(actor.fired_ids(), vec![breakpoint_id, breakpoint_id]);
     assert!(matches!(actor.engine().state(), EngineState::Running));
 }
 
 #[tokio::test]
 async fn breakpoint_once_combinator_latches_across_boundaries() {
-    let scenario = generated_scenario(40);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, ScriptedStepLoop::default());
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("once breakpoint start should instantiate runtime: {error}");
-    }
-    let predicate = Predicate::all_of(vec![
-        Predicate::once(Predicate::at(VirtualTime { ticks: 1 })),
-        Predicate::at(VirtualTime { ticks: 3 }),
-    ]);
-    let breakpoint = BreakpointSpec {
-        predicate,
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::Repeatable,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("once breakpoint should register before continue: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("once breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut rig = SessionTestRig::started(40, ScriptedStepLoop::default());
+    let breakpoint_id = rig
+        .set_breakpoint(trace_repeatable(Predicate::all_of(vec![
+            Predicate::once(Predicate::at(VirtualTime { ticks: 1 })),
+            Predicate::at(VirtualTime { ticks: 3 }),
+        ])))
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
-    for quantum in 1..=2 {
-        if let Err(error) = actor.run_once().await {
-            panic!("once breakpoint quantum {quantum} should run: {error}");
-        }
+    for _ in 1..=2 {
+        actor.run_once().await;
         assert!(actor.engine().breakpoint_firings().is_empty());
     }
 
-    if let Err(error) = actor.run_once().await {
-        panic!("once breakpoint third quantum should run: {error}");
-    }
+    actor.run_once().await;
 
-    assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
-        vec![breakpoint_id]
-    );
+    assert_eq!(actor.fired_ids(), vec![breakpoint_id]);
     assert!(matches!(actor.engine().state(), EngineState::Running));
 }
 
 #[tokio::test]
 async fn unsupported_breakpoint_action_fails_loudly() {
-    let scenario = generated_scenario(42);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, ScriptedStepLoop::default());
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("unsupported-action breakpoint start should instantiate runtime: {error}");
-    }
-    let breakpoint = BreakpointSpec {
-        predicate: Predicate::at(VirtualTime { ticks: 1 }),
-        disposition: BreakpointDisposition::Action(Action::Log {
-            level: LogLevel::Info,
-            message: String::from("unsupported breakpoint action"),
-        }),
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("unsupported-action breakpoint should register: {error}");
-    }
-    let _breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("unsupported-action breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut rig = SessionTestRig::started(42, ScriptedStepLoop::default());
+    let _breakpoint_id = rig
+        .set_breakpoint(BreakpointSpec {
+            predicate: Predicate::at(VirtualTime { ticks: 1 }),
+            disposition: BreakpointDisposition::Action(Action::Log {
+                level: LogLevel::Info,
+                message: String::from("unsupported breakpoint action"),
+            }),
+            policy: BreakpointPolicy::OneShot,
+        })
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
     let error = actor
+        .actor
         .run_once()
         .await
         .expect_err("unsupported action breakpoint should fail loudly");
@@ -1904,44 +1671,25 @@ async fn unsupported_breakpoint_action_fails_loudly() {
 
 #[tokio::test]
 async fn breakpoint_action_group_is_prevalidated_before_control_application() {
-    let scenario = generated_scenario(44);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
     let control_batches = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = Engine::new(
-        config,
-        graph,
-        RecordingLoop::new(Arc::clone(&control_batches)),
-    );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("group breakpoint start should instantiate runtime: {error}");
-    }
-    let breakpoint = BreakpointSpec {
-        predicate: Predicate::at(VirtualTime { ticks: 1 }),
-        disposition: BreakpointDisposition::Action(Action::Group(vec![
-            Action::Pass,
-            Action::Log {
-                level: LogLevel::Info,
-                message: String::from("unsupported group suffix"),
-            },
-        ])),
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("group breakpoint should register: {error}");
-    }
-    let _breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("group breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let mut rig = SessionTestRig::started(44, RecordingLoop::new(Arc::clone(&control_batches)));
+    let _breakpoint_id = rig
+        .set_breakpoint(BreakpointSpec {
+            predicate: Predicate::at(VirtualTime { ticks: 1 }),
+            disposition: BreakpointDisposition::Action(Action::Group(vec![
+                Action::Pass,
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("unsupported group suffix"),
+                },
+            ])),
+            policy: BreakpointPolicy::OneShot,
+        })
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
     let error = actor
+        .actor
         .run_once()
         .await
         .expect_err("unsupported group suffix should fail before control application");
@@ -1957,16 +1705,10 @@ async fn breakpoint_action_group_is_prevalidated_before_control_application() {
 
 #[tokio::test]
 async fn breakpoint_conditions_cover_node_and_assertion_state_leaves() {
-    let scenario = generated_scenario(45);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let node = NodeId {
-        name: String::from("node-a"),
-    };
+    let node = node_id("node-a");
     let assertion = AssertionId::from_name("session-step-assertion");
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut rig = SessionTestRig::started(
+        45,
         ScriptedStepLoop::with_payloads(
             1,
             vec![
@@ -1983,55 +1725,25 @@ async fn breakpoint_conditions_cover_node_and_assertion_state_leaves() {
             ],
         ),
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("leaf breakpoint start should instantiate runtime: {error}");
-    }
 
-    let node_breakpoint = BreakpointSpec {
-        predicate: Predicate::node_state(node, NodeLifecycle::Exited),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (node_reply, node_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: node_breakpoint,
-        reply: node_reply,
-    }) {
-        panic!("node-state breakpoint should register: {error}");
-    }
-    let node_breakpoint_id = receive_reply(node_receiver).await;
+    let node_breakpoint_id = rig
+        .set_breakpoint(trace_once(Predicate::node_state(
+            node,
+            NodeLifecycle::Exited,
+        )))
+        .await;
+    let assertion_breakpoint_id = rig
+        .set_breakpoint(trace_once(Predicate::assertion_state(
+            assertion,
+            AssertionPhase::Satisfied,
+        )))
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
-    let assertion_breakpoint = BreakpointSpec {
-        predicate: Predicate::assertion_state(assertion, AssertionPhase::Satisfied),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (assertion_reply, assertion_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: assertion_breakpoint,
-        reply: assertion_reply,
-    }) {
-        panic!("assertion-state breakpoint should register: {error}");
-    }
-    let assertion_breakpoint_id = receive_reply(assertion_receiver).await;
-
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("leaf breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-
-    if let Err(error) = actor.run_once().await {
-        panic!("leaf breakpoint quantum should run: {error}");
-    }
+    actor.run_once().await;
 
     assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
+        actor.fired_ids(),
         vec![node_breakpoint_id, assertion_breakpoint_id]
     );
     assert!(actor.engine().breakpoints().is_empty());
@@ -2049,12 +1761,7 @@ async fn breakpoint_conditions_cover_guest_marker_white_box_leaves() {
         .map(|node| node.id.clone())
         .unwrap_or_else(|| panic!("guest marker world should contain a node"));
     let marker = crucible_engine::MarkerId::from_name("session-marker");
-
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut denied_engine = Engine::new(
-        config,
-        graph,
+    let make_loop = || {
         ScriptedStepLoop::with_payloads(
             1,
             vec![SchedulerEventLogPayload::Observable(
@@ -2064,27 +1771,22 @@ async fn breakpoint_conditions_cover_guest_marker_white_box_leaves() {
                     marker: marker.clone(),
                 },
             )],
-        ),
-    );
-    if let Err(error) = denied_engine.apply_command(SessionCommand::Start) {
-        panic!("guest-marker denied start should instantiate runtime: {error}");
-    }
-    let (denied_reply, denied_receiver) = CommandReply::channel();
-    if let Err(error) = denied_engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: BreakpointSpec::suspend_once(Predicate::guest_marker(marker.clone())),
-        reply: denied_reply,
-    }) {
-        panic!("guest-marker denied breakpoint should register: {error}");
-    }
-    let denied_breakpoint_id = receive_reply(denied_receiver).await;
-    if let Err(error) = denied_engine.apply_command(SessionCommand::Continue) {
-        panic!("guest-marker denied continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut denied_actor = SessionActor::new(denied_engine, receiver);
-    if let Err(error) = denied_actor.run_once().await {
-        panic!("guest-marker denied quantum should run: {error}");
-    }
+        )
+    };
+
+    let mut denied_rig = SessionTestRig::from_engine(Engine::new(
+        Configuration::genesis(scenario.clone()),
+        graph_with_baked_genesis(&scenario),
+        make_loop(),
+    ));
+    denied_rig.start();
+    let denied_breakpoint_id = denied_rig
+        .set_breakpoint(BreakpointSpec::suspend_once(Predicate::guest_marker(
+            marker.clone(),
+        )))
+        .await;
+    let mut denied_actor = denied_rig.into_running_actor(1);
+    denied_actor.run_once().await;
     assert!(denied_actor.engine().breakpoint_firings().is_empty());
     assert!(
         denied_actor
@@ -2094,69 +1796,36 @@ async fn breakpoint_conditions_cover_guest_marker_white_box_leaves() {
             .is_some()
     );
 
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
-        ScriptedStepLoop::with_payloads(
-            1,
-            vec![SchedulerEventLogPayload::Observable(
-                ObservableEventPayload::GuestMarker {
-                    retired_icount: crucible_engine::Icount { retired: 1 },
-                    node,
-                    marker: marker.clone(),
-                },
-            )],
-        ),
-    )
-    .with_world_white_box_policies(&world);
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("guest-marker breakpoint start should instantiate runtime: {error}");
-    }
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: BreakpointSpec::suspend_once(Predicate::guest_marker(marker)),
-        reply,
-    }) {
-        panic!("guest-marker breakpoint should register: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("guest-marker breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-
-    if let Err(error) = actor.run_once().await {
-        panic!("guest-marker breakpoint quantum should run: {error}");
-    }
-
-    assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
-        vec![breakpoint_id]
+    let mut rig = SessionTestRig::from_engine(
+        Engine::new(
+            Configuration::genesis(scenario.clone()),
+            graph_with_baked_genesis(&scenario),
+            make_loop(),
+        )
+        .with_world_white_box_policies(&world),
     );
+    rig.start();
+    let breakpoint_id = rig
+        .set_breakpoint(BreakpointSpec::suspend_once(Predicate::guest_marker(
+            marker,
+        )))
+        .await;
+    let mut actor = rig.into_running_actor(1);
+    actor.run_once().await;
+
+    assert_eq!(actor.fired_ids(), vec![breakpoint_id]);
     assert!(actor.engine().breakpoints().is_empty());
     assert!(matches!(actor.engine().state(), EngineState::Paused { .. }));
 }
 
 #[tokio::test]
 async fn breakpoint_conditions_cover_after_and_timer_runtime_facts() {
-    let scenario = generated_scenario(46);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
     let after_event = EventId::from_name("breakpoint-after-source");
     let timer = TimerId {
         name: String::from("breakpoint-timer"),
     };
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut rig = SessionTestRig::started(
+        46,
         ScriptedStepLoop::with_payloads(
             1,
             vec![
@@ -2175,60 +1844,24 @@ async fn breakpoint_conditions_cover_after_and_timer_runtime_facts() {
             ],
         ),
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("runtime-fact breakpoint start should instantiate runtime: {error}");
-    }
 
-    let after_breakpoint = BreakpointSpec {
-        predicate: Predicate::after(SimDuration { ticks: 1 }, after_event),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (after_reply, after_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: after_breakpoint,
-        reply: after_reply,
-    }) {
-        panic!("after breakpoint should register: {error}");
-    }
-    let after_breakpoint_id = receive_reply(after_receiver).await;
+    let after_breakpoint_id = rig
+        .set_breakpoint(trace_once(Predicate::after(
+            SimDuration { ticks: 1 },
+            after_event,
+        )))
+        .await;
+    let timer_breakpoint_id = rig
+        .set_breakpoint(trace_once(Predicate::timer(timer)))
+        .await;
+    let mut actor = rig.into_running_actor(1);
 
-    let timer_breakpoint = BreakpointSpec {
-        predicate: Predicate::timer(timer),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (timer_reply, timer_receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: timer_breakpoint,
-        reply: timer_reply,
-    }) {
-        panic!("timer breakpoint should register: {error}");
-    }
-    let timer_breakpoint_id = receive_reply(timer_receiver).await;
-
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("runtime-fact breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-
-    if let Err(error) = actor.run_once().await {
-        panic!("first runtime-fact quantum should run: {error}");
-    }
+    actor.run_once().await;
     assert!(actor.engine().breakpoint_firings().is_empty());
 
-    if let Err(error) = actor.run_once().await {
-        panic!("second runtime-fact quantum should run: {error}");
-    }
-
+    actor.run_once().await;
     assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
+        actor.fired_ids(),
         vec![after_breakpoint_id, timer_breakpoint_id]
     );
     assert!(actor.engine().breakpoints().is_empty());
@@ -2236,49 +1869,16 @@ async fn breakpoint_conditions_cover_after_and_timer_runtime_facts() {
 
 #[tokio::test]
 async fn quiescent_breakpoint_uses_scheduler_quiescence_evidence() {
-    let scenario = generated_scenario(47);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut rig = SessionTestRig::started(
+        47,
         ScriptedStepLoop::with_quiescence(SchedulerQuiescence::default()),
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("quiescent breakpoint start should instantiate runtime: {error}");
-    }
-    let breakpoint = BreakpointSpec {
-        predicate: Predicate::quiescent(),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("quiescent breakpoint should register: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("quiescent breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let breakpoint_id = rig.set_breakpoint(trace_once(Predicate::quiescent())).await;
+    let mut actor = rig.into_running_actor(1);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("quiescent breakpoint quantum should run: {error}");
-    }
+    actor.run_once().await;
 
-    assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
-        vec![breakpoint_id]
-    );
+    assert_eq!(actor.fired_ids(), vec![breakpoint_id]);
     assert!(actor.engine().breakpoints().is_empty());
     assert!(matches!(
         actor.engine().state(),
@@ -2290,33 +1890,19 @@ async fn quiescent_breakpoint_uses_scheduler_quiescence_evidence() {
 
 #[tokio::test]
 async fn property_failure_breakpoint_produces_failed_terminal_outcome() {
-    let scenario = generated_scenario(4_701);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut rig = SessionTestRig::started(
+        4_701,
         ScriptedStepLoop::with_quiescence(SchedulerQuiescence::default()),
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("failure-outcome start should instantiate runtime: {error}");
-    }
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: BreakpointSpec::fail_once(Predicate::quiescent(), "replicated invariant violated"),
-        reply,
-    }) {
-        panic!("failure-outcome breakpoint should register: {error}");
-    }
-    let _breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("failure-outcome continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-    if let Err(error) = actor.run_once().await {
-        panic!("failure-outcome quantum should complete: {error}");
-    }
+    let _breakpoint_id = rig
+        .set_breakpoint(BreakpointSpec::fail_once(
+            Predicate::quiescent(),
+            "replicated invariant violated",
+        ))
+        .await;
+    let mut actor = rig.into_running_actor(1);
+    actor.run_once().await;
+
     assert!(matches!(
         actor.engine().state(),
         EngineState::Stopped {
@@ -2327,25 +1913,13 @@ async fn property_failure_breakpoint_produces_failed_terminal_outcome() {
 
 #[tokio::test]
 async fn quantum_loop_pass_verdict_produces_passed_terminal_outcome() {
-    let scenario = generated_scenario(4_704);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut actor = SessionTestRig::running(
+        4_704,
         TerminalVerdictLoop::new(QuantumTerminalVerdict::Passed),
-    );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("trigger-pass start should instantiate runtime: {error}");
-    }
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("trigger-pass continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-    if let Err(error) = actor.run_once().await {
-        panic!("trigger-pass quantum should complete: {error}");
-    }
+    )
+    .into_actor(1);
+    actor.run_once().await;
+
     assert!(matches!(
         actor.engine().state(),
         EngineState::Stopped {
@@ -2356,27 +1930,15 @@ async fn quantum_loop_pass_verdict_produces_passed_terminal_outcome() {
 
 #[tokio::test]
 async fn quantum_loop_failure_verdict_produces_failed_terminal_outcome() {
-    let scenario = generated_scenario(4_705);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut actor = SessionTestRig::running(
+        4_705,
         TerminalVerdictLoop::new(QuantumTerminalVerdict::Failed(vec![String::from(
             "trigger invariant violated",
         )])),
-    );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("trigger-failure start should instantiate runtime: {error}");
-    }
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("trigger-failure continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-    if let Err(error) = actor.run_once().await {
-        panic!("trigger-failure quantum should complete: {error}");
-    }
+    )
+    .into_actor(1);
+    actor.run_once().await;
+
     assert!(matches!(
         actor.engine().state(),
         EngineState::Stopped {
@@ -2387,21 +1949,9 @@ async fn quantum_loop_failure_verdict_produces_failed_terminal_outcome() {
 
 #[tokio::test]
 async fn backend_failure_produces_crashed_terminal_outcome() {
-    let scenario = generated_scenario(4_703);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(config, graph, BackendCrashLoop);
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("crash-outcome start should instantiate runtime: {error}");
-    }
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("crash-outcome continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
-    if let Err(error) = actor.run_once().await {
-        panic!("backend crash should become a terminal outcome: {error}");
-    }
+    let mut actor = SessionTestRig::running(4_703, BackendCrashLoop).into_actor(1);
+    actor.run_once().await;
+
     assert!(matches!(
         actor.engine().state(),
         EngineState::Stopped {
@@ -2412,103 +1962,42 @@ async fn backend_failure_produces_crashed_terminal_outcome() {
 
 #[tokio::test]
 async fn quiescent_breakpoint_fires_without_emitted_entries() {
-    let scenario = generated_scenario(48);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut rig = SessionTestRig::started(
+        48,
         NoEventQuiescenceLoop {
             quiescence: SchedulerQuiescence::default(),
         },
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("no-event quiescent breakpoint start should instantiate runtime: {error}");
-    }
-    let breakpoint = BreakpointSpec {
-        predicate: Predicate::quiescent(),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("no-event quiescent breakpoint should register: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("no-event quiescent breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let breakpoint_id = rig.set_breakpoint(trace_once(Predicate::quiescent())).await;
+    let mut actor = rig.into_running_actor(1);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("no-event quiescent breakpoint quantum should run: {error}");
-    }
+    actor.run_once().await;
 
     assert!(actor.event_log.lock_entries().is_empty());
-    assert_eq!(
-        actor
-            .engine()
-            .breakpoint_firings()
-            .iter()
-            .map(|firing| firing.id)
-            .collect::<Vec<_>>(),
-        vec![breakpoint_id]
-    );
+    assert_eq!(actor.fired_ids(), vec![breakpoint_id]);
 }
 
 #[tokio::test]
 async fn no_entry_breakpoint_after_prior_event_uses_current_boundary() {
-    let scenario = generated_scenario(49);
-    let config = Configuration::genesis(scenario.clone());
-    let graph = graph_with_baked_genesis(&scenario);
-    let mut engine = Engine::new(
-        config,
-        graph,
+    let mut rig = SessionTestRig::started(
+        49,
         PriorEventThenNoEventQuiescenceLoop {
             quanta: 0,
             quiescence: SchedulerQuiescence::default(),
         },
     );
-    if let Err(error) = engine.apply_command(SessionCommand::Start) {
-        panic!("post-event no-entry breakpoint start should instantiate runtime: {error}");
-    }
     let predicate = Predicate::all_of(vec![
         Predicate::at(VirtualTime { ticks: 2 }),
         Predicate::quiescent(),
     ]);
-    let breakpoint = BreakpointSpec {
-        predicate: predicate.clone(),
-        disposition: BreakpointDisposition::Trace,
-        policy: BreakpointPolicy::OneShot,
-    };
-    let (reply, receiver) = CommandReply::channel();
-    if let Err(error) = engine.apply_command(SessionCommand::SetBreakpoint {
-        spec: breakpoint,
-        reply,
-    }) {
-        panic!("post-event no-entry breakpoint should register: {error}");
-    }
-    let breakpoint_id = receive_reply(receiver).await;
-    if let Err(error) = engine.apply_command(SessionCommand::Continue) {
-        panic!("post-event no-entry breakpoint continue should enter running state: {error}");
-    }
-    let (_sender, receiver) = mpsc::channel(1);
-    let mut actor = SessionActor::new(engine, receiver);
+    let breakpoint_id = rig.set_breakpoint(trace_once(predicate.clone())).await;
+    let mut actor = rig.into_running_actor(1);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("first post-event no-entry quantum should run: {error}");
-    }
+    actor.run_once().await;
     assert!(actor.engine().breakpoint_firings().is_empty());
     assert_eq!(actor.event_log.lock_entries().len(), 1);
 
-    if let Err(error) = actor.run_once().await {
-        panic!("second post-event no-entry quantum should run: {error}");
-    }
-
+    actor.run_once().await;
     assert_eq!(actor.event_log.lock_entries().len(), 1);
     assert_eq!(
         actor.engine().breakpoint_firings(),
@@ -2523,8 +2012,3 @@ async fn no_entry_breakpoint_after_prior_event_uses_current_boundary() {
         }]
     );
 }
-
-#[path = "engine_state/budget_exhaustion.rs"]
-mod budget_exhaustion;
-#[path = "engine_state/runtime_smoke.rs"]
-mod runtime_smoke;

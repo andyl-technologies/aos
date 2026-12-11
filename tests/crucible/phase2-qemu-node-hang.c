@@ -32,7 +32,7 @@ static size_t secondary_remove_payload_len;
 static struct qemu_plugin_crucible_fault_command command;
 static uint64_t activation_deadline;
 static uint64_t secondary_activation_deadline;
-static uint64_t composition_observed_icount;
+static uint64_t composition_observed_tick;
 
 static uint16_t get_u16(const uint8_t *bytes)
 {
@@ -228,7 +228,7 @@ static void validate_activation(uint32_t expected_scope,
         get_u16(evidence + 8) != 2 ||
         get_u16(evidence + 10) != 1 ||
         get_u32(evidence + 12) != expected_scope ||
-        event.observed_icount != get_u64(evidence + 32) ||
+        event.observed_tick != get_u64(evidence + 32) ||
         get_u64(evidence + 40) - get_u64(evidence + 24) !=
             expected_timeout * CRUCIBLE_SHMEM_TICKS_PER_NS) {
         fail("hang activation evidence was malformed");
@@ -249,9 +249,20 @@ static void validate_watchdog(void)
         get_u32(evidence + 16) != 3 || get_u32(evidence + 20) != 1 ||
         get_u64(evidence + 32) != activation_deadline ||
         get_u64(evidence + 40) != WATCHDOG_DOWNTIME_NANOS ||
-        event.observed_icount < get_u64(evidence + 96) ||
+        event.observed_tick < get_u64(evidence + 96) ||
         get_u64(evidence + 96) - get_u64(evidence + 32) !=
             WATCHDOG_DOWNTIME_NANOS * CRUCIBLE_SHMEM_TICKS_PER_NS) {
+        fprintf(stderr,
+                "watchdog evidence: magic=%.8s ver=%u trans=%u vol=%u dev=%u "
+                "preserved=%u vbefore=%" PRIu64 " act_deadline=%" PRIu64
+                " downtime=%" PRIu64 " vafter=%" PRIu64 " obs_tick=%" PRIu64
+                " obs_icount=%" PRIu64 "\n",
+                evidence, get_u16(evidence + 8), get_u16(evidence + 10),
+                get_u32(evidence + 12), get_u32(evidence + 16),
+                get_u32(evidence + 20), get_u64(evidence + 32),
+                activation_deadline, get_u64(evidence + 40),
+                get_u64(evidence + 96), event.observed_tick,
+                event.observed_icount);
         fail("watchdog reset was not applied at the exact hang deadline");
     }
 }
@@ -268,7 +279,7 @@ static void validate_recovery(uint32_t expected_scope,
         get_u16(evidence + 8) != 2 ||
         get_u16(evidence + 10) != 2 ||
         get_u32(evidence + 12) != expected_scope ||
-        event.observed_icount != get_u64(evidence + 32) ||
+        event.observed_tick != get_u64(evidence + 32) ||
         get_u64(evidence + 24) +
             expected_timeout * CRUCIBLE_SHMEM_TICKS_PER_NS !=
             expected_deadline) {
@@ -282,7 +293,7 @@ static void validate_composition(void)
     uint8_t evidence[HANG_EVIDENCE_BUFFER_BYTES];
 
     poll_event(evidence, &event);
-    composition_observed_icount = event.observed_icount;
+    composition_observed_tick = event.observed_tick;
     if (memcmp(evidence, "CRUCWDC2", 8) != 0 ||
         get_u16(evidence + 8) != 2 ||
         get_u16(evidence + 10) != 3 || get_u16(evidence + 12) != 5 ||
@@ -291,7 +302,7 @@ static void validate_composition(void)
         get_u64(evidence + 32) != 12 || get_u64(evidence + 40) != 12 ||
         get_u64(evidence + 48) != secondary_activation_deadline ||
         get_u64(evidence + 56) != secondary_activation_deadline ||
-        event.observed_icount != get_u64(evidence + 56) ||
+        event.observed_tick != get_u64(evidence + 56) ||
         evidence[64] != 0x42 || evidence[96] != 0x41) {
         fail("simultaneous watchdog composition evidence was malformed");
     }
@@ -318,17 +329,17 @@ static void validate_composed_lifecycle(void)
         get_u16(evidence + 8) != 5 || transition != 5 ||
         volatile_policy != 2 || device_policy != 2 ||
         virtual_before != activation_deadline || downtime != 12 ||
-        composition_observed_icount != virtual_before ||
+        composition_observed_tick != virtual_before ||
         get_u64(evidence + 96) - virtual_before !=
             downtime * CRUCIBLE_SHMEM_TICKS_PER_NS ||
-        event.observed_icount < get_u64(evidence + 96)) {
+        event.observed_tick < get_u64(evidence + 96)) {
         fprintf(stderr,
                 "composed lifecycle: magic=%.8s transition=%u volatile=%u "
                 "device=%u virtual=%" PRIu64 "/%" PRIu64 " downtime=%" PRIu64
                 " observed=%" PRIu64 "/%" PRIu64 "\n",
                 evidence, transition, volatile_policy, device_policy,
                 virtual_before, activation_deadline, downtime,
-                event.observed_icount, composition_observed_icount);
+                event.observed_tick, composition_observed_tick);
         fail("composed lifecycle transition was not atomic");
     }
 }
@@ -345,14 +356,17 @@ static void validate_no_event(void)
     }
 }
 
-static void submit_commit(uint64_t sequence, uint64_t target,
+static void submit_commit(uint64_t sequence, uint64_t target_icount,
+                          uint64_t target_tick,
                           const uint8_t precondition[32],
                           const uint8_t *payload, size_t payload_len)
 {
     command.command_flags = 0;
     command.command_sequence = sequence;
-    command.target_icount = target;
-    command.authorization_ceiling_icount = target;
+    command.target_icount = target_icount;
+    command.authorization_ceiling_icount = target_icount;
+    command.target_tick = target_tick;
+    command.authorization_ceiling_tick = target_tick;
     memcpy(command.expected_precondition_hash, precondition, 32);
     if (qemu_plugin_crucible_fault_submit(
             &command, payload, payload_len) != 0) {
@@ -361,14 +375,16 @@ static void submit_commit(uint64_t sequence, uint64_t target,
     qemu_plugin_force_vcpu_exit();
 }
 
-static void submit_prepare(uint64_t sequence, uint64_t target,
-                           uint8_t binding_byte, const uint8_t *payload,
-                           size_t payload_len)
+static void submit_prepare(uint64_t sequence, uint64_t target_icount,
+                           uint64_t target_tick, uint8_t binding_byte,
+                           const uint8_t *payload, size_t payload_len)
 {
     command.command_flags = CRUCIBLE_FAULT_COMMAND_FLAG_PREPARE_ONLY;
     command.command_sequence = sequence;
-    command.target_icount = target;
-    command.authorization_ceiling_icount = target;
+    command.target_icount = target_icount;
+    command.authorization_ceiling_icount = target_icount;
+    command.target_tick = target_tick;
+    command.authorization_ceiling_tick = target_tick;
     memset(command.binding_hash, binding_byte, 32);
     memset(command.expected_precondition_hash, 0, 32);
     if (qemu_plugin_crucible_fault_submit(
@@ -383,7 +399,10 @@ static void completion_simultaneous(
 {
     if (result->status == CRUCIBLE_FAULT_STATUS_PREPARED &&
         result->command_sequence == 1) {
-        submit_commit(2, result->observed_icount + 16, result->before_hash,
+        submit_commit(2, result->observed_icount + 16,
+                      result->observed_tick +
+                          16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                      result->before_hash,
                       upsert_payload, upsert_payload_len);
         return;
     }
@@ -392,6 +411,9 @@ static void completion_simultaneous(
         validate_activation(2, 64, &secondary_activation_deadline);
         submit_prepare(3,
                        result->observed_icount +
+                           (16 * CRUCIBLE_SHMEM_TICKS_PER_NS) /
+                               CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                       result->observed_tick +
                            16 * CRUCIBLE_SHMEM_TICKS_PER_NS,
                        0x41,
                        secondary_upsert_payload,
@@ -402,7 +424,10 @@ static void completion_simultaneous(
         result->command_sequence == 3) {
         submit_commit(4,
                       result->observed_icount +
-                          16 * CRUCIBLE_SHMEM_TICKS_PER_NS,
+                          (16 * CRUCIBLE_SHMEM_TICKS_PER_NS) /
+                              CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                      secondary_activation_deadline -
+                          32 * CRUCIBLE_SHMEM_TICKS_PER_NS,
                       result->before_hash,
                       secondary_upsert_payload,
                       secondary_upsert_payload_len);
@@ -414,8 +439,11 @@ static void completion_simultaneous(
         if (activation_deadline != secondary_activation_deadline) {
             fail("simultaneous watchdog deadlines diverged");
         }
-        submit_prepare(5, result->observed_icount + 64, 0x42,
-                       remove_payload, remove_payload_len);
+        submit_prepare(5, result->observed_icount + 64,
+                       activation_deadline +
+                           12 * CRUCIBLE_SHMEM_TICKS_PER_NS +
+                           64 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                       0x42, remove_payload, remove_payload_len);
         return;
     }
     if (result->status == CRUCIBLE_FAULT_STATUS_PREPARED &&
@@ -424,21 +452,29 @@ static void completion_simultaneous(
         validate_recovery(2, secondary_activation_deadline, 64);
         validate_composition();
         validate_composed_lifecycle();
-        submit_commit(6, result->observed_icount + 16, result->before_hash,
+        submit_commit(6, result->observed_icount + 16,
+                      result->observed_tick +
+                          16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                      result->before_hash,
                       remove_payload, remove_payload_len);
         return;
     }
     if (result->status == CRUCIBLE_FAULT_STATUS_APPLIED &&
         result->command_sequence == 6) {
         validate_no_event();
-        submit_prepare(7, result->observed_icount + 16, 0x41,
-                       secondary_remove_payload,
+        submit_prepare(7, result->observed_icount + 16,
+                       result->observed_tick +
+                           16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                       0x41, secondary_remove_payload,
                        secondary_remove_payload_len);
         return;
     }
     if (result->status == CRUCIBLE_FAULT_STATUS_PREPARED &&
         result->command_sequence == 7) {
-        submit_commit(8, result->observed_icount + 16, result->before_hash,
+        submit_commit(8, result->observed_icount + 16,
+                      result->observed_tick +
+                          16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                      result->before_hash,
                       secondary_remove_payload,
                       secondary_remove_payload_len);
         return;
@@ -475,7 +511,10 @@ static void completion(void *opaque)
         result.command_sequence == 1) {
         g_printerr("CRUCIBLE_NODE_HANG_STAGE prepared-upsert observed=%" G_GUINT64_FORMAT "\n",
                    result.observed_icount);
-        submit_commit(2, result.observed_icount + 16, result.before_hash,
+        submit_commit(2, result.observed_icount + 16,
+                      result.observed_tick +
+                          16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                      result.before_hash,
                       upsert_payload, upsert_payload_len);
         return;
     }
@@ -490,6 +529,10 @@ static void completion(void *opaque)
         command.command_sequence = 3;
         command.target_icount = result.observed_icount + 64;
         command.authorization_ceiling_icount = command.target_icount;
+        command.target_tick = activation_deadline +
+            WATCHDOG_DOWNTIME_NANOS * CRUCIBLE_SHMEM_TICKS_PER_NS +
+            64 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION;
+        command.authorization_ceiling_tick = command.target_tick;
         memset(command.expected_precondition_hash, 0, 32);
         if (qemu_plugin_crucible_fault_submit(
                 &command, remove_payload, remove_payload_len) != 0) {
@@ -506,7 +549,10 @@ static void completion(void *opaque)
                           activation_deadline,
                           WATCHDOG_TIMEOUT_NANOS);
         validate_watchdog();
-        submit_commit(4, result.observed_icount + 16, result.before_hash,
+        submit_commit(4, result.observed_icount + 16,
+                      result.observed_tick +
+                          16 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                      result.before_hash,
                       remove_payload, remove_payload_len);
         return;
     }
@@ -658,6 +704,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     memset(command.binding_hash, simultaneous_scope ? 0x42 : 0x31, 32);
     command.target_icount = 64;
     command.authorization_ceiling_icount = command.target_icount;
+    command.target_tick = initial_tick +
+        64 * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION;
+    command.authorization_ceiling_tick = command.target_tick;
     qemu_plugin_register_crucible_fault_completion_cb(completion, NULL);
     qemu_plugin_register_atexit_cb(id, at_exit, NULL);
     if (runnable_scope) {

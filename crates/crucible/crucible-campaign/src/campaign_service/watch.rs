@@ -53,29 +53,10 @@ impl WatchCampaignRequest {
     pub const fn after(&self) -> Option<CampaignSnapshotId> {
         self.after
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("watch-campaign", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded watch request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "watch-campaign-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(WatchCampaignRequest, "watch-campaign");
+impl_canonical_service_message!(WatchCampaignRequest, "watch-campaign-request-encoded-bytes");
 
 impl Canonical for WatchCampaignRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -179,23 +160,12 @@ impl WatchCampaignResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded watch response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "watch-campaign-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    WatchCampaignResponse,
+    "watch-campaign-response-encoded-bytes"
+);
 
 impl Canonical for WatchCampaignResponse {
     fn encode(&self, encoder: &mut Encoder) {

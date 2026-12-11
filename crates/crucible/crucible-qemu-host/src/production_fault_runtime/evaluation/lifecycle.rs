@@ -231,7 +231,7 @@ impl ProductionFaultRuntime {
             if action.kind != BindingActionKind::Apply {
                 continue;
             }
-            let action_identity = action.id();
+            let action_identity = action.committed_state_id();
             if intents
                 .iter()
                 .any(|intent: &QemuNodeLifecycleIntent| intent.action == action_identity)

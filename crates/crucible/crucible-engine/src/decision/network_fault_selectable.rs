@@ -289,6 +289,12 @@ impl NetworkFaultSelectable {
         &self.opportunity
     }
 
+    /// Returns the disruption phase for this selectable opportunity.
+    #[must_use]
+    pub const fn phase(&self) -> NetworkFaultPhase {
+        self.phase
+    }
+
     /// Builds a public discovery for this atomic fault.
     ///
     /// # Errors
@@ -318,7 +324,21 @@ impl NetworkFaultSelectable {
         )
     }
 
-    /// Resolves an authenticated tuple into its exact schedule child.
+    /// Builds the declared default selection at this exact parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a codec error if canonical selection construction fails.
+    pub fn default_selection(&self) -> Result<Selection, CampaignCodecError> {
+        Selection::new(
+            &self.opportunity,
+            &self.domain,
+            self.opportunity.default().clone(),
+            crucible_campaign::SelectionOrigin::Default,
+        )
+    }
+
+    /// Resolves an authenticated branch tuple into its exact schedule child.
     ///
     /// # Errors
     ///
@@ -333,14 +353,35 @@ impl NetworkFaultSelectable {
             &self.domain,
             self.opportunity.branch_point_id(parent),
         )?;
+        self.resolve_validated_selection(selection)
+    }
+
+    /// Resolves an authenticated default selection into its exact schedule child.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is not a valid default replay or
+    /// exceeds configuration limits.
+    pub fn resolve_default(
+        &self,
+        selection: &Selection,
+    ) -> Result<NetworkFaultCampaignBranch, NetworkFaultSelectableError> {
+        if selection.origin() != crucible_campaign::SelectionOrigin::Default {
+            return Err(NetworkFaultSelectableError::ProducerContractMismatch);
+        }
+        selection.validate_replay(&self.opportunity, &self.domain)?;
+        self.resolve_validated_selection(selection)
+    }
+
+    fn resolve_validated_selection(
+        &self,
+        selection: &Selection,
+    ) -> Result<NetworkFaultCampaignBranch, NetworkFaultSelectableError> {
         let parameters = selected_parameters(&self.domain, selection.value())?;
-        let duration_nanos = parameters
-            .duration_us
-            .checked_mul(1_000)
-            .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)?;
+        let duration_ticks = duration_us_to_ticks(parameters.duration_us)?;
         self.at
             .ticks
-            .checked_add(duration_nanos)
+            .checked_add(duration_ticks)
             .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)?;
         let decision = Decision::Selection(SelectionDecision::new(selection));
         let selected = try_step(&self.parent, decision.clone())?;
@@ -568,13 +609,7 @@ impl NetworkFaultCampaignReplayPlan {
             let until = branch
                 .at
                 .ticks
-                .checked_add(
-                    branch
-                        .parameters
-                        .duration_us
-                        .checked_mul(1_000)
-                        .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)?,
-                )
+                .checked_add(duration_us_to_ticks(branch.parameters.duration_us)?)
                 .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)?;
             if now < branch.at.ticks || now >= until {
                 continue;
@@ -630,14 +665,11 @@ impl NetworkFaultCampaignReplayPlan {
         let mut actions = Vec::new();
         for branch in &self.branches {
             let parameters = &branch.parameters;
-            let duration_nanos = parameters
-                .duration_us
-                .checked_mul(1_000)
-                .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)?;
+            let duration_ticks = duration_us_to_ticks(parameters.duration_us)?;
             let until = branch
                 .at
                 .ticks
-                .checked_add(duration_nanos)
+                .checked_add(duration_ticks)
                 .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)?;
             if opportunity.coordinate().virtual_ticks < branch.at.ticks
                 || opportunity.coordinate().virtual_ticks >= until
@@ -779,6 +811,13 @@ pub enum NetworkFaultSelectableError {
     /// Branches do not form one legal exact replay prefix.
     #[error("network fault selections do not form a legal exact replay prefix")]
     ReplayPlanMismatch,
+}
+
+fn duration_us_to_ticks(duration_us: u64) -> Result<u64, NetworkFaultSelectableError> {
+    duration_us
+        .checked_mul(1_000)
+        .and_then(|nanos| nanos.checked_mul(crate::SIM_TICKS_PER_NS))
+        .ok_or(NetworkFaultSelectableError::ProducerContractMismatch)
 }
 
 fn selected_integer(

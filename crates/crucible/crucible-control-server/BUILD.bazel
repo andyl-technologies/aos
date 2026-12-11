@@ -51,7 +51,10 @@ rust_library(
     name = "crucible_control_server_test_support",
     testonly = True,
     crate_name = "crucible_control_server",
-    crate_features = ["test-support"],
+    crate_features = [
+        "test-double",
+        "test-support",
+    ],
     srcs = SERVER_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -66,7 +69,10 @@ rust_library(
 rust_test(
     name = "crucible_control_server_test",
     crate = ":crucible_control_server_test_support",
-    crate_features = ["test-support"],
+    crate_features = [
+        "test-double",
+        "test-support",
+    ],
     deps = [
         "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
         "@aos_crates//:rcgen",

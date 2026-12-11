@@ -12,11 +12,11 @@ use std::thread;
 use crucible_campaign::{
     AuthorizedPlannerService, CampaignHash, CampaignMode, CampaignPlanningBundle,
     CampaignPlanningView, CampaignPolicy, CampaignSeed, CampaignSnapshotId, ExplorerPolicy,
-    FairnessPolicy, GuidanceEvidence, PlannerAuthorityKey, PlannerClient, PlannerEngine,
-    PlannerEngineOutput, PlannerExecutionSupervisor, PlannerInvocation, PlannerProposalDisposition,
-    PlannerRequest, PlannerState, PlannerStepProposal, PlanningBudget, PlanningScanPage,
-    PlanningUsage, PolicyArtifact, ProgressiveWideningPolicy, PuctPolicy, PurePlannerEngine,
-    RetentionPolicy, ScenarioDefId, SupervisedPlannerExecution,
+    FairnessPolicy, GuidanceEvidence, PlannerClient, PlannerEngine, PlannerEngineOutput,
+    PlannerExecutionSupervisor, PlannerInvocation, PlannerProposalDisposition, PlannerRequest,
+    PlannerState, PlannerStepProposal, PlanningBudget, PlanningScanPage, PlanningUsage,
+    PolicyArtifact, ProgressiveWideningPolicy, PuctPolicy, PurePlannerEngine, RetentionPolicy,
+    ScenarioDefId, SupervisedPlannerExecution,
 };
 use crucible_store::content_store::{ContentId, ObjectKind};
 
@@ -56,20 +56,17 @@ impl<E: PurePlannerEngine> PlannerExecutionSupervisor<E> for FixedExecutionSuper
 #[test]
 fn direct_and_loopback_planner_components_are_identical() {
     let request = request(0x61);
-    let authority = PlannerAuthorityKey::from_bytes([0x71; 32]).expect("authority");
     let output = no_work_output(&request);
     let direct = AuthorizedPlannerService::new(
         FixedEngine {
             output: output.clone(),
         },
         FixedExecutionSupervisor(1),
-        authority.clone(),
     );
-    let mut direct_client = PlannerClient::new(direct, authority.clone());
+    let mut direct_client = PlannerClient::new(direct);
     let expected = direct_client.plan(&request).expect("direct response");
 
     let (client_stream, mut server_stream) = UnixStream::pair().expect("stream pair");
-    let server_authority = authority.clone();
     let server_output = output;
     let server = thread::spawn(move || {
         let mut service = AuthorizedPlannerService::new(
@@ -77,12 +74,11 @@ fn direct_and_loopback_planner_components_are_identical() {
                 output: server_output,
             },
             FixedExecutionSupervisor(1),
-            server_authority,
         );
         serve_loopback_planner_once(&mut server_stream, &mut service).expect("serve planner");
     });
     let loopback = LoopbackPlannerService::new(client_stream).expect("loopback service");
-    let mut loopback_client = PlannerClient::new(loopback, authority);
+    let mut loopback_client = PlannerClient::new(loopback);
     let actual = loopback_client.plan(&request).expect("loopback response");
     server.join().expect("server thread");
 
@@ -99,13 +95,11 @@ fn planner_loopback_rejects_partial_frames_with_a_finite_deadline() {
     .expect("timeouts");
     let server_thread = thread::spawn(move || {
         let request = request(0x62);
-        let authority = PlannerAuthorityKey::from_bytes([0x72; 32]).expect("authority");
         let mut service = AuthorizedPlannerService::new(
             FixedEngine {
                 output: no_work_output(&request),
             },
             FixedExecutionSupervisor(1),
-            authority,
         );
         let error = serve_loopback_planner_once_with_timeouts(&mut server, &mut service, timeouts)
             .expect_err("partial frame must expire at the finite transport deadline");

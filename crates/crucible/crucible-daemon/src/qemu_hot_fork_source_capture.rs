@@ -259,7 +259,8 @@ where
             .authenticate_resume_boundary(
                 checkpoints,
                 checkpoint,
-                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection),
+                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection)
+                    .with_signal_fault_replay(input.signal_fault_replay()),
                 context,
             )
             .map_err(|source| {
@@ -275,7 +276,8 @@ where
             .begin_resume(
                 checkpoints,
                 checkpoint,
-                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection),
+                QemuExactResumeBasis::new(&scenario, input.scenario(), initial, post_selection)
+                    .with_signal_fault_replay(input.signal_fault_replay()),
                 context,
             )
             .map_err(crate::qemu_campaign_lifecycle::classify_production_lifecycle_failure)

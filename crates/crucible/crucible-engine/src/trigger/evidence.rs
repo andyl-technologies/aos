@@ -323,7 +323,9 @@ pub(super) fn violation_expectation(outcome: &HostAssertionOutcome) -> &'static 
 pub(super) fn assertion_reproduction_artifact_from_prefix(
     prefix: &ConditionEventLogPrefix,
 ) -> ContentHash {
-    ContentHash::from_bytes(&external_formal_trace_bytes(&prefix.scheduler_entries))
+    ContentHash::from_bytes(&external_formal_trace_bytes(
+        prefix.scheduler_entries.as_slice(),
+    ))
 }
 
 pub(super) fn condition_violation_evidence(
@@ -411,8 +413,7 @@ pub(super) fn condition_observed_evidence(
             condition_observed_evidence(prefix, predicate, actual, white_box_policies)
         }
         Condition::NetworkMatch { link, predicate } if actual => prefix
-            .observable_events()
-            .iter()
+            .observable_events_iter()
             .find(|event| {
                 event.at() == prefix.point().at()
                     && network_event_matches(event.payload(), link.as_ref(), predicate)
@@ -427,8 +428,7 @@ pub(super) fn condition_observed_evidence(
                 )
             }),
         Condition::ConsoleMatch { node, regex } if actual => prefix
-            .observable_events()
-            .iter()
+            .observable_events_iter()
             .find(|event| {
                 event.at() == prefix.point().at()
                     && matches!(
@@ -456,8 +456,7 @@ pub(super) fn condition_observed_evidence(
                 CodePoint::Symbol { .. } => None,
             }?;
             prefix
-                .observable_events()
-                .iter()
+                .observable_events_iter()
                 .find(|event| {
                     event.at() == prefix.point().at()
                         && coverage_event_matches(event.payload(), node, resolved)
@@ -481,8 +480,7 @@ pub(super) fn condition_observed_evidence(
         } if actual => {
             let resolved = resolved_mem_place_for_evidence(place)?;
             prefix
-                .observable_events()
-                .iter()
+                .observable_events_iter()
                 .find(|event| {
                     event.at() == prefix.point().at()
                         && memory_event_matches(event.payload(), node, &resolved, *cmp, *value)
@@ -501,8 +499,7 @@ pub(super) fn condition_observed_evidence(
                 })
         }
         Condition::IoPattern { node, kind } if actual => prefix
-            .observable_events()
-            .iter()
+            .observable_events_iter()
             .find(|event| {
                 event.at() == prefix.point().at() && io_event_matches(event.payload(), node, *kind)
             })
@@ -517,8 +514,7 @@ pub(super) fn condition_observed_evidence(
                 )
             }),
         Condition::NodeState { node, state } if actual => prefix
-            .observable_events()
-            .iter()
+            .observable_events_iter()
             .find(|event| {
                 event.at() == prefix.point().at()
                     && node_state_event_matches(event.payload(), node, *state)
@@ -534,8 +530,7 @@ pub(super) fn condition_observed_evidence(
                 )
             }),
         Condition::AssertionState { name, state } if actual => prefix
-            .observable_events()
-            .iter()
+            .observable_events_iter()
             .find(|event| {
                 event.at() == prefix.point().at()
                     && assertion_state_event_matches(event.payload(), name, *state)
@@ -551,8 +546,7 @@ pub(super) fn condition_observed_evidence(
                 )
             }),
         Condition::GuestMarker { marker } if actual => prefix
-            .observable_events()
-            .iter()
+            .observable_events_iter()
             .find(|event| {
                 event.at() == prefix.point().at()
                     && guest_marker_event_matches_policies(
@@ -1080,6 +1074,7 @@ pub(super) fn external_decision_material(decision: &Decision) -> String {
                 "decision.stream",
                 &draw.stream,
             ));
+            lines.push(format!("decision.{}", draw.address.canonical_material()));
             lines.push(format!("decision.value={}", draw.value));
         }
         D::Override(override_decision) => {
@@ -1822,11 +1817,12 @@ pub(super) fn condition_prefix_from_recorded_log(
 pub(super) fn observe_guest_marker_assertions(
     states: &mut Vec<GuestMarkerAssertionState>,
     prefix: &ConditionEventLogPrefix,
+    start_index: usize,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
 ) -> Vec<HostAssertionOutcome> {
     let mut outcomes = Vec::new();
     let at = prefix.point().at();
-    for event in prefix.observable_events() {
+    for event in prefix.observable_events_iter_from(start_index) {
         let ObservableEventPayload::GuestAssertionMarker {
             retired_icount,
             node,
@@ -1904,6 +1900,34 @@ pub(super) fn finalize_guest_marker_assertion_state(
             at,
             guest_marker_reason(state, "guest unreachable marker stayed unreached"),
         ),
+    }
+}
+
+pub(super) fn finalize_non_terminal_guest_marker_assertion_state(
+    state: &mut GuestMarkerAssertionState,
+    at: VirtualTime,
+) -> Option<HostAssertionOutcome> {
+    if state.terminal.is_some() {
+        return None;
+    }
+
+    match state.kind {
+        GuestAssertionKind::Always => state.terminal(
+            HostAssertionOutcomeKind::Passed,
+            at,
+            guest_marker_reason(state, "guest always marker stayed true"),
+        ),
+        GuestAssertionKind::Unreachable => state.terminal(
+            HostAssertionOutcomeKind::Passed,
+            at,
+            guest_marker_reason(state, "guest unreachable marker stayed unreached"),
+        ),
+        GuestAssertionKind::Reachable if state.observed_true => state.terminal(
+            HostAssertionOutcomeKind::Satisfied,
+            at,
+            guest_marker_reason(state, "guest reachable marker was reached"),
+        ),
+        GuestAssertionKind::Sometimes | GuestAssertionKind::Reachable => None,
     }
 }
 

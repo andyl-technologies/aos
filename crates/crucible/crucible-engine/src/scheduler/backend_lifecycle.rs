@@ -566,6 +566,7 @@ impl SingleScheduler {
         let index = self.vm_node_index(node)?;
         let anchor_time = self.node_current_time(&self.nodes[index])?;
         self.nodes[index].counter = counter;
+        self.nodes[index].attested_settled_gap = None;
         self.nodes[index].time_mapping.anchor_counter = counter;
         self.nodes[index].time_mapping.anchor_time = anchor_time;
         Ok(())

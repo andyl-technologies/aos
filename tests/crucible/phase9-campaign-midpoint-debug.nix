@@ -19,8 +19,9 @@ in
         name = "retain-midpoint-evidence";
         script = ''
           set -eu
-          serial=${flight}/serial.log
-          test -f "$serial"
+          test -f "${flight}/serial.log"
+          serial="$TMPDIR/serial.log"
+          tr -d '\r' < "${flight}/serial.log" > "$serial"
 
           require_serial_line() {
             line="$1"
@@ -39,8 +40,8 @@ in
           require_serial_line finding_bundle_source_owner_absent=true
           require_serial_line finding_bundle_original_archive_unchanged=true
           test "$(grep -Ec '^authenticated_replay_causal_entries=[1-9][0-9]*$' "$serial" || true)" -eq 1
-          test "$(grep -Ec '^minimization_original_replay=crucible\.campaign\.finding-triage-replay@finding-triage-replay\.[0-9]+\.[0-9a-f]{64}$' "$serial" || true)" -eq 1
-          test "$(grep -Ec '^verification_original_replay=crucible\.campaign\.finding-triage-replay@finding-triage-replay\.[0-9]+\.[0-9a-f]{64}$' "$serial" || true)" -eq 1
+          test "$(grep -Ec '^minimization_original_replay=crucible\.campaign\.finding-triage-replay-evidence@finding\.[0-9]+\.[0-9a-f]{64}$' "$serial" || true)" -eq 1
+          test "$(grep -Ec '^verification_original_replay=crucible\.campaign\.finding-triage-replay-evidence@finding\.[0-9]+\.[0-9a-f]{64}$' "$serial" || true)" -eq 1
           test "$(grep -Ec '^read_only_rsp_stop_class=[TSWX]$' "$serial" || true)" -eq 1
           test "$(grep -Ec '^authenticated_restore_bytes=[1-9][0-9]*$' "$serial" || true)" -eq 1
           test "$(grep -Ec '^authenticated_checkpoint_candidates=([2-9]|[1-9][0-9]+)$' "$serial" || true)" -eq 1

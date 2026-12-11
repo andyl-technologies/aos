@@ -2,100 +2,29 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.gates.licenseBoundary",
-  campaignComposition ? null,
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
-  campaignMode =
-    if campaignComposition == null
-    then null
-    else campaignComposition.mode;
-  campaignSystem =
-    if campaignComposition == null
-    then null
-    else campaignComposition.system;
-  campaignToplevel =
-    if campaignSystem == null
-    then null
-    else campaignSystem.config.system.build.toplevel;
-  campaignRuntime =
-    if campaignSystem == null
-    then null
-    else campaignSystem.config.environment.etc."crucible/campaign-runtime.env".text;
-  campaignCompositionCheck = lib.optionalString (campaignComposition != null) ''
-    test ${lib.escapeShellArg campaignMode} = enabled \
-      -o ${lib.escapeShellArg campaignMode} = disabled
-    printf '%s' ${lib.escapeShellArg campaignRuntime} > "$TMPDIR/campaign-runtime.env"
-    test "$(grep -c '^schema=' "$TMPDIR/campaign-runtime.env")" -eq 1
-    test "$(grep -c '^enabled=' "$TMPDIR/campaign-runtime.env")" -eq 1
-    test "$(grep -c '^identity=' "$TMPDIR/campaign-runtime.env")" -eq 1
-    grep -Fxq "enabled=${
-      if campaignMode == "enabled"
-      then "true"
-      else "false"
-    }" \
-      "$TMPDIR/campaign-runtime.env"
-
-    jq -e -r '.campaign[].path' "$NIX_ATTRS_JSON_FILE" \
-      > "$TMPDIR/campaign-system-closure"
-    sort -u "$TMPDIR/campaign-system-closure" \
-      -o "$TMPDIR/campaign-system-closure"
-    grep -Fxq ${lib.escapeShellArg (toString campaignToplevel)} \
-      "$TMPDIR/campaign-system-closure"
-    if test ${lib.escapeShellArg campaignMode} = enabled; then
-      grep -Fxq ${lib.escapeShellArg (toString pkgs.crucible)} \
-        "$TMPDIR/campaign-system-closure"
-    else
-      if grep -Fxq ${lib.escapeShellArg (toString pkgs.crucible)} \
-          "$TMPDIR/campaign-system-closure"; then
-        echo "campaign-disabled system closure contains the Crucible suite" >&2
-        exit 1
-      fi
-    fi
-  '';
-  campaignCompositionResult = lib.optionalString (campaignComposition != null) ''
-    cp "$TMPDIR/campaign-runtime.env" "$out/campaign-runtime.env"
-    cp "$TMPDIR/campaign-system-closure" "$out/campaign-system-closure"
-    cat >> "$out/result" <<RESULT
-    campaign_mode=${campaignMode}
-    campaign_configuration_identity=${campaignSystem.config.aos.crucible.campaign._runtimeIdentity}
-    campaign_toplevel=${campaignToplevel}
-    campaign_runtime_identity=${builtins.hashString "sha256" campaignRuntime}
-    executor_derivation=$out
-    campaign_closure_authenticated=true
-    RESULT
-  '';
 in
   pkgs.mkDerivation {
     pname = "crucible-phase1-license-boundary";
     version = "0";
     src = crucibleSrc;
-    # Use Nix's realized graph because the sandbox has no store database.
-    outputChecks =
-      if campaignComposition == null
-      then null
-      else {out = {};};
-    exportReferencesGraph =
-      if campaignComposition == null
-      then []
-      else {campaign = [campaignToplevel];};
 
-    buildDeps =
-      [
-        pkgs.coreutils
-        pkgs.diffutils
-        pkgs.findutils
-        pkgs.grep
-        pkgs.nix
-        pkgs.patch
-        pkgs.rust
-        pkgs.sed
-        pkgs.tar
-        pkgs.xz
-        pkgs.crucible-controller
-        pkgs.qemu-crucible-source
-      ]
-      ++ lib.optionals (campaignComposition != null) [pkgs.jq campaignToplevel];
+    buildDeps = [
+      pkgs.coreutils
+      pkgs.diffutils
+      pkgs.findutils
+      pkgs.grep
+      pkgs.nix
+      pkgs.patch
+      pkgs.rust
+      pkgs.sed
+      pkgs.tar
+      pkgs.xz
+      pkgs.crucible-controller
+      pkgs.qemu-crucible-source
+    ];
 
     phases = [
       {
@@ -230,6 +159,7 @@ in
                 zlib = null;
                 libslirp = null;
                 dtc = null;
+                blake3-c = null;
                 libcap-ng = null;
                 libusb1 = null;
                 libgcrypt = null;
@@ -316,8 +246,6 @@ in
           grep -Fq 'processBoundary = "unix-socket-control+memfd-shared-memory-data";' "$release_nix"
           grep -Fq 'scope = ["qemu-crucible" "crucible-qemu-plugin"];' "$release_nix"
           grep -Fq 'licenses = ["Apache-2.0" "MIT" "GPL-2.0-only" "GPL-2.0-or-later" "BSD-2-Clause" "BSD-3-Clause"];' "$release_nix"
-
-          ${campaignCompositionCheck}
         '';
       }
       {
@@ -348,7 +276,6 @@ in
           qemu_corresponding_source_build_id=${pkgs.qemu-crucible-source.passthru.qemuBuildIdentity}
           corresponding_source_reconstruction=atomic-patch-applied,archived-plugin-offline-checked
           RESULT
-          ${campaignCompositionResult}
         '';
       }
     ];

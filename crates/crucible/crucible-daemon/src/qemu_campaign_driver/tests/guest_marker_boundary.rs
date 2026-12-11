@@ -132,3 +132,52 @@ fn completion_action_pass_preempts_the_same_quantum_marker_stop() {
     assert!(matches!(pending.stop, ModeledStop::TerminalPassed));
     assert_eq!(owner.drives, 1);
 }
+
+#[test]
+fn named_boundary_stops_on_guest_semantic_marker() {
+    let (input, marker_node) = input_with_guest_selectable(StopCondition::NamedBoundary(
+        String::from("campaign.complete"),
+    ));
+    let mut log = EventLog::new();
+    let append = log
+        .append_observable_events([ObservableEvent::guest_semantic_marker(
+            Icount { retired: 1 },
+            marker_node,
+            "campaign.complete",
+            "instance-1",
+            Vec::new(),
+        )])
+        .expect("guest semantic marker");
+
+    let configuration = starting_configuration(&input);
+    let mut owner = FakeLifecycle {
+        outcomes: VecDeque::from([
+            Ok(outcome(
+                configuration.clone(),
+                append.entries,
+                append.offset,
+                1,
+            )),
+            Ok(outcome(configuration, Vec::new(), log.offset(), 2)),
+        ]),
+        terminal: None,
+        initial_quanta: 0,
+        drives: 0,
+    };
+    let pending = expect_observation(
+        QemuFreshModeledDriver::new()
+            .drive(
+                &mut QemuFreshAttemptLifecycle::new(&mut owner),
+                &input,
+                &context(),
+                QemuFreshStartMaterialization::genesis(),
+            )
+            .expect("semantic marker named boundary"),
+    );
+
+    assert!(matches!(
+        pending.stop,
+        ModeledStop::Reached(StopCondition::NamedBoundary(ref name)) if name == "campaign.complete"
+    ));
+    assert_eq!(owner.drives, 1);
+}

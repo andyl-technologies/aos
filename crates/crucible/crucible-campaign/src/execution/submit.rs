@@ -390,13 +390,18 @@ pub enum SubmitAttemptDisposition {
         /// Previously published immutable observation identity.
         observation: ObservationId,
     },
-    /// The executor already stopped at a complete exact checkpoint.
+    /// The executor already stopped at a complete promoted exact checkpoint.
     AlreadyPaused {
         /// Existing local execution identity.
         execution: ExecutionId,
-        /// Complete durable exact-checkpoint root.
+        /// Complete durable promoted exact-checkpoint root.
         checkpoint: ExactCheckpointId,
     },
+    /// The executor holds a raw or promoting paused checkpoint (`not-current(promotion-pending)`).
+    ///
+    /// Retryable until replay-oracle promotion completes; distinct from
+    /// [`Self::AlreadyPaused`] and never a reason to resubmit from origin.
+    NotCurrentPromotionPending,
     /// The request was rejected before guest execution.
     Rejected {
         /// Stable rejection class.
@@ -431,6 +436,7 @@ impl Canonical for SubmitAttemptDisposition {
                 execution.encode(encoder);
                 checkpoint.encode(encoder);
             }
+            Self::NotCurrentPromotionPending => encoder.u8(5),
         }
     }
 
@@ -452,6 +458,7 @@ impl Canonical for SubmitAttemptDisposition {
                 execution: ExecutionId::decode(decoder)?,
                 checkpoint: ExactCheckpointId::decode(decoder)?,
             }),
+            5 => Ok(Self::NotCurrentPromotionPending),
             tag => Err(CampaignCodecError::UnknownTag {
                 kind: "submit-attempt-disposition",
                 tag,

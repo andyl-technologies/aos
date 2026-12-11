@@ -138,6 +138,7 @@ pub mod hot_checkpoint_manager;
 mod hot_checkpoint_pool;
 #[cfg(target_os = "linux")]
 pub mod hot_checkpoint_retention;
+mod loopback_framing;
 #[cfg(target_os = "linux")]
 mod managed_qemu_hot_fork_source_world_pool;
 mod owned_advisory_lock;
@@ -181,7 +182,7 @@ pub use assignment_ledger::{
     AssignmentRetentionVisitorError, AttemptExecutionKey, AttemptExecutionOrigin,
     AttemptRuntimeState, AttemptStateCas, CheckpointPromotionExecutionBasis,
     CompletedFindingCandidate, DirectoryAssignmentLedger, ExactCheckpointResumeBasis,
-    MemoryAssignmentLedger, visit_directory_attempt_states_bounded,
+    MemoryAssignmentLedger, PausedCheckpointPhase, visit_directory_attempt_states_bounded,
 };
 pub use automatic_finding_runner::{
     AutomaticFindingDeterminismProbe, AutomaticFindingDeterminismProbeDisposition,
@@ -363,16 +364,17 @@ pub use executor_loopback::{
     LoopbackExecutorServerError, LoopbackExecutorService, LoopbackExecutorTimeouts,
     MAX_EXECUTOR_REQUESTS_PER_CONNECTION, serve_loopback_executor_component_connection_with_limits,
 };
-pub(crate) use executor_pool::{
-    LocalCheckpointPromotionWorker, ProductionCheckpointPromotionWorker,
-};
 pub use executor_pool::{
+    DEFAULT_EXECUTOR_DRAIN_CHECKPOINT_TIMEOUT, ExecutorDrainPolicy, LocalExecutorDrainReport,
     LocalExecutorPoolCompletion, LocalExecutorPoolConfigError, LocalExecutorPoolReport,
     LocalExecutorPoolService, LocalExecutorPoolServiceError, LocalExecutorPoolShutdown,
     LocalExecutorPoolShutdownError, LocalExecutorPromotionFailure,
     LocalExecutorPromotionFailureReport, LocalExecutorPromotionPhase, LocalExecutorWorkerPool,
     MAX_LOCAL_CHECKPOINT_PROMOTION_QUEUE, MAX_LOCAL_CHECKPOINT_PROMOTION_WORKERS,
     MAX_LOCAL_EXECUTOR_WORKERS,
+};
+pub(crate) use executor_pool::{
+    LocalCheckpointPromotionWorker, ProductionCheckpointPromotionWorker,
 };
 pub use executor_server::{
     ExecutorLoopbackListenerError, ExecutorLoopbackServer, ExecutorLoopbackServerConfig,
@@ -381,8 +383,8 @@ pub use executor_server::{
     MAX_EXECUTOR_PENDING_CONNECTIONS, UnixPeerExecutorIdentity,
 };
 pub use executor_service::{
-    ExecutorLocalService, ExecutorLocalServiceError, ExecutorLocalServiceReport,
-    ExecutorLocalServiceShutdown,
+    ExecutorLocalService, ExecutorLocalServiceDrainReport, ExecutorLocalServiceError,
+    ExecutorLocalServiceReport, ExecutorLocalServiceShutdown,
 };
 pub use executor_supervisor::{
     AttemptAdmissionValidator, CancellationOutcome, CheckpointCompletionOutcome,
@@ -562,10 +564,10 @@ pub use qemu_campaign_driver::{
 };
 pub use qemu_campaign_lifecycle::{
     InteractiveQemuSessionError, QemuAttemptContinuation, QemuAttemptProductionVmLifecycleError,
-    QemuFreshAttemptDriver, QemuFreshAttemptLifecycle, QemuFreshDriveOutcome,
-    QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
+    QemuExactCheckpointRefusal, QemuFreshAttemptDriver, QemuFreshAttemptLifecycle,
+    QemuFreshDriveOutcome, QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
     QemuFreshGenesisCheckpointError, QemuFreshStartMaterialization, QemuFreshStartReplayError,
-    build_guarded_interactive_qemu_session,
+    build_guarded_interactive_qemu_session, build_guarded_resumed_qemu_session,
 };
 pub(crate) use qemu_campaign_lifecycle::{
     QemuAttemptProductionVmLifecycleFactory, QemuFreshAttemptLifecycleFactory,
@@ -601,15 +603,17 @@ pub use qemu_hot_fork_source_capture::{
 pub(crate) use qemu_hot_fork_world::QemuHotForkWorldAssembly;
 #[cfg(target_os = "linux")]
 pub use qemu_hot_fork_world::{
+    HotForkAnchorCatalog, HotForkAnchorKey, HotForkAnchorRoot, HotForkAnchorSelection,
     QemuProductionHotForkRetainedLineage, QemuProductionHotForkWorldLifecycle,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use qemu_hot_fork_world_factory::QemuProductionHotForkWorldLifecycleFactory;
+pub use qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary;
 #[cfg(target_os = "linux")]
+pub(crate) use qemu_hot_fork_world_factory::QemuProductionHotForkWorldLifecycleFactory;
 pub(crate) use qemu_hot_fork_world_factory::{
-    QemuHotForkSourceWorldBoundary, QemuHotForkSourceWorldKey, QemuHotForkWorldExecutionAttempt,
-    QemuHotForkWorldExecutionRunner, QemuHotForkWorldExecutionRunnerError,
-    QemuHotForkWorldLifecycleFactory, QemuHotForkWorldLifecycleStart,
+    QemuHotForkSourceWorldKey, QemuHotForkWorldExecutionAttempt, QemuHotForkWorldExecutionRunner,
+    QemuHotForkWorldExecutionRunnerError, QemuHotForkWorldLifecycleFactory,
+    QemuHotForkWorldLifecycleStart,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use qemu_hot_fork_world_resource::{
@@ -640,15 +644,17 @@ pub use vm_lifecycle::{
     BoundedSchedulerPreemptionEvidence, BoundedSchedulerPreemptionEvidenceSnapshot,
     DecodedProductionExactCheckpoint, PreparedProductionReplayOraclePromotion,
     ProductionBakedSnapshotCatalog, ProductionBakedSnapshotSet, ProductionBlockFaultEvidence,
-    ProductionExactCheckpointClosure, ProductionExactCheckpointObject,
-    ProductionExactCheckpointRetirement, ProductionExactCheckpointRetirementError,
-    ProductionExactCheckpointRetirementReport, ProductionFaultEvidenceSnapshot,
-    ProductionNetworkOutageEvidence, ProductionNetworkQueueEvidence, ProductionNodeFaultEvidence,
+    ProductionExactCheckpointClosure, ProductionExactCheckpointNotReady,
+    ProductionExactCheckpointObject, ProductionExactCheckpointRetirement,
+    ProductionExactCheckpointRetirementError, ProductionExactCheckpointRetirementReport,
+    ProductionFaultEvidenceSnapshot, ProductionNetworkOutageEvidence,
+    ProductionNetworkQueueEvidence, ProductionNodeFaultEvidence,
     ProductionVmExactNodeRestoreAdmission, ProductionVmExactNodeRestoreAdmissions,
     ProductionVmLifecycleConfig, ProductionVmLifecycleLoop, ProductionVmLifecycleResumeState,
     ProductionVmNodeGeneration, ProductionVmNodeLaunch, ProductionVmNodeLaunchRequest,
     ProductionVmNodeLauncher, ProductionVmNodeLease, ProductionVmNodeReplayLaunchProfile,
     ProductionVmPortableReplayAssetPaths, ProductionVmPortableReplayGuestAssetPaths,
+    ProductionVmRamPagingError, ProductionVmRamPagingStats,
     ProductionVmReplayExactNodeRestoreAdmission, build_production_vm_exact_resume_lifecycle,
     build_production_vm_lifecycle_loop_with_launcher, collect_signal_artifact_objects,
     collect_signal_artifact_objects_bounded, collect_signal_artifact_objects_with_budget,

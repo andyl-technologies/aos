@@ -5,7 +5,10 @@
 
 use std::os::fd::AsFd;
 
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::io::Errno;
+use rustix::time::Timespec;
 
 use super::*;
 
@@ -77,8 +80,55 @@ pub(super) fn exchange(
             return Ok((status, output.output, diagnostic.output));
         }
         if !progressed {
-            deadline.pause(CHILD_POLL_INTERVAL);
+            wait_for_pipe_activity(
+                stdin.as_ref(),
+                &stdout,
+                &stderr,
+                output.eof,
+                diagnostic.eof,
+                deadline,
+            )?;
         }
+    }
+}
+
+fn wait_for_pipe_activity(
+    stdin: Option<&std::process::ChildStdin>,
+    stdout: &std::process::ChildStdout,
+    stderr: &std::process::ChildStderr,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    deadline: ProcessDeadline,
+) -> Result<(), CanonicalPlannerProcessError> {
+    let wait = CHILD_POLL_INTERVAL.min(deadline.remaining());
+    if wait.is_zero() {
+        return Ok(());
+    }
+    let mut descriptors = Vec::with_capacity(3);
+    if let Some(pipe) = stdin {
+        descriptors.push(PollFd::new(pipe, PollFlags::OUT));
+    }
+    if !stdout_eof {
+        descriptors.push(PollFd::new(stdout, PollFlags::IN));
+    }
+    if !stderr_eof {
+        descriptors.push(PollFd::new(stderr, PollFlags::IN));
+    }
+    if descriptors.is_empty() {
+        // Every pipe has reached EOF and only `try_wait` remains to reap the
+        // already-exiting child.
+        deadline.pause(Duration::from_millis(1).min(wait));
+        return Ok(());
+    }
+    let timeout = Timespec::try_from(wait).map_err(|source| {
+        process_io(
+            "poll-canonical-planner-pipes",
+            io::Error::new(io::ErrorKind::InvalidInput, source),
+        )
+    })?;
+    match poll(&mut descriptors, Some(&timeout)) {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(source) => Err(process_io("poll-canonical-planner-pipes", source.into())),
     }
 }
 

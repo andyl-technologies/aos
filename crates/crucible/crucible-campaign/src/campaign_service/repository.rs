@@ -391,7 +391,7 @@ where
                 reason: "campaign-query-page-size-is-invalid",
             }
         })?;
-        let (page, proof) = self.repository.scan_graph_page(
+        let page = self.repository.scan_graph_page(
             head.snapshot().roots().graph,
             request.after(),
             limit,
@@ -406,7 +406,6 @@ where
             head.snapshot().clone(),
             entries,
             page.next_after(),
-            proof,
         )?)
     }
 
@@ -428,14 +427,13 @@ where
             }
             .into());
         }
-        let (object, proof) = self
+        let object = self
             .repository
-            .graph_object_with_proof(head.snapshot().roots().graph, request.key())?;
+            .lookup_graph_object(head.snapshot().roots().graph, request.key())?;
         Ok(GetCampaignGraphObjectResponse::new(
             request,
             head.snapshot().clone(),
             object,
-            proof,
         )?)
     }
 
@@ -462,7 +460,7 @@ where
                 reason: "campaign-choice-query-page-size-is-invalid",
             }
         })?;
-        let (page, index_proof, page_proof) = self.repository.scan_choice_page(
+        let page = self.repository.scan_choice_page(
             head.snapshot().roots().graph,
             request.after(),
             limit,
@@ -482,8 +480,6 @@ where
             head.snapshot().clone(),
             entries,
             next_after,
-            index_proof,
-            page_proof,
         )?)
     }
 
@@ -513,17 +509,18 @@ where
                 reason: "request-attempt-page-size-is-invalid",
             }
         })?;
-        let (entries, next_after, index_proof, page_proof) = self
-            .repository
-            .scan_request_attempt_page(ledger, request.branch_request(), request.after(), limit)?;
+        let (entries, next_after) = self.repository.scan_request_attempt_page(
+            ledger,
+            request.branch_request(),
+            request.after(),
+            limit,
+        )?;
         Ok(QueryCampaignRequestAttemptsResponse::new(
             request,
             head.snapshot().clone(),
             ledger,
             entries,
             next_after,
-            index_proof,
-            page_proof,
         )?)
     }
 
@@ -550,7 +547,7 @@ where
                 reason: "campaign-frontier-query-page-size-is-invalid",
             }
         })?;
-        let (page, index_proof, page_proof) = self.repository.scan_frontier_page(
+        let page = self.repository.scan_frontier_page(
             head.snapshot().roots().exploration,
             request.after(),
             limit,
@@ -568,8 +565,6 @@ where
             head.snapshot().clone(),
             entries,
             next_after,
-            index_proof,
-            page_proof,
         )?)
     }
 
@@ -596,7 +591,7 @@ where
                 reason: "campaign-finding-query-page-size-is-invalid",
             }
         })?;
-        let (page, proof) = self.repository.scan_findings_page(
+        let page = self.repository.scan_findings_page(
             head.snapshot().roots().findings,
             request.after(),
             limit,
@@ -611,7 +606,6 @@ where
             head.snapshot().clone(),
             entries,
             page.next_after(),
-            proof,
         )?)
     }
 
@@ -633,9 +627,9 @@ where
             }
             .into());
         }
-        let (finding, proof) = self
+        let finding = self
             .repository
-            .finding_with_proof(head.snapshot().roots().findings, request.finding())?;
+            .lookup_finding(head.snapshot().roots().findings, request.finding())?;
         let object = match request.kind() {
             CampaignFindingObjectKind::Observation => CampaignFindingObject::Observation(
                 self.repository
@@ -667,7 +661,6 @@ where
             head.snapshot().clone(),
             finding,
             object,
-            proof,
         )?)
     }
 
@@ -690,56 +683,49 @@ where
             .into());
         }
         let roots = head.snapshot().roots();
-        let (attempt, attempt_proof) = self
+        let attempt = self
             .repository
-            .attempt_with_proof(roots.accounting, request.attempt())?;
-        let (admission, admission_proof) = self
+            .lookup_attempt(roots.accounting, request.attempt())?;
+        let admission = self
             .repository
-            .attempt_execution_basis_with_proof(roots.accounting, request.attempt())?;
+            .lookup_attempt_execution_basis(roots.accounting, request.attempt())?;
         let path = self.repository.load_branch_path(attempt.path())?;
-        let (selection, proposal, proposal_proof, planner_step, planner_step_proof) =
-            match attempt.start() {
-                crate::AttemptStart::Discover { .. } | crate::AttemptStart::AfterAttempt { .. } => {
-                    (None, None, None, None, None)
-                }
-                crate::AttemptStart::Branch { selection, .. } => {
-                    let resolved = self.repository.resolve_selection(selection)?;
-                    let crate::AttemptAdmissionRole::ExecutionBasis {
-                        proposal: Some(proposal),
-                        ..
-                    } = admission.role()
-                    else {
-                        return Err(CampaignRepositoryError::Integrity {
-                            reason: "campaign-attempt-branch-execution-basis-has-no-proposal",
-                        }
-                        .into());
-                    };
-                    let (proposal, proof) = self
-                        .repository
-                        .proposal_with_proof(roots.exploration, proposal)?;
-                    let (planner_step, planner_step_proof) = match proposal.planner_invocation() {
-                        Some(invocation) => {
-                            let (step, proof) =
-                                self.repository.planner_step_for_invocation_with_proof(
-                                    roots.coordination,
-                                    invocation,
-                                )?;
-                            (Some(step), Some(proof))
-                        }
-                        None => (None, None),
-                    };
-                    (
-                        Some(resolved.selection().clone()),
-                        Some(proposal),
-                        Some(proof),
-                        planner_step,
-                        planner_step_proof,
-                    )
-                }
-            };
-        let (observation, observation_proof) = self
+        let (selection, proposal, planner_step) = match attempt.start() {
+            crate::AttemptStart::Discover { .. } | crate::AttemptStart::AfterAttempt { .. } => {
+                (None, None, None)
+            }
+            crate::AttemptStart::Branch { selection, .. } => {
+                let resolved = self.repository.resolve_selection(selection)?;
+                let crate::AttemptAdmissionRole::ExecutionBasis {
+                    proposal: Some(proposal),
+                    ..
+                } = admission.role()
+                else {
+                    return Err(CampaignRepositoryError::Integrity {
+                        reason: "campaign-attempt-branch-execution-basis-has-no-proposal",
+                    }
+                    .into());
+                };
+                let proposal = self
+                    .repository
+                    .lookup_proposal(roots.exploration, proposal)?;
+                let planner_step = match proposal.planner_invocation() {
+                    Some(invocation) => Some(
+                        self.repository
+                            .lookup_planner_step_for_invocation(roots.coordination, invocation)?,
+                    ),
+                    None => None,
+                };
+                (
+                    Some(resolved.selection().clone()),
+                    Some(proposal),
+                    planner_step,
+                )
+            }
+        };
+        let observation = self
             .repository
-            .attempt_observation_with_proof(roots.observations, request.attempt())?;
+            .lookup_attempt_observation(roots.observations, request.attempt())?;
         let response = ExplainCampaignAttemptResponse::new(
             request,
             head.snapshot().clone(),
@@ -750,11 +736,6 @@ where
             proposal,
             planner_step,
             observation,
-            attempt_proof,
-            admission_proof,
-            proposal_proof,
-            planner_step_proof,
-            observation_proof,
         )?;
         let runtime = self.operational_status.and_then(|provider| {
             provider.attempt_runtime(request.campaign(), request.snapshot(), request.attempt())
@@ -792,10 +773,9 @@ where
         let result = match request.action() {
             CampaignSavepointAction::Capture { command, attempt } => {
                 let source = self.repository.load_attempt(*attempt)?;
-                let (observation, _) = self.repository.attempt_observation_with_proof(
-                    head.snapshot().roots().observations,
-                    *attempt,
-                )?;
+                let observation = self
+                    .repository
+                    .lookup_attempt_observation(head.snapshot().roots().observations, *attempt)?;
                 if !observation
                     .as_ref()
                     .is_some_and(|value| value.stop().reaches(source.stop()))
@@ -836,7 +816,7 @@ where
                     .repository
                     .savepoint_capture_request_at(request.snapshot(), *capture_id)?
                     .ok_or(CampaignRepositoryError::NotFound)?;
-                let (observation, _) = self.repository.attempt_observation_with_proof(
+                let observation = self.repository.lookup_attempt_observation(
                     head.snapshot().roots().observations,
                     capture.attempt,
                 )?;
@@ -858,10 +838,23 @@ where
                     .as_ref()
                     .is_some_and(|value| value.outcome == crate::SavepointCaptureOutcome::Ready)
                     && !runtime.as_ref().is_some_and(|value| {
-                        value.phase() == CampaignAttemptPhase::Paused
-                            && value.checkpoint().is_some()
+                        matches!(
+                            value.phase(),
+                            CampaignAttemptPhase::Paused
+                                | CampaignAttemptPhase::CheckpointPromoting
+                        ) && value.checkpoint().is_some()
                     })
                 {
+                    if runtime.is_none() {
+                        let current = self.repository.head(request.campaign().as_str())?;
+                        if current.snapshot_id() != request.snapshot() {
+                            return Err(CampaignRepositoryError::Stale {
+                                expected: request.snapshot(),
+                                current: current.snapshot_id(),
+                            }
+                            .into());
+                        }
+                    }
                     return Err(CampaignRepositoryError::Integrity {
                         reason: "Ready capture has no stable exact runtime root",
                     }
@@ -897,20 +890,34 @@ where
                     .ok_or(CampaignRepositoryError::InvalidRequest {
                         reason: "selected capture has no Ready resolution",
                     })?;
-                let runtime = self
-                    .operational_status
-                    .and_then(|provider| {
-                        provider.capture_runtime(
-                            request.campaign(),
-                            request.snapshot(),
-                            *capture_id,
-                            capture.attempt,
-                        )
-                    })
-                    .ok_or(CampaignRepositoryError::Integrity {
-                        reason: "selected capture has no stable exact runtime root",
-                    })?;
-                if runtime.phase() != CampaignAttemptPhase::Paused || runtime.checkpoint().is_none()
+                let runtime = match self.operational_status.and_then(|provider| {
+                    provider.capture_runtime(
+                        request.campaign(),
+                        request.snapshot(),
+                        *capture_id,
+                        capture.attempt,
+                    )
+                }) {
+                    Some(runtime) => runtime,
+                    None => {
+                        let current = self.repository.head(request.campaign().as_str())?;
+                        if current.snapshot_id() != request.snapshot() {
+                            return Err(CampaignRepositoryError::Stale {
+                                expected: request.snapshot(),
+                                current: current.snapshot_id(),
+                            }
+                            .into());
+                        }
+                        return Err(CampaignRepositoryError::Integrity {
+                            reason: "selected capture has no stable exact runtime root",
+                        }
+                        .into());
+                    }
+                };
+                if !matches!(
+                    runtime.phase(),
+                    CampaignAttemptPhase::Paused | CampaignAttemptPhase::CheckpointPromoting
+                ) || runtime.checkpoint().is_none()
                 {
                     return Err(CampaignRepositoryError::Integrity {
                         reason: "selected capture is not durably paused at an exact root",
@@ -918,7 +925,7 @@ where
                     .into());
                 }
                 let source = self.repository.load_attempt(capture.attempt)?;
-                let (observation, _) = self.repository.attempt_observation_with_proof(
+                let observation = self.repository.lookup_attempt_observation(
                     head.snapshot().roots().observations,
                     capture.attempt,
                 )?;
@@ -990,12 +997,12 @@ where
             .into());
         }
         let roots = head.snapshot().roots();
-        let (_attempt, attempt_proof) = self
+        let _attempt = self
             .repository
-            .attempt_with_proof(roots.accounting, request.attempt())?;
-        let (observation, observation_proof) = self
+            .lookup_attempt(roots.accounting, request.attempt())?;
+        let observation = self
             .repository
-            .attempt_observation_with_proof(roots.observations, request.attempt())?;
+            .lookup_attempt_observation(roots.observations, request.attempt())?;
         let observation = observation.ok_or(CampaignRepositoryError::InvalidRequest {
             reason: "campaign-trace-attempt-has-no-observation",
         })?;
@@ -1035,8 +1042,6 @@ where
             trace,
             total_bytes,
             chunk,
-            attempt_proof,
-            observation_proof,
         )?)
     }
 
@@ -1058,16 +1063,15 @@ where
             }
             .into());
         }
-        let (step, proof) = self
+        let step = self
             .repository
-            .planner_step_with_proof(head.snapshot().roots().coordination, request.step())?;
+            .lookup_planner_step(head.snapshot().roots().coordination, request.step())?;
         let planner_request = self.repository.load_planner_request(step.request())?;
         Ok(GetCampaignPlannerRankingsResponse::new(
             request,
             head.snapshot().clone(),
             step,
             planner_request,
-            proof,
         )?)
     }
 
@@ -1089,7 +1093,7 @@ where
             }
             .into());
         }
-        let (projection_content, index_proof, object_proof) = self
+        let projection_content = self
             .repository
             .lookup_frontier_projection(head.snapshot().roots().exploration, request.request())?;
         let projection = self
@@ -1103,8 +1107,6 @@ where
             head.snapshot().clone(),
             projection,
             object,
-            index_proof,
-            object_proof,
         )?)
     }
 
@@ -1121,7 +1123,7 @@ where
         let snapshot = self
             .repository
             .snapshot_in_campaign(request.campaign().as_str(), request.snapshot())?;
-        let (_, proof) = self.repository.graph_object_with_proof(
+        let _ = self.repository.lookup_graph_object(
             snapshot.roots().graph,
             crate::repository::authoritative_choice_key(request.opportunity()),
         )?;
@@ -1137,7 +1139,6 @@ where
             snapshot,
             opportunity,
             object,
-            proof,
         )?)
     }
 

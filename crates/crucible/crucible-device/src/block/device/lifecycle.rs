@@ -327,8 +327,10 @@ impl BlockDevice {
         outbox: &RingHeader,
         outbox_entries: &mut [FrameEntry],
         consumer_slot: &NodeSlot,
+        transport_source: Option<u32>,
     ) -> Result<ShmemDeliveryResult, DeviceError> {
         let mut delivered = 0;
+        let mut delivered_completion_ticks = Vec::new();
         let mut consumer_wake = None;
         while let Some(head) = core.next_pending_response().cloned() {
             if head.delivery_icount() > limit {
@@ -351,9 +353,14 @@ impl BlockDevice {
             } else {
                 None
             };
-            let published =
-                core.deliver_one_shmem(publish_at, outbox, outbox_entries, consumer_slot);
-            let Some(_published) = (match published {
+            let published = core.deliver_one_shmem(
+                publish_at,
+                outbox,
+                outbox_entries,
+                consumer_slot,
+                transport_source,
+            );
+            let Some(published) = (match published {
                 Ok(published) => published,
                 Err(error) => {
                     if delivered != 0 {
@@ -365,14 +372,22 @@ impl BlockDevice {
                 break;
             };
             delivered += 1;
+            delivered_completion_ticks.push(published.delivery_icount());
             if let Some(prepared) = prepared {
                 Self::commit_transport_reset(core, storage_faults, prepared)?;
             }
         }
         if core.current_icount() < limit {
-            let published = core.deliver_one_shmem(limit, outbox, outbox_entries, consumer_slot)?;
-            if let Some(_response) = published {
+            let published = core.deliver_one_shmem(
+                limit,
+                outbox,
+                outbox_entries,
+                consumer_slot,
+                transport_source,
+            )?;
+            if let Some(response) = published {
                 delivered += 1;
+                delivered_completion_ticks.push(response.delivery_icount());
             }
         }
         if delivered != 0 {
@@ -380,6 +395,7 @@ impl BlockDevice {
         }
         Ok(ShmemDeliveryResult {
             delivered,
+            delivered_completion_ticks,
             consumer_wake,
         })
     }
@@ -450,6 +466,48 @@ impl BlockDevice {
         outbox_entries: &mut [FrameEntry],
         consumer_slot: &NodeSlot,
     ) -> Result<ShmemDeliveryResult, DeviceError> {
+        self.advance_to_shmem_with_source(limit, outbox, outbox_entries, consumer_slot, None)
+    }
+
+    /// Publishes block replies through the reserved mapped block ring.
+    ///
+    /// The physical frame source is independent of the World queue key.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign producer before advancing state, then preserves the
+    /// clock, ring, and wake failure behavior.
+    pub fn advance_to_mapped_ring(
+        &mut self,
+        limit: u64,
+        ring: crucible_qemu_shmem::MappedDirectedRingMut<'_>,
+        consumer_slot: &NodeSlot,
+    ) -> Result<ShmemDeliveryResult, DeviceError> {
+        let expected = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+        if ring.descriptor.src_slot != expected {
+            return Err(DeviceError::ShmemResponseSource {
+                expected,
+                actual: ring.descriptor.src_slot,
+            });
+        }
+
+        self.advance_to_shmem_with_source(
+            limit,
+            ring.header,
+            ring.entries,
+            consumer_slot,
+            Some(ring.descriptor.src_slot),
+        )
+    }
+
+    pub(crate) fn advance_to_shmem_with_source(
+        &mut self,
+        limit: u64,
+        outbox: &RingHeader,
+        outbox_entries: &mut [FrameEntry],
+        consumer_slot: &NodeSlot,
+        transport_source: Option<u32>,
+    ) -> Result<ShmemDeliveryResult, DeviceError> {
         let now_ticks = limit;
         self.reject_advance_past_unresolved_execution(now_ticks)?;
         let mut next_faults = self.storage_faults.clone();
@@ -492,6 +550,7 @@ impl BlockDevice {
             outbox,
             outbox_entries,
             consumer_slot,
+            transport_source,
         )
     }
 

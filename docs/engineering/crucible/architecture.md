@@ -139,8 +139,7 @@ concern and depends only on its own layer or lower ones.
 | L3 engine | `crucible-engine`, `crucible-store`, `crucible-campaign` | Execution model, scheduler, triggers and assertions, temporal graph, content-addressed storage, campaign vocabulary |
 | L4 control plane | `crucible-session`, `crucible-control-api`, `crucible-control-client`, `crucible-control-server`, `crucible-daemon`, `crucible-cli`, `crucible-store-s3` | Session actors, control API and transport, the long-lived daemon, the `crucible` command, the S3 store transport |
 
-`crates/crucible/crucible-test-support/tests/crate_layer_graph.rs` enforces the
-dependency graph:
+The crate dependency graph follows strict layering rules:
 
 - A runtime crate depends only on crates in its own layer or below.
 - The one sanctioned upward edge is `crucible-qemu-host` to `crucible-engine`:

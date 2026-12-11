@@ -1832,3 +1832,57 @@ fn v9_exact_ram_loader_authenticates_declared_sha256_digests() {
         assert!(error.to_string().contains("failed SHA-256 authentication"));
     }
 }
+
+#[test]
+fn single_pass_stage_open_checkpoint_artifact_matches_separate_sha256_and_blake3() {
+    let root = tempfile::tempdir().expect("create single-pass fixture");
+    let source = root.path().join("multi-chunk.bin");
+    let single_pass_dir = root.path().join("single-pass-objects");
+    let two_pass_dir = root.path().join("two-pass-objects");
+
+    // Span more than one ARTIFACT_CHUNK_BYTES (4 MiB) to exercise multi-chunk
+    // incremental SHA-256 + BLAKE3 hashing and boundary checks.
+    let payload_len = ARTIFACT_CHUNK_BYTES + 12_345;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    fs::write(&source, &payload).expect("write multi-chunk payload");
+
+    let mut file = File::open(&source).expect("open multi-chunk payload");
+    let mut boundary_calls = 0_usize;
+    let (single_artifact, single_sha256) =
+        stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary(
+            &mut file,
+            &source,
+            &single_pass_dir,
+            "exact RAM",
+            0,
+            FaultResourceLimits::compiled_maximum(),
+            &mut || {
+                boundary_calls += 1;
+                Ok(())
+            },
+        )
+        .expect("single-pass stage and hash");
+    assert!(boundary_calls > 4);
+
+    let separate_sha256 =
+        hash_exact_checkpoint_open_file_sha256_with_boundary(&mut file, &source, &mut || Ok(()))
+            .expect("separate SHA-256");
+    let separate_artifact = stage_open_checkpoint_artifact_chunks_with_boundary(
+        &mut file,
+        &source,
+        &two_pass_dir,
+        "exact RAM",
+        0,
+        FaultResourceLimits::compiled_maximum(),
+        &mut || Ok(()),
+    )
+    .expect("separate chunk staging");
+
+    assert_eq!(single_sha256, separate_sha256);
+    assert_eq!(single_artifact.identity, separate_artifact.identity);
+    assert_eq!(single_artifact.length, payload_len as u64);
+    assert_eq!(single_artifact.chunks, separate_artifact.chunks);
+    assert_eq!(single_artifact.chunks.len(), 2);
+}

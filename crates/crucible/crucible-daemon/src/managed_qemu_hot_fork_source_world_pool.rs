@@ -220,18 +220,25 @@ impl ManagedQemuHotForkSourceWorld {
     fn restore(&mut self, source: ProductionVmHotForkSourceWorld) {
         match source.into_reusable() {
             Ok(source) => self.source = Some(source),
-            Err(failure) => {
+            Err(mut failure) => {
                 self.invalidated = true;
-                let _retained_for_process_lifetime = Box::leak(Box::new(failure));
+                failure.poison();
+                drop(failure);
             }
         }
     }
 
     fn invalidate(&mut self) {
         self.invalidated = true;
-        self.source = None;
+        if let Some(mut source) = self.source.take() {
+            source.poison();
+            drop(source);
+        }
         if let Some(source) = self.leased_source.take() {
-            let _retained_for_process_lifetime = Box::leak(Box::new(source));
+            if let Ok(mut guard) = source.try_lock() {
+                guard.poison();
+            }
+            drop(source);
         }
     }
 
@@ -675,7 +682,9 @@ where
         let mut pool = match self.pool.lock() {
             Ok(pool) => pool,
             Err(_error) => {
-                let _retained_for_process_lifetime = Box::leak(Box::new(source));
+                let (_key, _checkpoint, mut source_world) = source.into_parts();
+                source_world.poison();
+                drop(source_world);
                 return Err(SharedManagedQemuHotForkExactAdmissionFailure::Poisoned);
             }
         };
@@ -715,6 +724,28 @@ where
             .lock()
             .map_err(|_error| SharedManagedQemuHotForkSourceWorldShutdownError::Poisoned)?
             .orderly_shutdown()
+            .map_err(Into::into)
+    }
+
+    /// Demotes idle retained hot-fork sources at published boundaries during graceful drain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SharedManagedQemuHotForkSourceWorldShutdownError`] when the
+    /// pool lock is poisoned or any eligible source fails retirement.
+    pub fn demote_published_boundaries(
+        &self,
+    ) -> Result<
+        Vec<HotCheckpointDemotion>,
+        SharedManagedQemuHotForkSourceWorldShutdownError<D::Error>,
+    >
+    where
+        D::Error: std::fmt::Debug,
+    {
+        self.pool
+            .lock()
+            .map_err(|_error| SharedManagedQemuHotForkSourceWorldShutdownError::Poisoned)?
+            .demote_published_boundaries()
             .map_err(Into::into)
     }
 }
@@ -792,7 +823,10 @@ where
         match self.pool.lock() {
             Ok(mut pool) => pool.restore_lease_for(self.provider, source),
             Err(_error) => {
-                let _retained_for_process_lifetime = Box::leak(Box::new(source.source));
+                if let Ok(mut guard) = source.source.try_lock() {
+                    guard.poison();
+                }
+                drop(source);
             }
         }
     }

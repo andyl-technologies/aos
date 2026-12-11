@@ -79,29 +79,13 @@ impl DeriveCampaignRequest {
     pub const fn policy(&self) -> Option<&CampaignPolicy> {
         self.policy.as_ref()
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("derive-campaign", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded derivation request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, semantically invalid, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "derive-campaign-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(DeriveCampaignRequest, "derive-campaign");
+impl_canonical_service_message!(
+    DeriveCampaignRequest,
+    "derive-campaign-request-encoded-bytes"
+);
 
 impl Canonical for DeriveCampaignRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -217,23 +201,12 @@ impl DeriveCampaignResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded derivation response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "derive-campaign-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    DeriveCampaignResponse,
+    "derive-campaign-response-encoded-bytes"
+);
 
 impl Canonical for DeriveCampaignResponse {
     fn encode(&self, encoder: &mut Encoder) {

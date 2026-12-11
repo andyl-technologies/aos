@@ -86,32 +86,16 @@ impl QueryCampaignFindingOccurrencesRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-finding-occurrences", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "query-campaign-finding-occurrences-request-encoded-bytes",
-        )
-    }
 }
+
+impl_service_request_digest!(
+    QueryCampaignFindingOccurrencesRequest,
+    "query-campaign-finding-occurrences"
+);
+impl_canonical_service_message!(
+    QueryCampaignFindingOccurrencesRequest,
+    "query-campaign-finding-occurrences-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFindingOccurrencesRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -176,16 +160,14 @@ pub struct QueryCampaignFindingOccurrencesResponse {
     finding: Finding,
     entries: Vec<CampaignFindingOccurrence>,
     next_after: Option<CampaignHash>,
-    finding_proof: MerkleMapLookupProof,
-    occurrence_proof: MerkleMapPageProof,
 }
 
 impl QueryCampaignFindingOccurrencesResponse {
-    /// Builds one authenticated candidate-occurrence response.
+    /// Builds one candidate-occurrence response.
     ///
     /// # Errors
     ///
-    /// Returns [`CampaignCodecError`] when the snapshot, finding, proofs,
+    /// Returns [`CampaignCodecError`] when the snapshot, finding,
     /// bundle identities, signatures, cursor, or encoded-size contract is invalid.
     pub fn new(
         request: &QueryCampaignFindingOccurrencesRequest,
@@ -193,8 +175,6 @@ impl QueryCampaignFindingOccurrencesResponse {
         finding: Finding,
         entries: Vec<CampaignFindingOccurrence>,
         next_after: Option<CampaignHash>,
-        finding_proof: MerkleMapLookupProof,
-        occurrence_proof: MerkleMapPageProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: CAMPAIGN_SERVICE_SCHEMA_VERSION,
@@ -203,8 +183,6 @@ impl QueryCampaignFindingOccurrencesResponse {
             finding,
             entries,
             next_after,
-            finding_proof,
-            occurrence_proof,
         };
         response.validate_body_for(request)?;
         ensure_message_size(
@@ -252,25 +230,6 @@ impl QueryCampaignFindingOccurrencesResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "query-campaign-finding-occurrences-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &QueryCampaignFindingOccurrencesRequest,
@@ -287,50 +246,44 @@ impl QueryCampaignFindingOccurrencesResponse {
                 reason: "campaign finding occurrences response basis mismatch",
             });
         }
-        let indexed = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().findings,
-            crate::repository::finding_signature_key(self.finding.signature().cluster_key()),
-            &self.finding_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding occurrence membership proof is invalid",
-        })?;
-        if indexed != Some(request.finding().content_id()) {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign finding occurrence is not in the snapshot",
-            });
-        }
-        let root = self.finding.candidate_occurrences();
-        let verified =
-            MerkleMap::verify_scan_proof(root, request.after(), limit, &self.occurrence_proof)
-                .map_err(|_| CampaignCodecError::InvalidValue {
-                    reason: "campaign finding occurrence page proof is invalid",
-                })?;
-        if verified.entries().len() != self.entries.len() {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign finding occurrence count differs from proof",
-            });
-        }
-        for ((key, value), occurrence) in verified.entries().iter().zip(&self.entries) {
+        let mut previous = request.after();
+        for occurrence in &self.entries {
             let bundle = occurrence.bundle();
             let bundle_id = bundle.id()?;
-            if bundle_id.content_id() != *value
-                || *key != crate::repository::finding_candidate_occurrence_key(bundle_id)
-                || bundle.signature() != self.finding.signature()
+            let key = crate::repository::finding_candidate_occurrence_key(bundle_id);
+            if bundle.signature() != self.finding.signature()
+                || previous.is_some_and(|prior| key <= prior)
             {
                 return Err(CampaignCodecError::InvalidValue {
-                    reason: "campaign finding occurrence differs from index leaf",
+                    reason: "campaign finding occurrence signature or order is invalid",
                 });
             }
+            previous = Some(key);
         }
-        if self.next_after != verified.next_after() {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign finding occurrence cursor differs from proof",
-            });
+        if let Some(next_after) = self.next_after {
+            let last_key = self
+                .entries
+                .last()
+                .ok_or(CampaignCodecError::InvalidValue {
+                    reason: "campaign finding occurrence cursor has no entries",
+                })?
+                .bundle()
+                .id()
+                .map(crate::repository::finding_candidate_occurrence_key)?;
+            if self.entries.len() != limit || last_key != next_after {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "campaign finding occurrence cursor is inconsistent",
+                });
+            }
         }
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignFindingOccurrencesResponse,
+    "query-campaign-finding-occurrences-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFindingOccurrencesResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -340,8 +293,6 @@ impl Canonical for QueryCampaignFindingOccurrencesResponse {
         self.finding.encode(encoder);
         self.entries.encode(encoder);
         self.next_after.encode(encoder);
-        self.finding_proof.encode(encoder);
-        self.occurrence_proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -361,8 +312,6 @@ impl Canonical for QueryCampaignFindingOccurrencesResponse {
                 CampaignFindingOccurrence::decode,
             )?,
             next_after: Option::<CampaignHash>::decode(decoder)?,
-            finding_proof: MerkleMapLookupProof::decode(decoder)?,
-            occurrence_proof: MerkleMapPageProof::decode(decoder)?,
         };
         ensure_message_size(
             &response,
@@ -590,32 +539,16 @@ impl GetCampaignFindingOccurrenceObjectRequest {
     pub const fn kind(&self) -> CampaignFindingOccurrenceObjectKind {
         self.kind
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-finding-occurrence-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence-dependency request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-occurrence-object-request-encoded-bytes",
-        )
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignFindingOccurrenceObjectRequest,
+    "get-campaign-finding-occurrence-object"
+);
+impl_canonical_service_message!(
+    GetCampaignFindingOccurrenceObjectRequest,
+    "get-campaign-finding-occurrence-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingOccurrenceObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -641,7 +574,7 @@ impl Canonical for GetCampaignFindingOccurrenceObjectRequest {
     }
 }
 
-/// Request-bound occurrence dependency with finding and bundle membership proofs.
+/// Request-bound occurrence dependency response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetCampaignFindingOccurrenceObjectResponse {
     schema_version: u32,
@@ -650,16 +583,14 @@ pub struct GetCampaignFindingOccurrenceObjectResponse {
     finding: Finding,
     bundle: FindingCandidateBundle,
     object: CampaignFindingOccurrenceObject,
-    finding_proof: MerkleMapLookupProof,
-    occurrence_proof: MerkleMapLookupProof,
 }
 
 impl GetCampaignFindingOccurrenceObjectResponse {
-    /// Builds one authenticated occurrence-dependency response.
+    /// Builds one occurrence-dependency response.
     ///
     /// # Errors
     ///
-    /// Returns [`CampaignCodecError`] when either proof, identity, dependency,
+    /// Returns [`CampaignCodecError`] when identity, dependency,
     /// or the encoded-size contract is invalid.
     pub fn new(
         request: &GetCampaignFindingOccurrenceObjectRequest,
@@ -667,8 +598,6 @@ impl GetCampaignFindingOccurrenceObjectResponse {
         finding: Finding,
         bundle: FindingCandidateBundle,
         object: CampaignFindingOccurrenceObject,
-        finding_proof: MerkleMapLookupProof,
-        occurrence_proof: MerkleMapLookupProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: CAMPAIGN_SERVICE_SCHEMA_VERSION,
@@ -677,8 +606,6 @@ impl GetCampaignFindingOccurrenceObjectResponse {
             finding,
             bundle,
             object,
-            finding_proof,
-            occurrence_proof,
         };
         response.validate_body_for(request)?;
         ensure_message_size(
@@ -726,25 +653,6 @@ impl GetCampaignFindingOccurrenceObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence-dependency response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-occurrence-object-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignFindingOccurrenceObjectRequest,
@@ -754,39 +662,20 @@ impl GetCampaignFindingOccurrenceObjectResponse {
             || self.bundle.id()? != request.bundle()
             || self.object.kind() != request.kind()
             || self.bundle.signature() != self.finding.signature()
+            || !finding_occurrence_object_matches(&self.bundle, &self.object)?
         {
             return Err(CampaignCodecError::InvalidValue {
                 reason: "campaign finding occurrence object response basis mismatch",
             });
         }
-        let indexed_finding = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().findings,
-            crate::repository::finding_signature_key(self.finding.signature().cluster_key()),
-            &self.finding_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding occurrence object finding proof is invalid",
-        })?;
-        let occurrence_root = self.finding.candidate_occurrences();
-        let indexed_bundle = MerkleMap::verify_lookup_proof(
-            occurrence_root,
-            crate::repository::finding_candidate_occurrence_key(request.bundle()),
-            &self.occurrence_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding occurrence object bundle proof is invalid",
-        })?;
-        if indexed_finding != Some(request.finding().content_id())
-            || indexed_bundle != Some(request.bundle().content_id())
-            || !finding_occurrence_object_matches(&self.bundle, &self.object)?
-        {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign finding occurrence dependency is not authenticated",
-            });
-        }
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignFindingOccurrenceObjectResponse,
+    "get-campaign-finding-occurrence-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingOccurrenceObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -796,8 +685,6 @@ impl Canonical for GetCampaignFindingOccurrenceObjectResponse {
         self.finding.encode(encoder);
         self.bundle.encode(encoder);
         self.object.encode(encoder);
-        self.finding_proof.encode(encoder);
-        self.occurrence_proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -809,8 +696,6 @@ impl Canonical for GetCampaignFindingOccurrenceObjectResponse {
             finding: Finding::decode(decoder)?,
             bundle: FindingCandidateBundle::decode(decoder)?,
             object: CampaignFindingOccurrenceObject::decode(decoder)?,
-            finding_proof: MerkleMapLookupProof::decode(decoder)?,
-            occurrence_proof: MerkleMapLookupProof::decode(decoder)?,
         };
         ensure_message_size(
             &response,

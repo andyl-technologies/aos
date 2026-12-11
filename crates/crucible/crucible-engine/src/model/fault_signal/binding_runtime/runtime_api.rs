@@ -3,7 +3,7 @@
 use super::*;
 
 impl<'a> FaultBindingRuntime<'a> {
-    pub(super) fn next_wakeup_after(&self, now: u64) -> Result<Option<u64>, BindingRuntimeError> {
+    pub(crate) fn next_wakeup_after(&self, now: u64) -> Result<Option<u64>, BindingRuntimeError> {
         let mut next: Option<u64> = None;
         for binding in &self.bindings {
             let candidate = match binding.sampling() {

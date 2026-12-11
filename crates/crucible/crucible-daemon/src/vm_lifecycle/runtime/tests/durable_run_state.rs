@@ -125,6 +125,41 @@ fn durable_run_state_recovers_an_unfinished_run_before_reuse() {
 }
 
 #[test]
+fn durable_run_state_prunes_cleanly_shut_down_prior_runs() {
+    let root =
+        tempfile::tempdir().unwrap_or_else(|error| panic!("run-state root should build: {error}"));
+    let source = initially_violated_scenario();
+    let scenario = source.scenario_def();
+    let config = ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", root.path());
+    let (first, mut first_manifest, first_journal) = production_run_directory(
+        &scenario,
+        &config,
+        source.plan().fault_signals().resource_limits(),
+    )
+    .unwrap_or_else(|error| panic!("first run should build: {error}"));
+    let first_path = first.path().to_path_buf();
+    first_manifest.clean_shutdown = true;
+    persist_run_state_atomic(
+        &first_path.join(PRODUCTION_RUN_STATE_FILE),
+        &first_manifest,
+        &first_journal,
+        source.plan().fault_signals().resource_limits(),
+        0,
+        0,
+    )
+    .unwrap_or_else(|error| panic!("clean shutdown fixture should persist: {error}"));
+    drop(first);
+
+    let (second, _, _) = production_run_directory(
+        &scenario,
+        &config,
+        source.plan().fault_signals().resource_limits(),
+    )
+    .unwrap_or_else(|error| panic!("second run should prune prior clean run: {error}"));
+    assert_eq!(second.path(), first_path);
+}
+
+#[test]
 fn durable_run_state_rejects_an_unowned_journal_process_identity() {
     let identity = QemuProcessIdentity {
         process_id: 7,

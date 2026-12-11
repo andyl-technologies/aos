@@ -20,7 +20,14 @@ impl TemporalGraph {
         &mut self,
         request: &DebugAttachRequest,
     ) -> Result<DebugAttachReport, EngineError> {
-        let runtime = self.resume(&request.configuration)?;
+        let runtime = if self.checkpoint_node(request.configuration.id()).is_none()
+            && self.genesis_snapshot(&request.configuration.def).is_none()
+            && self.cached_snapshot(&request.configuration).is_some()
+        {
+            self.resume_checkpoint(request.configuration.id())?
+        } else {
+            self.resume(&request.configuration)?
+        };
         let node = request.node.clone();
         if !runtime.runtime.node_blobs.contains_key(&node)
             || !runtime.runtime.node_icounts.contains_key(&node)
@@ -54,6 +61,44 @@ impl TemporalGraph {
                 carries_frame_data: false,
             },
         })
+    }
+
+    /// Hydrates a standalone fat snapshot for `configuration` directly from a
+    /// baked genesis checkpoint without expanding an `N`-step thin closure.
+    ///
+    /// Used when attaching a debugger to a deeply resumed session whose
+    /// restored checkpoint omitted per-node genesis blob/icount metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] when `genesis` does not match `configuration.def`,
+    /// schedule replay validation fails, or the hydrated snapshot cannot be
+    /// cached on this graph.
+    pub fn hydrate_standalone_snapshot_from_genesis(
+        &mut self,
+        configuration: &Configuration,
+        genesis: &GenesisCheckpoint,
+    ) -> Result<RuntimeState, EngineError> {
+        let genesis_config = Configuration::genesis(configuration.def.clone());
+        let genesis_runtime = load_snapshot(&genesis_config, &genesis.checkpoint)?;
+        let runtime = if configuration.is_genesis() {
+            genesis_runtime
+        } else {
+            validate_preemption_branch_schedule(configuration)?;
+            replay_suffix(
+                genesis_runtime,
+                &genesis_config,
+                &configuration.schedule,
+                configuration,
+            )?
+        };
+        if configuration.is_genesis() {
+            self.cache_baked_genesis(&configuration.def, genesis.clone())?;
+        } else {
+            let checkpoint = materialized_checkpoint_for_runtime(configuration, runtime.clone())?;
+            self.cache_snapshot(configuration, checkpoint)?;
+        }
+        Ok(runtime)
     }
 
     /// Records read-only debugger observations without mutating the temporal graph.
@@ -194,6 +239,32 @@ impl TemporalGraph {
         request: &DebugNonCanonicalBranchRequest,
         event_log: &[SchedulerEventLogEntry],
     ) -> Result<DebugNonCanonicalBranchReport, EngineError> {
+        self.debug_non_canonical_branch_at_sequence(
+            attach,
+            request,
+            event_log,
+            next_event_log_sequence(event_log),
+        )
+    }
+
+    /// Records a non-canonical debug branch whose fork marker starts at an explicit event-log sequence.
+    ///
+    /// Restored midpoint debug sessions start from a nonzero checkpoint event-log offset whose
+    /// earlier entries are outside the live actor suffix; passing the scheduler's next dense
+    /// sequence preserves dense fork-marker numbering without fabricating pre-checkpoint entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::DebugGotoAttachMismatch`] when `attach` is not bound to
+    /// `request.current`, or [`EngineError::DebugNonCanonicalBranchMissingTriggerEvidence`] when
+    /// the trigger is not backed by a corresponding operator action.
+    pub fn debug_non_canonical_branch_at_sequence(
+        &mut self,
+        attach: &DebugAttachReport,
+        request: &DebugNonCanonicalBranchRequest,
+        event_log: &[SchedulerEventLogEntry],
+        marker_sequence: u64,
+    ) -> Result<DebugNonCanonicalBranchReport, EngineError> {
         if attach.configuration != request.current.id() {
             return Err(EngineError::DebugGotoAttachMismatch {
                 attached: attach.configuration,
@@ -210,7 +281,6 @@ impl TemporalGraph {
         let footprint_before = DebugReadOnlyInspectionFootprint::capture(self, attach, request.at);
         let causal_event_log_before =
             canonical_run_event_log_projection_without_debug_branches(event_log);
-        let marker_sequence = next_event_log_sequence(event_log);
         let branch = DebugNonCanonicalBranch::from_request(attach, request, marker_sequence);
         let mut event_log_with_fork_marker = event_log.to_vec();
         event_log_with_fork_marker.push(branch.fork_marker.entry.clone());
@@ -426,6 +496,63 @@ impl TemporalGraph {
         attach: &DebugAttachReport,
         request: &DebugReverseStepRequest,
     ) -> Result<DebugReverseStepReport, EngineError> {
+        if request.grain == DebugReverseStepGrain::Instruction {
+            let attached_node = &attach.gdbstub.node;
+            let current_icount = request.current_node_icount.or_else(|| {
+                attach
+                    .runtime
+                    .runtime
+                    .node_icounts
+                    .get(attached_node)
+                    .copied()
+            });
+            let Some(current_icount) = current_icount else {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            };
+            if current_icount.retired == 0 {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            }
+            let genesis_icount = self
+                .genesis_snapshot(&request.current.def)
+                .and_then(|genesis| genesis.checkpoint.node_icounts.get(attached_node))
+                .copied();
+            if request.current.is_genesis()
+                && genesis_icount.is_some_and(|genesis| current_icount <= genesis)
+            {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            }
+            let target_icount = Icount {
+                retired: current_icount.retired - 1,
+            };
+            if genesis_icount.is_some_and(|genesis| target_icount < genesis) {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            }
+            let goto_request = DebugGotoRequest::new(
+                request.current.clone(),
+                DebugCoordinate::node_icount(attached_node.clone(), target_icount),
+            );
+            let goto = self.debug_goto(attach, &goto_request)?;
+            return Ok(DebugReverseStepReport {
+                grain: DebugReverseStepGrain::Instruction,
+                target_event_sequence: None,
+                target_node_icount: Some(target_icount),
+                target_configuration: goto.target_configuration,
+                goto,
+            });
+        }
+
         let target = debug_reverse_step_target(request)?;
         let goto_request = match target.event_sequence {
             Some(sequence) => DebugGotoRequest::new(
@@ -442,6 +569,7 @@ impl TemporalGraph {
         Ok(DebugReverseStepReport {
             grain: request.grain,
             target_event_sequence: target.event_sequence,
+            target_node_icount: None,
             target_configuration: target.configuration.id(),
             goto,
         })
@@ -600,48 +728,6 @@ impl TemporalGraph {
             current_node_blobs: attach.runtime.runtime.node_blobs.clone(),
             final_node_blobs,
             node_goto: scoped.goto,
-        })
-    }
-
-    /// Moves the whole debugged world to a prefix coordinate.
-    ///
-    /// Whole-world time travel is the same operation as a fork before it
-    /// diverges: resolve a prefix configuration, instantiate it through
-    /// [`Self::debug_goto`], and stop without appending any decisions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError`] when the target coordinate cannot be resolved to
-    /// an ancestor/prefix of `request.current`, when the delegated `goto` fails,
-    /// or when the landed runtime lacks node material.
-    pub fn debug_whole_world_time_travel(
-        &mut self,
-        attach: &DebugAttachReport,
-        request: &DebugWholeWorldTimeTravelRequest,
-    ) -> Result<DebugWholeWorldTimeTravelReport, EngineError> {
-        let goto_request = request.goto_request(self)?;
-        let target_configuration = match &goto_request.target {
-            DebugCoordinate::Configuration(configuration) => configuration.clone(),
-            coordinate => self.debug_resolve_coordinate(
-                &goto_request.current,
-                coordinate,
-                &goto_request.event_coordinates,
-            )?,
-        };
-        if !debug_configuration_is_ancestor_or_self(&target_configuration, &request.current) {
-            return Err(EngineError::DebugTimeTravelCoordinateNotFound {
-                coordinate: DebugCoordinate::configuration(target_configuration),
-            });
-        }
-        let goto = self.debug_goto(attach, &goto_request)?;
-
-        Ok(DebugWholeWorldTimeTravelReport {
-            current_configuration: request.current.id(),
-            target: request.target.clone(),
-            target_configuration: goto.target_configuration,
-            landed_node_icounts: goto.runtime.runtime.node_icounts.clone(),
-            landed_node_blobs: goto.runtime.runtime.node_blobs.clone(),
-            goto,
         })
     }
 

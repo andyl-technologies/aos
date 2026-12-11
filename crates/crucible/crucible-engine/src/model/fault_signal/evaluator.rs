@@ -6,10 +6,10 @@
 //! live device state. Mutable operator state and retained history are bounded
 //! and can be encoded into a checkpoint without hidden process state.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::*;
 use crate::model::{DagStore, DagStoreError};
@@ -224,16 +224,156 @@ pub trait SignalArtifactProvider: Send + Sync {
     ) -> Result<EvaluatedSignal, SignalEvaluationError>;
 }
 
+const MAX_CACHED_VERIFIED_PROVENANCE: usize = 4_096;
+const MAX_CACHED_TRACE_MANIFESTS: usize = 256;
+const MAX_CACHED_TRACE_CHUNKS: usize = 256;
+const MAX_CACHED_SPATIAL_ARTIFACTS: usize = 128;
+const MAX_CACHED_INVERSE_CDF_TABLES: usize = 256;
+
+struct BoundedContentSet {
+    order: VecDeque<ContentHash>,
+    entries: HashSet<ContentHash>,
+    capacity: usize,
+}
+
+impl BoundedContentSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashSet::new(),
+            capacity,
+        }
+    }
+
+    fn contains(&self, key: &ContentHash) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn insert(&mut self, key: ContentHash) {
+        if self.capacity == 0 || self.entries.contains(&key) {
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key);
+        self.order.push_back(key);
+    }
+}
+
+struct BoundedContentCache<V> {
+    order: VecDeque<ContentHash>,
+    entries: HashMap<ContentHash, V>,
+    capacity: usize,
+}
+
+impl<V> BoundedContentCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &ContentHash) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: ContentHash, value: V) {
+        if self.capacity == 0 || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+    }
+}
+
+struct SignalArtifactCache {
+    verified_provenance: BoundedContentSet,
+    trace_manifests: BoundedContentCache<Arc<SignalTraceManifest>>,
+    trace_chunks: BoundedContentCache<Arc<SignalTraceChunk>>,
+    spatial_artifacts: BoundedContentCache<Arc<[u8]>>,
+    inverse_cdf_tables: BoundedContentCache<Arc<InverseCdfTable>>,
+}
+
+impl SignalArtifactCache {
+    fn new() -> Self {
+        Self {
+            verified_provenance: BoundedContentSet::new(MAX_CACHED_VERIFIED_PROVENANCE),
+            trace_manifests: BoundedContentCache::new(MAX_CACHED_TRACE_MANIFESTS),
+            trace_chunks: BoundedContentCache::new(MAX_CACHED_TRACE_CHUNKS),
+            spatial_artifacts: BoundedContentCache::new(MAX_CACHED_SPATIAL_ARTIFACTS),
+            inverse_cdf_tables: BoundedContentCache::new(MAX_CACHED_INVERSE_CDF_TABLES),
+        }
+    }
+}
+
+struct CachingSpatialDagStore<'a> {
+    store: &'a dyn DagStore,
+    cache: &'a RwLock<SignalArtifactCache>,
+}
+
+impl DagStore for CachingSpatialDagStore<'_> {
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, DagStoreError> {
+        self.store.put(bytes)
+    }
+
+    fn get(&self, key: &ContentHash) -> Result<Vec<u8>, DagStoreError> {
+        if let Ok(cache) = self.cache.read()
+            && let Some(bytes) = cache.spatial_artifacts.get(key)
+        {
+            return Ok(bytes.to_vec());
+        }
+        let bytes = self.store.get(key)?;
+        if ContentHash::from_bytes(&bytes) == *key
+            && let Ok(mut cache) = self.cache.write()
+        {
+            cache
+                .spatial_artifacts
+                .insert(*key, Arc::from(bytes.as_slice()));
+        }
+        Ok(bytes)
+    }
+
+    fn exists(&self, key: &ContentHash) -> Result<bool, DagStoreError> {
+        self.store.exists(key)
+    }
+
+    fn delete(&self, key: &ContentHash) -> Result<bool, DagStoreError> {
+        self.store.delete(key)
+    }
+}
+
 /// Production artifact provider backed by Crucible's content-addressed store.
 pub struct DagSignalArtifactProvider<'a> {
     store: &'a dyn DagStore,
+    cache: Option<&'a RwLock<SignalArtifactCache>>,
 }
 
 impl<'a> DagSignalArtifactProvider<'a> {
     /// Wraps a content-addressed artifact store.
     #[must_use]
     pub const fn new(store: &'a dyn DagStore) -> Self {
-        Self { store }
+        Self { store, cache: None }
+    }
+
+    const fn with_cache(store: &'a dyn DagStore, cache: &'a RwLock<SignalArtifactCache>) -> Self {
+        Self {
+            store,
+            cache: Some(cache),
+        }
     }
 
     fn get(&self, content: &ContentHash) -> Result<Vec<u8>, SignalEvaluationError> {
@@ -253,7 +393,22 @@ impl SignalArtifactProvider for DagSignalArtifactProvider<'_> {
         &self,
         content: &ContentHash,
     ) -> Result<InverseCdfTable, SignalEvaluationError> {
-        InverseCdfTable::decode(&self.get(content)?).map_err(SignalEvaluationError::Sampler)
+        if let Some(cache) = self.cache
+            && let Ok(guard) = cache.read()
+            && let Some(table) = guard.inverse_cdf_tables.get(content)
+        {
+            return Ok((**table).clone());
+        }
+        let table =
+            InverseCdfTable::decode(&self.get(content)?).map_err(SignalEvaluationError::Sampler)?;
+        if let Some(cache) = self.cache
+            && let Ok(mut guard) = cache.write()
+        {
+            guard
+                .inverse_cdf_tables
+                .insert(*content, Arc::new(table.clone()));
+        }
+        Ok(table)
     }
 
     fn evaluate_artifact_source(
@@ -331,16 +486,22 @@ impl SignalArtifactProvider for DagSignalArtifactProvider<'_> {
 ///
 /// This form is suitable for long-lived scheduler continuations, while
 /// [`DagSignalArtifactProvider`] remains convenient for scoped evaluation.
+/// Validated immutable artifacts are retained in a bounded in-memory cache
+/// keyed strictly by [`ContentHash`].
 #[derive(Clone)]
 pub struct OwnedDagSignalArtifactProvider {
     store: Arc<dyn DagStore>,
+    cache: Arc<RwLock<SignalArtifactCache>>,
 }
 
 impl OwnedDagSignalArtifactProvider {
     /// Wraps a shared production content-addressed store.
     #[must_use]
     pub fn new(store: Arc<dyn DagStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            cache: Arc::new(RwLock::new(SignalArtifactCache::new())),
+        }
     }
 }
 
@@ -349,7 +510,8 @@ impl SignalArtifactProvider for OwnedDagSignalArtifactProvider {
         &self,
         content: &ContentHash,
     ) -> Result<InverseCdfTable, SignalEvaluationError> {
-        DagSignalArtifactProvider::new(self.store.as_ref()).inverse_cdf_table(content)
+        DagSignalArtifactProvider::with_cache(self.store.as_ref(), self.cache.as_ref())
+            .inverse_cdf_table(content)
     }
 
     fn evaluate_artifact_source(
@@ -362,15 +524,16 @@ impl SignalArtifactProvider for OwnedDagSignalArtifactProvider {
         inputs: &[EvaluatedSignal],
         resource_limits: FaultResourceLimits,
     ) -> Result<EvaluatedSignal, SignalEvaluationError> {
-        DagSignalArtifactProvider::new(self.store.as_ref()).evaluate_artifact_source(
-            node,
-            source,
-            coordinate,
-            same_coordinate_sequence,
-            choice,
-            inputs,
-            resource_limits,
-        )
+        DagSignalArtifactProvider::with_cache(self.store.as_ref(), self.cache.as_ref())
+            .evaluate_artifact_source(
+                node,
+                source,
+                coordinate,
+                same_coordinate_sequence,
+                choice,
+                inputs,
+                resource_limits,
+            )
     }
 }
 
@@ -382,7 +545,94 @@ impl DagSignalArtifactProvider<'_> {
         coordinate: &SignalCoordinate,
         inputs: &[EvaluatedSignal],
     ) -> Result<EvaluatedSignal, SignalEvaluationError> {
-        evaluate_normalized_spatial_source(self.store, node, source, coordinate, inputs)
+        if let Some(cache) = self.cache {
+            let store = CachingSpatialDagStore {
+                store: self.store,
+                cache,
+            };
+            evaluate_normalized_spatial_source(&store, node, source, coordinate, inputs)
+        } else {
+            evaluate_normalized_spatial_source(self.store, node, source, coordinate, inputs)
+        }
+    }
+
+    fn load_trace_manifest(
+        &self,
+        artifact: ContentHash,
+        chunk_limit: usize,
+    ) -> Result<Arc<SignalTraceManifest>, SignalEvaluationError> {
+        if let Some(cache) = self.cache
+            && let Ok(guard) = cache.read()
+            && let Some(manifest) = guard.trace_manifests.get(&artifact)
+        {
+            let total_chunks = manifest
+                .channels
+                .iter()
+                .try_fold(0_usize, |total, channel| {
+                    total.checked_add(channel.chunks.len())
+                })
+                .ok_or(SignalEvaluationError::Trace(TraceError::MalformedCodec))?;
+            if total_chunks > chunk_limit {
+                return Err(SignalEvaluationError::Trace(TraceError::MalformedCodec));
+            }
+            return Ok(Arc::clone(manifest));
+        }
+        let manifest =
+            SignalTraceManifest::decode_with_chunk_limit(&self.get(&artifact)?, chunk_limit)
+                .map_err(SignalEvaluationError::Trace)?;
+        let manifest = Arc::new(manifest);
+        if let Some(cache) = self.cache
+            && let Ok(mut guard) = cache.write()
+        {
+            guard
+                .trace_manifests
+                .insert(artifact, Arc::clone(&manifest));
+        }
+        Ok(manifest)
+    }
+
+    fn verify_raw_provenance_exists(
+        &self,
+        raw_provenance: &ContentHash,
+    ) -> Result<bool, SignalEvaluationError> {
+        if let Some(cache) = self.cache
+            && let Ok(guard) = cache.read()
+            && guard.verified_provenance.contains(raw_provenance)
+        {
+            return Ok(true);
+        }
+        let exists = self
+            .store
+            .exists(raw_provenance)
+            .map_err(SignalEvaluationError::Store)?;
+        if exists
+            && let Some(cache) = self.cache
+            && let Ok(mut guard) = cache.write()
+        {
+            guard.verified_provenance.insert(*raw_provenance);
+        }
+        Ok(exists)
+    }
+
+    fn load_trace_chunk(
+        &self,
+        content: ContentHash,
+    ) -> Result<Arc<SignalTraceChunk>, SignalEvaluationError> {
+        if let Some(cache) = self.cache
+            && let Ok(guard) = cache.read()
+            && let Some(chunk) = guard.trace_chunks.get(&content)
+        {
+            return Ok(Arc::clone(chunk));
+        }
+        let chunk =
+            SignalTraceChunk::decode(&self.get(&content)?).map_err(SignalEvaluationError::Trace)?;
+        let chunk = Arc::new(chunk);
+        if let Some(cache) = self.cache
+            && let Ok(mut guard) = cache.write()
+        {
+            guard.trace_chunks.insert(content, Arc::clone(&chunk));
+        }
+        Ok(chunk)
     }
 
     // crucible-lint: allow rust-allow -- trace evaluation authenticates artifact provenance, channel selection, and sampling coordinate together.
@@ -406,15 +656,10 @@ impl DagSignalArtifactProvider<'_> {
     ) -> Result<EvaluatedSignal, SignalEvaluationError> {
         let chunk_limit = usize::try_from(resource_limits.trace_chunks_total)
             .map_err(|_| SignalEvaluationError::ResourceLimit)?;
-        let manifest =
-            SignalTraceManifest::decode_with_chunk_limit(&self.get(&artifact)?, chunk_limit)
-                .map_err(SignalEvaluationError::Trace)?;
+        let manifest = self.load_trace_manifest(artifact, chunk_limit)?;
         if manifest.content != artifact
             || manifest.provenance.raw_content != Some(raw_provenance)
-            || !self
-                .store
-                .exists(&raw_provenance)
-                .map_err(SignalEvaluationError::Store)?
+            || !self.verify_raw_provenance_exists(&raw_provenance)?
         {
             return Err(SignalEvaluationError::TraceProvenanceMismatch);
         }
@@ -577,8 +822,7 @@ impl DagSignalArtifactProvider<'_> {
         mapping: Option<&TraceTimeMapping>,
     ) -> Result<Vec<MappedTraceEntry>, SignalEvaluationError> {
         let reference = &channel.chunks[index];
-        let chunk = SignalTraceChunk::decode(&self.get(&reference.content)?)
-            .map_err(SignalEvaluationError::Trace)?;
+        let chunk = self.load_trace_chunk(reference.content)?;
         if chunk.content != reference.content
             || chunk.channel != channel.id
             || chunk.event_channel != channel.event_channel
@@ -588,12 +832,12 @@ impl DagSignalArtifactProvider<'_> {
         }
         chunk
             .entries
-            .into_iter()
+            .iter()
             .map(|entry| {
                 Ok(MappedTraceEntry {
                     coordinate: map_trace_coordinate(entry.coordinate, mapping)?,
                     event_sequence: entry.event_sequence,
-                    value: entry.value,
+                    value: entry.value.clone(),
                     validity: entry.validity,
                 })
             })
@@ -612,8 +856,7 @@ impl DagSignalArtifactProvider<'_> {
                 channel.chunks.len() - 1 - offset
             };
             let reference = &channel.chunks[index];
-            let chunk = SignalTraceChunk::decode(&self.get(&reference.content)?)
-                .map_err(SignalEvaluationError::Trace)?;
+            let chunk = self.load_trace_chunk(reference.content)?;
             if chunk.content != reference.content
                 || chunk.channel != channel.id
                 || chunk.event_channel != channel.event_channel
@@ -624,17 +867,17 @@ impl DagSignalArtifactProvider<'_> {
             let entry = if first {
                 chunk
                     .entries
-                    .into_iter()
+                    .iter()
                     .find(|entry| entry.validity == TraceValidity::Valid)
             } else {
                 chunk
                     .entries
-                    .into_iter()
+                    .iter()
                     .rev()
                     .find(|entry| entry.validity == TraceValidity::Valid)
             };
             if let Some(entry) = entry {
-                return Ok(entry);
+                return Ok(entry.clone());
             }
         }
         Err(SignalEvaluationError::TraceSampleMissing)
@@ -1988,5 +2231,4 @@ impl Error for SignalEvaluationError {
 }
 
 #[cfg(test)]
-#[path = "evaluator_test.rs"]
 mod tests;

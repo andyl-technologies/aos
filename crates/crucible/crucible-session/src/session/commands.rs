@@ -394,6 +394,8 @@ pub enum SessionCommand {
     },
     /// Transition to a terminal operator-stopped state.
     Stop,
+    /// Stop the session and release backend resources without capturing a terminal checkpoint.
+    Teardown,
     /// Transition to a terminal timeout after an observed budget is exhausted.
     ExhaustBudget,
     /// Read the current boundary state without mutation.
@@ -529,6 +531,7 @@ impl SessionCommand {
             | Self::CreateSavepoint { .. }
             | Self::Fork { .. }
             | Self::Stop
+            | Self::Teardown
             | Self::ExhaustBudget
             | Self::DebugForkNonCanonical { .. } => false,
             Self::GuestIntrospection { .. } => false,
@@ -547,6 +550,7 @@ impl SessionCommand {
             | Self::RemoveBreakpoint { .. }
             | Self::CreateSavepoint { .. }
             | Self::Stop
+            | Self::Teardown
             | Self::ExhaustBudget
             | Self::AttachGdb { .. }
             | Self::DebugGoto { .. }
@@ -572,9 +576,12 @@ impl SessionCommand {
             | Self::DebugReverseContinue { .. }
             | Self::DebugForkNonCanonical { .. } => true,
             Self::GuestIntrospection { .. } => true,
-            Self::Start | Self::Continue | Self::Step { .. } | Self::Stop | Self::ExhaustBudget => {
-                false
-            }
+            Self::Start
+            | Self::Continue
+            | Self::Step { .. }
+            | Self::Stop
+            | Self::Teardown
+            | Self::ExhaustBudget => false,
         }
     }
 
@@ -591,6 +598,7 @@ impl SessionCommand {
             | Self::CreateSavepoint { .. }
             | Self::Fork { .. }
             | Self::Stop
+            | Self::Teardown
             | Self::ExhaustBudget
             | Self::AttachGdb { .. }
             | Self::DebugGoto { .. }
@@ -614,6 +622,7 @@ impl SessionCommand {
             | Self::CreateSavepoint { .. }
             | Self::Fork { .. }
             | Self::Stop
+            | Self::Teardown
             | Self::ExhaustBudget
             | Self::Query { .. }
             | Self::AttachGdb { .. }
@@ -646,6 +655,7 @@ impl SessionCommand {
             | Self::Pause
             | Self::Step { .. }
             | Self::Stop
+            | Self::Teardown
             | Self::ExhaustBudget => {}
         }
     }

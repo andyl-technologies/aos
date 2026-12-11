@@ -1,4 +1,4 @@
-//! Authentication and canonical translation of QEMU clock evidence records.
+//! Authentication of QEMU clock evidence records before emitting an empty event payload.
 
 use super::*;
 
@@ -6,20 +6,14 @@ pub(in crate::fault_command) fn translate_clock_evidence(
     raw: &[u8],
     manifest_payload: &[u8],
     event: &QemuFaultEvent,
-    observed_icount: u64,
+    _observed_icount: u64,
     expectation: &ClockCommandExpectation,
 ) -> Result<Vec<u8>, FaultCommandBridgeError> {
     fn invalid<T>(_: T) -> FaultCommandBridgeError {
         FaultCommandBridgeError::ClockEvidence
     }
     if raw.starts_with(b"CRUCCIM2") {
-        return translate_clock_impulse_event_evidence(
-            raw,
-            manifest_payload,
-            event,
-            observed_icount,
-            expectation,
-        );
+        return translate_clock_impulse_event_evidence(raw, manifest_payload, event, expectation);
     }
     let read_record = raw.starts_with(b"CRUCCRE2");
     if expectation.operation != NodeFaultOperationV1::Upsert
@@ -29,165 +23,118 @@ pub(in crate::fault_command) fn translate_clock_evidence(
         return Err(FaultCommandBridgeError::ClockEvidence);
     }
     let source_kind = raw_u16(raw, 10).map_err(invalid)?;
-    let (
-        source_offset,
-        binding_offset,
-        before_offset,
-        after_offset,
-        generation,
-        opportunity,
-        observation,
-    ) = match &raw[..8] {
-        b"CRUCCRE2" => {
-            if raw_u64(raw, 16).map_err(invalid)? != event.observed_icount
-                || raw[404..408].iter().any(|byte| *byte != 0)
-            {
-                return Err(FaultCommandBridgeError::ClockEvidence);
-            }
-            (
-                128,
-                160,
-                192,
-                224,
-                raw_u64(raw, 96).map_err(invalid)?,
-                raw_u64(raw, 24).map_err(invalid)?,
-                FaultClockObservationV2::Read {
-                    raw_value: raw_u64(raw, 32).map_err(invalid)?,
-                    transformed_value: raw_u64(raw, 40).map_err(invalid)?,
-                    raw_architectural_value: raw_u64(raw, 384).map_err(invalid)?,
-                    transformed_architectural_value: raw_u64(raw, 392).map_err(invalid)?,
-                    source_width_bits: raw_u16(raw, 400).map_err(invalid)?,
-                    wrap_action: raw_u16(raw, 402).map_err(invalid)?,
-                    anchor_raw: raw_u64(raw, 48).map_err(invalid)?,
-                    anchor_value: raw_u64(raw, 56).map_err(invalid)?,
-                    drift_ratio: [
-                        raw_u64(raw, 64).map_err(invalid)?,
-                        raw_u64(raw, 72).map_err(invalid)?,
-                    ],
-                    additive_ps: raw_u64(raw, 80).map_err(invalid)? as i64,
-                    frozen_value: raw_u64(raw, 88).map_err(invalid)?,
-                    read_error: match raw_u32(raw, 12).map_err(invalid)? {
-                        0 => false,
-                        1 => true,
-                        _ => return Err(FaultCommandBridgeError::ClockEvidence),
+    let (source_offset, binding_offset, before_offset, after_offset, generation, observation) =
+        match &raw[..8] {
+            b"CRUCCRE2" => {
+                if raw_u64(raw, 16).map_err(invalid)? != event.observed_icount
+                    || raw[404..408].iter().any(|byte| *byte != 0)
+                {
+                    return Err(FaultCommandBridgeError::ClockEvidence);
+                }
+                (
+                    128,
+                    160,
+                    192,
+                    224,
+                    raw_u64(raw, 96).map_err(invalid)?,
+                    ClockObservation::Read {
+                        raw_value: raw_u64(raw, 32).map_err(invalid)?,
+                        transformed_value: raw_u64(raw, 40).map_err(invalid)?,
+                        raw_architectural_value: raw_u64(raw, 384).map_err(invalid)?,
+                        transformed_architectural_value: raw_u64(raw, 392).map_err(invalid)?,
+                        source_width_bits: raw_u16(raw, 400).map_err(invalid)?,
+                        wrap_action: raw_u16(raw, 402).map_err(invalid)?,
+                        read_error: match raw_u32(raw, 12).map_err(invalid)? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(FaultCommandBridgeError::ClockEvidence),
+                        },
+                        transform_kind: raw_u32(raw, 256).map_err(invalid)?,
+                        contribution: raw_u64(raw, 272).map_err(invalid)? as i64,
+                        monotonicity: raw_u32(raw, 104).map_err(invalid)?,
+                        overdue_policy: raw_u32(raw, 108).map_err(invalid)?,
+                        source_state: raw_u32(raw, 112).map_err(invalid)?,
+                        freeze_release: raw_u32(raw, 116).map_err(invalid)?,
                     },
-                    read_opportunity: raw_u64(raw, 264).map_err(invalid)?,
-                    transform_kind: raw_u32(raw, 256).map_err(invalid)?,
-                    contribution: raw_u64(raw, 272).map_err(invalid)? as i64,
-                    monotonicity: raw_u32(raw, 104).map_err(invalid)?,
-                    overdue_policy: raw_u32(raw, 108).map_err(invalid)?,
-                    source_state: raw_u32(raw, 112).map_err(invalid)?,
-                    freeze_release: raw_u32(raw, 116).map_err(invalid)?,
-                    synchronization_remaining_ps: raw_u64(raw, 120).map_err(invalid)? as i64,
-                },
-            )
-        }
-        b"CRUCCWE2"
-            if raw[12..16].iter().all(|byte| *byte == 0)
-                && raw[240..376].iter().all(|byte| *byte == 0) =>
-        {
-            (
-                104,
-                136,
-                168,
-                200,
-                raw_u64(raw, 96).map_err(invalid)?,
-                raw_u64(raw, 232).map_err(invalid)?,
-                FaultClockObservationV2::Wander {
-                    scheduler_ps: raw_u64(raw, 16).map_err(invalid)?,
-                    raw_ps: raw_u64(raw, 24).map_err(invalid)?,
-                    offsets: [
-                        raw_u64(raw, 32).map_err(invalid)? as i64,
-                        raw_u64(raw, 40).map_err(invalid)? as i64,
-                    ],
-                    rates_ppb: [
-                        raw_u64(raw, 48).map_err(invalid)? as i64,
-                        raw_u64(raw, 56).map_err(invalid)? as i64,
-                    ],
-                    next_ps: [
-                        raw_u64(raw, 64).map_err(invalid)?,
-                        raw_u64(raw, 72).map_err(invalid)?,
-                    ],
-                    sequences: [
-                        raw_u64(raw, 80).map_err(invalid)?,
-                        raw_u64(raw, 88).map_err(invalid)?,
-                    ],
-                },
-            )
-        }
-        b"CRUCCSE2"
-            if raw[20..24].iter().all(|byte| *byte == 0)
-                && raw[312..376].iter().all(|byte| *byte == 0) =>
-        {
-            (
-                64,
-                160,
-                192,
-                224,
-                raw_u64(raw, 304).map_err(invalid)?,
-                raw_u64(raw, 296).map_err(invalid)?,
-                FaultClockObservationV2::SourceTransition {
-                    scheduler_ps: raw_u64(raw, 24).map_err(invalid)?,
-                    raw_ps: raw_u64(raw, 32).map_err(invalid)?,
-                    states: [
-                        raw_u32(raw, 12).map_err(invalid)?,
-                        raw_u32(raw, 16).map_err(invalid)?,
-                    ],
-                    old_value: raw_u64(raw, 40).map_err(invalid)?,
-                    new_anchor_value: raw_u64(raw, 48).map_err(invalid)?,
-                    transition_generation: raw_u64(raw, 56).map_err(invalid)?,
-                    old_fallback: raw[96..128].try_into().map_err(invalid)?,
-                    new_fallback: raw[128..160].try_into().map_err(invalid)?,
-                    synchronization_remaining_ps: [
-                        raw_u64(raw, 256).map_err(invalid)? as i64,
-                        raw_u64(raw, 264).map_err(invalid)? as i64,
-                    ],
-                    synchronization_ratio: [
-                        raw_u64(raw, 272).map_err(invalid)?,
-                        raw_u64(raw, 280).map_err(invalid)?,
-                    ],
-                    synchronization_threshold_ps: raw_u64(raw, 288).map_err(invalid)?,
-                },
-            )
-        }
-        b"CRUCCTE2"
-            if raw[14..16].iter().all(|byte| *byte == 0)
-                && raw[226..232].iter().all(|byte| *byte == 0)
-                && raw[256..376].iter().all(|byte| *byte == 0) =>
-        {
-            (
-                88,
-                120,
-                152,
-                184,
-                raw_u64(raw, 80).map_err(invalid)?,
-                raw_u64(raw, 216).map_err(invalid)?,
-                FaultClockObservationV2::TimerTransition {
-                    role: raw_u16(raw, 12).map_err(invalid)?,
-                    index: raw_u32(raw, 16).map_err(invalid)?,
-                    action: raw_u32(raw, 20).map_err(invalid)?,
-                    sequence: raw_u64(raw, 24).map_err(invalid)?,
-                    old_deadlines: [
-                        raw_u64(raw, 32).map_err(invalid)?,
-                        raw_u64(raw, 40).map_err(invalid)?,
-                    ],
-                    new_deadlines: [
-                        raw_u64(raw, 56).map_err(invalid)?,
-                        raw_u64(raw, 64).map_err(invalid)?,
-                    ],
-                    generations: [
-                        raw_u64(raw, 48).map_err(invalid)?,
-                        raw_u64(raw, 72).map_err(invalid)?,
-                    ],
-                    opportunity_phase: raw_u16(raw, 224).map_err(invalid)?,
-                    jitter_contribution: raw_u64(raw, 232).map_err(invalid)? as i64,
-                    timer_opportunity: raw_u64(raw, 240).map_err(invalid)?,
-                    arm_sequence: raw_u64(raw, 248).map_err(invalid)?,
-                },
-            )
-        }
-        _ => return Err(FaultCommandBridgeError::ClockEvidence),
-    };
+                )
+            }
+            b"CRUCCWE2"
+                if raw[12..16].iter().all(|byte| *byte == 0)
+                    && raw[240..376].iter().all(|byte| *byte == 0) =>
+            {
+                (
+                    104,
+                    136,
+                    168,
+                    200,
+                    raw_u64(raw, 96).map_err(invalid)?,
+                    ClockObservation::Wander {
+                        offsets: [
+                            raw_u64(raw, 32).map_err(invalid)? as i64,
+                            raw_u64(raw, 40).map_err(invalid)? as i64,
+                        ],
+                        rates_ppb: [
+                            raw_u64(raw, 48).map_err(invalid)? as i64,
+                            raw_u64(raw, 56).map_err(invalid)? as i64,
+                        ],
+                        next_ps: [
+                            raw_u64(raw, 64).map_err(invalid)?,
+                            raw_u64(raw, 72).map_err(invalid)?,
+                        ],
+                        sequences: [
+                            raw_u64(raw, 80).map_err(invalid)?,
+                            raw_u64(raw, 88).map_err(invalid)?,
+                        ],
+                    },
+                )
+            }
+            b"CRUCCSE2"
+                if raw[20..24].iter().all(|byte| *byte == 0)
+                    && raw[312..376].iter().all(|byte| *byte == 0) =>
+            {
+                (
+                    64,
+                    160,
+                    192,
+                    224,
+                    raw_u64(raw, 304).map_err(invalid)?,
+                    ClockObservation::SourceTransition {
+                        states: [
+                            raw_u32(raw, 12).map_err(invalid)?,
+                            raw_u32(raw, 16).map_err(invalid)?,
+                        ],
+                        new_fallback: raw[128..160].try_into().map_err(invalid)?,
+                        synchronization_ratio: [
+                            raw_u64(raw, 272).map_err(invalid)?,
+                            raw_u64(raw, 280).map_err(invalid)?,
+                        ],
+                        synchronization_threshold_ps: raw_u64(raw, 288).map_err(invalid)?,
+                    },
+                )
+            }
+            b"CRUCCTE2"
+                if raw[14..16].iter().all(|byte| *byte == 0)
+                    && raw[226..232].iter().all(|byte| *byte == 0)
+                    && raw[256..376].iter().all(|byte| *byte == 0) =>
+            {
+                (
+                    88,
+                    120,
+                    152,
+                    184,
+                    raw_u64(raw, 80).map_err(invalid)?,
+                    ClockObservation::TimerTransition {
+                        role: raw_u16(raw, 12).map_err(invalid)?,
+                        index: raw_u32(raw, 16).map_err(invalid)?,
+                        opportunity_phase: raw_u16(raw, 224).map_err(invalid)?,
+                        jitter_contribution: raw_u64(raw, 232).map_err(invalid)? as i64,
+                        timer_opportunity: raw_u64(raw, 240).map_err(invalid)?,
+                        arm_sequence: raw_u64(raw, 248).map_err(invalid)?,
+                    },
+                )
+            }
+            _ => return Err(FaultCommandBridgeError::ClockEvidence),
+        };
     let source_id: [u8; 32] = raw[source_offset..source_offset + 32]
         .try_into()
         .map_err(invalid)?;
@@ -228,28 +175,13 @@ pub(in crate::fault_command) fn translate_clock_evidence(
     {
         return Err(FaultCommandBridgeError::ClockEvidence);
     }
-    FaultClockEvidenceV2 {
-        source_kind,
-        model_phase: event.model_phase,
-        observed_icount,
-        source_id,
-        binding_hash,
-        before_hash,
-        after_hash,
-        manifest_sha256: sha2::Sha256::digest(manifest_payload).into(),
-        transform_generation: generation,
-        opportunity,
-        observation,
-    }
-    .encode()
-    .map_err(invalid)
+    Ok(Vec::new())
 }
 
 fn translate_clock_impulse_event_evidence(
     raw: &[u8],
     manifest_payload: &[u8],
     event: &QemuFaultEvent,
-    observed_icount: u64,
     expectation: &ClockCommandExpectation,
 ) -> Result<Vec<u8>, FaultCommandBridgeError> {
     fn invalid<T>(_: T) -> FaultCommandBridgeError {
@@ -294,21 +226,7 @@ fn translate_clock_impulse_event_evidence(
     {
         return Err(FaultCommandBridgeError::ClockEvidence);
     }
-    FaultClockEvidenceV2 {
-        source_kind,
-        model_phase,
-        observed_icount,
-        source_id,
-        binding_hash,
-        before_hash,
-        after_hash,
-        manifest_sha256: sha2::Sha256::digest(manifest_payload).into(),
-        transform_generation: generation,
-        opportunity: 0,
-        observation,
-    }
-    .encode()
-    .map_err(invalid)
+    Ok(Vec::new())
 }
 
 fn validate_raw_clock_impulse(raw: &[u8]) -> Result<(), FaultCommandBridgeError> {
@@ -328,35 +246,20 @@ fn validate_raw_clock_impulse(raw: &[u8]) -> Result<(), FaultCommandBridgeError>
 
 fn decode_clock_impulse_observation(
     raw: &[u8],
-) -> Result<FaultClockObservationV2, FaultCommandBridgeError> {
+) -> Result<ClockObservation, FaultCommandBridgeError> {
     fn invalid<T>(_: T) -> FaultCommandBridgeError {
         FaultCommandBridgeError::ClockEvidence
     }
-    Ok(FaultClockObservationV2::Impulse {
+    Ok(ClockObservation::Impulse {
         transform_kind: raw_u16(raw, 10).map_err(invalid)? as u32,
-        raw_ps: raw_u64(raw, 24).map_err(invalid)?,
-        old_value: raw_u64(raw, 32).map_err(invalid)?,
         signed_value: raw_u64(raw, 40).map_err(invalid)? as i64,
         ratio: [
             raw_u64(raw, 48).map_err(invalid)?,
             raw_u64(raw, 56).map_err(invalid)?,
         ],
         unsigned_value: raw_u64(raw, 64).map_err(invalid)?,
-        new_anchor: [
-            raw_u64(raw, 212).map_err(invalid)?,
-            raw_u64(raw, 220).map_err(invalid)?,
-        ],
-        new_drift_ratio: [
-            raw_u64(raw, 228).map_err(invalid)?,
-            raw_u64(raw, 236).map_err(invalid)?,
-        ],
-        new_additive_ps: raw_u64(raw, 244).map_err(invalid)? as i64,
-        new_frozen_value: raw_u64(raw, 252).map_err(invalid)?,
-        new_freeze_release: raw_u32(raw, 260).map_err(invalid)?,
         new_monotonicity: raw_u32(raw, 264).map_err(invalid)?,
         new_overdue_policy: raw_u32(raw, 268).map_err(invalid)?,
-        new_source_state: raw_u32(raw, 272).map_err(invalid)?,
-        old_additive_ps: raw_u64(raw, 276).map_err(invalid)? as i64,
     })
 }
 
@@ -406,21 +309,7 @@ pub(in crate::fault_command) fn translate_clock_impulse_evidence(
     {
         return Err(FaultCommandBridgeError::ClockEvidence);
     }
-    let observed_icount =
+    let _observed_icount =
         raw_to_logical_tick(raw_u64(raw, 16).map_err(invalid)?, logical_icount_offset)?;
-    FaultClockEvidenceV2 {
-        source_kind,
-        model_phase: raw_u16(raw, 208).map_err(invalid)?,
-        observed_icount,
-        source_id,
-        binding_hash,
-        before_hash,
-        after_hash,
-        manifest_sha256: sha2::Sha256::digest(manifest_payload).into(),
-        transform_generation: generation,
-        opportunity: 0,
-        observation,
-    }
-    .encode()
-    .map_err(invalid)
+    Ok(Vec::new())
 }

@@ -49,6 +49,7 @@ pub(crate) fn plan_verify_invocation(
     let plan = VerifyInvocationPlan {
         mode,
         store_root: store_root.to_path_buf(),
+        campaign_deployment: None,
         requested_runs: args.runs,
         reductions,
         compare_canonical_logs: true,
@@ -401,23 +402,13 @@ impl SeedEntropySource for OsSeedEntropySource {
     }
 }
 
+#[cfg(test)]
 pub(crate) trait DeterminismErgonomicsRecorder {
     fn record_seed_resolution(&mut self, seed: &ResolvedSeed);
 
     fn record_trace_format(&mut self, format: OutputFormat);
 
     fn record_failure_artifact_rule(&mut self, rule: &FailureArtifactRule);
-}
-
-#[derive(Default)]
-pub(crate) struct NullDeterminismErgonomicsRecorder;
-
-impl DeterminismErgonomicsRecorder for NullDeterminismErgonomicsRecorder {
-    fn record_seed_resolution(&mut self, _seed: &ResolvedSeed) {}
-
-    fn record_trace_format(&mut self, _format: OutputFormat) {}
-
-    fn record_failure_artifact_rule(&mut self, _rule: &FailureArtifactRule) {}
 }
 
 /// Resolves seed and trace policy for a seed-consuming CLI command.
@@ -460,6 +451,7 @@ pub(crate) fn plan_determinism_ergonomics(
 ///
 /// Returns [`CliError`] when the plan is internally inconsistent or rendering
 /// its canonical trace format fails.
+#[cfg(test)]
 pub(crate) fn execute_determinism_ergonomics_plan(
     plan: &DeterminismErgonomicsPlan,
     recorder: &mut impl DeterminismErgonomicsRecorder,
@@ -753,6 +745,7 @@ pub(crate) fn json_escape(value: &str) -> String {
 ///
 /// Returns [`CliError`] when the proof event log cannot be rendered in one of
 /// the required canonical formats.
+#[cfg(test)]
 pub(crate) fn render_canonical_trace_format_proof() -> Result<Vec<RenderedCanonicalLog>, CliError> {
     let entries = [CanonicalLogEntry {
         sequence: 0,
@@ -767,6 +760,7 @@ pub(crate) fn render_canonical_trace_format_proof() -> Result<Vec<RenderedCanoni
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn canonical_state_wall_clock_guard() -> bool {
     let sources = [
         ("crucible-cli", include_str!("../../main.rs")),

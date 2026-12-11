@@ -27,10 +27,8 @@ impl CampaignRepository {
             refs,
             merkle,
             mutation_lock: Mutex::new(()),
-            validated_heads: Mutex::new(BTreeMap::new()),
+            validated_heads: Mutex::new(closure::ValidatedHeadsCache::new()),
             beam_projection_cache: Mutex::new(None),
-            planner_authority: None,
-            debugger_authority: None,
         }
     }
 
@@ -38,30 +36,6 @@ impl CampaignRepository {
     #[must_use]
     pub fn blob_backend(&self) -> Arc<dyn ImmutableBlobBackend> {
         Arc::clone(&self.blobs)
-    }
-
-    /// Builds a repository with distinct trusted planner and debugger authorities.
-    ///
-    /// Direct and RPC adapters authenticate the same canonical submission
-    /// messages with operational keys. The keys never enter campaign state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an integrity error if both roles are configured with identical
-    /// key material.
-    pub fn with_component_authorities(
-        blobs: Arc<dyn ImmutableBlobBackend>,
-        refs: Arc<dyn MutableRefBackend>,
-        planner_authority: PlannerAuthorityKey,
-        debugger_authority: DebuggerAuthorityKey,
-    ) -> Result<Self, CampaignRepositoryError> {
-        if planner_authority.has_same_material(&debugger_authority) {
-            return Err(integrity("component-authority-keys-must-be-distinct"));
-        }
-        let mut repository = Self::new(blobs, refs);
-        repository.planner_authority = Some(planner_authority);
-        repository.debugger_authority = Some(debugger_authority);
-        Ok(repository)
     }
 
     /// Publishes and authenticates the deterministic built-in planner basis.

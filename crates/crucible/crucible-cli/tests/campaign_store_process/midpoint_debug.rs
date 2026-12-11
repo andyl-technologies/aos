@@ -20,9 +20,13 @@ use super::*;
 #[path = "midpoint_signal.rs"]
 pub(super) mod signal;
 
-const MIDPOINT_TIMEOUT: Duration = Duration::from_secs(60);
+const MIDPOINT_TIMEOUT: Duration = Duration::from_secs(1200);
 const PROCESS_OBSERVATION_INTERVAL: Duration = Duration::from_millis(100);
-const GUEST_CHOICE_RENDEZVOUS_TICKS: &str = "100000000";
+// 500 us rendezvous quanta (5e8 ps = 10,000,000 instructions at 50 ps/insn):
+// fast boot (~1.1k quanta for ~553 ms) while leaving 4 full quanta across the
+// guest's 2 ms post-choice pause so pre-failure and post-failure checkpoints
+// are both reliably captured.
+const GUEST_CHOICE_RENDEZVOUS_TICKS: &str = "500000000";
 const FAILURE_MARKER: &str = "selected-fast-q7";
 
 #[derive(Clone, Copy)]
@@ -81,12 +85,17 @@ pub(super) fn run_public_campaign_debug_flight_with_stopped_finding(
     let genesis = json_string(&compiled, "genesis_artifact")?;
     begin_initial_discovery(&fixture, &head)?;
     let failure_attempt = drive_fast_q7_failure(&fixture, &mut service, &genesis)?;
-    let paused_snapshot = pause_campaign_for_debug(&fixture)?;
-    let (snapshot, finding, finding_before, finding_proof) =
+    // Wait for background finding triage and retention to publish while the
+    // campaign is still running; pausing first can halt retention before the
+    // finding is persisted.
+    let (_retained_snapshot, finding, _retained_findings, _retained_proof) =
         wait_for_retained_finding(&fixture, &failure_attempt).map_err(|error| {
             format!("{error}; campaign service stderr={}", service.stderr_tail())
         })?;
-    assert_eq!(snapshot, paused_snapshot);
+    let paused_snapshot = pause_campaign_for_debug(&fixture)?;
+    let snapshot = paused_snapshot;
+    let finding_before = query_findings(&fixture, &snapshot)?;
+    let finding_proof = query_authenticated_finding_proof(&fixture, &snapshot, &finding)?;
     let replay_evidence = validate_replayed_failure_boundary(&fixture, &finding_proof)?;
 
     let first = run_public_debug_client(&fixture, service.daemon_url(), &snapshot, &finding)?;
@@ -105,6 +114,9 @@ pub(super) fn run_public_campaign_debug_flight_with_stopped_finding(
 
     let finding_after = query_findings(&fixture, &snapshot)?;
     assert_eq!(finding_after, finding_before);
+    // Close the durable debug session before stopping the packaged owner so
+    // offline GC and the bare unpin service restart with an empty debug inventory.
+    destroy_public_debug_session(service.daemon_url(), &first.session)?;
     let handoff_snapshot = exercise_public_exact_pin_gc_flow(
         &fixture,
         &mut service,
@@ -316,14 +328,23 @@ fn compile_failing_scenario(
 fn compile_lineage(fixture: &FlightFixture, compiled: &Value) -> Result<PathBuf, Box<dyn Error>> {
     let input = fixture._temporary.path().join("midpoint-lineage.toml");
     let output = fixture._temporary.path().join("midpoint-lineage.bin");
+    let qemu_build = crucible_daemon::packaged_qemu_identity::authenticated_qemu_build_id(
+        &required_path("CRUCIBLE_FLIGHT_QEMU")?,
+        &required_path("CRUCIBLE_FLIGHT_PLUGIN")?,
+    )?;
+    let protocol_versions = toml::to_string(
+        &crucible_daemon::packaged_qemu_identity::packaged_qemu_protocol_versions(),
+    )?;
     fs::write(
         &input,
         format!(
-            "schema_version = 1\nscenario = {:?}\nscenario_content = {:?}\ngenesis = {:?}\ngenesis_content = {:?}\ncrucible_version = \"0.1.0\"\nqemu_build = \"qemu-11.1.1-crucible\"\nscenario_schema = 3\nexact_closure_schema = 5\n[protocol_versions]\ncontrol = 3\nshared-memory = 26\n",
+            "schema_version = 1\nscenario = {:?}\nscenario_content = {:?}\ngenesis = {:?}\ngenesis_content = {:?}\ncrucible_version = \"0.1.0\"\nqemu_build = {qemu_build:?}\nscenario_schema = {}\nexact_closure_schema = {}\n[protocol_versions]\n{protocol_versions}",
             json_string(compiled, "scenario")?,
             json_string(compiled, "scenario_artifact")?,
             json_string(compiled, "genesis")?,
             json_string(compiled, "genesis_artifact")?,
+            crucible_daemon::CRUCIBLE_SCENARIO_PAYLOAD_SCHEMA_V5,
+            crucible_daemon::EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION,
         ),
     )?;
     run_json(
@@ -470,7 +491,19 @@ fn wait_for_retained_finding(
     let found = wait_for_process_observation(deadline, || {
         let head = campaign_status(fixture)?;
         let snapshot = json_string(&head, "snapshot")?;
-        let findings = query_findings(fixture, &snapshot)?;
+        let findings = match query_findings(fixture, &snapshot) {
+            Ok(findings) => findings,
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("campaign request used stale snapshot") =>
+            {
+                // Background publication can advance the head between reading
+                // status and querying findings; retry from the fresh snapshot.
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         last = Some((head, findings.clone()));
         let entries = findings["entries"]
             .as_array()
@@ -624,15 +657,15 @@ fn drive_fast_q7_failure(
         0x64,
     )?;
     let q7_request = guest_choice::accepted_branch_request(&q7_submission)?;
-    // The q7 branch and candidates in both finding replay passes run the guest.
-    // A packaged run was still in finding postprocessing at 300 seconds, so
-    // bound this host wait without changing any executor deadline.
+    // The q7 branch and candidates in both finding replay passes run the guest
+    // (9 full guest boots sequentially across main + minimization + verification).
+    // Bound this host wait generously without changing any executor deadline.
     let q7_attempt = guest_choice::wait_for_new_completed_attempt_with_timeout(
         fixture,
         service,
         &known_attempts,
         &q7_request,
-        Duration::from_secs(600),
+        Duration::from_secs(3600),
     )?;
     let q7 = guest_choice::wait_for_attempt_observation(fixture, q7_attempt)?;
     // The marker reaches the requested boundary; its failed property owns the stop outcome.
@@ -1065,6 +1098,44 @@ pub(super) fn verify_public_debug_handoff(
     Ok(first.session)
 }
 
+fn destroy_public_debug_session(
+    daemon_url: &str,
+    debug_session: &str,
+) -> Result<(), Box<dyn Error>> {
+    use crucible_control_client::ControlClient as _;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let client = crucible_control_client::RpcControlClient::new(
+            crucible_control_client::RpcEndpoint::http2(daemon_url),
+        )?;
+        let sessions = client.list_sessions().await?.sessions;
+        let session = sessions
+            .into_iter()
+            .map(|entry| entry.session)
+            .find(|candidate| {
+                format!(
+                    "{}:{}:{}",
+                    candidate.id.value,
+                    candidate.epoch,
+                    candidate.seed.to_hex()
+                ) == debug_session
+            })
+            .ok_or_else(|| {
+                format!("public debug session {debug_session} absent from live session list")
+            })?;
+        let request = crucible_control_api::DestroySessionRequest::new(session)
+            .with_expected_epoch(session.epoch);
+        let removed = client.destroy_session(request).await?;
+        assert_eq!(removed.session, session);
+        assert!(removed.stopped);
+        assert!(!removed.already_absent);
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
 fn run_public_debug_client(
     fixture: &FlightFixture,
     daemon_url: &str,
@@ -1156,7 +1227,19 @@ fn run_public_debug_client_at_node(
             format!("campaign debug relay {relay_address} connect failed: {error}")
         })?;
         relay.set_read_timeout(Some(reply_timeout))?;
-        relay.write_all(b"$?#3f")?;
+        // The debug gateway emits an initial synthetic stop packet ($T05) on attach;
+        // consume and acknowledge it before issuing the read-only `?` stop-reason query.
+        let attach_stop_class = read_single_rsp_stop_reply(&mut relay)?;
+        if !matches!(attach_stop_class, b'T' | b'S') {
+            return Err(format!(
+                "unexpected initial attach RSP stop class {attach_stop_class:#04x}"
+            )
+            .into());
+        }
+        // `read_single_rsp_stop_reply` lowers the socket timeout to 25 ms for its
+        // trailing-byte check; restore `reply_timeout` before awaiting the `?` reply.
+        relay.set_read_timeout(Some(reply_timeout))?;
+        relay.write_all(b"+$?#3f")?;
         let stop_reply_class = read_single_rsp_stop_reply(&mut relay)?;
         relay.shutdown(Shutdown::Both)?;
         Ok::<_, Box<dyn Error>>(stop_reply_class)
@@ -1299,7 +1382,7 @@ fn validate_public_debug_selection(
         "midpoint-debug-selection-proof",
         &fixture.objects,
     ));
-    let checkpoints = crucible_daemon::ExactCheckpointStore::new(backend, 1024 * 1024 * 1024)?;
+    let checkpoints = crucible_daemon::ExactCheckpointStore::new(backend, 4 * 1024 * 1024 * 1024)?;
     let loaded = checkpoints.load_attempt_checkpoint(evidence.checkpoint)?;
     if evidence.configuration != loaded.configuration().to_hex() {
         return Err(

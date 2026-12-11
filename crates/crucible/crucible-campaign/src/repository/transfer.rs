@@ -75,8 +75,8 @@ impl CampaignRepository {
     ) -> Result<CampaignArchivePlan, CampaignRepositoryError> {
         self.validate_complete_head(snapshot.content_id())?;
         let snapshot_record = self.read_snapshot(snapshot.content_id())?;
-        let snapshot_closure = self.authenticated_closure_ids([snapshot.content_id()])?;
-        let mut exact_leaves = BTreeSet::new();
+        let (snapshot_closure, mut exact_leaves) =
+            self.authenticated_closure_with_exact_leaves([snapshot.content_id()])?;
 
         let mut expected_exact_pins = BTreeSet::new();
         self.visit_pin_retention_roots_at(snapshot, &mut |pin| {
@@ -108,12 +108,13 @@ impl CampaignRepository {
                 reason: "only mirror archives accept additional retained roots",
             });
         }
-        let retained_closure = if retained_roots.is_empty() {
-            BTreeSet::new()
+        let (retained_closure, retained_exact_leaves) = if retained_roots.is_empty() {
+            (BTreeSet::new(), BTreeSet::new())
         } else {
-            self.authenticated_closure_ids(retained_roots.iter().copied())?
+            self.authenticated_closure_with_exact_leaves(retained_roots.iter().copied())?
         };
-        self.reject_nested_archive_metadata(&retained_closure, &BTreeSet::new())?;
+        self.reject_nested_archive_metadata(&retained_closure, &retained_exact_leaves)?;
+        exact_leaves.extend(retained_exact_leaves);
         let mut represented = snapshot_closure.clone();
         represented.extend(retained_closure);
         if !checkpoint_selections.is_empty() {
@@ -320,24 +321,33 @@ impl CampaignRepository {
             manifest.policy(),
             CampaignArchivePolicy::Executable | CampaignArchivePolicy::Mirror
         ) {
-            let mut complete =
-                self.authenticated_closure_ids([manifest.source_snapshot().content_id()])?;
-            complete
-                .extend(self.authenticated_closure_ids(manifest.retained_roots().iter().copied())?);
-            let (checkpoints, exact_leaves) = self.authenticated_closure_with_exact_leaves(
-                manifest
-                    .checkpoint_selections()
-                    .iter()
-                    .map(|selection| selection.checkpoint().content_id()),
-            )?;
+            let (mut complete, mut exact_leaves) =
+                self.authenticated_closure_with_exact_leaves([manifest
+                    .source_snapshot()
+                    .content_id()])?;
+            let (retained_closure, retained_exact_leaves) = self
+                .authenticated_closure_with_exact_leaves(
+                    manifest.retained_roots().iter().copied(),
+                )?;
+            complete.extend(retained_closure);
+            exact_leaves.extend(retained_exact_leaves);
+            let (checkpoints, checkpoint_exact_leaves) = self
+                .authenticated_closure_with_exact_leaves(
+                    manifest
+                        .checkpoint_selections()
+                        .iter()
+                        .map(|selection| selection.checkpoint().content_id()),
+                )?;
             complete.extend(checkpoints);
+            exact_leaves.extend(checkpoint_exact_leaves);
             Some((complete, exact_leaves))
         } else {
             None
         };
-        let exact_leaves = executable_closure
-            .as_ref()
-            .map_or_else(BTreeSet::new, |(_, leaves)| leaves.clone());
+        let exact_leaves = match &executable_closure {
+            Some((_, leaves)) => leaves.clone(),
+            None => self.declared_exact_checkpoint_leaves(&selected, &omitted)?,
+        };
         let profiler = CampaignObjectProfiler;
         let mut selected_children = BTreeMap::new();
         for entry in &selected {
@@ -422,8 +432,7 @@ impl CampaignRepository {
         }
 
         let snapshot = self.read_snapshot(inspection.manifest().source_snapshot().content_id())?;
-        let (finding, _) = self.finding_with_proof(snapshot.snapshot.roots().findings, finding)?;
-        Ok(finding)
+        self.lookup_finding(snapshot.snapshot.roots().findings, finding)
     }
 
     /// Authenticates one exact-capable finding in a complete imported archive.
@@ -562,8 +571,10 @@ impl CampaignRepository {
         &self,
         plan: &CampaignArchivePlan,
     ) -> Result<(), CampaignRepositoryError> {
-        let mut represented =
-            self.authenticated_closure_ids([plan.manifest.source_snapshot().content_id()])?;
+        let (mut represented, _) = self.authenticated_closure_with_exact_leaves([plan
+            .manifest
+            .source_snapshot()
+            .content_id()])?;
         represented.extend(
             self.authenticated_closure_with_exact_leaves(
                 plan.manifest
@@ -573,9 +584,11 @@ impl CampaignRepository {
             )?
             .0,
         );
-        let retained_closure =
-            self.authenticated_closure_ids(plan.manifest.retained_roots().iter().copied())?;
-        self.reject_nested_archive_metadata(&retained_closure, &BTreeSet::new())?;
+        let (retained_closure, retained_exact_leaves) = self
+            .authenticated_closure_with_exact_leaves(
+                plan.manifest.retained_roots().iter().copied(),
+            )?;
+        self.reject_nested_archive_metadata(&retained_closure, &retained_exact_leaves)?;
         represented.extend(retained_closure);
         let declared = plan
             .selected
@@ -590,6 +603,44 @@ impl CampaignRepository {
             return Err(integrity("campaign-archive-plan-no-longer-matches-source"));
         }
         Ok(())
+    }
+
+    fn declared_exact_checkpoint_leaves(
+        &self,
+        selected: &[ArchiveObjectEntry],
+        omitted: &[ArchiveObjectEntry],
+    ) -> Result<BTreeSet<ContentId>, CampaignRepositoryError> {
+        let mut leaves = BTreeSet::new();
+        for entry in selected.iter().chain(omitted) {
+            let id = entry.id();
+            if id.kind() != ObjectKind::ExactManifest {
+                continue;
+            }
+            let handle = match self.blobs.read(id, None) {
+                Ok(handle) => handle,
+                Err(StoreError::NotFound { .. }) => continue,
+                Err(source) => return Err(source.into()),
+            };
+            let bytes = handle.read_all(MAX_ENVELOPE_BYTES)?;
+            let envelope =
+                ContentEnvelope::from_canonical_bytes(&bytes).map_err(CampaignCodecError::from)?;
+            if envelope.content_id(ObjectKind::ExactManifest) != id {
+                return Err(integrity("campaign-archive-generic-envelope-id-mismatch"));
+            }
+            if envelope.schema_name() == "crucible.executor.exact-checkpoint-root"
+                && envelope.schema_version() == 5
+            {
+                for child in envelope.children() {
+                    if matches!(
+                        child.role(),
+                        "checkpoint-choice-closure" | "replay-oracle-evidence"
+                    ) {
+                        leaves.insert(child.id());
+                    }
+                }
+            }
+        }
+        Ok(leaves)
     }
 
     fn reject_nested_archive_metadata(

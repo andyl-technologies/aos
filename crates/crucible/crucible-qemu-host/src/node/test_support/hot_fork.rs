@@ -155,6 +155,11 @@ struct ScriptedShmemHotPath {
         VecDeque<crucible_qemu_protocol::selectable_catalog_plan::SelectablePlanPendingRequest>,
     quantum_boundaries: VecDeque<QemuTestQuantumBoundary>,
     quantum_completed: bool,
+    published_preemption_sequence: u32,
+    consumed_preemption_sequence: u32,
+    pending_preemption: Option<(u32, crucible_qemu_shmem::SchedulerPreemptionCommand)>,
+    inbound_frames: Vec<crucible_qemu_shmem::SnapshotFrameEntry>,
+    next_router_inbound_sequence: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +306,11 @@ pub fn scripted_hot_fork_source_with_script_for_test(
             deferred_selectable_requests,
             quantum_boundaries,
             quantum_completed: false,
+            published_preemption_sequence: 0,
+            consumed_preemption_sequence: 0,
+            pending_preemption: None,
+            inbound_frames: Vec::new(),
+            next_router_inbound_sequence: 0,
         },
         ScriptedQmpMachineControl {
             #[cfg(feature = "test-support")]
@@ -508,11 +518,13 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
         &mut self,
     ) -> Result<crate::QemuNetworkTransportCheckpoint, QemuNodeChannelError> {
         Ok(crate::QemuNetworkTransportCheckpoint {
-            inbound: crucible_qemu_shmem::SpscRingSnapshot { frames: Vec::new() },
+            inbound: crucible_qemu_shmem::SpscRingSnapshot {
+                frames: self.inbound_frames.clone(),
+            },
             outbound: crucible_qemu_shmem::SpscRingSnapshot { frames: Vec::new() },
             queue_capacity: crucible_qemu_shmem::DEFAULT_QUEUE_CAPACITY,
             router_slot: crucible_qemu_shmem::SLOT_NET_ROUTER as u32,
-            next_router_inbound_sequence: 0,
+            next_router_inbound_sequence: self.next_router_inbound_sequence,
             next_host_outbound_sequence: 0,
             next_plugin_outbound_sequence: 0,
         })
@@ -520,8 +532,10 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
 
     fn restore_network_transport(
         &mut self,
-        _checkpoint: &crate::QemuNetworkTransportCheckpoint,
+        checkpoint: &crate::QemuNetworkTransportCheckpoint,
     ) -> Result<(), QemuNodeChannelError> {
+        self.inbound_frames = checkpoint.inbound.frames.clone();
+        self.next_router_inbound_sequence = checkpoint.next_router_inbound_sequence;
         Ok(())
     }
 
@@ -584,6 +598,12 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
             ),
         };
         self.current_icount = final_state.current_icount;
+        if let Some((sequence, command)) = self.pending_preemption
+            && command.ceiling_tick <= horizon
+        {
+            self.consumed_preemption_sequence = sequence;
+            self.pending_preemption = None;
+        }
 
         Ok(QemuAsyncQuantumCompletion {
             ceiling: Icount { retired: horizon },
@@ -597,9 +617,22 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
 
     fn publish_preemption_command(
         &mut self,
-        _command: crucible_qemu_shmem::SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError> {
-        Ok(())
+        command: crucible_qemu_shmem::SchedulerPreemptionCommand,
+    ) -> Result<u32, QemuNodeChannelError> {
+        if self.published_preemption_sequence != self.consumed_preemption_sequence {
+            return Err(QemuNodeChannelError::new(
+                "publish_preemption_command",
+                "a prior scheduler preemption command remains unconsumed",
+            ));
+        }
+        let sequence = self.published_preemption_sequence.wrapping_add(1);
+        self.published_preemption_sequence = sequence;
+        self.pending_preemption = Some((sequence, command));
+        Ok(sequence)
+    }
+
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError> {
+        Ok(self.consumed_preemption_sequence)
     }
 
     fn enqueue_fault_command(
@@ -704,9 +737,27 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
     fn deliver_frame_at(
         &mut self,
         input: BackendInput,
-        _delivery_icount: Icount,
+        delivery_icount: Icount,
     ) -> Result<(), QemuNodeChannelError> {
-        self.deliver_frame(input)
+        let sequence = u32::try_from(self.next_router_inbound_sequence).map_err(|_| {
+            QemuNodeChannelError::new("scripted deliver_frame_at", "sequence overflow")
+        })?;
+        let entry = crucible_qemu_shmem::FrameEntry::new(
+            delivery_icount.retired,
+            crucible_qemu_shmem::SLOT_NET_ROUTER as u32,
+            sequence,
+            &input.payload,
+        )
+        .map_err(|error| {
+            QemuNodeChannelError::new("scripted deliver_frame_at", error.to_string())
+        })?;
+        let snapshot =
+            crucible_qemu_shmem::SpscRingSnapshot::from_live_frames(&[entry]).map_err(|error| {
+                QemuNodeChannelError::new("scripted deliver_frame_at", error.to_string())
+            })?;
+        self.inbound_frames.extend(snapshot.frames);
+        self.next_router_inbound_sequence += 1;
+        Ok(())
     }
 
     fn emit_frame(&mut self) -> Result<Option<QemuNodeEmittedFrame>, QemuNodeChannelError> {

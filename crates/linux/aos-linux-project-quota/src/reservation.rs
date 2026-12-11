@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::ioctl::{
     EXT4_QUOTA_BLOCK_BYTES, FS_XFLAG_PROJINHERIT, Fsxattr, MAX_PROJECT_QUOTA_INODES,
     clear_project_quota, get_project_attributes, get_project_quota, project_quota_info,
-    set_project_attributes, set_project_quota, sync_project_quota,
+    set_project_attributes, set_project_quota,
 };
 use crate::verify::{
     project_id_is_supported, project_quota_record_is_unused, validate_empty_directory,
@@ -241,8 +241,10 @@ impl LinuxProjectQuotaReservation {
 
     fn install_limits_and_attributes(&mut self) -> Result<(), LinuxProjectQuotaError> {
         let filesystem = self.filesystem()?;
+        // `Q_SETQUOTA` applies immediately to in-kernel quota enforcement and
+        // is read back below; the directory `fsync` commits the ext4 journal
+        // transaction without triggering an extra full-filesystem `Q_SYNC`.
         set_project_quota(filesystem, &self.path, self.project_id, self.limits)?;
-        sync_project_quota(filesystem, &self.path)?;
         verify_project_quota(filesystem, &self.path, self.project_id, self.limits)?;
 
         let mut assigned = self.original_attributes;
@@ -274,7 +276,20 @@ impl LinuxProjectQuotaReservation {
         verify_project_attributes(directory, &self.path, self.original_attributes)?;
 
         let filesystem = self.filesystem()?;
-        let usage = get_project_quota(filesystem, &self.path, self.project_id)?;
+        let mut usage = get_project_quota(filesystem, &self.path, self.project_id)?;
+        if usage.dqb_curspace != 0 || usage.dqb_curinodes != 0 {
+            // Unlinked files from a just-reaped child process can briefly
+            // retain ext4 project-quota accounting while Linux's asynchronous
+            // delayed_fput workqueue finishes evicting the inode. Poll briefly
+            // after the directory is proven empty before failing closed.
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                usage = get_project_quota(filesystem, &self.path, self.project_id)?;
+                if usage.dqb_curspace == 0 && usage.dqb_curinodes == 0 {
+                    break;
+                }
+            }
+        }
         if usage.dqb_curspace != 0 || usage.dqb_curinodes != 0 {
             return Err(LinuxProjectQuotaError::ProjectInUse {
                 project_id: self.project_id,
@@ -283,7 +298,6 @@ impl LinuxProjectQuotaReservation {
             });
         }
         clear_project_quota(filesystem, &self.path, self.project_id)?;
-        sync_project_quota(filesystem, &self.path)?;
         verify_project_quota_cleared(filesystem, &self.path, self.project_id)?;
         self.released = true;
         self.directory = None;

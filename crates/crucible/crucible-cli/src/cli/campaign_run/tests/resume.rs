@@ -70,10 +70,11 @@ fn campaign_resume_route_accepts_only_standard_selection_free_workflows() {
             at: VirtualTime { ticks: 5 },
             order: Vec::new(),
         }),
-        crucible_engine::Decision::RngDraw(crucible_engine::RngDecision {
-            stream: crucible_engine::RngStreamId::from_name("guarded-campaign-resume-route"),
-            value: 7,
-        }),
+        crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+            crucible_engine::RngStreamId::from_name("guarded-campaign-resume-route"),
+            0,
+            7,
+        )),
     ]);
     let evidence = resume_evidence(supported, VirtualTime { ticks: 5 });
     let default = default_resume_plan(&evidence, temporary.path());
@@ -128,7 +129,7 @@ fn campaign_resume_route_accepts_only_standard_selection_free_workflows() {
     interactive.execution_mode = RunExecutionMode::Interactive;
     interactive.startup_commands = vec![SessionCommandKind::Start];
     interactive.accepted_interactive_commands = run_interactive_session_command_set();
-    assert!(!guarded_campaign_resume_eligible(&interactive, &evidence));
+    assert!(guarded_campaign_resume_eligible(&interactive, &evidence));
     let mut changed_controls = default;
     changed_controls.initial_control_commands.clear();
     assert!(!guarded_campaign_resume_eligible(

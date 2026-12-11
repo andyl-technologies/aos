@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// Parks every vCPU, as the RR idle scan does before a guest-idle device wait.
+fn park_every_vcpu(state: &LiveVcpuTimeCallbackState) {
+    let mut halted_vcpus = state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"));
+    for vcpu in 0..halted_vcpus.vcpu_count() {
+        halted_vcpus
+            .mark_halted(vcpu)
+            .unwrap_or_else(|error| panic!("test vCPU should halt: {error}"));
+    }
+}
+
 #[test]
 fn live_block_wait_defers_until_the_host_publishes_a_deadline() {
     let slot = NodeSlot::new(KIND_VM);
@@ -11,6 +23,7 @@ fn live_block_wait_defers_until_the_host_publishes_a_deadline() {
         .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
     let state = test_live_state(48, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(-1);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
 
@@ -30,6 +43,7 @@ fn live_block_wait_does_not_authorize_a_deadline_during_next_idle() {
     slot.store_device_completion_deadline_tick(12);
     let state = test_live_state(148, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(-1);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
 
@@ -56,6 +70,7 @@ fn live_block_wait_parks_when_an_advance_still_owns_the_qemu_barrier() {
     slot.store_device_completion_deadline_tick(12);
     let state = test_live_state(48, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(-1);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
     TEST_QUEUED_ADVANCE_STATUS.set(-libc::EBUSY);
@@ -83,6 +98,7 @@ fn live_block_wait_queues_and_commits_the_device_deadline() {
     slot.store_device_completion_deadline_tick(12);
     let state = test_live_state(48, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(-1);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
 
@@ -98,7 +114,7 @@ fn live_block_wait_queues_and_commits_the_device_deadline() {
 }
 
 #[test]
-fn live_block_wait_stops_at_scheduler_ceiling_before_device_deadline() {
+fn live_block_wait_leaves_clock_unchanged_when_device_deadline_is_beyond_ceiling() {
     let slot = NodeSlot::new(KIND_VM);
     let ceiling = authorize_advance_ceiling(0, 20, None)
         .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
@@ -107,17 +123,15 @@ fn live_block_wait_stops_at_scheduler_ceiling_before_device_deadline() {
     slot.store_device_completion_deadline_tick(50);
     let state = test_live_state(48, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(-1);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
 
     state.on_block_wait(1).unwrap_or_else(|error| {
-        panic!("device wait should queue the authorized boundary: {error}")
+        panic!("device wait beyond ceiling should park without advancing: {error}")
     });
-    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), 20);
-    state
-        .complete_idle_advance(TimeAdvanceCompletion::from_qemu(0, 20))
-        .unwrap_or_else(|error| panic!("scheduler boundary should commit: {error}"));
-    assert_eq!(slot.snapshot().current_icount, 20);
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), -1);
+    assert_eq!(slot.snapshot().current_icount, 0);
     assert_eq!(slot.device_completion_deadline_tick(), 50);
 }
 
@@ -131,6 +145,7 @@ fn live_block_wait_preserves_an_earlier_timer_deadline() {
     slot.store_device_completion_deadline_tick(12);
     let state = test_live_state(48, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(8);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
 
@@ -151,6 +166,7 @@ fn live_block_wait_arms_from_its_fresh_raw_coordinate() {
     slot.store_device_completion_deadline_tick(300);
     let state = test_live_state(48, 1, 0, &slot)
         .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    park_every_vcpu(&state);
     TEST_CLOCK_DEADLINE_PS.set(-1);
     LAST_QUEUED_ADVANCE_TICK.set(-1);
     TEST_ICOUNT_RAW.set(4);
@@ -163,6 +179,90 @@ fn live_block_wait_arms_from_its_fresh_raw_coordinate() {
     assert_eq!(state.last_icount.load(Ordering::Acquire), 200);
     assert_eq!(slot.snapshot().current_icount, 200);
     assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), 300);
+}
+
+#[test]
+fn live_block_wait_retries_while_any_vcpu_is_running_or_dispatchable() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 1000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    slot.store_device_completion_deadline_tick(300);
+    let state = test_live_state(48, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    TEST_CLOCK_DEADLINE_PS.set(-1);
+    LAST_QUEUED_ADVANCE_TICK.set(-1);
+
+    // While a vCPU is still running, block wait must not arm an idle jump.
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("running vCPU should make block wait retry: {error}"));
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), -1);
+    assert!(!state.idle_advance_is_pending());
+
+    // A halted vCPU marked dispatchable by a deferred resume also cannot admit
+    // an idle jump.
+    park_every_vcpu(&state);
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_dispatchable(0)
+        .unwrap_or_else(|error| panic!("test vCPU should become dispatchable: {error}"));
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("dispatchable vCPU should make block wait retry: {error}"));
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), -1);
+    assert!(!state.idle_advance_is_pending());
+
+    // Once parked again, block wait arms the device deadline cleanly.
+    park_every_vcpu(&state);
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("parked block wait should arm: {error}"));
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), 300);
+    assert!(state.idle_advance_is_pending());
+}
+
+#[test]
+fn zero_length_advance_retains_idle_boundary_and_device_deadline_rounds_up() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 500, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let state = test_live_state(48, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    state
+        .on_vcpu_init(0)
+        .unwrap_or_else(|error| panic!("vCPU should initialize: {error}"));
+    TEST_ICOUNT_RAW.set(1);
+    state
+        .publish_current_icount(1)
+        .unwrap_or_else(|error| panic!("boundary should publish: {error}"));
+
+    // Device completion 24 ps past boundary 50 rounds up to boundary 100 (raw 2).
+    slot.mark_device_io_active();
+    slot.store_device_completion_deadline_tick(74);
+    assert_eq!(state.max_advance_icount(), Ok(2));
+    slot.clear_device_io_active();
+
+    // Post-quantum clamp at an idle boundary keeps STATUS_IDLE and wake deadline.
+    slot.publish_idle(50, 350)
+        .unwrap_or_else(|error| panic!("idle boundary should publish: {error}"));
+    let clamp = authorize_advance_ceiling(50, 50, None)
+        .unwrap_or_else(|error| panic!("clamp ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(clamp, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("clamp ceiling should publish: {error}"));
+    let before_gen = slot.snapshot().publish_gen;
+    assert_eq!(state.max_advance_icount(), Ok(1));
+    TEST_ICOUNT_RAW.set(0);
+
+    let after = slot.snapshot();
+    assert_ne!(after.publish_gen, before_gen);
+    assert_eq!(after.current_icount, 50);
+    assert_eq!(after.status, STATUS_IDLE);
+    assert_eq!(after.idle_wake_icount, 350);
 }
 
 #[test]

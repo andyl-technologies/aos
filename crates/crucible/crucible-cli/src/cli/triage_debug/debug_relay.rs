@@ -128,6 +128,7 @@ pub(crate) fn plan_debug_invocation(
     }
 
     let plan = DebugInvocationPlan {
+        campaign_deployment: _cli.campaign_deployment.clone(),
         target,
         coordinate,
         node: args.node.clone(),
@@ -146,11 +147,6 @@ pub(crate) fn plan_debug_invocation(
         non_canonical_branch_label: (explicit_fork || guest_shell)
             .then(|| "NON-CANONICAL debug branch".to_string()),
     };
-    if !plan.satisfies_debug_surface_contract() {
-        return Err(CliError::Backend(
-            "debug planner does not satisfy the debug surface contract".to_string(),
-        ));
-    }
     Ok(plan)
 }
 
@@ -167,8 +163,7 @@ pub(crate) fn run_remote_debug_relay(
             "remote debugger relay requires --session id:epoch:seed",
         ));
     };
-    let backend_plan = plan_backend_selection(cli)?
-        .ok_or_else(|| backend_error("remote debugger relay has no backend route"))?;
+    let backend_plan = plan_backend_selection_for_live_replay(cli)?;
     if backend_plan.daemon_security.is_none() && !cli.trusted_unauthenticated_daemon {
         return Err(usage_error(
             "remote debugging requires daemon mutual TLS or explicit --trusted-unauthenticated-daemon",

@@ -20,13 +20,14 @@ use crucible_engine::model::{
     BindingSearchPolicy, DagStore, EFFECT_SEMANTIC_VERSION, EffectLifetime, EffectRequest,
     EffectSpecification, FaultAdapter, FaultBinding, FaultDirection, FaultObjectId, FaultOperation,
     FaultPhase, FaultResourceLimits, FaultSignalPlan, FaultTargetKind, NetworkEffectSpecification,
-    NetworkForwarderTransition, NetworkStatePolicy, NinePResultKind, NodeBootPolicy,
-    NodeEffectSpecification, NodeLifecycleTransition, NodeStatePolicy, OperationSet,
-    OpportunityFilter, ResolvedFaultTarget, ResolvedTargetSet, SampleObservation, SignalCoordinate,
-    SignalDomain, SignalId, SignalNode, SignalNodeKind, SignalPoint, SignalResourceLimits,
-    SignalShape, SignalSourceSpecification, SignalUnit, SignalValue, SignalValueType,
-    StorageEffectSpecification, StorageVolatileCacheLossKind, StorageVolatileCacheLossSelector,
-    TargetSelector, WorldNetworkForwarder, WorldNetworkForwarderKind, WorldNetworkInterface,
+    NetworkForwarderTransition, NetworkServiceSegment, NetworkServiceSegments, NetworkStatePolicy,
+    NinePResultKind, NodeBootPolicy, NodeEffectSpecification, NodeLifecycleTransition,
+    NodeStatePolicy, OperationSet, OpportunityFilter, PositiveU64, ResolvedFaultTarget,
+    ResolvedTargetSet, SampleObservation, SignalCoordinate, SignalDomain, SignalId, SignalNode,
+    SignalNodeKind, SignalPoint, SignalResourceLimits, SignalShape, SignalSourceSpecification,
+    SignalUnit, SignalValue, SignalValueType, StorageEffectSpecification,
+    StorageVolatileCacheLossKind, StorageVolatileCacheLossSelector, TargetSelector,
+    ThresholdComparison, WorldNetworkForwarder, WorldNetworkForwarderKind, WorldNetworkInterface,
     WorldNetworkPathHop, WorldNetworkQueue, WorldNetworkSegment, WorldNetworkTechnology,
     WorldStorageFaultDevice, WorldStorageKind,
 };
@@ -80,19 +81,19 @@ pub(super) fn build(
         vec![
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("curl-receives-http-200"),
-                "Curl receives an HTTP 200 response",
+                "Curl receives an HTTP 200 response from Nginx",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("curl-block-read-complete"),
-                "Curl reads the block continuation",
+                "Curl read its block sub-node",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("io-probe-complete"),
-                "The I/O probe reads the 9p continuation",
+                "The I/O probe read its 9p sub-node",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("io-probe-fault-observed"),
-                "The I/O probe observes the injected 9p error",
+                "The I/O probe observed its injected 9p read error",
             ),
             AssertionDef {
                 id: AssertionId::from_name("curl-remains-running"),
@@ -133,23 +134,23 @@ pub(super) fn build_equivalence(
         vec![
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("curl-receives-http-200"),
-                "Curl receives an HTTP 200 response",
+                "Curl receives an HTTP 200 response from Nginx",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("curl-block-read-complete"),
-                "Curl reads the block continuation",
+                "Curl read its block sub-node",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("io-probe-complete"),
-                "The I/O probe reads the 9p continuation",
+                "The I/O probe read its 9p sub-node",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("io-probe-fault-observed"),
-                "The I/O probe observes the injected 9p error",
+                "The I/O probe observed its injected 9p read error",
             ),
             AssertionDef::guest_sometimes(
                 AssertionId::from_name("hot-fork-continuation-complete"),
-                "The selected continuation completes",
+                "The selected continuation completed",
             ),
             AssertionDef {
                 id: AssertionId::from_name("curl-remains-running"),
@@ -195,20 +196,22 @@ pub(super) fn build_single_node_equivalence(
         .find(|node| node.id.name == "curl")
         .cloned()
         .ok_or("representative fixture has no curl VM")?;
-    node.cmdline = String::from("console=ttyS0 crucible.workload=hot-fork-single");
+    node.cmdline = String::from("console=ttyS0 crucible.hot_fork_mode=single");
     let owner = node.id.clone();
     let mut nodes = vec![WorldNodeDef::Vm(node)];
     nodes.extend(world.io_nodes().cloned().map(|mut io| {
         io.owner = owner.clone();
         WorldNodeDef::Io(io)
     }));
-    let world = World::from_node_defs_and_links(nodes, Vec::new())?;
+    let storage_topology = single_node_storage_fault_topology(&world)?;
+    let world = World::from_node_defs_and_links(nodes, Vec::new())?
+        .with_fault_topology(storage_topology)?;
     let plan = Plan::empty();
     let properties = Properties::from_assertions_for_world(
         &world,
         vec![AssertionDef::guest_sometimes(
             AssertionId::from_name("hot-fork-continuation-complete"),
-            "The selected continuation completes",
+            "The selected continuation completed",
         )],
     )?;
     let measurements = equivalence_measurements(&world, &plan, &properties)?;
@@ -241,7 +244,7 @@ pub(super) fn build_single_node_equivalence_with_memory(
         .find(|node| node.id.name == "curl")
         .cloned()
         .ok_or("representative fixture has no curl VM")?;
-    node.cmdline = String::from("console=ttyS0 crucible.workload=hot-fork-single");
+    node.cmdline = String::from("console=ttyS0 crucible.hot_fork_mode=single");
     node.memory_mib = memory_mib;
     let owner = node.id.clone();
     let mut nodes = vec![WorldNodeDef::Vm(node)];
@@ -249,13 +252,15 @@ pub(super) fn build_single_node_equivalence_with_memory(
         io.owner = owner.clone();
         WorldNodeDef::Io(io)
     }));
-    let world = World::from_node_defs_and_links(nodes, Vec::new())?;
+    let storage_topology = single_node_storage_fault_topology(&world)?;
+    let world = World::from_node_defs_and_links(nodes, Vec::new())?
+        .with_fault_topology(storage_topology)?;
     let plan = Plan::empty();
     let properties = Properties::from_assertions_for_world(
         &world,
         vec![AssertionDef::guest_sometimes(
             AssertionId::from_name("hot-fork-continuation-complete"),
-            "The selected continuation completes",
+            "The selected continuation completed",
         )],
     )?;
     let measurements = equivalence_measurements(&world, &plan, &properties)?;
@@ -287,7 +292,7 @@ pub(super) fn build_single_node_scaling(
         .find(|node| node.id.name == "curl")
         .cloned()
         .ok_or("representative fixture has no curl VM")?;
-    node.cmdline = String::from("console=ttyS0 crucible.workload=hot-fork-scaling");
+    node.cmdline = String::from("console=ttyS0 crucible.hot_fork_mode=scaling");
     let world = World::from_node_defs_and_links(vec![WorldNodeDef::Vm(node)], Vec::new())?;
     let plan = Plan::empty();
     let properties = Properties::from_assertions_for_world(&world, Vec::new())?;
@@ -373,6 +378,7 @@ fn shared_fault_plan(world: &World) -> Result<FaultSignalPlan, Box<dyn Error>> {
     let ninep_fault = signal_id("ninep-read-fault")?;
     let inactive_event = signal_id("inactive-world")?;
     let boot_event = signal_id("reactivate-curl")?;
+    let queue_service = signal_id("shared-egress-service-active")?;
     let schema = signal_id("shared-power-loss-v1")?;
     let shared_event_node = SignalNode {
         id: event.clone(),
@@ -429,13 +435,32 @@ fn shared_fault_plan(world: &World) -> Result<FaultSignalPlan, Box<dyn Error>> {
         b"reactivate-curl",
         REACTIVATION_NANOS,
     )?;
+    let queue_service_node = SignalNode {
+        id: queue_service.clone(),
+        domain: SignalDomain::VirtualTime,
+        output: SignalShape::new(SignalValueType::I64, SignalUnit::Dimensionless, 0)?,
+        inputs: Vec::new(),
+        kind: SignalNodeKind::Source(SignalSourceSpecification::Pulse {
+            start: SignalCoordinate::VirtualTime { ticks: 0 },
+            duration: 1_000_000_000_000 * crucible_engine::SIM_TICKS_PER_NS,
+            inactive: SignalValue::I64(0),
+            active: SignalValue::I64(1),
+        }),
+    };
     let program = crucible_engine::model::SignalProgram::new(
-        vec![shared_event_node, ninep_node, inactive_node, boot_node],
+        vec![
+            shared_event_node,
+            ninep_node,
+            inactive_node,
+            boot_node,
+            queue_service_node,
+        ],
         vec![
             event.clone(),
             ninep_fault.clone(),
             inactive_event.clone(),
             boot_event.clone(),
+            queue_service.clone(),
         ],
         SignalResourceLimits::default(),
     )?;
@@ -556,6 +581,43 @@ fn shared_fault_plan(world: &World) -> Result<FaultSignalPlan, Box<dyn Error>> {
             node_lifecycle(NodeLifecycleTransition::Boot),
             &program,
         )?,
+        FaultBinding::new(
+            object_id("shared-egress-service-curve")?,
+            vec![queue_service],
+            BindingSampling::AtBoundary,
+            BindingMapping::Threshold {
+                comparison: ThresholdComparison::GreaterThanOrEqual,
+                threshold: SignalValue::I64(1),
+                clear_threshold: None,
+                residence_nanos: 0,
+            },
+            TargetSelector::Exact(ResolvedTargetSet::new(
+                vec![ResolvedFaultTarget::NetworkQueue {
+                    owner: object_id("shared-forwarder")?,
+                    queue: object_id("shared-egress")?,
+                }],
+                false,
+            )?),
+            [FaultPhase::Queue].into_iter().collect(),
+            EffectRequest::new(
+                EFFECT_SEMANTIC_VERSION,
+                EffectLifetime::Persistent,
+                EffectSpecification::Network(NetworkEffectSpecification::ServiceCurve {
+                    segments: NetworkServiceSegments::new(vec![NetworkServiceSegment {
+                        at_nanos: 0,
+                        rate_bps: PositiveU64::new("rate_bps", 2_000)?,
+                    }])?,
+                }),
+            )?,
+            None,
+            BindingSearchPolicy::Fixed,
+            BindingObservabilityPolicy {
+                samples: SampleObservation::ChangesAndEffects,
+                record_inactive_opportunities: false,
+                retain_mapped_values: true,
+            },
+            &program,
+        )?,
     ];
 
     Ok(FaultSignalPlan::new(
@@ -633,6 +695,29 @@ fn event_binding(
         BindingObservabilityPolicy::default(),
         program,
     )?)
+}
+
+fn single_node_storage_fault_topology(
+    base: &World,
+) -> Result<crucible_engine::model::WorldFaultTopology, Box<dyn Error>> {
+    let block_contract = base
+        .fault_topology()
+        .storage_devices
+        .iter()
+        .find(|device| device.device.as_str() == "probe-block")
+        .cloned()
+        .ok_or("representative fixture has no block fault contract")?;
+    let mut topology = crucible_engine::model::WorldFaultTopology::default();
+    topology.storage_devices.push(block_contract.clone());
+    topology.storage_devices.push(WorldStorageFaultDevice {
+        id: signal_id("probe-ninep-contract")?,
+        device: signal_id("probe-ninep")?,
+        kind: WorldStorageKind::NineP,
+        persistence: block_contract.persistence,
+        media: block_contract.media,
+        fault_domains: Vec::new(),
+    });
+    Ok(topology)
 }
 
 fn with_shared_fault_path(world: World) -> Result<World, Box<dyn Error>> {

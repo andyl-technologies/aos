@@ -52,7 +52,10 @@ pub(super) fn encode_node_action(
         target_kind,
         model_phase: phase_tag(action.phase),
         generation: action.transition_sequence,
-        action_hash: action.id().bytes,
+        // Use the replay-invariant committed state identity so RecomputedCause
+        // replay (which populates `expected_precondition`) produces identical
+        // QEMU rule payloads and `after_sha256` evidence hashes.
+        action_hash: action.committed_state_id().bytes,
         target_hash: ContentHash::from_canonical_material(
             "crucible.resolved-fault-target.v1",
             &action.target.canonical_material(),

@@ -139,7 +139,7 @@ pub(super) fn cli_verify_workflow_localizes_divergence_and_writes_side_artifacts
         None,
         Some(&verify_plan),
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
 
     assert_eq!(outcome.status, BackendCommandStatus::Failed);
@@ -357,7 +357,7 @@ pub(super) fn cli_verify_workflow_compares_existing_reproduction_artifacts()
         None,
         Some(&verify_plan),
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
 
     assert!(matches!(
@@ -414,7 +414,7 @@ pub(super) fn cli_verify_workflow_compares_existing_reproduction_artifacts()
         None,
         Some(&auto_plan),
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
     assert_eq!(auto_outcome.status, BackendCommandStatus::Passed);
     let producer_mismatch = verify_compare_artifacts_with_paths(&left, &qemu_artifact, &cli)?;
@@ -493,7 +493,7 @@ pub(super) fn cli_verify_workflow_runs_fresh_remote_daemon_reductions() -> Resul
         None,
         Some(&verify_plan),
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )
     .expect("fresh remote daemon verify should run independent reductions");
 

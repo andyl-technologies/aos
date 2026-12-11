@@ -193,7 +193,7 @@ impl QemuReplayValidationExecutor {
                 operation: "advance guarded replay to physical boundary",
                 message: String::from("no QEMU replay node is active"),
             })?;
-        let outcome = QemuRealizedNodeBackend::advance_live_to_horizon(
+        let (outcome, marker_events) = QemuRealizedNodeBackend::advance_live_to_horizon(
             node,
             crucible_engine::ExecutionHorizon { icount: ceiling },
             &mut self.event_log,
@@ -204,7 +204,7 @@ impl QemuReplayValidationExecutor {
         let current_icount = QemuRealizedNodeBackend::current_icount(node).map_err(|source| {
             node_backend_error("sample guarded replay instruction count", source)
         })?;
-        let idle_deadline = node.last_step_final_state().and_then(|state| {
+        let mut idle_deadline = node.last_step_final_state().and_then(|state| {
             (state.current_icount == current_icount)
                 .then_some(state.next_deadline)
                 .flatten()
@@ -229,6 +229,44 @@ impl QemuReplayValidationExecutor {
                 });
             }
             _ => {}
+        }
+        if !node.has_pending_stopped_boundary_resume() && !marker_events.is_empty() {
+            let calibration = node
+                .logical_time_calibration()
+                .map_err(BackendError::from)
+                .map_err(|source| {
+                    node_backend_error("read guarded replay logical-time calibration", source)
+                })?;
+            if let Some(parked) = resolve_replay_parked_campaign_marker(
+                &self.node,
+                outcome,
+                current_icount,
+                calibration,
+                &marker_events,
+            )? {
+                // Thin replay inherits campaign-marker VMStop parking so guest
+                // TB-exit parity matches the live run. Confirm the stop, arm
+                // QMP resume for the next bounded quantum, and clear any idle
+                // deadline so the replay cursor does not treat the marker stop
+                // as an idle-timer park.
+                node.clamp_queued_inbound_delivery_icounts(parked.physical_icount)
+                    .map_err(BackendError::from)
+                    .map_err(|source| {
+                        node_backend_error(
+                            "clamp guarded replay inbound queue at campaign marker",
+                            source,
+                        )
+                    })?;
+                node.arm_campaign_marker_resume()
+                    .map_err(BackendError::from)
+                    .map_err(|source| {
+                        node_backend_error(
+                            "arm guarded replay resume after campaign marker",
+                            source,
+                        )
+                    })?;
+                idle_deadline = None;
+            }
         }
         // The opaque observation keeps its last sampled identity while the
         // physical count, event-log offset, and generation bind this step.
@@ -312,6 +350,34 @@ impl QemuReplayValidationExecutor {
     }
 }
 
+fn resolve_replay_parked_campaign_marker(
+    node: &NodeId,
+    outcome: AdvanceOutcome,
+    current_icount: Icount,
+    calibration: QemuLogicalTimeCalibration,
+    marker_events: &[crucible_engine::ObservableEvent],
+) -> Result<Option<crate::QemuParkedCampaignMarker>, QemuVmRealizationError> {
+    match outcome {
+        AdvanceOutcome::Paused { .. } => crate::node_set::campaign_marker_parked_at(
+            node,
+            current_icount,
+            calibration,
+            marker_events,
+        )
+        .map_err(|source| {
+            node_backend_error("validate guarded replay campaign marker pause", source)
+        }),
+        AdvanceOutcome::ReachedHorizon => Ok(crate::node_set::campaign_marker_parked_at(
+            node,
+            current_icount,
+            calibration,
+            marker_events,
+        )
+        .ok()
+        .flatten()),
+    }
+}
+
 fn replay_node_icount(
     runtime: &RuntimeState,
     node: &NodeId,
@@ -328,7 +394,10 @@ fn replay_node_icount(
 mod tests {
     use std::collections::BTreeMap;
 
-    use crucible_engine::{Configuration, EventLogOffset, ScenarioDef, Schedule, SchedulerState};
+    use crucible_engine::{
+        Configuration, EventLogOffset, MarkerId, ObservableEvent, SIM_TICKS_PER_INSTRUCTION,
+        ScenarioDef, Schedule, SchedulerState,
+    };
 
     use super::*;
 
@@ -367,6 +436,74 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn physical_replay_recognizes_parked_campaign_marker_boundary()
+    -> Result<(), QemuVmRealizationError> {
+        let node = NodeId {
+            name: String::from("router-a"),
+        };
+        let logical_offset = 10_000;
+        let pre_raw = 42_u64;
+        let post_raw = pre_raw + 1;
+        let pre_tick = pre_raw * SIM_TICKS_PER_INSTRUCTION + logical_offset;
+        let stop_tick = post_raw * SIM_TICKS_PER_INSTRUCTION + logical_offset;
+        let calibration = QemuLogicalTimeCalibration {
+            logical_icount: stop_tick,
+            raw_icount: post_raw,
+        };
+        let marker_event = ObservableEvent::guest_marker(
+            Icount { retired: pre_tick },
+            node.clone(),
+            MarkerId::from_name("fault.transport.ready"),
+        );
+
+        let parked = resolve_replay_parked_campaign_marker(
+            &node,
+            AdvanceOutcome::Paused {
+                at: Icount { retired: stop_tick },
+            },
+            Icount { retired: stop_tick },
+            calibration,
+            std::slice::from_ref(&marker_event),
+        )?;
+        assert_eq!(
+            parked.as_ref().map(|entry| entry.marker.as_str()),
+            Some("fault.transport.ready")
+        );
+        assert_eq!(
+            parked.as_ref().map(|entry| entry.physical_icount.retired),
+            Some(stop_tick)
+        );
+
+        let mismatched = resolve_replay_parked_campaign_marker(
+            &node,
+            AdvanceOutcome::Paused {
+                at: Icount {
+                    retired: stop_tick + SIM_TICKS_PER_INSTRUCTION,
+                },
+            },
+            Icount {
+                retired: stop_tick + SIM_TICKS_PER_INSTRUCTION,
+            },
+            QemuLogicalTimeCalibration {
+                logical_icount: stop_tick + SIM_TICKS_PER_INSTRUCTION,
+                raw_icount: post_raw + 1,
+            },
+            std::slice::from_ref(&marker_event),
+        );
+        assert!(mismatched.is_err());
+
+        let exact_horizon_parked = resolve_replay_parked_campaign_marker(
+            &node,
+            AdvanceOutcome::ReachedHorizon,
+            Icount { retired: stop_tick },
+            calibration,
+            std::slice::from_ref(&marker_event),
+        )?;
+        assert!(exact_horizon_parked.is_some());
         Ok(())
     }
 }

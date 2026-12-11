@@ -425,3 +425,236 @@ fn observation_resume_request() -> ResumeSessionRequest {
     )
     .with_replay_closure(replay_closure)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_session_releases_registry_lock_during_blocking_factory() {
+    use std::sync::Barrier;
+
+    let scenario = crucible_engine::happy_path_scenario()
+        .unwrap_or_else(|error| panic!("happy path scenario should build: {error}"))
+        .scenario;
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let factory_entered = Arc::clone(&entered);
+    let factory_release = Arc::clone(&release);
+
+    let control_plane = LifecycleControlPlane::new_with_fallible_source_factory(
+        "crucible-nonblocking-create-test",
+        Vec::new(),
+        move |_scenario, _source, _seed| {
+            factory_entered.wait();
+            factory_release.wait();
+            Ok(QuiescentLifecycleLoop::new())
+        },
+    )
+    .with_max_sessions(1);
+    let client = InProcessLifecycleClient::new(control_plane);
+    let create_client = client.clone();
+    let request = CreateSessionRequest::inline(scenario.clone(), scenario.seed());
+
+    let create_task = tokio::spawn(async move { create_client.create_session(request).await });
+
+    // Wait until the blocking factory is executing off-lock.
+    tokio::task::spawn_blocking(move || entered.wait())
+        .await
+        .unwrap_or_else(|error| panic!("factory entry wait should succeed: {error}"));
+
+    // Concurrent RPCs must not deadlock or starve while the factory is blocked.
+    let hello = client
+        .hello(HelloRequest::new("concurrent-probe", RPC_PROTOCOL_VERSION))
+        .await
+        .unwrap_or_else(|error| panic!("hello should proceed while CreateSession blocks: {error}"));
+    assert_eq!(hello.server_name, "crucible-nonblocking-create-test");
+
+    // In-flight CreateSession reserves the max_sessions=1 permit immediately.
+    let second = client
+        .create_session(CreateSessionRequest::inline(
+            scenario.clone(),
+            scenario.seed(),
+        ))
+        .await;
+    assert!(matches!(
+        second,
+        Err(ControlClientError::Lifecycle {
+            source: LifecycleApiError::SessionLimitReached { limit: 1 }
+        })
+    ));
+
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap_or_else(|error| panic!("factory release wait should succeed: {error}"));
+
+    let created = create_task
+        .await
+        .unwrap_or_else(|error| panic!("create task should join: {error}"))
+        .unwrap_or_else(|error| panic!("create_session should succeed: {error}"));
+    assert_eq!(client.session_count().await, 1);
+
+    client
+        .destroy_session(DestroySessionRequest::new(created.session))
+        .await
+        .unwrap_or_else(|error| panic!("destroy_session should succeed: {error}"));
+    assert_eq!(client.session_count().await, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retained_source_factory_cleans_up_session_retention_on_destroy() {
+    let scenario = crucible_engine::happy_path_scenario()
+        .unwrap_or_else(|error| panic!("happy path scenario should build: {error}"))
+        .scenario;
+    let base_dir =
+        tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir should build: {error}"));
+    let created_path = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let factory_path = Arc::clone(&created_path);
+    let base_root = base_dir.path().to_path_buf();
+
+    let control_plane = LifecycleControlPlane::new_with_retained_source_factory(
+        "crucible-retained-create-test",
+        Vec::new(),
+        move |_scenario, _source, _seed| {
+            let isolated = tempfile::Builder::new()
+                .prefix("session-")
+                .tempdir_in(&base_root)
+                .map_err(|error| LifecycleApiError::LoopFactory {
+                    message: error.to_string(),
+                })?;
+            *factory_path
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(isolated.path().to_path_buf());
+            Ok((
+                QuiescentLifecycleLoop::new(),
+                SessionLifetimeRetention::new(isolated),
+            ))
+        },
+    );
+    let client = InProcessLifecycleClient::new(control_plane);
+
+    let created = client
+        .create_session(CreateSessionRequest::inline(
+            scenario.clone(),
+            scenario.seed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("retained create_session should succeed: {error}"));
+
+    let session_dir = created_path
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| panic!("factory should record isolated session directory"));
+    assert!(
+        session_dir.is_dir(),
+        "isolated session run_state_root must stay alive while session is active"
+    );
+
+    client
+        .destroy_session(DestroySessionRequest::new(created.session))
+        .await
+        .unwrap_or_else(|error| panic!("destroy_session should succeed: {error}"));
+
+    assert!(
+        !session_dir.exists(),
+        "isolated session run_state_root must be removed by DestroySession"
+    );
+}
+
+struct TeardownTrackingLoop {
+    inner: QuiescentLifecycleLoop,
+    shutdown_calls: Arc<AtomicUsize>,
+    checkpoint_calls: Arc<AtomicUsize>,
+}
+
+impl crucible_engine::QuantumLoop for TeardownTrackingLoop {
+    fn drive_quantum(
+        &mut self,
+        request: crucible_engine::QuantumRequest,
+    ) -> Result<crucible_engine::QuantumOutcome, crucible_engine::SchedulerError> {
+        self.inner.drive_quantum(request)
+    }
+
+    fn capture_checkpoint(
+        &mut self,
+        _configuration: &Configuration,
+    ) -> Result<Option<crucible_engine::ContentHash>, crucible_engine::SchedulerError> {
+        self.checkpoint_calls.fetch_add(1, Ordering::SeqCst);
+        Err(crucible_engine::SchedulerError::BoundaryViolation {
+            message: String::from("teardown must not capture a terminal checkpoint"),
+        })
+    }
+
+    fn shutdown(
+        &mut self,
+    ) -> Result<Vec<crucible_engine::SchedulerEventLogEntry>, crucible_engine::SchedulerError> {
+        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.shutdown()
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_all_sessions_tears_down_without_checkpoint_or_destroy_callback() {
+    let scenario = crucible_engine::happy_path_scenario()
+        .unwrap_or_else(|error| panic!("happy path scenario should build: {error}"))
+        .scenario;
+    let shutdown_calls = Arc::new(AtomicUsize::new(0));
+    let checkpoint_calls = Arc::new(AtomicUsize::new(0));
+    let destroy_calls = Arc::new(AtomicUsize::new(0));
+
+    let factory_shutdown = Arc::clone(&shutdown_calls);
+    let factory_checkpoint = Arc::clone(&checkpoint_calls);
+    let factory_destroy = Arc::clone(&destroy_calls);
+    let mut control_plane = LifecycleControlPlane::new_with_retained_source_factory(
+        "crucible-teardown-shutdown-test",
+        Vec::new(),
+        move |_scenario, _source, _seed| {
+            let destroy_counter = Arc::clone(&factory_destroy);
+            Ok((
+                TeardownTrackingLoop {
+                    inner: QuiescentLifecycleLoop::new(),
+                    shutdown_calls: Arc::clone(&factory_shutdown),
+                    checkpoint_calls: Arc::clone(&factory_checkpoint),
+                },
+                SessionLifetimeRetention::new(()).with_destroy_callback(move || {
+                    destroy_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            ))
+        },
+    )
+    .with_terminal_session_retention(true);
+
+    let created = control_plane
+        .create_session(CreateSessionRequest::inline(
+            scenario.clone(),
+            scenario.seed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("create_session should succeed: {error}"));
+    let _ = created;
+
+    let errors = control_plane.shutdown_all_sessions().await;
+    assert!(
+        errors.is_empty(),
+        "shutdown_all_sessions errors: {errors:?}"
+    );
+    assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(checkpoint_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+
+    let created_for_destroy = control_plane
+        .create_session(CreateSessionRequest::inline(
+            scenario.clone(),
+            scenario.seed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("second create_session should succeed: {error}"));
+    control_plane
+        .destroy_session(DestroySessionRequest::new(created_for_destroy.session))
+        .await
+        .unwrap_or_else(|error| {
+            panic!("destroy_session should succeed without checkpoint: {error}")
+        });
+    assert_eq!(shutdown_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(checkpoint_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+}

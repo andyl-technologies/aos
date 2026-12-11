@@ -5,8 +5,8 @@
 //! restart. It is a current-only owner file under the campaign state lock; live
 //! actor and session identifiers remain in the shared lifecycle registry.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -190,11 +190,16 @@ fn read_inventory(path: &Path) -> Result<Vec<u8>, CampaignDebugSessionInventoryE
     if length > MAX_FILE_BYTES {
         return Err(CampaignDebugSessionInventoryError::Invalid);
     }
-    let mut bytes = Vec::with_capacity(length);
-    File::open(path)?
-        .take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() != length || bytes.len() > MAX_FILE_BYTES {
+    let bytes =
+        crate::anchored_fs::read_bounded_file(path, MAX_FILE_BYTES as u64).map_err(|error| {
+            match error {
+                crate::anchored_fs::BoundedReadFileError::TooLarge => {
+                    CampaignDebugSessionInventoryError::Invalid
+                }
+                crate::anchored_fs::BoundedReadFileError::Io { source, .. } => source.into(),
+            }
+        })?;
+    if bytes.len() != length {
         return Err(CampaignDebugSessionInventoryError::Invalid);
     }
     Ok(bytes)
@@ -217,11 +222,10 @@ fn persist_inventory(
     file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    File::open(
+    crate::anchored_fs::sync_directory(
         path.parent()
             .ok_or(CampaignDebugSessionInventoryError::Invalid)?,
-    )?
-    .sync_all()?;
+    )?;
     Ok(())
 }
 

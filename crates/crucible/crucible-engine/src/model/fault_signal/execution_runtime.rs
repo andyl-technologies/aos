@@ -144,6 +144,38 @@ impl<'a> FaultExecutionRuntime<'a> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "rehydrates already-validated live components without checkpoint re-validation"
+    )]
+    fn from_live_components(
+        signal_plan: ContentHash,
+        resource_limits: FaultResourceLimits,
+        program: &'a SignalProgram,
+        bindings: Vec<FaultBinding>,
+        scenario_seed: ContentHash,
+        binding_runtime: FaultBindingRuntime<'a>,
+        adapters: TransactionalFaultAdapters,
+        replay: Option<ResolvedEffectTrace>,
+        recorded_work_items: Vec<ResolvedReplayWorkItem>,
+        retained_effects: BTreeSet<ContentHash>,
+        branch_parent: Option<ContentHash>,
+    ) -> Self {
+        Self {
+            signal_plan,
+            resource_limits,
+            program,
+            bindings,
+            scenario_seed,
+            binding_runtime,
+            adapters,
+            replay,
+            recorded_work_items,
+            retained_effects,
+            branch_parent,
+        }
+    }
+
     /// Evaluates every due non-opportunity binding at one scheduler boundary.
     ///
     /// # Errors
@@ -521,14 +553,4 @@ fn terminal_execution_error(error: &FaultExecutionError) -> bool {
 }
 
 #[cfg(test)]
-#[path = "cross_domain_campaign_test.rs"]
-mod cross_domain_campaign_tests;
-#[cfg(test)]
-#[path = "execution_runtime_replay_test.rs"]
-mod replay_tests;
-#[cfg(test)]
-#[path = "execution_runtime_test_support.rs"]
-mod test_support;
-#[cfg(test)]
-#[path = "execution_runtime_test.rs"]
 mod tests;

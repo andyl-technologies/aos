@@ -38,7 +38,6 @@ use crucible_engine::ContentHash;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use rustix::time::{ClockId, clock_gettime};
 
-#[path = "checkpoint_delta_flight_support.rs"]
 mod support;
 
 use support::*;

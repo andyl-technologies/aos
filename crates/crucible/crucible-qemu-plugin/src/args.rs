@@ -41,6 +41,8 @@ pub const PLUGIN_ARG_FAULT_NODE_HASH: &str = "fault_node_hash";
 pub const PLUGIN_ARG_PROCESS_GENERATION: &str = "process_generation";
 /// The required next sequence for the plugin-owned network TX ring.
 pub const PLUGIN_ARG_NETWORK_TX_NEXT_SEQ: &str = "network_tx_next_seq";
+/// The optional next request id for the plugin-owned 9p device path.
+pub const PLUGIN_ARG_NINEP_NEXT_REQUEST_ID: &str = "ninep_next_request_id";
 /// The optional pre-inherited shared-memory fd argument key.
 pub const PLUGIN_ARG_SHMEMFD: &str = "shmemfd";
 /// The optional pre-inherited wake fd argument key.
@@ -63,6 +65,7 @@ pub struct PluginArgs {
     fault_node_hash: [u8; 32],
     process_generation: u64,
     network_tx_next_seq: u32,
+    ninep_next_request_id: u32,
     storage_history_limits: PluginStorageHistoryLimits,
     inherited_fds: Option<PluginInheritedFds>,
     whitebox: PluginSwitch,
@@ -90,6 +93,7 @@ impl PluginArgs {
         let fault_node_hash = parse_required_hash(&parsed, PLUGIN_ARG_FAULT_NODE_HASH)?;
         let process_generation = parse_required_process_generation(&parsed)?;
         let network_tx_next_seq = parse_required_u32(&parsed, PLUGIN_ARG_NETWORK_TX_NEXT_SEQ)?;
+        let ninep_next_request_id = parse_optional_u32(&parsed, PLUGIN_ARG_NINEP_NEXT_REQUEST_ID)?;
         let storage_history_limits = resource_limits::parse(&parsed)?;
         let whitebox = parse_optional_switch(&parsed, PLUGIN_ARG_WHITEBOX)?;
         let whitebox_setup = whitebox::parse(&parsed, whitebox)?;
@@ -109,6 +113,7 @@ impl PluginArgs {
             fault_node_hash,
             process_generation,
             network_tx_next_seq,
+            ninep_next_request_id,
             storage_history_limits,
             inherited_fds,
             whitebox,
@@ -136,6 +141,12 @@ impl PluginArgs {
     #[must_use]
     pub const fn network_tx_next_seq(&self) -> u32 {
         self.network_tx_next_seq
+    }
+
+    /// Returns the authenticated next 9p request id for this process.
+    #[must_use]
+    pub const fn ninep_next_request_id(&self) -> u32 {
+        self.ninep_next_request_id
     }
 
     /// Returns the authored completed block-history limits.
@@ -448,6 +459,21 @@ fn parse_required_u32(
         })
 }
 
+fn parse_optional_u32(
+    parsed: &ParsedPluginArgs<'_>,
+    key: &'static str,
+) -> Result<u32, PluginArgsParseError> {
+    let Some(value) = parsed.value(key) else {
+        return Ok(0);
+    };
+    value
+        .parse::<u32>()
+        .map_err(|_source| PluginArgsParseError::InvalidSlot {
+            key,
+            value: value.to_owned(),
+        })
+}
+
 fn parse_required_process_generation(
     parsed: &ParsedPluginArgs<'_>,
 ) -> Result<u64, PluginArgsParseError> {
@@ -547,6 +573,7 @@ fn is_known_key(key: &str) -> bool {
             | PLUGIN_ARG_FAULT_NODE_HASH
             | PLUGIN_ARG_PROCESS_GENERATION
             | PLUGIN_ARG_NETWORK_TX_NEXT_SEQ
+            | PLUGIN_ARG_NINEP_NEXT_REQUEST_ID
             | PLUGIN_ARG_SHMEMFD
             | PLUGIN_ARG_WAKEFD
             | PLUGIN_ARG_WHITEBOX

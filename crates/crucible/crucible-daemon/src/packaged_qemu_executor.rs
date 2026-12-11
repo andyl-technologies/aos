@@ -12,7 +12,7 @@
 //! helpers can still omit promotion deliberately.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -91,11 +91,15 @@ use crate::{
     reconcile_pending_finding_candidates,
 };
 
+pub mod authority_journal;
 mod exact_pin_materializer;
 mod hot_fork;
 mod status;
 #[cfg(test)]
 mod tests;
+
+pub use authority_journal::RunAuthorityJournalError;
+use authority_journal::{LinuxRunAuthorityReconciler, reconcile_packaged_run_authority};
 
 pub use exact_pin_materializer::PackagedExactPinMaterializerError;
 use exact_pin_materializer::{
@@ -110,9 +114,8 @@ use hot_fork::{
     compose_packaged_qemu_executor_with_baked_genesis,
 };
 #[cfg(test)]
-pub(crate) use status::{
-    MAX_PACKAGED_ATTEMPT_FAILURE_DIAGNOSTIC_BYTES, packaged_attempt_failure_diagnostic,
-};
+pub(crate) use status::MAX_PACKAGED_ATTEMPT_FAILURE_DIAGNOSTIC_BYTES;
+pub(crate) use status::packaged_attempt_failure_diagnostic;
 #[cfg(test)]
 use status::{
     OperationalPhase, PackagedWorldLifecyclePhase, operational_phase, successive_actor_snapshots,
@@ -525,12 +528,17 @@ impl AttachedPackagedQemuExecutor {
             .name(String::from("crucible-packaged-qemu-executor"))
             .spawn(move || {
                 let _completion = PackagedQemuExecutorCompletionGuard(thread_completion);
-                let service_result = service.serve();
+                let service_result = service
+                    .with_drain_policy(crate::ExecutorDrainPolicy::default())
+                    .serve();
                 exact_pin_materializer.request_shutdown();
                 let materializer_result = exact_pin_materializer.join();
                 let hot_fork_result = hot_fork_owner
                     .as_ref()
-                    .map(|owner| owner.orderly_shutdown())
+                    .map(|owner| {
+                        owner.demote_published_boundaries()?;
+                        owner.orderly_shutdown()
+                    })
                     .unwrap_or(Ok(()));
                 combine_packaged_qemu_join_results(
                     service_result,
@@ -596,6 +604,37 @@ impl AttachedPackagedQemuExecutor {
     /// Requests sticky listener and semantic-worker shutdown.
     pub fn request_shutdown(&self) {
         self.shutdown.shutdown();
+    }
+
+    /// Installs or clears an operational wake hook invoked after attempt completion.
+    pub(crate) fn set_attempt_completion_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.shutdown.set_attempt_completion_wake(wake);
+    }
+
+    /// Requests graceful draining of active runs to `Paused(Raw)` before shutdown.
+    ///
+    /// New submissions and resumes are rejected immediately with `Draining`,
+    /// while active in-flight QEMU attempts checkpoint cleanly to `Paused(Raw)`
+    /// before workers exit and retained hot-fork sources demote.
+    pub fn request_drain(&self) {
+        if self.shutdown.begin_drain().is_err() {
+            self.shutdown.shutdown();
+        }
+    }
+
+    /// Gracefully drains active runs to `Paused(Raw)`, demotes hot-fork sources,
+    /// and joins the complete packaged executor owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackagedQemuExecutorJoinError`] when the service reports a
+    /// listener/worker failure, hot-fork demotion fails, or its owner thread
+    /// escapes through a panic.
+    pub fn drain_and_join(
+        mut self,
+    ) -> Result<ExecutorLocalServiceReport, PackagedQemuExecutorJoinError> {
+        self.request_drain();
+        self.join_inner()
     }
 
     /// Requests shutdown and joins the complete packaged executor owner.
@@ -1169,9 +1208,16 @@ where
     );
 
     // Acquire process-wide ownership before mutating any native run-state
-    // namespace. A competing daemon must fail without retiring live state.
+    // namespace. Reconcile durable run-authority journals and any legacy
+    // `run-state.json` records strictly before retiring ephemeral namespaces.
     let gc_exclusion = repository.acquire_gc_exclusion_guard()?;
     let mut ledger = DirectoryAssignmentLedger::open(&config.ledger_root)?;
+    let mut authority_reconciler = LinuxRunAuthorityReconciler;
+    reconcile_packaged_run_authority(
+        config.lifecycle.run_state_root(),
+        config.daemon_epoch,
+        &mut authority_reconciler,
+    )?;
     reconcile_packaged_native_catalogs(config.lifecycle.run_state_root())?;
     let prepared_result_root =
         prepare_packaged_prepared_result_namespace(config.lifecycle.run_state_root())?;
@@ -1517,24 +1563,13 @@ fn remove_packaged_native_namespace(
 }
 
 fn sync_packaged_native_parent(parent: &Path) -> Result<(), PackagedNativeCatalogRecoveryError> {
-    let directory = match File::open(parent) {
-        Ok(directory) => directory,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(PackagedNativeCatalogRecoveryError::Io {
-                operation: "open parent for synchronization",
-                path: parent.to_path_buf(),
-                source,
-            });
-        }
-    };
-    directory
-        .sync_all()
-        .map_err(|source| PackagedNativeCatalogRecoveryError::Io {
+    crate::anchored_fs::sync_directory_if_exists(parent).map_err(|source| {
+        PackagedNativeCatalogRecoveryError::Io {
             operation: "synchronize parent",
             path: parent.to_path_buf(),
             source,
-        })
+        }
+    })
 }
 
 fn packaged_resource_ceiling(
@@ -1834,6 +1869,9 @@ pub enum PackagedQemuExecutorError {
         /// Roots deferred after the stalled pass.
         remaining: usize,
     },
+    /// Durable run-authority journal acquisition or startup reclamation failed.
+    #[error(transparent)]
+    AuthorityJournal(#[from] RunAuthorityJournalError),
     /// Abandoned attempt-local native checkpoint state could not be reconciled.
     #[error(transparent)]
     NativeCatalogRecovery(#[from] PackagedNativeCatalogRecoveryError),

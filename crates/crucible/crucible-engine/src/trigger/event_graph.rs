@@ -888,14 +888,13 @@ impl EventGraphState {
         let timer_fires = evaluator.timer_fires();
         for event in graph.events() {
             if frontier.is_some_and(|frontier| point.at() > frontier)
-                && event
-                    .trigger
-                    .as_ref()
-                    .is_some_and(super::deadlines::requires_global_time)
+                && let Some(condition) = event.trigger.as_ref()
+                && super::deadlines::requires_global_time(condition)
             {
-                // A leading node's observation is not a global time boundary.
-                // Do not consume a one-shot, alter edge truth, or latch Once
-                // until every live node reaches the exact scheduler cap.
+                // Leading-node observations precede the global time boundary,
+                // so preserve nested non-time Once latches without consuming
+                // the trigger, altering edge truth, or latching time predicates.
+                self.latch_non_time_once_subpredicates(condition, evaluator);
                 continue;
             }
             let truth = match &event.trigger {
@@ -934,6 +933,35 @@ impl EventGraphState {
         }
         EventFirings::new(point, event_log_offset, timer_fires, firings)
     }
+
+    fn latch_non_time_once_subpredicates<E>(&mut self, condition: &Condition, evaluator: &mut E)
+    where
+        E: ConditionEvaluator,
+    {
+        match condition {
+            Condition::AllOf { predicates } | Condition::AnyOf { predicates } => {
+                for predicate in predicates {
+                    self.latch_non_time_once_subpredicates(predicate, evaluator);
+                }
+            }
+            Condition::Once { predicate } => {
+                if super::deadlines::requires_global_time(predicate) {
+                    self.latch_non_time_once_subpredicates(predicate, evaluator);
+                } else {
+                    let mut graph_evaluator = EventGraphConditionEvaluator {
+                        state: self,
+                        inner: evaluator,
+                    };
+                    if !graph_evaluator.once_condition_is_latched(predicate)
+                        && evaluate_condition(&mut graph_evaluator, predicate)
+                    {
+                        graph_evaluator.latch_once_condition(predicate);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -963,6 +991,86 @@ mod event_graph_state_codec_tests {
         let mut bytes = EventGraphState::new().to_compact_binary();
         bytes.push(0);
         assert!(EventGraphState::from_compact_binary(&bytes).is_err());
+    }
+
+    #[test]
+    fn leading_node_latches_non_time_once_subpredicate_before_global_frontier() {
+        let probe = NodeId {
+            name: String::from("io-probe"),
+        };
+        let world = World::from_nodes(vec![crate::model::WorldNode {
+            id: probe.clone(),
+            arch: crate::model::VmArchitecture::X86_64,
+            memory_mib: crate::model::NodeTemplate::DEFAULT_MEMORY_MIB,
+            cmdline: String::new(),
+            ready_point: ReadyPoint::FixedIcount {
+                icount: Icount { retired: 1 },
+            },
+            white_box: WhiteBoxPolicy::Enabled,
+            smp_vcpus: crate::model::NodeTemplate::DEFAULT_SMP_VCPUS,
+            kernel: None,
+            root_image: None,
+            initrd: None,
+        }])
+        .unwrap_or_else(|error| panic!("valid world: {error}"));
+        let graph = EventGraph::new_for_world(
+            vec![Event::once(
+                EventId::from_name("crash-and-deadline"),
+                Some(Condition::all_of(vec![
+                    Condition::once(Condition::node_state(probe.clone(), NodeLifecycle::Crashed)),
+                    Condition::at(VirtualTime { ticks: 15 }),
+                ])),
+                Action::pass(),
+            )],
+            &world,
+        )
+        .unwrap_or_else(|error| panic!("valid event graph: {error}"));
+        let mut log = crate::EventLog::new();
+        let entries = log
+            .append_observable_events([ObservableEvent::node_state(
+                VirtualTime { ticks: 10 },
+                probe,
+                NodeLifecycle::Crashed,
+            )])
+            .unwrap_or_else(|error| panic!("append node state: {error}"))
+            .entries;
+        let crash_prefix = ConditionEventLogPrefix::from_scheduler_event_log_entries(entries)
+            .unwrap_or_else(|error| panic!("crash prefix: {error}"));
+        let mut crash_pass =
+            ConditionEvaluationPass::from_log_prefix(crash_prefix, |_leaf: ConditionLeaf<'_>| {
+                false
+            });
+        let mut state = EventGraphState::new();
+
+        assert!(
+            crash_pass
+                .evaluate_event_graph_at_frontier(&graph, &mut state, VirtualTime { ticks: 5 })
+                .is_empty()
+        );
+        assert!(state.consumed_once.is_empty());
+        assert!(state.previous_truth.is_empty());
+        assert_eq!(state.once_latches.len(), 1);
+
+        let deadline_prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+            1,
+            VirtualTime { ticks: 15 },
+            crate::SchedulerEvaluationBoundaryKind::Quantum,
+        )
+        .unwrap_or_else(|error| panic!("deadline prefix: {error}"));
+        let mut deadline_pass = ConditionEvaluationPass::from_log_prefix(
+            deadline_prefix,
+            |_leaf: ConditionLeaf<'_>| false,
+        );
+        let firings = deadline_pass.evaluate_event_graph_at_frontier(
+            &graph,
+            &mut state,
+            VirtualTime { ticks: 15 },
+        );
+        assert_eq!(firings.len(), 1);
+        assert_eq!(
+            firings.as_slice()[0].event(),
+            &EventId::from_name("crash-and-deadline")
+        );
     }
 }
 
@@ -1039,9 +1147,17 @@ pub(super) struct EventGraphConditionEvaluator<'state, 'inner, E> {
     inner: &'inner mut E,
 }
 
-impl<E> condition_evaluator_sealed::Sealed for EventGraphConditionEvaluator<'_, '_, E> where
-    E: ConditionEvaluator
+impl<E> condition_evaluator_sealed::Sealed for EventGraphConditionEvaluator<'_, '_, E>
+where
+    E: ConditionEvaluator,
 {
+    fn observable_events_collection(&self) -> ObservedCollection<'_, ObservableEvent, 128> {
+        self.inner.observable_events_collection()
+    }
+
+    fn observable_events_at_start(&self, at: VirtualTime) -> usize {
+        self.inner.observable_events_at_start(at)
+    }
 }
 
 impl<E> ConditionEvaluator for EventGraphConditionEvaluator<'_, '_, E>

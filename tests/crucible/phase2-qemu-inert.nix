@@ -6,8 +6,6 @@
   referenceQemu ? pkgs.qemu-crucible-reference,
   patchedQemu ? pkgs.qemu-crucible,
   dependencies ? [],
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
   # Deterministic structural proof that the atomic patch's virtio-rng delivery
   # change is byte-for-byte inert with sim off, closing the E7a async
@@ -359,16 +357,6 @@
         }
       ];
     };
-  selectedPatchMicrotests =
-    if campaignComposition == null
-    then patchMicrotests
-    else
-      import ./phase2-patch-microtests.nix {
-        inherit pkgs lib campaignComposition testing;
-        qemuPackage = patchedQemu;
-        inherit referenceQemu;
-        dependencies = patchMicrotests.passthru.dependencies;
-      };
   runtimeInputs =
     [
       pkgs.coreutils
@@ -382,17 +370,6 @@
       patchedQemu
     ]
     ++ dependencies;
-  runtimeEnvironment = {
-    INITRAMFS = "${initramfs}/initrd.img";
-    KERNEL = builtins.toString pkgs.linux;
-    PATCH_MICROTESTS_RESULT =
-      if campaignComposition == null
-      then "${selectedPatchMicrotests}/result"
-      else "${selectedPatchMicrotests}/raw-result";
-    RNG_DELIVERY_INERT_RESULT = "${rngDeliveryInert}/result";
-    REFERENCE_QEMU = "${referenceQemu}/bin/qemu-system-x86_64";
-    PATCHED_QEMU = "${patchedQemu}/bin/qemu-system-x86_64";
-  };
   runtimeScript = ''
     set -eu
 
@@ -660,19 +637,6 @@
 
     grep -q '^PASS$' "$PATCH_MICROTESTS_RESULT" \
       || fail "patch-microtests dependency did not pass"
-    ${lib.optionalString (campaignComposition != null) ''
-      grep -Fxq 'gate=gate:patch-microtests' "$PATCH_MICROTESTS_RESULT" \
-        || fail "mode-specific patch-microtests gate identity is absent"
-      grep -Fxq 'campaign_mode=${campaignComposition.mode}' "$PATCH_MICROTESTS_RESULT" \
-        || fail "mode-specific patch-microtests mode is absent"
-      grep -Fxq \
-        'campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}' \
-        "$PATCH_MICROTESTS_RESULT" \
-        || fail "mode-specific patch-microtests configuration identity is absent"
-      grep -Fxq 'campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}' \
-        "$PATCH_MICROTESTS_RESULT" \
-        || fail "mode-specific patch-microtests toplevel is absent"
-    ''}
 
     grep -q '^PASS$' "$RNG_DELIVERY_INERT_RESULT" \
       || fail "virtio-rng delivery structural inertness proof did not pass"
@@ -1112,7 +1076,8 @@
     RESULT
     cat "$TMPDIR/migration-projection.result" >> "$out/result"
   '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase2-qemu-inert";
     version = "0";
     src = null;
@@ -1132,32 +1097,4 @@
         script = runtimeScript;
       }
     ];
-  };
-in
-  if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit
-        pkgs
-        lib
-        testing
-        runtimeInputs
-        runtimeEnvironment
-        runtimeScript
-        ;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:qemu-inert";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "qemu-inert";
-      runtimeClosures = [
-        initramfs
-        pkgs.linux
-        selectedPatchMicrotests
-        rngDeliveryInert
-      ];
-      timeout = 7200;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  }

@@ -141,15 +141,28 @@ impl MinimizationConfig {
 
     /// Selects the bounded terminal schedule window used by automatic findings.
     ///
-    /// The selection starts at the latest campaign branch within the compiled
-    /// terminal bound. If that suffix has no campaign branch, the full bounded
-    /// suffix is eligible. Decisions before the selected start remain an
-    /// authenticated prefix and cannot be removed by this minimization.
+    /// The terminal bound counts controllable explorer interventions
+    /// (overrides, preemptions, and campaign branch selections) so trailing
+    /// scheduler-derived `DeliveryOrder` and `RngDraw` records cannot push the
+    /// latest campaign branch out of the window. Decisions before the selected
+    /// start remain an authenticated prefix and cannot be removed by this
+    /// minimization.
     #[must_use]
     pub fn automatic_interesting_suffix(seed: Seed, schedule: &Schedule) -> Self {
-        let end = schedule.len();
-        let bounded_start = end.saturating_sub(MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS);
-        let latest_branch = schedule.decisions()[bounded_start..]
+        let decisions = schedule.decisions();
+        let end = decisions.len();
+        let mut controllable_seen = 0_usize;
+        let mut bounded_start = 0_usize;
+        for (index, decision) in decisions.iter().enumerate().rev() {
+            if is_automatic_minimization_controllable(decision) {
+                controllable_seen += 1;
+                if controllable_seen == MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS {
+                    bounded_start = index;
+                    break;
+                }
+            }
+        }
+        let latest_branch = decisions[bounded_start..]
             .iter()
             .rposition(|decision| {
                 matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
@@ -182,30 +195,17 @@ impl MinimizationConfig {
 
     pub(super) fn validates_schedule(self, schedule: &Schedule) -> bool {
         self.interesting_window.is_none_or(|window| {
-            window.original_schedule_len == schedule.len()
-                && window.end == schedule.len()
-                && window.start <= window.end
-                && window.end.saturating_sub(window.start)
-                    <= MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS
-                && match window.basis {
-                    InterestingScheduleWindowBasis::LatestCampaignBranch => schedule.decisions()
-                        [window.start..window.end]
-                        .iter()
-                        .rposition(|decision| {
-                            matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
-                        })
-                        == Some(0),
-                    InterestingScheduleWindowBasis::TerminalSuffix => {
-                        window.start
-                            == window
-                                .end
-                                .saturating_sub(MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS)
-                            && !schedule.decisions()[window.start..window.end].iter().any(
-                                |decision| matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch()),
-                            )
-                    }
-                }
+            Self::automatic_interesting_suffix(self.seed, schedule).interesting_window
+                == Some(window)
         })
+    }
+}
+
+pub(super) fn is_automatic_minimization_controllable(decision: &Decision) -> bool {
+    match decision {
+        Decision::Override(_) | Decision::Preemption(_) => true,
+        Decision::Selection(selection) => selection.is_campaign_branch(),
+        Decision::DeliveryOrder(_) | Decision::RngDraw(_) => false,
     }
 }
 

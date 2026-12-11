@@ -2,10 +2,7 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuLiveBlockRealization",
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
-  campaignRustRuntime = import ./_campaign-rust-runtime.nix {inherit pkgs lib;};
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
@@ -17,10 +14,6 @@
     pkgs.rust
     pkgs.sed
   ];
-  runtimeEnvironment = {
-    src = crucibleSrc;
-    ATTR_PATH = attrPath;
-  };
   executorPhases = [
     {
       name = "unpack";
@@ -96,11 +89,8 @@
       '';
     }
   ];
-  runtimeScript = ''
-    cd "$TMPDIR"
-    ${builtins.concatStringsSep "\n" (map (phase: phase.script) executorPhases)}
-  '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase2-qemu-live-block-realization";
     version = "0";
     src = crucibleSrc;
@@ -109,27 +99,4 @@
     buildDeps = runtimeInputs;
     ATTR_PATH = attrPath;
     phases = executorPhases;
-  };
-in
-  if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit
-        pkgs
-        lib
-        testing
-        runtimeScript
-        ;
-      runtimeInputs = runtimeInputs ++ campaignRustRuntime.runtimeInputs;
-      runtimeEnvironment = runtimeEnvironment // campaignRustRuntime.runtimeEnvironment;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:block-realization";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "qemu-live-block-realization";
-      runtimeClosures = [crucibleSrc cargoDeps];
-      timeout = 3600;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  }

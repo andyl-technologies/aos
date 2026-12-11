@@ -381,6 +381,11 @@ pub enum ResumeAttemptExecutionDisposition {
     AlreadyCanceled,
     /// The named prior execution/checkpoint is not the current paused state.
     NotCurrent,
+    /// The paused checkpoint is still raw or being promoted (`not-current(promotion-pending)`).
+    ///
+    /// Retryable until promotion completes; distinct from [`Self::NotCurrent`]
+    /// so coordinators wait rather than resubmitting from origin.
+    NotCurrentPromotionPending,
     /// Resume admission was rejected without guest execution.
     Rejected {
         /// Stable rejection reason.
@@ -409,6 +414,7 @@ impl Canonical for ResumeAttemptExecutionDisposition {
                 encoder.u8(5);
                 reason.encode(encoder);
             }
+            Self::NotCurrentPromotionPending => encoder.u8(6),
         }
     }
 
@@ -428,6 +434,7 @@ impl Canonical for ResumeAttemptExecutionDisposition {
             5 => Ok(Self::Rejected {
                 reason: ExecutorRejection::decode(decoder)?,
             }),
+            6 => Ok(Self::NotCurrentPromotionPending),
             tag => Err(CampaignCodecError::UnknownTag {
                 kind: "resume-attempt-execution-disposition",
                 tag,

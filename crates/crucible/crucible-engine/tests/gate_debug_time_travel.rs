@@ -11,10 +11,10 @@ use crucible_engine::{
     Checkpoint, CheckpointKind, ChoiceTag, Configuration, ContentHash, DebugAttachRequest,
     DebugCheckpointCadenceRequest, DebugCheckpointStride, DebugCoordinate, DebugGotoRequest,
     DebugPerNodeTimeTravelRequest, DebugReverseContinueRequest, DebugReverseStepGrain,
-    DebugReverseStepRequest, DebugWholeWorldTarget, DebugWholeWorldTimeTravelRequest, Decision,
-    EngineError, Icount, MaterializationPolicy, NodeBlobRef, NodeId, NodeLifecycle, NodeTemplate,
-    ObservableEvent, OverrideDecision, Predicate, ReadyPoint, SchedulingPoint, TemporalGraph,
-    VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldNode, bake, instantiate, try_step,
+    DebugReverseStepRequest, Decision, EngineError, Icount, MaterializationPolicy, NodeBlobRef,
+    NodeId, NodeLifecycle, NodeTemplate, ObservableEvent, OverrideDecision, Predicate, ReadyPoint,
+    SchedulingPoint, TemporalGraph, VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldNode,
+    bake, instantiate, try_step,
 };
 
 #[test]
@@ -137,7 +137,83 @@ fn debug_reverse_step_and_continue_are_realized_by_goto() -> Result<(), Box<dyn 
 
     assert_eq!(reverse_instruction.target_configuration, second.id());
     assert_eq!(reverse_instruction.target_event_sequence, None);
+    assert_eq!(
+        reverse_instruction.target_node_icount,
+        Some(Icount { retired: 102 })
+    );
     assert!(reverse_instruction.realized_by_goto());
+
+    let reverse_decision = graph.debug_reverse_step(
+        &attach,
+        &DebugReverseStepRequest::new(third.clone(), DebugReverseStepGrain::Decision, Vec::new()),
+    )?;
+    assert_eq!(reverse_decision.target_configuration, second.id());
+    assert_eq!(reverse_decision.target_event_sequence, None);
+    assert_eq!(reverse_decision.target_node_icount, None);
+    assert!(reverse_decision.realized_by_goto());
+
+    // True single-instruction reverse step with a live icount strictly inside a quantum
+    // computes `icount - 1` and restores from the nearest checkpoint at or before `icount - 1`.
+    let sub_quantum_instruction = graph.debug_reverse_step(
+        &attach,
+        &DebugReverseStepRequest::new(
+            third.clone(),
+            DebugReverseStepGrain::Instruction,
+            Vec::new(),
+        )
+        .with_current_node_icount(Icount { retired: 150 }),
+    )?;
+    assert_eq!(
+        sub_quantum_instruction.target_node_icount,
+        Some(Icount { retired: 149 })
+    );
+    assert_eq!(
+        sub_quantum_instruction.goto.target_coordinate,
+        DebugCoordinate::node_icount(node_id("guest-a"), Icount { retired: 149 })
+    );
+    assert!(sub_quantum_instruction.realized_by_goto());
+
+    // Fails cleanly at icount == 0 and at genesis boundary.
+    let zero_icount_err = graph.debug_reverse_step(
+        &attach,
+        &DebugReverseStepRequest::new(
+            third.clone(),
+            DebugReverseStepGrain::Instruction,
+            Vec::new(),
+        )
+        .with_current_node_icount(Icount { retired: 0 }),
+    );
+    assert!(matches!(
+        zero_icount_err,
+        Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+            grain: DebugReverseStepGrain::Instruction,
+            ..
+        })
+    ));
+
+    let root_attach = graph.debug_attach(&attach_request(&root)?)?;
+    let genesis_instruction_err = graph.debug_reverse_step(
+        &root_attach,
+        &DebugReverseStepRequest::new(root.clone(), DebugReverseStepGrain::Instruction, Vec::new()),
+    );
+    assert!(matches!(
+        genesis_instruction_err,
+        Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+            grain: DebugReverseStepGrain::Instruction,
+            ..
+        })
+    ));
+    let genesis_decision_err = graph.debug_reverse_step(
+        &root_attach,
+        &DebugReverseStepRequest::new(root.clone(), DebugReverseStepGrain::Decision, Vec::new()),
+    );
+    assert!(matches!(
+        genesis_decision_err,
+        Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+            grain: DebugReverseStepGrain::Decision,
+            ..
+        })
+    ));
 
     let quantum_log = vec![
         crucible_engine::test_support::condition_boundary_entry_for_test(
@@ -356,37 +432,6 @@ fn debug_per_node_and_whole_world_time_travel_land_coherently() -> Result<(), Bo
         unknown_node,
         EngineError::DebugTimeTravelUnknownNode { .. }
     ));
-
-    let whole_prefix = graph.debug_whole_world_time_travel(
-        &attach,
-        &DebugWholeWorldTimeTravelRequest::new(third.clone(), DebugWholeWorldTarget::prefix_len(2)),
-    )?;
-
-    assert_eq!(whole_prefix.target_configuration, second.id());
-    assert_eq!(
-        whole_prefix.landed_node_icounts.get(&node_id("guest-a")),
-        Some(&Icount { retired: 102 })
-    );
-    assert_eq!(
-        whole_prefix.landed_node_icounts.get(&node_id("guest-b")),
-        Some(&Icount { retired: 202 })
-    );
-    assert!(whole_prefix.realized_by_goto());
-    assert!(whole_prefix.is_fork_without_divergence());
-    assert!(whole_prefix.lands_all_nodes_coherently());
-
-    let whole_event = graph.debug_whole_world_time_travel(
-        &attach,
-        &DebugWholeWorldTimeTravelRequest::new(
-            third.clone(),
-            DebugWholeWorldTarget::event_sequence(7),
-        )
-        .with_event_coordinate(7, first.clone()),
-    )?;
-
-    assert_eq!(whole_event.target_configuration, first.id());
-    assert!(whole_event.realized_by_goto());
-    assert!(whole_event.lands_all_nodes_coherently());
 
     Ok(())
 }

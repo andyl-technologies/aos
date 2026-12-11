@@ -632,3 +632,38 @@ fn live_device_callback_reentry_is_rejected_before_ring_or_freeze_mutation() {
     assert_eq!(storage.block_out_header.write_index(), 0);
     assert_eq!(slot.snapshot().device_io_active, 0);
 }
+
+#[test]
+fn live_device_ninep_continuation_restores_exact_request_id_and_rejects_in_flight() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 20, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let accelerator = storage.accelerator_rings();
+    let mut devices = LiveDeviceCallbackState::new_with_history_limits(
+        0,
+        block,
+        ninep,
+        7,
+        crate::PluginStorageHistoryLimits::compiled_maximum(),
+        1,
+        accelerator,
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind restored 9p id: {error}"));
+
+    devices.ninep.restore_next_request_id(3);
+    assert_eq!(devices.restore_ninep_continuation(), Ok(()));
+    assert_eq!(devices.ninep.next_request_id(), 7);
+
+    assert_eq!(devices.begin_ninep_burst(&slot), Ok(()));
+    assert_eq!(devices.submit_ninep(&slot, 5, 7, b"Tstatfs", 64), Ok(()));
+    assert_eq!(devices.ninep.next_request_id(), 8);
+    assert_eq!(
+        devices.restore_ninep_continuation(),
+        Err(LiveDeviceCallbackError::NinePContinuationBusy { ninep_tokens: 1 })
+    );
+}

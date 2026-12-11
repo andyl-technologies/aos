@@ -309,6 +309,31 @@ pub(super) fn write_node_slot_bytes(bytes: &mut [u8], snapshot: NodeSlotSnapshot
         NODE_SLOT_CONTROL_BOUNDARY_CAPTURE_REQUEST_OFFSET,
         snapshot.control_boundary_capture_request,
     );
+    write_u64_at(
+        bytes,
+        NODE_SLOT_SETTLED_CEILING_TICK_OFFSET,
+        snapshot.settled_ceiling_tick,
+    );
+    write_u32_at(
+        bytes,
+        NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET,
+        snapshot.settled_publication_sequence,
+    );
+    write_u32_at(
+        bytes,
+        NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET,
+        snapshot.answered_advance_sequence,
+    );
+    write_u32_at(
+        bytes,
+        NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET,
+        snapshot.host_publication_signal,
+    );
+    write_u32_at(
+        bytes,
+        NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET,
+        snapshot.host_publication_waiters,
+    );
 }
 
 pub(super) fn write_ring_header_bytes(bytes: &mut [u8], ring_header: &RingHeader) {

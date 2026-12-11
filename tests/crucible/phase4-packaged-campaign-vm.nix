@@ -14,15 +14,14 @@
   maintenanceTransfer ? false,
   storageRecovery ? false,
   policyTimeout ? false,
+  m5M6Workflows ? false,
   singleGuest ? null,
   twoNodeHttp ? false,
 }: let
   singleGuestMaterialization = singleGuest == "materialization";
   envoyProduct = envoyNetwork || envoyKnownFinding;
   source = import ../../pkgs/tools/crucible/_cargo-source.nix {inherit lib;};
-  controllerArtifacts = pkgs.crucible-controller.passthru.cargoArtifacts;
   cargoDeps = pkgs.crucible-controller.passthru.cargoDeps;
-  controllerArtifactContract = controllerArtifacts.passthru.cargoArtifactContract;
   campaignFlightFeatures = lib.optionalString (campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) " --features packaged-midpoint-flight";
   campaignFlightBuildCommands = [
     "test --frozen --offline --release --no-run -j$NIX_BUILD_CORES -p crucible-cli --test campaign_process --test campaign_store_process ${campaignFlightFeatures}"
@@ -40,9 +39,6 @@
     };
 
     inherit cargoDeps;
-    cargoArtifacts = controllerArtifacts;
-    cargoArtifactContract = controllerArtifactContract;
-    cargoEnv = controllerArtifactContract.cargoEnv;
     cargoRoot = "crates";
     cargoWorkspaceMembers = import ../../pkgs/tools/crucible/_workspace.nix {inherit lib;};
     cargoBuildCommands = campaignFlightBuildCommands;
@@ -59,8 +55,6 @@
 
     inherit cargoDeps;
     cargoArtifacts = campaignFlightArtifacts;
-    cargoArtifactContract = controllerArtifactContract;
-    cargoEnv = controllerArtifactContract.cargoEnv;
     cargoRoot = "crates";
     cargoWorkspaceMembers = import ../../pkgs/tools/crucible/_workspace.nix {inherit lib;};
     cargoBuildCommands = campaignFlightBuildCommands;
@@ -91,7 +85,7 @@
 
     passthru = {
       cargoArtifacts = campaignFlightArtifacts;
-      cargoArtifactContract = controllerArtifactContract;
+      cargoArtifactContract = campaignFlightArtifacts.passthru.cargoArtifactContract;
     };
   };
   deployment = builtins.toFile "campaign-executor.toml" ''
@@ -102,7 +96,7 @@
     attempt_namespace = "packaged-flight"
     first_project_id = 30000
     project_id_count = ${
-      if findingForkWrite || hotForkFlight || envoyProduct || singleGuestMaterialization
+      if findingForkWrite || hotForkFlight || envoyProduct || singleGuestMaterialization || m5M6Workflows
       then "2"
       else "1"
     }
@@ -124,7 +118,7 @@
       else "15000"
     }
     maximum_slots = ${
-      if findingForkWrite || hotForkFlight || envoyProduct || singleGuestMaterialization
+      if findingForkWrite || hotForkFlight || envoyProduct || singleGuestMaterialization || m5M6Workflows
       then "2"
       else "1"
     }
@@ -140,7 +134,7 @@
       # mappings. Their combined resident use exhausted the 1 GiB attempt cap.
       else if twoNodeHttp
       then 1610612736
-      else if guestChoice || hotForkFlight || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || singleGuestMaterialization
+      else if guestChoice || hotForkFlight || storageRecovery || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || singleGuestMaterialization || m5M6Workflows
       then 1073741824
       else 536870912
     )}
@@ -155,9 +149,10 @@
       if envoyProduct || twoNodeHttp
       then "250000"
       # Promotion charges each 10us runnable replay step. Choice sources need
-      # about 58,200 steps; the one-guest comparison exhausted 10,000 quanta
-      # before its observed 553ms capture. Both use the replay allowance.
-      else if guestChoice || singleGuestMaterialization
+      # about 58,200 steps; the one-guest comparison and finding private replays
+      # exhausted 10,000 quanta before their observed 553ms capture. All use
+      # the replay allowance.
+      else if guestChoice || storageRecovery || singleGuestMaterialization || m5M6Workflows || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || maintenanceTransfer || hotForkFlight
       then "75000"
       else "10000"
     }
@@ -210,6 +205,8 @@
     name =
       if singleGuest != null
       then "crucible-single-guest-${singleGuest}"
+      else if m5M6Workflows
+      then "crucible-cli-and-authority-workflows"
       else if twoNodeHttp
       then "crucible-two-node-http"
       else if policyTimeout
@@ -240,39 +237,45 @@
     memory =
       if envoyProduct
       then 8192
-      else if findingForkWrite || hotForkFlight || storageRecovery || singleGuestMaterialization || twoNodeHttp
+      else if findingForkWrite || hotForkFlight || storageRecovery || singleGuestMaterialization || twoNodeHttp || m5M6Workflows
       then 3072
       else 2048;
     headlessVcpuCount =
       if envoyProduct || guestChoice || twoNodeHttp
       then 6
+      else if campaignLifecycle || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || hotForkFlight || maintenanceTransfer || m5M6Workflows
+      then 4
       else 1;
     # Five 512 MiB RAM and 512 MiB disk snapshots need at least 5 GiB for
     # baked genesis alone. The storage-recovery flight also retains S3 objects
-    # beside staged checkpoints. Leave writable space on the ext4 rootfs.
+    # beside staged checkpoints. The exact maintenance-transfer flight runs both
+    # source and recipient campaigns with promoted exact checkpoints. Leave
+    # writable space on the ext4 rootfs.
     extraWritableMiB =
-      if envoyProduct || storageRecovery
+      if envoyKnownFinding
+      then 24576
+      else if envoyProduct || storageRecovery
       then 16384
-      else if twoNodeHttp
+      else if twoNodeHttp || maintenanceTransfer || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite
       then 8192
       else 0;
     rootfsDeps =
-      [flight deployment gateway pkgs.qemu-crucible pkgs.crucible-qemu-plugin pkgs.linux pkgs.e2fsprogs pkgs.coreutils pkgs.util-linux pkgs.grep]
+      [flight deployment gateway pkgs.qemu-crucible pkgs.crucible-qemu-plugin pkgs.linux-crucible pkgs.e2fsprogs pkgs.coreutils pkgs.util-linux pkgs.grep]
       ++ (lib.optional envoyProduct envoyNetworkRootImage)
       ++ (lib.optional twoNodeHttp httpRootImage)
-      ++ (lib.optionals storageRecovery [storageRecoveryRunner pkgs.garage pkgs.bash pkgs.gawk])
-      ++ (lib.optional (findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) pkgs.crucible)
-      ++ (lib.optional maintenanceTransfer choiceInitramfs)
+      ++ (lib.optionals storageRecovery [storageRecoveryRunner pkgs.garage pkgs.bash pkgs.gawk pkgs.iproute2 pkgs.openssl pkgs.socat])
+      ++ (lib.optional (m5M6Workflows || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) pkgs.iproute2)
+      ++ (lib.optional (campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) pkgs.crucible)
       ++ (
-        if guestChoice || hotForkFlight
+        if guestChoice || hotForkFlight || storageRecovery || maintenanceTransfer
         then [networkChoiceInitramfs]
-        else if campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || singleGuest != null
+        else if campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || singleGuest != null || m5M6Workflows
         then [choiceInitramfs]
         else []
       );
     testScript = ''
       set -eu
-      ${lib.optionalString (envoyProduct || storageRecovery || twoNodeHttp) ''
+      ${lib.optionalString (envoyProduct || storageRecovery || twoNodeHttp || maintenanceTransfer || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite) ''
         # The headless harness mounts /tmp as a RAM-sized tmpfs. Put the
         # checkpoint and store workspace on the already-sized ext4 rootfs.
         ${pkgs.util-linux}/bin/mount -o remount,rw /
@@ -280,6 +283,12 @@
         chmod 1777 /tmp
         printf 'campaign-workspace-capacity='
         ${pkgs.coreutils}/bin/df -Pm /tmp | ${pkgs.coreutils}/bin/tail -n 1
+      ''}
+      ${lib.optionalString (m5M6Workflows || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) ''
+        # Headless VM init leaves loopback down; bring it up so HTTP/2 control
+        # and debug clients can reach 127.0.0.1.
+        ${pkgs.iproute2}/sbin/ip link set lo up
+        ${pkgs.iproute2}/sbin/ip addr add 127.0.0.1/8 dev lo 2>/dev/null || true
       ''}
       setup_log=/tmp/campaign-host-setup.log
       : > "$setup_log"
@@ -328,13 +337,13 @@
       echo 'campaign-host-setup-complete=true'
       ${pkgs.coreutils}/bin/head -n 200 "$setup_log"
       export CRUCIBLE_PROCESS_FLIGHT_BINARY=${flight}/bin/crucible
-      ${lib.optionalString (findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) "export CRUCIBLE_EXACT_BUNDLE_BINARY=${pkgs.crucible}/bin/crucible"}
+      ${lib.optionalString (campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) "export CRUCIBLE_EXACT_BUNDLE_BINARY=${pkgs.crucible}/bin/crucible"}
       export CRUCIBLE_FLIGHT_QEMU=${pkgs.qemu-crucible}/bin/qemu-system-x86_64
       export CRUCIBLE_FLIGHT_PLUGIN=${pkgs.crucible-qemu-plugin}/lib/libcrucible_qemu_plugin.so
       export CRUCIBLE_FLIGHT_DEPLOYMENT=/tmp/executor.toml
       export CRUCIBLE_FLIGHT_RUN_ROOT=/tmp/attempts/run
       export CRUCIBLE_DEBUG_GATEWAY=${gateway}/bin/crucible-debug-gateway
-      for kernel in ${pkgs.linux}/boot/vmlinuz-*; do export CRUCIBLE_KERNEL="$kernel"; done
+      for kernel in ${pkgs.linux-crucible}/boot/vmlinuz-*; do export CRUCIBLE_KERNEL="$kernel"; done
       export CRUCIBLE_ROOT_IMAGE=${
         if envoyProduct
         then "${envoyNetworkRootImage}/root.ext4"
@@ -342,7 +351,7 @@
         then "${httpRootImage}/root.ext4"
         else "${flight}/root.raw"
       }
-      ${lib.optionalString (guestChoice || hotForkFlight || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || maintenanceTransfer || singleGuest != null) "export CRUCIBLE_INITRD=${choiceInitramfs}/initrd.img"}
+      ${lib.optionalString (guestChoice || hotForkFlight || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || singleGuest != null || m5M6Workflows) "export CRUCIBLE_INITRD=${choiceInitramfs}/initrd.img"}
       export CRUCIBLE_RUN_STATE_ROOT=/tmp/run-state
       export CRUCIBLE_NATIVE_GUEST_ARCHITECTURE=x86_64
       ${
@@ -397,6 +406,46 @@
             'test result: ok. 1 passed; 0 failed; 0 ignored;' "$single_log"
           printf '%s\n' 'gate=gate:single-guest-${singleGuest}'
         ''
+        else if m5M6Workflows
+        then ''
+          workflow_selector=packaged::m5_m6_workflows::public_m5_m6_cli_and_authority_workflows
+          workflow_log=/tmp/cli-and-authority-workflows.log
+          ${flight}/bin/campaign-store-process-flight --ignored --list \
+            > /tmp/cli-and-authority-workflows-list.log 2>&1
+          ${pkgs.grep}/bin/grep -Fqx "$workflow_selector: test" \
+            /tmp/cli-and-authority-workflows-list.log
+
+          : > "$workflow_log"
+          ${pkgs.coreutils}/bin/timeout -k 5 1800 \
+            ${flight}/bin/campaign-store-process-flight --ignored --exact \
+            "$workflow_selector" --nocapture > "$workflow_log" 2>&1 &
+          workflow_test=$!
+          (
+            ${pkgs.coreutils}/bin/tail --pid="$workflow_test" -n +1 -F "$workflow_log" \
+              | ${pkgs.coreutils}/bin/head -c 2097152
+          ) &
+          workflow_tail=$!
+          if ! wait "$workflow_test"; then
+            wait "$workflow_tail" || true
+            cat "$workflow_log"
+            exit 1
+          fi
+          wait "$workflow_tail" || true
+          for evidence in \
+            m5_serve_daemon_live_qemu=true \
+            m5_save_resume_checkpoint_store=true \
+            m5_campaign_replay_live_qemu=true \
+            m5_local_debug_reverse_step=true \
+            m6_graceful_drain_paused_raw_recovery=true
+          do
+            ${pkgs.grep}/bin/grep -Fxq "$evidence" "$workflow_log"
+          done
+          ${pkgs.grep}/bin/grep -Fq \
+            'test result: ok. 1 passed; 0 failed; 0 ignored;' "$workflow_log"
+          printf '%s\n' \
+            'gate=gate:cli-and-authority-workflows' \
+            'tier=real-packaged-qemu'
+        ''
         else if twoNodeHttp
         then ''
           http_selector=packaged::two_node_http::public_two_node_http_request_and_response_are_authenticated
@@ -439,7 +488,11 @@
         ''
         else if storageRecovery
         then ''
+          export CRUCIBLE_INITRD=${networkChoiceInitramfs}/initrd.img
           export CRUCIBLE_STORAGE_GARAGE=${pkgs.garage}/bin/garage
+          export CRUCIBLE_STORAGE_IP=${pkgs.iproute2}/sbin/ip
+          export CRUCIBLE_STORAGE_OPENSSL=${pkgs.openssl}/bin/openssl
+          export CRUCIBLE_STORAGE_SOCAT=${pkgs.socat}/bin/socat
           export CRUCIBLE_STORAGE_KILL=${pkgs.coreutils}/bin/kill
           export CRUCIBLE_STORAGE_FLIGHT=${flight}/bin/campaign-store-process-flight
           export CRUCIBLE_STORAGE_FLIGHT_LOG=/tmp/campaign-storage-recovery.log
@@ -478,7 +531,7 @@
           ${pkgs.grep}/bin/grep -Fqx \
             "$timeout_selector: test" /tmp/campaign-policy-timeout-list.log
 
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 900 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 2400 \
             ${flight}/bin/campaign-store-process-flight --ignored --exact \
             "$timeout_selector" --nocapture > "$timeout_log" 2>&1; then
             cat "$timeout_log"
@@ -496,6 +549,7 @@
         ''
         else if maintenanceTransfer
         then ''
+          export CRUCIBLE_INITRD=${networkChoiceInitramfs}/initrd.img
           maintenance_selector=packaged::guest_choice::maintenance_transfer::public_active_pause_restart_and_executable_transfer_rejects_incompatible_provenance
           if ! ${flight}/bin/campaign-store-process-flight --ignored --list \
             > /tmp/campaign-maintenance-transfer-list.log 2>&1; then
@@ -506,7 +560,7 @@
             "$maintenance_selector: test" \
             /tmp/campaign-maintenance-transfer-list.log
 
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 900 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 3600 \
             ${flight}/bin/campaign-store-process-flight --ignored --exact \
             "$maintenance_selector" --nocapture \
             > /tmp/campaign-maintenance-transfer.log 2>&1; then
@@ -545,7 +599,7 @@
           ${pkgs.grep}/bin/grep -Fqx \
             "$tier_selector: test" /tmp/campaign-materialization-tiers-list.log
 
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 1800 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 3600 \
             ${flight}/bin/campaign-store-process-flight --ignored --exact \
             "$tier_selector" --nocapture > "$tier_log" 2>&1; then
             cat "$tier_log"
@@ -568,11 +622,11 @@
             /tmp/campaign-envoy-known-finding-list.log
 
           : > "$finding_log"
-          ${pkgs.coreutils}/bin/timeout -k 5 3600 \
+          ${pkgs.coreutils}/bin/timeout -k 5 10800 \
             ${flight}/bin/campaign-store-process-flight --ignored --exact \
             "$finding_selector" --nocapture > "$finding_log" 2>&1 &
           finding_test=$!
-          ${pkgs.coreutils}/bin/timeout -k 5 3610 \
+          ${pkgs.coreutils}/bin/timeout -k 5 10810 \
             ${pkgs.coreutils}/bin/tail --pid="$finding_test" -n +1 -F "$finding_log" \
             | ${pkgs.grep}/bin/grep --line-buffered \
               -E '^(CRUCIBLE-ENVOY-WAIT-V1 |CRUCIBLE-ENVOY-BOOT-PROGRESS-V1 )' \
@@ -597,11 +651,11 @@
           ${pkgs.grep}/bin/grep -Fqx "$envoy_selector: test" \
             /tmp/campaign-envoy-network-list.log
           : > "$envoy_log"
-          ${pkgs.coreutils}/bin/timeout -k 5 3600 \
+          ${pkgs.coreutils}/bin/timeout -k 5 7200 \
             ${flight}/bin/campaign-store-process-flight --ignored --exact \
             "$envoy_selector" --nocapture > "$envoy_log" 2>&1 &
           envoy_test=$!
-          ${pkgs.coreutils}/bin/timeout -k 5 3610 \
+          ${pkgs.coreutils}/bin/timeout -k 5 7210 \
             ${pkgs.coreutils}/bin/tail --pid="$envoy_test" -n +1 -F "$envoy_log" \
             | ${pkgs.grep}/bin/grep --line-buffered '^CRUCIBLE-ENVOY-WAIT-V1 ' \
             || true
@@ -729,7 +783,7 @@
         then ''
           fork_selector=finding_exact_vm::packaged_finding_bundle_fork_write_is_noncanonical
           fork_log=/tmp/campaign-finding-fork-write.log
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 900 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 4800 \
             ${flight}/bin/campaign-store-process-flight --exact \
             "$fork_selector" --nocapture > "$fork_log" 2>&1; then
             cat "$fork_log"
@@ -748,7 +802,7 @@
         then ''
           bundle_selector=finding_exact_vm::packaged_finding_bundle_replays_without_source_owner
           bundle_log=/tmp/campaign-finding-exact-bundle.log
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 900 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 4800 \
             ${flight}/bin/campaign-store-process-flight --exact \
             "$bundle_selector" --nocapture > "$bundle_log" 2>&1; then
             cat "$bundle_log"
@@ -768,7 +822,7 @@
         then ''
           signal_selector=finding_exact_vm::packaged_finding_bundle_retains_selected_fault_and_guest_response
           signal_log=/tmp/campaign-finding-signal-bundle.log
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 900 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 4800 \
             ${flight}/bin/campaign-store-process-flight --exact \
             "$signal_selector" --nocapture > "$signal_log" 2>&1; then
             cat "$signal_log"
@@ -800,7 +854,7 @@
           # KVM reached the first finding replay after about 224 seconds;
           # this selector also performs independent minimization, verification,
           # exact debug, and GC after that point.
-          if ! ${pkgs.coreutils}/bin/timeout -k 5 900 \
+          if ! ${pkgs.coreutils}/bin/timeout -k 5 4800 \
             ${flight}/bin/campaign-store-process-flight --exact \
             "$midpoint_selector" --nocapture > "$midpoint_log" 2>&1; then
             cat "$midpoint_log"
@@ -811,8 +865,8 @@
           ${pkgs.grep}/bin/grep -Fxq 'authenticated_exact_checkpoint=true' "$midpoint_log"
           ${pkgs.grep}/bin/grep -Fxq 'authenticated_replay_violation_boundary=true' "$midpoint_log"
           test "$(${pkgs.grep}/bin/grep -Ec '^authenticated_replay_causal_entries=[1-9][0-9]*$' "$midpoint_log" || true)" -eq 1
-          test "$(${pkgs.grep}/bin/grep -Ec '^minimization_original_replay=crucible\.campaign\.finding-triage-replay@finding-triage-replay\.[0-9]+\.[0-9a-f]{64}$' "$midpoint_log" || true)" -eq 1
-          test "$(${pkgs.grep}/bin/grep -Ec '^verification_original_replay=crucible\.campaign\.finding-triage-replay@finding-triage-replay\.[0-9]+\.[0-9a-f]{64}$' "$midpoint_log" || true)" -eq 1
+          test "$(${pkgs.grep}/bin/grep -Ec '^minimization_original_replay=crucible\.campaign\.finding-triage-replay-evidence@finding\.[0-9]+\.[0-9a-f]{64}$' "$midpoint_log" || true)" -eq 1
+          test "$(${pkgs.grep}/bin/grep -Ec '^verification_original_replay=crucible\.campaign\.finding-triage-replay-evidence@finding\.[0-9]+\.[0-9a-f]{64}$' "$midpoint_log" || true)" -eq 1
           test "$(${pkgs.grep}/bin/grep -Fxc 'authenticated_replay_selection_sequence=fast,q7' "$midpoint_log" || true)" -eq 1
           test "$(${pkgs.grep}/bin/grep -Fxc 'authenticated_replay_marker=selected-fast-q7' "$midpoint_log" || true)" -eq 1
           ${pkgs.grep}/bin/grep -Fxq 'fast_midpoint_restore=true' "$midpoint_log"

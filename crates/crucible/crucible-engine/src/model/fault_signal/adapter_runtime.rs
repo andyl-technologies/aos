@@ -176,5 +176,4 @@ pub use runtime::TransactionalAdapterRuntime;
 use runtime::*;
 
 #[cfg(test)]
-#[path = "adapter_runtime_test.rs"]
 mod tests;

@@ -165,10 +165,11 @@ fn causal_projection_comparison_ignores_observational_entries() {
     let causal = SchedulerEventLogEntry::with_payload_for_test(
         0,
         VirtualTime { ticks: 0 },
-        SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("causal-projection"),
-            value: 11,
-        })),
+        SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("causal-projection"),
+            0,
+            11,
+        ))),
     );
     let diagnostic = SchedulerEventLogEntry::with_payload_for_test(
         1,
@@ -192,18 +193,20 @@ fn facts_through_point_preserves_resumed_event_log_base_sequence() {
     let first = SchedulerEventLogEntry::with_payload_for_test(
         5,
         VirtualTime { ticks: 5 },
-        SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("resumed-prefix-a"),
-            value: 17,
-        })),
+        SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("resumed-prefix-a"),
+            0,
+            17,
+        ))),
     );
     let second = SchedulerEventLogEntry::with_payload_for_test(
         6,
         VirtualTime { ticks: 7 },
-        SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("resumed-prefix-b"),
-            value: 23,
-        })),
+        SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("resumed-prefix-b"),
+            0,
+            23,
+        ))),
     );
     let prefix = ConditionEventLogPrefix::from_scheduler_event_log_entries_with_base(
         vec![first.clone(), second],
@@ -216,7 +219,7 @@ fn facts_through_point_preserves_resumed_event_log_base_sequence() {
         .expect("resumed prefix through first entry should be retained");
 
     assert_eq!(through_first.scheduler_entries.len(), 1);
-    assert_eq!(through_first.scheduler_entries[0].sequence(), 5);
+    assert_eq!(through_first.scheduler_entries()[0].sequence(), 5);
     assert_eq!(through_first.base_sequence, 5);
     assert_eq!(through_first.event_log_offset().events, 6);
 }

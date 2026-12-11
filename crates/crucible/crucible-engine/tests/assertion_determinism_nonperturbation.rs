@@ -302,6 +302,9 @@ fn host_assertion_harness_lint_accepts_observed_state_only_predicates() {
 fn assertion_evaluator_rejects_banned_nondeterminism_and_live_state_access() {
     let trigger = concat!(
         include_str!("../src/trigger/assertions.rs"),
+        include_str!("../src/trigger/assertions/offline.rs"),
+        include_str!("../src/trigger/assertions/evaluator.rs"),
+        include_str!("../src/trigger/assertions/state_machine.rs"),
         include_str!("../src/trigger/evaluation.rs"),
     );
     let assertion_engine_block = trigger

@@ -123,10 +123,14 @@ pub(crate) fn stage_sparse_checkpoint_artifact_chunks_with_boundary(
             }
 
             let identity = hash_bytes_with_boundary(&buffer[..chunk_length], boundary)?;
-            persist_object_with_boundary(
+            // Staging writes into an ephemeral capture tempdir deleted right
+            // after durable publication; omit per-chunk fsyncs here and defer
+            // crash durability to persistent object publication.
+            persist_object_with_durability_and_boundary(
                 object_directory,
                 identity,
                 &buffer[..chunk_length],
+                DurabilityMode::EphemeralStaging,
                 boundary,
             )?;
             match extents.last_mut() {
@@ -160,7 +164,6 @@ pub(crate) fn stage_sparse_checkpoint_artifact_chunks_with_boundary(
         )));
     }
     let identity = sparse_artifact_identity(source_length, &extents)?;
-    sync_directory(object_directory)?;
 
     let artifact = ProductionCheckpointArtifact {
         source: ProductionCheckpointArtifactSource::ChunkStore(object_directory.to_path_buf()),

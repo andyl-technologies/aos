@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use crate::ProductionFaultEvidenceSnapshot;
 use crucible_campaign::{ChoiceValue, ConfigurationId, IntegerValue, Selection};
 use crucible_engine::model::{
-    BindingActionCause, BindingActionKind, EffectKind, EffectLifetime, FaultPhase,
+    BindingActionCause, BindingActionKind, EffectKind, EffectLifetime, FaultObservationKind,
+    FaultPhase, OpportunityPayload,
 };
 use crucible_engine::{
     Configuration, Decision, FingerprintSample, GuestMeasurementEvent, NodeId,
@@ -61,6 +62,7 @@ pub(super) struct PreparedWorldEvidence {
 pub(super) enum EquivalenceTopology {
     MultiNode,
     SingleNode,
+    SingleNodeScaling,
 }
 
 pub(super) fn drive_to_pending_boundary(
@@ -130,22 +132,46 @@ pub(super) fn drive_configuration_to_pending_boundary(
                     && observed_ninep
                     && observed_pre_event_queue_and_cache
             }
-            EquivalenceTopology::SingleNode => true,
+            EquivalenceTopology::SingleNode | EquivalenceTopology::SingleNodeScaling => true,
         };
-        if topology_ready
-            && observed_measurement_begin
-            && let Some(pending) = pending.take()
-        {
+        if let Some(pending) = pending.take() {
             assert!(
+                topology_ready && observed_measurement_begin,
+                "guest reached selectable boundary before prerequisites were satisfied: \
+                 observed_http={observed_http}, observed_block={observed_block}, \
+                 observed_ninep={observed_ninep}, \
+                 observed_pre_event_queue_and_cache={observed_pre_event_queue_and_cache}, \
+                 observed_measurement_begin={observed_measurement_begin}, \
+                 frontier={}, queues={:?}, blocks={:?}",
+                fault_evidence.frontier.ticks,
+                fault_evidence.network_queues,
+                fault_evidence.block_devices,
+            );
+            assert_eq!(
                 lifecycle
-                    .exact_checkpoint_ready()
+                    .exact_checkpoint_refusal()
                     .expect("inspect exact boundary"),
+                None,
                 "pending choice boundary must be checkpoint ready"
             );
             return capture_boundary_evidence(lifecycle, source, configuration, pending, topology);
         }
     }
-    panic!("equivalence fixture did not reach the complete pending boundary");
+    let fault_evidence = lifecycle
+        .fault_evidence_snapshot()
+        .expect("inspect equivalence fault state at timeout");
+    panic!(
+        "equivalence fixture did not reach the complete pending boundary: \
+         observed_http={observed_http}, observed_block={observed_block}, \
+         observed_ninep={observed_ninep}, \
+         observed_pre_event_queue_and_cache={observed_pre_event_queue_and_cache}, \
+         observed_measurement_begin={observed_measurement_begin}, \
+         has_pending={}, frontier={}, queues={:?}, blocks={:?}",
+        pending.is_some(),
+        fault_evidence.frontier.ticks,
+        fault_evidence.network_queues,
+        fault_evidence.block_devices,
+    );
 }
 
 pub(super) fn select_pending_configuration(
@@ -196,9 +222,9 @@ fn pre_event_queue_and_cache_present(evidence: &ProductionFaultEvidenceSnapshot)
             crucible_engine::model::ResolvedFaultTarget::NetworkQueue { queue, .. }
                 if queue.as_str() == "shared-egress"
         ) && queue.reservations > 0
-            && queue.last_finish_ticks.is_some_and(|finish| {
-                finish > scenario::PERMANENT_FAILURE_NANOS * crucible_engine::SIM_TICKS_PER_NS
-            })
+            && queue
+                .last_finish_ticks
+                .is_some_and(|finish| finish > evidence.frontier.ticks)
     });
     let volatile_cache_occupied = evidence
         .block_devices
@@ -234,14 +260,20 @@ pub(super) fn capture_boundary_evidence(
     );
     let sequence = pending.pending().request().sequence();
     let observed_sequence = usize::try_from(sequence).expect("selectable sequence fits usize");
-    assert_eq!(observed_sequence, configuration.schedule.len() + 1);
+    let prior_selections = configuration
+        .schedule
+        .decisions()
+        .iter()
+        .filter(|decision| matches!(decision, Decision::Selection(_)))
+        .count();
+    assert_eq!(observed_sequence, prior_selections + 1);
     let instance_key = pending.pending().request().instance_key();
     let scaling_instance_key = format!("scaling/{sequence}");
     assert!(
         instance_key == "continuation/one" || instance_key == scaling_instance_key.as_str(),
         "unexpected selectable instance key {instance_key}"
     );
-    assert!(pending.pending().request().narrowed_domain().is_some());
+    assert!(pending.pending().request().narrowed_domain().is_none());
     assert!(pending.pending().request().reply_capacity() > 0);
     assert!(pending.pending().raw_icount() > 0);
     assert_eq!(pending.pending().vcpu_index(), 0);
@@ -261,7 +293,8 @@ pub(super) fn capture_boundary_evidence(
     match topology {
         EquivalenceTopology::MultiNode => {
             assert!(
-                fault_evidence.frontier.ticks < scenario::PERMANENT_FAILURE_NANOS,
+                fault_evidence.frontier.ticks
+                    < scenario::PERMANENT_FAILURE_NANOS * crucible_engine::SIM_TICKS_PER_NS,
                 "exact source boundary must precede the shared fault"
             );
             assert!(pre_event_queue_and_cache_present(&fault_evidence));
@@ -272,13 +305,18 @@ pub(super) fn capture_boundary_evidence(
                     .all(|node| node.service_state == "running" && node.backend_owned)
             );
         }
-        EquivalenceTopology::SingleNode => {
+        EquivalenceTopology::SingleNode | EquivalenceTopology::SingleNodeScaling => {
             assert_eq!(fingerprints.len(), 1);
             assert_eq!(fault_evidence.nodes.len(), 1);
             assert_eq!(fault_evidence.nodes[0].node.name, "curl");
             assert_eq!(fault_evidence.nodes[0].service_state, "running");
             assert!(fault_evidence.nodes[0].backend_owned);
-            assert_eq!(fault_evidence.block_devices.len(), 1);
+            let expected_block_devices = match topology {
+                EquivalenceTopology::SingleNode => 1,
+                EquivalenceTopology::SingleNodeScaling => 0,
+                EquivalenceTopology::MultiNode => unreachable!(),
+            };
+            assert_eq!(fault_evidence.block_devices.len(), expected_block_devices);
         }
     }
 
@@ -299,7 +337,13 @@ pub(super) fn prepared_world_evidence(
     assert!(continuation.event_log_object_count() > 0);
     match topology {
         EquivalenceTopology::MultiNode => {
-            assert!(continuation.signal_artifact_object_count() > 0);
+            // The MultiNode equivalence scenario uses inline EventSequence and
+            // Pulse signal sources (no external Trace/Grid blobs), so assert
+            // that the fault runtime checkpoint itself is retained.
+            assert_ne!(
+                continuation.fault_checkpoint_identity(),
+                ContentHash::from_bytes(b"")
+            );
             assert!(continuation.io_nodes().iter().any(|node| {
                 node.kind() == ProductionVmHotForkIoNodeKind::Block
                     && node.owner_service_state() == ProductionVmHotForkNodeServiceState::Running
@@ -308,6 +352,15 @@ pub(super) fn prepared_world_evidence(
                 node.kind() == ProductionVmHotForkIoNodeKind::NineP
                     && node.owner_service_state() == ProductionVmHotForkNodeServiceState::Running
             }));
+        }
+        EquivalenceTopology::SingleNodeScaling => {
+            assert_eq!(continuation.nodes().len(), 1);
+            assert_eq!(continuation.nodes()[0].node().name, "curl");
+            assert_eq!(
+                continuation.nodes()[0].service_state(),
+                ProductionVmHotForkNodeServiceState::Running
+            );
+            assert!(continuation.io_nodes().is_empty());
         }
         EquivalenceTopology::SingleNode => {
             assert_eq!(continuation.nodes().len(), 1);
@@ -423,7 +476,13 @@ fn assert_shared_fault_evidence(evidence: &ProductionFaultEvidenceSnapshot) {
                     && record.lifetime == EffectLifetime::Opportunity
                     && record.coordinate.virtual_ticks
                         >= EVENT_NANOS * crucible_engine::SIM_TICKS_PER_NS
-                    && record.cause == BindingActionCause::Signal
+                    && matches!(
+                        record.cause,
+                        BindingActionCause::Opportunity {
+                            payload: OpportunityPayload::StorageRequest { .. },
+                            ..
+                        }
+                    )
             })
     );
 }
@@ -487,12 +546,125 @@ pub(super) fn assert_continuation_equivalent(
     assert_eq!(actual.fault_evidence, reference.fault_evidence);
 }
 
+/// Asserts that a `LockedEffect` thin replay matches a live-evaluation reference.
+///
+/// `FaultReplayMode::LockedEffect` intentionally bypasses live signal-expression
+/// evaluation, so it omits live-evaluation-only `SignalSample`,
+/// `SignalTransition`, and `EffectChoice` fault observations while preserving
+/// every causal decision, committed effect observation, quantum boundary,
+/// fingerprint, and fault-evidence snapshot.
+pub(super) fn assert_locked_replay_continuation_equivalent(
+    label: &str,
+    actual: &ContinuationEvidence,
+    reference: &ContinuationEvidence,
+) {
+    assert_eq!(
+        locked_replay_comparable_entries(&actual.reply_events),
+        locked_replay_comparable_entries(&reference.reply_events),
+        "{label} changed the selected reply boundary"
+    );
+    assert_eq!(
+        actual.outcomes.len(),
+        reference.outcomes.len(),
+        "{label} changed the continuation quantum count"
+    );
+    for (index, (actual_outcome, reference_outcome)) in actual
+        .outcomes
+        .iter()
+        .zip(reference.outcomes.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            actual_outcome.configuration, reference_outcome.configuration,
+            "{label} changed configuration at quantum {index}"
+        );
+        assert_eq!(
+            actual_outcome.frontier, reference_outcome.frontier,
+            "{label} changed frontier at quantum {index}"
+        );
+        assert_eq!(
+            actual_outcome.advanced_node, reference_outcome.advanced_node,
+            "{label} changed advanced_node at quantum {index}"
+        );
+        assert_eq!(
+            actual_outcome.resolved_events, reference_outcome.resolved_events,
+            "{label} changed resolved_events at quantum {index}"
+        );
+        assert_eq!(
+            actual_outcome.decisions, reference_outcome.decisions,
+            "{label} changed decisions at quantum {index}"
+        );
+        assert_eq!(
+            actual_outcome.discovered_choices, reference_outcome.discovered_choices,
+            "{label} changed discovered_choices at quantum {index}"
+        );
+        assert_eq!(
+            actual_outcome.scheduler_quiescence, reference_outcome.scheduler_quiescence,
+            "{label} changed scheduler_quiescence at quantum {index}"
+        );
+        assert_eq!(
+            locked_replay_comparable_entries(&actual_outcome.event_log_entries),
+            locked_replay_comparable_entries(&reference_outcome.event_log_entries),
+            "{label} changed comparable event-log entries at quantum {index}"
+        );
+    }
+    assert_eq!(actual.fingerprints, reference.fingerprints);
+    assert_eq!(actual.fault_evidence, reference.fault_evidence);
+}
+
+fn locked_replay_comparable_entries(
+    entries: &[SchedulerEventLogEntry],
+) -> Vec<(crucible_engine::VirtualTime, SchedulerEventLogPayload)> {
+    let mut comparable: Vec<(crucible_engine::VirtualTime, SchedulerEventLogPayload)> = Vec::new();
+    for entry in entries {
+        if matches!(
+            entry.payload(),
+            SchedulerEventLogPayload::FaultObservation(observation)
+                if matches!(
+                    observation.kind,
+                    FaultObservationKind::SignalSample
+                        | FaultObservationKind::SignalTransition
+                        | FaultObservationKind::EffectChoice
+                )
+        ) {
+            continue;
+        }
+        let item = (entry.at(), entry.payload().clone());
+        // `append_fault_observations` closes any backdated live-evaluation
+        // fault-observation batch with an extra `EvaluationBoundary(Quantum)`
+        // at the same timestamp; collapse consecutive identical markers so
+        // `LockedEffect` replay compares every causal/observable entry.
+        if matches!(
+            item.1,
+            SchedulerEventLogPayload::EvaluationBoundary(
+                crucible_engine::SchedulerEvaluationBoundaryKind::Quantum
+            )
+        ) && comparable.last() == Some(&item)
+        {
+            continue;
+        }
+        comparable.push(item);
+    }
+    comparable
+}
+
 pub(super) fn continue_from_pending(
+    lifecycle: &mut impl QemuFreshAttemptLifecycleOwner,
+    source: &crucible_engine::ScenarioDefForm,
+    configuration: Configuration,
+    pending: QemuNodeSelectablePendingRequest,
+) -> ContinuationEvidence {
+    continue_from_pending_with_completion_hook(lifecycle, source, configuration, pending, || {})
+}
+
+pub(super) fn continue_from_pending_with_completion_hook(
     lifecycle: &mut impl QemuFreshAttemptLifecycleOwner,
     source: &crucible_engine::ScenarioDefForm,
     mut configuration: Configuration,
     pending: QemuNodeSelectablePendingRequest,
+    on_continuation_complete: impl FnOnce(),
 ) -> ContinuationEvidence {
+    let mut on_continuation_complete = Some(on_continuation_complete);
     let discovery = resolve_guest_selectable(
         crucible_campaign::ScenarioDefId::from_hash(crucible_campaign::CampaignHash::from_bytes(
             source.scenario_def().id().bytes,
@@ -541,7 +713,14 @@ pub(super) fn continue_from_pending(
                 control: Vec::new(),
             })
             .expect("drive selected continuation");
+        let was_completed = completed;
         completed |= satisfied(&outcome.event_log_entries, "hot-fork-continuation-complete");
+        if !was_completed
+            && completed
+            && let Some(hook) = on_continuation_complete.take()
+        {
+            hook();
+        }
         observed_ninep_fault |= satisfied(&outcome.event_log_entries, "io-probe-fault-observed");
         for entry in &outcome.event_log_entries {
             if let SchedulerEventLogPayload::Observable(
@@ -590,7 +769,10 @@ pub(super) fn continue_from_pending(
                     .iter()
                     .any(|device| device.volatile_entries == 0);
             }
-            if outcome.frontier.ticks >= scenario::INACTIVE_WORLD_NANOS && running == 0 {
+            if outcome.frontier.ticks
+                >= scenario::INACTIVE_WORLD_NANOS * crucible_engine::SIM_TICKS_PER_NS
+                && running == 0
+            {
                 observed_inactive_world = true;
                 assert!(
                     outcome.advanced_node.is_none(),
@@ -601,7 +783,10 @@ pub(super) fn continue_from_pending(
                 .nodes
                 .iter()
                 .any(|node| node.node.name == "curl" && node.service_state == "running");
-            if outcome.frontier.ticks >= scenario::REACTIVATION_NANOS && curl_running {
+            if outcome.frontier.ticks
+                >= scenario::REACTIVATION_NANOS * crucible_engine::SIM_TICKS_PER_NS
+                && curl_running
+            {
                 observed_reactivation = true;
                 observed_reactivated_progress |= outcome
                     .advanced_node

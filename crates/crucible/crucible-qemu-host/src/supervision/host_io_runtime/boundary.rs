@@ -92,12 +92,23 @@ impl QemuLiveHostIoRuntime {
     pub(super) fn publish_device_completion_deadline(
         &self,
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        let slot = self
+            .region
+            .node_slot(self.vm_slot)
+            .map_err(map_slot_error)?;
+        let current_slot_deadline = slot.device_completion_deadline_tick();
         let block = self
             .block
             .as_ref()
             .map(|block| {
                 if block.worker.work_in_flight() {
                     return Ok(block.worker.published_completion_deadline());
+                }
+                if !block.worker.worker_exited()
+                    && !block.worker.has_pending_completions()
+                    && current_slot_deadline == 0
+                {
+                    return Ok(None);
                 }
                 block
                     .lock_servicer("inspect block completion deadline")?
@@ -120,10 +131,10 @@ impl QemuLiveHostIoRuntime {
             .as_ref()
             .and_then(QemuLiveAcceleratorServicer::next_completion_icount);
         let deadline = [block, ninep, accelerator].into_iter().flatten().min();
-        self.region
-            .node_slot(self.vm_slot)
-            .map_err(map_slot_error)?
-            .store_device_completion_deadline_tick(deadline.unwrap_or(0));
+        let raw_deadline = deadline.unwrap_or(0);
+        if raw_deadline != current_slot_deadline {
+            slot.store_device_completion_deadline_tick(raw_deadline);
+        }
         self.wait_observation
             .host_published_device_deadline
             .set(deadline);
@@ -132,6 +143,7 @@ impl QemuLiveHostIoRuntime {
 }
 
 /// Returns the number of poll attempts that fit within `timeout`, at least one.
+#[cfg(test)]
 pub(super) fn bounded_poll_attempts(timeout: Duration, poll_interval: Duration) -> u64 {
     let interval = poll_interval.as_micros().max(1);
     let budget = timeout.as_micros();
@@ -144,16 +156,17 @@ pub(super) fn bounded_poll_attempts(timeout: Duration, poll_interval: Duration) 
 /// both make an idle guest runnable. A snapshot from before QEMU consumes that
 /// wake no longer proves that the guest remains parked before its ceiling, so an
 /// early-idle pause requires a later stable plugin publication. A node already
-/// at its ceiling remains complete, however: the wake cannot authorize it to
-/// advance farther, and requiring another publication would deadlock with QEMU
-/// waiting for a strictly later ceiling.
+/// at its ceiling, or settled through it, remains complete, however: the wake
+/// cannot authorize it to advance farther, and requiring another publication
+/// would deadlock with QEMU waiting for a strictly later ceiling.
 pub(super) fn classify_after_host_wake(
     idle: &crate::QemuNodeIdleState,
     ceiling: u64,
     stop_condition: crate::QemuQuantumStopCondition,
+    settled: bool,
     device_wake_unacknowledged: bool,
 ) -> QuantumBoundary {
-    let boundary = classify_quantum_boundary(idle, ceiling, stop_condition);
+    let boundary = classify_quantum_boundary(idle, ceiling, stop_condition, settled);
     if device_wake_unacknowledged && matches!(boundary, QuantumBoundary::Paused { .. }) {
         return QuantumBoundary::Pending;
     }
@@ -168,13 +181,20 @@ pub(super) fn classify_after_scheduler_and_host_wake(
     idle: &crate::QemuNodeIdleState,
     ceiling: u64,
     stop_condition: crate::QemuQuantumStopCondition,
+    settled: bool,
     scheduler_input_unobserved: bool,
     device_wake_unacknowledged: bool,
 ) -> QuantumBoundary {
     if scheduler_input_unobserved {
         QuantumBoundary::Pending
     } else {
-        classify_after_host_wake(idle, ceiling, stop_condition, device_wake_unacknowledged)
+        classify_after_host_wake(
+            idle,
+            ceiling,
+            stop_condition,
+            settled,
+            device_wake_unacknowledged,
+        )
     }
 }
 
@@ -184,6 +204,23 @@ pub(super) fn device_wake_publication_is_unobserved(
     snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
 ) -> bool {
     initial_generation.is_some_and(|generation| snapshot.publish_gen == generation)
+}
+
+/// Returns whether an idle snapshot belongs to an active device I/O freeze.
+///
+/// While a synchronous device request is in flight (`device_io_active != 0`),
+/// the plugin publishes `STATUS_IDLE` with either `IDLE_WAKE_NONE` (awaiting
+/// a host-pinned completion deadline) or `idle_wake_icount <= current_icount`
+/// (once the completion is due and awaiting guest polling). Neither edge is a
+/// quiesced quantum boundary; the quantum must remain pending until the guest
+/// consumes the response and clears `device_io_active`.
+pub(super) fn device_io_freeze_is_pending(
+    snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+) -> bool {
+    snapshot.device_io_active != 0
+        && snapshot.status == STATUS_IDLE
+        && (snapshot.idle_wake_icount == IDLE_WAKE_NONE
+            || snapshot.idle_wake_icount <= snapshot.current_icount)
 }
 
 /// Returns the coordinate of an idle publication that authorizes no future time.
@@ -214,6 +251,7 @@ pub(super) fn checkpoint_pause_requires_control_doorbell(
     !device_servicers_attached
         || snapshot.status != STATUS_IDLE
         || snapshot.idle_wake_icount == snapshot.current_icount
+        || snapshot.max_advance_icount <= snapshot.current_icount
 }
 
 /// Returns whether the plugin release-acknowledged an even host request.
@@ -252,12 +290,35 @@ pub(super) fn control_boundary_request_is_acknowledged(
 /// it cannot dispatch guest time, the canonical idle coordinate proves that it
 /// did not replace the acknowledged boundary with a later publication, and the
 /// control token must still be the request's exact odd successor.
+#[cfg(test)]
 pub(super) fn completed_quantum_clamp_is_settled(
     boundary_acknowledged: bool,
     boundary_exactly_acknowledged: bool,
     expected_current_icount: u64,
     expected_idle_wake_icount: u64,
     device_progress: bool,
+    snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+) -> bool {
+    completed_quantum_clamp_is_settled_with_device_deadline(
+        boundary_acknowledged,
+        boundary_exactly_acknowledged,
+        expected_current_icount,
+        expected_idle_wake_icount,
+        device_progress,
+        0,
+        snapshot,
+    )
+}
+
+// crucible-lint: allow rust-allow -- internal settlement predicate takes explicit boundary fields and device deadline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn completed_quantum_clamp_is_settled_with_device_deadline(
+    boundary_acknowledged: bool,
+    boundary_exactly_acknowledged: bool,
+    expected_current_icount: u64,
+    expected_idle_wake_icount: u64,
+    device_progress: bool,
+    device_completion_deadline: u64,
     snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
 ) -> bool {
     let idle_wake_is_canonical = if expected_idle_wake_icount > expected_current_icount {
@@ -271,6 +332,19 @@ pub(super) fn completed_quantum_clamp_is_settled(
     let status_is_settled = snapshot.status == STATUS_IDLE
         || (snapshot.status == crucible_qemu_shmem::STATUS_RUNNING
             && boundary_exactly_acknowledged);
+    // An in-flight device completion scheduled strictly past the clamped
+    // coordinate cannot clear `device_io_active` until a later quantum
+    // advances virtual time to that deadline. Accept either an idle wake past
+    // the clamped coordinate or an explicit host-pinned future completion
+    // deadline (for example, when a network output stop overwrote
+    // `idle_wake_icount == current_icount` or a vCPU-resume edge transiently
+    // republished `RUNNING` on a clamped boundary). Due or unpinned device I/O
+    // still fails closed.
+    let future_device_completion_pinned = (snapshot.status == STATUS_IDLE
+        && snapshot.idle_wake_icount > expected_current_icount)
+        || (device_completion_deadline != 0
+            && device_completion_deadline > expected_current_icount);
+    let device_io_is_settled = snapshot.device_io_active == 0 || future_device_completion_pinned;
 
     boundary_acknowledged
         && !device_progress
@@ -278,5 +352,5 @@ pub(super) fn completed_quantum_clamp_is_settled(
         && dispatch_is_fenced
         && status_is_settled
         && idle_wake_is_canonical
-        && snapshot.device_io_active == 0
+        && device_io_is_settled
 }

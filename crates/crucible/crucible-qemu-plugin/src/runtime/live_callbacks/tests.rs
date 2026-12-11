@@ -3,11 +3,8 @@
 use super::*;
 
 use std::cell::Cell;
-use std::ffi::CString;
-use std::fs::File;
-use std::io::Write as _;
-use std::os::fd::{FromRawFd as _, IntoRawFd as _};
 use std::sync::atomic::AtomicU8;
+use std::sync::mpsc;
 
 use crucible_qemu_shmem::{
     KIND_VM, RegionConfig, RegionHeader, RegionLayout, STATUS_IDLE, STATUS_RUNNING,
@@ -20,6 +17,7 @@ mod network_custody;
 mod network_output;
 mod preemption;
 mod preflight_cases;
+mod settlement;
 
 pub(super) extern "C" fn test_icount_raw() -> u64 {
     TEST_ICOUNT_RAW.get()
@@ -113,7 +111,7 @@ extern "C" fn test_fingerprint_read_rr_cursor(
 }
 
 extern "C" fn test_fingerprint_capture(
-    out: *mut crate::fingerprint_sampler::QemuFingerprintMaterialFds,
+    out: *mut crate::QemuFingerprintDigests,
 ) -> std::os::raw::c_int {
     if out.is_null() {
         return 1;
@@ -121,58 +119,27 @@ extern "C" fn test_fingerprint_capture(
 
     let seed = TEST_FINGERPRINT_CAPTURE_SEED.get() as u8;
     TEST_FINGERPRINT_CAPTURE_COUNT.set(TEST_FINGERPRINT_CAPTURE_COUNT.get() + 1);
-    let ram = test_sealed_fingerprint_memfd(seed);
-    let device = test_sealed_fingerprint_memfd(seed.wrapping_add(1));
-    let (Ok(ram), Ok(device)) = (ram, device) else {
-        return 1;
-    };
+    let mut ram_digest = [0_u8; crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES];
+    let mut device_digest = [0_u8; crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES];
     let mut schema = [0_u8; crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES];
-    for (index, byte) in schema.iter_mut().enumerate() {
-        *byte = 0xC0_u8.wrapping_add(index as u8);
+    for index in 0..crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES {
+        ram_digest[index] = seed.wrapping_add(index as u8);
+        device_digest[index] = seed.wrapping_add(1).wrapping_add(index as u8);
+        schema[index] = 0xC0_u8.wrapping_add(index as u8);
     }
     // SAFETY: `out` names the live aggregate output checked above.
     unsafe {
-        out.write(crate::fingerprint_sampler::QemuFingerprintMaterialFds {
-            ram_fd: ram.into_raw_fd(),
-            ram_material_length: 1,
+        out.write(crate::QemuFingerprintDigests {
+            ram_digest,
             ram_bytes: 1,
-            device_fd: device.into_raw_fd(),
-            device_material_length: 1,
+            ram_dirty_pages: 1,
+            device_digest,
             device_bytes: 1,
             device_schema_digest: schema,
             device_schema_sections: 1,
         });
     }
     0
-}
-
-fn test_sealed_fingerprint_memfd(seed: u8) -> std::io::Result<File> {
-    let name = CString::new("crucible-live-callback-test")
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    // SAFETY: `name` is NUL-terminated and the flags request a sealable memfd.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_memfd_create,
-            name.as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        ) as std::os::raw::c_int
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the successful syscall transfers one owned descriptor.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(&[seed])?;
-    // SAFETY: `file` owns `fd`, and `lseek` does not retain it.
-    if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-    // SAFETY: `file` owns `fd`, and `fcntl` does not retain it.
-    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(file)
 }
 
 mod fingerprint_capture;
@@ -1065,10 +1032,11 @@ fn live_idle_callback_queues_then_commits_only_from_normal_loop_completion() {
     state
         .on_vcpu_init(0)
         .unwrap_or_else(|error| panic!("vCPU should initialize: {error}"));
+    TEST_CLOCK_DEADLINE_PS.set(10);
 
-    state
-        .on_vcpu_idle(0, 0)
-        .unwrap_or_else(|error| panic!("idle callback should queue the jump: {error}"));
+    let idle_result = state.on_vcpu_idle(0, 0);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
+    idle_result.unwrap_or_else(|error| panic!("idle callback should queue the jump: {error}"));
     let pending_snapshot = slot.snapshot();
     assert_eq!(pending_snapshot.current_icount, 0);
     assert_eq!(pending_snapshot.status, STATUS_IDLE);
@@ -1097,10 +1065,11 @@ fn live_idle_callback_parks_when_an_advance_still_owns_the_qemu_barrier() {
     state
         .on_vcpu_init(0)
         .unwrap_or_else(|error| panic!("vCPU should initialize: {error}"));
-    TEST_CLOCK_DEADLINE_PS.set(-1);
+    TEST_CLOCK_DEADLINE_PS.set(10);
     TEST_QUEUED_ADVANCE_STATUS.set(-libc::EBUSY);
 
     let result = state.on_vcpu_idle(0, 0);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
     TEST_QUEUED_ADVANCE_STATUS.set(0);
 
     result.unwrap_or_else(|error| panic!("busy QEMU barrier should defer the idle vCPU: {error}"));
@@ -1591,6 +1560,217 @@ fn live_state_rejects_bad_init_and_regressing_or_excess_progress() {
             current_icount: 450,
             ceiling_icount: 400,
         })
+    ));
+}
+
+#[test]
+fn max_advance_deduplicates_sim_tick_observed_after_fault_pump() {
+    thread_local! {
+        static COUNTED_SIM_TICK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    extern "C" fn counting_sim_tick_observed() -> i64 {
+        COUNTED_SIM_TICK_CALLS.with(|calls| calls.set(calls.get() + 1));
+        TEST_SIM_TICK.get()
+    }
+
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 600, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut state = test_live_state_with_fault_commands(
+        52,
+        1,
+        0,
+        &slot,
+        Box::new(TestFaultCommandBridge::empty()),
+    )
+    .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    state.sim_tick_observed = Some(counting_sim_tick_observed);
+    TEST_ICOUNT_RAW.set(10);
+    TEST_SIM_TICK.set(500);
+
+    // TestFaultCommandBridge::pump_with_offset_reader invokes offset_reader
+    // twice; neither pump_fault_commands nor max_advance_icount should issue
+    // extra sim_tick_observed() FFI reads afterward.
+    COUNTED_SIM_TICK_CALLS.with(|calls| calls.set(0));
+    assert_eq!(state.max_advance_icount(), Ok(12));
+    assert_eq!(COUNTED_SIM_TICK_CALLS.with(std::cell::Cell::get), 2);
+
+    // When an outer pump is already active, max_advance_icount reads
+    // sim_tick_observed() exactly once via the lock-free re-entry fast path.
+    COUNTED_SIM_TICK_CALLS.with(|calls| calls.set(0));
+    state
+        .fault_command_pump_active
+        .store(true, Ordering::Release);
+    assert_eq!(state.max_advance_icount(), Ok(12));
+    state
+        .fault_command_pump_active
+        .store(false, Ordering::Release);
+    assert_eq!(COUNTED_SIM_TICK_CALLS.with(std::cell::Cell::get), 1);
+}
+
+#[test]
+fn publish_boundary_icount_suppresses_mid_quantum_wake_and_wakes_on_transitions() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 500, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let state = test_live_state(45, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+
+    // Mid-quantum slice strictly below ceiling with no pending transitions
+    // publishes state cleanly without incrementing host_publication_signal.
+    state
+        .publish_boundary_icount_as(
+            2,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::Reached,
+        )
+        .unwrap_or_else(|error| panic!("mid-quantum reached should publish: {error}"));
+    let mid = slot.snapshot();
+    assert_eq!(mid.current_icount, 100);
+    assert_eq!(mid.host_publication_signal, 0);
+
+    // Mid-quantum RetainingIdle below ceiling also suppresses FUTEX_WAKE.
+    state
+        .publish_boundary_icount_as(
+            4,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::RetainingIdle,
+        )
+        .unwrap_or_else(|error| panic!("mid-quantum retaining-idle should publish: {error}"));
+    let mid_retaining = slot.snapshot();
+    assert_eq!(mid_retaining.current_icount, 200);
+    assert_eq!(mid_retaining.host_publication_signal, 0);
+
+    // Active device I/O must always wake the host even below ceiling.
+    slot.mark_device_io_active();
+    let signal_before_device = slot.host_publication_signal();
+    state
+        .publish_boundary_icount_as(
+            6,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::Reached,
+        )
+        .unwrap_or_else(|error| panic!("device-active publish should succeed: {error}"));
+    assert!(slot.host_publication_signal() > signal_before_device);
+    slot.clear_device_io_active();
+
+    // Reaching the ceiling must always wake the host.
+    let signal_before_ceiling = slot.host_publication_signal();
+    state
+        .publish_boundary_icount_as(
+            10,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::RetainingIdle,
+        )
+        .unwrap_or_else(|error| panic!("ceiling publish should succeed: {error}"));
+    assert!(slot.host_publication_signal() > signal_before_ceiling);
+}
+
+#[test]
+fn control_boundary_needed_predicate_is_lock_free_and_fails_closed() {
+    let _guard = crate::runtime::isolate_runtime_state_for_test();
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        std::ptr::null_mut(),
+    ));
+
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 500, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let fault_ring = RingHeader::new();
+    let mut state = test_live_state(45, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+
+    // Unattached fault-command ring fails closed to true.
+    assert!(state.control_boundary_needed());
+
+    state = state.attach_fault_command_ring(NonNull::from(&fault_ring));
+    let state_ptr = std::ptr::from_ref(&state).cast_mut();
+
+    // Unregistered LIVE_VCPU_TIME_STATE fails closed to true.
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    LIVE_VCPU_TIME_STATE.store(state_ptr, Ordering::Release);
+
+    // Ordinary mid-quantum continuation needs no control boundary.
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Explicit control boundary request -> true.
+    slot.request_control_boundary(0, None)
+        .unwrap_or_else(|error| panic!("control request should publish: {error}"));
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    slot.acknowledge_control_boundary();
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Active device I/O -> true.
+    slot.mark_device_io_active();
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    slot.clear_device_io_active();
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Pause action -> true.
+    state
+        .header
+        .get()
+        .request_pause([&slot])
+        .unwrap_or_else(|error| panic!("pause request should publish: {error}"));
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    state.header.get().clear_pause();
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Unread fault command entry -> true.
+    let mut dummy_entries = vec![FrameEntry::default(); 2];
+    let dummy_frame = FrameEntry::new(0, 0, 0, b"x")
+        .unwrap_or_else(|error| panic!("dummy frame should build: {error}"));
+    fault_ring
+        .enqueue(&mut dummy_entries, &dummy_frame)
+        .unwrap_or_else(|error| panic!("dummy ring enqueue should succeed: {error}"));
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    let _ = fault_ring.dequeue(&dummy_entries);
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Already at ceiling -> true.
+    state.last_icount.store(500, Ordering::Release);
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    state.last_icount.store(100, Ordering::Release);
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Closed quiescence gate fails closed to true.
+    state.quiescence.close();
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
     ));
 }
 

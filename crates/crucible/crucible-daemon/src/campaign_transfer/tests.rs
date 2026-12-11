@@ -796,11 +796,10 @@ fn imported_promoted_checkpoint_survives_fresh_store_and_idempotent_retry() {
     source
         .authenticated_closure_ids([pinned.new_snapshot.content_id()])
         .expect("campaign snapshot closure");
-    assert!(
-        source
-            .authenticated_closure_ids([promoted_root.content_id()])
-            .is_err()
-    );
+    let exact_closure = source
+        .authenticated_closure_ids([promoted_root.content_id()])
+        .expect("v5 exact checkpoint root authenticates through campaign closure traversal");
+    assert!(exact_closure.contains(&promoted_root.content_id()));
     let mut resolver = ExactPinCampaignArchiveCheckpointResolver::new(
         &source,
         &source_checkpoints,

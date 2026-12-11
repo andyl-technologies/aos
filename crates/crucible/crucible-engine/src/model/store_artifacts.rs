@@ -331,6 +331,7 @@ pub(super) fn push_decision_lines(index: usize, decision: &Decision, lines: &mut
         Decision::RngDraw(draw) => {
             lines.push(format!("{prefix}.kind=rng-draw"));
             push_rng_stream_lines(&prefix, &draw.stream, lines);
+            lines.push(format!("{prefix}.{}", draw.address.canonical_material()));
             lines.push(format!("{prefix}.value={}", draw.value));
         }
         Decision::Override(override_decision) => {

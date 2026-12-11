@@ -2,6 +2,53 @@
 
 use super::*;
 
+impl RegionLayout {
+    /// Serializes only the fresh non-ring setup prefix (`0..ring_hdr_off`).
+    ///
+    /// Every byte in `[ring_hdr_off, region_size)` of a newly initialized
+    /// [`RegionAllocation`] is zero. Callers backed by a freshly zero-filled
+    /// `memfd` can write only this bounded prefix instead of allocating and
+    /// serializing the complete setup region.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegionSerializationError`] when the region size, prefix
+    /// length, or a node-slot offset cannot be represented on this host.
+    pub fn setup_region_prefix_bytes(&self) -> Result<Vec<u8>, RegionSerializationError> {
+        let region_len = usize::try_from(self.region_size).map_err(|_error| {
+            RegionSerializationError::RegionSizeTooLarge {
+                region_size: self.region_size,
+            }
+        })?;
+        let prefix_len = usize::try_from(self.ring_hdr_off).map_err(|_error| {
+            RegionSerializationError::RegionSizeTooLarge {
+                region_size: self.region_size,
+            }
+        })?;
+        if prefix_len > region_len {
+            return Err(RegionSerializationError::RegionSizeTooLarge {
+                region_size: self.region_size,
+            });
+        }
+
+        let mut bytes = vec![0; prefix_len];
+        let header = RegionHeader::new(*self);
+        write_region_header_bytes(&mut bytes, header.snapshot())?;
+        for slot_index in 0..MAX_NODES {
+            let base = checked_segment_offset(
+                "node slot",
+                slot_index,
+                self.node_slots_off,
+                NODE_SLOT_SIZE,
+                prefix_len,
+            )?;
+            let slot = node_slot_for_physical_index(self.vm_node_count, slot_index);
+            write_node_slot_bytes(&mut bytes[base..base + NODE_SLOT_SIZE], slot.snapshot());
+        }
+        Ok(bytes)
+    }
+}
+
 impl RegionAllocation {
     /// Serializes the allocation into setup-region bytes for a host memfd.
     ///

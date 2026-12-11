@@ -358,16 +358,43 @@ where
 
     /// Re-adopts an active reconstructed child as a fresh template source.
     ///
+    /// When `working_directory` is supplied, the directory descriptor is first
+    /// imported via standard `getfd` and passed to `adopt-child` so QEMU
+    /// consumes it and switches the child's working directory to its own run
+    /// directory.
+    ///
     /// # Errors
     ///
-    /// Returns [`QemuNodeChannelError`] when QEMU rejects the complete child
-    /// resource profile or the typed response is malformed.
+    /// Returns [`QemuNodeChannelError`] when descriptor transfer fails, QEMU
+    /// rejects the complete child resource profile, or the typed response is
+    /// malformed.
     pub fn adopt_hot_fork_child_as_template_source(
         &mut self,
+        working_directory: Option<BorrowedFd<'_>>,
     ) -> Result<QmpHotForkTemplateState, QemuNodeChannelError> {
-        self.client
-            .adopt_hot_fork_child_as_template_source()
-            .map_err(QemuNodeChannelError::from)
+        let fdname = match working_directory {
+            Some(directory) => {
+                let name = QmpDescriptorName::new("crucible-hot-fork-adopt-cwd")
+                    .map_err(QemuNodeChannelError::from)?;
+                self.client
+                    .install_descriptor(&name, directory)
+                    .map_err(QemuNodeChannelError::from)?;
+                Some(name)
+            }
+            None => None,
+        };
+        let result = self
+            .client
+            .adopt_hot_fork_child_as_template_source(fdname.as_ref())
+            .map_err(QemuNodeChannelError::from);
+        if result.is_err()
+            && let Some(name) = fdname.as_ref()
+        {
+            // Best-effort cleanup if QEMU did not consume the imported
+            // descriptor; the client may already be poisoned on failure.
+            let _ = self.client.close_descriptor(name);
+        }
+        result
     }
 
     /// Aborts QEMU's retained hot-fork template transaction.

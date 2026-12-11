@@ -40,8 +40,16 @@ impl LiveVcpuTimeCallbackState {
         let applied_generation = self
             .logical_restore_continuation_generation
             .load(Ordering::Acquire);
+        if request.generation == 0 {
+            return Err(
+                LiveVcpuTimeCallbackError::LogicalRestoreContinuationReused {
+                    applied_generation,
+                    requested_generation: request.generation,
+                },
+            );
+        }
         if applied_generation != request.generation {
-            if applied_generation != 0 {
+            if request.generation <= applied_generation {
                 return Err(
                     LiveVcpuTimeCallbackError::LogicalRestoreContinuationReused {
                         applied_generation,
@@ -51,6 +59,9 @@ impl LiveVcpuTimeCallbackState {
             }
             if let Some(network) = self.network.as_ref() {
                 network.tx.restore_next_seq(network.restore_tx_sequence);
+            }
+            if self.devices.is_some() {
+                self.restore_ninep_continuation()?;
             }
             super::super::live_whitebox::restore_app_random_continuation().map_err(|source| {
                 LiveVcpuTimeCallbackError::WhiteboxCallback {
@@ -84,6 +95,8 @@ impl LiveVcpuTimeCallbackState {
         }
         self.last_raw_icount.store(raw_icount, Ordering::Release);
         self.last_icount
+            .store(request.target_icount, Ordering::Release);
+        self.last_network_rx_floor_icount
             .store(request.target_icount, Ordering::Release);
         if acknowledge_boundary {
             PluginShmemOrdering::acknowledge_logical_time_restore(

@@ -3,12 +3,21 @@
 use super::*;
 
 #[test]
-fn node_action_requires_the_exact_logical_tick() {
-    assert_eq!(qemu_execution_coordinate(73, 73), Ok(73));
+fn node_action_requires_the_exact_logical_tick_or_covering_idle_park() {
+    assert_eq!(qemu_execution_coordinate(73, 73, None), Ok(73));
     assert_eq!(
-        qemu_execution_coordinate(72, 73),
+        qemu_execution_coordinate(72, 73, None),
         Err(FaultRuntimeError::AdapterActionMismatch)
     );
+    assert_eq!(
+        qemu_execution_coordinate(75, 73, None),
+        Err(FaultRuntimeError::AdapterActionMismatch)
+    );
+    assert_eq!(
+        qemu_execution_coordinate(75, 73, Some(75)),
+        Err(FaultRuntimeError::AdapterActionMismatch)
+    );
+    assert_eq!(qemu_execution_coordinate(75, 73, Some(76)), Ok(73));
 }
 
 #[test]

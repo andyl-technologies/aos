@@ -19,6 +19,7 @@ COMMON_DEPS = [
     "//crates/crucible/crucible-device:crucible_device",
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
     "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+    "//crates/crucible/crucible-ram:crucible_ram",
     "//crates/crucible/crucible-store:crucible_store",
     "//crates/crucible/crucible-store-s3:crucible_store_s3",
     "//crates/linux/aos-linux-project-quota:aos_linux_project_quota",

@@ -166,7 +166,7 @@ pub(crate) fn live_qemu_artifact_evidence_from_run(
         budget_timed_out: report.budget_timed_out,
         max_virtual_time_ticks: recipe.max_virtual_time_ticks,
         max_quanta: recipe.max_quanta,
-        run_ceiling_ticks: Some(PRODUCTION_CLI_RUN_CEILING_TICKS),
+        run_ceiling_ticks: Some(scenario_run_ceiling_ticks(scenario)),
         lifecycle_quantum_budget: Some(PRODUCTION_CLI_QUANTUM_BUDGET),
         coverage: recipe.coverage,
         fingerprint_scope,
@@ -247,11 +247,6 @@ fn batch_artifact_terminal_boundary(
     if report.final_snapshot.is_some() {
         return Err(artifact_error(
             "to-completion campaign artifact capture cannot consume a session final snapshot",
-        ));
-    }
-    if report.terminal_savepoint.is_some() {
-        return Err(artifact_error(
-            "to-completion campaign artifact capture requires its checkpoint through the campaign replay closure",
         ));
     }
 

@@ -7,33 +7,6 @@ pub(super) fn exercise_beam_out_of_order_completion(
     intervention_learning: InterventionLearningPolicy,
 ) {
     let (repository, lineage, base_policy) = fixture();
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            mode,
-            ExplorerPolicy::Beam {
-                width: 1,
-                novelty_reserve: 0,
-            },
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            base_policy.objectives().clone(),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("Beam closure policy");
-    let policy = match intervention_learning {
-        InterventionLearningPolicy::Exclude => policy,
-        InterventionLearningPolicy::IncludeInGuidance => policy
-            .with_intervention_learning_policy(intervention_learning)
-            .expect("intervention-learning Beam closure policy"),
-    };
     let mode_name = match mode {
         CampaignMode::Strict => "strict",
         CampaignMode::Streaming => "streaming",
@@ -44,9 +17,11 @@ pub(super) fn exercise_beam_out_of_order_completion(
         InterventionLearningPolicy::IncludeInGuidance => "included",
     };
     let name = format!("beam-out-of-order-{mode_name}-{learning_name}");
-    let genesis = repository
-        .create_funded(&name, &lineage, &policy, &BTreeMap::new())
-        .expect("create Beam closure campaign");
+    let (policy, genesis) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, &name)
+        .mode(mode)
+        .beam(1, 0)
+        .intervention_learning(intervention_learning)
+        .create_funded();
     let producing_request = branch_request(
         &repository,
         &lineage,
@@ -54,126 +29,58 @@ pub(super) fn exercise_beam_out_of_order_completion(
         lineage.genesis(),
         &format!("{name}-producing"),
     );
-    let requested = repository
-        .submit_known_branch_request(&name, genesis.snapshot_id(), &producing_request)
-        .expect("submit producing request");
-
-    let first_proposal = finite_proposal(
+    let (_, first) = submit_and_admit_attempt(
+        &repository,
+        &name,
+        genesis.snapshot_id(),
         &producing_request,
         &policy,
-        &repository.head(&name).expect("first proposal head"),
         ChoiceValue::Boolean(false),
         1,
     );
-    let first_issued = repository
-        .issue_proposal(&name, requested.new_snapshot, &first_proposal)
-        .expect("issue first sibling");
-    let (first_selection, first_path, first_attempt) =
-        branch_attempt(&repository, &producing_request, &first_proposal);
-    let first_admitted = repository
-        .admit_proposal(
-            &name,
-            first_issued.new_snapshot,
-            first_issued.proposal,
-            &first_selection,
-            &first_path,
-            &first_attempt,
-        )
-        .expect("admit first sibling");
-    let second_proposal = finite_proposal(
+    let second = issue_and_admit_finite_proposal(
+        &repository,
+        &name,
+        first.admission.new_snapshot,
         &producing_request,
         &policy,
-        &repository.head(&name).expect("second proposal head"),
         ChoiceValue::Boolean(true),
         2,
     );
-    let second_issued = repository
-        .issue_proposal(&name, first_admitted.new_snapshot, &second_proposal)
-        .expect("issue second sibling");
-    let (second_selection, second_path, second_attempt) =
-        branch_attempt(&repository, &producing_request, &second_proposal);
-    let second_admitted = repository
-        .admit_proposal(
-            &name,
-            second_issued.new_snapshot,
-            second_issued.proposal,
-            &second_selection,
-            &second_path,
-            &second_attempt,
-        )
-        .expect("admit second sibling");
 
     let make_child = |label: &str| {
-        let configuration = ConfigurationId::from_hash(CampaignHash::derive(
-            "test-beam-closure-child",
-            format!("{mode_name}-{label}").as_bytes(),
-        ));
-        let content = repository
-            .publish_configuration_artifact(
-                lineage.scenario(),
-                lineage.scenario_content(),
-                configuration,
-                1,
-                format!("{mode_name} {label} child").into_bytes(),
-            )
-            .expect("publish Beam closure child");
-        let continuation = branch_request(
+        make_child_continuation(
             &repository,
             &lineage,
-            content,
-            configuration,
+            "test-beam-closure-child",
+            format!("{mode_name}-{label}").as_bytes(),
+            format!("{mode_name} {label} child").into_bytes(),
             &format!("{name}-{label}-continuation"),
-        );
-        (configuration, content, continuation)
+        )
     };
     let (first_configuration, first_content, first_continuation) = make_child("first");
     let (second_configuration, second_content, second_continuation) = make_child("second");
-    let measurements = repository
-        .publish_measurement_set(
-            &MeasurementSet::test_evaluation(b"empty", BTreeSet::new()).expect("measurements"),
-        )
-        .expect("publish measurements");
-    let properties = PropertyVerdictSet::new(BTreeMap::new()).expect("properties");
-    let properties_id = repository
-        .publish_property_verdict_set(&properties)
-        .expect("publish properties");
-    let coverage = repository
-        .publish_coverage_projection(
-            &CoverageProjection::new(BTreeSet::new(), BTreeSet::new()).expect("coverage"),
-        )
-        .expect("publish coverage");
-    let first_observation = Observation::new(
-        first_admitted.attempt,
-        Observation::outcome(
-            first_configuration,
-            first_content,
-            first_path.id().expect("first path"),
-            StopOutcome::Reached(StopCondition::NextChoice),
-            measurements,
-            properties_id,
-            coverage,
-        ),
-        BTreeSet::from([first_continuation.opportunity()]),
-    )
-    .expect("first observation");
-    let second_observation = Observation::new(
-        second_admitted.attempt,
-        Observation::outcome(
-            second_configuration,
-            second_content,
-            second_path.id().expect("second path"),
-            StopOutcome::Reached(StopCondition::NextChoice),
-            measurements,
-            properties_id,
-            coverage,
-        ),
-        BTreeSet::from([second_continuation.opportunity()]),
-    )
-    .expect("second observation");
+    let artifacts = publish_empty_observation_artifacts(&repository);
+    let first_observation = build_next_choice_observation(
+        first.admission.attempt,
+        (first_configuration, first_content),
+        &first.path,
+        artifacts.measurements,
+        &artifacts,
+        first_continuation.opportunity(),
+    );
+    let second_observation = build_next_choice_observation(
+        second.admission.attempt,
+        (second_configuration, second_content),
+        &second.path,
+        artifacts.measurements,
+        &artifacts,
+        second_continuation.opportunity(),
+    );
 
     let (first_observed, second_observed) = if mode == CampaignMode::Streaming {
         let second = repository
-            .publish_observation(&name, second_admitted.new_snapshot, &second_observation)
+            .publish_observation(&name, second.admission.new_snapshot, &second_observation)
             .expect("streaming accepts ordinal two first");
         let second_requested = repository
             .submit_known_branch_request(&name, second.new_snapshot, &second_continuation)
@@ -200,7 +107,7 @@ pub(super) fn exercise_beam_out_of_order_completion(
         assert!(matches!(
             repository.publish_observation(
                 &name,
-                second_admitted.new_snapshot,
+                second.admission.new_snapshot,
                 &second_observation
             ),
             Err(CampaignRepositoryError::Integrity {
@@ -208,7 +115,7 @@ pub(super) fn exercise_beam_out_of_order_completion(
             })
         ));
         let first = repository
-            .publish_observation(&name, second_admitted.new_snapshot, &first_observation)
+            .publish_observation(&name, second.admission.new_snapshot, &first_observation)
             .expect("strict accepts ordinal one");
         let first_requested = repository
             .submit_known_branch_request(&name, first.new_snapshot, &first_continuation)
@@ -233,9 +140,13 @@ pub(super) fn exercise_beam_out_of_order_completion(
         (first, second)
     };
 
-    let first_evaluation =
-        evaluate_objectives(&policy, &first_observation, &properties, BTreeMap::new())
-            .expect("evaluate first observation");
+    let first_evaluation = evaluate_objectives(
+        &policy,
+        &first_observation,
+        &artifacts.properties,
+        BTreeMap::new(),
+    )
+    .expect("evaluate first observation");
     let first_evaluated = repository
         .publish_objective_evaluation(
             &name,
@@ -246,9 +157,13 @@ pub(super) fn exercise_beam_out_of_order_completion(
             &first_evaluation,
         )
         .expect("publish first evaluation");
-    let second_evaluation =
-        evaluate_objectives(&policy, &second_observation, &properties, BTreeMap::new())
-            .expect("evaluate second observation");
+    let second_evaluation = evaluate_objectives(
+        &policy,
+        &second_observation,
+        &artifacts.properties,
+        BTreeMap::new(),
+    )
+    .expect("evaluate second observation");
     let second_evaluated = repository
         .publish_objective_evaluation(&name, first_evaluated.new_snapshot, &second_evaluation)
         .expect("publish second evaluation");
@@ -390,19 +305,34 @@ pub(super) fn canonical_planner_driver_basis(
 }
 
 pub(super) fn canonical_planner_client(
-    authority: &PlannerAuthorityKey,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 ) -> crate::PlannerClient<
     crate::AuthorizedPlannerService<CanonicalFrontierPlanner, ExactCanonicalPlannerSupervisor>,
 > {
-    crate::PlannerClient::new(
-        crate::AuthorizedPlannerService::new(
-            CanonicalFrontierPlanner,
-            ExactCanonicalPlannerSupervisor { calls },
-            authority.clone(),
-        ),
-        authority.clone(),
+    crate::PlannerClient::new(crate::AuthorizedPlannerService::new(
+        CanonicalFrontierPlanner,
+        ExactCanonicalPlannerSupervisor { calls },
+    ))
+}
+
+pub(super) fn canonical_planner_driver(
+    repository: Arc<CampaignRepository>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    scan_limit: u32,
+) -> CampaignPlannerDriver<
+    crate::AuthorizedPlannerService<CanonicalFrontierPlanner, ExactCanonicalPlannerSupervisor>,
+> {
+    let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
+    CampaignPlannerDriver::new(
+        repository,
+        canonical_planner_client(calls),
+        engine,
+        artifact,
+        initial_state,
+        scan_limit,
+        budget,
     )
+    .expect("canonical planner driver")
 }
 
 #[derive(Clone)]
@@ -432,20 +362,15 @@ impl crate::PlannerExecutionSupervisor<crate::CanonicalSearchPlanner>
 }
 
 pub(super) fn canonical_search_planner_client(
-    authority: &PlannerAuthorityKey,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     strategy: crate::CanonicalSearchStrategy,
 ) -> crate::PlannerClient<
     crate::AuthorizedPlannerService<crate::CanonicalSearchPlanner, ExactSearchPlannerSupervisor>,
 > {
-    crate::PlannerClient::new(
-        crate::AuthorizedPlannerService::new(
-            crate::CanonicalSearchPlanner::new(strategy),
-            ExactSearchPlannerSupervisor { calls },
-            authority.clone(),
-        ),
-        authority.clone(),
-    )
+    crate::PlannerClient::new(crate::AuthorizedPlannerService::new(
+        crate::CanonicalSearchPlanner::new(strategy),
+        ExactSearchPlannerSupervisor { calls },
+    ))
 }
 
 pub(super) struct SupervisorExecutor {

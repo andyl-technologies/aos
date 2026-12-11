@@ -38,9 +38,14 @@ mod observation;
 mod planner_service;
 mod policy;
 mod repository;
+mod sqlite_heap;
 mod statistics;
 
 pub use model::{CampaignBudgetError, CampaignBudgetLedger};
+pub use sqlite_heap::{
+    NativeHeapError as SqliteNativeHeapError, SqliteHeapPolicy, SqliteHeapStats,
+    configure_sqlite_heap_limits, release_sqlite_heap_memory, sqlite_heap_stats,
+};
 
 pub use archive::{
     ArchiveInventoryDisposition, ArchiveObjectEntry, CampaignArchiveCheckpointResolver,
@@ -50,9 +55,7 @@ pub use archive::{
     MAX_ARCHIVE_INVENTORY_PAGE_ENTRIES,
 };
 pub use artifact::{ConfigurationArtifact, ScenarioArtifact};
-pub use authority::{
-    DebuggerAuthorityKey, DebuggerSubmission, PlannerAuthorityKey, PlannerSubmission,
-};
+pub use authority::{DebuggerSubmission, PlannerSubmission};
 pub use campaign_service::{
     ApplyCampaignCommandRequest, ApplyCampaignCommandResponse, CampaignAttemptOrigin,
     CampaignAttemptPhase, CampaignAttemptRuntime, CampaignAuthorizationError, CampaignChoiceEntry,
@@ -61,18 +64,17 @@ pub use campaign_service::{
     CampaignExecutionBasisCounts, CampaignFindingObject, CampaignFindingObjectKind,
     CampaignFindingOccurrence, CampaignFindingOccurrenceObject,
     CampaignFindingOccurrenceObjectKind, CampaignFindingOccurrenceService,
-    CampaignFindingTriageReplayProofs, CampaignFindingTriageReplayRole,
-    CampaignFindingTriageReplaySegment, CampaignFindingTriageReplaySelection, CampaignGraphEntry,
-    CampaignListEntry, CampaignName, CampaignOperationalEvidence, CampaignOperationalStatus,
-    CampaignOperationalStatusProvider, CampaignOutcomeCounts, CampaignPlannerEvidence,
-    CampaignPrincipal, CampaignPrincipalAuthorizer, CampaignReportEndpoint, CampaignReportSummary,
-    CampaignRequestAdmissionEntry, CampaignSavepointAction, CampaignSavepointRequest,
-    CampaignSavepointResponse, CampaignSavepointResult, CampaignSemanticStatus, CampaignService,
-    CampaignServiceErrorResponse, CampaignServiceFailure, CampaignServiceFailureSource,
-    CampaignServiceOperation, CampaignServiceRetryDisposition, CampaignStatusSummary,
-    CampaignTraceKind, CampaignWorldStatus, CreateCampaignRequest, CreateCampaignResponse,
-    DeriveCampaignRequest, DeriveCampaignResponse, ExplainCampaignAttemptRequest,
-    ExplainCampaignAttemptResponse, GetCampaignChoiceObjectRequest,
+    CampaignFindingTriageReplayRole, CampaignFindingTriageReplaySegment,
+    CampaignFindingTriageReplaySelection, CampaignGraphEntry, CampaignListEntry, CampaignName,
+    CampaignOperationalEvidence, CampaignOperationalStatus, CampaignOperationalStatusProvider,
+    CampaignOutcomeCounts, CampaignPlannerEvidence, CampaignPrincipal, CampaignPrincipalAuthorizer,
+    CampaignReportEndpoint, CampaignReportSummary, CampaignRequestAdmissionEntry,
+    CampaignSavepointAction, CampaignSavepointRequest, CampaignSavepointResponse,
+    CampaignSavepointResult, CampaignSemanticStatus, CampaignService, CampaignServiceErrorResponse,
+    CampaignServiceFailure, CampaignServiceFailureSource, CampaignServiceOperation,
+    CampaignServiceRetryDisposition, CampaignStatusSummary, CampaignTraceKind, CampaignWorldStatus,
+    CreateCampaignRequest, CreateCampaignResponse, DeriveCampaignRequest, DeriveCampaignResponse,
+    ExplainCampaignAttemptRequest, ExplainCampaignAttemptResponse, GetCampaignChoiceObjectRequest,
     GetCampaignChoiceObjectResponse, GetCampaignFindingObjectRequest,
     GetCampaignFindingObjectResponse, GetCampaignFindingOccurrenceObjectRequest,
     GetCampaignFindingOccurrenceObjectResponse, GetCampaignFindingTriageReplaySegmentRequest,
@@ -102,12 +104,11 @@ pub use campaign_service::{
 };
 pub use choice::{
     BooleanDomain, ChoiceClassContext, ChoiceCoordinate, ChoiceDomain, ChoiceGroup,
-    ChoiceGroupApplication, ChoiceGroupConstraintEvidence, ChoiceGroupConstraintResult,
-    ChoiceGroupDomain, ChoiceGroupValue, ChoiceOpportunity, ChoiceRelationalConstraint,
-    ChoiceSource, ChoiceTuple, ChoiceValue, DiscreteAlternative, DiscreteDomain, IntegerDomain,
-    IntegerRepresentation, IntegerValue, ModelSampleEvidence, ModelSampleVerifier,
-    SelectableDeclaration, Selection, SelectionOrigin, SelectionReplayMismatch,
-    SelectionReplayMismatchKind,
+    ChoiceGroupApplication, ChoiceGroupDomain, ChoiceGroupValue, ChoiceOpportunity,
+    ChoiceRelationalConstraint, ChoiceSource, ChoiceTuple, ChoiceValue, DiscreteAlternative,
+    DiscreteDomain, IntegerDomain, IntegerRepresentation, IntegerValue, ModelSampleEvidence,
+    ModelSampleVerifier, SelectableDeclaration, Selection, SelectionOrigin,
+    SelectionReplayMismatch, SelectionReplayMismatchKind,
 };
 pub use codec::CampaignCodecError;
 pub use execution::{
@@ -188,11 +189,7 @@ pub use identity::{
     SelectableId, SelectableSemanticId, SelectionId, StatisticalGenerationId,
     StatisticalParticleId, SurvivorSelectionId,
 };
-pub use merkle::{
-    CampaignStoreError, MAX_PROVEN_LOOKUP_KEYS, MAX_PROVEN_PAGE_ITEMS, MerkleMap,
-    MerkleMapLookupProof, MerkleMapMultiLookupProof, MerkleMapPage, MerkleMapPageProof,
-    MerkleMapRoot,
-};
+pub use merkle::{CampaignStoreError, MerkleMap, MerkleMapPage, MerkleMapRoot};
 pub use model::{
     ActiveAttemptPolicy, AdmissionOrdinal, BudgetGrant, CampaignControlAction, CampaignDerivation,
     CampaignFact, CampaignLineage, CampaignPlanningView, CampaignRoots, CampaignSnapshot,
@@ -283,15 +280,10 @@ pub use repository::{
     SavepointContinuationResult, SavepointContinuationSource, WorkerSlotId,
 };
 pub use statistics::{
-    FiniteStatisticalEvidence, MAX_STATISTICAL_EVIDENCE_BYTES, MAX_STATISTICAL_EVIDENCE_ITEMS,
-    SequentialMonteCarloEstimateReport, SequentialMonteCarloEvidence, SmcEstimateLabel,
-    SmcSupportValidation, SmcTransitionEvidence, SmcUncertaintyStatement,
-    StatisticalChoiceEvidence, StatisticalDrawEvidence, StatisticalEndpointEstimate,
-    StatisticalEstimateReport, StatisticalExecutionBasisEvidence, StatisticalExecutionEvidence,
-    StatisticalGeneration, StatisticalOpportunityEvidence, StatisticalParticleOutcome,
-    StatisticalParticleSlot, StatisticalRational, StatisticalRoot, StatisticalRootLookup,
-    StatisticalWeightDiagnostics, verify_finite_statistical_evidence,
-    verify_sequential_monte_carlo_evidence,
+    SequentialMonteCarloEstimateReport, SmcEstimateLabel, SmcSupportValidation,
+    SmcUncertaintyStatement, StatisticalEndpointEstimate, StatisticalEstimateReport,
+    StatisticalGeneration, StatisticalParticleOutcome, StatisticalParticleSlot,
+    StatisticalRational, StatisticalWeightDiagnostics,
 };
 
 #[cfg(test)]

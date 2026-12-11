@@ -37,7 +37,7 @@ fn public_five_node_envoy_network_retains_known_failure() -> Result<(), Box<dyn 
         generated,
         lineage,
         policy,
-        authority: _,
+        authority,
         mut service,
     } = envoy_network::start_envoy_campaign(&fixture, false)?;
     let scenario =
@@ -63,7 +63,7 @@ fn public_five_node_envoy_network_retains_known_failure() -> Result<(), Box<dyn 
         &fixture,
         &mut service,
         envoy_network::initial_discovery_attempt(&lineage, &policy)?,
-        Duration::from_secs(900),
+        Duration::from_secs(1800),
     );
     let discovery = match discovery {
         Ok(discovery) => discovery,
@@ -148,7 +148,7 @@ fn public_five_node_envoy_network_retains_known_failure() -> Result<(), Box<dyn 
         &mut service,
         &request,
         &unsafe_recovery,
-        Duration::from_secs(900),
+        Duration::from_secs(4200),
     )?;
     assert_eq!(
         failed["observation"]["stop"],
@@ -185,9 +185,8 @@ fn public_five_node_envoy_network_retains_known_failure() -> Result<(), Box<dyn 
     {
         return Err("objective ranking did not filter unsafe endpoint bypass".into());
     }
-    let (snapshot, finding, finding_proof) =
+    let (_snapshot, finding, finding_proof) =
         wait_for_finding(&fixture, &mut service, &failed_observation)?;
-    verify_packaged_replay(&fixture, &snapshot, &finding)?;
     let paused_snapshot = super::super::midpoint_debug::pause_campaign_for_debug(&fixture)?;
     let paused_proof = authenticated_finding(&fixture, &paused_snapshot, &finding)?;
     assert_eq!(paused_proof.finding(), finding_proof.finding());
@@ -200,14 +199,19 @@ fn public_five_node_envoy_network_retains_known_failure() -> Result<(), Box<dyn 
         "router-a",
         Duration::from_secs(300),
     )?;
-    retain_and_cleanup_product_finding(
+    let completed_snapshot = retain_and_cleanup_product_finding(
         &fixture,
+        &authority,
         &mut service,
         &measured_configuration,
         &finding,
         &paused_proof,
         &debug_session,
     )?;
+    // Offline finding-bundle export acquires the exclusive repository owner
+    // lock; run it once the campaign service has stopped and GC has proven
+    // finding retention across restart.
+    verify_packaged_replay(&fixture, &completed_snapshot, &finding)?;
 
     println!("envoy_product_branch_steering_authenticated=true");
     println!("envoy_known_finding_authenticated=true");
@@ -225,6 +229,7 @@ fn grant_finding_export(fixture: &FlightFixture) -> Result<(), Box<dyn Error>> {
         "get-campaign-finding-occurrence-object",
         "get-campaign-finding-triage-replay-segment",
         "debug-campaign",
+        "pin-campaign",
     ] {
         writeln!(
             policy,
@@ -272,7 +277,7 @@ fn verified_observation(
         .read_measurement_evidence_leaf(
             observation.measurements(),
             evidence_id,
-            64 * 1024 * 1024,
+            512 * 1024 * 1024,
         )?;
     let evidence = CrucibleMeasurementReplayEvidence::from_canonical_bytes(&bytes)?;
     let lineage = CampaignLineage::from_canonical_bytes(&fs::read(lineage_path)?)?;
@@ -386,25 +391,31 @@ fn wait_for_finding(
     ),
     Box<dyn Error>,
 > {
-    let deadline = Instant::now() + Duration::from_secs(900);
+    let deadline = Instant::now() + Duration::from_secs(1800);
     wait_for_process_observation(deadline, || {
         if let Some(status) = service.child.try_wait()? {
             return Err(format!("Envoy campaign service exited before finding: {status}").into());
         }
         let snapshot = json_string(&campaign_status(fixture)?, "snapshot")?;
-        let findings = run_json(
-            connected_campaign(fixture).args([
+        let output = connected_campaign(fixture)
+            .args([
                 "findings",
                 CAMPAIGN,
                 "--snapshot",
                 &snapshot,
                 "--limit",
-                "16",
+                "4",
                 "--pages",
                 "16",
-            ]),
-            "query authenticated Envoy finding",
-        )?;
+            ])
+            .output()?;
+        if !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("campaign request used stale snapshot")
+        {
+            return Ok(None);
+        }
+        let findings = parse_json_output(output, "query authenticated Envoy finding")?;
         if findings["complete"] != true {
             return Err("Envoy finding query was incomplete".into());
         }
@@ -417,7 +428,10 @@ fn wait_for_finding(
             return Ok(None);
         };
         let finding = json_string(entry, "finding")?;
-        let response = authenticated_finding(fixture, &snapshot, &finding)?;
+        let response = match try_authenticated_finding(fixture, &snapshot, &finding)? {
+            Some(response) => response,
+            None => return Ok(None),
+        };
         if response.finding().signature().property() != Some(FAILURE_PROPERTY)
             || response.finding().signature().causal_evidence().is_empty()
         {
@@ -428,11 +442,11 @@ fn wait_for_finding(
     .ok_or_else(|| "unsafe Envoy recovery produced no retained finding".into())
 }
 
-fn authenticated_finding(
+fn try_authenticated_finding(
     fixture: &FlightFixture,
     snapshot: &str,
     finding: &str,
-) -> Result<crucible_campaign::GetCampaignFindingObjectResponse, Box<dyn Error>> {
+) -> Result<Option<crucible_campaign::GetCampaignFindingObjectResponse>, Box<dyn Error>> {
     let request = crucible_campaign::GetCampaignFindingObjectRequest::new(
         CampaignPrincipal::new(PRINCIPAL)?,
         CampaignName::new(CAMPAIGN)?,
@@ -442,20 +456,37 @@ fn authenticated_finding(
     )?;
     use crucible_campaign::CampaignService as _;
     let response =
-        crucible_daemon::LoopbackCampaignService::new(UnixStream::connect(&fixture.socket)?)?
-            .get_campaign_finding_object(&request)?;
+        match crucible_daemon::LoopbackCampaignService::new(UnixStream::connect(&fixture.socket)?)?
+            .get_campaign_finding_object(&request)
+        {
+            Ok(response) => response,
+            Err(crucible_daemon::LoopbackCampaignServiceError::Remote(
+                crucible_campaign::CampaignServiceFailure::Stale { .. },
+            )) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
     response.validate_for(&request)?;
-    Ok(response)
+    Ok(Some(response))
+}
+
+fn authenticated_finding(
+    fixture: &FlightFixture,
+    snapshot: &str,
+    finding: &str,
+) -> Result<crucible_campaign::GetCampaignFindingObjectResponse, Box<dyn Error>> {
+    try_authenticated_finding(fixture, snapshot, finding)?
+        .ok_or_else(|| "campaign snapshot became stale while loading finding object".into())
 }
 
 fn retain_and_cleanup_product_finding(
     fixture: &FlightFixture,
+    authority: &Path,
     service: &mut CampaignServiceChild,
     configuration: &str,
     finding: &str,
     original_proof: &crucible_campaign::GetCampaignFindingObjectResponse,
     debug_session: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<String, Box<dyn Error>> {
     let head = campaign_status(fixture)?;
     assert_eq!(head["state"], "paused");
     let live_sessions = public_debug_sessions(service.daemon_url())?;
@@ -602,7 +633,9 @@ fn retain_and_cleanup_product_finding(
         assert_eq!(retained["authenticated"], true);
     }
 
-    let mut reopened = fixture.start_service(None)?;
+    // Restart with the packaged executor so the service can recover the durable
+    // debug session persisted in <state>/debug-sessions.v1 across restart.
+    let mut reopened = envoy_network::start_packaged_network_service(fixture, authority, None)?;
     let after_cleanup = campaign_status(fixture)?;
     assert_eq!(after_cleanup["state"], "completed");
     assert_eq!(after_cleanup["snapshot"], completed["snapshot"]);
@@ -644,7 +677,7 @@ fn retain_and_cleanup_product_finding(
     cleared.stop()?;
 
     println!("envoy_product_retention_and_cleanup_authenticated=true");
-    Ok(())
+    Ok(json_string(&after_cleanup, "snapshot")?)
 }
 
 fn public_debug_sessions(
@@ -732,6 +765,7 @@ fn verify_packaged_replay(
             CAMPAIGN,
         ])
         .args(["--snapshot", snapshot, "--finding", finding])
+        .args(["--maximum-checkpoint-bytes", "4294967296"])
         .arg("--source-state")
         .arg(&fixture.state)
         .arg("--source-policy")

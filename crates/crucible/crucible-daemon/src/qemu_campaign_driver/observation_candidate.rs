@@ -34,6 +34,13 @@ pub(super) fn project_boundary(
             .outcomes()
             .iter()
             .any(|outcome| outcome.assertion.name == evaluation.property())
+        && !pending
+            .input
+            .scenario()
+            .properties()
+            .assertions()
+            .iter()
+            .any(|assertion| assertion.id.name == evaluation.property())
     {
         return Err(QemuFreshModeledDriverError::ScenarioMismatch);
     }

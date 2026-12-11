@@ -79,6 +79,15 @@ impl QemuLive9pIoServicerCheckpoint {
     pub const fn tree(&self) -> ContentHash {
         self.tree
     }
+
+    /// Returns the next plugin-owned 9p request id after restore, or `None` on overflow.
+    #[must_use]
+    pub fn next_plugin_request_id(&self) -> Option<u32> {
+        let processed = u64::try_from(self.frames_processed).ok()?;
+        let queued = u64::try_from(self.requests.frames.len()).ok()?;
+        let next = processed.checked_add(queued)?;
+        u32::try_from(next).ok()
+    }
 }
 
 impl QemuLiveBlockIoServicerCheckpoint {

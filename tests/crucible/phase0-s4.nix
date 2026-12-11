@@ -1,12 +1,9 @@
 {
   pkgs,
   lib ? pkgs.lib,
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
+  testing ? null,
 }: let
   source = builtins.readFile ./phase0-s4-shmem-visibility.c;
-  sourceFile = builtins.toFile "phase0-s4-shmem-visibility.c" source;
-  runtimeInputs = [pkgs.coreutils pkgs.gcc pkgs.grep];
   runtimeScript = ''
     set -eu
 
@@ -49,7 +46,8 @@
     grep -q '^s4_complete=true$' "$out/result"
     cp phase0-s4-shmem-visibility.c "$out/source.c"
   '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase0-s4-shmem-visibility";
     version = "0";
     src = null;
@@ -66,19 +64,4 @@
     ];
 
     meta.description = "Crucible Phase 0 S4 shared-memory visibility discipline spike";
-  };
-in
-  if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeInputs runtimeScript;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:phase0-s4-shmem-visibility";
-      authoritativeAttr = "checks.crucible.phase0.s4ShmemVisibility";
-      authoritativeResultIdentity = "check=checks.crucible.phase0.s4ShmemVisibility";
-      executionFamily = "qemu-runtime";
-      name = "phase0-s4-shmem-visibility";
-      runtimeClosures = [sourceFile];
-      runtimeEnvironment.sourcePath = sourceFile;
-    }
-  else authoritativeGate
+  }

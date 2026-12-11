@@ -53,6 +53,16 @@ pub trait QemuShmemHotPathChannel: Send {
         ))
     }
 
+    /// Returns the live mapped setup region when this channel owns one directly.
+    ///
+    /// Returning `Some` allows hot-fork preparation to sparsely clone held
+    /// ring bytes straight into a fresh private `memfd` without allocating an
+    /// intermediate full-region [`crucible_qemu_shmem::HotForkRingImage`].
+    #[cfg(target_os = "linux")]
+    fn hot_fork_mapped_setup_region(&self) -> Option<&crucible_qemu_shmem::MappedSetupRegion> {
+        None
+    }
+
     /// Captures one bounded canonical image of every held ring-backed range.
     ///
     /// # Errors
@@ -228,6 +238,14 @@ pub trait QemuShmemHotPathChannel: Send {
         pending: &mut QemuNodePendingQuantum,
     ) -> Result<QemuAsyncQuantumCompletion, QemuNodeChannelError>;
 
+    /// Attaches a pre-clamp discovery snapshot to a pending split quantum.
+    fn observe_completed_settlement(
+        &mut self,
+        _pending: &mut QemuNodePendingQuantum,
+        _snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+    }
+
     /// Finishes a split quantum after the bounded host-I/O runtime completes.
     ///
     /// # Errors
@@ -250,7 +268,15 @@ pub trait QemuShmemHotPathChannel: Send {
     fn publish_preemption_command(
         &mut self,
         command: SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError>;
+    ) -> Result<u32, QemuNodeChannelError>;
+
+    /// Returns the latest preemption sequence acknowledged by the live plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuNodeChannelError`] when the shared-memory slot cannot be
+    /// observed.
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError>;
 
     /// Publishes one authenticated fault command at a scheduler boundary.
     ///
@@ -750,6 +776,7 @@ pub(crate) trait QemuQmpMachineControlChannel: Send {
     /// current child-adoption transaction.
     fn adopt_hot_fork_child_as_template_source(
         &mut self,
+        _working_directory: Option<BorrowedFd<'_>>,
     ) -> Result<crate::QmpHotForkTemplateState, QemuNodeChannelError> {
         Err(QemuNodeChannelError::new(
             "adopt hot-fork child as template source",

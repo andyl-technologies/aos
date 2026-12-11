@@ -266,3 +266,31 @@ fn plugin_args_validate_slot_against_node_count() {
         })
     );
 }
+
+#[test]
+fn plugin_args_parse_optional_ninep_next_request_id_and_default_to_zero() {
+    let base = "simfd=3,slot=2,fault_node_hash=1111111111111111111111111111111111111111111111111111111111111111,process_generation=7,network_tx_next_seq=23,storage_completed_history_epochs=1048576,storage_completed_history_gaps=1048576";
+
+    let omitted = PluginArgs::parse(base)
+        .unwrap_or_else(|error| panic!("omitted ninep_next_request_id should default: {error}"));
+    assert_eq!(omitted.ninep_next_request_id(), 0);
+
+    let restored = PluginArgs::parse(&format!("{base},ninep_next_request_id=7"))
+        .unwrap_or_else(|error| panic!("explicit ninep_next_request_id should parse: {error}"));
+    assert_eq!(restored.ninep_next_request_id(), 7);
+
+    assert_eq!(
+        PluginArgs::parse(&format!("{base},ninep_next_request_id=-1")),
+        Err(PluginArgsParseError::InvalidSlot {
+            key: PLUGIN_ARG_NINEP_NEXT_REQUEST_ID,
+            value: String::from("-1"),
+        })
+    );
+    assert_eq!(
+        PluginArgs::parse(&format!("{base},ninep_next_request_id=4294967296")),
+        Err(PluginArgsParseError::InvalidSlot {
+            key: PLUGIN_ARG_NINEP_NEXT_REQUEST_ID,
+            value: String::from("4294967296"),
+        })
+    );
+}

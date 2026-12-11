@@ -189,10 +189,10 @@ fn production_factory_exposes_no_world_when_second_real_fork_fails() {
         .continuation()
         .nodes()
         .iter()
-        .find(|node| node.node().name == "nginx")
+        .find(|node| node.node().name == "io-probe")
         .and_then(|node| node.process())
         .map(|identity| identity.process_id)
-        .expect("nginx source process");
+        .expect("io-probe source process");
     let pid = Pid::from_raw(i32::try_from(failed_pid).expect("QEMU PID fits i32"))
         .expect("positive QEMU PID");
     kill_process(pid, Signal::KILL).expect("kill second running source process");
@@ -209,17 +209,32 @@ fn production_factory_exposes_no_world_when_second_real_fork_fails() {
         provider,
         ComposedQemuAttemptResourceGuardFactory::new(target),
         paths.run_state_root.join("fork-failure").join("target"),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
+        native_shutdown_policy(),
+        native_async_driver_policy(),
     );
 
     reset_hot_fork_adoption_count_for_test();
-    assert!(matches!(
-        factory.try_start(&input, &context),
+    match factory.try_start(&input, &context) {
         Err(AttemptWorkerFailure::Retryable(
             QemuProductionHotForkWorldLifecycleFactoryError::Assembly(_)
-        ))
-    ));
+            | QemuProductionHotForkWorldLifecycleFactoryError::Source(_),
+        )) => {}
+        Err(other) => {
+            panic!(
+                "expected retryable assembly/source failure when second source is dead, got Err({other:?})"
+            )
+        }
+        Ok(QemuHotForkWorldLifecycleStart::Declined) => {
+            panic!(
+                "expected retryable assembly/source failure when second source is dead, got Declined"
+            )
+        }
+        Ok(QemuHotForkWorldLifecycleStart::Started(_)) => {
+            panic!(
+                "expected retryable assembly/source failure when second source is dead, got Started"
+            )
+        }
+    }
     assert_eq!(hot_fork_adoption_count_for_test(), 0);
     assert!(!factory.sources.available());
     eprintln!(
@@ -231,18 +246,65 @@ fn production_factory_exposes_no_world_when_second_real_fork_fails() {
 #[ignore = "requires the packaged patched QEMU, cgroup v2, and project quotas"]
 fn production_source_preparation_failure_exposes_no_template() {
     let paths = NativeGatePaths::from_environment();
-    let prepared = prepare_native_source(&paths, "preparation-failure", 0x7a, 5_500);
-    let failed_pid = prepared
-        .world
+    let fixture = fs::read_to_string(&paths.fixture).expect("read representative scenario");
+    let artifacts: Arc<dyn DagStore> = Arc::new(LocalDagStore::new(&paths.artifacts));
+    let (source, artifacts) =
+        scenario::build_equivalence(&fixture, artifacts, &paths.kernel, &paths.root_image)
+            .expect("build equivalence source scenario");
+    let input = execution_input_for_scenario(source.clone());
+    let context = native_execution_context(&input, 0x7a);
+    let host = open_host(&paths, "preparation-failure-source", 5_500);
+    let config = lifecycle_config(
+        &paths,
+        paths
+            .run_state_root
+            .join("preparation-failure")
+            .join("source"),
+        artifacts,
+    );
+    let mut factory = QemuAttemptProductionVmLifecycleFactory::new(
+        config,
+        ComposedQemuAttemptResourceGuardFactory::new(host),
+    );
+    let mut initial_lifecycle = factory
+        .begin_fresh(&source.scenario_def(), &source, &context)
+        .expect("launch preparation-failure source world");
+    let mut configuration = Configuration::genesis(source.scenario_def());
+    let mut reached_choice = false;
+
+    for _quantum in 0..MAX_SOURCE_QUANTA {
+        let outcome = initial_lifecycle
+            .drive_quantum(QuantumRequest {
+                configuration,
+                control: Vec::new(),
+            })
+            .expect("drive preparation-failure source world");
+        configuration = outcome.configuration;
+        if !initial_lifecycle
+            .drain_pending_selectable_requests()
+            .expect("inspect pending choice")
+            .is_empty()
+        {
+            reached_choice = true;
+            break;
+        }
+    }
+    assert!(
+        reached_choice,
+        "preparation-failure source did not reach a pending choice boundary"
+    );
+    let world = initial_lifecycle
+        .prepare_hot_fork_source_world()
+        .expect("prepare complete production source world");
+    let failed_pid = world
         .continuation()
         .nodes()
         .iter()
-        .find(|node| node.node().name == "nginx")
+        .find(|node| node.node().name == "io-probe")
         .and_then(|node| node.process())
         .map(|identity| identity.process_id)
-        .expect("nginx source process");
-    let mut lifecycle = prepared
-        .world
+        .expect("io-probe source process");
+    let mut lifecycle = world
         .recover()
         .expect("roll back the initially prepared source world");
     let pid = Pid::from_raw(i32::try_from(failed_pid).expect("QEMU PID fits i32"))
@@ -282,7 +344,7 @@ fn production_factory_exposes_no_world_when_second_real_adoption_fails() {
         .world
         .replace_immutable_root_for_test(
             &NodeId {
-                name: String::from("nginx"),
+                name: String::from("io-probe"),
             },
             ContentHash::from_bytes(b"native-adoption-mismatch"),
         )
@@ -299,8 +361,8 @@ fn production_factory_exposes_no_world_when_second_real_adoption_fails() {
         provider,
         ComposedQemuAttemptResourceGuardFactory::new(target),
         paths.run_state_root.join("adoption-failure").join("target"),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
+        native_shutdown_policy(),
+        native_async_driver_policy(),
     );
 
     reset_hot_fork_adoption_count_for_test();
@@ -338,8 +400,8 @@ fn production_factory_keeps_source_private_until_target_cleanup_retries() {
         provider,
         resources,
         paths.run_state_root.join("cleanup-retry").join("target"),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
+        native_shutdown_policy(),
+        native_async_driver_policy(),
     );
     let mut lifecycle = match factory
         .try_start(&input, &context)
@@ -403,8 +465,8 @@ fn production_factory_keeps_source_private_across_repository_publication_retry()
             .run_state_root
             .join("publication-failure")
             .join("target"),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
+        native_shutdown_policy(),
+        native_async_driver_policy(),
     );
     let runner = QemuHotForkWorldExecutionRunner::new(factory, QemuFreshModeledDriver);
     let fallback_calls = Arc::new(AtomicUsize::new(0));
@@ -476,7 +538,10 @@ fn production_factory_keeps_source_private_across_repository_publication_retry()
     assert!(failure.source.is_retryable());
     assert!(matches!(
         repository.load_observation(observation),
-        Err(crucible_campaign::CampaignRepositoryError::NotFound)
+        Err(crucible_campaign::CampaignRepositoryError::NotFound
+            | crucible_campaign::CampaignRepositoryError::Store(
+                crucible_store::content_store::StoreError::NotFound { .. }
+            ))
     ));
     eprintln!(
         "atomic-world phase=repository-publication-failure observation_visible=false source_reusable=false"

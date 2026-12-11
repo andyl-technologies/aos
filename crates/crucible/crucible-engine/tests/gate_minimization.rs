@@ -540,10 +540,7 @@ fn override_decision(point: &str, choice: &str) -> Decision {
 }
 
 fn rng_decision(name: &str, value: u64) -> Decision {
-    Decision::RngDraw(RngDecision {
-        stream: RngStreamId::from_name(name),
-        value,
-    })
+    Decision::RngDraw(RngDecision::ordinal(RngStreamId::from_name(name), 0, value))
 }
 
 fn finding_fingerprint(label: &str) -> ContentHash {
@@ -570,4 +567,142 @@ fn time(ticks: u64) -> VirtualTime {
 
 fn icount(retired: u64) -> Icount {
     Icount { retired }
+}
+
+#[test]
+fn gate_minimization_automatic_window_skips_trailing_non_controllable_decisions()
+-> Result<(), Box<dyn Error>> {
+    let scenario = scenario_form()?;
+    let scenario_def = scenario.scenario_def();
+    let mut prefix = Vec::new();
+    for index in 0..8 {
+        prefix.push(rng_decision("link/jitter", index));
+    }
+    let parent = Configuration {
+        def: scenario_def.clone(),
+        schedule: Schedule::from_decisions(prefix.clone()),
+    };
+    let selectable = AppRandomSelectable::new(
+        &scenario_def,
+        node("minimize-node"),
+        RngStreamId::from_name("minimization/network-branch"),
+        1,
+        8,
+    )?;
+    let branch = Decision::Selection(SelectionDecision::new(
+        &selectable.branch_selection(&parent, 7)?,
+    ));
+    let branch_index = prefix.len();
+    let mut decisions = prefix;
+    decisions.push(branch);
+    for index in 0..100 {
+        decisions.push(rng_decision("link/jitter-tail", index));
+    }
+    let original_len = decisions.len();
+    let target = finding_fingerprint("network-branch-trailing-rng");
+    let original = finding_artifact(&scenario, Schedule::from_decisions(decisions), target)?;
+    let original_id = original.artifact.id();
+
+    let config = MinimizationConfig::automatic_interesting_suffix(
+        Seed::from_u64(0x6162),
+        original.artifact.schedule(),
+    );
+    let window = config
+        .interesting_window()
+        .expect("automatic minimization window");
+    assert_eq!(window.start(), branch_index);
+    assert_eq!(window.end(), original_len);
+    assert_eq!(
+        window.basis(),
+        crucible_engine::InterestingScheduleWindowBasis::LatestCampaignBranch
+    );
+
+    let mut calls = 0_usize;
+    let run = original.minimize(config, |candidate| {
+        calls += 1;
+        Ok((candidate.artifact.id() == original_id).then_some(target))
+    })?;
+    assert_eq!(run.attempts.len(), 1);
+    assert_eq!(calls, 2);
+    assert_eq!(run.attempts[0].removed_indices.first(), Some(&branch_index));
+    assert!(!run.shrank());
+    Ok(())
+}
+
+#[test]
+fn gate_minimization_terminal_suffix_without_controllable_decisions_emits_single_drop()
+-> Result<(), Box<dyn Error>> {
+    let scenario = scenario_form()?;
+    let decisions = (0..100)
+        .map(|index| rng_decision("link/jitter-only", index))
+        .collect::<Vec<_>>();
+    let target = finding_fingerprint("terminal-suffix-rng-only");
+    let original = finding_artifact(&scenario, Schedule::from_decisions(decisions), target)?;
+    let original_id = original.artifact.id();
+
+    let config = MinimizationConfig::automatic_interesting_suffix(
+        Seed::from_u64(0x6163),
+        original.artifact.schedule(),
+    );
+    let mut calls = 0_usize;
+    let run = original.minimize(config, |candidate| {
+        calls += 1;
+        Ok((candidate.artifact.id() == original_id).then_some(target))
+    })?;
+    assert_eq!(run.attempts.len(), 1);
+    assert_eq!(calls, 2);
+    assert_eq!(
+        run.attempts[0].removed_indices,
+        (0..100).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_minimization_interleaved_controllable_preserves_prefix_before_removed_override()
+-> Result<(), Box<dyn Error>> {
+    let scenario = scenario_form()?;
+    let scenario_def = scenario.scenario_def();
+    let parent = Configuration {
+        def: scenario_def.clone(),
+        schedule: Schedule::empty(),
+    };
+    let selectable = AppRandomSelectable::new(
+        &scenario_def,
+        node("minimize-node"),
+        RngStreamId::from_name("minimization/interleaved-branch"),
+        1,
+        8,
+    )?;
+    let branch = Decision::Selection(SelectionDecision::new(
+        &selectable.branch_selection(&parent, 3)?,
+    ));
+    let decisions = vec![
+        branch,
+        rng_decision("link/jitter-mid", 1),
+        override_decision("removable-override", "enabled"),
+        rng_decision("link/jitter-tail", 2),
+    ];
+    let target = finding_fingerprint("interleaved-controllable");
+    let original = finding_artifact(&scenario, Schedule::from_decisions(decisions), target)?;
+    let config = MinimizationConfig::automatic_interesting_suffix(
+        Seed::from_u64(0x6164),
+        original.artifact.schedule(),
+    );
+
+    let run = original.minimize(config, |candidate| {
+        let keeps_branch_and_mid = candidate.artifact.schedule().len() >= 2
+            && matches!(
+                candidate.artifact.schedule().decisions()[0],
+                Decision::Selection(_)
+            )
+            && matches!(
+                candidate.artifact.schedule().decisions()[1],
+                Decision::RngDraw(_)
+            );
+        Ok(keeps_branch_and_mid.then_some(target))
+    })?;
+    assert!(run.shrank());
+    assert_eq!(run.minimized.artifact.schedule().len(), 2);
+    Ok(())
 }

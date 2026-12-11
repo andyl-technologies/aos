@@ -38,7 +38,8 @@ pub use support::QemuQuantumError;
 pub(crate) use support::idle_state_from_snapshot;
 use support::{
     authorize_qemu_delivery_ceiling, completed_quantum_clamp_is_attested,
-    device_io_freeze_from_snapshot, qemu_scheduler_node, quantum_outcome, validate_queue_capacity,
+    device_io_freeze_from_snapshot, first_boundary_at_or_after, qemu_scheduler_node,
+    quantum_outcome, validate_queue_capacity,
 };
 
 const QUANTUM_FINGERPRINT_DOMAIN: &str = "crucible.qemu.quantum-shmem-fingerprint.v1";
@@ -295,6 +296,10 @@ pub struct QemuPendingQuantum {
     /// Fresh plugin publication required by delivery or next-idle semantics.
     pub completion_fence: Option<QemuAdvanceCompletionFence>,
     stop_condition: QemuQuantumStopCondition,
+    /// Advance publication sequence that installed [`Self::ceiling`].
+    settlement_sequence: u64,
+    /// Pre-clamp discovery snapshot preserved across post-quantum clamping.
+    pub(crate) discovery_settlement_snapshot: Option<NodeSlotSnapshot>,
     operation_start: usize,
     inbound_consumption: QemuInboundConsumptionBaseline,
 }
@@ -501,10 +506,17 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         let earliest_delivery = inbound_consumption
             .next_wake_icount
             .map(|icount| icount.max(initial_state.current_icount.retired));
-        let effective_ceiling = earliest_delivery
-            .map_or(horizon.icount.retired, |delivery_icount| {
-                horizon.icount.retired.min(delivery_icount)
-            });
+        // A runnable vCPU advances only in instruction-sized steps from its
+        // current coordinate. Authorizing the first retirement boundary at or
+        // after an unaligned staged frame (still bounded by `horizon`) lets a
+        // runnable vCPU retire across the delivery tick and inject the frame,
+        // while an idle vCPU still wakes at the exact `earliest_delivery` tick.
+        let delivery_ceiling = earliest_delivery.map(|delivery_icount| {
+            first_boundary_at_or_after(initial_state.current_icount.retired, delivery_icount)
+        });
+        let effective_ceiling = delivery_ceiling.map_or(horizon.icount.retired, |ceiling_icount| {
+            horizon.icount.retired.min(ceiling_icount)
+        });
         let ceiling = authorize_qemu_delivery_ceiling(
             initial_state.current_icount.retired,
             effective_ceiling,
@@ -529,6 +541,14 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
                 operation: "publish scheduler inbox and ceiling",
                 source,
             })?;
+        let (_, _, settlement_sequence) = self
+            .view
+            .node_slot
+            .load_scheduler_advance_publication()
+            .map_err(|source| QemuQuantumError::NodeSlot {
+                operation: "read published scheduler advance",
+                source,
+            })?;
 
         Ok(QemuPendingQuantum {
             initial_state,
@@ -547,6 +567,8 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
                 stop_condition,
             }),
             stop_condition,
+            settlement_sequence,
+            discovery_settlement_snapshot: None,
             operation_start,
             inbound_consumption,
         })
@@ -578,11 +600,17 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
     ) -> Result<QemuQuantumReport, QemuQuantumError> {
         self.record(QemuQuantumOperation::ObservePluginReport);
         let final_snapshot = self.view.node_slot.snapshot();
-        let completed_clamp = completed_quantum_clamp_is_attested(pending, &final_snapshot);
+        let device_completion_deadline = self.view.node_slot.device_completion_deadline_tick();
+        let completed_clamp = completed_quantum_clamp_is_attested(
+            pending,
+            &final_snapshot,
+            device_completion_deadline,
+        );
         let mut final_state = idle_state_from_snapshot(final_snapshot);
         if completed_clamp
             && final_state.next_deadline.is_none()
             && final_snapshot.idle_wake_icount > final_snapshot.current_icount
+            && final_snapshot.idle_wake_icount != crucible_qemu_shmem::IDLE_WAKE_NONE
         {
             // A release-acknowledged clamp may be followed immediately by a
             // vCPU-resume publication. Dispatch remains fenced at the completed
@@ -593,10 +621,21 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
                 retired: final_snapshot.idle_wake_icount,
             });
         }
+        let settled = final_snapshot.settles(pending.ceiling.retired, pending.settlement_sequence)
+            || (final_snapshot.max_advance_icount == pending.ceiling.retired
+                && final_snapshot.settles_current_advance())
+            || pending
+                .discovery_settlement_snapshot
+                .is_some_and(|discovery| {
+                    discovery.settles(pending.ceiling.retired, pending.settlement_sequence)
+                        || (discovery.max_advance_icount == pending.ceiling.retired
+                            && discovery.settles_current_advance())
+                });
         let boundary = classify_quantum_boundary(
             &final_state,
             pending.ceiling.retired,
             pending.stop_condition,
+            settled,
         );
         let stale_next_idle_boundary = pending.stop_condition
             == QemuQuantumStopCondition::NextAuthenticatedIdle
@@ -619,16 +658,23 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         let inbound_frames_consumed =
             self.observe_inbound_consumption(pending, final_state.current_icount.retired)?;
         let emitted_frames = self.drain_emitted_outbound()?;
+        let settled_horizon = settled && pending.ceiling == pending.requested_horizon;
         let outcome = if (matches!(boundary, QuantumBoundary::Paused { .. })
             && pending.stop_condition == QemuQuantumStopCondition::NextAuthenticatedIdle)
             || (completed_clamp
+                && !settled_horizon
                 && final_state.current_icount.retired < pending.requested_horizon.retired)
         {
             AdvanceOutcome::Paused {
                 at: final_state.current_icount,
             }
         } else {
-            quantum_outcome(pending.requested_horizon, pending.ceiling, final_state)?
+            quantum_outcome(
+                pending.requested_horizon,
+                pending.ceiling,
+                final_state,
+                settled,
+            )?
         };
         let operations = self.operation_log[pending.operation_start..].to_vec();
         assert_qemu_quantum_hot_path_is_shmem_only(&operations)?;
@@ -743,6 +789,14 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         let current_icount = self.view.node_slot.snapshot().current_icount;
         validate_frame_delivery_is_future(&entry, current_icount)
             .map_err(|source| QemuQuantumError::Lookahead { source })?;
+        if let Some(&previous) = self.inbound_delivery_ledger.get().back()
+            && entry.delivery_icount < previous.delivery_icount
+        {
+            return Err(QemuQuantumError::InboundDeliveryOrderRegressed {
+                previous,
+                next: entry.delivery_key(),
+            });
+        }
         Ok(entry)
     }
 

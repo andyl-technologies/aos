@@ -596,7 +596,7 @@ fn executor_candidate_publishes_fresh_choices_with_shared_contract_records() {
         .head("fresh-candidate-choice")
         .expect("choice-index head");
     assert_eq!(head.snapshot_id(), published.new_snapshot);
-    let (page, _, _) = repository
+    let page = repository
         .scan_choice_page(head.snapshot().roots().graph, None, 16)
         .expect("choice index page");
     for opportunity in [fresh_id, second_id] {
@@ -1247,4 +1247,366 @@ fn complete_exact_retention_requires_executor_authentication_and_cold_loads_atte
             .snapshot_id(),
         head.snapshot_id()
     );
+}
+
+fn publish_production_v5_exact_checkpoint_closure(
+    repository: &CampaignRepository,
+    label: &[u8],
+    extra_children: impl IntoIterator<Item = (&'static str, ContentId)>,
+) -> (ExactCheckpointId, ContentId, ContentId) {
+    let mut manifest_bytes = b"production exact manifest ".to_vec();
+    manifest_bytes.extend_from_slice(label);
+    let manifest = ContentId::for_bytes(ObjectKind::DeviceState, 1, &manifest_bytes);
+    repository
+        .blobs
+        .put_if_absent(manifest, &BlobHandle::from_bytes(manifest_bytes))
+        .expect("publish production exact manifest");
+
+    let mut leaf_bytes = b"production exact leaf ".to_vec();
+    leaf_bytes.extend_from_slice(label);
+    let leaf = ContentId::for_bytes(ObjectKind::Trace, 1, &leaf_bytes);
+    repository
+        .blobs
+        .put_if_absent(leaf, &BlobHandle::from_bytes(leaf_bytes))
+        .expect("publish production exact leaf");
+
+    let index = ContentEnvelope::new(
+        "crucible.executor.exact-checkpoint-index",
+        1,
+        BTreeSet::from([ContentChild::new("object.0000", leaf).expect("index child")]),
+        b"production exact index".to_vec(),
+    )
+    .expect("production exact index");
+    let index_id = index.content_id(ObjectKind::ExactManifest);
+    repository
+        .blobs
+        .put_if_absent(index_id, &BlobHandle::from_bytes(index.canonical_bytes()))
+        .expect("publish production exact index");
+
+    let mut choice_closure_bytes = b"raw-choice-closure-protocol-bytes:".to_vec();
+    choice_closure_bytes.extend_from_slice(label);
+    let choice_closure = ContentId::for_bytes(ObjectKind::Observation, 1, &choice_closure_bytes);
+    repository
+        .blobs
+        .put_if_absent(
+            choice_closure,
+            &BlobHandle::from_bytes(choice_closure_bytes),
+        )
+        .expect("publish raw choice closure observation leaf");
+
+    let mut replay_oracle_bytes = b"raw-replay-oracle-evidence-protocol-bytes:".to_vec();
+    replay_oracle_bytes.extend_from_slice(label);
+    let replay_oracle = ContentId::for_bytes(ObjectKind::Observation, 1, &replay_oracle_bytes);
+    repository
+        .blobs
+        .put_if_absent(replay_oracle, &BlobHandle::from_bytes(replay_oracle_bytes))
+        .expect("publish raw replay oracle observation leaf");
+
+    let mut children = BTreeSet::from([
+        ContentChild::new("index.0000", index_id).expect("root index child"),
+        ContentChild::new("manifest", manifest).expect("root manifest child"),
+        ContentChild::new("checkpoint-choice-closure", choice_closure)
+            .expect("root choice closure child"),
+        ContentChild::new("replay-oracle-evidence", replay_oracle)
+            .expect("root replay oracle child"),
+    ]);
+    for (role, child_id) in extra_children {
+        children.insert(ContentChild::new(role, child_id).expect("extra child"));
+    }
+
+    let root = ContentEnvelope::new(
+        "crucible.executor.exact-checkpoint-root",
+        5,
+        children,
+        b"production v5 exact checkpoint root".to_vec(),
+    )
+    .expect("production v5 exact checkpoint root");
+    let root_id = root.content_id(ObjectKind::ExactManifest);
+    repository
+        .blobs
+        .put_if_absent(root_id, &BlobHandle::from_bytes(root.canonical_bytes()))
+        .expect("publish production v5 exact checkpoint root");
+
+    (
+        ExactCheckpointId::from_content_id(root_id).expect("production v5 exact checkpoint ID"),
+        choice_closure,
+        replay_oracle,
+    )
+}
+
+#[test]
+fn v5_exact_checkpoint_raw_observation_leaves_round_trip_and_reject_invalid_children() {
+    let (repository, lineage, policy, blobs) = counted_fixture();
+    let campaign = "v5-exact-checkpoint-raw-leaves";
+    let (_, admitted, observation) =
+        admitted_observation_fixture(&repository, &lineage, &policy, campaign);
+    let observed = repository
+        .publish_observation(campaign, admitted.new_snapshot, &observation)
+        .expect("publish observation");
+
+    let fingerprint = CampaignHash::derive("test-finding", b"v5 exact raw leaves");
+    let original = repository
+        .publish_reproduction_artifact(
+            lineage.scenario(),
+            lineage.scenario_content(),
+            observation.child(),
+            observation.child_content(),
+            fingerprint,
+            1,
+            b"v5 original".to_vec(),
+        )
+        .expect("publish original");
+    let final_state = CampaignHash::derive("test-finding", b"v5 final state");
+    let minimization = FindingMinimizationEvidence::new(
+        original,
+        3,
+        b"v5 minimization".to_vec(),
+        vec![FindingMinimizationAttempt::new(
+            0,
+            CampaignHash::derive("test-finding", b"v5 candidate"),
+            CampaignHash::derive("test-finding", b"v5 schedule"),
+            final_state,
+            Some(fingerprint),
+            true,
+        )],
+        final_state,
+    )
+    .expect("minimization evidence");
+    let minimized = repository
+        .publish_minimized_reproduction_artifact(
+            lineage.scenario(),
+            lineage.scenario_content(),
+            observation.child(),
+            observation.child_content(),
+            fingerprint,
+            1,
+            b"v5 minimized".to_vec(),
+            minimization.clone(),
+        )
+        .expect("publish minimized");
+    let signature = FindingSignature::new(
+        FindingKind::Divergence,
+        fingerprint,
+        None,
+        "qemu.v5-exact-raw-leaves".to_owned(),
+        Some(FindingTarget::Configuration(observation.child_content())),
+        BTreeSet::new(),
+    )
+    .expect("signature");
+    let signatures = FindingSignatureMinimizationEvidence::new(
+        &signature,
+        &minimization,
+        vec![Some(signature.clone()), Some(signature.clone())],
+        vec![Some(signature.clone()), Some(signature.clone())],
+    )
+    .expect("signature evidence");
+
+    let checkpoint_blobs = Arc::new(MemoryBlobBackend::new(
+        "v5-exact-checkpoint-source",
+        64 * 1024 * 1024,
+    ));
+    let checkpoint_repository =
+        CampaignRepository::new(checkpoint_blobs.clone(), Arc::new(MemoryRefBackend::new()));
+    let (checkpoint, choice_closure, replay_oracle) =
+        publish_production_v5_exact_checkpoint_closure(&checkpoint_repository, b"valid", []);
+
+    let basis = repository
+        .attempt_retention_policy_basis_at(admitted.new_snapshot, admitted.attempt)
+        .expect("retention policy basis");
+    let make_bundle = |pin: ExactCheckpointId| {
+        let exact_pins = FindingExactPins::new(
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from([pin]),
+            BTreeSet::new(),
+        )
+        .expect("exact pins");
+        let evidence = FindingExactRetentionEvidence::new(
+            vec![FindingExactRetentionCandidate::new(pin, 5)],
+            pin,
+            5,
+            None,
+            exact_pins.clone(),
+        )
+        .expect("exact retention evidence");
+        let retention = FindingExactRetention::new(
+            basis.snapshot(),
+            basis.policy(),
+            basis.admission(),
+            1,
+            FindingExactRetentionDisposition::Complete,
+        )
+        .expect("complete retention");
+        FindingCandidateBundle::new_with_authenticated_exact_retention(
+            crate::FindingCandidateCore::new(
+                observed.observation,
+                signature.clone(),
+                original,
+                minimized,
+                signatures.clone(),
+                exact_pins,
+            ),
+            None,
+            retention,
+            evidence,
+        )
+        .expect("finding candidate bundle")
+    };
+
+    let bundle = make_bundle(checkpoint);
+    let mut authenticator = recording_finding_checkpoint_authenticator(
+        Arc::new(Mutex::new(Vec::new())),
+        64,
+        BTreeMap::from([(checkpoint, 5)]),
+    );
+    authenticator.object_source = Some(Arc::clone(&checkpoint_blobs));
+
+    let bundle_id = repository
+        .publish_finding_candidate_bundle_with_authenticator(&bundle, &authenticator)
+        .expect("publish v5 exact-checkpoint finding bundle");
+    assert!(
+        blobs
+            .contains(choice_closure)
+            .expect("choice closure leaf imported")
+    );
+    assert!(
+        blobs
+            .contains(replay_oracle)
+            .expect("replay oracle leaf imported")
+    );
+    assert_eq!(
+        repository
+            .load_finding_candidate_bundle(bundle_id)
+            .expect("load v5 exact-checkpoint finding bundle"),
+        bundle
+    );
+    repository
+        .verify_campaign_closure(bundle_id.content_id())
+        .expect("verify finding bundle closure with v5 raw observation leaves");
+
+    let incorporated = repository
+        .incorporate_checked_executor_finding_candidate_bundle(
+            campaign,
+            observed.new_snapshot,
+            bundle_id,
+            observed.observation,
+            CampaignHash::derive("test.v5-exact-raw-leaves", b"incorporate"),
+        )
+        .expect("incorporate v5 exact-checkpoint finding bundle");
+    let head = repository.head(campaign).expect("campaign head");
+    repository
+        .verify_campaign_closure(head.snapshot_id().content_id())
+        .expect("verify campaign head closure with v5 raw observation leaves");
+
+    let executable_plan = repository
+        .plan_campaign_archive(
+            head.snapshot_id(),
+            CampaignArchivePolicy::Executable,
+            [],
+            None,
+        )
+        .expect("plan executable archive with v5 raw observation leaves");
+    repository
+        .stage_campaign_archive_metadata(&executable_plan)
+        .expect("stage and inspect executable archive metadata");
+    repository
+        .inspect_campaign_archive(executable_plan.manifest_id())
+        .expect("inspect executable archive with v5 raw observation leaves");
+
+    let debug_plan = repository
+        .plan_campaign_archive(head.snapshot_id(), CampaignArchivePolicy::Debug, [], None)
+        .expect("plan debug archive with v5 raw observation leaves");
+    repository
+        .stage_campaign_archive_metadata(&debug_plan)
+        .expect("stage and inspect debug archive metadata");
+
+    let private = tempfile::tempdir().expect("private v5 archive store");
+    let imported = CampaignRepository::new(
+        Arc::new(DirectoryBlobBackend::new(
+            "private-v5-handoff",
+            private.path().join("objects"),
+        )),
+        Arc::new(DirectoryRefBackend::new(private.path().join("refs"))),
+    );
+    repository
+        .transfer_campaign_archive_objects(
+            &imported,
+            &executable_plan,
+            DurabilityRequirement::new(1, false).expect("private durability"),
+        )
+        .expect("transfer executable archive with v5 raw observation leaves");
+    let handed_off = imported
+        .inspect_archived_exact_finding(executable_plan.manifest_id(), incorporated.finding)
+        .expect("inspect transferred finding with v5 raw observation leaves");
+    assert_eq!(handed_off.exact_pins(), &BTreeSet::from([checkpoint]));
+
+    // Wrong schema version (`Observation` v2) under an otherwise valid v5 role fails closed.
+    let bad_version_bytes = b"raw-observation-wrong-schema-version".to_vec();
+    let bad_version_leaf = ContentId::for_bytes(ObjectKind::Observation, 2, &bad_version_bytes);
+    checkpoint_repository
+        .blobs
+        .put_if_absent(bad_version_leaf, &BlobHandle::from_bytes(bad_version_bytes))
+        .expect("store wrong-schema observation leaf");
+    let bad_version_root = ContentEnvelope::new(
+        "crucible.executor.exact-checkpoint-root",
+        5,
+        BTreeSet::from([
+            ContentChild::new("checkpoint-choice-closure", bad_version_leaf)
+                .expect("bad version child"),
+        ]),
+        b"bad version root".to_vec(),
+    )
+    .expect("bad version root envelope");
+    let bad_version_root_id = bad_version_root.content_id(ObjectKind::ExactManifest);
+    checkpoint_repository
+        .blobs
+        .put_if_absent(
+            bad_version_root_id,
+            &BlobHandle::from_bytes(bad_version_root.canonical_bytes()),
+        )
+        .expect("store bad version root");
+    let bad_version_checkpoint =
+        ExactCheckpointId::from_content_id(bad_version_root_id).expect("bad version checkpoint");
+    let bad_version_bundle = make_bundle(bad_version_checkpoint);
+    let mut bad_version_auth = recording_finding_checkpoint_authenticator(
+        Arc::new(Mutex::new(Vec::new())),
+        64,
+        BTreeMap::from([(bad_version_checkpoint, 5)]),
+    );
+    bad_version_auth.object_source = Some(Arc::clone(&checkpoint_blobs));
+    assert!(matches!(
+        repository.publish_finding_candidate_bundle_with_authenticator(
+            &bad_version_bundle,
+            &bad_version_auth
+        ),
+        Err(CampaignRepositoryError::Integrity {
+            reason: "finding-exact-pin-closure-kind"
+        })
+    ));
+
+    // Unrelated child role ("evil") with `Observation` v1 fails closed.
+    let evil_leaf_bytes = b"raw-observation-evil-role".to_vec();
+    let evil_leaf = ContentId::for_bytes(ObjectKind::Observation, 1, &evil_leaf_bytes);
+    checkpoint_repository
+        .blobs
+        .put_if_absent(evil_leaf, &BlobHandle::from_bytes(evil_leaf_bytes))
+        .expect("store evil role observation leaf");
+    let (evil_checkpoint, _, _) = publish_production_v5_exact_checkpoint_closure(
+        &checkpoint_repository,
+        b"evil-role",
+        [("evil", evil_leaf)],
+    );
+    let evil_bundle = make_bundle(evil_checkpoint);
+    let mut evil_auth = recording_finding_checkpoint_authenticator(
+        Arc::new(Mutex::new(Vec::new())),
+        64,
+        BTreeMap::from([(evil_checkpoint, 5)]),
+    );
+    evil_auth.object_source = Some(Arc::clone(&checkpoint_blobs));
+    assert!(matches!(
+        repository.publish_finding_candidate_bundle_with_authenticator(&evil_bundle, &evil_auth),
+        Err(CampaignRepositoryError::Integrity {
+            reason: "finding-exact-pin-closure-kind"
+        })
+    ));
 }

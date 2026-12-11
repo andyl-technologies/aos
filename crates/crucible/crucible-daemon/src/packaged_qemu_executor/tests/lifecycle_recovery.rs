@@ -282,6 +282,7 @@ fn operational_phase_uses_exact_actor_ownership_and_durable_phase() {
         daemon_epoch: epoch,
         execution,
         checkpoint,
+        phase: crate::PausedCheckpointPhase::Promoted,
         promotion_basis: None,
     };
     assert_eq!(

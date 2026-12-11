@@ -74,29 +74,13 @@ impl CreateCampaignRequest {
     pub const fn policy(&self) -> &CampaignPolicy {
         &self.policy
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("create-campaign", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded creation request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, semantically invalid, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "create-campaign-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(CreateCampaignRequest, "create-campaign");
+impl_canonical_service_message!(
+    CreateCampaignRequest,
+    "create-campaign-request-encoded-bytes"
+);
 
 impl Canonical for CreateCampaignRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -198,23 +182,12 @@ impl CreateCampaignResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input. Use [`Self::validate_for`] before exposing it.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "create-campaign-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    CreateCampaignResponse,
+    "create-campaign-response-encoded-bytes"
+);
 
 impl Canonical for CreateCampaignResponse {
     fn encode(&self, encoder: &mut Encoder) {

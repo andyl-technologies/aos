@@ -42,25 +42,32 @@ pub(super) fn track_instruction_result(
     Ok(())
 }
 
+/// Replay progress extracted while translating one instruction evidence record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InstructionEventProgress {
+    pub(super) replay_ordinal: u32,
+    pub(super) replay_total: u32,
+    pub(super) outcome: FaultInstructionEvidenceOutcomeV1,
+    pub(super) mutation_kind: FaultInstructionMutationKindV1,
+}
+
 /// Advances exact replay-event correlation and releases terminal one-shot state.
 pub(super) fn track_instruction_event(
     commands: &mut BTreeMap<u64, InstructionCommandExpectation>,
     command_sequence: u64,
-    payload: &[u8],
+    progress: InstructionEventProgress,
 ) -> Result<(), FaultCommandBridgeError> {
-    let evidence = FaultInstructionEvidenceV1::decode(payload)
-        .map_err(|_source| FaultCommandBridgeError::InstructionEvidence)?;
     let command = commands
         .get_mut(&command_sequence)
         .ok_or(FaultCommandBridgeError::InstructionEvidence)?;
-    if evidence.replay_ordinal != command.next_replay_ordinal
-        || evidence.replay_total != command.replay_total
+    if progress.replay_ordinal != command.next_replay_ordinal
+        || progress.replay_total != command.replay_total
     {
         return Err(FaultCommandBridgeError::InstructionEvidence);
     }
-    let terminal = evidence.outcome != FaultInstructionEvidenceOutcomeV1::Applied
-        || evidence.mutation_kind != FaultInstructionMutationKindV1::Replay
-        || evidence.replay_ordinal == evidence.replay_total;
+    let terminal = progress.outcome != FaultInstructionEvidenceOutcomeV1::Applied
+        || progress.mutation_kind != FaultInstructionMutationKindV1::Replay
+        || progress.replay_ordinal == progress.replay_total;
     if terminal {
         if command.operation == NodeFaultOperationV1::Apply {
             commands.remove(&command_sequence);

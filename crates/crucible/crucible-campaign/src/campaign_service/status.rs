@@ -251,29 +251,13 @@ impl GetCampaignStatusRequest {
     pub const fn snapshot(&self) -> CampaignSnapshotId {
         self.snapshot
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-status", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded status request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-status-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignStatusRequest, "get-campaign-status");
+impl_canonical_service_message!(
+    GetCampaignStatusRequest,
+    "get-campaign-status-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignStatusRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -841,24 +825,12 @@ impl GetCampaignStatusResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded status response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Exact request validation remains
-    /// required.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-status-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    GetCampaignStatusResponse,
+    "get-campaign-status-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignStatusResponse {
     fn encode(&self, encoder: &mut Encoder) {

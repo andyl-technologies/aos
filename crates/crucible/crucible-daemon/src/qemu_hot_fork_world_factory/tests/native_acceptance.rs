@@ -49,6 +49,25 @@ const NATIVE_TERMINAL_MARGIN_NANOS: u64 = 30_000_000_000;
 const NATIVE_RUN_CEILING_TICKS: u64 = (scenario::REACTIVATION_NANOS + NATIVE_TERMINAL_MARGIN_NANOS)
     * crucible_engine::SIM_TICKS_PER_NS;
 
+fn native_shutdown_policy() -> crucible_qemu_host::QemuShutdownPolicy {
+    crucible_qemu_host::QemuShutdownPolicy {
+        control_quit_wait: Duration::from_secs(2),
+        qmp_quit_wait: Duration::from_secs(2),
+        sigterm_wait: Duration::from_secs(2),
+        sigkill_wait: Duration::from_secs(2),
+        reap_wait: Duration::from_secs(2),
+    }
+}
+
+fn native_async_driver_policy() -> crucible_qemu_host::QemuAsyncDriverPolicy {
+    crucible_qemu_host::QemuAsyncDriverPolicy::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+    )
+}
+
 fn native_execution_context(
     input: &CrucibleAttemptExecution,
     execution_byte: u8,
@@ -340,8 +359,8 @@ fn production_factory_forks_complete_live_world_atomically() {
         provider,
         ComposedQemuAttemptResourceGuardFactory::new(target_host),
         paths.run_state_root.join("target"),
-        crucible_qemu_host::QemuShutdownPolicy::fast_test(),
-        crucible_qemu_host::QemuAsyncDriverPolicy::fast_test(),
+        native_shutdown_policy(),
+        native_async_driver_policy(),
     );
     assert!(factory.sources.available());
     let fork_started = operational_monotonic_nanoseconds();
@@ -431,7 +450,22 @@ fn production_factory_forks_complete_live_world_atomically() {
             .get(node)
             .expect("running child omitted its baseline fingerprint");
         if node == &advanced_node.node {
+            assert!(
+                after.at > before.at,
+                "advanced child virtual time did not advance"
+            );
             assert_ne!(&after, before, "advanced child fingerprint did not change");
+        } else if after.at > before.at {
+            // Host-concurrent causal catchup may also advance a peer sibling to
+            // the same quantum frontier when the primary node crosses its time.
+            assert!(
+                after.at.ticks <= child_frontier,
+                "caught-up running sibling exceeded resumed quantum frontier"
+            );
+            assert_ne!(
+                &after, before,
+                "caught-up running sibling fingerprint did not change"
+            );
         } else {
             assert_eq!(&after, before, "non-advanced running sibling changed");
         }

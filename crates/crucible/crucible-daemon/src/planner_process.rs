@@ -21,15 +21,23 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::time::Timespec;
 
 use crate::supervision::ProcessDeadline;
 
@@ -40,7 +48,10 @@ use crucible_campaign::{
     SupervisedPlannerExecution,
 };
 
+// crucible-lint: allow rust-allow -- one-shot owner methods remain active for direct subprocess regressions while production supervision uses the bounded persistent worker owner.
+#[cfg_attr(not(test), allow(dead_code))]
 mod owner;
+#[cfg(test)]
 mod pipes;
 
 const FRAME_MAGIC: &[u8; 8] = b"CRUCPP01";
@@ -53,8 +64,12 @@ const MAX_EXECUTABLE_PATH_BYTES: usize = 4_095;
 const MIN_EXECUTION_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_EXECUTION_TIMEOUT: Duration = Duration::from_secs(60);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const PERSISTENT_CLEANUP_WAIT: Duration = Duration::from_secs(1);
+const PERSISTENT_CLEANUP_RETRY: Duration = Duration::from_millis(10);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_PERSISTENT_WORKER_REQUESTS: usize = 1_000;
 const WORKER_PEAK_RSS_PREFIX: &str = "campaign_planner_worker_vm_hwm_kib=";
+const CANONICAL_PLANNER_WORKER_PERSISTENT_ENV: &str = "CRUCIBLE_PLANNER_WORKER_PERSISTENT";
 
 /// Hidden argument selecting the one-request canonical planner worker.
 pub const CANONICAL_PLANNER_WORKER_ARGUMENT: &str = "__crucible-campaign-planner-worker-v1";
@@ -150,8 +165,17 @@ impl CanonicalPlannerProcessCancellation {
 pub struct CanonicalPlannerProcessSupervisor {
     config: CanonicalPlannerProcessConfig,
     canceled: Arc<AtomicBool>,
-    process_owner: Option<owner::ProcessOwner>,
+    worker_owner: Option<PersistentWorkerOwner>,
+    worker_pipes: Option<PersistentWorkerPipes>,
     worker_peak_rss_observer: Option<Arc<AtomicU64>>,
+}
+
+impl Drop for CanonicalPlannerProcessSupervisor {
+    fn drop(&mut self) {
+        // Drop pipes before the owner so stdin closes immediately while the
+        // owner signals SIGKILL to the worker's process group and reaps it.
+        self.worker_pipes = None;
+    }
 }
 
 impl CanonicalPlannerProcessSupervisor {
@@ -165,7 +189,8 @@ impl CanonicalPlannerProcessSupervisor {
             Self {
                 config,
                 canceled: Arc::clone(&canceled),
-                process_owner: None,
+                worker_owner: None,
+                worker_pipes: None,
                 worker_peak_rss_observer: None,
             },
             CanonicalPlannerProcessCancellation { canceled },
@@ -182,14 +207,87 @@ impl CanonicalPlannerProcessSupervisor {
         self
     }
 
+    fn retire_worker(&mut self) -> Result<(), CanonicalPlannerProcessError> {
+        self.worker_pipes = None;
+        if let Some(owner) = self.worker_owner.as_ref() {
+            owner.kill_and_reap()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_persistent_worker(
+        &mut self,
+        executable_before: &fs::Metadata,
+    ) -> Result<(), CanonicalPlannerProcessError> {
+        if self.worker_owner.is_none() {
+            self.worker_owner = Some(PersistentWorkerOwner::new()?);
+        }
+
+        let reusable = if let (Some(owner), Some(pipes)) =
+            (self.worker_owner.as_ref(), self.worker_pipes.as_ref())
+        {
+            pipes.executable_dev == executable_before.dev()
+                && pipes.executable_ino == executable_before.ino()
+                && pipes.requests_served < MAX_PERSISTENT_WORKER_REQUESTS
+                && owner.observe_exit()?.is_none()
+        } else {
+            false
+        };
+
+        if reusable {
+            return Ok(());
+        }
+
+        if self.worker_pipes.is_some() {
+            self.retire_worker()?;
+        }
+
+        let mut command = Command::new(&self.config.executable);
+        command
+            .arg(CANONICAL_PLANNER_WORKER_ARGUMENT)
+            .env_clear()
+            .env(CANONICAL_PLANNER_WORKER_PERSISTENT_ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if self.worker_peak_rss_observer.is_some() {
+            command.env(CANONICAL_PLANNER_WORKER_RSS_ENV, "1");
+        }
+
+        let owner = self.worker_owner.as_ref().ok_or(
+            CanonicalPlannerProcessError::InvalidConfiguration(
+                "canonical planner owner is unavailable",
+            ),
+        )?;
+        let pipes = owner.spawn_worker(
+            &mut command,
+            executable_before.dev(),
+            executable_before.ino(),
+        )?;
+        self.worker_pipes = Some(pipes);
+
+        if let Err(error) = revalidate_executable(&self.config.executable, executable_before) {
+            self.retire_worker()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn execute_request(
         &mut self,
         request: &PlannerRequest,
     ) -> Result<PlannerEngineOutput, CanonicalPlannerProcessError> {
         if self.canceled.load(Ordering::Acquire) {
+            let _ = self.retire_worker();
             return Err(CanonicalPlannerProcessError::Canceled);
         }
-        let executable_before = authenticated_executable(&self.config.executable)?;
+        let executable_before = match authenticated_executable(&self.config.executable) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.retire_worker()?;
+                return Err(error);
+            }
+        };
         let request_bytes = request.canonical_bytes();
         if request_bytes.len() > MAX_PLANNER_COMPONENT_MESSAGE_BYTES {
             return Err(CanonicalPlannerProcessError::InvalidRequest(
@@ -202,48 +300,93 @@ impl CanonicalPlannerProcessSupervisor {
             ),
         )?;
 
-        if self.process_owner.is_none() {
-            self.process_owner = Some(owner::ProcessOwner::new()?);
-        }
-        let process_owner = self.process_owner.as_ref().ok_or(
-            CanonicalPlannerProcessError::InvalidConfiguration(
-                "canonical planner owner is unavailable",
-            ),
-        )?;
-        let mut command = Command::new(&self.config.executable);
-        command
-            .arg(CANONICAL_PLANNER_WORKER_ARGUMENT)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if self.worker_peak_rss_observer.is_some() {
-            command.env(CANONICAL_PLANNER_WORKER_RSS_ENV, "1");
-        }
-        let (status, stdout, stderr) = process_owner.run(&mut command, |child| {
-            revalidate_executable(&self.config.executable, &executable_before)?;
-            pipes::exchange(child, &request_bytes, deadline, &self.canceled)
-        })?;
-        if !status.success() {
-            return Err(worker_failed(status, stderr));
-        }
+        self.ensure_persistent_worker(&executable_before)?;
 
-        let (kind, body) = parse_frame(&stdout.bytes)?;
+        let expect_rss = self.worker_peak_rss_observer.is_some();
+        let exchange_result = {
+            let owner = self.worker_owner.as_ref().ok_or(
+                CanonicalPlannerProcessError::InvalidConfiguration(
+                    "canonical planner owner is unavailable",
+                ),
+            )?;
+            let pipes = self.worker_pipes.as_mut().ok_or(
+                CanonicalPlannerProcessError::InvalidConfiguration(
+                    "canonical planner worker pipes are unavailable",
+                ),
+            )?;
+            let mut unwind_guard = owner.arm_unwind_cleanup();
+            let result = exchange_persistent(
+                owner,
+                pipes,
+                &request_bytes,
+                deadline,
+                &self.canceled,
+                expect_rss,
+            );
+            unwind_guard.disarm();
+            result
+        };
+
+        let (stdout, stderr) = match exchange_result {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                // Cleanup failure takes precedence over an execution error so
+                // no subsequent call can overlap an unreaped process group.
+                self.retire_worker()?;
+                return Err(error);
+            }
+        };
+
+        let (kind, body) = match parse_frame(&stdout.bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.retire_worker()?;
+                return Err(error);
+            }
+        };
         match kind {
             PROPOSAL_KIND => {
-                let proposal = PlannerStepProposal::from_canonical_bytes(body)?;
+                let proposal = match PlannerStepProposal::from_canonical_bytes(body) {
+                    Ok(proposal) => proposal,
+                    Err(error) => {
+                        self.retire_worker()?;
+                        return Err(error.into());
+                    }
+                };
                 if let Some(observer) = &self.worker_peak_rss_observer {
-                    let peak_rss_kib = parse_worker_peak_rss(&stderr)?;
+                    let peak_rss_kib = match parse_worker_peak_rss(&stderr) {
+                        Ok(peak_rss_kib) => peak_rss_kib,
+                        Err(error) => {
+                            self.retire_worker()?;
+                            return Err(error);
+                        }
+                    };
                     observer.fetch_max(peak_rss_kib, Ordering::Release);
+                }
+
+                let reached_request_limit = if let Some(pipes) = self.worker_pipes.as_mut() {
+                    pipes.requests_served = pipes.requests_served.saturating_add(1);
+                    pipes.requests_served >= MAX_PERSISTENT_WORKER_REQUESTS
+                } else {
+                    false
+                };
+                if reached_request_limit {
+                    self.retire_worker()?;
                 }
                 Ok(PlannerEngineOutput::new(proposal))
             }
-            REJECTION_KIND => Err(CanonicalPlannerProcessError::WorkerRejected(
-                String::from_utf8_lossy(body).into_owned(),
-            )),
-            _ => Err(CanonicalPlannerProcessError::ProtocolViolation(
-                "canonical planner returned an unexpected frame kind",
-            )),
+            REJECTION_KIND => {
+                self.retire_worker()?;
+                Err(CanonicalPlannerProcessError::WorkerRejected(
+                    String::from_utf8_lossy(body).into_owned(),
+                ))
+            }
+            _ => {
+                self.retire_worker()?;
+                Err(CanonicalPlannerProcessError::ProtocolViolation(
+                    "canonical planner returned an unexpected frame kind",
+                ))
+            }
         }
     }
 
@@ -383,11 +526,15 @@ pub enum CanonicalPlannerProcessError {
     },
 }
 
-/// Serves one canonical planner process request over arbitrary byte streams.
+/// Serves canonical planner process requests over arbitrary byte streams.
 ///
-/// The worker owns no planner authority and returns only an unauthenticated
-/// proposal or bounded rejection. The parent is responsible for deadline,
-/// cancellation, metering, validation, and authentication.
+/// In default one-shot mode, serves exactly one request frame and rejects
+/// trailing bytes. When `CRUCIBLE_PLANNER_WORKER_PERSISTENT=1` is set by the
+/// supervisor, serves up to `MAX_PERSISTENT_WORKER_REQUESTS` sequential
+/// requests until clean EOF or limit completion. The worker owns no planner
+/// authority and returns only an unauthenticated proposal or bounded rejection.
+/// The parent is responsible for deadline, cancellation, metering, validation,
+/// and authentication.
 ///
 /// # Errors
 ///
@@ -398,6 +545,19 @@ pub fn serve_canonical_planner_process_once(
     mut input: impl Read,
     mut output: impl Write,
 ) -> io::Result<()> {
+    let report_rss = std::env::var_os(CANONICAL_PLANNER_WORKER_RSS_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"));
+    if std::env::var_os(CANONICAL_PLANNER_WORKER_PERSISTENT_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return serve_canonical_planner_process_persistent(
+            input,
+            output,
+            MAX_PERSISTENT_WORKER_REQUESTS,
+            report_rss,
+        );
+    }
+
     let (kind, request_bytes) = read_frame(&mut input)?;
     if kind != REQUEST_KIND {
         return Err(io::Error::new(
@@ -412,11 +572,40 @@ pub fn serve_canonical_planner_process_once(
             "canonical planner worker received trailing input",
         ));
     }
-    let request = match PlannerRequest::from_canonical_bytes(&request_bytes) {
+    serve_canonical_planner_request(&request_bytes, &mut output, report_rss)
+}
+
+fn serve_canonical_planner_process_persistent(
+    mut input: impl Read,
+    mut output: impl Write,
+    max_requests: usize,
+    report_rss: bool,
+) -> io::Result<()> {
+    for _ in 0..max_requests {
+        let Some((kind, request_bytes)) = read_frame_or_eof(&mut input)? else {
+            return Ok(());
+        };
+        if kind != REQUEST_KIND {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "canonical planner worker expected a request frame",
+            ));
+        }
+        serve_canonical_planner_request(&request_bytes, &mut output, report_rss)?;
+    }
+    Ok(())
+}
+
+fn serve_canonical_planner_request(
+    request_bytes: &[u8],
+    output: &mut impl Write,
+    report_rss: bool,
+) -> io::Result<()> {
+    let request = match PlannerRequest::from_canonical_bytes(request_bytes) {
         Ok(request) => request,
         Err(error) => {
             let rejection = bounded_rejection(&error.to_string());
-            return write_frame(&mut output, REJECTION_KIND, rejection.as_bytes());
+            return write_frame(output, REJECTION_KIND, rejection.as_bytes());
         }
     };
     let result = if CanonicalFrontierPlanner::supports_descriptor(request.engine())
@@ -438,21 +627,17 @@ pub fn serve_canonical_planner_process_once(
     };
     match result {
         Ok(result) => {
-            write_frame(
-                &mut output,
-                PROPOSAL_KIND,
-                &result.proposal().canonical_bytes(),
-            )?;
-            if std::env::var_os(CANONICAL_PLANNER_WORKER_RSS_ENV).as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-            {
+            // Emit and flush the peak-RSS diagnostic before the stdout frame so
+            // a persistent supervisor polling both pipes observes the report on
+            // the same wakeup as the proposal frame.
+            if report_rss {
                 report_worker_peak_rss(io::stderr().lock())?;
             }
-            Ok(())
+            write_frame(output, PROPOSAL_KIND, &result.proposal().canonical_bytes())
         }
         Err(error) => {
             let rejection = bounded_rejection(&error.to_string());
-            write_frame(&mut output, REJECTION_KIND, rejection.as_bytes())
+            write_frame(output, REJECTION_KIND, rejection.as_bytes())
         }
     }
 }
@@ -460,7 +645,8 @@ pub fn serve_canonical_planner_process_once(
 fn report_worker_peak_rss(mut diagnostic: impl Write) -> io::Result<()> {
     let status = fs::read_to_string("/proc/self/status")?;
     let peak_rss_kib = parse_linux_peak_rss(&status)?;
-    writeln!(diagnostic, "{WORKER_PEAK_RSS_PREFIX}{peak_rss_kib}")
+    writeln!(diagnostic, "{WORKER_PEAK_RSS_PREFIX}{peak_rss_kib}")?;
+    diagnostic.flush()
 }
 
 fn parse_linux_peak_rss(status: &str) -> io::Result<u64> {
@@ -632,6 +818,537 @@ fn worker_failed(status: ExitStatus, stderr: CapturedOutput) -> CanonicalPlanner
 
 fn process_io(operation: &'static str, source: io::Error) -> CanonicalPlannerProcessError {
     CanonicalPlannerProcessError::Io { operation, source }
+}
+
+fn read_frame_or_eof(reader: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut header = [0_u8; FRAME_HEADER_BYTES];
+    let mut filled = 0;
+    while filled < FRAME_HEADER_BYTES {
+        match reader.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "canonical planner frame header was truncated",
+                ));
+            }
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if &header[..8] != FRAME_MAGIC || header[9..12] != [0, 0, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "canonical planner frame header is invalid",
+        ));
+    }
+    let length = u32::from_be_bytes(
+        header[12..16]
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"))?,
+    ) as usize;
+    if length > MAX_PLANNER_COMPONENT_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "canonical planner frame body exceeds 64 MiB",
+        ));
+    }
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body)?;
+    Ok(Some((header[8], body)))
+}
+
+#[derive(Default)]
+struct PersistentWorkerState {
+    child: Option<Child>,
+    reap_requested: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct PersistentWorkerShared {
+    state: Mutex<PersistentWorkerState>,
+    changed: Condvar,
+}
+
+struct PersistentWorkerPipes {
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+    executable_dev: u64,
+    executable_ino: u64,
+    requests_served: usize,
+}
+
+struct PersistentWorkerOwner {
+    shared: Arc<PersistentWorkerShared>,
+}
+
+struct UnwindCleanupGuard<'a> {
+    shared: &'a PersistentWorkerShared,
+    armed: bool,
+}
+
+impl UnwindCleanupGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnwindCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.reap_requested = true;
+            self.shared.changed.notify_all();
+        }
+    }
+}
+
+impl PersistentWorkerOwner {
+    fn new() -> Result<Self, CanonicalPlannerProcessError> {
+        let shared = Arc::new(PersistentWorkerShared::default());
+        let worker = Arc::clone(&shared);
+        thread::Builder::new()
+            .name(String::from("crucible-planner-reaper"))
+            .spawn(move || persistent_reap_loop(worker))
+            .map_err(|source| process_io("spawn-canonical-planner-reaper", source))?;
+        Ok(Self { shared })
+    }
+
+    fn arm_unwind_cleanup(&self) -> UnwindCleanupGuard<'_> {
+        UnwindCleanupGuard {
+            shared: &self.shared,
+            armed: true,
+        }
+    }
+
+    fn spawn_worker(
+        &self,
+        command: &mut Command,
+        executable_dev: u64,
+        executable_ino: u64,
+    ) -> Result<PersistentWorkerPipes, CanonicalPlannerProcessError> {
+        let mut state = self.shared.state.lock().map_err(|_| {
+            CanonicalPlannerProcessError::InvalidConfiguration(
+                "canonical planner owner is poisoned",
+            )
+        })?;
+        if state.child.is_some() || state.closed {
+            return Err(CanonicalPlannerProcessError::CleanupPending);
+        }
+        let mut child = command
+            .process_group(0)
+            .spawn()
+            .map_err(|source| process_io("spawn-canonical-planner", source))?;
+        let pipes = match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
+            (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+            _ => {
+                state.child = Some(child);
+                state.reap_requested = true;
+                self.shared.changed.notify_all();
+                drop(state);
+                self.wait_reaped()?;
+                return Err(CanonicalPlannerProcessError::InvalidConfiguration(
+                    "canonical planner child pipe is unavailable",
+                ));
+            }
+        };
+        let (stdin, stdout, stderr) = pipes;
+        let setup_result = set_nonblocking(&stdin)
+            .and_then(|()| set_nonblocking(&stdout))
+            .and_then(|()| set_nonblocking(&stderr));
+        state.child = Some(child);
+        if let Err(error) = setup_result {
+            drop((stdin, stdout, stderr));
+            state.reap_requested = true;
+            self.shared.changed.notify_all();
+            drop(state);
+            self.wait_reaped()?;
+            return Err(error);
+        }
+        Ok(PersistentWorkerPipes {
+            stdin,
+            stdout,
+            stderr,
+            executable_dev,
+            executable_ino,
+            requests_served: 0,
+        })
+    }
+
+    fn observe_exit(&self) -> Result<Option<ExitStatus>, CanonicalPlannerProcessError> {
+        let state = self.shared.state.lock().map_err(|_| {
+            CanonicalPlannerProcessError::InvalidConfiguration(
+                "canonical planner owner is poisoned",
+            )
+        })?;
+        let Some(child) = state.child.as_ref() else {
+            return Ok(None);
+        };
+        owner::observe_exit(child).map_err(|source| process_io("poll-canonical-planner", source))
+    }
+
+    fn kill_and_reap(&self) -> Result<(), CanonicalPlannerProcessError> {
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.child.is_none() {
+                return Ok(());
+            }
+            state.reap_requested = true;
+            self.shared.changed.notify_all();
+        }
+        self.wait_reaped()
+    }
+
+    fn wait_reaped(&self) -> Result<(), CanonicalPlannerProcessError> {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, PERSISTENT_CLEANUP_WAIT, |state| {
+                state.child.is_some()
+            })
+            .unwrap_or_else(|error| error.into_inner());
+        if state.child.is_some() {
+            Err(CanonicalPlannerProcessError::CleanupPending)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for PersistentWorkerOwner {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.closed = true;
+        state.reap_requested = true;
+        self.shared.changed.notify_all();
+        let (_state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, PERSISTENT_CLEANUP_WAIT, |state| {
+                state.child.is_some()
+            })
+            .unwrap_or_else(|error| error.into_inner());
+    }
+}
+
+fn persistent_reap_loop(shared: Arc<PersistentWorkerShared>) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    loop {
+        if !state.reap_requested && !state.closed {
+            state = shared
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+            continue;
+        }
+        let completed = match state.child.as_mut() {
+            None => true,
+            Some(child) => reap_process_group_once(child),
+        };
+        if completed {
+            state.child = None;
+            state.reap_requested = false;
+            shared.changed.notify_all();
+            if state.closed {
+                return;
+            }
+        } else {
+            let (next, _) = shared
+                .changed
+                .wait_timeout(state, PERSISTENT_CLEANUP_RETRY)
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+        }
+    }
+}
+
+fn reap_process_group_once(child: &mut Child) -> bool {
+    let Some(pid) = Pid::from_raw(child.id() as i32) else {
+        return false;
+    };
+    // Keep the process-group leader waitable until after SIGKILL so a recycled
+    // PID cannot identify an unrelated process group.
+    match kill_process_group(pid, Signal::KILL) {
+        Ok(()) | Err(Errno::SRCH) => {}
+        Err(_) => return false,
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+fn set_nonblocking(fd: &impl AsFd) -> Result<(), CanonicalPlannerProcessError> {
+    fcntl_getfl(fd)
+        .and_then(|flags| fcntl_setfl(fd, flags | OFlags::NONBLOCK))
+        .map_err(|source| process_io("configure-canonical-planner-pipe", source.into()))
+}
+
+fn check_persistent_boundary(
+    deadline: ProcessDeadline,
+    canceled: &AtomicBool,
+) -> Result<(), CanonicalPlannerProcessError> {
+    if canceled.load(Ordering::Acquire) {
+        return Err(CanonicalPlannerProcessError::Canceled);
+    }
+    if deadline.expired() {
+        return Err(CanonicalPlannerProcessError::TimedOut);
+    }
+    Ok(())
+}
+
+fn retryable_pipe_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+struct PersistentStderrCapture {
+    output: CapturedOutput,
+    maximum: usize,
+    eof: bool,
+}
+
+impl PersistentStderrCapture {
+    fn new(maximum: usize) -> Self {
+        Self {
+            output: CapturedOutput {
+                bytes: Vec::with_capacity(maximum.min(4 * 1024)),
+                overflow: false,
+            },
+            maximum,
+            eof: false,
+        }
+    }
+
+    fn read_once(&mut self, reader: &mut impl Read) -> io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut buffer = [0_u8; 4 * 1024];
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                self.eof = true;
+                Ok(true)
+            }
+            Ok(count) => {
+                let retained = count.min(self.maximum.saturating_sub(self.output.bytes.len()));
+                self.output.bytes.extend_from_slice(&buffer[..retained]);
+                self.output.overflow |= retained != count;
+                Ok(true)
+            }
+            Err(error) if retryable_pipe_io(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn exchange_persistent(
+    owner: &PersistentWorkerOwner,
+    pipes: &mut PersistentWorkerPipes,
+    request: &[u8],
+    deadline: ProcessDeadline,
+    canceled: &AtomicBool,
+    expect_rss: bool,
+) -> Result<(CapturedOutput, CapturedOutput), CanonicalPlannerProcessError> {
+    let mut request_frame = Vec::with_capacity(FRAME_HEADER_BYTES + request.len());
+    write_frame(&mut request_frame, REQUEST_KIND, request)
+        .map_err(|source| process_io("frame-canonical-planner-request", source))?;
+
+    let max_response_bytes = FRAME_HEADER_BYTES + MAX_PLANNER_COMPONENT_MESSAGE_BYTES;
+    let mut written = 0;
+    let mut write_broken_pipe = false;
+    let mut stdout_bytes = Vec::with_capacity(4 * 1024);
+    let mut stdout_eof = false;
+    let mut expected_len: Option<usize> = None;
+    let mut frame_kind: Option<u8> = None;
+    let mut diagnostic = PersistentStderrCapture::new(MAX_STDERR_BYTES);
+    let mut status: Option<ExitStatus> = None;
+    let mut read_buf = [0_u8; 16 * 1024];
+
+    loop {
+        check_persistent_boundary(deadline, canceled)?;
+        let mut progressed = false;
+
+        if written < request_frame.len() && !write_broken_pipe {
+            match pipes.stdin.write(&request_frame[written..]) {
+                Ok(0) => {
+                    return Err(process_io(
+                        "write-canonical-planner-request",
+                        io::ErrorKind::WriteZero.into(),
+                    ));
+                }
+                Ok(count) => {
+                    written += count;
+                    progressed = true;
+                }
+                Err(error) if retryable_pipe_io(&error) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    write_broken_pipe = true;
+                    progressed = true;
+                }
+                Err(source) => return Err(process_io("write-canonical-planner-request", source)),
+            }
+        }
+
+        if !stdout_eof {
+            match pipes.stdout.read(&mut read_buf) {
+                Ok(0) => {
+                    stdout_eof = true;
+                    progressed = true;
+                }
+                Ok(count) => {
+                    progressed = true;
+                    if stdout_bytes.len().saturating_add(count) > max_response_bytes {
+                        return Err(CanonicalPlannerProcessError::OutputLimitExceeded);
+                    }
+                    stdout_bytes.extend_from_slice(&read_buf[..count]);
+                    if expected_len.is_none() && stdout_bytes.len() >= FRAME_HEADER_BYTES {
+                        if &stdout_bytes[..8] != FRAME_MAGIC || stdout_bytes[9..12] != [0, 0, 0] {
+                            return Err(CanonicalPlannerProcessError::ProtocolViolation(
+                                "canonical planner response header is invalid",
+                            ));
+                        }
+                        let kind = stdout_bytes[8];
+                        let body_len =
+                            u32::from_be_bytes(stdout_bytes[12..16].try_into().map_err(|_| {
+                                CanonicalPlannerProcessError::ProtocolViolation(
+                                    "canonical planner response length is invalid",
+                                )
+                            })?) as usize;
+                        if body_len > MAX_PLANNER_COMPONENT_MESSAGE_BYTES {
+                            return Err(CanonicalPlannerProcessError::ProtocolViolation(
+                                "canonical planner response body length is invalid",
+                            ));
+                        }
+                        if kind == REJECTION_KIND && body_len > MAX_REJECTION_BYTES {
+                            return Err(CanonicalPlannerProcessError::ProtocolViolation(
+                                "canonical planner rejection exceeds 4 KiB",
+                            ));
+                        }
+                        expected_len = Some(FRAME_HEADER_BYTES.saturating_add(body_len));
+                        frame_kind = Some(kind);
+                    }
+                    if let Some(expected) = expected_len
+                        && stdout_bytes.len() > expected
+                    {
+                        return Err(CanonicalPlannerProcessError::ProtocolViolation(
+                            "canonical planner response body length is invalid",
+                        ));
+                    }
+                }
+                Err(error) if retryable_pipe_io(&error) => {}
+                Err(source) => return Err(process_io("read-canonical-planner-response", source)),
+            }
+        }
+
+        progressed |= diagnostic
+            .read_once(&mut pipes.stderr)
+            .map_err(|source| process_io("read-canonical-planner-stderr", source))?;
+
+        let frame_complete = written == request_frame.len()
+            && expected_len.is_some_and(|expected| stdout_bytes.len() == expected);
+        let rss_complete = !expect_rss
+            || frame_kind != Some(PROPOSAL_KIND)
+            || diagnostic.output.bytes.contains(&b'\n')
+            || diagnostic.eof
+            || diagnostic.output.overflow;
+        if frame_complete && rss_complete {
+            return Ok((
+                CapturedOutput {
+                    bytes: stdout_bytes,
+                    overflow: false,
+                },
+                diagnostic.output,
+            ));
+        }
+
+        if stdout_eof || write_broken_pipe {
+            if status.is_none() {
+                status = owner.observe_exit()?;
+            }
+            if let Some(exit_status) = status
+                && diagnostic.eof
+            {
+                if !exit_status.success() {
+                    return Err(worker_failed(exit_status, diagnostic.output));
+                }
+                return Err(CanonicalPlannerProcessError::ProtocolViolation(
+                    "canonical planner response header is invalid",
+                ));
+            }
+        }
+
+        if !progressed {
+            let need_stdin = written < request_frame.len() && !write_broken_pipe;
+            let need_stdout =
+                !stdout_eof && !expected_len.is_some_and(|expected| stdout_bytes.len() == expected);
+            let need_stderr = !diagnostic.eof;
+            wait_for_persistent_pipe_activity(
+                need_stdin.then_some(&pipes.stdin),
+                need_stdout.then_some(&pipes.stdout),
+                need_stderr.then_some(&pipes.stderr),
+                deadline,
+            )?;
+        }
+    }
+}
+
+fn wait_for_persistent_pipe_activity(
+    stdin: Option<&std::process::ChildStdin>,
+    stdout: Option<&std::process::ChildStdout>,
+    stderr: Option<&std::process::ChildStderr>,
+    deadline: ProcessDeadline,
+) -> Result<(), CanonicalPlannerProcessError> {
+    let wait = CHILD_POLL_INTERVAL.min(deadline.remaining());
+    if wait.is_zero() {
+        return Ok(());
+    }
+    let mut descriptors = Vec::with_capacity(3);
+    if let Some(pipe) = stdin {
+        descriptors.push(PollFd::new(pipe, PollFlags::OUT));
+    }
+    if let Some(pipe) = stdout {
+        descriptors.push(PollFd::new(pipe, PollFlags::IN));
+    }
+    if let Some(pipe) = stderr {
+        descriptors.push(PollFd::new(pipe, PollFlags::IN));
+    }
+    if descriptors.is_empty() {
+        deadline.pause(Duration::from_millis(1).min(wait));
+        return Ok(());
+    }
+    let timeout = Timespec::try_from(wait).map_err(|source| {
+        process_io(
+            "poll-canonical-planner-pipes",
+            io::Error::new(io::ErrorKind::InvalidInput, source),
+        )
+    })?;
+    match poll(&mut descriptors, Some(&timeout)) {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(source) => Err(process_io("poll-canonical-planner-pipes", source.into())),
+    }
 }
 
 #[cfg(test)]

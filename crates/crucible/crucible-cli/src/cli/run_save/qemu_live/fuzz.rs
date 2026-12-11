@@ -502,7 +502,8 @@ fn execute_qemu_fuzz_iterations(
             apply_guarded_campaign_determinism_policy(request, context.verify_determinism_findings);
         let campaign = run_guarded_default_campaign(request).map_err(|error| {
             backend_error(format!(
-                "execute QEMU fuzz iteration {sequence} through campaign owner: {error}",
+                "execute QEMU fuzz iteration {sequence} through campaign owner: {}",
+                crate::cli_verify_serve::campaign_run::format_error_chain(&error),
             ))
         })?;
         let (override_observations, candidates) =

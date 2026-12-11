@@ -1676,6 +1676,73 @@ fn launch_command_builder_rejects_invalid_tool_or_plugin_paths() {
             path: String::from("/nix/store/../tmp/kernel"),
         })
     );
+    assert!(
+        profile
+            .qemu_launch_command(
+                QemuVmLaunchConfig::new(
+                    "vm-a",
+                    artifact("kernel", "/tmp/crucible-finding-replay/kernel"),
+                    artifact("root-image", "/tmp/crucible-finding-replay/root.qcow2"),
+                )
+                .with_initrd(artifact("initrd", "/tmp/crucible-finding-replay/initrd")),
+                default_qemu_binary(),
+                default_plugin_config(),
+                &default_fault_node(),
+            )
+            .is_ok()
+    );
+    for bad_guest_path in [
+        "/",
+        "/tmp/crucible-finding-replay/",
+        "/tmp//crucible-finding-replay/kernel",
+        "/tmp/./crucible-finding-replay/kernel",
+        "/tmp/crucible-finding-replay/.",
+        "/tmp/crucible-finding-replay/..",
+        "/tmp/crucible-finding-replay/bad,kernel",
+        "/tmp/crucible-finding-replay/bad\\kernel",
+    ] {
+        assert_eq!(
+            profile.qemu_launch_command(
+                QemuVmLaunchConfig::new(
+                    "vm-a",
+                    artifact("kernel", bad_guest_path),
+                    artifact("root-image", "/tmp/crucible-finding-replay/root.qcow2"),
+                ),
+                default_qemu_binary(),
+                default_plugin_config(),
+                &default_fault_node(),
+            ),
+            Err(QemuLaunchCommandError::InvalidStorePath {
+                field: "kernel_path",
+                path: String::from(bad_guest_path),
+            })
+        );
+    }
+    assert_eq!(
+        profile.qemu_launch_command(
+            default_vm_config(),
+            "/tmp/qemu-system-x86_64",
+            default_plugin_config(),
+            &default_fault_node(),
+        ),
+        Err(QemuLaunchCommandError::InvalidStorePath {
+            field: "qemu_executable",
+            path: String::from("/tmp/qemu-system-x86_64"),
+        })
+    );
+    assert_eq!(
+        profile.qemu_launch_command(
+            default_vm_config(),
+            default_qemu_binary(),
+            QemuLaunchPluginConfig::new("/tmp/libcrucible_qemu_plugin.so", 0)
+                .with_fault_target_node("vm-a"),
+            &default_fault_node(),
+        ),
+        Err(QemuLaunchCommandError::InvalidStorePath {
+            field: "plugin_path",
+            path: String::from("/tmp/libcrucible_qemu_plugin.so"),
+        })
+    );
 }
 
 fn qemu_args<const N: usize>(parts: [&str; N]) -> Vec<String> {

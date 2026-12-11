@@ -14,7 +14,7 @@ use crate::{
     promote_test_checkpoint_for_resume,
 };
 
-const POST_CHOICE_QUANTA: u64 = 512;
+const POST_CHOICE_QUANTA: u64 = 2_048;
 const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const CHILD_READY_SAMPLE_COUNT: usize = 20;
 const CHILD_READY_P95_LIMIT_NANOSECONDS: u64 = 100_000_000;
@@ -45,9 +45,9 @@ use self::child::{
 };
 use self::evidence::{
     BoundaryEvidence, EquivalenceTopology, assert_continuation_equivalent,
-    capture_boundary_evidence, continue_from_pending, drain_exact_pending,
-    drive_configuration_to_pending_boundary, drive_to_pending_boundary, prepared_world_evidence,
-    select_pending_configuration,
+    assert_locked_replay_continuation_equivalent, capture_boundary_evidence, continue_from_pending,
+    drain_exact_pending, drive_configuration_to_pending_boundary, drive_to_pending_boundary,
+    prepared_world_evidence, select_pending_configuration,
 };
 
 #[test]
@@ -168,8 +168,13 @@ fn production_hot_fork_matches_thin_and_exact_from_execution_and_exact_templates
         },
         0x98,
     );
-    let exact_context =
-        native_execution_context(&exact_input, 0x92).with_resume_checkpoint(Some(exact_checkpoint));
+    let exact_context = native_execution_context(&exact_input, 0x92)
+        .with_resume_checkpoint(Some(exact_checkpoint))
+        .install_selected_checkpoint(Some(
+            crate::executor_supervisor::SelectedExactCheckpointRoot::from_test_checkpoint(
+                exact_checkpoint,
+            ),
+        ));
     let mut exact_reference = begin_exact(
         &paths,
         "equivalence-exact-reference",
@@ -214,7 +219,12 @@ fn production_hot_fork_matches_thin_and_exact_from_execution_and_exact_templates
         0x99,
     );
     let exact_template_context = native_execution_context(&exact_input, 0x93)
-        .with_resume_checkpoint(Some(template_checkpoint));
+        .with_resume_checkpoint(Some(template_checkpoint))
+        .install_selected_checkpoint(Some(
+            crate::executor_supervisor::SelectedExactCheckpointRoot::from_test_checkpoint(
+                template_checkpoint,
+            ),
+        ));
     let mut exact_template_source = begin_exact(
         &paths,
         "equivalence-exact-template-source",
@@ -271,10 +281,18 @@ fn production_hot_fork_matches_thin_and_exact_from_execution_and_exact_templates
     let execution_hot = execution_child.finish();
     let exact_hot = exact_child.finish();
 
-    assert_continuation_equivalent("fresh source", &source_reference, &thin);
-    assert_continuation_equivalent("exact restore", &exact, &thin);
-    assert_continuation_equivalent("execution-created hot fork", &execution_hot, &thin);
-    assert_continuation_equivalent("exact-created hot fork", &exact_hot, &thin);
+    assert_locked_replay_continuation_equivalent(
+        "locked-replay thin reference",
+        &thin,
+        &source_reference,
+    );
+    assert_continuation_equivalent("exact restore", &exact, &source_reference);
+    assert_continuation_equivalent(
+        "execution-created hot fork",
+        &execution_hot,
+        &source_reference,
+    );
+    assert_continuation_equivalent("exact-created hot fork", &exact_hot, &source_reference);
 
     println!("hot_fork_equivalence=true");
     println!("template_origins=execution,exact-restore");
@@ -419,8 +437,13 @@ fn production_single_node_hot_fork_matches_thin_and_exact() {
         },
         0xa8,
     );
-    let exact_context =
-        native_execution_context(&exact_input, 0xa2).with_resume_checkpoint(Some(exact_checkpoint));
+    let exact_context = native_execution_context(&exact_input, 0xa2)
+        .with_resume_checkpoint(Some(exact_checkpoint))
+        .install_selected_checkpoint(Some(
+            crate::executor_supervisor::SelectedExactCheckpointRoot::from_test_checkpoint(
+                exact_checkpoint,
+            ),
+        ));
     let mut exact_reference = begin_exact(
         &paths,
         "single-exact-reference",
@@ -465,7 +488,12 @@ fn production_single_node_hot_fork_matches_thin_and_exact() {
         0xa9,
     );
     let exact_template_context = native_execution_context(&exact_input, 0xa3)
-        .with_resume_checkpoint(Some(template_checkpoint));
+        .with_resume_checkpoint(Some(template_checkpoint))
+        .install_selected_checkpoint(Some(
+            crate::executor_supervisor::SelectedExactCheckpointRoot::from_test_checkpoint(
+                template_checkpoint,
+            ),
+        ));
     let mut exact_template_source = begin_exact(
         &paths,
         "single-exact-template-source",
@@ -641,7 +669,7 @@ fn production_hot_fork_scales_across_three_semantic_template_depths() {
         checkpoint: None,
         execution_byte: 0xd1,
         world,
-        topology: EquivalenceTopology::SingleNode,
+        topology: EquivalenceTopology::SingleNodeScaling,
     });
 
     for depth in 1..=3 {
@@ -696,7 +724,7 @@ fn production_hot_fork_scales_across_three_semantic_template_depths() {
                 checkpoint: None,
                 execution_byte: 0xd1 + u8::try_from(depth).expect("depth byte"),
                 world: promoted.world,
-                topology: EquivalenceTopology::SingleNode,
+                topology: EquivalenceTopology::SingleNodeScaling,
             },
             promoted.lineage,
         );
@@ -982,6 +1010,16 @@ fn production_hot_fork_meets_whole_world_performance_ratchets() {
         .publish_attempt_checkpoint(&prepared)
         .expect("publish performance checkpoint")
         .root();
+    // Pre-warm the shared content-addressed checkpoint store at the 80s
+    // PowerOff boundary from the already-booted source so corpus_0 hot does
+    // not pay a cold 512 MiB virtio-blk write/fsync penalty that corpus_0
+    // exact subsequently hits in cache.
+    let _reference_warmup = continue_from_pending(
+        &mut checkpoint_source,
+        &source,
+        checkpoint_boundary.configuration.clone(),
+        checkpoint_boundary.pending.clone(),
+    );
     QemuFreshAttemptLifecycleOwner::shutdown(&mut checkpoint_source)
         .expect("shutdown performance checkpoint source");
     let baked = capture_replay_genesis(
@@ -1042,14 +1080,20 @@ fn production_hot_fork_meets_whole_world_performance_ratchets() {
             "corpus_{index}_hot_setup_ns={}",
             measurement.ready_nanoseconds
         );
-        assert_eq!(measurement.node_launch_count, 2);
+        assert_eq!(
+            measurement.node_launch_count,
+            source.world().vm_nodes().len()
+        );
         assert!(measurement.node_launch_sum_nanoseconds > measurement.node_launch_max_nanoseconds);
         assert!(
             measurement.world_launch_nanoseconds
                 <= measurement
                     .node_launch_max_nanoseconds
                     .saturating_add(250_000_000),
-            "whole-world launch exceeded max-node plus orchestration budget"
+            "whole-world launch ({} ns) exceeded max-node ({} ns) plus orchestration budget (sum={} ns)",
+            measurement.world_launch_nanoseconds,
+            measurement.node_launch_max_nanoseconds,
+            measurement.node_launch_sum_nanoseconds
         );
         let (hot, elapsed, after) = child.finish_measured();
         hot_steady = hot_steady.saturating_add(elapsed);
@@ -1081,7 +1125,12 @@ fn production_hot_fork_meets_whole_world_performance_ratchets() {
             &exact_input,
             0xf0 + u8::try_from(index).expect("corpus byte"),
         )
-        .with_resume_checkpoint(Some(exact_checkpoint));
+        .with_resume_checkpoint(Some(exact_checkpoint))
+        .install_selected_checkpoint(Some(
+            crate::executor_supervisor::SelectedExactCheckpointRoot::from_test_checkpoint(
+                exact_checkpoint,
+            ),
+        ));
         let exact_started = operational_monotonic_nanoseconds();
         let mut exact = begin_exact(
             &paths,
@@ -1120,6 +1169,14 @@ fn production_hot_fork_meets_whole_world_performance_ratchets() {
         println!("corpus_{index}_exact_guest_continuation_ns={exact_steady_sample}");
         assert_continuation_equivalent("performance exact restore", &hot, &exact_evidence);
         QemuFreshAttemptLifecycleOwner::shutdown(&mut exact).expect("shutdown exact corpus member");
+        // Reclaim dead per-iteration run-state checkpoints on the 3 GiB `/tmp`
+        // tmpfs before the next corpus member writes another 512+ MiB snapshot.
+        for dead_lane in [&source_lane, &hot_lane, &exact_lane, &replay_lane] {
+            let dead_dir = paths.run_state_root.join(dead_lane);
+            if dead_dir.exists() {
+                let _ = fs::remove_dir_all(&dead_dir);
+            }
+        }
 
         println!("corpus_{index}_vm_pte_kib={}", measurement.vm_pte_kib);
         println!("corpus_{index}_vm_data_kib={}", measurement.vm_data_kib);
@@ -1209,7 +1266,7 @@ fn drive_fresh_source_to_semantic_depth(
             lifecycle,
             source,
             configuration,
-            EquivalenceTopology::SingleNode,
+            EquivalenceTopology::SingleNodeScaling,
         );
         configuration = select_pending_configuration(
             lifecycle,
@@ -1222,7 +1279,7 @@ fn drive_fresh_source_to_semantic_depth(
         lifecycle,
         source,
         configuration,
-        EquivalenceTopology::SingleNode,
+        EquivalenceTopology::SingleNodeScaling,
     )
 }
 
@@ -1239,7 +1296,8 @@ fn begin_fresh(
     let mut factory = QemuAttemptProductionVmLifecycleFactory::new(
         config,
         ComposedQemuAttemptResourceGuardFactory::new(host),
-    );
+    )
+    .with_terminal_checkpoints(Arc::new(checkpoint_store()));
     factory
         .begin_fresh(&source.scenario_def(), source, context)
         .expect("launch fresh equivalence world")
@@ -1260,7 +1318,8 @@ fn begin_fresh_with_fault_replay(
     let mut factory = QemuAttemptProductionVmLifecycleFactory::new(
         config,
         ComposedQemuAttemptResourceGuardFactory::new(host),
-    );
+    )
+    .with_terminal_checkpoints(Arc::new(checkpoint_store()));
     factory
         .begin_fresh(&source.scenario_def(), source, context)
         .expect("launch locked-replay equivalence world")
@@ -1280,7 +1339,8 @@ fn begin_exact(
     let mut factory = QemuAttemptProductionVmLifecycleFactory::new(
         config,
         ComposedQemuAttemptResourceGuardFactory::new(host),
-    );
+    )
+    .with_terminal_checkpoints(Arc::new(checkpoint_store()));
     factory
         .begin_resume(
             resume.store,
@@ -1306,7 +1366,8 @@ fn capture_replay_genesis(
     let mut factory = QemuAttemptProductionVmLifecycleFactory::new(
         config,
         ComposedQemuAttemptResourceGuardFactory::new(host),
-    );
+    )
+    .with_terminal_checkpoints(Arc::new(checkpoint_store()));
 
     capture_production_baked_genesis(&mut factory, source, &context)
         .expect("capture production baked genesis for exact replay")

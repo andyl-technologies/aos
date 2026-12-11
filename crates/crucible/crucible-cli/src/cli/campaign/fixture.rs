@@ -9,15 +9,16 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::crucible_engine::{
-    Action, Aggregation, AssertionDef, AssertionId, BoundarySelector, CohortPolicy,
+    Action, Aggregation, AssertionDef, AssertionId, AssertionPhase, BoundarySelector, CohortPolicy,
     ContentAddressedBlobRef, ContentHash, EventGraph, FaultDirection, LinkDef, LinkLossProbability,
     LogLevel, MarkerId, MeasurementDefinition, MeasurementDefinitions, MeasurementId,
-    MetricDefinition, MetricId, MetricSource, MetricValueType, ModeledMeasurementTimeout, NodeId,
-    NodeTemplate, Plan, Predicate, Properties, ReadyPoint, ScenarioDefForm,
-    ScenarioSelectableLimits, ScenarioSelectables, Schedule, Seed, SignalId, SimDuration, UnitId,
-    VmArchitecture, WhiteBoxPolicy, World, WorldFaultDomain, WorldFaultTargetRef,
-    WorldFaultTopology, WorldNetworkInterface, WorldNetworkPath, WorldNetworkPathHop,
-    WorldNetworkSegment, WorldNetworkSegmentKind, WorldNetworkTechnology, WorldNode,
+    MeasurementInstanceKey, MetricDefinition, MetricId, MetricSource, MetricValueType,
+    ModeledMeasurementTimeout, NodeId, NodeTemplate, Plan, Predicate, Properties, ReadyPoint,
+    ScenarioDefForm, ScenarioSelectableLimits, ScenarioSelectables, Schedule, Seed, SignalId,
+    SimDuration, UnitId, VmArchitecture, WhiteBoxPolicy, World, WorldFaultDomain,
+    WorldFaultTargetRef, WorldFaultTopology, WorldNetworkInterface, WorldNetworkPath,
+    WorldNetworkPathHop, WorldNetworkSegment, WorldNetworkSegmentKind, WorldNetworkTechnology,
+    WorldNode,
 };
 use crucible_campaign::{
     AlternativeId, BooleanDomain, CampaignHash, CampaignLineage, CampaignMode, CampaignPolicy,
@@ -191,11 +192,7 @@ pub(super) fn render_worked_network_fixture(
     report: &WorkedNetworkFixtureReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| fixture_error(format!("encode fixture JSON: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| fixture_error(format!("encode fixture JSON: {error}"))),
+    render_structured(report, format, "encode fixture JSON", |human| match human {
         OutputFormat::Table => {
             let mut lines = vec![
                 format!("{:<16} {}", "directory", report.directory.display()),
@@ -213,7 +210,7 @@ pub(super) fn render_worked_network_fixture(
             );
             Ok(lines.join("\n"))
         }
-        OutputFormat::Markdown => {
+        _ => {
             let mut lines = vec![
                 String::from("| Fixture field | Value |"),
                 String::from("| --- | --- |"),
@@ -232,7 +229,7 @@ pub(super) fn render_worked_network_fixture(
             );
             Ok(lines.join("\n"))
         }
-    }
+    })
 }
 
 fn worked_network_fixture(
@@ -448,10 +445,12 @@ fn worked_network_plan(world: &World, properties: &Properties) -> Result<Plan, C
     for boundary in [
         "network.converged",
         "fault.transport.ready",
+        "fault.transport.primary-probed",
         "fault.transport.signaled",
         "recovery.measured",
         "network.failover.observed",
         "fault.followup.ready",
+        "fault.followup.primary-probed",
         "campaign.complete",
     ] {
         graph = graph
@@ -461,6 +460,21 @@ fn worked_network_plan(world: &World, properties: &Properties) -> Result<Plan, C
                 LogLevel::Info,
                 format!("worked-network boundary: {boundary}"),
             ));
+    }
+    for property in [
+        "persistent-forwarding-loop",
+        "forbidden-destination-delivery",
+        "control-plane-crash-or-deadlock",
+    ] {
+        graph = graph
+            .event(format!("fail.{property}"))
+            .when(Predicate::once(Predicate::assertion_state(
+                AssertionId::from_name(property),
+                AssertionPhase::Violated,
+            )))
+            .action(Action::fail(format!(
+                "worked-network assertion violated: {property}"
+            )));
     }
     let assertions = properties
         .assertions()
@@ -479,15 +493,15 @@ fn worked_network_measurements(
     plan: &Plan,
     properties: &Properties,
 ) -> Result<MeasurementDefinitions, CliError> {
-    let routers = [node("router-a"), node("router-b"), node("router-c")];
-    let begin = BoundarySelector::GuestMarker {
-        marker: MarkerId::from_name("fault.transport.signaled"),
-        instance: None,
+    let instance_1 = MeasurementInstanceKey::parse("instance-1")
+        .map_err(|error| fixture_error(format!("build worked-network marker instance: {error}")))?;
+    let marker_boundary = |name: &str| BoundarySelector::GuestMarker {
+        marker: MarkerId::from_name(name),
+        instance: Some(instance_1.clone()),
     };
-    let end = BoundarySelector::GuestMarker {
-        marker: MarkerId::from_name("recovery.measured"),
-        instance: None,
-    };
+    let begin = marker_boundary("fault.transport.signaled");
+    let end = marker_boundary("recovery.measured");
+    let recovery_cohort = CohortPolicy::Any(vec![node("router-a"), node("traffic-west")]);
     let timeout = Some(ModeledMeasurementTimeout::VirtualTime {
         nanos: 30_000_000_000,
     });
@@ -497,7 +511,7 @@ fn worked_network_measurements(
             begin: begin.clone(),
             end: end.clone(),
             timeout: timeout.clone(),
-            cohort: CohortPolicy::All(routers.to_vec()),
+            cohort: recovery_cohort.clone(),
             metrics: vec![MetricDefinition {
                 id: metric_id("elapsed_virtual_time")?,
                 value_type: MetricValueType::UnsignedInteger,
@@ -511,21 +525,21 @@ fn worked_network_measurements(
             begin: begin.clone(),
             end: end.clone(),
             timeout: timeout.clone(),
-            cohort: CohortPolicy::All(routers.to_vec()),
+            cohort: recovery_cohort.clone(),
             metrics: vec![MetricDefinition {
                 id: metric_id("modeled_drop_count")?,
                 value_type: MetricValueType::UnsignedInteger,
                 unit: unit_id("packets")?,
                 source: MetricSource::NetworkModeledDropCount { link: None },
-                aggregation: Aggregation::EventDelta,
+                aggregation: Aggregation::Sum,
             }],
         },
         MeasurementDefinition {
             id: measurement_id("control_plane_cpu_us")?,
             begin,
-            end,
-            timeout,
-            cohort: CohortPolicy::All(routers.to_vec()),
+            end: end.clone(),
+            timeout: timeout.clone(),
+            cohort: recovery_cohort,
             metrics: vec![MetricDefinition {
                 id: metric_id("router_a_instruction_work")?,
                 value_type: MetricValueType::UnsignedInteger,
@@ -533,6 +547,67 @@ fn worked_network_measurements(
                 source: MetricSource::NodeIcount {
                     node: node("router-a"),
                 },
+                aggregation: Aggregation::EventDelta,
+            }],
+        },
+        // Guest-reported traffic metrics and convergence/recovery semantic markers on traffic-west.
+        MeasurementDefinition {
+            id: measurement_id("traffic-window")?,
+            begin: marker_boundary("network.converged"),
+            end,
+            timeout: timeout.clone(),
+            cohort: CohortPolicy::All(vec![node("traffic-west")]),
+            metrics: vec![
+                MetricDefinition {
+                    id: metric_id("traffic_success_packets")?,
+                    value_type: MetricValueType::UnsignedInteger,
+                    unit: unit_id("packets")?,
+                    source: MetricSource::Guest,
+                    aggregation: Aggregation::Last,
+                },
+                MetricDefinition {
+                    id: metric_id("traffic_loss_packets")?,
+                    value_type: MetricValueType::UnsignedInteger,
+                    unit: unit_id("packets")?,
+                    source: MetricSource::Guest,
+                    aggregation: Aggregation::Last,
+                },
+                MetricDefinition {
+                    id: metric_id("response_completion_inversions")?,
+                    value_type: MetricValueType::UnsignedInteger,
+                    unit: unit_id("events")?,
+                    source: MetricSource::Guest,
+                    aggregation: Aggregation::Last,
+                },
+            ],
+        },
+        // Primary-path probe semantic markers emitted by router-a during transport and follow-up phases.
+        MeasurementDefinition {
+            id: measurement_id("primary_path_probes")?,
+            begin: marker_boundary("fault.transport.primary-probed"),
+            end: marker_boundary("fault.followup.primary-probed"),
+            timeout: timeout.clone(),
+            cohort: CohortPolicy::All(vec![node("router-a")]),
+            metrics: vec![MetricDefinition {
+                id: metric_id("elapsed_virtual_time")?,
+                value_type: MetricValueType::UnsignedInteger,
+                unit: unit_id("virtual_ticks")?,
+                source: MetricSource::VirtualTime,
+                aggregation: Aggregation::EventDelta,
+            }],
+        },
+        // Failover and completion semantic markers emitted by traffic-west.
+        MeasurementDefinition {
+            id: measurement_id("failover_completion")?,
+            begin: marker_boundary("network.failover.observed"),
+            end: marker_boundary("campaign.complete"),
+            timeout,
+            cohort: CohortPolicy::All(vec![node("traffic-west")]),
+            metrics: vec![MetricDefinition {
+                id: metric_id("elapsed_virtual_time")?,
+                value_type: MetricValueType::UnsignedInteger,
+                unit: unit_id("virtual_ticks")?,
+                source: MetricSource::VirtualTime,
                 aggregation: Aggregation::EventDelta,
             }],
         },

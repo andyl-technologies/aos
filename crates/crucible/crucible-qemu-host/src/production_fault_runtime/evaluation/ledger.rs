@@ -233,7 +233,7 @@ impl ProductionFaultRuntime {
             .try_reserve_exact(node_action_count)
             .map_err(|_| ledger_allocation(current, node_action_count, self.resource_limits))?;
         for action in actions.iter().filter(is_node) {
-            let identity = action.id();
+            let identity = action.committed_state_id();
             if staged
                 .iter()
                 .any(|(candidate, _action)| *candidate == identity)

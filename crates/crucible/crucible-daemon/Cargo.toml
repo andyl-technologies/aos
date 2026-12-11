@@ -23,6 +23,7 @@ ciborium = { workspace = true }
 crucible-engine = { path = "../crucible-engine" }
 crucible-control-api = { path = "../crucible-control-api" }
 crucible-campaign = { path = "../crucible-campaign" }
+crucible-ram = { workspace = true }
 crucible-store = { workspace = true }
 aos-linux-project-quota = { workspace = true }
 crucible-qemu-protocol = { path = "../crucible-qemu-protocol" }

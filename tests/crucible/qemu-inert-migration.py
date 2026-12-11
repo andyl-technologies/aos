@@ -1,8 +1,10 @@
 """Authenticate the ten wide-timer VMState additions in paused sim-off QEMU.
 
-Only framed wide-timer subsections, the section-ID shift caused by one added
-registration, and PIT's documented nanosecond shadows may differ. Everything
-else is compared byte for byte with the independently built reference QEMU.
+Only framed wide-timer subsections, the section-ID shift caused by two added
+sim-only registrations (one before ``timer`` and ``crucible/guest-random``
+immediately after ``timer``), and PIT's documented nanosecond shadows may
+differ. Everything else is compared byte for byte with the independently built
+reference QEMU.
 """
 
 import argparse
@@ -232,7 +234,10 @@ def verify_section_frames(reference, projected):
     require(len(SECTION_FRAMES) * 2 == 66, "pinned section roster differs")
     for head, foot, marker, identifier, name, instance, version in SECTION_FRAMES:
         require(head + 1 <= foot - 4, "invalid pinned section span")
-        for body, delta in ((reference, 0), (projected, 1)):
+        # Patched QEMU registers one inactive sim-only section before `timer`
+        # (stock ID 0) and `crucible/guest-random` immediately after `timer`.
+        patched_delta = 1 if identifier == 0 else 2
+        for body, delta in ((reference, 0), (projected, patched_delta)):
             actual_id = (identifier + delta).to_bytes(4, "big")
             require(body[head - 4:head + 1] == bytes([marker]) + actual_id and
                     body[foot - 4:foot + 1] == b"\x7e" + actual_id,

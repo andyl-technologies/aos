@@ -37,6 +37,7 @@ mod quota;
 mod s3;
 mod s3_ref;
 mod sqlite;
+mod sqlite_heap;
 mod write_back;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -95,6 +96,11 @@ pub use s3_ref::{
     StoreS3VersionedObjectMetadata,
 };
 pub use sqlite::SqliteBlobBackend;
+pub use sqlite_heap::{
+    DEFAULT_SQLITE_CACHE_SIZE_KIB, DEFAULT_SQLITE_HARD_HEAP_LIMIT_BYTES,
+    DEFAULT_SQLITE_SOFT_HEAP_LIMIT_BYTES, SqliteHeapPolicy, release_sqlite_heap_memory,
+    sqlite_heap_stats,
+};
 pub use write_back::{
     WriteBackRetentionAdmin, WriteBackRetentionFence, WriteBackRetentionGeneration,
     WriteBackRetentionRoot, WriteBackRetentionSummary,
@@ -185,6 +191,45 @@ impl ObjectKind {
             _ => None,
         }
     }
+
+    pub(crate) const fn to_tag(self) -> u8 {
+        match self {
+            Self::CampaignFact => 0,
+            Self::CampaignSnapshot => 1,
+            Self::MerkleNode => 2,
+            Self::Scenario => 3,
+            Self::Configuration => 4,
+            Self::Policy => 5,
+            Self::ExactManifest => 6,
+            Self::RamExtent => 7,
+            Self::DiskExtent => 8,
+            Self::DeviceState => 9,
+            Self::Observation => 10,
+            Self::Finding => 11,
+            Self::Projection => 12,
+            Self::Trace => 13,
+        }
+    }
+
+    pub(crate) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::CampaignFact),
+            1 => Some(Self::CampaignSnapshot),
+            2 => Some(Self::MerkleNode),
+            3 => Some(Self::Scenario),
+            4 => Some(Self::Configuration),
+            5 => Some(Self::Policy),
+            6 => Some(Self::ExactManifest),
+            7 => Some(Self::RamExtent),
+            8 => Some(Self::DiskExtent),
+            9 => Some(Self::DeviceState),
+            10 => Some(Self::Observation),
+            11 => Some(Self::Finding),
+            12 => Some(Self::Projection),
+            13 => Some(Self::Trace),
+            _ => None,
+        }
+    }
 }
 
 /// Domain-separated identity of canonical plaintext object bytes.
@@ -244,6 +289,29 @@ impl ContentId {
     #[must_use]
     pub const fn digest(self) -> [u8; 32] {
         self.digest
+    }
+
+    /// Encodes this identity into its canonical 37-byte order-preserving key.
+    #[must_use]
+    pub(crate) fn to_fixed_bytes(self) -> [u8; 37] {
+        let mut out = [0_u8; 37];
+        out[0] = self.kind.to_tag();
+        out[1..5].copy_from_slice(&self.schema_version.to_be_bytes());
+        out[5..37].copy_from_slice(&self.digest);
+        out
+    }
+
+    /// Decodes a canonical 37-byte order-preserving key.
+    pub(crate) fn from_fixed_bytes(bytes: &[u8; 37]) -> Option<Self> {
+        let kind = ObjectKind::from_tag(bytes[0])?;
+        let schema_version = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let mut digest = [0_u8; 32];
+        digest.copy_from_slice(&bytes[5..37]);
+        Some(Self {
+            kind,
+            schema_version,
+            digest,
+        })
     }
 
     /// Returns whether `bytes` authenticate as this logical object.
@@ -487,6 +555,24 @@ impl BlobHandle {
     /// differs, or a source I/O error.
     pub fn read_all(&self, max_bytes: u64) -> Result<Vec<u8>, StoreError> {
         read_handle_all(self, max_bytes)
+    }
+
+    /// Reads the complete stream into memory while charging a [`crate::DecodeBudget`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Quota`] if the remaining byte budget is exceeded,
+    /// [`StoreError::InvalidSourceLength`] when the actual stream length
+    /// differs from the declared length, or a source I/O error.
+    pub fn read_all_budgeted(
+        &self,
+        budget: &mut crate::decode_budget::DecodeBudget,
+    ) -> Result<Vec<u8>, StoreError> {
+        let declared = self.logical_length();
+        budget
+            .charge_bytes(declared)
+            .map_err(|_| StoreError::Quota)?;
+        read_handle_all(self, declared)
     }
 
     pub(crate) fn verified_as(&self, id: ContentId) -> Result<Self, StoreError> {
@@ -1127,6 +1213,45 @@ pub trait ImmutableBlobBackend: Send + Sync {
         _expected_generation: InventoryGeneration,
     ) -> Result<PutReceipt, StoreError> {
         self.put_if_absent(id, source)
+    }
+}
+
+impl<T: ImmutableBlobBackend + ?Sized> ImmutableBlobBackend for Arc<T> {
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        (**self).capabilities()
+    }
+
+    fn contains(&self, id: ContentId) -> Result<bool, StoreError> {
+        (**self).contains(id)
+    }
+
+    fn read(&self, id: ContentId, range: Option<ByteRange>) -> Result<BlobHandle, StoreError> {
+        (**self).read(id, range)
+    }
+
+    fn put_if_absent(&self, id: ContentId, source: &BlobHandle) -> Result<PutReceipt, StoreError> {
+        (**self).put_if_absent(id, source)
+    }
+
+    fn put_many_if_absent(
+        &self,
+        objects: &[(ContentId, BlobHandle)],
+    ) -> Result<Vec<PutReceipt>, StoreError> {
+        (**self).put_many_if_absent(objects)
+    }
+
+    fn repair_put_if_absent(
+        &self,
+        authority: &PhysicalRepairAuthority,
+        id: ContentId,
+        source: &BlobHandle,
+        expected_generation: InventoryGeneration,
+    ) -> Result<PutReceipt, StoreError> {
+        (**self).repair_put_if_absent(authority, id, source, expected_generation)
     }
 }
 

@@ -114,12 +114,48 @@ impl ConditionEventLogPrefix {
         self.event_log_offset = EventLogOffset::new(ContentHash::default(), 0, events);
         self.prefix_offsets.clear();
         self.last_black_box_observation = previous_black_box_observation;
-        self.observable_events.extend(observable_events);
+        if !observable_events.is_empty() {
+            let base_index = self.observable_events.len();
+            for (offset, event) in observable_events.iter().enumerate() {
+                self.observable_tail_index
+                    .record_event(base_index + offset, event.at());
+            }
+            self.observable_events.extend(observable_events);
+        }
         self.black_box_observation_kinds
             .extend(black_box_observation_kinds);
-        self.ordering_facts.extend(ordering_facts);
-        for entry in &entries {
-            push_condition_runtime_facts(entry, &mut self.event_firings, &mut self.timer_fires);
+        if !ordering_facts.is_empty() {
+            self.ordering_facts.extend(ordering_facts);
+        }
+        let has_event_firings = entries
+            .iter()
+            .any(|entry| matches!(entry.payload(), SchedulerEventLogPayload::TriggerFired(_)));
+        let has_timer_mutations = entries.iter().any(|entry| {
+            matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::TriggerActionApplied(application)
+                    if matches!(
+                        application.action,
+                        Action::ArmTimer { .. } | Action::CancelTimer { .. }
+                    )
+            )
+        });
+        if has_event_firings || has_timer_mutations {
+            let mut empty_firings = BTreeMap::new();
+            let mut empty_timers = BTreeMap::new();
+            let event_firings = if has_event_firings {
+                std::sync::Arc::make_mut(&mut self.event_firings)
+            } else {
+                &mut empty_firings
+            };
+            let timer_fires = if has_timer_mutations {
+                std::sync::Arc::make_mut(&mut self.timer_fires)
+            } else {
+                &mut empty_timers
+            };
+            for entry in &entries {
+                push_condition_runtime_facts(entry, event_firings, timer_fires);
+            }
         }
         self.scheduler_entries.extend(entries);
         Ok(())
@@ -127,7 +163,7 @@ impl ConditionEventLogPrefix {
 
     /// Borrows the single authenticated history also used by checkpoint capture.
     pub(crate) fn scheduler_entries(&self) -> &[SchedulerEventLogEntry] {
-        &self.scheduler_entries
+        self.scheduler_entries.as_slice()
     }
 
     /// Binds the successfully appended prefix to its canonical segment identity.

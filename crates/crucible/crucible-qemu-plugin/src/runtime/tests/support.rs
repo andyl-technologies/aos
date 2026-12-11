@@ -262,7 +262,9 @@ pub(super) const fn test_capabilities() -> LiveInstallCapabilities {
         register_vcpu_init: Some(test_register_vcpu_init),
         register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
         register_control_boundary: Some(test_register_control_boundary),
+        register_control_boundary_needed: Some(test_register_control_boundary_needed),
         register_sim_shmem_dispatch: Some(test_register_sim_shmem_dispatch),
+        register_sim_shmem_settlement: Some(test_register_sim_shmem_settlement),
         register_net_tx: Some(test_register_net_tx),
         net_inject: Some(test_net_inject),
         register_block: Some(test_register_block),
@@ -505,12 +507,28 @@ extern "C" fn test_register_control_boundary(
 ) {
 }
 
+pub(super) extern "C" fn test_register_control_boundary_needed(
+    _callback: Option<crate::QemuControlBoundaryNeededCbFn>,
+    _userdata: *mut std::ffi::c_void,
+) {
+}
+
 extern "C" fn test_register_sim_shmem_dispatch(
     _publish_callback: Option<crate::QemuSimShmemPublishIcountCbFn>,
     _ceiling_callback: Option<crate::QemuSimShmemMaxAdvanceIcountCbFn>,
     _logical_ceiling_callback: Option<crate::QemuSimShmemLogicalCeilingCbFn>,
     _userdata: *mut std::ffi::c_void,
 ) {
+}
+
+pub(super) extern "C" fn test_register_sim_shmem_settlement(
+    publish_settled: Option<crate::QemuSimShmemPublishSettledCbFn>,
+    exact_event: Option<crate::QemuSimShmemExactEventCbFn>,
+    userdata: *mut std::ffi::c_void,
+) {
+    assert!(publish_settled.is_some());
+    assert!(exact_event.is_some());
+    assert!(!userdata.is_null());
 }
 
 extern "C" fn test_register_net_tx(

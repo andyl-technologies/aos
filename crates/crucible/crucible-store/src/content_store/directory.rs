@@ -25,6 +25,7 @@
 //! Neither root may be mutated by an uncooperating process. State readers reject
 //! input larger than 256 bytes before retaining more input.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -366,6 +367,122 @@ impl ImmutableBlobBackend for DirectoryBlobBackend {
         }
         let authenticated_length = publish_result?;
         Ok(directory_receipt(&self.name, id, authenticated_length))
+    }
+
+    fn put_many_if_absent(
+        &self,
+        objects: &[(ContentId, BlobHandle)],
+    ) -> Result<Vec<PutReceipt>, StoreError> {
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Authenticate every input source before acquiring the inventory fence
+        // or mutating on-disk state so a corrupt batch fails closed cleanly
+        // and cannot deadlock when a source reads from this backend.
+        for (id, source) in objects {
+            source.verified_as(*id)?;
+        }
+
+        let _inventory_lock = self.acquire_inventory_lock()?;
+        let mut inventory_state = self.load_or_create_inventory_state()?;
+
+        let mut seen = BTreeSet::new();
+        let mut dirs_to_sync = BTreeSet::new();
+        let mut to_publish: Vec<(ContentId, &BlobHandle, PathBuf, PathBuf)> = Vec::new();
+
+        for (id, source) in objects {
+            if !seen.insert(*id) {
+                continue;
+            }
+            let path = self.object_path(*id);
+            let directory = path
+                .parent()
+                .ok_or(StoreError::InvalidComposition {
+                    reason: "object path has no containing directory",
+                })?
+                .to_path_buf();
+
+            if path.exists() {
+                // Authenticate existing objects before advancing inventory
+                // generation or publishing any new blobs in this batch.
+                if !self.contains(*id)? {
+                    return Err(StoreError::NotFound { id: *id });
+                }
+                // Complete any prior publisher's interrupted link-before-sync
+                // window once per unique shard directory.
+                dirs_to_sync.insert(directory);
+            } else {
+                to_publish.push((*id, source, path, directory));
+            }
+        }
+
+        if !to_publish.is_empty() {
+            // Ensure all target shard directories exist durably before
+            // advancing inventory state and publishing hard links.
+            let mut ensured_dirs = BTreeSet::new();
+            for (_, _, _, directory) in &to_publish {
+                if ensured_dirs.insert(directory.clone()) {
+                    create_dir_all_durable(directory)?;
+                }
+            }
+
+            // Advance and persist inventory generation once before any new
+            // link becomes visible so interrupted batch puts remain detectable.
+            self.advance_inventory_state(&mut inventory_state)?;
+
+            for (id, source, path, directory) in to_publish {
+                let (staging_path, mut staging) = self.create_staging(&directory)?;
+                let publish_result = (|| {
+                    copy_source(id, source, &mut staging)?;
+                    staging.sync_all().map_err(|source| StoreError::Io {
+                        operation: "sync-object-staging",
+                        path: staging_path.clone(),
+                        source,
+                    })?;
+
+                    match fs::hard_link(&staging_path, &path) {
+                        Ok(()) => {}
+                        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                            if !self.contains(id)? {
+                                return Err(StoreError::NotFound { id });
+                            }
+                        }
+                        Err(source) => {
+                            return Err(StoreError::Io {
+                                operation: "publish-object",
+                                path: path.clone(),
+                                source,
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+
+                let remove_result = fs::remove_file(&staging_path);
+                if let Err(source) = remove_result
+                    && source.kind() != io::ErrorKind::NotFound
+                    && publish_result.is_ok()
+                {
+                    return Err(StoreError::Io {
+                        operation: "remove-object-staging",
+                        path: staging_path,
+                        source,
+                    });
+                }
+                publish_result?;
+                dirs_to_sync.insert(directory);
+            }
+        }
+
+        for directory in &dirs_to_sync {
+            sync_directory(directory)?;
+        }
+
+        Ok(objects
+            .iter()
+            .map(|(id, source)| directory_receipt(&self.name, *id, source.logical_length()))
+            .collect())
     }
 }
 
@@ -918,3 +1035,127 @@ mod refs;
 pub use refs::DirectoryRefBackend;
 pub(super) use refs::{create_dir_all_durable, directory_receipt, sync_directory};
 use refs::{encode_digest, open_pinned_object};
+
+#[cfg(test)]
+mod tests {
+    // crucible-lint: allow panic-shortcut -- test fixtures use panic shortcuts.
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn put_many_if_absent_handles_mixed_new_existing_and_duplicates_with_single_generation_bump() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let batch_root = temp.path().join("batch");
+        let seq_root = temp.path().join("sequential");
+        let batch_store = DirectoryBlobBackend::new("dir-batch", &batch_root);
+        let seq_store = DirectoryBlobBackend::new("dir-batch", &seq_root);
+
+        let existing_bytes = b"already-present object";
+        let existing_id = ContentId::for_bytes(ObjectKind::CampaignFact, 1, existing_bytes);
+        batch_store
+            .put_if_absent(existing_id, &BlobHandle::from_bytes(existing_bytes))
+            .expect("seed batch store");
+        seq_store
+            .put_if_absent(existing_id, &BlobHandle::from_bytes(existing_bytes))
+            .expect("seed sequential store");
+
+        let gen_before = batch_store
+            .load_or_create_inventory_state()
+            .expect("state before batch")
+            .generation;
+
+        let new_a_bytes = b"batch object alpha";
+        let new_b_bytes = b"batch object beta";
+        let new_c_bytes = b"batch object gamma";
+        let new_a = ContentId::for_bytes(ObjectKind::Observation, 1, new_a_bytes);
+        let new_b = ContentId::for_bytes(ObjectKind::Observation, 1, new_b_bytes);
+        let new_c = ContentId::for_bytes(ObjectKind::Trace, 1, new_c_bytes);
+
+        let inputs = vec![
+            (existing_id, BlobHandle::from_bytes(existing_bytes)),
+            (new_a, BlobHandle::from_bytes(new_a_bytes)),
+            (new_b, BlobHandle::from_bytes(new_b_bytes)),
+            (new_a, BlobHandle::from_bytes(new_a_bytes)),
+            (new_c, BlobHandle::from_bytes(new_c_bytes)),
+            (existing_id, BlobHandle::from_bytes(existing_bytes)),
+        ];
+
+        let batch_receipts = batch_store
+            .put_many_if_absent(&inputs)
+            .expect("batched put_many_if_absent");
+        let seq_receipts: Vec<PutReceipt> = inputs
+            .iter()
+            .map(|(id, handle)| seq_store.put_if_absent(*id, handle))
+            .collect::<Result<_, _>>()
+            .expect("sequential put_if_absent");
+        assert_eq!(batch_receipts, seq_receipts);
+
+        let gen_after_new = batch_store
+            .load_or_create_inventory_state()
+            .expect("state after new batch")
+            .generation;
+        assert_eq!(
+            gen_after_new,
+            gen_before + 1,
+            "batched put of multiple new objects must advance inventory generation once"
+        );
+
+        // Replaying an all-existing batch must not advance inventory generation.
+        let replay_receipts = batch_store
+            .put_many_if_absent(&inputs)
+            .expect("replay batch");
+        assert_eq!(replay_receipts, batch_receipts);
+        let gen_after_replay = batch_store
+            .load_or_create_inventory_state()
+            .expect("state after replay")
+            .generation;
+        assert_eq!(gen_after_replay, gen_after_new);
+
+        // Rejecting a batch with a corrupt input fails closed before writing any new object
+        // and without advancing inventory generation.
+        let untouched_bytes = b"must not be written on corrupt batch";
+        let untouched_id = ContentId::for_bytes(ObjectKind::CampaignFact, 1, untouched_bytes);
+        let corrupt_id = ContentId::for_bytes(ObjectKind::CampaignFact, 1, b"expected bytes");
+        let rejected = vec![
+            (untouched_id, BlobHandle::from_bytes(untouched_bytes)),
+            (corrupt_id, BlobHandle::from_bytes(b"mismatched bytes")),
+        ];
+        assert!(matches!(
+            batch_store.put_many_if_absent(&rejected),
+            Err(StoreError::Corrupt { id }) if id == corrupt_id
+        ));
+        assert!(
+            !batch_store
+                .contains(untouched_id)
+                .expect("untouched absent")
+        );
+        assert_eq!(
+            batch_store
+                .load_or_create_inventory_state()
+                .expect("state after rejected batch")
+                .generation,
+            gen_after_new
+        );
+
+        // Cold reopen verifies every object is durable and authentic.
+        let reopened = DirectoryBlobBackend::new("dir-batch", &batch_root);
+        for (id, expected) in [
+            (existing_id, existing_bytes.as_slice()),
+            (new_a, new_a_bytes.as_slice()),
+            (new_b, new_b_bytes.as_slice()),
+            (new_c, new_c_bytes.as_slice()),
+        ] {
+            let actual = reopened
+                .read(id, None)
+                .expect("read reopened object")
+                .read_all(1024)
+                .expect("authenticated bytes");
+            assert_eq!(actual, expected);
+        }
+
+        let mut fence = reopened.acquire_inventory_fence().expect("inventory fence");
+        let summary = fence.visit_inventory(&mut |_| Ok(())).expect("inventory");
+        assert_eq!(summary.objects(), 4);
+    }
+}

@@ -1,8 +1,10 @@
 //! Validates campaign marker evidence against one physical VMStop boundary.
 //!
-//! The white-box callback reports a pre-instruction raw count. A valid parked
-//! marker must uniquely match the independently published post-instruction raw
-//! count and its calibrated scheduler-visible logical tick.
+//! The white-box callback reports a pre-instruction scheduler-visible logical
+//! picosecond coordinate (`pre_raw * SIM_TICKS_PER_INSTRUCTION +
+//! logical_offset_picoseconds`). A valid parked marker must convert cleanly
+//! back to its pre-instruction raw count and uniquely match the independently
+//! published post-instruction raw count and calibrated logical tick.
 
 use crucible_engine::{BackendError, Icount, NodeId, ObservableEvent, ObservableEventPayload};
 
@@ -17,7 +19,7 @@ const CAMPAIGN_BOUNDARY_MARKERS: [&str; 2] = ["fault.transport.ready", "fault.fo
 ///
 /// Rejects overflow, invalid time calibration, duplicate markers, or a marker
 /// whose post-instruction raw count and logical tick do not prove the stop.
-pub(super) fn campaign_marker_parked_at(
+pub(crate) fn campaign_marker_parked_at(
     node: &NodeId,
     physical_icount: Icount,
     calibration: QemuLogicalTimeCalibration,
@@ -36,16 +38,10 @@ pub(super) fn campaign_marker_parked_at(
         if marker_node != node || !CAMPAIGN_BOUNDARY_MARKERS.contains(&marker.name.as_str()) {
             continue;
         }
-        // The trap reports its instruction's pre-retirement raw count. The
-        // stopped slot independently pairs the post-instruction raw count with
-        // its scheduler-visible logical tick.
-        let post_raw =
-            retired_icount
-                .retired
-                .checked_add(1)
-                .ok_or_else(|| BackendError::Rejected {
-                    message: format!("QEMU node `{}` marker retired count overflowed", node.name),
-                })?;
+        // The trap reports its instruction's pre-retirement scheduler-visible
+        // logical picoseconds. Convert it back to the pre-instruction raw count
+        // using the stop calibration, then compare against the independently
+        // published post-instruction raw count and logical tick.
         let logical_offset_picoseconds = calibration
             .offset()
             .map_err(|source| BackendError::Rejected {
@@ -53,6 +49,33 @@ pub(super) fn campaign_marker_parked_at(
                     "QEMU node `{}` campaign marker `{}` has invalid logical-time calibration: {source}",
                     node.name, marker.name,
                 ),
+            })?;
+        let raw_picoseconds = retired_icount
+            .retired
+            .checked_sub(logical_offset_picoseconds)
+            .ok_or_else(|| BackendError::Rejected {
+                message: format!(
+                    "QEMU node `{}` campaign marker `{}` at logical tick {} precedes logical offset {}",
+                    node.name, marker.name, retired_icount.retired, logical_offset_picoseconds,
+                ),
+            })?;
+        if raw_picoseconds % crucible_engine::SIM_TICKS_PER_INSTRUCTION != 0 {
+            return Err(BackendError::Rejected {
+                message: format!(
+                    "QEMU node `{}` campaign marker `{}` at logical tick {} is not aligned to {} picoseconds above offset {}",
+                    node.name,
+                    marker.name,
+                    retired_icount.retired,
+                    crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+                    logical_offset_picoseconds,
+                ),
+            });
+        }
+        let pre_raw = raw_picoseconds / crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+        let post_raw = pre_raw
+            .checked_add(1)
+            .ok_or_else(|| BackendError::Rejected {
+                message: format!("QEMU node `{}` marker retired count overflowed", node.name),
             })?;
         let observed_tick = post_raw
             .checked_mul(crucible_engine::SIM_TICKS_PER_INSTRUCTION)
@@ -66,11 +89,11 @@ pub(super) fn campaign_marker_parked_at(
         let diagnostic = QemuCampaignMarkerBoundaryDiagnostic {
             node: node.clone(),
             marker: marker.name.clone(),
-            pre_raw: retired_icount.retired,
+            pre_raw,
             post_raw,
             observed_tick,
             logical_offset_picoseconds,
-            marker_event_raw: retired_icount.retired,
+            marker_event_raw: pre_raw,
             physical_stop_raw: calibration.raw_icount,
             physical_stop_tick: physical_icount.retired,
         };

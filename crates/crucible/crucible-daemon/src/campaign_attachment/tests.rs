@@ -11,9 +11,9 @@ use crucible_campaign::{
     CampaignCommandId, CampaignControlAction, CampaignHash, CampaignLineage, CampaignMode,
     CampaignPlannerDriverError, CampaignPolicy, CampaignRepositoryError, CampaignSeed,
     CanonicalBeamPlanner, CanonicalFrontierPlanner, CanonicalPuctPlanner, ConfigurationId,
-    ControlRequest, DaemonEpoch, DebuggerAuthorityKey, ExecutorCapabilitySet,
-    ExecutorCompatibilityProfile, ExecutorMaterializationCapability, ExplorerPolicy,
-    FairnessPolicy, ProgressiveWideningPolicy, PuctPolicy, RetentionPolicy, ScenarioDefId,
+    ControlRequest, DaemonEpoch, ExecutorCapabilitySet, ExecutorCompatibilityProfile,
+    ExecutorMaterializationCapability, ExplorerPolicy, FairnessPolicy, ProgressiveWideningPolicy,
+    PuctPolicy, RetentionPolicy, ScenarioDefId,
 };
 use crucible_store::content_store::{MemoryBlobBackend, MemoryRefBackend};
 
@@ -47,7 +47,6 @@ fn canonical_planner_cancellation_has_an_exact_error_shape() {
 fn fixture() -> (
     Arc<CampaignRepository>,
     Arc<MemoryBlobBackend>,
-    PlannerAuthorityKey,
     CampaignLineage,
 ) {
     let widening = ProgressiveWideningPolicy::new(
@@ -69,24 +68,16 @@ fn fixture_with_explorer(
 ) -> (
     Arc<CampaignRepository>,
     Arc<MemoryBlobBackend>,
-    PlannerAuthorityKey,
     CampaignLineage,
 ) {
-    let planner = PlannerAuthorityKey::from_bytes([0x31; 32]).expect("planner authority");
-    let debugger = DebuggerAuthorityKey::from_bytes([0x73; 32]).expect("debugger authority");
     let blobs = Arc::new(MemoryBlobBackend::new(
         "campaign-attachment",
         64 * 1024 * 1024,
     ));
-    let repository = Arc::new(
-        CampaignRepository::with_component_authorities(
-            blobs.clone(),
-            Arc::new(MemoryRefBackend::new()),
-            planner.clone(),
-            debugger,
-        )
-        .expect("repository authorities"),
-    );
+    let repository = Arc::new(CampaignRepository::new(
+        blobs.clone(),
+        Arc::new(MemoryRefBackend::new()),
+    ));
     let scenario = ScenarioDefId::from_hash(CampaignHash::derive("test", b"scenario"));
     let genesis = ConfigurationId::from_hash(CampaignHash::derive("test", b"genesis"));
     let scenario_content = repository
@@ -128,7 +119,7 @@ fn fixture_with_explorer(
     repository
         .create("attached", &lineage, &policy, &BTreeMap::new())
         .expect("create campaign");
-    (repository, blobs, planner, lineage)
+    (repository, blobs, lineage)
 }
 
 fn policy_with_explorer(scenario: ScenarioDefId, explorer: ExplorerPolicy) -> CampaignPolicy {
@@ -195,7 +186,7 @@ fn executor_pair(lineage: &CampaignLineage) -> (UnixStream, thread::JoinHandle<(
 
 #[test]
 fn attachment_negotiates_before_publishing_and_runs_one_inactive_campaign() {
-    let (repository, blobs, planner, lineage) = fixture();
+    let (repository, blobs, lineage) = fixture();
     let before = blobs.object_count().expect("objects before attachment");
     let (executor, server) = executor_pair(&lineage);
     let planner_process = CanonicalPlannerProcessConfig::new(
@@ -209,9 +200,8 @@ fn attachment_negotiates_before_publishing_and_runs_one_inactive_campaign() {
     )
     .expect("runtime config");
 
-    let prepared =
-        prepare_canonical_campaign_runtime(Arc::clone(&repository), planner, executor, &config)
-            .expect("prepare attached runtime");
+    let prepared = prepare_canonical_campaign_runtime(Arc::clone(&repository), executor, &config)
+        .expect("prepare attached runtime");
     server.join().expect("join executor description server");
     assert_eq!(
         blobs.object_count().expect("objects after attachment"),
@@ -225,7 +215,7 @@ fn attachment_negotiates_before_publishing_and_runs_one_inactive_campaign() {
 
 #[test]
 fn incompatible_executor_rejects_before_planner_basis_publication() {
-    let (repository, blobs, planner, lineage) = fixture();
+    let (repository, blobs, lineage) = fixture();
     let before = blobs.object_count().expect("objects before rejection");
     let mut incompatible = lineage.clone();
     incompatible = CampaignLineage::new(
@@ -249,7 +239,7 @@ fn incompatible_executor_rejects_before_planner_basis_publication() {
     .expect("runtime config");
 
     assert!(matches!(
-        prepare_canonical_campaign_runtime(repository, planner, executor, &config),
+        prepare_canonical_campaign_runtime(repository, executor, &config),
         Err(CanonicalCampaignRuntimeError::ExecutorIncompatible)
     ));
     server.join().expect("join executor description server");
@@ -261,7 +251,7 @@ fn incompatible_executor_rejects_before_planner_basis_publication() {
 
 #[test]
 fn dropping_an_attached_runtime_joins_before_releasing_ownership() {
-    let (repository, _blobs, planner, lineage) = fixture();
+    let (repository, _blobs, lineage) = fixture();
     let (executor, server) = executor_pair(&lineage);
     let config = CanonicalCampaignRuntimeConfig::canonical_defaults(
         CampaignName::new("attached").expect("campaign name"),
@@ -269,7 +259,7 @@ fn dropping_an_attached_runtime_joins_before_releasing_ownership() {
             .expect("planner process config"),
     )
     .expect("runtime config");
-    let runtime = prepare_canonical_campaign_runtime(repository, planner, executor, &config)
+    let runtime = prepare_canonical_campaign_runtime(repository, executor, &config)
         .expect("prepare attached runtime")
         .start()
         .expect("start attached runtime");
@@ -283,7 +273,7 @@ fn dropping_an_attached_runtime_joins_before_releasing_ownership() {
 
 #[test]
 fn exhaustive_campaign_attaches_the_frontier_planner() {
-    let (repository, blobs, planner, lineage) = fixture_with_explorer(ExplorerPolicy::Exhaustive {
+    let (repository, blobs, lineage) = fixture_with_explorer(ExplorerPolicy::Exhaustive {
         maximum_cardinality: 128,
     });
     let before = blobs.object_count().expect("objects before attachment");
@@ -295,7 +285,7 @@ fn exhaustive_campaign_attaches_the_frontier_planner() {
     )
     .expect("runtime config");
 
-    let prepared = prepare_canonical_campaign_runtime(repository, planner, executor, &config)
+    let prepared = prepare_canonical_campaign_runtime(repository, executor, &config)
         .expect("prepare exhaustive runtime");
     server.join().expect("join executor description server");
 
@@ -316,7 +306,7 @@ fn exhaustive_campaign_attaches_the_frontier_planner() {
 
 #[test]
 fn tree_search_campaign_attaches_the_puct_planner() {
-    let (repository, _blobs, planner, lineage) = fixture();
+    let (repository, _blobs, lineage) = fixture();
     let (executor, server) = executor_pair(&lineage);
     let config = CanonicalCampaignRuntimeConfig::canonical_defaults(
         CampaignName::new("attached").expect("campaign name"),
@@ -325,7 +315,7 @@ fn tree_search_campaign_attaches_the_puct_planner() {
     )
     .expect("runtime config");
 
-    let prepared = prepare_canonical_campaign_runtime(repository, planner, executor, &config)
+    let prepared = prepare_canonical_campaign_runtime(repository, executor, &config)
         .expect("prepare tree-search runtime");
     server.join().expect("join executor description server");
 
@@ -342,7 +332,7 @@ fn tree_search_campaign_attaches_the_puct_planner() {
 
 #[test]
 fn beam_campaign_attaches_the_beam_planner() {
-    let (repository, blobs, planner, lineage) = fixture_with_explorer(ExplorerPolicy::Beam {
+    let (repository, blobs, lineage) = fixture_with_explorer(ExplorerPolicy::Beam {
         width: 8,
         novelty_reserve: 2,
     });
@@ -355,7 +345,7 @@ fn beam_campaign_attaches_the_beam_planner() {
     )
     .expect("runtime config");
 
-    let prepared = prepare_canonical_campaign_runtime(repository, planner, executor, &config)
+    let prepared = prepare_canonical_campaign_runtime(repository, executor, &config)
         .expect("prepare Beam runtime");
     server.join().expect("join executor description server");
     assert_eq!(
@@ -375,7 +365,7 @@ fn beam_campaign_attaches_the_beam_planner() {
 
 #[test]
 fn attached_frontier_planner_rejects_a_later_explorer_change_before_invocation() {
-    let (repository, blobs, planner, lineage) = fixture_with_explorer(ExplorerPolicy::Exhaustive {
+    let (repository, blobs, lineage) = fixture_with_explorer(ExplorerPolicy::Exhaustive {
         maximum_cardinality: 128,
     });
     let (executor, server) = executor_pair(&lineage);
@@ -385,9 +375,8 @@ fn attached_frontier_planner_rejects_a_later_explorer_change_before_invocation()
             .expect("planner process config"),
     )
     .expect("runtime config");
-    let prepared =
-        prepare_canonical_campaign_runtime(Arc::clone(&repository), planner, executor, &config)
-            .expect("prepare exhaustive runtime");
+    let prepared = prepare_canonical_campaign_runtime(Arc::clone(&repository), executor, &config)
+        .expect("prepare exhaustive runtime");
     server.join().expect("join executor description server");
 
     let widening = ProgressiveWideningPolicy::new(

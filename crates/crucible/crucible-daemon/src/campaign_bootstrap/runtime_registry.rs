@@ -15,12 +15,12 @@ use std::thread::{self, JoinHandle};
 
 use crucible_campaign::{
     CampaignHash, CampaignName, CampaignRepository, CampaignServiceFailure,
-    CampaignServiceFailureSource, PlannerAuthorityKey, ScenarioArtifactId,
+    CampaignServiceFailureSource, ScenarioArtifactId,
 };
 
 use crate::{
     AttachCampaignRuntimeRequest, AttachCampaignRuntimeResponse,
-    CampaignRuntimeAttachmentDisposition, CampaignRuntimeControlService,
+    CampaignRuntimeAttachmentDisposition, CampaignRuntimeControlService, CampaignRuntimeWake,
     CanonicalCampaignRuntimeError, CanonicalPlannerProcessConfig, ExecutorLoopbackEndpointConfig,
 };
 
@@ -68,14 +68,11 @@ impl CampaignRuntimeAttachmentHandle {
             .ok_or(CampaignLocalServiceError::RuntimeAttachmentClosed)?;
         let reservation = shared.reserve(config.campaign().clone(), true, None)?;
         shared.validate_packaged_scenario(config.campaign(), None)?;
-        let planner_authority = shared
-            .planner_authority
-            .as_ref()
-            .ok_or(CampaignLocalServiceError::RuntimeAuthorityUnavailable)?
-            .clone();
+        if !shared.runtime_authorized {
+            return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
+        }
         let prepared = prepare_canonical_campaign_runtime(
             Arc::clone(&shared.repository),
-            planner_authority,
             executor_stream,
             config,
         )?;
@@ -153,11 +150,9 @@ impl CampaignRuntimeControlService for CanonicalCampaignRuntimeController {
             }
             RuntimeControlReservation::Reserved(reservation) => reservation,
         };
-        let planner_authority = shared
-            .planner_authority
-            .as_ref()
-            .ok_or(CampaignServiceFailure::Unauthorized)?
-            .clone();
+        if !shared.runtime_authorized {
+            return Err(CampaignServiceFailure::Unauthorized);
+        }
         shared
             .validate_packaged_scenario(request.campaign(), Some(request.executor_endpoint()))
             .map_err(|error| runtime_control_failure(&error))?;
@@ -175,7 +170,6 @@ impl CampaignRuntimeControlService for CanonicalCampaignRuntimeController {
         .map_err(|_| CampaignServiceFailure::IntegrityFailure)?;
         let prepared = prepare_canonical_campaign_runtime_endpoint(
             Arc::clone(&shared.repository),
-            planner_authority,
             endpoint,
             &config,
         )
@@ -199,7 +193,7 @@ pub(super) struct CampaignRuntimeRegistryOwner {
 impl CampaignRuntimeRegistryOwner {
     pub(super) fn new(
         repository: Arc<CampaignRepository>,
-        planner_authority: Option<PlannerAuthorityKey>,
+        runtime_authorized: bool,
         mode: CampaignLocalServiceMode,
         shutdown: CampaignLoopbackServerShutdown,
         repository_owner: CampaignStateOwner,
@@ -208,7 +202,7 @@ impl CampaignRuntimeRegistryOwner {
         Self {
             shared: Arc::new(CampaignRuntimeRegistry {
                 repository,
-                planner_authority,
+                runtime_authorized,
                 mode,
                 shutdown,
                 packaged_scope,
@@ -223,6 +217,21 @@ impl CampaignRuntimeRegistryOwner {
         CampaignRuntimeAttachmentHandle {
             shared: Arc::downgrade(&self.shared),
         }
+    }
+
+    /// Returns a cloneable notifier that wakes every currently attached campaign runtime.
+    ///
+    /// The notifier holds only a weak reference to the registry so it cannot
+    /// retain repository ownership across shutdown. Handles are snapshotted
+    /// under the registry mutex and woken strictly after releasing it.
+    pub(super) fn wake_notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let weak = Arc::downgrade(&self.shared);
+        Arc::new(move || {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            shared.wake_attached_runtimes();
+        })
     }
 
     pub(super) fn attach_prepared(
@@ -245,7 +254,7 @@ impl Drop for CampaignRuntimeRegistryOwner {
 
 struct CampaignRuntimeRegistry {
     repository: Arc<CampaignRepository>,
-    planner_authority: Option<PlannerAuthorityKey>,
+    runtime_authorized: bool,
     mode: CampaignLocalServiceMode,
     shutdown: CampaignLoopbackServerShutdown,
     packaged_scope: Option<(PathBuf, BTreeSet<ScenarioArtifactId>)>,
@@ -305,7 +314,7 @@ impl CampaignRuntimeRegistry {
             if self.mode == CampaignLocalServiceMode::ReadOnly {
                 return Err(CampaignLocalServiceError::RuntimeReadOnly);
             }
-            if self.planner_authority.is_none() {
+            if !self.runtime_authorized {
                 return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
             }
         }
@@ -347,7 +356,7 @@ impl CampaignRuntimeRegistry {
         if self.mode == CampaignLocalServiceMode::ReadOnly {
             return Err(CampaignLocalServiceError::RuntimeReadOnly);
         }
-        if self.planner_authority.is_none() {
+        if !self.runtime_authorized {
             return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
         }
         if let Some(entry) = state.runtimes.get(&campaign) {
@@ -423,6 +432,21 @@ impl CampaignRuntimeRegistry {
             .lock()
             .map_err(|_| CampaignLocalServiceError::RuntimeRegistryPoisoned)
     }
+
+    fn wake_attached_runtimes(&self) {
+        let wakes: Vec<CampaignRuntimeWake> = match self.state.lock() {
+            Ok(state) => state
+                .runtimes
+                .values()
+                .map(|entry| entry.wake.clone())
+                .collect(),
+            Err(_) => return,
+        };
+        // Invoke wake() strictly after dropping the RegistryState lock.
+        for wake in wakes {
+            wake.wake();
+        }
+    }
 }
 
 impl Drop for CampaignRuntimeRegistry {
@@ -460,6 +484,7 @@ impl RuntimeReservation {
             return Err(CampaignLocalServiceError::RuntimeAttachmentClosed);
         }
         let runtime = prepared.start()?;
+        let wake = runtime.wake_handle();
         let completion = runtime.completion_handle();
         let shutdown = self.shared.shutdown.clone();
         let monitor_id = state.next_monitor_id;
@@ -486,6 +511,7 @@ impl RuntimeReservation {
             self.campaign.clone(),
             AttachedRuntimeEntry {
                 runtime,
+                wake,
                 monitor,
                 request_digest: self.request_digest,
             },
@@ -531,6 +557,7 @@ impl RegistryState {
 
 struct AttachedRuntimeEntry {
     runtime: AttachedCanonicalCampaignRuntime,
+    wake: CampaignRuntimeWake,
     monitor: JoinHandle<()>,
     request_digest: Option<CampaignHash>,
 }
@@ -558,6 +585,7 @@ fn shutdown_entries(
     for entry in entries.drain(..) {
         let AttachedRuntimeEntry {
             runtime,
+            wake: _,
             monitor,
             request_digest: _,
         } = entry;

@@ -25,6 +25,10 @@ fn read_test_rsp_payload(stream: &mut impl Read) -> Vec<u8> {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "wall-clock deadline bounds test waiting, not simulation time"
+)]
 fn operator_socket_routes_continue_through_scheduler_and_replays_stop() {
     let process = test_process();
     let mut backend = configure_active_backend(&process, "/run/crucible/socket-run.sock");

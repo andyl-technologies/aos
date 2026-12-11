@@ -88,7 +88,12 @@
 //! 200     4     timer_witness_completed
 //! 204     4     timer_witness_reserved
 //! 208     8     advance_publication_sequence
-//! 216     40    alignment padding
+//! 216     8     settled_ceiling_tick
+//! 224     4     settled_publication_sequence
+//! 228     4     answered_advance_sequence
+//! 232     4     host_publication_signal
+//! 236     4     host_publication_waiters
+//! 240     16    alignment padding
 //! ```
 //!
 //! SPSC ring header wire layout:
@@ -175,15 +180,15 @@ pub use mapped_setup_region::{
     DetachedPluginAcceleratorRings, DetachedPluginGuestIntrospectionRings,
     HOT_FORK_RING_IMAGE_SCHEMA_VERSION, HotForkChildMappingInstallError,
     HotForkMappingDispositionError, HotForkRingImage, HotForkRingImageError,
-    MappedAcceleratorConsumerRingMut, MappedAcceleratorProducerRingMut, MappedCoverageRingMut,
-    MappedDirectedRingMut, MappedFaultCommandTransportMut, MappedFaultEventTransportMut,
-    MappedFaultResultTransportMut, MappedGuestIntrospectionConsumerRingMut,
-    MappedGuestIntrospectionProducerRingMut, MappedHostAcceleratorRingsMut,
-    MappedHostGuestIntrospectionRingsMut, MappedNodeRingPairMut, MappedPluginAcceleratorRingsMut,
-    MappedPluginGuestIntrospectionRingsMut, MappedRingIoBarrierSnapshot,
-    MappedSelectableReplyRingMut, MappedSetupRegion, MappedSetupRegionAccessError,
-    MappedWhiteboxMarkerRingMut, SetupRegionBackingIdentity, SetupRegionMapError,
-    mmap_setup_region,
+    HotForkRingImageSummary, HotForkSparseRingTemplate, MappedAcceleratorConsumerRingMut,
+    MappedAcceleratorProducerRingMut, MappedCoverageRingMut, MappedDirectedRingMut,
+    MappedFaultCommandTransportMut, MappedFaultEventTransportMut, MappedFaultResultTransportMut,
+    MappedGuestIntrospectionConsumerRingMut, MappedGuestIntrospectionProducerRingMut,
+    MappedHostAcceleratorRingsMut, MappedHostGuestIntrospectionRingsMut, MappedNodeRingPairMut,
+    MappedPluginAcceleratorRingsMut, MappedPluginGuestIntrospectionRingsMut,
+    MappedRingIoBarrierSnapshot, MappedSelectableReplyRingMut, MappedSetupRegion,
+    MappedSetupRegionAccessError, MappedWhiteboxMarkerRingMut, SetupRegionBackingIdentity,
+    SetupRegionMapError, mmap_setup_region,
 };
 
 use thiserror::Error;
@@ -204,10 +209,11 @@ pub const REGION_MAGIC: u64 = u64::from_le_bytes(*b"CRUCSHM1");
 /// The current layout includes logical-time restore, typed fault transports,
 /// guest introspection, accelerator traffic, selectable replies, reversible
 /// hot-fork admission, coverage reset, timer witnesses, and advance-stop
-/// publication. Version 30 binds selectable marker and reply coordinates to
-/// picosecond ticks; raw retirement remains in the versioned pending payload.
+/// publication. Version 31 adds `submit_icount` to [`AcceleratorEntry`] so
+/// host-side accelerator scheduling is invariant to poll instant, and adds
+/// settled-advance and host-publication futex fields to [`NodeSlot`].
 /// The generated C view and golden vectors pin every offset.
-pub const ABI_VERSION: u32 = 30;
+pub const ABI_VERSION: u32 = 31;
 const _: () = assert!(ABI_VERSION == include!("abi_version.in"));
 /// Fixed number of simulation ticks in one QEMU virtual nanosecond.
 pub const TICKS_PER_NS: u64 = 1_000;
@@ -265,8 +271,6 @@ const _: () = assert!(MAX_FRAME_DATA <= u16::MAX as usize);
 
 #[path = "shmem/delivery_errors.rs"]
 mod delivery_errors;
-#[path = "shmem/fault_clock_evidence.rs"]
-mod fault_clock_evidence;
 #[path = "shmem/fault_command.rs"]
 mod fault_command;
 #[path = "shmem/fault_event.rs"]
@@ -303,7 +307,6 @@ mod ring_guest_introspection;
 mod ring_whitebox_marker;
 
 pub use delivery_errors::*;
-pub use fault_clock_evidence::*;
 pub use fault_command::*;
 pub use fault_event::*;
 pub use fault_instruction_evidence::*;

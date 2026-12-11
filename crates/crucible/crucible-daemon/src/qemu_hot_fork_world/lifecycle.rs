@@ -12,27 +12,23 @@ use std::sync::{Arc, Mutex};
 
 // crucible-lint: allow host-nondeterminism-state -- The lifecycle owns canonical scheduler progress; host observations only govern process cleanup and never select modeled transitions.
 use crate::{
-    ProductionFaultEvidenceSnapshot, ProductionVmHotForkNodeServiceState,
-    ProductionVmHotForkSourceWorld, ProductionVmLifecycleLoop, ProductionVmNodeGeneration,
-    ProductionVmNodeReplayLaunchProfile,
-    build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
+    ProductionVmHotForkNodeServiceState, ProductionVmHotForkSourceWorld, ProductionVmLifecycleLoop,
+    ProductionVmNodeGeneration, build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
 };
 use crucible_control_api::LifecycleApiError;
 use crucible_engine::{
-    Configuration, ContentHash, FingerprintSample, NodeId, QuantumLoop, QuantumOutcome,
-    QuantumRequest, QuantumTerminalVerdict, SchedulerError, SchedulerEventLogEntry,
-    SchedulerOperationalFailureClass, SelectionDecision, VirtualTime,
+    Configuration, NodeId, QuantumLoop, QuantumOutcome, QuantumRequest, SchedulerError,
+    SchedulerEventLogEntry, SelectionDecision,
 };
-use crucible_qemu_host::{QemuNodeSelectablePendingRequest, QemuParkedCampaignMarker};
+use crucible_qemu_host::QemuNodeSelectablePendingRequest;
 use crucible_qemu_protocol::SelectionReply;
 
 use super::QemuHotForkCompleteWorldAssembly;
 use crate::qemu_hot_fork_reconciliation::LinuxQemuHotForkWorldReconciliationSet;
 use crate::qemu_hot_fork_world_resource::QemuHotForkWorldAuxiliaryResourceBinding;
 use crate::{
-    AttemptExecutionContext, AttemptExecutionDisposition, AttemptExecutionReconciliationStep,
-    AttemptExecutionRuntimeBasis, CapturedAttemptCheckpoint, ExactCheckpointStore,
-    ExecutionCancellation, LinuxQemuHotForkReconciliationBackend,
+    AttemptExecutionDisposition, AttemptExecutionReconciliationStep, AttemptExecutionRuntimeBasis,
+    ExactCheckpointStore, ExecutionCancellation, LinuxQemuHotForkReconciliationBackend,
     QemuAttemptGenerationResourceOwner, QemuAttemptProcessResourceGuard,
     QemuAttemptProductionVmNodeLauncher, QemuFreshAttemptLifecycleOwner,
     QemuFreshStartMaterialization, QemuHotForkAttemptReconciliation, QemuHotForkSourceWorldLease,
@@ -83,15 +79,6 @@ impl<'a> QemuHotForkProductionLifecycleContext<'a> {
     }
 }
 
-struct QuarantinedProductionHotForkLifecycleInstall<G>
-where
-    G: QemuAttemptProcessResourceGuard,
-{
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _reconciliations: LinuxQemuHotForkWorldReconciliationSet<QemuHotForkWorldNodeTarget<G>>,
-    _resources: QemuHotForkWorldResourceOwner<G>,
-}
-
 /// Complete production lifecycle plus every authority retained past shutdown.
 #[must_use = "reconcile the hot-fork world through durable publication or quarantine it"]
 pub struct QemuProductionHotForkWorldLifecycle<G>
@@ -109,6 +96,7 @@ where
     shutdown_complete: bool,
     aggregate_released: bool,
     source_recovery_failed: bool,
+    poisoned: bool,
 }
 
 /// Authorities retained while one adopted child serves as a descendant template.
@@ -128,6 +116,7 @@ where
     auxiliary_resources: Option<QemuHotForkWorldAuxiliaryResourceBroker<G>>,
     auxiliary_binding: Option<QemuHotForkWorldAuxiliaryResourceBinding<G>>,
     ancestor: Option<Box<Self>>,
+    poisoned: bool,
 }
 
 impl<G> QemuProductionHotForkWorldLifecycle<G>
@@ -159,43 +148,53 @@ where
             lifecycle,
             source_lease,
             source_world,
-            reconciliations,
+            mut reconciliations,
             mut resources,
             auxiliary_resources,
             auxiliary_binding,
             shutdown_complete,
             aggregate_released,
             source_recovery_failed,
+            poisoned,
         } = self;
-        if shutdown_complete || aggregate_released || source_recovery_failed {
+        if shutdown_complete || aggregate_released || source_recovery_failed || poisoned {
+            reconciliations.quarantine();
             resources.quarantine();
-            let _retained = Box::leak(Box::new((source_lease, source_world, reconciliations)));
+            poison_source_world(&source_world);
+            drop((source_lease, source_world, reconciliations, resources));
             return Err(lifecycle_error(
                 "hot-fork child promotion requires a live unreconciled lifecycle",
             ));
         }
         let Some(source_lease) = source_lease else {
+            reconciliations.quarantine();
             resources.quarantine();
-            let _retained = Box::leak(Box::new((source_world, reconciliations)));
+            poison_source_world(&source_world);
+            drop((source_world, reconciliations, resources));
             return Err(lifecycle_error(
                 "hot-fork child promotion lost its parent source lease",
             ));
         };
         let world = match lifecycle.promote_hot_fork_child_source_world() {
             Ok(world) => world,
-            Err(failure) => {
+            Err(mut failure) => {
+                let detail = failure.to_string();
+                failure.poison();
+                reconciliations.quarantine();
                 resources.quarantine();
-                let _retained = Box::leak(Box::new((
+                poison_source_world(&source_world);
+                drop((
                     failure,
                     source_lease,
                     source_world,
                     reconciliations,
+                    resources,
                     auxiliary_binding,
                     ancestor,
-                )));
-                return Err(lifecycle_error(
-                    "re-adopt and prepare hot-fork child as descendant template",
                 ));
+                return Err(lifecycle_error(format!(
+                    "re-adopt and prepare hot-fork child as descendant template: {detail}"
+                )));
             }
         };
         let lineage = QemuProductionHotForkRetainedLineage {
@@ -206,6 +205,7 @@ where
             auxiliary_resources,
             auxiliary_binding,
             ancestor,
+            poisoned: false,
         };
         Ok((world, lineage))
     }
@@ -296,6 +296,10 @@ where
 
     /// Transfers child and aggregate ownership to fail-closed quarantine.
     pub fn quarantine(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        self.poisoned = true;
         self.auxiliary_binding = None;
         self.reconciliations.quarantine();
         self.resources.quarantine();
@@ -387,7 +391,8 @@ where
         }
         if !reconciliation_complete {
             self.quarantine();
-            let _retained = Box::leak(Box::new((self, lifecycle)));
+            poison_source_world(&self.source_world);
+            drop((self, lifecycle));
             return Err(lifecycle_error(
                 "promoted hot-fork child did not reconcile within the bounded retirement",
             ));
@@ -401,7 +406,8 @@ where
 
         drop(self.source_world);
         let parent = self.source_lease.into_exclusive_source().map_err(|lease| {
-            let _retained = Box::leak(lease);
+            poison_source_world(&lease.source_owner());
+            drop(lease);
             lifecycle_error("recover exclusive parent template after descendant retirement")
         })?;
         match self.ancestor {
@@ -411,6 +417,10 @@ where
     }
 
     fn quarantine(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        self.poisoned = true;
         self.auxiliary_binding = None;
         self.reconciliations.quarantine();
         self.resources.quarantine();
@@ -421,28 +431,7 @@ impl<G> QemuFreshAttemptLifecycleOwner for QemuProductionHotForkWorldLifecycle<G
 where
     G: QemuAttemptProcessResourceGuard,
 {
-    fn enable_signal_fault_campaign_promotion(&mut self) {
-        self.lifecycle.enable_signal_fault_campaign_promotion();
-    }
-
-    fn set_attempt_stop_frontier(
-        &mut self,
-        frontier: Option<VirtualTime>,
-    ) -> Result<(), SchedulerError> {
-        self.lifecycle.set_attempt_stop_frontier(frontier)
-    }
-
-    fn set_live_network_choice_pause(&mut self, enabled: bool) {
-        self.lifecycle.set_live_network_choice_pause(enabled);
-    }
-
-    fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
-        self.lifecycle.set_choice_free_parallel_boot(enabled);
-    }
-
-    fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
-        self.lifecycle.live_network_preselection()
-    }
+    crate::qemu_campaign_lifecycle::forward_qemu_lifecycle_status_methods!(lifecycle);
 
     fn select_live_network_preselection(
         &mut self,
@@ -455,79 +444,8 @@ where
         self.lifecycle.settle_live_network_preselection()
     }
 
-    fn handoff_live_network_preselection(
-        &mut self,
-        expected: &crucible_engine::LiveNetworkPreselection,
-    ) -> Result<(), SchedulerError> {
-        self.lifecycle.handoff_live_network_preselection(expected)
-    }
-
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
         QuantumLoop::drive_quantum(&mut self.lifecycle, request)
-    }
-
-    fn completed_quanta(&self) -> u64 {
-        self.lifecycle.completed_quanta()
-    }
-
-    fn terminal_verdict_for_stop(&mut self) -> Option<QuantumTerminalVerdict> {
-        QuantumLoop::terminal_verdict_for_stop(&mut self.lifecycle)
-    }
-
-    fn prepare_terminal_checkpoint(
-        &mut self,
-        cause: crucible_engine::CheckpointTerminalCause,
-    ) -> Result<(), SchedulerError> {
-        QuantumLoop::prepare_terminal_checkpoint(&mut self.lifecycle, cause)
-    }
-
-    fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
-        self.lifecycle.exact_checkpoint_ready()
-    }
-
-    fn parked_campaign_marker(
-        &mut self,
-        node: &NodeId,
-    ) -> Result<Option<QemuParkedCampaignMarker>, SchedulerError> {
-        self.lifecycle.parked_campaign_marker(node)
-    }
-
-    fn release_parked_campaign_marker(
-        &mut self,
-        node: &NodeId,
-        marker: &str,
-        selected: ContentHash,
-    ) -> Result<(), SchedulerError> {
-        self.lifecycle
-            .release_parked_campaign_marker(node, marker, selected)
-    }
-
-    fn campaign_marker_release_committed(
-        &self,
-        node: &NodeId,
-        marker: &str,
-        selected: ContentHash,
-    ) -> Result<bool, SchedulerError> {
-        Ok(self
-            .lifecycle
-            .campaign_marker_release_committed(node, marker, selected))
-    }
-
-    fn campaign_network_queues_empty(&self) -> Result<bool, SchedulerError> {
-        self.lifecycle.campaign_network_queues_empty()
-    }
-
-    fn drain_pending_selectable_requests(
-        &mut self,
-    ) -> Result<Vec<QemuNodeSelectablePendingRequest>, SchedulerError> {
-        self.lifecycle.drain_pending_selectable_requests()
-    }
-
-    fn pending_selectable_request_time(
-        &self,
-        pending: &QemuNodeSelectablePendingRequest,
-    ) -> Result<VirtualTime, SchedulerError> {
-        self.lifecycle.pending_selectable_request_time(pending)
     }
 
     fn apply_selectable_reply(
@@ -542,53 +460,27 @@ where
             .apply_selectable_reply(parent, decision, selected, pending, reply)
     }
 
-    fn capture_attempt_checkpoint(
+    fn apply_network_fault_selection(
         &mut self,
-        context: &AttemptExecutionContext,
-    ) -> Result<CapturedAttemptCheckpoint, SchedulerError> {
+        parent: &Configuration,
+        decision: SelectionDecision,
+        selected: &Configuration,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
         self.lifecycle
-            .capture_portable_exact_checkpoint_with_boundary(&mut || {
-                if context.cancellation().is_canceled() {
-                    return Err(SchedulerError::OperationalBoundary {
-                        class: SchedulerOperationalFailureClass::Canceled,
-                        message: String::from("checkpoint capture canceled"),
-                    });
-                }
-                Ok(())
-            })
-            .map(CapturedAttemptCheckpoint::from_production_closure)
+            .apply_network_fault_selection(parent, decision, selected)
     }
 
-    fn replay_launch_profiles(
-        &self,
-    ) -> Result<Vec<ProductionVmNodeReplayLaunchProfile>, SchedulerError> {
+    fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &std::collections::BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
         self.lifecycle
-            .replay_launch_profiles()
-            .map_err(|error| SchedulerError::BoundaryViolation {
-                message: format!("derive hot-fork production replay launch profiles: {error}"),
-            })
-    }
-
-    fn fault_evidence_snapshot(&self) -> Result<ProductionFaultEvidenceSnapshot, SchedulerError> {
-        self.lifecycle.fault_evidence_snapshot()
-    }
-
-    fn pending_network_output_count(&self) -> usize {
-        self.lifecycle.pending_network_output_count()
-    }
-
-    fn sample_fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, SchedulerError> {
-        // crucible-lint: allow host-nondeterminism-state -- this forwards canonical QEMU fingerprint evidence; host sampling timing cannot select or mutate modeled execution.
-        QuantumLoop::sample_fingerprint(&mut self.lifecycle, node)
+            .apply_default_network_fault_branch(branch, nodes)
     }
 
     fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
         Ok(())
-    }
-
-    fn resolved_effect_trace(&self) -> Result<Option<Vec<u8>>, SchedulerError> {
-        // crucible-lint: allow host-nondeterminism-state -- this copies the scheduler-retained RecomputedCause trace; the observation never feeds back into modeled execution.
-        QuantumLoop::resolved_effect_trace(&self.lifecycle)
     }
 
     fn shutdown(&mut self) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
@@ -796,6 +688,7 @@ where
             shutdown_complete: false,
             aggregate_released: false,
             source_recovery_failed: false,
+            poisoned: false,
         })
     }
 }
@@ -809,8 +702,16 @@ where
     G: QemuAttemptProcessResourceGuard,
 {
     fn quarantine_and_retain(mut self) {
+        // `quarantine()` marks the reconciliation phase as `Quarantined` so
+        // `Drop` skips duplicate teardown while still releasing memory and
+        // closing owned handles cleanly.
         self.quarantine();
-        std::mem::forget(self);
+    }
+}
+
+fn poison_source_world(source_world: &Arc<Mutex<ProductionVmHotForkSourceWorld>>) {
+    if let Ok(mut world) = source_world.lock() {
+        world.poison();
     }
 }
 
@@ -825,13 +726,8 @@ where
 {
     complete.quarantine();
     resources.quarantine();
-    let reconciliations = LinuxQemuHotForkWorldReconciliationSet::new(BTreeSet::new());
-    let quarantine = QuarantinedProductionHotForkLifecycleInstall {
-        _source_world: source_world,
-        _reconciliations: reconciliations,
-        _resources: resources,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world(&source_world);
+    drop((source_world, resources));
     Err(error)
 }
 
@@ -848,12 +744,8 @@ fn retain_remaining_install_failure<G>(
     }
     reconciliations.quarantine();
     resources.quarantine();
-    let quarantine = QuarantinedProductionHotForkLifecycleInstall {
-        _source_world: source_world,
-        _reconciliations: reconciliations,
-        _resources: resources,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world(&source_world);
+    drop((source_world, reconciliations, resources));
 }
 
 fn lifecycle_error(message: impl Into<String>) -> LifecycleApiError {

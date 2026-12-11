@@ -27,7 +27,7 @@ impl From<&SessionCommand> for SessionCommandKind {
             SessionCommand::SetBreakpoint { .. } => Self::SetBreakpoint,
             SessionCommand::RemoveBreakpoint { .. } => Self::RemoveBreakpoint,
             SessionCommand::CreateSavepoint { .. } => Self::CreateSavepoint,
-            SessionCommand::Stop => Self::Stop,
+            SessionCommand::Stop | SessionCommand::Teardown => Self::Stop,
             SessionCommand::ExhaustBudget => Self::ExhaustBudget,
             SessionCommand::Query { .. } => Self::Query,
             SessionCommand::AttachGdb { .. } => Self::AttachGdb,

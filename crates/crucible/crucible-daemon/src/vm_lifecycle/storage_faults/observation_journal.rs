@@ -94,12 +94,67 @@ impl ProductionFaultObservationJournal {
             .collect()
     }
 
+    pub(in crate::vm_lifecycle) fn append_io_completions(
+        &mut self,
+        completions: impl IntoIterator<Item = PendingIoCompletion>,
+    ) -> Result<(), DeviceRuntimeError> {
+        let pending = completions.into_iter().collect::<Vec<_>>();
+        self.io_completions
+            .len()
+            .checked_add(pending.len())
+            .filter(|count| *count <= HARD_STORAGE_FAULT_OBSERVATIONS)
+            .ok_or_else(|| {
+                storage_error(
+                    "record I/O completion observations",
+                    "I/O completion observation journal exceeds its hard bound",
+                )
+            })?;
+        self.io_completions.extend(pending);
+        Ok(())
+    }
+
+    pub(in crate::vm_lifecycle) fn drain_ready_io_completions(
+        &mut self,
+        boundary: VirtualTime,
+    ) -> Vec<ObservableEvent> {
+        let mut ready = Vec::new();
+        let mut retained = Vec::new();
+        for completion in std::mem::take(&mut self.io_completions) {
+            if completion.completion_ticks <= boundary.ticks {
+                ready.push(completion);
+            } else {
+                retained.push(completion);
+            }
+        }
+        self.io_completions = retained;
+        ready.sort();
+        ready
+            .into_iter()
+            .map(|completion| {
+                ObservableEvent::io_completion(
+                    boundary,
+                    completion.node,
+                    completion.kind,
+                    Vec::new(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn io_completion_snapshot(&self) -> Vec<PendingIoCompletion> {
+        let mut snapshot = self.io_completions.clone();
+        snapshot.sort();
+        snapshot
+    }
+
     pub(in crate::vm_lifecycle) fn validate(&self, next_sequence: u64) -> bool {
         let actual = self
             .batches
             .values()
             .try_fold(0_usize, |count, batch| count.checked_add(batch.len()));
         self.observations <= HARD_STORAGE_FAULT_OBSERVATIONS
+            && self.io_completions.len() <= HARD_STORAGE_FAULT_OBSERVATIONS
             && actual == Some(self.observations)
             && self.batches.iter().all(|(sequence, batch)| {
                 *sequence < next_sequence

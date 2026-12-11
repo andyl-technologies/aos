@@ -136,6 +136,17 @@ impl InstalledProductionAttemptCheckpoint {
             .take()
             .map(DecodedProductionExactCheckpoint::into_node_restore_admissions)
     }
+
+    /// Consumes this installed checkpoint and yields its decoded production state.
+    pub(crate) fn into_decoded(
+        self,
+    ) -> Result<DecodedProductionExactCheckpoint, ProductionAttemptCheckpointRestoreError> {
+        self.decoded.ok_or(
+            ProductionAttemptCheckpointRestoreError::ClosureIdentityMismatch {
+                checkpoint: self.checkpoint,
+            },
+        )
+    }
 }
 
 mod guarded_replay;
@@ -690,14 +701,16 @@ mod captured_source_tests {
             .unwrap_or_else(|error| panic!("build production resume scenario: {error}"))
             .scenario
             .scenario_def();
-        let first = Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("resume-prefix"),
-            value: 1,
-        });
-        let second = Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("resume-suffix"),
-            value: 2,
-        });
+        let first = Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("resume-prefix"),
+            0,
+            1,
+        ));
+        let second = Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("resume-suffix"),
+            0,
+            2,
+        ));
         let start = Configuration {
             def: scenario.clone(),
             schedule: Schedule::from_decisions([first.clone()]),

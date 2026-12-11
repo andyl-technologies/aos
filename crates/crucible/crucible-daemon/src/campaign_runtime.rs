@@ -63,9 +63,33 @@ where
     type Error = crucible_campaign::CampaignSupervisorError<P::Error, E::Error>;
 
     fn step(&mut self) -> Result<CampaignRuntimeStepDisposition, Self::Error> {
-        let outcome = CampaignSupervisor::step(self)?;
-        Ok(supervisor_step_disposition(&outcome))
+        match CampaignSupervisor::step(self) {
+            Ok(outcome) => Ok(supervisor_step_disposition(&outcome)),
+            Err(error) if is_retryable_snapshot_conflict(&error) => {
+                Ok(CampaignRuntimeStepDisposition::Continue)
+            }
+            Err(error) => Err(error),
+        }
     }
+}
+
+fn is_retryable_snapshot_conflict<P, E>(
+    error: &crucible_campaign::CampaignSupervisorError<P, E>,
+) -> bool {
+    use crucible_campaign::{
+        CampaignExecutorDriverError, CampaignPlannerDriverError, CampaignRepositoryError,
+        CampaignSupervisorError,
+    };
+    matches!(
+        error,
+        CampaignSupervisorError::Repository(
+            CampaignRepositoryError::Stale { .. } | CampaignRepositoryError::RefConflict { .. }
+        ) | CampaignSupervisorError::Executor(CampaignExecutorDriverError::Repository(
+            CampaignRepositoryError::Stale { .. } | CampaignRepositoryError::RefConflict { .. }
+        )) | CampaignSupervisorError::Planner(CampaignPlannerDriverError::Repository(
+            CampaignRepositoryError::Stale { .. } | CampaignRepositoryError::RefConflict { .. }
+        ))
+    )
 }
 
 /// Cloneable signal for repository or executor progress relevant to a runtime.

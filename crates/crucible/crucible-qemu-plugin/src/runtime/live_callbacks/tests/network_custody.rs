@@ -435,3 +435,168 @@ fn uncertain_guest_acceptance_refuses_replay_checkpoint_and_restore() {
         assert_eq!(attempts, &vec![b"accepted".to_vec()]);
     });
 }
+
+#[test]
+fn sub_instruction_delivery_grants_one_instruction_and_delivers_after_device_callback() {
+    let mut fixture = NetworkFixture::new();
+    let start_raw = 11_451_115_098_u64;
+    let start_tick = start_raw * crucible_qemu_shmem::TICKS_PER_INSTRUCTION;
+    let delivery_tick = start_tick + 46;
+    let ceiling_tick = start_tick + crucible_qemu_shmem::TICKS_PER_INSTRUCTION;
+    let frame = FrameEntry::new(delivery_tick, SLOT_NET_ROUTER as u32, 1, b"sub-insn-rx")
+        .unwrap_or_else(|error| panic!("test frame should construct: {error}"));
+    fixture
+        .inbound
+        .enqueue(&mut fixture.inbound_entries, &frame)
+        .unwrap_or_else(|error| panic!("test frame should enqueue: {error}"));
+    let setup_ceiling = authorize_advance_ceiling(0, start_tick, None)
+        .unwrap_or_else(|error| panic!("setup ceiling should authorize: {error}"));
+    fixture
+        .slot
+        .publish_scheduler_advance(setup_ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("setup ceiling should publish: {error}"));
+    fixture
+        .slot
+        .publish_reached_icount(start_tick)
+        .unwrap_or_else(|error| panic!("setup reached icount should publish: {error}"));
+    let advance_ceiling = authorize_advance_ceiling(start_tick, ceiling_tick, None)
+        .unwrap_or_else(|error| panic!("extended ceiling should authorize: {error}"));
+    fixture
+        .slot
+        .publish_scheduler_advance(advance_ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("extended ceiling should publish: {error}"));
+
+    let state = fixture.state();
+    state
+        .on_vcpu_init(0)
+        .unwrap_or_else(|error| panic!("vCPU init should succeed: {error}"));
+    state.logical_icount_offset.store(0, Ordering::Release);
+    state.last_raw_icount.store(start_raw, Ordering::Release);
+    state.last_icount.store(start_tick, Ordering::Release);
+    state
+        .last_network_rx_floor_icount
+        .store(start_tick, Ordering::Release);
+    super::TEST_ICOUNT_RAW.set(start_raw);
+
+    // Runnable vCPU receives a 1-instruction budget to cross the +46 tick frame.
+    assert_eq!(state.max_advance_icount(), Ok(start_raw + 1));
+
+    // An intervening callback at the retired instruction advances `last_icount`
+    // without running network RX; the separate RX floor must keep the +46 tick
+    // frame eligible for delivery at the subsequent boundary instead of failing
+    // with DeliveryAlreadyPassed.
+    let retired_raw = start_raw + 1;
+    super::TEST_ICOUNT_RAW.set(retired_raw);
+    assert_eq!(
+        state.publish_callback_icount_without_pause(retired_raw, retired_raw, "device-callback"),
+        Ok(ceiling_tick)
+    );
+    assert_eq!(state.last_icount.load(Ordering::Acquire), ceiling_tick);
+    assert_eq!(
+        state.last_network_rx_floor_icount.load(Ordering::Acquire),
+        start_tick
+    );
+
+    assert_eq!(
+        state.publish_boundary_icount(retired_raw, true, "sub-insn-delivery", None),
+        Ok(())
+    );
+    assert_eq!(fixture.inbound.read_index(), 1);
+    assert_eq!(
+        state.last_network_rx_floor_icount.load(Ordering::Acquire),
+        ceiling_tick
+    );
+    RX_ATTEMPTS.with_borrow(|attempts| {
+        assert_eq!(attempts, &vec![b"sub-insn-rx".to_vec()]);
+    });
+}
+
+#[test]
+fn halted_vcpu_wakes_at_exact_sub_instruction_delivery_tick_within_extended_ceiling() {
+    let mut fixture = NetworkFixture::new();
+    let start_raw = 11_451_115_098_u64;
+    let start_tick = start_raw * crucible_qemu_shmem::TICKS_PER_INSTRUCTION;
+    let delivery_tick = start_tick + 46;
+    let ceiling_tick = start_tick + crucible_qemu_shmem::TICKS_PER_INSTRUCTION;
+    let frame = FrameEntry::new(delivery_tick, SLOT_NET_ROUTER as u32, 2, b"halted-rx")
+        .unwrap_or_else(|error| panic!("test frame should construct: {error}"));
+    fixture
+        .inbound
+        .enqueue(&mut fixture.inbound_entries, &frame)
+        .unwrap_or_else(|error| panic!("test frame should enqueue: {error}"));
+    let setup_ceiling = authorize_advance_ceiling(0, start_tick, None)
+        .unwrap_or_else(|error| panic!("setup ceiling should authorize: {error}"));
+    fixture
+        .slot
+        .publish_scheduler_advance(setup_ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("setup ceiling should publish: {error}"));
+    fixture
+        .slot
+        .publish_reached_icount(start_tick)
+        .unwrap_or_else(|error| panic!("setup reached icount should publish: {error}"));
+    let advance_ceiling = authorize_advance_ceiling(start_tick, ceiling_tick, None)
+        .unwrap_or_else(|error| panic!("extended ceiling should authorize: {error}"));
+    fixture
+        .slot
+        .publish_scheduler_advance(advance_ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("extended ceiling should publish: {error}"));
+
+    let state = fixture.state();
+    state
+        .on_vcpu_init(0)
+        .unwrap_or_else(|error| panic!("vCPU init should succeed: {error}"));
+    state.logical_icount_offset.store(0, Ordering::Release);
+    state.last_raw_icount.store(start_raw, Ordering::Release);
+    state.last_icount.store(start_tick, Ordering::Release);
+    state
+        .last_network_rx_floor_icount
+        .store(start_tick, Ordering::Release);
+    super::TEST_ICOUNT_RAW.set(start_raw);
+
+    let plan = compute_idle_wake_plan(
+        start_tick,
+        ExactDeadlineReport::Armed {
+            deadline_ps: start_tick + 10_000,
+        },
+        Some(delivery_tick),
+        SchedulerCeiling::new(ceiling_tick),
+        false,
+        None,
+    )
+    .unwrap_or_else(|error| panic!("idle plan should construct: {error}"));
+    let futex_wait = PluginShmemOrdering::publish_idle_wait(
+        state.slot.get(),
+        start_tick,
+        plan.desired_wake_icount(),
+    )
+    .unwrap_or_else(|error| panic!("idle wait should publish: {error}"));
+    let request = IdleParkRequest::from_published(plan, futex_wait);
+    assert_eq!(
+        state.wait_for_scheduler_release_or_inbound(0, &request, start_raw),
+        Ok(IdleSchedulerWaitDisposition::AdvanceTo(delivery_tick))
+    );
+
+    let pending = state
+        .queued_idle_advance
+        .enqueue(delivery_tick)
+        .unwrap_or_else(|error| panic!("pending idle advance should enqueue: {error}"));
+    assert_eq!(
+        state.arm_idle_advance(start_raw, delivery_tick, pending, None),
+        Ok(IdleAdvanceArmOutcome::Armed { generation: 0 })
+    );
+    let completion = TimeAdvanceCompletion::from_qemu(
+        0,
+        i64::try_from(delivery_tick)
+            .unwrap_or_else(|error| panic!("delivery tick should fit i64: {error}")),
+    );
+    assert_eq!(state.complete_idle_advance(completion), Ok(delivery_tick));
+    assert_eq!(fixture.inbound.read_index(), 1);
+    assert_eq!(fixture.slot.snapshot().current_icount, delivery_tick);
+    assert_eq!(state.logical_icount_offset.load(Ordering::Acquire), 46);
+    // Remaining budget inside the 1-instruction extended ceiling is 4 ticks (< 50),
+    // so after waking at delivery_tick, runnable budget is 0 instructions (raw == start_raw).
+    assert_eq!(state.max_advance_icount(), Ok(start_raw));
+    RX_ATTEMPTS.with_borrow(|attempts| {
+        assert_eq!(attempts, &vec![b"halted-rx".to_vec()]);
+    });
+}

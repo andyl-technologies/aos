@@ -368,6 +368,9 @@ fn production_ninep_coordinator_mutates_result_and_visibility_state() {
         cursor: Arc::new(Mutex::new(ProductionFaultEvaluationCursor::default())),
         observations: Arc::new(Mutex::new(ProductionFaultObservationJournal::default())),
         world,
+        owner: NodeId {
+            name: String::from("io-probe"),
+        },
         target: target.clone(),
         resource_limits: FaultResourceLimits::compiled_maximum(),
     };
@@ -504,5 +507,334 @@ fn production_ninep_coordinator_mutates_result_and_visibility_state() {
         ],
         "ninep-result-and-visibility-production-coordinator",
         "stale-object+committed-frontier+delayed-visible-frontier",
+    );
+}
+
+#[test]
+fn observation_journal_drains_io_completions_in_canonical_order_and_retains_future() {
+    let mut journal = ProductionFaultObservationJournal::default();
+    let empty_json = serde_json::to_string(&journal)
+        .unwrap_or_else(|error| panic!("empty journal should serialize: {error}"));
+    assert!(!empty_json.contains("io_completions"));
+
+    let curl = NodeId {
+        name: String::from("curl"),
+    };
+    let io_probe = NodeId {
+        name: String::from("io-probe"),
+    };
+    journal
+        .append_io_completions([
+            PendingIoCompletion {
+                completion_ticks: 900,
+                node: io_probe.clone(),
+                kind: crucible_engine::IoEventKind::NineP,
+            },
+            PendingIoCompletion {
+                completion_ticks: 400,
+                node: io_probe.clone(),
+                kind: crucible_engine::IoEventKind::NineP,
+            },
+            PendingIoCompletion {
+                completion_ticks: 400,
+                node: curl.clone(),
+                kind: crucible_engine::IoEventKind::Any,
+            },
+        ])
+        .unwrap_or_else(|error| panic!("I/O completions should append: {error}"));
+
+    let encoded = serde_json::to_vec(&journal)
+        .unwrap_or_else(|error| panic!("journal with pending I/O should serialize: {error}"));
+    let mut restored: ProductionFaultObservationJournal = serde_json::from_slice(&encoded)
+        .unwrap_or_else(|error| panic!("journal with pending I/O should deserialize: {error}"));
+
+    let boundary = VirtualTime { ticks: 500 };
+    let drained = restored.drain_ready_io_completions(boundary);
+    assert_eq!(
+        drained,
+        vec![
+            ObservableEvent::io_completion(
+                boundary,
+                curl,
+                crucible_engine::IoEventKind::Any,
+                Vec::new(),
+            ),
+            ObservableEvent::io_completion(
+                boundary,
+                io_probe.clone(),
+                crucible_engine::IoEventKind::NineP,
+                Vec::new(),
+            ),
+        ]
+    );
+    assert_eq!(
+        restored.io_completion_snapshot(),
+        vec![PendingIoCompletion {
+            completion_ticks: 900,
+            node: io_probe.clone(),
+            kind: crucible_engine::IoEventKind::NineP,
+        }]
+    );
+
+    let later = VirtualTime { ticks: 1_000 };
+    assert_eq!(
+        restored.drain_ready_io_completions(later),
+        vec![ObservableEvent::io_completion(
+            later,
+            io_probe,
+            crucible_engine::IoEventKind::NineP,
+            Vec::new(),
+        )]
+    );
+    assert!(restored.io_completion_snapshot().is_empty());
+}
+
+#[test]
+fn production_block_coordinator_emits_io_completion_on_delivery() {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+
+    let mut allocation = crucible_qemu_shmem::RegionAllocation::new_model(
+        crucible_qemu_shmem::RegionConfig::new(1, 4),
+    )
+    .unwrap_or_else(|error| panic!("block test region should allocate: {error}"));
+    let request = BlockRequest::read(7, 0, 512);
+    let request_bytes = request
+        .encode()
+        .unwrap_or_else(|error| panic!("block read request should encode: {error}"));
+    let frame = crucible_qemu_shmem::FrameEntry::new(10, 0, 0, &request_bytes)
+        .unwrap_or_else(|error| panic!("block request frame should build: {error}"));
+    allocation
+        .enqueue_directed_frame(0, crucible_qemu_shmem::SLOT_BLK_IO as u32, &frame)
+        .unwrap_or_else(|error| panic!("block request frame should enqueue: {error}"));
+    let layout = allocation.layout();
+    let bytes = allocation
+        .setup_region_bytes()
+        .unwrap_or_else(|error| panic!("block test region should encode: {error}"));
+    let mut file = tempfile::tempfile()
+        .unwrap_or_else(|error| panic!("block test region file should create: {error}"));
+    file.set_len(layout.region_size)
+        .unwrap_or_else(|error| panic!("block test region should size: {error}"));
+    file.write_all(&bytes)
+        .unwrap_or_else(|error| panic!("block test region should initialize: {error}"));
+
+    let mut servicer =
+        QemuLiveBlockIoServicer::from_shmem_fd(file.as_fd(), layout.region_size, 0, 4096)
+            .unwrap_or_else(|error| panic!("block servicer should map: {error}"));
+    servicer
+        .configure_storage_faults(BlockDurabilityConfig::write_through(4096), true)
+        .unwrap_or_else(|error| panic!("block durability should configure: {error}"));
+
+    let owner = NodeId {
+        name: String::from("curl"),
+    };
+    let vm = crucible_engine::WorldNode {
+        id: owner.clone(),
+        arch: VmArchitecture::X86_64,
+        memory_mib: 64,
+        cmdline: String::new(),
+        ready_point: crucible_engine::ReadyPoint::FixedIcount {
+            icount: Icount { retired: 0 },
+        },
+        white_box: crucible_engine::WhiteBoxPolicy::Disabled,
+        smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    };
+    let block = crucible_engine::WorldIoNode::block(
+        NodeId {
+            name: String::from("probe-block"),
+        },
+        owner.clone(),
+        crucible_engine::WorldIoCoreConfig::new(),
+        crucible_engine::ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(&[0_u8; 4096])),
+        4096,
+        crucible_engine::WorldBlockLatency::new(1_000, 1_000, 1_000, 1_000, 1),
+    );
+    let target = ResolvedFaultTarget::BlockDevice {
+        device: block.fault_target_hash(),
+    };
+    let topology = crucible_engine::model::WorldFaultTopology {
+        storage_devices: vec![crucible_engine::model::WorldStorageFaultDevice {
+            id: crucible_engine::model::SignalId::parse("probe-block-contract")
+                .unwrap_or_else(|error| panic!("storage contract ID should parse: {error}")),
+            device: crucible_engine::model::SignalId::parse("probe-block")
+                .unwrap_or_else(|error| panic!("storage device ID should parse: {error}")),
+            kind: crucible_engine::model::WorldStorageKind::Block,
+            persistence: crucible_engine::model::WorldStoragePersistence {
+                logical_block_bytes: 512,
+                physical_sector_bytes: 4096,
+                atomic_write_bytes: 512,
+                length_bytes: 4096,
+                discard_granularity_bytes: 4096,
+                maximum_request_bytes: 4096,
+                volatile_cache_bytes: 4096,
+                controller_buffer_bytes: 0,
+                flush_semantics: crucible_engine::model::WorldFlushSemantics::WritebackBarrier,
+                discard_semantics: crucible_engine::model::WorldDiscardSemantics::DeterministicZero,
+                completion_durability:
+                    crucible_engine::model::WorldCompletionDurability::VolatileCacheAccepted,
+                cache_entries: 64,
+                controller_entries: 0,
+                persistence_dependencies: 64,
+                retained_versions_per_interval: 4,
+            },
+            media: crucible_engine::model::WorldStorageMedia::Ram { page_bytes: 4096 },
+            fault_domains: Vec::new(),
+        }],
+        ..crucible_engine::model::WorldFaultTopology::default()
+    };
+    let world = World::from_node_defs_and_links(
+        vec![
+            crucible_engine::WorldNodeDef::Vm(vm),
+            crucible_engine::WorldNodeDef::Io(block),
+        ],
+        Vec::new(),
+    )
+    .unwrap_or_else(|error| panic!("block test world should build: {error}"))
+    .with_fault_topology(topology)
+    .unwrap_or_else(|error| panic!("block test fault topology should validate: {error}"));
+    let nodes = QemuNodeSet::new();
+    let runtime = ProductionFaultRuntime::new(
+        FaultSignalPlan::empty(),
+        None,
+        SignalBoundarySnapshot::default(),
+        ContentHash::from_bytes(b"block-coordinator-io-completion"),
+        super::super::fault_implementation::test_host_manifests(),
+        &nodes,
+    )
+    .unwrap_or_else(|error| panic!("fault runtime should build: {error}"));
+    let observations = Arc::new(Mutex::new(ProductionFaultObservationJournal::default()));
+    let mut coordinator = ProductionBlockFaultCoordinator::new(
+        Arc::new(Mutex::new(runtime)),
+        Arc::new(Mutex::new(ProductionFaultEvaluationCursor::default())),
+        Arc::clone(&observations),
+        Arc::new(Mutex::new(BTreeMap::new())),
+        world,
+        owner.clone(),
+        target,
+        &FaultSignalPlan::empty(),
+        ContentHash::from_bytes(b"block-coordinator-seed"),
+    );
+
+    let intake = coordinator
+        .service_block_io(&mut servicer, 10)
+        .unwrap_or_else(|error| panic!("block intake should succeed: {error}"));
+    assert_eq!(intake.processed, 1);
+    let completion_tick = intake
+        .next_completion_icount
+        .unwrap_or_else(|| panic!("block intake should schedule a completion tick"));
+    let delivery = coordinator
+        .service_block_io(&mut servicer, completion_tick)
+        .unwrap_or_else(|error| panic!("block delivery should succeed: {error}"));
+    assert_eq!(delivery.delivered, 1);
+
+    let drained = observations
+        .lock()
+        .unwrap_or_else(|error| panic!("observation lock should remain usable: {error}"))
+        .drain_ready_io_completions(VirtualTime {
+            ticks: completion_tick,
+        });
+    assert_eq!(
+        drained,
+        vec![ObservableEvent::io_completion(
+            VirtualTime {
+                ticks: completion_tick,
+            },
+            owner,
+            crucible_engine::IoEventKind::Any,
+            Vec::new(),
+        )]
+    );
+}
+
+#[test]
+fn production_ninep_coordinator_emits_io_completion_on_delivery() {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+
+    let mut allocation = crucible_qemu_shmem::RegionAllocation::new_model(
+        crucible_qemu_shmem::RegionConfig::new(1, 4),
+    )
+    .unwrap_or_else(|error| panic!("9p test region should allocate: {error}"));
+    let tversion: [u8; 21] = [
+        21, 0, 0, 0, 100, 1, 0, 0, 32, 0, 0, 8, 0, b'9', b'P', b'2', b'0', b'0', b'0', b'.', b'L',
+    ];
+    let frame = crucible_qemu_shmem::FrameEntry::new(10, 0, 0, &tversion)
+        .unwrap_or_else(|error| panic!("9p request frame should build: {error}"));
+    allocation
+        .enqueue_directed_frame(0, crucible_qemu_shmem::SLOT_9P_IO as u32, &frame)
+        .unwrap_or_else(|error| panic!("9p request frame should enqueue: {error}"));
+    let layout = allocation.layout();
+    let bytes = allocation
+        .setup_region_bytes()
+        .unwrap_or_else(|error| panic!("9p test region should encode: {error}"));
+    let mut file = tempfile::tempfile()
+        .unwrap_or_else(|error| panic!("9p test region file should create: {error}"));
+    file.set_len(layout.region_size)
+        .unwrap_or_else(|error| panic!("9p test region should size: {error}"));
+    file.write_all(&bytes)
+        .unwrap_or_else(|error| panic!("9p test region should initialize: {error}"));
+
+    let mut servicer = mapped_ninep_test_servicer(file.as_fd(), layout.region_size)
+        .unwrap_or_else(|error| panic!("9p servicer should map: {error}"));
+    let owner = NodeId {
+        name: String::from("io-probe"),
+    };
+    let target = ResolvedFaultTarget::NinePDevice {
+        device: ContentHash::from_bytes(b"probe-ninep"),
+    };
+    let world = World::from_nodes(Vec::new())
+        .unwrap_or_else(|error| panic!("empty world should build: {error}"));
+    let nodes = QemuNodeSet::new();
+    let runtime = ProductionFaultRuntime::new(
+        FaultSignalPlan::empty(),
+        None,
+        SignalBoundarySnapshot::default(),
+        ContentHash::from_bytes(b"ninep-coordinator-io-completion"),
+        super::super::fault_implementation::test_host_manifests(),
+        &nodes,
+    )
+    .unwrap_or_else(|error| panic!("fault runtime should build: {error}"));
+    let observations = Arc::new(Mutex::new(ProductionFaultObservationJournal::default()));
+    let mut coordinator = ProductionNinepFaultCoordinator::new(
+        Arc::new(Mutex::new(runtime)),
+        Arc::new(Mutex::new(ProductionFaultEvaluationCursor::default())),
+        Arc::clone(&observations),
+        world,
+        owner.clone(),
+        target,
+        FaultResourceLimits::compiled_maximum(),
+    );
+
+    let intake = coordinator
+        .service_ninep_io(&mut servicer, 10)
+        .unwrap_or_else(|error| panic!("9p intake should succeed: {error}"));
+    assert_eq!(intake.processed, 1);
+    let completion_tick = intake
+        .next_completion_icount
+        .unwrap_or_else(|| panic!("9p intake should schedule a completion tick"));
+    let delivery = coordinator
+        .service_ninep_io(&mut servicer, completion_tick)
+        .unwrap_or_else(|error| panic!("9p delivery should succeed: {error}"));
+    assert_eq!(delivery.delivered, 1);
+
+    let drained = observations
+        .lock()
+        .unwrap_or_else(|error| panic!("observation lock should remain usable: {error}"))
+        .drain_ready_io_completions(VirtualTime {
+            ticks: completion_tick,
+        });
+    assert_eq!(
+        drained,
+        vec![ObservableEvent::io_completion(
+            VirtualTime {
+                ticks: completion_tick,
+            },
+            owner,
+            crucible_engine::IoEventKind::NineP,
+            Vec::new(),
+        )]
     );
 }

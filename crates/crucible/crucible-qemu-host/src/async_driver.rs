@@ -140,6 +140,14 @@ pub trait QemuAsyncNodeStepTarget: QemuAsyncCrashEscalationTarget {
         None
     }
 
+    /// Attaches the pre-clamp discovery snapshot observed when the advance completed.
+    fn observe_completed_settlement(
+        &mut self,
+        _pending: &mut Self::PendingQuantum,
+        _snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+    }
+
     /// Finishes one quantum after the host-I/O runtime observed completion.
     ///
     /// # Errors
@@ -264,7 +272,6 @@ pub(crate) use driver::run_bounded_qemu_node_step_with_start_hook;
 pub use driver::{await_bounded_lifecycle_event, run_bounded_qemu_node_step};
 
 #[cfg(test)]
-#[path = "async_driver_test.rs"]
 mod tests;
 
 mod hot_path;

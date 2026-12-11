@@ -108,11 +108,12 @@ impl SingleScheduler {
         refreshed.plan.ceiling = publication;
         refreshed.admission = PreparedRunAdmission {
             owner: Arc::clone(&run.admission.owner),
-            input_inventory: PreparedRunInputInventory {
-                generation: revision,
+            input_inventory: PreparedRunInputInventory::complete_source(
+                self,
+                &run.plan.node.node,
+                revision,
                 next_input,
-                _source: Arc::new(self.clone()),
-            },
+            ),
             dispatch_horizon: ExecutionHorizon {
                 icount: Icount { retired: target },
             },
@@ -121,7 +122,7 @@ impl SingleScheduler {
     }
 
     fn validate_input_replan_context(&self, run: &PreparedHostRun) -> Result<(), SchedulerError> {
-        let original = &run.admission.owner._source;
+        let original = &run.admission.owner.original_context;
         let command = self
             .preemption_requests
             .iter()
@@ -129,7 +130,7 @@ impl SingleScheduler {
         let context_current = run.canonical_lineage.as_ref().map_or_else(
             || {
                 original.configuration == self.configuration
-                    && original.event_log.offset() == self.event_log.offset()
+                    && original.event_log_offset == self.event_log.offset()
             },
             |lineage| lineage.validate_context(original, self),
         );

@@ -299,11 +299,20 @@ fn selected_link_fault_projects_exact_typed_path_and_duration() -> Result<(), Bo
             )?
             .is_empty()
     );
+    assert_eq!(
+        replay
+            .actions_for_opportunity(
+                &topology,
+                &opportunity("segment-primary", FaultDirection::AToB, 1_000_009_999)?
+            )?
+            .len(),
+        1
+    );
     assert!(
         replay
             .actions_for_opportunity(
                 &topology,
-                &opportunity("segment-primary", FaultDirection::AToB, 1_010_000)?
+                &opportunity("segment-primary", FaultDirection::AToB, 1_000_010_000)?
             )?
             .is_empty()
     );
@@ -456,6 +465,62 @@ fn followup_fault_activates_only_after_its_own_boundary() -> Result<(), Box<dyn 
             .actions_for_opportunity(
                 &topology,
                 &opportunity("segment-primary", FaultDirection::AToB, 20_000)?,
+            )?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn default_followup_selection_extends_replay_plan_and_rejects_branch_origin()
+-> Result<(), Box<dyn Error>> {
+    let scenario = scenario()?;
+    let parent = Configuration::genesis(scenario.scenario_def());
+    let first = select_next(
+        &scenario,
+        &parent,
+        NetworkFaultPhase::First,
+        VirtualTime { ticks: 10_000 },
+        &[],
+        NetworkFaultSelectable::selected_value("link_down", "primary", 1_000, 0, 0)?,
+    )?;
+    let selectable = NetworkFaultSelectable::next(
+        &scenario,
+        first.selected(),
+        NetworkFaultPhase::Followup,
+        VirtualTime {
+            ticks: 2_000_000_000,
+        },
+        std::slice::from_ref(&first),
+    )?
+    .ok_or("missing followup selectable")?;
+
+    let non_default = selectable.branch_selection(NetworkFaultSelectable::selected_value(
+        "packet_loss",
+        "primary",
+        1_000_000,
+        0,
+        0,
+    )?)?;
+    assert!(selectable.resolve_default(&non_default).is_err());
+
+    let default_selection = selectable.default_selection()?;
+    assert_eq!(
+        default_selection.origin(),
+        crucible_campaign::SelectionOrigin::Default
+    );
+    let followup = selectable.resolve_default(&default_selection)?;
+    let replay =
+        NetworkFaultCampaignReplayPlan::new(followup.selected().clone(), vec![first, followup])?;
+    let topology = topology()?;
+
+    // After the first outage expires, the declared default (packet_loss, 0 bps)
+    // activates no destructive action.
+    assert!(
+        replay
+            .actions_for_opportunity(
+                &topology,
+                &opportunity("segment-primary", FaultDirection::AToB, 2_000_000_000)?,
             )?
             .is_empty()
     );

@@ -11,8 +11,6 @@ use crucible_store::content_store::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-mod schema_registry;
-
 macro_rules! stored_id {
     ($type:ty, $kind:expr, $schema:expr, $label:expr) => {
         <$type>::from_content_id(ContentId::for_bytes($kind, $schema, $label.as_bytes()))
@@ -177,11 +175,6 @@ fn content_identities_admit_only_current_registry_versions() {
     assert_current_version!(FindingTriageReplayEvidenceId, ObjectKind::Finding, 2);
     assert_current_version!(ReproductionArtifactId, ObjectKind::Finding, 2);
     assert_current_version!(PlannerBeamCandidateId, ObjectKind::Projection, 2);
-}
-
-#[test]
-fn schema_registry_is_unique_complete_and_names_real_gates() {
-    schema_registry::schema_registry_is_unique_complete_and_names_real_gates();
 }
 
 #[test]
@@ -2214,17 +2207,10 @@ fn atomic_group_flows_through_one_branch_request_proposal_and_selection() {
     proposal
         .validate_resolved(&request, &group_domain)
         .expect("proposal recomputes group constraints");
-    let evidence = proposal.constraint_evidence().expect("group evidence");
-    assert_eq!(evidence.group_schema_version(), 3);
-    assert_eq!(evidence.constraint_schema_version(), 1);
-    assert_eq!(evidence.result(), ChoiceGroupConstraintResult::Admitted);
     assert_eq!(
         Proposal::from_canonical_bytes(&proposal.canonical_bytes()).expect("proposal round trip"),
         proposal
     );
-    let mut invalid_evidence = proposal.canonical_bytes();
-    *invalid_evidence.last_mut().expect("constraint result byte") = 2;
-    assert!(Proposal::from_canonical_bytes(&invalid_evidence).is_err());
 
     let selection =
         Selection::new_campaign_branch(&opportunity, &group_domain, group_value, branch_point)

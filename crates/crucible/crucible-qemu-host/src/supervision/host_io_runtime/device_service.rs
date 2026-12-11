@@ -18,6 +18,29 @@ impl QemuLiveHostIoRuntime {
             snapshot.control_boundary_ack,
         );
         if !block.worker.work_in_flight() {
+            if !block.worker.worker_exited() && !block.worker.has_pending_completions() {
+                let slot_deadline = self
+                    .region
+                    .node_slot(self.vm_slot)
+                    .map_err(map_slot_error)?
+                    .device_completion_deadline_tick();
+                if slot_deadline == 0 {
+                    let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+                    let pair = self
+                        .region
+                        .node_directed_ring_pair_mut(
+                            self.vm_slot,
+                            self.vm_slot,
+                            blk_slot,
+                            blk_slot,
+                            self.vm_slot,
+                        )
+                        .map_err(map_slot_error)?;
+                    if pair.first.header.read_index() == pair.first.header.write_index() {
+                        return Ok(false);
+                    }
+                }
+            }
             self.performance.pin_call();
             let pin = block
                 .worker

@@ -735,8 +735,7 @@ fn restored_queue_requires_an_explicit_pipeline_revision_field() {
 fn restored_current_reply_cannot_replace_its_actor_projected_time() {
     let (mut scheduler, queue, pipeline) = fixture_at(100, 120);
     ok(scheduler.import_initial_io_inventory(observation(&scheduler, &queue, &pipeline)));
-    let imported = scheduler
-        .imported_io
+    let imported = Arc::make_mut(&mut scheduler.imported_io)
         .get_mut(&id("a"))
         .unwrap_or_else(|| panic!("actual imported owner"));
     let queue = imported

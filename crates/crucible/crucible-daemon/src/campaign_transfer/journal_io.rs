@@ -1,10 +1,12 @@
 //! Durable transfer-journal filesystem operations.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 
 use crucible_store::content_store::ContentId;
+
+use crate::anchored_fs::{self, BoundedReadFileError, BoundedReadStage};
 
 use super::{
     CampaignTransferJournalError, MAX_TRANSFER_RECORD_BYTES, MAX_TRANSFER_RECORDS,
@@ -23,27 +25,17 @@ pub(super) fn encode_content_id(
 }
 
 pub(super) fn read_bounded_file(path: &Path) -> Result<Vec<u8>, CampaignTransferJournalError> {
-    let file = File::open(path).map_err(|source| io_error("open-transfer-record", path, source))?;
-    let length = file
-        .metadata()
-        .map_err(|source| io_error("stat-transfer-record", path, source))?
-        .len();
-    if length > MAX_TRANSFER_RECORD_BYTES {
-        return Err(CampaignTransferJournalError::ObjectLimit);
-    }
-    let read_limit = MAX_TRANSFER_RECORD_BYTES
-        .checked_add(1)
-        .ok_or(CampaignTransferJournalError::ObjectLimit)?;
-    let capacity = usize::try_from(length.min(read_limit))
-        .map_err(|_| CampaignTransferJournalError::ObjectLimit)?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error("read-transfer-record", path, source))?;
-    if bytes.len() as u64 > MAX_TRANSFER_RECORD_BYTES {
-        return Err(CampaignTransferJournalError::ObjectLimit);
-    }
-    Ok(bytes)
+    anchored_fs::read_bounded_file(path, MAX_TRANSFER_RECORD_BYTES).map_err(|error| match error {
+        BoundedReadFileError::TooLarge => CampaignTransferJournalError::ObjectLimit,
+        BoundedReadFileError::Io { stage, source } => {
+            let operation = match stage {
+                BoundedReadStage::Open => "open-transfer-record",
+                BoundedReadStage::Stat => "stat-transfer-record",
+                BoundedReadStage::Read => "read-transfer-record",
+            };
+            io_error(operation, path, source)
+        }
+    })
 }
 
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CampaignTransferJournalError> {
@@ -158,8 +150,7 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), CampaignTransferJournalE
             io::Error::other("injected directory sync failure"),
         ));
     }
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
+    anchored_fs::sync_directory(path)
         .map_err(|source| io_error("sync-transfer-directory", path, source))
 }
 

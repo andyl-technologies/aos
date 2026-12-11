@@ -37,7 +37,9 @@ use crate::{QemuAsyncDriverRuntimeError, QemuLiveBlockIoServicerCheckpoint};
 
 mod worker;
 pub use worker::QemuLiveBlockHostWorkPoolError;
-use worker::{StorageMutation, WorkerCommand, WorkerReply, worker_loop};
+use worker::{
+    BlockWorkerCompletionCache, StorageMutation, WorkerCommand, WorkerReply, worker_loop,
+};
 
 /// Capacity of the owner-to-worker command queue.
 ///
@@ -79,6 +81,7 @@ pub struct QemuLiveBlockHostWorkPool {
     pinned: Option<QemuLiveBlockIoHostWorkPin>,
     in_flight_pin: Option<QemuLiveBlockIoHostWorkPin>,
     published_deadline: Option<u64>,
+    completion_cache: Arc<BlockWorkerCompletionCache>,
     in_flight_storage_fault: bool,
     storage_device: Option<ContentHash>,
     shared_device: crate::QemuSharedBlockDevice,
@@ -95,6 +98,16 @@ impl QemuLiveBlockHostWorkPool {
         servicer: QemuLiveBlockIoServicer,
     ) -> Result<(Self, Arc<Mutex<QemuLiveBlockIoServicer>>), QemuLiveBlockHostWorkPoolError> {
         let shared_device = servicer.shared_device();
+        let initial_deadline = servicer.next_completion_icount();
+        let completion_cache = Arc::new(match initial_deadline {
+            Ok(deadline) => BlockWorkerCompletionCache::new(deadline),
+            Err(_) => {
+                let cache = BlockWorkerCompletionCache::new(None);
+                cache.store_unknown_pending();
+                cache
+            }
+        });
+        let worker_cache = Arc::clone(&completion_cache);
         let servicer = Arc::new(Mutex::new(servicer));
         let worker_servicer = Arc::clone(&servicer);
         let (commands, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
@@ -104,7 +117,7 @@ impl QemuLiveBlockHostWorkPool {
             .name(String::from("crucible-block-host-work"))
             .spawn(move || {
                 let _ = ready_tx.send(());
-                worker_loop(worker_servicer, &command_rx, &reply_tx);
+                worker_loop(worker_servicer, worker_cache, &command_rx, &reply_tx);
             })
             .map_err(|source| QemuLiveBlockHostWorkPoolError::SpawnWorker { source })?;
         ready_rx
@@ -118,7 +131,8 @@ impl QemuLiveBlockHostWorkPool {
                 work_in_flight: false,
                 pinned: None,
                 in_flight_pin: None,
-                published_deadline: None,
+                published_deadline: initial_deadline.ok().flatten(),
+                completion_cache,
                 in_flight_storage_fault: false,
                 storage_device: None,
                 shared_device,
@@ -161,6 +175,8 @@ impl QemuLiveBlockHostWorkPool {
         let (commands, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let (reply_tx, replies) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let completion_cache = Arc::new(BlockWorkerCompletionCache::new(None));
+        let worker_cache = Arc::clone(&completion_cache);
         let worker = thread::Builder::new()
             .name(String::from("crucible-block-host-work"))
             .spawn(move || {
@@ -179,10 +195,20 @@ impl QemuLiveBlockHostWorkPool {
                 match servicer {
                     Ok(servicer) => {
                         let shared_device = servicer.shared_device();
+                        match servicer.next_completion_icount() {
+                            Ok(deadline) => worker_cache.store(deadline),
+                            Err(_) => worker_cache.store_unknown_pending(),
+                        }
                         let _ = ready_tx.send(Ok(shared_device));
-                        worker_loop(Arc::new(Mutex::new(servicer)), &command_rx, &reply_tx);
+                        worker_loop(
+                            Arc::new(Mutex::new(servicer)),
+                            worker_cache,
+                            &command_rx,
+                            &reply_tx,
+                        );
                     }
                     Err(source) => {
+                        worker_cache.mark_exited();
                         let _ = ready_tx.send(Err(source));
                     }
                 }
@@ -196,7 +222,8 @@ impl QemuLiveBlockHostWorkPool {
                 work_in_flight: false,
                 pinned: None,
                 in_flight_pin: None,
-                published_deadline: None,
+                published_deadline: completion_cache.cached_completion_deadline(),
+                completion_cache,
                 in_flight_storage_fault: false,
                 storage_device,
                 shared_device,
@@ -232,6 +259,8 @@ impl QemuLiveBlockHostWorkPool {
         let (commands, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let (reply_tx, replies) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let completion_cache = Arc::new(BlockWorkerCompletionCache::new(None));
+        let worker_cache = Arc::clone(&completion_cache);
         let worker = thread::Builder::new()
             .name(String::from("crucible-block-host-work"))
             .spawn(move || {
@@ -245,10 +274,20 @@ impl QemuLiveBlockHostWorkPool {
                 match servicer {
                     Ok(servicer) => {
                         let shared_device = servicer.shared_device();
+                        match servicer.next_completion_icount() {
+                            Ok(deadline) => worker_cache.store(deadline),
+                            Err(_) => worker_cache.store_unknown_pending(),
+                        }
                         let _ = ready_tx.send(Ok(shared_device));
-                        worker_loop(Arc::new(Mutex::new(servicer)), &command_rx, &reply_tx);
+                        worker_loop(
+                            Arc::new(Mutex::new(servicer)),
+                            worker_cache,
+                            &command_rx,
+                            &reply_tx,
+                        );
                     }
                     Err(source) => {
+                        worker_cache.mark_exited();
                         let _ = ready_tx.send(Err(source));
                     }
                 }
@@ -262,7 +301,8 @@ impl QemuLiveBlockHostWorkPool {
                 work_in_flight: false,
                 pinned: None,
                 in_flight_pin: None,
-                published_deadline: None,
+                published_deadline: completion_cache.cached_completion_deadline(),
+                completion_cache,
                 in_flight_storage_fault: false,
                 storage_device,
                 shared_device,
@@ -504,6 +544,24 @@ impl QemuLiveBlockHostWorkPool {
     #[must_use]
     pub const fn published_completion_deadline(&self) -> Option<u64> {
         self.published_deadline
+    }
+
+    /// Returns whether the worker last observed any pending block completions.
+    #[must_use]
+    pub fn has_pending_completions(&self) -> bool {
+        self.completion_cache.has_pending_completions()
+    }
+
+    /// Returns the worker's cached next completion deadline, when pending.
+    #[must_use]
+    pub fn cached_completion_deadline(&self) -> Option<u64> {
+        self.completion_cache.cached_completion_deadline()
+    }
+
+    /// Returns whether the background block worker thread has exited.
+    #[must_use]
+    pub fn worker_exited(&self) -> bool {
+        self.completion_cache.worker_exited()
     }
 
     /// Applies exact boundary actions on the worker-owned device and coordinator.

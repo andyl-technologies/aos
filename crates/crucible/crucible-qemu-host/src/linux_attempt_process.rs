@@ -21,6 +21,7 @@ use crate::linux_cgroup::{
     LinuxQemuAttemptProcessOwnerStatus as CgroupAttemptProcessOwnerStatus, LinuxQemuCgroupError,
     LinuxQemuCgroupLimits, LinuxQemuCgroupRoot, MAX_LINUX_QEMU_CGROUP_TASKS,
 };
+use crate::ram_policy::RamPolicy;
 use crate::{
     QemuChildProcessContract, QemuHotForkChildProcessBasis, QemuHotForkChildProcessOwner,
     QemuNodeChannelError, QemuNodeChild, QemuProcessIdentity, QemuVmRealizationError,
@@ -47,6 +48,7 @@ pub struct LinuxQemuAttemptProcessConfig {
     child_group_id: u32,
     maximum_tasks: u32,
     finish_timeout: Duration,
+    ram_policy: Option<RamPolicy>,
 }
 
 impl LinuxQemuAttemptProcessConfig {
@@ -109,7 +111,25 @@ impl LinuxQemuAttemptProcessConfig {
             child_group_id,
             maximum_tasks,
             finish_timeout,
+            ram_policy: None,
         })
+    }
+
+    /// Attaches an optional host [`RamPolicy`] enforced on every spawned attempt cgroup.
+    ///
+    /// When configured, [`LinuxQemuCgroupLimits::from_ram_policy`] writes
+    /// `memory.max`, `memory.high`, and `memory.swap.max`. Its per-VM hard
+    /// limit must not exceed the attempt's resident memory ceiling.
+    #[must_use]
+    pub const fn with_ram_policy(mut self, policy: RamPolicy) -> Self {
+        self.ram_policy = Some(policy);
+        self
+    }
+
+    /// Returns the optional host [`RamPolicy`] enforced on spawned attempt cgroups.
+    #[must_use]
+    pub const fn ram_policy(&self) -> Option<RamPolicy> {
+        self.ram_policy
     }
 
     /// Returns the delegated cgroup-v2 root path.
@@ -220,12 +240,29 @@ impl LinuxQemuAttemptProcessFactory {
         if maximum_writable_bytes == 0 {
             return Err(invalid_config("QEMU writable-byte ceiling must be nonzero"));
         }
-        let limits = LinuxQemuCgroupLimits::new(
-            maximum_vcpus,
-            maximum_resident_bytes,
-            self.config.maximum_tasks,
-        )
-        .map_err(|error| map_cgroup_error("validate QEMU cgroup limits", &error))?;
+        let limits = match self.config.ram_policy {
+            None => LinuxQemuCgroupLimits::new(
+                maximum_vcpus,
+                maximum_resident_bytes,
+                self.config.maximum_tasks,
+            )
+            .map_err(|error| map_cgroup_error("validate QEMU cgroup limits", &error))?,
+            Some(policy) => {
+                if policy.per_vm_hard_limit_bytes() > maximum_resident_bytes {
+                    return Err(invalid_config(
+                        "RAM policy per-VM hard limit exceeds attempt resident memory ceiling",
+                    ));
+                }
+                LinuxQemuCgroupLimits::from_ram_policy(
+                    maximum_vcpus,
+                    self.config.maximum_tasks,
+                    &policy,
+                )
+                .map_err(|error| {
+                    map_cgroup_error("validate QEMU RAM-policy cgroup limits", &error)
+                })?
+            }
+        };
         let sequence = self.next_attempt;
         self.next_attempt = self.next_attempt.checked_add(1).ok_or_else(|| {
             QemuVmRealizationError::ExecutorUnavailable {
@@ -682,6 +719,23 @@ mod tests {
         assert!(first.starts_with(namespace));
         assert!(first.len() <= MAX_CGROUP_NAME_BYTES);
         assert_eq!(first, "d0123456789abcdef-0000000000000000");
+    }
+
+    #[test]
+    fn ram_policy_defaults_to_none_and_attaches_cleanly() {
+        let base = config("/does/not/exist", "attempt").expect("valid process config");
+        assert!(base.ram_policy().is_none());
+
+        let policy = RamPolicy::new(
+            256 * 1024 * 1024,
+            128 * 1024 * 1024,
+            192 * 1024 * 1024,
+            crate::SwapMode::Disabled,
+            96 * 1024 * 1024,
+        )
+        .expect("valid RAM policy");
+        let attached = base.with_ram_policy(policy);
+        assert_eq!(attached.ram_policy(), Some(policy));
     }
 
     #[test]

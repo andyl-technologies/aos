@@ -22,6 +22,8 @@ mod envoy_known_finding;
 mod envoy_network;
 #[path = "campaign_packaged_process/guest_choice.rs"]
 pub(super) mod guest_choice;
+#[path = "campaign_packaged_process/m5_m6_workflows.rs"]
+mod m5_m6_workflows;
 #[path = "campaign_packaged_process/policy_timeout.rs"]
 mod policy_timeout;
 #[path = "campaign_packaged_process/process_audit.rs"]

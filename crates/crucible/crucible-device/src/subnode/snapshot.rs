@@ -436,6 +436,8 @@ pub struct ShmemInboxProcess {
 pub struct ShmemDeliveryResult {
     /// Number of due responses published to the shared-memory ring.
     pub delivered: usize,
+    /// Exact deterministic completion ticks of each response published to the ring.
+    pub delivered_completion_ticks: Vec<u64>,
     /// Wake issued to the response consumer after at least one frame was published.
     pub consumer_wake: Option<WakeAction>,
 }

@@ -37,8 +37,7 @@ The remaining pages are reference material to read when working in that
 area: [hot fork and checkpoints](hot-fork-and-checkpoints.md),
 [storage](storage.md), [observability and findings](observability-and-findings.md),
 [security and operations](security-and-operations.md),
-[performance and validation](performance-and-validation.md), the
-[schema registry](schema-registry.md), and the
+[performance and validation](performance-and-validation.md), and the
 [worked network fixture](worked-network-fixture.md), which is a concrete
 example to keep open beside the first four pages.
 
@@ -72,12 +71,11 @@ never identity.
 | [Exploration and guidance](exploration.md) | Candidate sources and generators, PUCT (predictor upper confidence bound for trees) tree search, guidance signals, beam and Pareto survival, statistical mode, minimization |
 | [Coordinator and executor](coordinator-and-executor.md) | Component authority, lazy frontier, daemon runtime, attempt reservations, executor service, recovery |
 | [Hot fork and checkpoints](hot-fork-and-checkpoints.md) | Realization tiers, the QEMU hot-fork protocol, child isolation, world fork, exact closures, pause and transfer |
+| [Run Arena, Run Authority Journal, and Run Journal](run-arena-and-journal.md) | Five-class run state separation, `Raw \| Promoted` pause admission, demanded exact hot-fork routing, durable authority reclamation, unified segmented Run Journal, and O(1) streaming evaluation |
 | [Storage](storage.md) | Content envelope, blob and ref backends, composition graph, durability, transfer, retention, garbage collection |
 | [Observability and findings](observability-and-findings.md) | Measurements, event streams, findings, reproduction artifacts, explanation |
 | [Security and operations](security-and-operations.md) | Trust domains, resource admission, license boundary, compatibility, authorization, failure handling |
-| [Performance and validation](performance-and-validation.md) | Cost model, gated performance targets, correctness gates, release acceptance, planner cost profile |
-| [Campaign performance baseline](performance-baseline.md) | Measuring and pinning the reference baseline for `gate:campaign-performance` |
-| [Schema registry](schema-registry.md) | The registry of versioned campaign and process-boundary formats |
+| [Performance and validation](performance-and-validation.md) | Cost model, gated performance targets, pinning the `gate:campaign-performance` baseline, correctness gates, release acceptance, planner cost profile |
 | [Worked network fixture](worked-network-fixture.md) | The executable five-VM (three routers, two traffic endpoints) reference campaign |
 
 ## Vocabulary

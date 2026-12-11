@@ -6,72 +6,35 @@ pub(in crate::cli_campaign) fn render_campaign_explanation(
     report: &CampaignExplanationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(explanation_fields(report)?
-            .into_iter()
-            .map(|(field, value)| format!("{field:<32} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in explanation_fields(report)? {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(explanation_fields(report)?, human, 32))
+    })
 }
 
 pub(in crate::cli_campaign) fn render_campaign_finding_explanation(
     report: &CampaignFindingExplanationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(finding_explanation_fields(report)?
-            .into_iter()
-            .map(|(field, value)| format!("{field:<32} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in finding_explanation_fields(report)? {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(
+            finding_explanation_fields(report)?,
+            human,
+            32,
+        ))
+    })
 }
 
 pub(in crate::cli_campaign) fn render_campaign_attempt_explanation(
     report: &CampaignAttemptExplanationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(attempt_explanation_fields(report)?
-            .into_iter()
-            .map(|(field, value)| format!("{field:<32} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in attempt_explanation_fields(report)? {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(
+            attempt_explanation_fields(report)?,
+            human,
+            32,
+        ))
+    })
 }
 
 fn attempt_explanation_fields(

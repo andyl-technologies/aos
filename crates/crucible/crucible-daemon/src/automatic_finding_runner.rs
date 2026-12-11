@@ -41,7 +41,7 @@ use exact_retention::prepare_finding_exact_retention;
 pub(crate) use exact_retention::{
     CampaignRunFindingExactRetentionSource, FindingExactCandidateInventoryError,
     FindingExactRetentionSource, FindingTerminalCheckpointIdentity, exact_findings_enabled,
-    publish_authenticated_terminal_checkpoint,
+    exact_user_pins_enabled, publish_authenticated_terminal_checkpoint,
 };
 
 #[cfg(test)]
@@ -824,6 +824,7 @@ pub struct AutomaticFindingExecutionRunner<M, R> {
     main: M,
     replay: R,
     verify_determinism_findings: bool,
+    skip_finding_minimization: bool,
     last_determinism_probe: AutomaticFindingDeterminismProbeDisposition,
 }
 
@@ -843,6 +844,7 @@ impl<M, R> AutomaticFindingExecutionRunner<M, R> {
             main,
             replay,
             verify_determinism_findings: false,
+            skip_finding_minimization: false,
             last_determinism_probe: AutomaticFindingDeterminismProbeDisposition::NotRequested,
         }
     }
@@ -861,6 +863,13 @@ impl<M, R> AutomaticFindingExecutionRunner<M, R> {
     #[must_use]
     pub const fn with_determinism_finding_verification(mut self) -> Self {
         self.verify_determinism_findings = true;
+        self
+    }
+
+    /// Skips automatic finding minimization and returns the admitted run's result directly.
+    #[must_use]
+    pub const fn without_finding_minimization(mut self) -> Self {
+        self.skip_finding_minimization = true;
         self
     }
 
@@ -939,7 +948,7 @@ where
         let AttemptExecutionProduct::PreparedSemantic(result) = product else {
             return Ok(CrucibleExecutionOutcome::new(product, materialization));
         };
-        if result.finding().is_some() {
+        if result.finding().is_some() || self.skip_finding_minimization {
             return Ok(CrucibleExecutionOutcome::new(
                 AttemptExecutionProduct::PreparedSemantic(result),
                 materialization,

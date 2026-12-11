@@ -1,5 +1,12 @@
 //! Linux source-parent, pidfd, private-channel, and installed-node ownership.
 
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+use crucible_qemu_host::{QemuChildProcessContract, QemuNodeChild};
+
+use crate::QemuAttemptProcessResourceGuard as _;
+
 use super::*;
 
 mod diagnostics;
@@ -570,36 +577,76 @@ where
 
 struct LinuxQemuHotForkWorldNodeLease<G>
 where
-    G: crate::QemuAttemptResourceGuard,
+    G: crate::QemuAttemptProcessResourceGuard,
 {
     identity: ProductionVmNodeGeneration,
     reconciliation: Option<LinuxQemuHotForkWorldReconciliation<G>>,
     completed: LinuxQemuHotForkWorldReconciliationSet<G>,
+    qemu_executable: PathBuf,
+    process_contract: QemuChildProcessContract,
+    unreaped_image_helper: Option<QemuNodeChild>,
     diagnostics_reported: bool,
     live_diagnostics_enabled: bool,
+    poisoned: bool,
+}
+
+impl<G> LinuxQemuHotForkWorldNodeLease<G>
+where
+    G: crate::QemuAttemptProcessResourceGuard,
+{
+    fn run_directory(
+        &self,
+    ) -> Result<&crucible_qemu_host::QemuPreparedRunDirectory, LifecycleApiError> {
+        let reconciliation = self.reconciliation.as_ref().ok_or_else(|| {
+            hot_fork_adoption_error("hot-fork child no longer retains its reconciliation owner")
+        })?;
+        reconciliation
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.run_directory.as_ref())
+            .ok_or_else(|| {
+                hot_fork_adoption_error("hot-fork child lost its pinned run-directory authority")
+            })
+    }
 }
 
 impl<G> Drop for LinuxQemuHotForkWorldNodeLease<G>
 where
-    G: crate::QemuAttemptResourceGuard,
+    G: crate::QemuAttemptProcessResourceGuard,
 {
     fn drop(&mut self) {
+        let unreaped_helper = self.unreaped_image_helper.take();
+        if self.poisoned {
+            drop(unreaped_helper);
+            return;
+        }
         let Some(mut reconciliation) = self.reconciliation.take() else {
+            drop(unreaped_helper);
             return;
         };
+        self.poisoned = true;
+
+        if let Some(child) = unreaped_helper {
+            if let Some(backend) = reconciliation.backend.as_mut() {
+                backend.target.retain_failed_launch_child(child);
+            } else {
+                drop(child);
+            }
+        }
 
         // An adoption can be rejected after this lease has entered an opaque
-        // API construction transaction. Keep the exact source-parent record,
-        // child authority, target share, and run directory alive after moving
-        // them to fail-closed quarantine.
+        // API construction transaction. `quarantine()` kills the child,
+        // quarantines the target guard, and marks the reconciliation phase as
+        // `Quarantined` so dropping it skips duplicate teardown while freeing
+        // memory and closing owned handles cleanly.
         reconciliation.quarantine();
-        std::mem::forget(reconciliation);
+        drop(reconciliation);
     }
 }
 
 impl<G> ProductionVmNodeLease for LinuxQemuHotForkWorldNodeLease<G>
 where
-    G: crate::QemuAttemptResourceGuard + Send + 'static,
+    G: crate::QemuAttemptProcessResourceGuard + Send + 'static,
 {
     fn identity(&self) -> &ProductionVmNodeGeneration {
         &self.identity
@@ -615,24 +662,84 @@ where
     }
 
     fn open_checkpoint_root_overlay(&self) -> Result<std::fs::File, LifecycleApiError> {
-        let reconciliation = self.reconciliation.as_ref().ok_or_else(|| {
-            hot_fork_adoption_error("hot-fork child no longer retains its reconciliation owner")
-        })?;
-        let directory = reconciliation
-            .backend
-            .as_ref()
-            .and_then(|backend| backend.run_directory.as_ref())
-            .ok_or_else(|| {
-                hot_fork_adoption_error("hot-fork child lost its pinned run-directory authority")
-            })?;
-        directory
+        self.run_directory()?
             .open_root_overlay_for_checkpoint()
             .map_err(|error| {
                 hot_fork_adoption_error(format!("open pinned hot-fork checkpoint overlay: {error}"))
             })
     }
 
+    fn open_hot_fork_vmstate(&self) -> Result<std::fs::File, LifecycleApiError> {
+        self.run_directory()?
+            .open_vmstate_for_hot_fork()
+            .map_err(|error| {
+                hot_fork_adoption_error(format!("open pinned hot-fork VMState: {error}"))
+            })
+    }
+
+    fn prepare_hot_fork_detached_root_overlay(
+        &mut self,
+        graph_generation: u64,
+        virtual_size: u64,
+    ) -> Result<(std::fs::File, PathBuf), LifecycleApiError> {
+        if self.unreaped_image_helper.is_some() {
+            return Err(hot_fork_adoption_error(
+                "prior hot-fork image helper still owes process cleanup",
+            ));
+        }
+        let directory = self.run_directory()?;
+        match directory.prepare_hot_fork_detached_root_overlay_guarded(
+            &self.qemu_executable,
+            &self.process_contract,
+            graph_generation,
+            virtual_size,
+        ) {
+            Ok(overlay) => Ok(overlay),
+            Err(mut error) => {
+                let message = error.to_string();
+                if let Some(child) = error.take_unreaped_child() {
+                    self.unreaped_image_helper = Some(child);
+                }
+                Err(hot_fork_adoption_error(format!(
+                    "prepare guarded hot-fork detached overlay: {message}"
+                )))
+            }
+        }
+    }
+
+    fn authenticate_hot_fork_overlay_name(
+        &self,
+        source_pid: u32,
+        file: &std::fs::File,
+        path: &Path,
+    ) -> Result<PathBuf, LifecycleApiError> {
+        self.run_directory()?
+            .authenticate_hot_fork_overlay_name(source_pid, file, path)
+            .map_err(|error| {
+                hot_fork_adoption_error(format!(
+                    "authenticate hot-fork source cwd and overlay: {error}"
+                ))
+            })
+    }
+
+    fn open_hot_fork_adoption_directory(&mut self) -> Result<Option<OwnedFd>, LifecycleApiError> {
+        self.run_directory()?
+            .open_directory_for_hot_fork_adoption()
+            .map(Some)
+            .map_err(|error| {
+                hot_fork_adoption_error(format!("open pinned hot-fork adoption directory: {error}"))
+            })
+    }
+
     fn finish(&mut self) -> Result<(), LifecycleApiError> {
+        if let Some(child) = self.unreaped_image_helper.as_mut() {
+            child
+                .force_kill_and_reap_failed_helper(Duration::from_secs(5))
+                .map_err(|error| {
+                    hot_fork_adoption_error(format!("retry hot-fork image helper cleanup: {error}"))
+                })?;
+            self.unreaped_image_helper = None;
+        }
         let Some(reconciliation) = self.reconciliation.as_mut() else {
             return Ok(());
         };
@@ -696,7 +803,7 @@ impl<G>
         LinuxQemuHotForkReconciliationBackend<QemuHotForkWorldNodeTarget<G>>,
     >
 where
-    G: crate::QemuAttemptResourceGuard + Send + 'static,
+    G: crate::QemuAttemptProcessResourceGuard + Send + 'static,
 {
     /// Consumes a completely assembled child into the production adoption API.
     ///
@@ -738,6 +845,38 @@ where
             );
         }
         let run_directory = run_directory.path().to_path_buf();
+        let Some(node_ref) = backend.installed_node.as_ref() else {
+            return retain_failed_world_adoption(
+                self,
+                "hot-fork child lost its installed scheduler node",
+            );
+        };
+        let qemu_executable = match node_ref.process_identity() {
+            Ok(process) => process.executable,
+            Err(error) => {
+                return retain_failed_world_adoption(
+                    self,
+                    format!("inspect adopted hot-fork child executable: {error}"),
+                );
+            }
+        };
+        let process_contract = match backend.target.child_process_contract() {
+            Ok(contract) => match contract.try_clone_for_attempt_generation() {
+                Ok(cloned) => cloned,
+                Err(error) => {
+                    return retain_failed_world_adoption(
+                        self,
+                        format!("duplicate adopted hot-fork child process contract: {error}"),
+                    );
+                }
+            },
+            Err(error) => {
+                return retain_failed_world_adoption(
+                    self,
+                    format!("retain adopted hot-fork child process contract: {error}"),
+                );
+            }
+        };
         let Some(node) = backend.installed_node.take() else {
             return retain_failed_world_adoption(
                 self,
@@ -748,8 +887,12 @@ where
             identity: identity.clone(),
             reconciliation: Some(self),
             completed,
+            qemu_executable,
+            process_contract,
+            unreaped_image_helper: None,
             diagnostics_reported: false,
             live_diagnostics_enabled: diagnostics::live_diagnostics_enabled(),
+            poisoned: false,
         };
         ProductionVmHotForkNodeAdoption::new(identity, node, lease, run_directory)
     }
@@ -791,8 +934,11 @@ fn retain_failed_world_adoption<G>(
 where
     G: crate::QemuAttemptResourceGuard,
 {
+    // `quarantine()` marks the reconciliation phase as `Quarantined` so
+    // dropping it skips duplicate teardown while freeing memory and closing
+    // owned handles cleanly.
     reconciliation.quarantine();
-    std::mem::forget(reconciliation);
+    drop(reconciliation);
     Err(hot_fork_adoption_error(message))
 }
 

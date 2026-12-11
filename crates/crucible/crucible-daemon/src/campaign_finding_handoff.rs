@@ -16,10 +16,10 @@ use crucible_control_server::{
 };
 use crucible_engine::{Checkpoint, Configuration, ReproductionArtifact, ScenarioDefForm};
 use crucible_session::{DebugControllerLease, DebugRole};
-use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -27,10 +27,12 @@ use thiserror::Error;
 use crucible_engine::{ContentHash, VmArchitecture};
 use crucible_qemu_host::{QemuLaunchArtifactIdentity, QemuLaunchArtifactIdentityError};
 
-use crate::campaign_debug_session::select_finding_debug_checkpoint;
+use crate::campaign_debug_session::{
+    network_fault_replay_for_configuration_prefix, select_finding_debug_checkpoint,
+};
 use crate::crucible_artifact::{
     campaign_configuration_id, campaign_scenario_id,
-    decode_crucible_configuration_artifact_from_repository,
+    decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository,
 };
 use crate::finding_production_replay::{
     FindingProductionReplayAsset, FindingProductionReplayCapture,
@@ -57,6 +59,7 @@ use crate::{
 pub struct ArchivedFindingDebugMidpoint {
     source: ScenarioDefForm,
     configuration: Configuration,
+    signal_fault_replay: crucible_engine::SignalFaultCampaignReplayPlan,
     modeled_checkpoint: Checkpoint,
     loaded_checkpoint: Arc<LoadedProductionExactCheckpoint>,
     checkpoint: ExactCheckpointId,
@@ -249,6 +252,7 @@ impl ArchivedFindingDebugMidpoint {
         let Self {
             source,
             configuration,
+            signal_fault_replay,
             modeled_checkpoint,
             loaded_checkpoint,
             checkpoint,
@@ -257,6 +261,7 @@ impl ArchivedFindingDebugMidpoint {
         let build_resume = Arc::clone(&qemu.build_resume);
         let build_source = source.clone();
         let build_configuration = configuration.clone();
+        let build_signal_fault_replay = signal_fault_replay;
         let build_scenario = source.scenario_def();
         let retention = SessionLifetimeRetention::new(loaded_checkpoint);
 
@@ -270,6 +275,7 @@ impl ArchivedFindingDebugMidpoint {
                     &build_scenario,
                     &build_source,
                     &build_configuration,
+                    &build_signal_fault_replay,
                     checkpoint,
                 )
             }),
@@ -463,12 +469,13 @@ pub fn prepare_archived_finding_debug_midpoint(
     let source = decode_crucible_scenario_artifact(&scenario_artifact)?;
     let configuration_artifact =
         repository.load_configuration_artifact(reproduction.configuration_artifact())?;
-    let reproduction_configuration = decode_crucible_configuration_artifact_from_repository(
-        &source,
-        &scenario_artifact,
-        &configuration_artifact,
-        repository,
-    )?;
+    let (reproduction_configuration, reproduction_replay) =
+        decode_crucible_configuration_artifact_with_signal_fault_replay_from_repository(
+            &source,
+            &scenario_artifact,
+            &configuration_artifact,
+            repository,
+        )?;
     if reproduction.scenario() != campaign_scenario_id(source.id())
         || reproduction.configuration()
             != campaign_configuration_id(reproduction_configuration.id())
@@ -482,9 +489,15 @@ pub fn prepare_archived_finding_debug_midpoint(
         finding.exact_pin_retention(),
         checkpoints,
     )?;
+    let signal_fault_replay = network_fault_replay_for_configuration_prefix(
+        &selected.configuration,
+        &reproduction_replay,
+    )
+    .map_err(|_| CampaignFindingHandoffError::ReproductionArtifactMismatch)?;
     Ok(ArchivedFindingDebugMidpoint {
         source,
         configuration: selected.configuration,
+        signal_fault_replay,
         modeled_checkpoint: selected.modeled_checkpoint,
         loaded_checkpoint: selected.loaded,
         checkpoint: selected.checkpoint,
@@ -614,6 +627,46 @@ impl MaterializedFindingReplayGuestAssets {
     #[must_use]
     pub const fn root_image_format(&self) -> FindingProductionReplayRootImageFormat {
         self.root_image_format
+    }
+
+    /// Grants read-only group access to the guarded QEMU child group.
+    ///
+    /// Materialized guest assets begin with owner-only `0o600` permissions in
+    /// an owner-only temporary directory. Before launching a guarded QEMU child
+    /// under `child_group_id`, this restricts each unique guest file to `0o440`
+    /// and the owning directory to `0o750`, updating group ownership to
+    /// `child_group_id` when running as root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if updating group ownership or permissions on
+    /// the directory or any materialized guest file fails.
+    pub fn grant_read_only_access_to_child_group(&self, child_group_id: u32) -> io::Result<()> {
+        let is_root = rustix::process::geteuid().is_root();
+        let mut unique_files = BTreeSet::new();
+        for guest in &self.guest_assets {
+            unique_files.insert(guest.kernel.as_path());
+            unique_files.insert(guest.root_image.as_path());
+        }
+        if let Some(initrd) = &self.initrd {
+            unique_files.insert(initrd.as_path());
+        }
+
+        // Restrict each materialized guest file before opening traversal on the
+        // owning directory so the child group never observes writable files.
+        for path in unique_files {
+            if is_root {
+                chown(path, None, Some(child_group_id))?;
+            }
+            fs::set_permissions(path, Permissions::from_mode(0o440))?;
+        }
+
+        let directory = self.directory.path();
+        if is_root {
+            chown(directory, None, Some(child_group_id))?;
+        }
+        fs::set_permissions(directory, Permissions::from_mode(0o750))?;
+        Ok(())
     }
 }
 
@@ -764,7 +817,7 @@ pub enum CampaignFindingHandoffError {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn embedded_guest_asset_materializes_once_with_private_permissions() {
@@ -791,5 +844,60 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn grant_read_only_access_updates_directory_and_unique_guest_files() {
+        let directory = tempfile::tempdir().expect("materialized guest directory");
+        let kernel_asset = FindingProductionReplayAsset::from_bytes(b"guest kernel".to_vec());
+        let root_asset = FindingProductionReplayAsset::from_bytes(b"guest root".to_vec());
+        let initrd_asset = FindingProductionReplayAsset::from_bytes(b"guest initrd".to_vec());
+        let mut paths = BTreeMap::new();
+
+        let kernel = materialize_asset(directory.path(), &kernel_asset, &mut paths)
+            .expect("materialize kernel");
+        let root_image = materialize_asset(directory.path(), &root_asset, &mut paths)
+            .expect("materialize root image");
+        let initrd = materialize_asset(directory.path(), &initrd_asset, &mut paths)
+            .expect("materialize initrd");
+
+        let assets = MaterializedFindingReplayGuestAssets {
+            directory,
+            guest_assets: vec![
+                MaterializedFindingReplayGuest {
+                    architecture: VmArchitecture::X86_64,
+                    kernel: kernel.clone(),
+                    root_image: root_image.clone(),
+                    kernel_cmdline_prefix: None,
+                },
+                MaterializedFindingReplayGuest {
+                    architecture: VmArchitecture::Aarch64,
+                    kernel: kernel.clone(),
+                    root_image: root_image.clone(),
+                    kernel_cmdline_prefix: None,
+                },
+            ],
+            initrd: Some(initrd.clone()),
+            root_image_format: FindingProductionReplayRootImageFormat::Qcow2,
+        };
+
+        let target_group = rustix::process::getegid().as_raw();
+        assets
+            .grant_read_only_access_to_child_group(target_group)
+            .expect("grant read-only group access");
+
+        let dir_meta = fs::metadata(assets.directory()).expect("directory metadata");
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o750);
+        if rustix::process::geteuid().is_root() {
+            assert_eq!(dir_meta.gid(), target_group);
+        }
+
+        for file in [&kernel, &root_image, &initrd] {
+            let meta = fs::metadata(file).expect("guest asset metadata");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o440);
+            if rustix::process::geteuid().is_root() {
+                assert_eq!(meta.gid(), target_group);
+            }
+        }
     }
 }

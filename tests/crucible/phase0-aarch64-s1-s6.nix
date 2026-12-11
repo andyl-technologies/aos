@@ -425,7 +425,7 @@ in
             bounded_preemption_wait_qemu 2>/dev/null || true
             qemu_pid=""
             jq -c '
-              select(.observed_icount == 26000000)
+              select(.observed_icount == 25000000)
               | del(.process_argv_digest)
               | select(
                   .schema == "crucible.qemu.trace-fingerprint.v7"

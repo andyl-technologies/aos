@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::model::{NetworkPolicyArtifactKind, StoragePolicyArtifactKind};
+
 use super::*;
 
 pub(super) fn validate_world_resource_limits(

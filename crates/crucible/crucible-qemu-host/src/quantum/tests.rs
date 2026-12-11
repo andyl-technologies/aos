@@ -250,20 +250,20 @@ fn qemu_quantum_caps_horizon_at_next_possible_frame_delivery() {
         &mut outbound_entries,
     );
     let enqueue = hot_path.enqueue_inbound_frame(QemuInboundFrame {
-        delivery_icount: icount(5),
+        delivery_icount: icount(50),
         src_node: 31,
         sequence: 7,
         payload: vec![1, 2, 3],
     });
     assert!(enqueue.is_ok());
 
-    let pending = match hot_path.start_quantum(horizon(6), crate::QemuQuantumStopCondition::Ceiling)
-    {
-        Ok(pending) => pending,
-        Err(error) => panic!("pending delivery should cap the quantum: {error}"),
-    };
-    assert_eq!(pending.requested_horizon, icount(6));
-    assert_eq!(pending.ceiling, icount(5));
+    let pending =
+        match hot_path.start_quantum(horizon(100), crate::QemuQuantumStopCondition::Ceiling) {
+            Ok(pending) => pending,
+            Err(error) => panic!("pending delivery should cap the quantum: {error}"),
+        };
+    assert_eq!(pending.requested_horizon, icount(100));
+    assert_eq!(pending.ceiling, icount(50));
     assert_eq!(
         pending.completion_fence,
         Some(QemuAdvanceCompletionFence {
@@ -272,7 +272,7 @@ fn qemu_quantum_caps_horizon_at_next_possible_frame_delivery() {
         })
     );
     let consumed = plugin_consume_inbound(&mut hot_path, 1);
-    if let Err(error) = slot.publish_reached_icount(5) {
+    if let Err(error) = slot.publish_reached_icount(50) {
         panic!("plugin should stop at the delivery boundary: {error}");
     }
     let report = match hot_path.finish_quantum(pending) {
@@ -280,14 +280,220 @@ fn qemu_quantum_caps_horizon_at_next_possible_frame_delivery() {
         Err(error) => panic!("delivery-capped quantum should finish: {error}"),
     };
 
-    assert_eq!(report.ceiling, icount(5));
-    assert_eq!(report.outcome, AdvanceOutcome::Paused { at: icount(5) });
+    assert_eq!(report.ceiling, icount(50));
+    assert_eq!(report.outcome, AdvanceOutcome::Paused { at: icount(50) });
     assert_eq!(report.inbound_frames_consumed, 1);
     assert_eq!(
         consumed[0].delivery_key(),
-        frame(5, 31, 7, &[1, 2, 3]).delivery_key()
+        frame(50, 31, 7, &[1, 2, 3]).delivery_key()
     );
     assert_eq!(inbound_ring.read_index(), 1);
+}
+
+#[test]
+fn qemu_quantum_extends_sub_instruction_delivery_ceiling_to_next_instruction_boundary() {
+    let slot = NodeSlot::default();
+    let start_tick = 572_555_754_900;
+    let delivery_tick = 572_555_754_946;
+    let expected_ceiling = 572_555_754_950;
+    let horizon_tick = 572_581_769_378;
+    if let Err(error) = slot.publish_scheduler_advance(
+        ceiling(0, start_tick),
+        crucible_qemu_shmem::AdvanceStopCondition::Ceiling,
+    ) {
+        panic!("setup ceiling should publish: {error}");
+    }
+    if let Err(error) = slot.publish_reached_icount(start_tick) {
+        panic!("setup current icount should publish: {error}");
+    }
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+    assert!(
+        hot_path
+            .enqueue_inbound_frame(QemuInboundFrame {
+                delivery_icount: icount(delivery_tick),
+                src_node: 1,
+                sequence: 9,
+                payload: vec![4, 5, 6],
+            })
+            .is_ok()
+    );
+
+    let pending = match hot_path.start_quantum(
+        horizon(horizon_tick),
+        crate::QemuQuantumStopCondition::Ceiling,
+    ) {
+        Ok(pending) => pending,
+        Err(error) => panic!("sub-instruction delivery should authorize next boundary: {error}"),
+    };
+    assert_eq!(pending.ceiling, icount(expected_ceiling));
+
+    let consumed = plugin_consume_inbound(&mut hot_path, 1);
+    if let Err(error) = slot.publish_reached_icount(expected_ceiling) {
+        panic!("runnable vCPU should retire one instruction to delivery boundary: {error}");
+    }
+    let report = match hot_path.finish_quantum(pending) {
+        Ok(report) => report,
+        Err(error) => panic!("sub-instruction delivery quantum should finish: {error}"),
+    };
+
+    assert_eq!(report.ceiling, icount(expected_ceiling));
+    assert_eq!(
+        report.outcome,
+        AdvanceOutcome::Paused {
+            at: icount(expected_ceiling)
+        }
+    );
+    assert_eq!(report.inbound_frames_consumed, 1);
+    assert_eq!(
+        consumed[0].delivery_key(),
+        frame(delivery_tick, 1, 9, &[4, 5, 6]).delivery_key()
+    );
+}
+
+#[test]
+fn qemu_quantum_halted_sub_instruction_delivery_wakes_at_exact_delivery_tick() {
+    let slot = NodeSlot::default();
+    let start_tick = 572_555_754_900;
+    let delivery_tick = 572_555_754_946;
+    let expected_ceiling = 572_555_754_950;
+    if let Err(error) = slot.publish_scheduler_advance(
+        ceiling(0, start_tick),
+        crucible_qemu_shmem::AdvanceStopCondition::Ceiling,
+    ) {
+        panic!("setup ceiling should publish: {error}");
+    }
+    if let Err(error) = slot.publish_idle(start_tick, 572_581_769_378) {
+        panic!("setup idle state should publish: {error}");
+    }
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+    assert!(
+        hot_path
+            .enqueue_inbound_frame(QemuInboundFrame {
+                delivery_icount: icount(delivery_tick),
+                src_node: 2,
+                sequence: 10,
+                payload: vec![7, 8],
+            })
+            .is_ok()
+    );
+
+    let pending = match hot_path.start_quantum(
+        horizon(572_581_769_378),
+        crate::QemuQuantumStopCondition::Ceiling,
+    ) {
+        Ok(pending) => pending,
+        Err(error) => panic!("halted sub-instruction delivery should start: {error}"),
+    };
+    assert_eq!(pending.ceiling, icount(expected_ceiling));
+
+    let _consumed = plugin_consume_inbound(&mut hot_path, 1);
+    if let Err(error) = slot.publish_settled_icount(delivery_tick, expected_ceiling) {
+        panic!("halted vCPU should wake at exact delivery tick and settle ceiling: {error}");
+    }
+    let report = match hot_path.finish_quantum(pending) {
+        Ok(report) => report,
+        Err(error) => panic!("halted delivery quantum should finish: {error}"),
+    };
+
+    assert_eq!(
+        report.outcome,
+        AdvanceOutcome::Paused {
+            at: icount(delivery_tick)
+        }
+    );
+    assert_eq!(report.inbound_frames_consumed, 1);
+}
+
+#[test]
+fn qemu_quantum_sub_instruction_delivery_never_exceeds_horizon_or_one_instruction() {
+    let slot = NodeSlot::default();
+    let start_tick = 572_555_754_912;
+    let delivery_tick = 572_555_754_946;
+    let next_boundary = 572_555_754_962;
+    let clamped_horizon = 572_555_754_948;
+    if let Err(error) = slot.publish_scheduler_advance(
+        ceiling(0, start_tick),
+        crucible_qemu_shmem::AdvanceStopCondition::Ceiling,
+    ) {
+        panic!("setup ceiling should publish: {error}");
+    }
+    if let Err(error) = slot.publish_reached_icount(start_tick) {
+        panic!("setup current icount should publish: {error}");
+    }
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+    assert!(
+        hot_path
+            .enqueue_inbound_frame(QemuInboundFrame {
+                delivery_icount: icount(delivery_tick),
+                src_node: 3,
+                sequence: 11,
+                payload: vec![9],
+            })
+            .is_ok()
+    );
+
+    // Horizon shorter than the next instruction boundary still clamps ceiling.
+    let pending = match hot_path.start_quantum(
+        horizon(clamped_horizon),
+        crate::QemuQuantumStopCondition::Ceiling,
+    ) {
+        Ok(pending) => pending,
+        Err(error) => panic!("clamped horizon should authorize: {error}"),
+    };
+    assert_eq!(pending.ceiling, icount(clamped_horizon));
+
+    // Boundary helper aligns relative to an unaligned current icount and fails
+    // closed for any ceiling strictly past that first instruction boundary.
+    assert_eq!(
+        super::support::first_boundary_at_or_after(start_tick, delivery_tick),
+        next_boundary
+    );
+    assert!(
+        super::support::authorize_qemu_delivery_ceiling(
+            start_tick,
+            next_boundary,
+            Some(delivery_tick),
+        )
+        .is_ok()
+    );
+    assert!(
+        super::support::authorize_qemu_delivery_ceiling(
+            start_tick,
+            next_boundary + 1,
+            Some(delivery_tick),
+        )
+        .is_err()
+    );
 }
 
 #[test]

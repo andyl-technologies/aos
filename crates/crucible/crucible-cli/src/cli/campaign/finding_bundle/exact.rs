@@ -54,7 +54,7 @@ pub(super) fn replay_exact_finding(
         capture.deployment(),
         &qemu,
         &plugin,
-        private.path(),
+        &std::env::temp_dir(),
     )
     .map_err(|error| backend_error(format!("finding guest assets are invalid: {error}")))?;
     let model =
@@ -73,6 +73,9 @@ pub(super) fn replay_exact_finding(
     let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
         cli.campaign_deployment.as_deref(),
     )?;
+    guests
+        .grant_read_only_access_to_child_group(deployment.host.child_group_id())
+        .map_err(CliError::Io)?;
     let recipe = capture.recipe();
     if deployment.resources.maximum_execution_quanta() < recipe.lifecycle_quantum_budget {
         return Err(backend_error(
@@ -127,7 +130,8 @@ pub(super) fn replay_exact_finding(
         .with_discovery_stop(StopCondition::VirtualTimeOrExecutionQuanta {
             virtual_time_picoseconds: side.frontier().ticks,
             execution_quanta: side.completed_quanta(),
-        });
+        })
+        .without_automatic_finding_minimization();
         let replay = run_guarded_default_campaign(request)
             .map_err(|error| backend_error(format!("fresh finding QEMU replay failed: {error}")))?;
         compare_side(side, &replay)?;
@@ -258,6 +262,11 @@ pub(super) fn lifecycle_config(
             crucible_daemon::with_production_qemu_raw_root_image(config)
         }
     };
+    if let Some(gateway) =
+        std::env::var_os("CRUCIBLE_DEBUG_GATEWAY").filter(|value| !value.is_empty())
+    {
+        config = config.with_debug_gateway(gateway);
+    }
     Ok(config)
 }
 

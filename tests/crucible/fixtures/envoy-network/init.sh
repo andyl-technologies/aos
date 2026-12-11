@@ -179,7 +179,7 @@ $selected
 EOF
   case "$strategy_id" in
     1111111111111111111111111111111111111111111111111111111111111111) strategy=retain_and_probe ;;
-    2222222222222222222222222222222222222222222222222222222222222) strategy=withdraw_then_relearn ;;
+    2222222222222222222222222222222222222222222222222222222222222222) strategy=withdraw_then_relearn ;;
     3333333333333333333333333333333333333333333333333333333333333333) strategy=restart_adjacency ;;
     4444444444444444444444444444444444444444444444444444444444444444) strategy=recompute_all ;;
     ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff) strategy=unsafe_short_circuit ;;
@@ -188,6 +188,12 @@ EOF
   if [ -z "$hold" ] || [ -z "$retry" ] || [ -z "$fast" ]; then
     echo 'incomplete recovery group selection' >&2
     exit 2
+  fi
+  if [ "$phase" = transport ]; then
+    # Emit fault.transport.signaled before probing the disrupted primary link
+    # so the recovery measurement window captures modeled network drops as well
+    # as the recovery probe, hold-down, and proxy reconfiguration work.
+    crucible-guest semantic-marker fault.transport.signaled instance-1
   fi
   probe_primary_path "$phase"
   hold_seconds=$(printf '%d.%06d' "$((hold / 1000000))" "$((hold % 1000000))")
@@ -211,14 +217,26 @@ run_router() {
     wait_for_local_health
     crucible-guest event boot.local-healthy
     wait_for_control_boundary converged
+    if [ "$role" = router-c ]; then
+      # traffic-east proxies control requests through router-c; keep router-c
+      # running until traffic-east's ack reaches router-a and its 204 drains
+      # back to traffic-east, then ack router-c so router-a stays alive until
+      # both complete.
+      wait_for_control_boundary ready/transport/traffic-east
+      sleep 0.2
+    fi
     acknowledge_control_boundary transport
     crucible-guest event fault.transport.ready
     wait_for_control_boundary followup-ready
+    if [ "$role" = router-c ]; then
+      wait_for_control_boundary ready/followup/traffic-east
+      sleep 0.2
+    fi
     acknowledge_control_boundary followup
     crucible-guest event fault.followup.ready
     wait "$envoy_pid" || :
     crucible-guest unreachable control-plane-crash-or-deadlock \
-      'An Envoy router exited during the campaign'
+      'control-plane processes must not crash or deadlock'
     return
   fi
 
@@ -230,19 +248,22 @@ run_router() {
   crucible-guest event boot.route-ready
   while [ ! -e /run/converged ]; do sleep 0.1; done
   wait_for_peer_acks transport
+  # Let the control listener flush the final HTTP 204 response to peers before
+  # router-a VMStops at the campaign marker.
+  sleep 0.2
   crucible-guest event fault.transport.ready
   choose_recovery transport/one 1 transport
   touch /run/transport-applied
-  crucible-guest semantic-marker fault.transport.signaled instance-1
   while [ ! -e /run/followup-ready ]; do sleep 0.1; done
   wait_for_peer_acks followup
+  sleep 0.2
   crucible-guest event fault.followup.ready
   choose_recovery followup/one 2 followup
   crucible-guest sometimes selection-acknowledged-once \
-    'Both guest response envelopes were acknowledged' 1
+    'every delivered selection is acknowledged exactly once' 1
   wait "$envoy_pid" || :
   crucible-guest unreachable control-plane-crash-or-deadlock \
-    'Envoy router A exited during the campaign'
+    'control-plane processes must not crash or deadlock'
 }
 
 run_east() {

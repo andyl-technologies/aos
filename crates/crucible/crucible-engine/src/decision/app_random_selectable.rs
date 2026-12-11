@@ -457,20 +457,18 @@ pub(crate) fn is_app_random_model_selection(selection: &Selection) -> bool {
     app_random_model_ids().contains(&evidence.model())
 }
 
-pub(crate) fn is_app_random_schedule_decision(decisions: &[Decision], index: usize) -> bool {
-    match decisions.get(index) {
-        Some(Decision::Selection(selection)) if selection.is_app_random_model_sample() => true,
-        Some(Decision::Selection(selection)) if selection.is_campaign_branch() => {
-            let Some(previous) = index.checked_sub(1).and_then(|index| decisions.get(index)) else {
-                return false;
-            };
-            matches!(
-                previous,
-                Decision::RngDraw(RngDecision { stream, .. })
-                    if stream.is_default_domain()
-                        && app_random_stream_name_is_canonical(&stream.name)
-            )
-        }
+pub(crate) fn is_app_random_schedule_decision_with_prev(
+    previous: Option<&Decision>,
+    current: &Decision,
+) -> bool {
+    match current {
+        Decision::Selection(selection) if selection.is_app_random_model_sample() => true,
+        Decision::Selection(selection) if selection.is_campaign_branch() => matches!(
+            previous,
+            Some(Decision::RngDraw(RngDecision { stream, .. }))
+                if stream.is_default_domain()
+                    && app_random_stream_name_is_canonical(&stream.name)
+        ),
         _ => false,
     }
 }
@@ -798,7 +796,7 @@ mod tests {
         );
         assert_eq!(
             subject.opportunity().semantic_id().to_hex(),
-            "d210585ddda10c6bc4256d405e361141fd94ad181831706167bffdf67bbd55c8"
+            "07f31091a0ede00bdfd34693d0da4003260f39491c52a478f0142121bb605337"
         );
 
         validate_app_random_model_selection(

@@ -56,6 +56,11 @@ in
         || pathString == "${repoRootString}/systems"
         || pathString == "${repoRootString}/systems/_kernel.nix"
         || pathString == "${repoRootString}/tests"
-        || lib.hasPrefix "${repoRootString}/tests/crucible" pathString
+        || pathString == "${repoRootString}/tests/crucible"
+        || pathString == "${repoRootString}/tests/crucible/fixtures"
+        || lib.hasPrefix "${repoRootString}/tests/crucible/fixtures/" pathString
+        || pathString == "${repoRootString}/tests/crucible/default.nix"
+        || pathString == "${repoRootString}/tests/crucible/_qemu-atomic-patch-repository.nix"
+        || pathString == "${repoRootString}/tests/crucible/phase2-patch-microtests.nix"
       );
   }

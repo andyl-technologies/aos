@@ -23,6 +23,16 @@ pub struct NodeSlotSnapshot {
     pub advance_stop_condition: u8,
     /// Stable even sequence for the paired scheduler advance publication.
     pub advance_publication_sequence: u64,
+    /// Plugin-settled ceiling tick observed by this snapshot.
+    pub settled_ceiling_tick: u64,
+    /// Plugin-published settled-advance sequence observed by this snapshot.
+    pub settled_publication_sequence: u32,
+    /// Advance-publication sequence answered by the plugin's settled publication.
+    pub answered_advance_sequence: u32,
+    /// Cross-process host-publication futex signal word.
+    pub host_publication_signal: u32,
+    /// Registered host-publication futex waiter count.
+    pub host_publication_waiters: u32,
     /// The even publish generation observed for this snapshot.
     pub publish_gen: u32,
     /// Plugin acknowledgement count for drained QEMU control boundaries.
@@ -41,6 +51,28 @@ pub struct NodeSlotSnapshot {
     pub logical_time_restore_ack: u32,
     /// Most recent plugin-validated actual virtual-timer callback witness.
     pub virtual_timer_witness: Option<VirtualTimerFireWitness>,
+}
+
+impl NodeSlotSnapshot {
+    /// Reports whether the node attested settlement through `ceiling` for one advance.
+    ///
+    /// Settlement means no instruction retirement and no exact event lies in
+    /// `(current_icount, ceiling]`. The settlement record is bound to the
+    /// advance publication sequence that installed `ceiling`, so a settlement
+    /// recorded for an earlier advance never completes a later one.
+    #[must_use]
+    pub const fn settles(&self, ceiling: u64, advance_sequence: u64) -> bool {
+        self.settled_publication_sequence != 0
+            && self.answered_advance_sequence == advance_sequence as u32
+            && self.settled_ceiling_tick == ceiling
+            && self.current_icount <= ceiling
+    }
+
+    /// Reports whether the node attested settlement through this snapshot's own advance.
+    #[must_use]
+    pub const fn settles_current_advance(&self) -> bool {
+        self.settles(self.max_advance_icount, self.advance_publication_sequence)
+    }
 }
 
 /// Exact native evidence for one completed `QEMU_CLOCK_VIRTUAL` callback.

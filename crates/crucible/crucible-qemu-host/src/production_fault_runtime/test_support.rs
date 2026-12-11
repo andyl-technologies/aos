@@ -219,7 +219,7 @@ pub(crate) fn lifecycle_event(action: &ResolvedBindingAction) -> DequeuedFaultEv
             generation: 1,
             binding_hash: binding_hash.bytes,
             opportunity_hash: [2; 32],
-            action_hash: action.id().bytes,
+            action_hash: action.committed_state_id().bytes,
             target_hash: ContentHash::from_canonical_material(
                 "crucible.resolved-fault-target.v1",
                 &action.target.canonical_material(),

@@ -56,10 +56,10 @@ def common_command(binary, plugin, architecture):
     return command
 
 
-def require_handoff(output):
-    expected = "PREEMPTION_HANDOFF from=0 to=1 raw=0 tick=10 retired=0"
+def require_handoff(output, tick):
+    expected = f"PREEMPTION_HANDOFF from=0 to=1 raw=1 tick={tick} retired=1"
     if expected not in output or output.count("PREEMPTION_HANDOFF") != 1:
-        raise AssertionError(f"missing unique exact handoff:\n{output}")
+        raise AssertionError(f"missing unique exact handoff {expected}:\n{output}")
 
 
 def require_rejections(output, tick):
@@ -177,7 +177,7 @@ def snapshot_and_restore(arm_binary, plugin, directory):
             f"snapshot destination exited {destination.returncode}:\n"
             f"{destination_output}"
         )
-    require_handoff(destination_output)
+    require_handoff(destination_output, 57)
 
 
 def interrupt_at_exact_tick(x86_binary, plugin, directory):
@@ -199,7 +199,7 @@ def interrupt_at_exact_tick(x86_binary, plugin, directory):
                     break
                 time.sleep(0.025)
             else:
-                raise TimeoutError("commanded interrupt did not pause at tick 10")
+                raise TimeoutError("commanded interrupt did not pause at tick 50")
 
             lapic = qmp.command(
                 "human-monitor-command", {"command-line": "info lapic 1"}
@@ -216,7 +216,7 @@ def interrupt_at_exact_tick(x86_binary, plugin, directory):
         for marker in (
             "PREEMPTION_SUBMIT rc=0 raw=0 tick=0",
             "PREEMPTION_CONTROL_REQUEST rc=0",
-            "PREEMPTION_INTERRUPT_BOUNDARY vcpu=0 raw=0 tick=10 vmstop=0",
+            "PREEMPTION_INTERRUPT_BOUNDARY vcpu=0 raw=1 tick=50 vmstop=0",
         ):
             if marker not in output:
                 raise AssertionError(f"missing interrupt marker {marker}:\n{output}")
@@ -240,7 +240,7 @@ def main():
     )
     if direct.returncode != 0:
         raise AssertionError(f"direct preemption exited {direct.returncode}:\n{direct.stdout}")
-    require_handoff(direct.stdout)
+    require_handoff(direct.stdout, 50)
     if "PREEMPTION_SUBMIT rc=0 raw=0 tick=0" not in direct.stdout:
         raise AssertionError(f"direct command was not accepted at raw zero:\n{direct.stdout}")
     require_rejections(direct.stdout, 0)
@@ -248,7 +248,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="crucible-exact-preemption-") as path:
         snapshot_and_restore(args.arm, args.plugin, Path(path))
         interrupt_at_exact_tick(args.x86, args.plugin, Path(path))
-    print("PASS exact preemption at 10 ps with raw 0, restored pending command, and LAPIC interrupt")
+    print("PASS exact preemption at 50 ps with 1 retirement, restored pending command at 57 ps, and LAPIC interrupt")
 
 
 if __name__ == "__main__":

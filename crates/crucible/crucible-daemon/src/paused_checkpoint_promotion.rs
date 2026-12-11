@@ -797,6 +797,13 @@ where
         ));
     }
 
+    // Targets remain sequential under the single-owner aggregate attempt guard:
+    // `QemuAttemptProcessResourceGuard` is neither `Send`/`Sync` nor splittable
+    // across threads without breaking public trait signatures (its
+    // `child_process_contract(&self)` returns a reference to a non-`Clone`
+    // `OwnedFd`-backed contract, and each target shares one aggregate project
+    // quota and cgroup whose pinned launch files are released before admitting
+    // the next target).
     let mut matches = BTreeMap::new();
     loop {
         let next = match targets.take_next() {

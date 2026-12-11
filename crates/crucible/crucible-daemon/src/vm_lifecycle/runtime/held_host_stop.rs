@@ -8,6 +8,16 @@
 use super::*;
 
 impl ProductionVmLifecycleLoop {
+    /// Reports whether the host-concurrent scheduler holds a committed guest stop.
+    ///
+    /// When true, [`Self::drain_pending_selectable_requests`] already restricts
+    /// visible requests to that single canonical stop whose causal peers have
+    /// already caught up and are held awaiting its release.
+    #[must_use]
+    pub fn has_held_host_stop(&self) -> bool {
+        self.authority.inner.held_host_stop_witness().is_some()
+    }
+
     /// Drains node-qualified guest selectable requests at the paused boundary.
     ///
     /// The returned requests remain untrusted guest input. Callers must bind
@@ -21,15 +31,15 @@ impl ProductionVmLifecycleLoop {
     pub fn drain_pending_selectable_requests(
         &mut self,
     ) -> Result<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>, SchedulerError> {
-        if self.pending_held_host_outcomes.is_some()
-            || self.inner.live_network_preselection().is_some()
+        if self.transients.pending_held_host_outcomes.is_some()
+            || self.authority.inner.live_network_preselection().is_some()
         {
             return Ok(Vec::new());
         }
-        let witness = self.inner.held_host_stop_witness();
+        let witness = self.authority.inner.held_host_stop_witness();
         if let Some(witness) = &witness {
-            self.inner.validate_held_host_stop(witness)?;
-        } else if self.inner.has_unsettled_host_continuation() {
+            self.authority.inner.validate_held_host_stop(witness)?;
+        } else if self.authority.inner.has_unsettled_host_continuation() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "guest requests cannot bypass an unsettled physical continuation",
@@ -37,6 +47,7 @@ impl ProductionVmLifecycleLoop {
             });
         }
         let mut pending = self
+            .authority
             .inner
             .backend_mut()
             .drain_pending_selectable_requests()?;
@@ -68,7 +79,8 @@ impl ProductionVmLifecycleLoop {
             .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("guest selectable pause boundary overflowed"),
             })?;
-        self.inner
+        self.authority
+            .inner
             .backend_network_output_time(pending.node(), Icount { retired: ticks })
     }
 
@@ -96,12 +108,12 @@ impl ProductionVmLifecycleLoop {
         reply: &crucible_qemu_protocol::SelectionReply,
     ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
         validate_selectable_reply_pairing(&decision, pending.pending(), reply)?;
-        if self.pending_held_host_outcomes.is_some() {
+        if self.transients.pending_held_host_outcomes.is_some() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("guest reply preceded retained peer publication"),
             });
         }
-        let witness = self.inner.held_host_stop_witness();
+        let witness = self.authority.inner.held_host_stop_witness();
         if let Some(witness) = &witness {
             if witness.node() != pending.node()
                 || witness.kind() != crucible_engine::HeldHostStopKind::GuestSelectable
@@ -110,7 +122,7 @@ impl ProductionVmLifecycleLoop {
                     message: String::from("guest reply differs from the canonical held stop"),
                 });
             }
-        } else if self.inner.has_unsettled_host_continuation() {
+        } else if self.authority.inner.has_unsettled_host_continuation() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "guest reply cannot bypass an unsettled physical continuation",
@@ -153,22 +165,50 @@ impl ProductionVmLifecycleLoop {
                 },
             )
         };
-        let (append, outcomes) = if let Some(witness) = witness {
-            self.inner
+        let (mut append, outcomes) = if let Some(witness) = witness {
+            self.authority
+                .inner
                 .settle_held_host_stop(&witness, |scheduler, backend, _| {
                     release(scheduler, backend)
                 })?
         } else {
             // Admission and restored pending requests have no concurrent RUN loan.
             let frozen = self
+                .authority
                 .inner
                 .pending_network_output_times_for_node(pending.node())?;
-            let (scheduler, backend) = self.inner.parts_mut();
+            let (scheduler, backend) = self.authority.inner.parts_mut();
             let append = release(scheduler, backend)?;
-            self.inner
+            self.authority
+                .inner
                 .retain_pending_network_output_times(pending.node(), frozen);
             (append, Vec::new())
         };
+        if outcomes.is_empty() {
+            self.invalidate_settled_trigger_graph_cache();
+            for _ in 0..8 {
+                let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
+                    self.authority
+                        .inner
+                        .loop_impl()
+                        .condition_event_log_prefix(),
+                    &mut self.caches.assertion_oracle,
+                );
+                let assertion_events = assertion_outcomes
+                    .iter()
+                    .filter_map(super::observation::assertion_state_event_from_outcome)
+                    .collect::<Vec<_>>();
+                if assertion_events.is_empty() {
+                    break;
+                }
+                let assertion_append = self
+                    .authority
+                    .inner
+                    .loop_impl_mut()
+                    .append_observable_events(assertion_events)?;
+                append.entries.extend(assertion_append.entries);
+            }
+        }
         self.retain_released_host_outcomes(selected.clone(), outcomes)?;
         Ok(append.entries)
     }
@@ -183,7 +223,11 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         node: &NodeId,
     ) -> Result<Option<crucible_qemu_host::QemuParkedCampaignMarker>, SchedulerError> {
-        Ok(self.inner.backend_mut().parked_campaign_marker(node)?)
+        Ok(self
+            .authority
+            .inner
+            .backend_mut()
+            .parked_campaign_marker(node)?)
     }
 
     /// Releases one VM only after its atomic network selection is committed.
@@ -199,6 +243,7 @@ impl ProductionVmLifecycleLoop {
         selected: ContentHash,
     ) -> Result<(), SchedulerError> {
         let proof = self
+            .authority
             .inner
             .backend_mut()
             .parked_campaign_marker(node)?
@@ -210,7 +255,8 @@ impl ProductionVmLifecycleLoop {
                 message: String::from("selected network marker phase changed before release"),
             });
         }
-        self.inner
+        self.authority
+            .inner
             .network_output_interceptor()
             .validate_campaign_marker_release(
                 node,
@@ -220,59 +266,209 @@ impl ProductionVmLifecycleLoop {
                 proof.physical_icount,
                 selected,
             )?;
-        if self.pending_held_host_outcomes.is_some() {
+        if self.transients.pending_held_host_outcomes.is_some() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("marker release preceded retained peer publication"),
             });
         }
-        let witness = self.inner.held_host_stop_witness();
-        if let Some(witness) = &witness {
-            if witness.node() != node
-                || witness.kind() != crucible_engine::HeldHostStopKind::CampaignMarker
-            {
-                return Err(SchedulerError::BoundaryViolation {
-                    message: String::from("marker release differs from the canonical held stop"),
-                });
-            }
-        } else if self.inner.has_unsettled_host_continuation() {
+        if self.authority.inner.has_unsettled_host_continuation() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "marker release cannot bypass an unsettled physical continuation",
                 ),
             });
         }
-        let released_configuration = self.inner.loop_impl().configuration().clone();
-        let release = |backend: &mut QemuNodeSet,
-                       network: &mut ProductionFaultNetworkInterceptor| {
-            // The ledger advances only after the genuine backend release succeeds.
-            release_then_record_campaign_marker(
-                || {
-                    backend.release_parked_campaign_marker(node, marker)?;
-                    Ok(())
-                },
-                || {
-                    network.record_campaign_marker_release(
-                        node,
-                        marker,
-                        proof.marker_icount,
-                        proof.physical_raw_icount,
-                        proof.physical_icount,
-                        selected,
-                    )
-                },
-            )
-        };
-        let outcomes = if let Some(witness) = witness {
-            self.inner
-                .settle_held_host_stop(&witness, |_, backend, network| release(backend, network))?
-                .1
-        } else {
-            let (backend, network) = self.inner.backend_and_network_output_interceptor_mut();
-            release(backend, network)?;
-            Vec::new()
-        };
-        self.retain_released_host_outcomes(released_configuration, outcomes)?;
+        let frozen_outputs = self
+            .authority
+            .inner
+            .pending_network_output_times_for_node(node)?;
+        let mut staged_scheduler = self.authority.inner.loop_impl().clone();
+        staged_scheduler.rebase_restarted_backend_counter(
+            node,
+            crucible_engine::NodeCounter {
+                ticks: proof.physical_icount.retired,
+            },
+        )?;
+        let (scheduler, backend, network, _) = self.authority.inner.network_transaction_parts_mut();
+        // The ledger advances only after the genuine backend release succeeds.
+        release_then_record_campaign_marker(
+            || {
+                backend.release_parked_campaign_marker(node, marker)?;
+                Ok(())
+            },
+            || {
+                network.record_campaign_marker_release(
+                    node,
+                    marker,
+                    proof.marker_icount,
+                    proof.physical_raw_icount,
+                    proof.physical_icount,
+                    selected,
+                )
+            },
+        )?;
+        *scheduler = staged_scheduler;
+        self.authority
+            .inner
+            .retain_pending_network_output_times(node, frozen_outputs);
         Ok(())
+    }
+
+    /// Commits one default atomic network-fault branch at a parked all-VM barrier.
+    ///
+    /// Extends the active campaign network replay plan with the validated
+    /// default branch, releases every parked VM for that phase, and advances
+    /// the authoritative scheduler frontier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the branch is not a valid default
+    /// selection, peer publication or physical continuation is unsettled, or
+    /// any parked VM marker fails pre-commit validation.
+    pub fn apply_default_network_fault_branch(
+        &mut self,
+        branch: &crucible_engine::NetworkFaultCampaignBranch,
+        nodes: &BTreeSet<NodeId>,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        let Decision::Selection(selection_decision) = branch.decision() else {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from("default network-fault branch lacks a selection decision"),
+            });
+        };
+        let selection =
+            selection_decision
+                .selection()
+                .map_err(|error| SchedulerError::BoundaryViolation {
+                    message: format!("default network-fault selection is malformed: {error}"),
+                })?;
+        if selection.origin() != crucible_campaign::SelectionOrigin::Default {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "default network-fault application requires a default selection origin",
+                ),
+            });
+        }
+        if self.transients.pending_held_host_outcomes.is_some() {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "default network-fault selection preceded retained peer publication",
+                ),
+            });
+        }
+        if self.authority.inner.has_unsettled_host_continuation() {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "default network-fault selection cannot bypass an unsettled physical continuation",
+                ),
+            });
+        }
+
+        let marker = match branch.phase() {
+            crucible_engine::NetworkFaultPhase::First => "fault.transport.ready",
+            crucible_engine::NetworkFaultPhase::Followup => "fault.followup.ready",
+        };
+        let selected_id = branch.selected().id();
+        let staged_plan = self
+            .authority
+            .inner
+            .network_output_interceptor()
+            .stage_default_campaign_branch(branch.clone())?;
+
+        for node in nodes {
+            let proof = self
+                .authority
+                .inner
+                .backend_mut()
+                .parked_campaign_marker(node)?
+                .ok_or_else(|| SchedulerError::BoundaryViolation {
+                    message: String::from("default network marker park vanished before release"),
+                })?;
+            if proof.marker != marker {
+                return Err(SchedulerError::BoundaryViolation {
+                    message: String::from("default network marker phase changed before release"),
+                });
+            }
+            self.authority
+                .inner
+                .network_output_interceptor()
+                .validate_campaign_marker_release_for_plan(
+                    Some(&staged_plan),
+                    node,
+                    marker,
+                    proof.marker_icount,
+                    proof.physical_raw_icount,
+                    proof.physical_icount,
+                    selected_id,
+                )?;
+        }
+
+        let (_, _, network, _) = self.authority.inner.network_transaction_parts_mut();
+        network.commit_default_campaign_replay(staged_plan);
+
+        for node in nodes {
+            self.release_parked_campaign_marker(node, marker, selected_id)?;
+        }
+
+        self.apply_network_fault_selection(
+            branch.parent(),
+            selection_decision.clone(),
+            branch.selected(),
+        )
+    }
+
+    /// Commits one replayed atomic network-fault selection on the scheduler frontier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when peer publication is pending, a physical
+    /// continuation is unsettled, or the scheduler rejects the selection step.
+    pub fn apply_network_fault_selection(
+        &mut self,
+        parent: &Configuration,
+        decision: SelectionDecision,
+        selected: &Configuration,
+    ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        if self.transients.pending_held_host_outcomes.is_some() {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from("network-fault selection preceded retained peer publication"),
+            });
+        }
+        if self.authority.inner.has_unsettled_host_continuation() {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "network-fault selection cannot bypass an unsettled physical continuation",
+                ),
+            });
+        }
+        let mut append = self
+            .authority
+            .inner
+            .loop_impl_mut()
+            .apply_external_selection(parent, decision, selected, || Ok(()))?;
+        self.invalidate_settled_trigger_graph_cache();
+        for _ in 0..8 {
+            let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
+                self.authority
+                    .inner
+                    .loop_impl()
+                    .condition_event_log_prefix(),
+                &mut self.caches.assertion_oracle,
+            );
+            let assertion_events = assertion_outcomes
+                .iter()
+                .filter_map(super::observation::assertion_state_event_from_outcome)
+                .collect::<Vec<_>>();
+            if assertion_events.is_empty() {
+                break;
+            }
+            let assertion_append = self
+                .authority
+                .inner
+                .loop_impl_mut()
+                .append_observable_events(assertion_events)?;
+            append.entries.extend(assertion_append.entries);
+        }
+        Ok(append.entries)
     }
 
     fn retain_released_host_outcomes(
@@ -283,9 +479,9 @@ impl ProductionVmLifecycleLoop {
         let Some(last) = outcomes.last() else {
             return Ok(());
         };
-        let inconsistent = last.configuration != *self.inner.loop_impl().configuration()
-            || last.event_log_offset != self.inner.loop_impl().event_log_offset();
-        self.pending_held_host_outcomes = Some(quantum_loop::PendingHeldHostOutcomes {
+        let inconsistent = last.configuration != *self.authority.inner.loop_impl().configuration()
+            || last.event_log_offset != self.authority.inner.loop_impl().event_log_offset();
+        self.transients.pending_held_host_outcomes = Some(quantum_loop::PendingHeldHostOutcomes {
             released_configuration,
             outcomes,
             // An inconsistent physical publication must remain owned for retirement.
@@ -305,7 +501,11 @@ impl ProductionVmLifecycleLoop {
     pub(in crate::vm_lifecycle) fn require_published_host_continuation(
         &self,
     ) -> Result<(), SchedulerError> {
-        if self.pending_held_host_outcomes.is_some() || self.inner.has_unsettled_host_continuation()
+        if self.transients.pending_held_host_outcomes.is_some()
+            || self
+                .authority
+                .inner
+                .has_non_checkpointable_host_continuation()
         {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(

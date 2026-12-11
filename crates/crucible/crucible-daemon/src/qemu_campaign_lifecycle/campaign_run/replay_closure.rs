@@ -549,6 +549,7 @@ impl GuardedCampaignReplaySelection {
         &self.domain
     }
 
+    #[cfg(test)]
     pub(crate) fn guest_owner(&self) -> Option<&str> {
         match self.opportunity.source() {
             ChoiceSource::Guest { node, .. } => Some(node),

@@ -520,10 +520,11 @@ fn offline_assertion_checker_defers_unpublished_causal_prefix_inside_quantum() {
         crucible_engine::test_support::condition_payload_entry_for_test(
             2,
             time(5),
-            SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision {
-                stream: RngStreamId::from_name("late-quantum"),
-                value: 7,
-            })),
+            SchedulerEventLogPayload::Decision(Decision::RngDraw(RngDecision::ordinal(
+                RngStreamId::from_name("late-quantum"),
+                0,
+                7,
+            ))),
         ),
         crucible_engine::test_support::condition_observation_entry_for_test(3, &delivered),
         crucible_engine::test_support::condition_boundary_entry_for_test(
@@ -844,7 +845,12 @@ fn offline_atomic_batch_matches_online_and_preserves_earlier_always_failure() {
 
 #[test]
 fn offline_assertion_checker_implementation_reads_log_without_guest_reexecution() {
-    let trigger = include_str!("../src/trigger/assertions.rs");
+    let trigger = concat!(
+        include_str!("../src/trigger/assertions.rs"),
+        include_str!("../src/trigger/assertions/offline.rs"),
+        include_str!("../src/trigger/assertions/evaluator.rs"),
+        include_str!("../src/trigger/assertions/state_machine.rs"),
+    );
     let checker_block = trigger
         .split("pub struct OfflineAssertionChecker")
         .nth(1)

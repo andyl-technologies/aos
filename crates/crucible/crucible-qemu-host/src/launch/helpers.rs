@@ -43,6 +43,31 @@ pub(super) fn validate_store_path(
     }
 }
 
+pub(super) fn validate_guest_artifact_path(
+    field: &'static str,
+    path: &str,
+) -> Result<(), QemuLaunchCommandError> {
+    validate_launch_text(field, path)?;
+    if path.starts_with('/')
+        && path.len() > 1
+        && !path.contains("//")
+        && !path.ends_with('/')
+        && !path.contains("/../")
+        && !path.ends_with("/..")
+        && !path.contains("/./")
+        && !path.ends_with("/.")
+        && !path.contains('\\')
+        && !path.contains(',')
+    {
+        Ok(())
+    } else {
+        Err(QemuLaunchCommandError::InvalidStorePath {
+            field,
+            path: path.to_owned(),
+        })
+    }
+}
+
 pub(super) fn validate_overlay_file_name(file_name: &str) -> Result<(), QemuLaunchCommandError> {
     validate_launch_text("root_overlay_file_name", file_name)?;
     if file_name.contains('/') || file_name.contains('\\') || file_name.contains(',') {

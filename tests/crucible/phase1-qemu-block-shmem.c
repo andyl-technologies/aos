@@ -630,7 +630,7 @@ static int exercise_driver(void)
         return 1;
     }
     state.vmstate_next_request_id = 1;
-    if (expect_bool(crucible_shmem_post_load(&state, 1) == -EINVAL,
+    if (expect_bool(crucible_shmem_post_load(&state, 2) == -EINVAL,
                     "mismatched transport continuation was restored") ||
         expect_bool(event.restore_count == 0,
                     "mismatched continuation reached plugin restore") ||
@@ -640,7 +640,7 @@ static int exercise_driver(void)
     }
     state.vmstate_next_request_id = 0;
     state.vmstate_recovery_unadmitted = 2;
-    if (expect_bool(crucible_shmem_post_load(&state, 1) == -EINVAL,
+    if (expect_bool(crucible_shmem_post_load(&state, 2) == -EINVAL,
                     "invalid recovery admission was restored") ||
         expect_bool(state.recovery_unadmitted == 1,
                     "invalid recovery restore mutated active admission")) {
@@ -648,7 +648,7 @@ static int exercise_driver(void)
     }
     state.vmstate_recovery_unadmitted = 1;
     event.restore_result = -1;
-    if (expect_bool(crucible_shmem_post_load(&state, 1) == -EINVAL,
+    if (expect_bool(crucible_shmem_post_load(&state, 2) == -EINVAL,
                     "plugin-rejected continuation was restored") ||
         expect_bool(state.next_request_id == 0 &&
                         state.recovery_unadmitted == 1,
@@ -656,7 +656,7 @@ static int exercise_driver(void)
         return 1;
     }
     event.restore_result = 0;
-    if (expect_bool(crucible_shmem_post_load(&state, 1) == 0,
+    if (expect_bool(crucible_shmem_post_load(&state, 2) == 0,
                     "paired transport continuation restore failed") ||
         expect_bool(event.restore_count == 1,
                     "paired continuation did not restore exactly once") ||

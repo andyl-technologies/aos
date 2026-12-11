@@ -21,11 +21,7 @@ use crucible_engine::model::{
     SignalBoundarySnapshot,
 };
 use crucible_engine::{BackendError, BackendNetworkOutput, NodeId, SchedulerNetworkCheckpoint};
-use crucible_qemu_shmem::{
-    DequeuedFaultEvent, FaultClockEvidenceV2, FaultEventOutcomeV1, FaultExceptionEvidenceV1,
-    FaultInstructionEvidenceV1, FaultRegisterMutationEvidenceV1, FaultTerminalEvidenceV1,
-    MemoryMutationEvidenceV1,
-};
+use crucible_qemu_shmem::{DequeuedFaultEvent, FaultEventOutcomeV1, FaultTerminalEvidenceV1};
 use sha2::{Digest as _, Sha256};
 
 use crate::checkpoint::bounded_cbor::{BoundedMap, BoundedSet};

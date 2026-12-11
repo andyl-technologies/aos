@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crucible_qemu_shmem::{
     AdvanceStopCondition, FrameDeliveryKey, FrameEntry, FutexError, FutexWait, FutexWaitOutcome,
-    NodeSlot, NodeSlotError, RegionControlAction, RegionHeader,
+    IDLE_WAKE_NONE, NodeSlot, NodeSlotError, RegionControlAction, RegionHeader,
 };
 
 use crate::{
@@ -113,6 +113,12 @@ impl IdleWakePlan {
     #[must_use]
     pub const fn requires_scheduler_wait(&self) -> bool {
         self.ceiling_icount < self.desired_wake_icount
+    }
+
+    /// Returns whether the plan parks without any real wake.
+    #[must_use]
+    pub const fn parks_without_wake(&self) -> bool {
+        self.desired_wake_icount == IDLE_WAKE_NONE
     }
 }
 
