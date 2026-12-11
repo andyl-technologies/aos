@@ -8,7 +8,7 @@ use aos_hub_db::value::Value;
 
 use super::{
     fixture,
-    state::{authenticate_native_permission, Reservation},
+    state::{Reservation, authenticate_native_permission},
 };
 use crate::direct_upload::journal::Effect;
 
@@ -165,14 +165,16 @@ async fn expired_stage_journal_requires_all_exact_positive_effects_after_restart
         201,
     )
     .unwrap();
-    assert!(verify_direct_authority_lookup(
-        &producer_key,
-        &signed.signature,
-        &signed.body,
-        &challenge.deployment_id,
-        201
-    )
-    .is_err());
+    assert!(
+        verify_direct_authority_lookup(
+            &producer_key,
+            &signed.signature,
+            &signed.body,
+            &challenge.deployment_id,
+            201
+        )
+        .is_err()
+    );
     let reply = sign_direct_authority_lookup_reply(
         &key,
         &DirectAuthorityLookupReply {
@@ -184,22 +186,14 @@ async fn expired_stage_journal_requires_all_exact_positive_effects_after_restart
         .unwrap();
     let mut changed = challenge.clone();
     changed.request_nonce = "f2".repeat(32);
-    assert!(verify_direct_authority_lookup_reply(
-        &key,
-        &reply.signature,
-        &reply.body,
-        &changed,
-        201
-    )
-    .is_err());
-    assert!(verify_direct_authority_lookup_reply(
-        &key,
-        &reply.signature,
-        &reply.body,
-        &challenge,
-        230
-    )
-    .is_err());
+    assert!(
+        verify_direct_authority_lookup_reply(&key, &reply.signature, &reply.body, &changed, 201)
+            .is_err()
+    );
+    assert!(
+        verify_direct_authority_lookup_reply(&key, &reply.signature, &reply.body, &challenge, 230)
+            .is_err()
+    );
     drop(after_ack);
     std::fs::remove_file(path).unwrap();
 }
@@ -299,54 +293,62 @@ fn expired_producer_cannot_dispatch_but_exact_fresh_native_commit_releases_posit
     );
     let mut changed = context.clone();
     changed.request_nonce = "dd".repeat(32);
-    assert!(authenticate_native_commit(
-        &key,
-        &owner,
-        &record,
-        &changed,
-        &public_body,
-        &signed.body,
-        &signed.signature,
-        201
-    )
-    .is_err());
+    assert!(
+        authenticate_native_commit(
+            &key,
+            &owner,
+            &record,
+            &changed,
+            &public_body,
+            &signed.body,
+            &signed.signature,
+            201
+        )
+        .is_err()
+    );
     let mut changed_record = record.clone();
     changed_record.final_etag = "\"replacement\"".into();
-    assert!(authenticate_native_commit(
-        &key,
-        &owner,
-        &changed_record,
-        &context,
-        &public_body,
-        &signed.body,
-        &signed.signature,
-        201
-    )
-    .is_err());
+    assert!(
+        authenticate_native_commit(
+            &key,
+            &owner,
+            &changed_record,
+            &context,
+            &public_body,
+            &signed.body,
+            &signed.signature,
+            201
+        )
+        .is_err()
+    );
     envelope.reply.sessions[0].state = DirectSessionState::Creating;
     let uncommitted = sign_direct_logical_reply(&key, &envelope).unwrap();
-    assert!(authenticate_native_commit(
-        &key,
-        &owner,
-        &record,
-        &context,
-        &public_body,
-        &uncommitted.body,
-        &uncommitted.signature,
-        201
-    )
-    .is_err());
-    assert!(authenticate_native_commit(
-        &key,
-        &owner,
-        &record,
-        &context,
-        &public_body,
-        &signed.body,
-        &signed.signature,
-        230
-    )
-    .is_err());
+    assert!(
+        authenticate_native_commit(
+            &key,
+            &owner,
+            &record,
+            &context,
+            &public_body,
+            &uncommitted.body,
+            &uncommitted.signature,
+            201
+        )
+        .is_err()
+    );
+    assert!(
+        authenticate_native_commit(
+            &key,
+            &owner,
+            &record,
+            &context,
+            &public_body,
+            &signed.body,
+            &signed.signature,
+            230
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -392,9 +394,11 @@ async fn sqlite_restart_keeps_original_source_unknown_fence_and_unacknowledged_p
     };
     assert!(persisted_owner.validate_original(&changed_source).is_err());
     let changed_complete = fixture::changed_complete(&owner);
-    assert!(persisted_owner
-        .validate_original(&changed_complete)
-        .is_err());
+    assert!(
+        persisted_owner
+            .validate_original(&changed_complete)
+            .is_err()
+    );
 
     let receipt = fixture::final_record(&owner);
     let published = persisted_owner
@@ -469,14 +473,10 @@ fn fresh_independent_lookup_requires_original_body_nonce_and_incarnation() {
             .is_err()
     );
     let broker_key = StorageWorkKey::new("different-fixture-broker-key-0002").unwrap();
-    assert!(verify_direct_final_guard_reply(
-        &broker_key,
-        &signed.signature,
-        &signed.body,
-        &lookup,
-        110
-    )
-    .is_err());
+    assert!(
+        verify_direct_final_guard_reply(&broker_key, &signed.signature, &signed.body, &lookup, 110)
+            .is_err()
+    );
 }
 
 #[test]
@@ -538,51 +538,59 @@ fn provider_dispatch_requires_exact_native_signed_permission() {
     .unwrap();
 
     let broker_key = StorageWorkKey::new("fixture-different-broker-key-0004").unwrap();
-    assert!(authenticate_native_permission(
-        &broker_key,
-        &permission,
-        &context,
-        &signed.body,
-        &signed.signature,
-        110,
-    )
-    .is_err());
+    assert!(
+        authenticate_native_permission(
+            &broker_key,
+            &permission,
+            &context,
+            &signed.body,
+            &signed.signature,
+            110,
+        )
+        .is_err()
+    );
     let mut changed = permission.clone();
     changed.witness_digest = "fa".repeat(32);
-    assert!(authenticate_native_permission(
-        &native_key,
-        &changed,
-        &context,
-        &signed.body,
-        &signed.signature,
-        110,
-    )
-    .is_err());
+    assert!(
+        authenticate_native_permission(
+            &native_key,
+            &changed,
+            &context,
+            &signed.body,
+            &signed.signature,
+            110,
+        )
+        .is_err()
+    );
     let mut changed_context = context.clone();
     changed_context.request_nonce = "fb".repeat(32);
-    assert!(authenticate_native_permission(
-        &native_key,
-        &permission,
-        &changed_context,
-        &signed.body,
-        &signed.signature,
-        110,
-    )
-    .is_err());
-    assert!(authenticate_native_permission(
-        &native_key,
-        &permission,
-        &context,
-        &signed.body,
-        &signed.signature,
-        130,
-    )
-    .is_err());
+    assert!(
+        authenticate_native_permission(
+            &native_key,
+            &permission,
+            &changed_context,
+            &signed.body,
+            &signed.signature,
+            110,
+        )
+        .is_err()
+    );
+    assert!(
+        authenticate_native_permission(
+            &native_key,
+            &permission,
+            &context,
+            &signed.body,
+            &signed.signature,
+            130,
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_barring_reuse() {
-    use super::state::{allows_legacy, evaluate_reserve, ReserveDecision};
+    use super::state::{ReserveDecision, allows_legacy, evaluate_reserve};
 
     let owner = fixture::reservation("fixture-deployment", "fixture/final");
     let session = owner.complete.session.clone();
@@ -621,12 +629,16 @@ fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_ba
     assert_eq!(released.release_aborted(&session).unwrap(), released);
 
     // Aborted reservation refuses baseline, publication, commit, and re-reserve.
-    assert!(released
-        .retain_baseline(owner.baseline.clone().unwrap())
-        .is_err());
-    assert!(released
-        .acknowledge_publication(fixture::final_record(&owner))
-        .is_err());
+    assert!(
+        released
+            .retain_baseline(owner.baseline.clone().unwrap())
+            .is_err()
+    );
+    assert!(
+        released
+            .acknowledge_publication(fixture::final_record(&owner))
+            .is_err()
+    );
     assert!(evaluate_reserve(Some(&released), &owner.admission.session_id, false).is_err());
     assert!(evaluate_reserve(Some(&released), &owner.admission.session_id, true).is_err());
 
@@ -642,4 +654,53 @@ fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_ba
     later_owner.admission.session_id = "later-session".into();
     assert!(evaluate_reserve(Some(&later_owner), &owner.admission.session_id, true).is_err());
     assert!(evaluate_reserve(None, &owner.admission.session_id, true).is_err());
+}
+
+#[test]
+fn up21_guard_closure_records_gate_retirement_and_support_orphan_release() {
+    use super::state::{
+        GuardClosureOutcome, GuardClosureRecord, StoredClosureRecord, allows_legacy,
+        check_closure_compatible, check_receipt_retirement_allowed,
+    };
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    let published = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap();
+
+    // Receipt retirement requires BOTH a closure record AND terminal caller mark.
+    assert!(check_receipt_retirement_allowed(None, true).is_err());
+    let closure = GuardClosureRecord {
+        session_id: owner.admission.session_id.clone(),
+        logical_fingerprint: owner.admission.logical_fingerprint.clone(),
+        outcome: GuardClosureOutcome::Committed,
+        closed_at: 1_234,
+        final_etag: Some("\"final\"".into()),
+        final_sha256: Some(owner.source.sha256.clone()),
+        guard_incarnation: Some(2),
+    };
+    assert!(check_receipt_retirement_allowed(Some(&closure), false).is_err());
+    check_receipt_retirement_allowed(Some(&closure), true).unwrap();
+
+    // StoredClosureRecord decodes both legacy booleans and structured records.
+    let legacy: StoredClosureRecord = serde_json::from_str("true").unwrap();
+    assert!(legacy.is_closed());
+    assert!(legacy.as_record().is_none());
+    let encoded = serde_json::to_string(&closure).unwrap();
+    let structured: StoredClosureRecord = serde_json::from_str(&encoded).unwrap();
+    assert!(structured.is_closed());
+    assert_eq!(structured.as_record(), Some(&closure));
+
+    // Compatible rewrites succeed; conflicting outcomes fail closed.
+    check_closure_compatible(Some(&structured), &closure).unwrap();
+    let conflicting = GuardClosureRecord {
+        outcome: GuardClosureOutcome::Aborted,
+        ..closure
+    };
+    assert!(check_closure_compatible(Some(&structured), &conflicting).is_err());
+
+    // Orphan release frees a published reservation whose DB row disappeared on restore.
+    let orphan_released = published.release_orphan(&owner.complete.session).unwrap();
+    assert!(orphan_released.is_released());
+    assert!(allows_legacy(Some(&orphan_released)));
 }

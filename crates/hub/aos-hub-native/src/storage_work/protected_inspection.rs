@@ -7,7 +7,7 @@
 //! a bare provider version never substitutes for that evidence, and a guard
 //! incarnation is never converted into a provider version.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::BindingRecord;
 use aos_hub_db::direct_upload::DirectExternalStorageCapabilities;
 use aos_hub_db::direct_upload::DirectProtectedProfile;
@@ -15,13 +15,14 @@ use aos_hub_db::mirror_inspection::MirrorPackProjection;
 use aos_hub_db::mirror_inspection::MirrorPackTreeProjection;
 use aos_hub_db::mirror_inspection::MirrorPackTreeQuery;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
-use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
+use aos_hub_db::storage_authority::lease::LeasePurpose;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkPlan;
 use aos_hub_db::storage_work::StorageWorkResult;
+use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
 use base64::Engine as _;
 use sha2::Digest as _;
 
@@ -427,6 +428,7 @@ pub(super) async fn validate_current(
             StorageWorkOutcome::Head {
                 object,
                 guarded_source,
+                ..
             },
         ) => {
             validate_source_observed(
@@ -569,21 +571,22 @@ pub(super) async fn validate_current(
         ) => {
             for entry in &page.objects {
                 if let Some(document) = &entry.document
-                    && document.source.provider_version.is_some() {
-                        validate_source_observed(
-                            plan,
-                            &entry.path,
-                            &document.source,
-                            None,
-                            profile,
-                            &result.versioned_sources,
-                        )?;
-                        validate_versioned_content(
-                            &document.source,
-                            &document.content_base64,
-                            &result.versioned_sources,
-                        )?;
-                    }
+                    && document.source.provider_version.is_some()
+                {
+                    validate_source_observed(
+                        plan,
+                        &entry.path,
+                        &document.source,
+                        None,
+                        profile,
+                        &result.versioned_sources,
+                    )?;
+                    validate_versioned_content(
+                        &document.source,
+                        &document.content_base64,
+                        &result.versioned_sources,
+                    )?;
+                }
             }
         }
         (

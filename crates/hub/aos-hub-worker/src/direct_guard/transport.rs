@@ -56,6 +56,10 @@ pub(super) enum Operation {
         reply_signature: String,
     },
     ReleaseAborted,
+    /// Closes an orphaned guard book whose SQL row was forgotten on restore (`UP-17` / `UP-21`).
+    CloseOrphan,
+    /// Reads the guard's persisted closure record for this session (`UP-17` / `UP-21`).
+    ReadClosure,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +83,10 @@ pub(super) enum Reply {
         parts: Vec<DirectManifestPart>,
     },
     Unsettled,
+    /// Current closure record for the queried session, if closed (`UP-21`).
+    Closure {
+        closure: Option<super::state::GuardClosureRecord>,
+    },
 }
 
 pub(super) fn key(env: &Env) -> Result<StorageWorkKey> {
