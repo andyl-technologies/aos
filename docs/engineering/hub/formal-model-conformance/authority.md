@@ -12,36 +12,6 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
 
 ## The issuer and its leases
 
-### AUTH-5 Installation cannot tell a used namespace from an unused one
-
-- **Requires.** Installation takes the reused-namespace flag, refuses a used
-  namespace, and never replaces an existing journal. Activation marks the
-  namespace used.
-- **Code today.** `initialize_fresh_namespace` checks only
-  `generation == 1 && expected_generation == 0`
-  (`db/storage_authority/lease/state.rs:134-158`) and documents that the
-  adapter must prove novelty. Neither adapter does. The Worker issuer refuses
-  only when a journal already exists in its own durable object
-  (`worker/hybrid_authority_issuer.rs:93-98`, `:179-190`; compare-and-swap in
-  `persist_publication`, `:412-415`). The ledger's `reserve_issuer`
-  (`worker/hybrid_authority.rs:308-332`) pins binding ids and refuses a
-  different value for an existing reservation
-  (`worker/hybrid_authority_state.rs:273-345`), with no used flag for a
-  bucket or prefix. The native adapter uses `create_new`, refuses sidecars,
-  and requires an empty parent directory
-  (`native/authority_journal/filesystem.rs:59-73`, `:309-362`);
-  `native/authority_journal/mod.rs:22` says file existence proves no
-  namespace novelty.
-- **Status.** confirmed.
-- **Consequence.** Whether a bucket or prefix was used before is a fact the
-  operator supplies. An empty journal installed over a used namespace
-  forgets every lease and every cutoff of its past.
-- **Support.** `install_refuses_used`, `installInto_keeps_existing`,
-  `empty_journal_refused`, `used_namespace_never_installs`; vectors
-  `authority-issuer/install-refusals`,
-  `authority-issuer/install-never-replaces-journal`.
-- **Kind.** correctness.
-
 ### AUTH-8 One refusal message covers "not denied" and "cutoff pending"
 
 - **Requires.** Refusal reasons distinguish an admission attempted from a
@@ -65,12 +35,15 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   and a used one is refused.
 - **Code today.** Neither adapter can continue a retained journal for a
   reused bucket or prefix. The only related operation is `rebind_journal`
-  (`native/authority_journal/mod.rs:245-265`), for the same file. See AUTH-5
-  for the adapters.
+  (`native/authority_journal/mod.rs:245-265`), for the same file. Fresh
+  `Install` reuse is now blocked by durable namespace-used markers (formerly
+  `AUTH-5`, under `## Conforms`), so a reused namespace fails closed rather
+  than resetting to generation 1, but attaching a retained journal to resume
+  serving it is not yet implemented.
 - **Status.** confirmed.
-- **Consequence.** A bucket or prefix that was served before cannot be
-  served again without either refusing it for ever or installing an empty
-  journal, which is the unsafe case of AUTH-5.
+- **Consequence.** A bucket or prefix that was served before now fails closed
+  on fresh installation, so it cannot be served again until retained-journal
+  attachment is implemented.
 - **Support.** `attach_continues`, `attach_keeps_cutoff`,
   `attach_empty_used_refused`, `used_attaches_only_retained`; vectors
   `authority-issuer/attach-*`.
@@ -112,27 +85,6 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
 
 ## The database and the ledger
 
-### AUTH-2 No adoption step after the database falls behind the ledger
-
-- **Requires.** When the SQL rows and the ledger disagree and no publication
-  can reconcile them, a reviewed operator transaction writes the ledger's
-  watermark as the SQL head, supersedes SQL revisions at or above it, and
-  clears the acknowledgement. An ordinary acknowledgement follows.
-- **Code today.** No such function exists in
-  `db/db/storage_authority.rs` or
-  `native/storage_work/authority/reconcile.rs`;
-  `require_matching_authority_watermark` only errors
-  (`db/db/storage_authority.rs:823-838`) and the reconciler blocks
-  (`native/storage_work/authority/reconcile.rs`).
-- **Status.** confirmed.
-- **Consequence.** After a restore behind the ledger the only path is a new
-  denial, which is refused when the head forks at the predecessor
-  generation. The authority cannot be reconciled.
-- **Support.** `agreement_reachable`, `adopt_agrees`, `adopt_clears_ack`;
-  vectors `authority-admission/restore-then-adopt-reconciles`,
-  `authority-admission/restored-fork-refused-then-adopted`.
-- **Kind.** lifetime.
-
 ### AUTH-10 A watermark answer is not bound to the read that asked for it
 
 - **Requires.** An acknowledgement or an adoption carries a watermark
@@ -140,20 +92,20 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   database write consumes the nonce, and a reconciler crash voids every
   nonce.
 - **Code today.** The native reconciler reads the watermark immediately
-  before acknowledging (`native/storage_work/authority/reconcile.rs`),
-  but nothing binds the answer to the read.
-- **Status.** reported. The reconciler's lines were read; the absence of a
-  binding anywhere else was not confirmed.
+  before acknowledging or adopting
+  (`native/storage_work/authority/reconcile.rs:199-215`), but nothing binds
+  the answer to the read via a consumed nonce.
+- **Status.** confirmed.
 - **Consequence.** Harmless for acknowledgement, whose guard requires the
-  watermark to equal the head. Once adoption exists (AUTH-2), a watermark
-  delivered late can be adopted and replace a reviewed, recorded,
-  acknowledged decision in the database.
+  watermark to equal the head. Now that operator adoption exists (formerly
+  `AUTH-2`, under `## Conforms`), a watermark delivered late can be adopted
+  and replace a reviewed, recorded, acknowledged decision in the database.
 - **Support.** `adopt_not_older_than_probe`, `consumed_watermark_refused`,
   `crash_voids_watermarks`; counterexample `stale_adopt_discards_decision`
   against `fresh_watermark_refuses_stale_adopt`; vectors
   `authority-system/stale-watermark-without-rule`,
   `authority-system/stale-watermark-refused`.
-- **Kind.** correctness once AUTH-2 lands.
+- **Kind.** correctness.
 
 ## The stores together
 
@@ -279,6 +231,26 @@ These were read and match the specification:
   (`intent_needs_lease`, `flight_under_validated_lease`,
   `mutations_never_interleave`,
   `authority-system/key-works-only-through-guard`).
+- Reviewed operator adoption of a ledger watermark when SQL falls behind or
+  forks (formerly `AUTH-2`, confirmed):
+  `Database::adopt_storage_authority_from_ledger`
+  (`db/db/storage_authority.rs:321`) and
+  `RemoteStorageWorkClient::adopt_storage_authority_from_ledger`
+  (`native/storage_work/authority/reconcile.rs:199`) require an approved
+  `topology_plans` row, supersede local SQL revisions at or above the ledger
+  generation, clear stale acknowledgements, and record a fail-closed
+  `blocked` revision chaining from the ledger watermark so ordinary sync and
+  acknowledgement converge (`agreement_reachable`, `adopt_agrees`,
+  `adopt_clears_ack`; `AUTH-10` watermark nonce binding remains open).
+- Durable namespace-used markers block fresh `Install` reuse at generation 1
+  (formerly `AUTH-5`, confirmed): `initialize_fresh_namespace_checked`
+  (`db/storage_authority/lease/state.rs:201-215`) refuses installation when
+  `namespace_used` is true, backed by the durable `namespace-used-v1` key in
+  Worker Durable Object storage (`worker/hybrid_authority_issuer.rs:199-208`,
+  `:460`, `:485`, `:501`) and the `.namespace-used` sidecar marker in native
+  authority journals (`native/authority_journal/filesystem.rs:20`, `:65`,
+  `:325`; `install_refuses_used`, `installInto_keeps_existing`,
+  `used_namespace_never_installs`).
 
 `observe_trusted_denial` (`db/storage_authority/lease/state.rs:609`) is
 called only from tests (`db/storage_authority/lease/tests.rs:822`, `:915`,

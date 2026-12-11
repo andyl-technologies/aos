@@ -19,21 +19,23 @@ placements, and [multipart uploads](#multipart-uploads).
 
 ## Pipeline
 
-### CACHE-2 Scan and deletion serialize on cache_gc_state, but stale-scan reactivation and in-flight delete settlement remain open
+### CACHE-2 Scan and deletion serialize and refuse stale reactivation, without an in-flight delete settlement wait
 
 - **Requires.** Scan and deletion are exclusive phases: no inventory begins
   while a deletion job is unfinished or a delete request may still land, and
   no apply or job claim happens while an inventory builds.
-- **Code today.** `begin_cache_inventory_topology` (`GT/inventory.rs:459`),
-  `apply_cache_gc_plan_topology` (`GT/plans.rs:1740`), and deletion job claim
-  now serialize on `cache_gc_state`, and `apply_cache_gc_plan_topology`
-  blocks while an inventory is `'building'`. The remaining gap is that there
-  is still no in-flight delete settlement check before inventory begin, and a
-  stale scan can still reactivate tombstoned rows on publish.
+- **Code today.** `begin_cache_inventory_topology` (`GT/inventory.rs:460`),
+  `apply_cache_gc_plan_topology` (`GT/plans.rs:1737`), and deletion job claim
+  serialize on `cache_gc_state`; `apply_cache_gc_plan_topology` blocks while
+  an inventory is `'building'`; and `publish_cache_inventory_topology`
+  (`GT/inventory.rs:1367-1402`, `:1524-1526`) now refuses to reactivate rows
+  tombstoned or deleted at or after scan start (`tombstoned_at >= created_at`).
+  The remaining gap is that there is still no provider-side in-flight delete
+  arrival-bound settlement wait before `begin_cache_inventory_topology`.
 - **Status.** confirmed.
-- **Consequence.** Apply and inventory begin no longer overlap via write
-  skew, but an in-flight delete landing after an inventory observation can
-  still race publish reactivation.
+- **Consequence.** Apply/inventory write-skew and stale-scan reactivation of
+  post-scan tombstones are closed, while an in-flight provider delete landing
+  after inventory observation still requires a settlement wait.
 - **Support.** counterexample `stale_scan_resurrects` and
   `stale_scan_refused`; vectors `cache-inventory/stale-scan-resurrects-weak`,
   `cache-inventory/stale-scan-strict-refused`, and
@@ -63,33 +65,6 @@ placements, and [multipart uploads](#multipart-uploads).
   `cache-deletion/crash-after-send-reclaims-same-request` and
   `cache-deletion/stale-owner-refused-after-takeover`.
 - **Kind.** lifetime.
-
-### CACHE-8 Intra-plan referrer edges and blocked cascades exist, but blocked jobs retain active_slot
-
-- **Requires.** A NAR deletion job is created only when every catalogued
-  sharer is tombstoned, waits for the narinfo jobs to succeed, and re-checks
-  at claim that every sharer's narinfo is recorded missing on that placement;
-  the same dependency graph orders inter-path dependencies after their
-  referrers and cascades dead prerequisites.
-- **Code today.** `cache_gc_action_dependencies` now includes both
-  NAR-under-narinfo edges and intra-plan `narinfo -> narinfo` referrer
-  edges, and exhausted stale reclaim cascades `'blocked'` status to
-  dependents (`GT/deletion_jobs.rs:1010`). The remaining gap is that
-  `claim_cache_gc_deletion_job` has no claim-time referrer check for
-  `phase = 'narinfo'` ([CACHE-22](#cache-22-claim-time-referrer-checks-are-not-enforced-for-narinfo-jobs)),
-  edges are intra-plan only, and blocked dependents still retain
-  `active_slot = 1` instead of transitioning to a terminal dead state,
-  blocking `begin_cache_inventory_topology` until manual abandonment
-  ([CACHE-24](#cache-24-top-down-deletion-is-not-in-the-job-graph)).
-- **Status.** confirmed.
-- **Consequence.** Intra-plan referrer ordering and blocked cascading now
-  hold, but blocked dependents still pin `active_slot = 1` and require manual
-  abandonment before the next inventory can begin.
-- **Support.** counterexample `lax_dependency_serves_narinfo_without_nar` and
-  `lax_dependency_refused`; `served_narinfo_has_nar`; vectors
-  `cache-deletion/abandoned-narinfo-lax-dependency-orphans-narinfo` and
-  `cache-gc/shared-nar-waits-for-every-sharer`.
-- **Kind.** correctness.
 
 ### CACHE-18 Confirmed deletions return quota, but there is no per-location charge or leak ledger
 
@@ -132,72 +107,6 @@ placements, and [multipart uploads](#multipart-uploads).
   `cache-inventory/publish-with-active-ticket-carries-over` and
   `cache-inventory/late-ticket-covered-by-next-generation`.
 - **Kind.** lifetime.
-
-### CACHE-22 Claim-time referrer checks are not enforced for narinfo jobs
-
-- **Requires.** Physical deletion is referrer-first. A deletion job for a key
-  is claimable only when every catalogued path that needs the key, as its
-  NAR or as a narinfo it refers to, has its narinfo recorded missing on that
-  placement. The same order is carried by the job graph; see
-  [CACHE-24](#cache-24-top-down-deletion-is-not-in-the-job-graph).
-- **Code today.** Intra-plan `narinfo -> narinfo` dependency edges now exist
-  in `cache_gc_action_dependencies`, but `claim_cache_gc_deletion_job`
-  (`GT/deletion_jobs.rs`) still enforces a claim-time referrer check only
-  for `phase = 'nar'` and omits it for `phase = 'narinfo'`.
-- **Status.** confirmed.
-- **Consequence.** Cross-plan or un-edged referrers are not re-verified at
-  claim time before deleting a referenced `narinfo`.
-- **Support.** `dependency_deleted_last`, `served_closure_present`;
-  counterexample `bottom_up_serves_broken_closure` and `bottom_up_refused`;
-  vector `cache-deletion/dependency-deleted-after-referrer`.
-- **Kind.** correctness.
-
-### CACHE-23 Apply waits for every ticket in the cache
-
-- **Requires.** Beginning a mark does not wait for tickets, and an apply is
-  never refused for a ticket; see
-  [CACHE-27](#cache-27-apply-is-all-or-nothing-across-its-candidates).
-- **Code today.** Apply requires no active or uncovered ticket in the whole
-  cache (`GT:7131-7135`).
-- **Status.** confirmed.
-- **Consequence.** Under a steady stream of uploads no apply is ever
-  admitted, so nothing is collected.
-- **Support.** `apply_never_waits_for_tickets`, `collection_can_apply`,
-  `unrooted_can_be_reclaimed`; vectors
-  `cache-gc/apply-skips-ticketed-candidate-and-its-references` and
-  `cache-gc/mark-with-active-ticket`.
-- **Kind.** lifetime.
-
-### CACHE-24 Top-down deletion is not in the job graph
-
-- **Requires.** A deletion job's prerequisites are the narinfo jobs, on its
-  placement, of every store path that needs its key. A job is created only
-  where its key is clear: every such path is tombstoned, and its narinfo
-  there is recorded missing or is under an unfinished job, which becomes a
-  prerequisite. Jobs are created in order, referrers first, each against the
-  table that already holds the earlier ones, so a prerequisite always exists
-  and a reference cycle never becomes a prerequisite cycle. A dead
-  prerequisite cascades its dependents dead. The claim-time check of
-  [CACHE-22](#cache-22-claim-time-referrer-checks-are-not-enforced-for-narinfo-jobs)
-  stays. Where a key is not clear no job is created in that apply; the next
-  inventory finds the bytes again, and every apply retries the archives of
-  existing tombstones.
-- **Code today.** Only the NAR-under-narinfo edge exists (`GT:3789-3800`),
-  requiring `prior.state = 'succeeded'` and leaving dependents `blocked` when
-  a prerequisite is abandoned (`GT:7883-7901`); inter-path referrer edges and
-  dead-prerequisite cascading are absent; see
-  [CACHE-8](#cache-8-intra-plan-referrer-edges-and-blocked-cascades-exist-but-blocked-jobs-retain-active_slot).
-- **Status.** confirmed.
-- **Consequence.** With the claim-time check alone, a dependency's job whose
-  referrer's deletion was given up can never be claimed and never ends, and
-  an inventory may not begin while a deletion job is unfinished. The edge
-  and the cascade are what let deletion drain without an operator.
-- **Support.** `Sched.reach`, `claim_accepted`, `deletion_can_drain`,
-  `jobs_can_succeed`, `inventory_begin_reachable`, `keyJobs_cover`,
-  `sweep_cover`, `tombstones_can_be_reaped`; vectors
-  `cache-deletion/dependency-deleted-after-referrer` and
-  `cache-deletion/leaked-archive-retried-by-later-apply-then-reaped`.
-- **Kind.** design change.
 
 ### CACHE-25 Orphan archives are never recorded or reclaimed
 
@@ -243,17 +152,23 @@ placements, and [multipart uploads](#multipart-uploads).
   `cache-deletion/leak-settled-by-write-off-or-inventory`.
 - **Kind.** lifetime.
 
-### CACHE-27 Apply is all-or-nothing across its candidates
+### CACHE-27 Apply scopes ticket guards to plan keys, but remains all-or-nothing on overlapping tickets
 
 - **Requires.** An apply drops each candidate that a holding ticket guards,
   on its narinfo or its archive, and everything such a candidate refers to,
   and records them as skipped. It creates no job for a held key. The apply
   is never refused for a ticket.
-- **Code today.** The whole-cache gate of
-  [CACHE-23](#cache-23-apply-waits-for-every-ticket-in-the-cache).
-- **Status.** confirmed for the gate.
-- **Consequence.** One upload anywhere in the cache holds back the whole
-  collection.
+- **Code today.** The whole-cache ticket gate is removed from mark begin
+  (`GT/plans.rs:1277-1305`) and `apply_cache_gc_plan_topology`
+  (`GT/plans.rs:1737`) now checks only write tickets overlapping the plan's
+  candidates, referrers, dependencies, or actions (`CACHE-23`, now
+  conforming). The remaining gap is that an overlapping ticket still refuses
+  the whole apply instead of skipping only the held candidate and its
+  references.
+- **Status.** confirmed.
+- **Consequence.** Unrelated uploads elsewhere in the cache no longer block
+  collection, while a ticket overlapping one candidate in the plan still
+  requires replanning rather than partial-plan skipping.
 - **Support.** `apply_spares_ticketed`, `apply_leaves_no_dangling`,
   `apply_never_waits_for_tickets`, `apply_takes_whole_plan`,
   `apply_spares_held_keys`; vector
@@ -290,13 +205,8 @@ Smaller items:
 | CACHE-3 | A ticket is covered by an inventory attempt that began after it completed, compared by attempt counter (`Stamped.reach`). | Compared by wall clock, `finished_at <= created_at` (`GT:6556-6568`): two clocks. | confirmed | correctness |
 | CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`, `exact_identity_spares_fresh_upload`). | External and R2 deletes are reported to require a provider version and a strong ETag (`crates/hub/aos-hub-native/src/storage_work/external_delete.rs`, `GT:10003-10006`); other backends fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-guarded-r2-and-s3-deletes-now-enforce-version-checks-while-incarnation-based-guards-and-other-backends-remain-open). | reported | correctness |
 | CACHE-6 | Mark completion compares the epoch its roots were read at; a mark with coverage errors may complete but stamps nothing and supports no plan or apply (`live_root_query_collects_rooted`, `tombstoned_root_blocks_apply`). | `complete_cache_gc_generation` (`GT/plans.rs`) queries live `staged_store_closure` instead of frozen begin-time roots and refuses completion outright on coverage errors. | confirmed | correctness |
-| CACHE-9 | A narinfo ticket is admitted only if its NAR is stored on the placement and not being deleted, and the ticket guards its own key and the NAR it names (`served_narinfo_has_nar`). | `begin_cache_write_ticket` (`GT/write_tickets.rs:70-116`) does not check that the NAR is `present` and not being deleted, nor guard the NAR key. | confirmed | correctness |
-| CACHE-10 | Ticket begin is refused for a key, and for a narinfo's NAR key, with an unfinished deletion job or a delete request in flight. | `begin_cache_write_ticket` (`GT/write_tickets.rs:110-115`) checks active deletion jobs on its own `object_key` only, not a narinfo's NAR key or in-flight deletes. | confirmed | correctness |
-| CACHE-12 | A retention refresh holds a lease and is reaped on expiry (`Roots.crashed_refresh_can_be_reaped`). | No lease, owner, or expiry column (`SCHEMA:2122-2160`). | confirmed | lifetime |
 | CACHE-15 | Publication computes the catalog from staged observations plus covered tickets; the scanner supplies no object list (`discovered_catalogued`). | `publish_cache_inventory_topology` (`GT/inventory.rs`) uses scanner-staged candidates and forbids active tickets instead of observations + covered tickets. | confirmed | correctness |
 | CACHE-16 | A root on a tombstoned object is accepted, revives nothing, and makes every later mark unclean until the path is republished or the root removed (`tombstoned_root_blocks_apply`). This stalls collection for the whole cache. | Missing or tombstoned roots fail `complete_cache_gc_generation` outright instead of completing an unclean mark (`GT/plans.rs`). | confirmed | design change |
-| CACHE-20 | A narinfo ticket is admitted only if its NAR and the narinfo of every other store path it refers to are stored on the placement and not being deleted, and the ticket guards all of those keys. A dependency that is only ticketed does not count: bytes first (`begin_checks_references`, `served_closure_present`). | `.narinfo` upload admission (`GT/write_tickets.rs:70-116`) does not verify referenced store paths' `.narinfo`s are `present` on the placement. | confirmed | correctness |
-| CACHE-21 | A lease renewal roots every cutoff the head lease roots, and an index advance on a retired subscription is refused (`Roots.renew_keeps_rooting`, `Roots.retired_index_refused`). | `renew_retention_lease_topology` (`GT/retention.rs`) advances `begins_at = now` without enforcing `expires_at >= prior.expires_at`. | confirmed | design change |
 | CACHE-28 | A plan lists its candidates referrers first and is refused otherwise; closure from above is checked at plan time only, and the apply computes its own closed set (`referrersFirst_iff`, `applicable_closed`, `byRank_referrersFirst`). | `create_cache_gc_plan_topology` (`GT/plans.rs:679`) requires ascending `cache_object_id` order rather than referrers-first order. | confirmed | design change |
 
 The cache constants in `Hub.Cache.Timing.standard` were read from the code
@@ -356,11 +266,12 @@ foreign writer.
   not being deleted. A store path is therefore copied archive first and
   references first.
 - **Code today.** `placement_scan.rs` now copies `nar/` objects before
-  `*.narinfo` and orders `.narinfo` metadata references-first. The remaining
-  gap is that `begin_cache_replication_write_ticket` (`GT/write_tickets.rs:1705`)
-  does not verify in SQL that the referenced NAR and dependency narinfos are
-  already `present` and not deleting on the destination placement
-  ([CACHE-9](#pipeline), [CACHE-20](#pipeline)).
+  `*.narinfo` and orders `.narinfo` metadata references-first. Client uploads
+  enforce destination NAR and reference presence (`CACHE-9` / `CACHE-20`, now
+  conforming), while `begin_cache_replication_write_ticket`
+  (`GT/write_tickets.rs:1929`) still does not verify in SQL that the
+  referenced NAR and dependency narinfos are already `present` and not
+  deleting on the destination placement.
 - **Status.** confirmed.
 - **Consequence.** Scanner copy order now preserves closure topologically,
   while SQL-level admission enforcement on destination presence remains open.
@@ -408,21 +319,6 @@ foreign writer.
   `cache-replication/three-placements-fan-out`.
 - **Kind.** design change.
 
-### CACHE-35 Replication uses ordinary single write tickets that client uploads do not distinguish
-
-- **Requires.** An upload under a ticket that has a copy row is refused: no
-  client holds a capability to write under a copy's ticket.
-- **Code today.** `begin_cache_replication_write_ticket`
-  (`GT/write_tickets.rs:1705`) creates ordinary `'single'` rows in
-  `cache_write_tickets`, and client upload completion (`UH`) does not refuse
-  referencing a replication ticket ID.
-- **Status.** confirmed.
-- **Consequence.** The destination can end up holding bytes that are not the
-  source's under a ticket recorded as a copy.
-- **Support.** `transferred_is_source`; vector
-  `cache-replication/copy-ticket-takes-no-client-upload`.
-- **Kind.** correctness.
-
 ### CACHE-36 The lifetime of a copy's record is not tied to its ticket
 
 - **Requires.** The copy row lives exactly as long as its ticket is active:
@@ -436,30 +332,6 @@ foreign writer.
   `Hub.Cache.ReplicateInvariant`; vector
   `cache-replication/copy-aborted-then-retried`.
 - **Kind.** lifetime.
-
-### CACHE-37 Completeness marks are placement-level and not dropped on narinfo tombstone/deletion
-
-- **Requires.** A placement is marked complete for a store path only when
-  the path is an active object, its narinfo's presence row on that placement
-  is `present`, and no ticket may have changed it. Every pipeline
-  transaction removes the marks it invalidates: the path is not
-  active, or its narinfo is recorded missing on that placement. One mark
-  per store path is enough because a narinfo is stored only beside its
-  whole closure.
-- **Code today.** Completeness is tracked at the placement level only
-  (`SCHEMA:2747-2751`), and tombstoning or deleting a narinfo
-  (`GT/plans.rs`, `GT/deletion_jobs.rs`) does not invalidate completeness
-  marks.
-- **Status.** confirmed.
-- **Consequence.** A placement stays marked complete for a store path it no
-  longer holds, and a reader routed by the mark is sent to a placement that
-  cannot serve the path.
-- **Support.** `complete_holds_closure`, `mark_dropped_with_object`;
-  counterexample `kept_mark_outlives_narinfo` and `strict_drops_mark`;
-  vectors `cache-replication/mark-only-when-present-and-clean`,
-  `cache-replication/mark-dropped-at-tombstone`, and
-  `cache-replication/mark-kept-across-revival-weak`.
-- **Kind.** correctness.
 
 ## Multipart uploads
 
@@ -658,3 +530,48 @@ These parts of the code now match the specification. All are confirmed.
   enforce mutually exclusive `CHECK` constraints on
   `confirmed_reclaimed_bytes` vs `leaked_bytes` and derive totals by `SUM`
   over job rows (`counted_at_most_once`).
+- **Closure-present, deletion-free `.narinfo` write-ticket admission
+  (formerly `CACHE-9`, `CACHE-10`, and `CACHE-20`).**
+  `assert_cache_narinfo_dependencies_present` (`GT/write_tickets.rs:245`) and
+  `begin_cache_write_ticket` (`:47`), wired through `UH` and
+  `uploads_mutations_upload_cache_object.rs`, require the target NAR and
+  declared `References` `.narinfo`s to be `present` on the placement with no
+  active deletion job or in-flight deletion receipt (`served_narinfo_has_nar`,
+  `begin_checks_references`, `served_closure_present`).
+- **Top-down referrer-checked deletion jobs with cross-plan blocking and
+  dead-prerequisite cascading (formerly `CACHE-8`, `CACHE-22`, and
+  `CACHE-24`).** `claim_cache_gc_deletion_job` (`GT/deletion_jobs.rs:26`)
+  enforces claim-time referrer checks for both `phase = 'narinfo'` and
+  `phase = 'nar'`; `apply_cache_gc_plan_topology` (`GT/plans.rs:1840-1863`)
+  and `GT/deletion_jobs.rs` enforce cross-plan referrer/sharer blocking and
+  unblocking; and `abandon_blocked_cache_gc_dependents`
+  (`GT/deletion_jobs.rs:1311`, wired into `CacheGcDeletionController::run_due`
+  at `crates/hub/aos-hub-service/src/gc_controller.rs:62`, `:88` and
+  `abandon_cache_gc_deletion_job` at `GT/deletion_jobs.rs:813`) clears
+  `active_slot` on dependents of exhausted or abandoned prerequisites so
+  future inventories are never wedged (`dependency_deleted_last`,
+  `deletion_can_drain`).
+- **Stale retention-refresh reaping and monotonic retention-lease renewal
+  (formerly `CACHE-12` and `CACHE-21`).** `reap_stale_cache_retention_refreshes`
+  (`GT/retention.rs:657`, wired into `CacheGcDeletionController::run_due` at
+  `gc_controller.rs:66`) reaps stale `building` retention refreshes, and
+  `renew_retention_lease_topology` (`GT/retention.rs:902-945`) preserves
+  `prior.begins_at` and enforces `expires_at >= prior.expires_at`
+  (`Roots.crashed_refresh_can_be_reaped`, `Roots.renew_keeps_rooting`).
+- **Mark begin and scoped apply write-ticket isolation (formerly `CACHE-23`).**
+  `begin_cache_gc_generation` (`GT/plans.rs:1277-1305`) no longer waits for
+  unrelated cache write tickets, and `apply_cache_gc_plan_topology`
+  (`GT/plans.rs:1737`) scopes ticket guards to keys overlapping the plan's
+  candidates, referrers, dependencies, or actions.
+- **Reserved replication write-ticket isolation (formerly `CACHE-35`).**
+  `CACHE_REPLICATION_WRITE_TICKET_PREFIX = "repl:"` and
+  `is_replication_cache_write_ticket_id` (`GT/write_tickets.rs:20-25`,
+  `:684`, `:1929`, `uploads_mutations_upload_cache_object.rs`) prevent client
+  uploads from reusing or completing replication tickets
+  (`transferred_is_source`).
+- **Completeness invalidation on `.narinfo` tombstone or deletion (formerly
+  `CACHE-37`).** `apply_cache_gc_plan_topology` (`GT/plans.rs:2050-2055`) and
+  `succeed_cache_gc_deletion_job` (`GT/deletion_jobs.rs`) conservatively
+  downgrade `surface_placement_observations.completeness` from `'complete'`
+  to `'partial'` whenever a `.narinfo` is tombstoned or deleted
+  (`complete_holds_closure`, `mark_dropped_with_object`).

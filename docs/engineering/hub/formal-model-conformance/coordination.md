@@ -7,22 +7,24 @@ the code and the model, not reproduced on a running system.
 
 ## Leases
 
-### CO-1 Leases that gate admission only
+### CO-1 Worker queue job effects still run outside the fenced completion transaction
 
 - **Requires.** Every lease write is fenced by token in the transaction of
   the write it protects.
-- **Code today.** The controller lease does this
-  (`crates/hub/aos-hub-db/src/db/controller_leases.rs:79-107`, confirmed) and
-  is the model's template, and registry index install now compares its
-  starting generation (`PUB-I1`). However, `publish_leases` still gates
-  admission only (zero publication transitions check it,
-  [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition)),
-  and Worker queue job effects still execute outside `complete_worker_job`
-  without the claim token
+- **Code today.** The controller lease
+  (`crates/hub/aos-hub-db/src/db/controller_leases.rs:79-107`, confirmed),
+  registry index install (`PUB-I1`), and `publish_leases` (formerly `PUB-P1`,
+  now conforming in [publication.md](publication.md#already-conforming):
+  `advance_registry_publication_fenced`,
+  `commit_ready_registry_publication_fenced`, and atomic takeover failing
+  stale `writing_pointers` rows across RPC, hybrid mirror, and seed paths)
+  all fence their transitions in SQL. The remaining gap is that Worker queue
+  job effects still execute outside `complete_worker_job` without carrying
+  the claim token
   ([RUN-8](runtime.md#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced)).
 - **Status.** confirmed.
-- **Consequence.** A holder that stalls past its expiry and resumes writes
-  alongside its successor.
+- **Consequence.** A stalled Worker queue consumer whose claim expires can
+  still duplicate effects after takeover.
 - **Support.** `admission_only_double_write`; `fenced_out`,
   `one_writer_per_generation`; `lease/takeover-fences-old-holder`,
   `lease-timed/stalled-holder-fenced-after-takeover`.
@@ -49,26 +51,6 @@ the code and the model, not reproduced on a running system.
 - **Kind.** design change.
 
 ## Epochs
-
-### CO-8 Mutations that can invalidate a collection without advancing the epoch
-
-- **Requires.** Every mutation that can invalidate a collection advances the
-  epoch in its own transaction. A mutation class may skip the advance only
-  with a proof that it cannot invalidate any valid plan.
-- **Code today.** `docs/engineering/hub/retention-and-gc.md`, "Portable cache
-  epoch", lists the mutation classes that advance the epoch and includes the
-  creation, completion, or cancellation of an object-mutation fence
-  (confirmed). Ticket begin still does not advance the epoch (PostgreSQL
-  apply now serializes against it via lock-first on both PostgreSQL and MySQL;
-  see [sql.md](sql.md#conforming)).
-  Ticket activate and abort are reported not to advance it.
-- **Status.** reported.
-- **Consequence.** A plan captured before a writer starts to depend on an
-  object is applied after it and deletes the object.
-- **Support.** `Sweep.quiet_ref_deletes_referenced`; `applied_plans_valid`,
-  `Sweep.referenced_stored`, `Sweep.ref_not_harmless`;
-  `epoch/quiet-ref-must-bump`, `epoch/apply-stale-epoch-refused`.
-- **Kind.** correctness.
 
 ### CO-11 No fairness rule for collectors
 
@@ -292,4 +274,12 @@ cancellation (`cancel_stalled_applying_oci_gc_run`,
 `crates/hub/aos-hub-db/src/db/oci_gc/worker.rs:1340-1451`,
 `crates/hub/aos-hub-service/src/oci_gc_controller.rs:157`, confirmed),
 releasing `oci_gc_registry_locks` cleanly without route-change epoch
-wedging.
+wedging. Cache write-ticket lifecycle transitions (formerly `CO-8`, confirmed)
+now advance `cache_gc_state.epoch` in their own committing transactions across
+`begin_cache_write_ticket`, `activate_cache_write_ticket_statements`,
+`begin_presigned_cache_write_ticket`, `abort_cache_write_ticket_statements`,
+`begin_cache_replication_write_ticket`, `complete_cache_replication_write_ticket`,
+and expired-ticket recovery/reap
+(`crates/hub/aos-hub-db/src/db/gc_topology/write_tickets.rs:218`, `:428`,
+`:496`, `:896`, `:941`, `:985`, `:1719`, `:1808`, `:1865`, `:2057`, `:2222`,
+`applied_plans_valid`).

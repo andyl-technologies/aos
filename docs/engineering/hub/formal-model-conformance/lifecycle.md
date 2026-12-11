@@ -75,32 +75,35 @@ Paths are abbreviated after their first use: `hub-db/` is
   vector `schema-admit/contract-waits-for-registered-replica`.
 - **Kind.** design change.
 
-### LIFE-4 The schema is checked only at startup
+### LIFE-4 Periodic schema-drift checks are wired natively, but per-transaction guards and Worker re-checks remain open
 
 - **Requires.** Every transaction commits only if the schema row still serves
   its binary, and each replica re-checks the row and its registration at most
   every 30 seconds and before each background-loop iteration, and stops
   serving when the check fails.
-- **Code today.** `admit_serving`
-  (`hub-db/backend/schema_lineage.rs:66-84`) is called only from the
-  migrators (`schema_migration/postgres.rs:93,116`,
-  `schema_migration/mysql.rs:162,200`, SQLite at `schema_lineage.rs:126`,
-  the Worker at `hub-worker/sqldobackend.rs:410-418`). The native service
-  opens the database once (`hub-native/main.rs:1401-1402`), the Worker
-  memoises `ensure_migrated` (`hub-worker/lib.rs:3521-3530`),
-  `Database::require_schema_identity` (`lifecycle_helpers.rs:7-23`) has no
-  caller, and `/healthz` only pings (`server.rs:1000-1028`). There is no
-  periodic check and no per-transaction guard.
-- **Status.** confirmed (by a search of every caller).
-- **Consequence.** After a contracting migration, a replica whose binary is
-  below the schema's minimum keeps committing.
+- **Code today.** `TaskSupervisor::spawn_schema_drift_check`
+  (`hub-native/supervisor.rs:137-152`) is now wired in `run_serve`
+  (`hub-native/serve_cmd.rs:751-754`) on a 30-second interval, calling
+  `Database::require_schema_identity`
+  (`hub-db/db/queries/runtime/lifecycle_helpers.rs:7-25`) and cancelling the
+  supervisor token to fail closed if the database schema identity drifts
+  outside `ServingVersionWindow`. The remaining gaps are that transactions
+  still have no per-transaction SQL schema-range guard against
+  `minimum_serving_generation` (`LIFE-1`/`LIFE-2`), replica registrations do
+  not yet exist (`LIFE-3`), `/healthz` still only pings, and the Worker still
+  memoises `ensure_migrated` (`hub-worker/lib.rs:3521-3530`) without periodic
+  re-checks.
+- **Status.** confirmed.
+- **Consequence.** Native servers now fail closed within 30 seconds if schema
+  lineage drifts outside `ServingVersionWindow`, while in-flight transactions
+  and Worker shards still lack per-transaction and periodic schema-range
+  guards.
 - **Support.** `commits_in_range`, `work_is_fresh`; counterexamples
   `excluded_replica_still_serving`, `unguarded_commit_out_of_range`; vectors
   `schema-admit/excluded-replica-fails-closed`,
   `schema-admit/stale-check-refuses-work`,
   `schema-admit/unguarded-commit-out-of-range`.
-- **Kind.** correctness. The 30 second interval is a proposal; no such
-  constant exists in the code.
+- **Kind.** correctness.
 
 ### LIFE-5 A crash inside a migration script leaves no mark
 
@@ -480,7 +483,7 @@ Paths are abbreviated after their first use: `hub-db/` is
   `restore/sessions-restore-empty`.
 - **Kind.** correctness.
 
-### LIFE-18 Revocation records are never pruned
+### LIFE-18 Revocation records have no external log or restore horizon
 
 - **Requires.** The authority keeps a monotone revocation epoch separate
   from the log, and a horizon: the greatest expiry of any pruned entry. An
@@ -488,15 +491,19 @@ Paths are abbreviated after their first use: `hub-db/` is
   within the skew bound. A sync drops every credential the log lists and
   every credential whose expiry is at or before the horizon, and a
   credential is not issued with an expiry at or before the horizon.
-- **Code today.** `tokens` and `refresh_token_families` are never pruned;
-  `retention_prune.rs` prunes sessions (`:365-382`), device codes
-  (`:391-408`), magic links (`:417-434`), and WebAuthn challenges
-  (`:443-460`), each subtracting `RETENTION_CLOCK_SKEW_GRACE_SECS = 300`
-  (`:37`). There is no revocation log to prune (LIFE-14).
+- **Code today.** `prune_expired_tokens_and_refresh_families`
+  (`hub-db/db/retention_prune.rs:307`, `:518-589`, formerly `IAM-17`) now
+  prunes expired `tokens` and `refresh_token_families` after the 300-second
+  `RETENTION_CLOCK_SKEW_GRACE_SECS` grace window alongside sessions, device
+  codes, magic links, and WebAuthn challenges. However, there is still no
+  external revocation log (`LIFE-14`) and no restore-safe revocation horizon
+  bounding restored credentials or preventing issuance at or before the
+  horizon.
 - **Status.** confirmed.
-- **Consequence.** Revoked token rows accumulate for the life of the
-  deployment. A pruning rule added without the horizon lets a credential
-  that was revoked and pruned be accepted again from a restored backup.
+- **Consequence.** Expired SQL token and refresh-family rows are now bounded
+  on live databases, while without an external revocation log and restore
+  horizon a credential revoked and pruned before restore can still be
+  accepted again from an older backup.
 - **Support.** `Revocation.revoked_never_accepted`,
   `Revocation.entry_can_be_pruned`, `Revocation.pruned_expired_everywhere`;
   counterexample `Revocation.prune_without_horizon_revalidates`; vectors
@@ -505,7 +512,7 @@ Paths are abbreviated after their first use: `hub-db/` is
   `lifecycle-prune/revocation-prune-waits-for-expiry-on-every-clock`.
 - **Kind.** lifetime.
 
-### LIFE-22 Archives restore across a contiguous generation range, but lack keyring verification and retention coverage
+### LIFE-22 Archives verify sealing keys across a contiguous generation range, but still lack retention coverage
 
 - **Requires.** An archive is verified in this order: signature, pinned
   signer, digest, row count, generation matching the manifest, lineage, not
@@ -516,17 +523,22 @@ Paths are abbreviated after their first use: `hub-db/` is
   in-range archive at all times: the sweep refuses to delete the last one,
   and a release that narrows the range is adopted only when an archive
   restorable under the new range exists.
-- **Code today.** `hub-native/snapshot/restore.rs` now accepts a contiguous
-  classifier-checked restorable generation range (replacing the exact-version
-  and sparse-whitelist checks), migrates staged archives forward, and
-  compares PostgreSQL restore counts against post-migration staged SQLite
-  retained rows. The remaining gaps are that archive verification does not
-  yet verify every sealing key on the keyring, and no archive retention
-  catalogue or sweep guard exists ([LIFE-19](#life-19-nothing-ties-dropping-a-key-to-the-backups-still-retained)).
+- **Code today.** `hub-native/snapshot/restore.rs` accepts a contiguous
+  classifier-checked restorable generation range, migrates staged archives
+  forward, compares PostgreSQL restore counts against post-migration staged
+  SQLite retained rows, and now verifies every archive-referenced sealing
+  `key_id` against the active keyring via
+  `verify_staged_archive_sealing_keys` (`restore.rs:123`, `:297`),
+  `restore_sqlite_with_keyring` (`:92`), and `restore_postgres_with_keyring`
+  (`:413`) before mutating target databases. The remaining gap is that no
+  archive retention catalogue, last-restorable sweep guard, or
+  range-narrowing release guard exists
+  ([LIFE-19](#life-19-nothing-ties-dropping-a-key-to-the-backups-still-retained)).
 - **Status.** confirmed.
 - **Consequence.** Older backups within the binary's contiguous migration
-  range now restore and migrate cleanly, while archive key verification and
-  last-restorable retention guards remain open.
+  range now fail closed before mutating the target if any sealed row's key is
+  absent from the active keyring, while last-restorable retention coverage
+  guards remain open.
 - **Support.** `verify_ok_iff`, `verified_restores`,
   `intermediate_release_bridges`, `Catalogue.coverage_kept`,
   `Catalogue.can_cover`; counterexample

@@ -8,10 +8,14 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (146 replayed, 21 explicitly accounted skips)
+//! # Covered suites (179 replayed, 36 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
+//! - `retention-document.json` (10/10) — [`RetentionSelectorDocument`],
+//!   [`RetentionSelectorDocument::canonicalize`],
+//!   [`RetentionSelectorDocument::to_canonical_json`], and
+//!   [`validate_canonical_retention_selector_json`]
 //! - `http-headers.json` (14/14) — `delivery_http` header classification,
 //!   [`EntityTag`], [`EntityTagCondition`], [`HttpTimestamp`], [`ConnectionOptions`]
 //! - `http-range.json` (14/14) — [`SingleByteRange`]
@@ -22,11 +26,20 @@
 //! - `iam-scope.json` (10/10) — `domain::iam` canonical scope parsing and checks
 //! - `iam-ceiling.json` (10/10) — `domain::iam` membership-management ceiling
 //!   ([`grants_cover_rank`] and [`grants_cover_role`])
+//! - `iam-mint.json` (10/10) — `domain::iam` credential-minting bounds
+//!   ([`AuthorizationContext::try_new`] and [`allow`])
 //! - `retention-select.json` (9/14; 5 skipped) — [`select_recent_releases`];
 //!   skips the 5 service-layer multi-term selector cases (`"selector"` present)
 //! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
 //!   matching, capability classification (`op == "match"`), and hash-partition
 //!   selection (`op == "partition"`); skips 4 access/authorize cases
+//! - `target-decode.json` (12/14; 2 skipped) — [`RouteAdvertisementPath::parse_raw_target`],
+//!   [`RouteAdvertisementBasePath::parse`], [`longest_prefix_match`], and
+//!   [`classify_capability`]; skips 1 non-NFC `"identity"` normalizer case and
+//!   1 four-class `"oci"` capability case (tracked in `KER-13`)
+//! - `oci-path.json` (1/14; 13 skipped) — [`classify_capability`] for registry
+//!   image paths; skips 13 OCI Distribution grammar, method-action, and route
+//!   admission cases owned by `aos-hub-service::oci`
 //! - `webhook.json` (3/15; 12 skipped) — [`backoff_secs`] (`"backoff-schedule"`),
 //!   [`encode_delivery_numeric`], [`sign_delivery_numeric_bytes`], and
 //!   [`verify_delivery_numeric_bytes`] (`"signature-replay"`,
@@ -67,9 +80,11 @@ use aos_hub_model::endpoint::{
     EndpointPosture, EndpointRealm, TlsEndpointIdentity,
 };
 use aos_hub_model::retention::{
-    CanonicalGitObjectId, CanonicalSemver, ComparatorOperator, GitObjectIdAlgorithm,
-    RecentReleaseError, RetentionRequirementError, RetentionSemverRequirement, VerifiedRelease,
-    select_recent_releases,
+    CanonicalGitObjectId, CanonicalSemver, ChannelTargetDocument, ComparatorOperator,
+    GitObjectIdAlgorithm, RecentReleaseError, RecentReleasesDocument, RetentionRequirementError,
+    RetentionSelectorDocument, RetentionSelectorError, RetentionSemverRequirement,
+    SemverSelectorDocument, VerifiedRelease, select_recent_releases,
+    validate_canonical_retention_selector_json,
 };
 use aos_hub_model::webhook::{
     backoff_secs, encode_delivery_numeric, sign_body, sign_delivery_numeric_bytes,
@@ -78,8 +93,8 @@ use aos_hub_model::webhook::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 146;
-const EXPECTED_TOTAL_SKIPPED: usize = 21;
+const EXPECTED_TOTAL_REPLAYED: usize = 179;
+const EXPECTED_TOTAL_SKIPPED: usize = 36;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -156,6 +171,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     );
     totals.accumulate(retention_req);
 
+    let retention_doc = replay_retention_document(&root, &mut failures);
+    assert_eq!(
+        (retention_doc.replayed, retention_doc.skipped),
+        (10, 0),
+        "retention-document.json"
+    );
+    totals.accumulate(retention_doc);
+
     let http_headers = replay_http_headers(&root, &mut failures);
     assert_eq!(
         (http_headers.replayed, http_headers.skipped),
@@ -204,6 +227,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     );
     totals.accumulate(iam_ceiling);
 
+    let iam_mint = replay_iam_mint(&root, &mut failures);
+    assert_eq!(
+        (iam_mint.replayed, iam_mint.skipped),
+        (10, 0),
+        "iam-mint.json"
+    );
+    totals.accumulate(iam_mint);
+
     let retention_select = replay_retention_select(&root, &mut failures);
     assert_eq!(
         (retention_select.replayed, retention_select.skipped),
@@ -219,6 +250,22 @@ fn replays_all_hub_model_formal_conformance_vectors() {
         "route-match.json"
     );
     totals.accumulate(route_match);
+
+    let target_decode = replay_target_decode(&root, &mut failures);
+    assert_eq!(
+        (target_decode.replayed, target_decode.skipped),
+        (12, 2),
+        "target-decode.json"
+    );
+    totals.accumulate(target_decode);
+
+    let oci_path = replay_oci_path(&root, &mut failures);
+    assert_eq!(
+        (oci_path.replayed, oci_path.skipped),
+        (1, 13),
+        "oci-path.json"
+    );
+    totals.accumulate(oci_path);
 
     let webhook = replay_webhook(&root, &mut failures);
     assert_eq!((webhook.replayed, webhook.skipped), (3, 12), "webhook.json");
@@ -1821,4 +1868,392 @@ fn endpoint_origin_error_str(error: &EndpointOriginError) -> &'static str {
         EndpointOriginError::SniMismatch => "sni_mismatch",
         EndpointOriginError::IpSanMismatch => "ip_san_mismatch",
     }
+}
+
+// ---------------------------------------------------------------------------
+// 12. retention-document.json
+// ---------------------------------------------------------------------------
+
+fn replay_retention_document(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "retention-document.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let original = parse_retention_selector_doc(&input["selector"]);
+        let mut canonical = original.clone();
+        let actual = match canonical.canonicalize() {
+            Ok(()) => {
+                let canonical_json = canonical
+                    .to_canonical_json()
+                    .expect("valid canonical retention selector json");
+                let validated = validate_canonical_retention_selector_json(&canonical_json)
+                    .expect("canonicalized retention selector must pass DB-boundary validation");
+                assert_eq!(
+                    validated, canonical,
+                    "retention-document/{name}: round-tripped canonical selector must match"
+                );
+                json!({
+                    "canonical": canonical == original,
+                    "canonical_json": canonical_json,
+                    "document": retention_selector_doc_json(&canonical),
+                })
+            }
+            Err(RetentionSelectorError::InvalidRequirement(_)) => {
+                json!({ "error": "invalid_requirement" })
+            }
+            Err(other) => json!({ "error": format!("{other:?}") }),
+        };
+
+        record_comparison(failures, "retention-document", name, expected, &actual);
+    }
+
+    counts
+}
+
+fn parse_retention_selector_doc(value: &Value) -> RetentionSelectorDocument {
+    let channel_targets = value.get("channel_targets").and_then(|entry| {
+        if entry.is_null() {
+            return None;
+        }
+        let all = entry.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let names = entry
+            .get("names")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().expect("channel name str").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(ChannelTargetDocument { all, names })
+    });
+
+    let recent_releases = value.get("recent_releases").and_then(|entry| {
+        if entry.is_null() {
+            return None;
+        }
+        let count = u32::try_from(entry["count"].as_u64().expect("recent count"))
+            .expect("u32 recent count");
+        let include_prereleases = entry
+            .get("include_prereleases")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(RecentReleasesDocument {
+            count,
+            include_prereleases,
+        })
+    });
+
+    let release_tags = value
+        .get("release_tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().expect("release tag str").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let semver = value.get("semver").and_then(|entry| {
+        if entry.is_null() {
+            return None;
+        }
+        let include_prereleases = entry
+            .get("include_prereleases")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let requirement = entry["requirement"]
+            .as_str()
+            .expect("semver requirement str")
+            .to_string();
+        Some(SemverSelectorDocument {
+            include_prereleases,
+            requirement,
+        })
+    });
+
+    RetentionSelectorDocument {
+        all_releases: value
+            .get("all_releases")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        channel_targets,
+        current_catalog: value
+            .get("current_catalog")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        recent_releases,
+        release_tags,
+        semver,
+    }
+}
+
+fn retention_selector_doc_json(doc: &RetentionSelectorDocument) -> Value {
+    let channel_targets = doc.channel_targets.as_ref().map(|channels| {
+        json!({
+            "all": channels.all,
+            "names": channels.names,
+        })
+    });
+    let recent_releases = doc.recent_releases.as_ref().map(|recent| {
+        json!({
+            "count": recent.count,
+            "include_prereleases": recent.include_prereleases,
+        })
+    });
+    let semver = doc.semver.as_ref().map(|spec| {
+        json!({
+            "include_prereleases": spec.include_prereleases,
+            "requirement": spec.requirement,
+        })
+    });
+
+    json!({
+        "all_releases": doc.all_releases,
+        "channel_targets": channel_targets,
+        "current_catalog": doc.current_catalog,
+        "recent_releases": recent_releases,
+        "release_tags": doc.release_tags,
+        "semver": semver,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 13. iam-mint.json
+// ---------------------------------------------------------------------------
+
+fn replay_iam_mint(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "iam-mint.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let actual = match parse_iam_context(input) {
+            None => json!({ "context": "malformed" }),
+            Some(ctx) => {
+                let minter = parse_iam_grants(&input["minter"]);
+                let owner = parse_iam_grants(&input["owner"]);
+                let perms = parse_permissions_vec(&input["perms"]);
+
+                let controls = match input["whom"].as_str().expect("whom") {
+                    "self" => allow(&minter, Permission::TokensSelf, &ctx),
+                    "serviceAccount" => allow(&minter, Permission::TokensManage, &ctx),
+                    "otherUser" => false,
+                    other => panic!("unexpected iam-mint whom: {other}"),
+                };
+
+                let beyond_minter: Vec<&str> = perms
+                    .iter()
+                    .copied()
+                    .filter(|perm| !allow(&minter, *perm, &ctx))
+                    .map(Permission::as_str)
+                    .collect();
+                let beyond_owner: Vec<&str> = perms
+                    .iter()
+                    .copied()
+                    .filter(|perm| !allow(&owner, *perm, &ctx))
+                    .map(Permission::as_str)
+                    .collect();
+
+                let may_mint = controls && beyond_minter.is_empty() && beyond_owner.is_empty();
+                let owner_only_rule = controls && beyond_owner.is_empty();
+
+                json!({
+                    "beyondMinter": beyond_minter,
+                    "beyondOwner": beyond_owner,
+                    "context": "ok",
+                    "controls": controls,
+                    "mayMint": may_mint,
+                    "ownerOnlyRule": owner_only_rule,
+                })
+            }
+        };
+
+        record_comparison(failures, "iam-mint", name, expected, &actual);
+    }
+
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// 14. target-decode.json
+// ---------------------------------------------------------------------------
+
+fn replay_target_decode(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "target-decode.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // `RouteAdvertisementPath::parse_raw_target` always enforces Unicode
+        // NFC normalization; skip the model's negative non-NFC identity
+        // normalizer test vector.
+        if input.get("normalizer").and_then(Value::as_str) == Some("identity") {
+            counts.skipped += 1;
+            continue;
+        }
+
+        // `aos_hub_model::delivery::classify_capability` models three classes
+        // (`Git`, `NixCache`, `Web`); OCI classification lives in
+        // `aos-hub-service` (tracked under KER-13).
+        if expected.get("class").and_then(Value::as_str) == Some("oci") {
+            counts.skipped += 1;
+            continue;
+        }
+
+        counts.replayed += 1;
+        let actual = replay_target_decode_case(input);
+        record_comparison(failures, "target-decode", name, expected, &actual);
+    }
+
+    counts
+}
+
+fn replay_target_decode_case(input: &Value) -> Value {
+    let owned_target;
+    let raw_target = if let Some(target_hex) = input.get("target_hex").and_then(Value::as_str) {
+        let raw_bytes = hex::decode(target_hex).expect("hex target_hex");
+        match String::from_utf8(raw_bytes) {
+            Ok(valid) => {
+                owned_target = valid;
+                owned_target.as_str()
+            }
+            Err(_) => return json!({ "error": "invalid_utf8" }),
+        }
+    } else {
+        input["target"].as_str().expect("target str")
+    };
+
+    let request_path = match RouteAdvertisementPath::parse_raw_target(raw_target) {
+        Ok(path) => path,
+        Err(RoutePathError::EncodedAscii(byte)) => {
+            return json!({
+                "byte": byte,
+                "error": "encoded_ascii",
+            });
+        }
+        Err(error) => return json!({ "error": route_path_error_str(&error) }),
+    };
+
+    let mut out = Map::new();
+    out.insert(
+        "canonical_hex".into(),
+        json!(hex::encode(request_path.as_str().as_bytes())),
+    );
+    out.insert("path".into(), json!(request_path.as_str()));
+
+    let Some(routes_val) = input.get("routes").filter(|val| !val.is_null()) else {
+        return Value::Object(out);
+    };
+
+    let surface = match input
+        .get("surface")
+        .and_then(Value::as_str)
+        .unwrap_or("registry")
+    {
+        "registry" => DeliverySurfaceKind::Registry,
+        "binary_cache" => DeliverySurfaceKind::BinaryCache,
+        other => panic!("unexpected target-decode surface: {other}"),
+    };
+
+    let mut candidates = Vec::new();
+    for route in routes_val.as_array().expect("routes array") {
+        let id = route["id"].as_u64().expect("route id");
+        let raw_base = route["base_path"].as_str().expect("base_path");
+        match RouteAdvertisementBasePath::parse(raw_base) {
+            Ok(base_path) => candidates.push(RouteCandidate {
+                base_path,
+                route: id,
+            }),
+            Err(error) => {
+                return json!({
+                    "error": "invalid_base_path",
+                    "reason": route_path_error_str(&error),
+                    "route": id,
+                });
+            }
+        }
+    }
+
+    match longest_prefix_match(&request_path, &candidates) {
+        Err(RouteMatchError::DuplicateBasePath { base_path }) => json!({
+            "base_path": base_path,
+            "error": "duplicate_base_path",
+        }),
+        Ok(None) => {
+            out.insert("route".into(), Value::Null);
+            Value::Object(out)
+        }
+        Ok(Some(matched)) => {
+            let class = match classify_capability(surface, matched.relative_path) {
+                DeliveryCapability::Git => "git",
+                DeliveryCapability::NixCache => "nix_cache",
+                DeliveryCapability::Web => "web",
+            };
+            out.insert("base_path".into(), json!(matched.base_path.as_str()));
+            out.insert("class".into(), json!(class));
+            out.insert("relative_path".into(), json!(matched.relative_path));
+            out.insert("route".into(), json!(*matched.route));
+            Value::Object(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. oci-path.json
+// ---------------------------------------------------------------------------
+
+fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "oci-path.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // OCI Distribution path grammar (`parse_oci_path`), route OCI admission,
+        // and method-to-action mapping live in `aos-hub-service::oci` rather than
+        // `aos-hub-model` (and four-class `Oci` capability classification in
+        // `aos-hub-model` is tracked under KER-13).
+        if expected.get("class").and_then(Value::as_str) == Some("oci") {
+            counts.skipped += 1;
+            continue;
+        }
+
+        counts.replayed += 1;
+        let surface = match input
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("registry")
+        {
+            "registry" => DeliverySurfaceKind::Registry,
+            "binary_cache" => DeliverySurfaceKind::BinaryCache,
+            other => panic!("unexpected oci-path surface: {other}"),
+        };
+        let path = input["path"].as_str().expect("oci-path path");
+        let class = match classify_capability(surface, path) {
+            DeliveryCapability::Git => "git",
+            DeliveryCapability::NixCache => "nix_cache",
+            DeliveryCapability::Web => "web",
+        };
+        let actual = json!({ "class": class });
+        record_comparison(failures, "oci-path", name, expected, &actual);
+    }
+
+    counts
 }
