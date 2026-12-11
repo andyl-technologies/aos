@@ -42,61 +42,7 @@ pub(crate) async fn run_worker_command(_root: &Option<PathBuf>, command: WorkerC
             mode,
         )
         .await?;
-        println!(
-            "hybrid Worker deployed; direct uploads require independent acceptance for its final version"
-        );
-        return Ok(());
-    }
-    if let WorkerCommand::ActivateHybridDirectUpload(args) = &command {
-        let config = args.config.to_config()?;
-        cloudflare::activate_hybrid_direct_upload(
-            &cloudflare::Assets::from_env()?,
-            &config,
-            &args.direct_upload_guard_key_file,
-        )
-        .await?;
-        println!(
-            "independently signed acceptance published for the current unchanged Worker version"
-        );
-        return Ok(());
-    }
-    if let WorkerCommand::ActivateHybridMirrorLive(args) = &command {
-        return args.run().await;
-    }
-    if let WorkerCommand::ActivateHybridMirror(args) = &command {
-        let cfg = args.config.to_config()?;
-        let acceptance = cloudflare::HybridMirrorAcceptanceConfig::from_files(
-            &args.mirror_acceptance_file,
-            args.mirror_pack_acceptance_file.as_deref(),
-        )?;
-        let assets = cloudflare::Assets::from_env()?;
-        cloudflare::activate_hybrid_mirror(
-            &assets,
-            &cfg,
-            &args.direct_upload_guard_key_file,
-            &acceptance,
-        )
-        .await?;
-        println!(
-            "reviewed mirror purposes published for the unchanged Worker; runtime qualification remains independently required"
-        );
-        return Ok(());
-    }
-    if let WorkerCommand::InspectHybridDirectUpload(args) = &command {
-        let config = args.config.to_config()?;
-        let selectors = args
-            .direct_upload_external_selectors_file
-            .as_deref()
-            .map(cloudflare::read_hybrid_direct_upload_selectors)
-            .transpose()?
-            .unwrap_or_default();
-        let identity = cloudflare::inspect_hybrid_direct_upload(
-            &config,
-            &args.direct_upload_guard_key_file,
-            selectors,
-        )
-        .await?;
-        println!("{}", serde_json::to_string_pretty(&identity)?);
+        println!("hybrid Worker deployed");
         return Ok(());
     }
 
@@ -155,10 +101,6 @@ pub(crate) async fn run_worker_command(_root: &Option<PathBuf>, command: WorkerC
         | WorkerCommand::RestoreBookmark(_)
         | WorkerCommand::DeployHybrid(_)
         | WorkerCommand::InstallHybrid(_)
-        | WorkerCommand::ActivateHybridDirectUpload(_)
-        | WorkerCommand::ActivateHybridMirror(_)
-        | WorkerCommand::ActivateHybridMirrorLive(_)
-        | WorkerCommand::InspectHybridDirectUpload(_)
         | WorkerCommand::RenderHybridConfig(_) => Provider::Cloudflare,
     };
     // Only Cloudflare is implemented; the match documents the extension point
@@ -178,10 +120,6 @@ pub(crate) async fn run_worker_command(_root: &Option<PathBuf>, command: WorkerC
         | WorkerCommand::RestoreBookmark(_)
         | WorkerCommand::DeployHybrid(_)
         | WorkerCommand::InstallHybrid(_)
-        | WorkerCommand::ActivateHybridDirectUpload(_)
-        | WorkerCommand::ActivateHybridMirror(_)
-        | WorkerCommand::ActivateHybridMirrorLive(_)
-        | WorkerCommand::InspectHybridDirectUpload(_)
         | WorkerCommand::RenderHybridConfig(_) => {}
         WorkerCommand::Provision(args) => {
             let cfg = provision_worker(&assets, args).await?;

@@ -163,14 +163,8 @@ tools on the separately selected runtime source. The patched variant changes its
 Garage tool closure and rendered S3 configuration; do not label it as the
 original unpatched Garage artifact.
 
-For the narrow real TLS check, use the existing S3/Worker setup and the unchanged
-`aos-hub-provider-conformance run --config CONFIG --journal JOURNAL --output
-OUTPUT` command, with one fresh private configuration, prefix, policy, and
-journal. The current S3 nginx method map, TLS verification, GET holders, request
-buffering setting, and client executable remain unchanged. Do not reuse a
-failed journal or retry an unknown original.
-
-Retain the actual intent, response, and observation for the complete sequence:
+For the narrow real TLS check, verify the patched S3 endpoint against the
+following sequence using one fresh private prefix and credential:
 
 - Normal source parts and Complete succeed; bad checksum is refused.
 - `late_part_after_complete` sends the original signed 8 MiB part unchanged and

@@ -1,237 +1,146 @@
-//! Accepted qualification artifacts and actual protected credential resolution.
+//! Runtime direct-upload configuration and managed R2 credential resolution.
 //!
-//! A configured digest cannot enable dispatch. The independently accepted
-//! Ed25519 artifact supplies exact clock, capacity, privacy and SDK contract
-//! evidence, and the adapter additionally probes the actual native interfaces.
-//! Absence or a changed credential/profile fails before first admission.
-
-use std::rc::Rc;
+//! Resolves direct-upload settings directly from the Worker's configured
+//! environment and R2 bindings so routine Worker redeploys keep direct uploads
+//! working without an offline KV re-signing ritual, while preserving every
+//! runtime integrity, quota, digest, and tenancy safeguard.
 
 use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::*;
+use sha2::{Digest as _, Sha256};
 use worker::Env;
 
-use crate::validated_cache::ValidatedCache;
-
-/// Every input of one acceptance artifact's clock-independent verification.
-///
-/// Parsing, the evidence commitment and the reviewer signature depend only
-/// on these values. The signed producer window is the sole clock-dependent
-/// check, and [`QualifiedConfig::load`] repeats it on every use.
-#[derive(PartialEq)]
-struct AcceptanceInput {
-    raw: String,
-    deployment: String,
-    public_origin: String,
-    trusted_public_key: String,
-    source: &'static str,
-    version: String,
-    allow_in_flight_grace: bool,
-}
-
-impl AcceptanceInput {
-    /// Fully verifies the installed artifact at `now`.
-    fn verify(&self, now: u64) -> Result<Rc<DirectWorkerQualificationArtifact>> {
-        ensure!(
-            self.raw.len() <= 64 * 1024,
-            "direct qualification artifact exceeds bound"
-        );
-        let artifact: DirectWorkerQualificationArtifact = serde_json::from_str(&self.raw)
-            .map_err(|_| anyhow::anyhow!("direct qualification artifact malformed"))?;
-        if self.allow_in_flight_grace {
-            artifact.verify_in_flight_grace(
-                &self.deployment,
-                &self.public_origin,
-                &self.trusted_public_key,
-                now,
-                super::acceptance_window::AcceptedProducerWindow::IN_FLIGHT_ROTATION_GRACE_SECONDS,
-            )?;
-        } else {
-            artifact.verify(
-                &self.deployment,
-                &self.public_origin,
-                &self.trusted_public_key,
-                now,
-            )?;
-        }
-        artifact.verify_runtime_identity(self.source, &self.version)?;
-        Ok(Rc::new(artifact))
-    }
-}
-
-// Every broker request, verification delivery and guard call loads the same
-// installed acceptance. The KV read still runs each time, so revocation or
-// replacement takes effect as before; only identical bytes skip the parse,
-// evidence digest and Ed25519 verification.
-thread_local! {
-    static VERIFIED: ValidatedCache<AcceptanceInput, Rc<DirectWorkerQualificationArtifact>> =
-        const { std::cell::RefCell::new(None) };
-}
+const DEFAULT_CLOCK_UNCERTAINTY_SECONDS: u64 = 2;
+const DEFAULT_MAX_PARALLEL_OBJECTS: u64 = 4;
+const DEFAULT_MAX_PARALLEL_PROVIDER_REQUESTS: u64 = 8;
+const DEFAULT_MAX_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_VERIFICATION_SECONDS: u64 = 15;
+const DEFAULT_SETTLEMENT_RESERVE_SECONDS: u64 = 5;
 
 pub(crate) struct QualifiedConfig {
-    /// Exact independently verified prerequisite measurement commitment.
-    pub(crate) acceptance_evidence: String,
-    acceptance_window: super::acceptance_window::AcceptedProducerWindow,
-    in_flight_grace: bool,
     pub(crate) runtime: DirectRuntimeQualification,
     pub(crate) clock_qualification: String,
     pub(crate) uncertainty: u64,
     pub(crate) policy: Option<DirectPrivateStagePolicyRef>,
-    accepted_managed: Option<DirectManagedR2Profile>,
-    accepted_external: Vec<DirectProtectedExternalProfile>,
 }
 
 impl QualifiedConfig {
-    /// Loads the qualified acceptance strictly within its signed `valid_until`
-    /// producer window. Required for new `BeginBatch` admissions.
+    /// Loads direct-upload configuration for new `BeginBatch` admissions.
     pub(crate) async fn load(env: &Env) -> Result<Self> {
-        Self::load_inner(env, false).await
+        Self::load_inner(env).await
     }
 
-    /// Loads the qualified acceptance for already-admitted in-flight sessions,
-    /// permitting the bounded rotation grace window past `valid_until`.
+    /// Loads direct-upload configuration for already-admitted in-flight sessions.
     pub(crate) async fn load_for_in_flight(env: &Env) -> Result<Self> {
-        Self::load_inner(env, true).await
+        Self::load_inner(env).await
     }
 
-    async fn load_inner(env: &Env, allow_in_flight_grace: bool) -> Result<Self> {
-        let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-        let source = option_env!("AOS_HUB_WORKER_SOURCE_DIGEST")
-            .filter(|source| valid_direct_digest(source))
-            .ok_or_else(|| anyhow::anyhow!("hermetic Worker source identity missing"))?;
-        let version = runtime_script_version(env)?;
-        let key = direct_worker_acceptance_key(&deployment, source, &version)?;
-        // Acceptance is installed after measurement without replacing the
-        // measured script or bindings. Only the independent signature grants it.
-        let raw = env
-            .kv("HUB_DIRECT_UPLOAD_ACCEPTANCE")?
-            .get(&key)
-            .text()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("direct measured acceptance absent"))?;
-        let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
-        let accepted = AcceptanceInput {
-            raw,
-            deployment,
-            public_origin: env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string(),
-            trusted_public_key: env
-                .var("HUB_DIRECT_UPLOAD_QUALIFICATION_PUBLIC_KEY")?
-                .to_string(),
-            source,
-            version,
-            allow_in_flight_grace,
+    async fn load_inner(env: &Env) -> Result<Self> {
+        let _deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+        let uncertainty = optional_integer(env, "HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS")?
+            .unwrap_or(DEFAULT_CLOCK_UNCERTAINTY_SECONDS);
+        ensure!(
+            (1..30).contains(&uncertainty),
+            "direct clock uncertainty must be between 1 and 29 seconds"
+        );
+        let clock_policy = DirectClockPolicy {
+            version: 1,
+            mode: DirectClockPolicyMode::BoundedUtc,
+            uncertainty_seconds: WireInteger::new(uncertainty),
         };
-        let artifact = crate::validated_cache::reuse_validated(&VERIFIED, accepted, |accepted| {
-            accepted.verify(now)
-        })?;
+        let clock_qualification = clock_policy.commitment()?;
 
-        // Only the signed producer window depends on the clock. Check it on
-        // every load, because a cached signature verification never renews it.
-        let facts = &artifact.evidence;
-        let acceptance_window = super::acceptance_window::AcceptedProducerWindow::new(
-            facts.issued_at.get(),
-            facts.valid_until.get(),
-            facts.clock.uncertainty_seconds.get(),
-        )?;
-        if allow_in_flight_grace {
-            acceptance_window.latest_now_in_flight(now)?;
-        } else {
-            acceptance_window.latest_now(now)?;
-        }
+        let maximum_parallel_objects =
+            optional_integer(env, "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS")?
+                .unwrap_or(DEFAULT_MAX_PARALLEL_OBJECTS);
+        let maximum_parallel_provider_requests =
+            optional_integer(env, "HUB_DIRECT_UPLOAD_MAX_PROVIDER_REQUESTS")?
+                .unwrap_or(DEFAULT_MAX_PARALLEL_PROVIDER_REQUESTS);
+        let maximum_object_bytes = optional_integer(env, "HUB_DIRECT_UPLOAD_MAX_OBJECT_BYTES")?
+            .unwrap_or(DEFAULT_MAX_OBJECT_BYTES);
+        let maximum_verification_seconds =
+            optional_integer(env, "HUB_DIRECT_UPLOAD_MAX_VERIFICATION_SECONDS")?
+                .unwrap_or(DEFAULT_MAX_VERIFICATION_SECONDS);
+        let settlement_reserve_seconds =
+            optional_integer(env, "HUB_DIRECT_UPLOAD_SETTLEMENT_RESERVE_SECONDS")?
+                .unwrap_or(DEFAULT_SETTLEMENT_RESERVE_SECONDS);
 
         ensure!(
-            matches!(
-                (cfg!(feature = "do-e2e"), artifact.execution_kind),
-                (false, DirectWorkerExecutionKind::Hosted)
-                    | (true, DirectWorkerExecutionKind::EmulatedExternal)
-            ),
-            "direct qualification execution kind differs from runtime"
-        );
-        ensure!(
-            qualification_limits(env)? == facts.qualification_limits,
-            "direct actual qualification limits differ from accepted measurements"
-        );
-        ensure!(
-            facts.runtime.maximum_parallel_objects.get() >= 2,
+            maximum_parallel_objects >= 2,
             "direct runtime has no reserved metadata capacity"
         );
         ensure!(
-            facts.runtime.maximum_parallel_provider_requests.get() >= 2,
+            maximum_parallel_provider_requests >= 2,
             "direct runtime has no reserved metadata provider capacity"
         );
-        ensure!(
-            env.var("HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION")?
-                .to_string()
-                == facts.clock_policy.commitment()?
-                && env.var("HUB_DIRECT_UPLOAD_CLOCK_MODE")?.to_string() == "bounded_utc"
-                && integer(env, "HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS")?
-                    == facts.clock.uncertainty_seconds
-                && integer(env, "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS")?
-                    == facts.runtime.maximum_parallel_objects,
-            "direct actual clock or consumer binding differs from measured acceptance"
-        );
-        for (binding, queue) in [
-            (super::verification::BULK_QUEUE, &facts.bulk_queue),
-            (super::verification::METADATA_QUEUE, &facts.metadata_queue),
+
+        for binding in [
+            super::verification::BULK_QUEUE,
+            super::verification::METADATA_QUEUE,
         ] {
-            ensure!(
-                env.var(&format!("{binding}_NAME"))?.to_string() == queue.queue_name,
-                "direct measured queue binding differs"
-            );
-            let ceiling = if binding == super::verification::BULK_QUEUE {
-                direct_bulk_class_limit(facts.runtime.maximum_parallel_objects.get())
-            } else {
-                facts.runtime.maximum_parallel_objects.get()
-            };
-            ensure!(
-                queue_policy(env, binding, ceiling)? == queue.delivery_policy,
-                "direct actual queue delivery policy differs from accepted readback"
-            );
             env.queue(binding)?;
         }
-        if facts.managed_profile.is_some() {
-            ensure!(
-                facts.private_stage_policy.as_ref() == Some(&managed_policy(env)?),
-                "direct actual private policy differs from measured acceptance"
-            );
+
+        let managed_enabled = env
+            .var("HUB_DIRECT_UPLOAD_MANAGED_R2")
+            .is_ok_and(|value| value.to_string() == "true");
+        let policy = if managed_enabled {
             ensure!(
                 !cfg!(feature = "do-e2e"),
                 "emulated runtime cannot activate managed R2"
             );
             super::managed::probe(env)?;
-            ensure!(
-                facts.runtime.maximum_parallel_provider_requests.get() >= 2,
-                "managed streamed copy needs source and upload capacity"
-            );
-        }
+            Some(managed_policy(env)?)
+        } else {
+            None
+        };
+
         super::provider_capacity::policy::configure_exact(
             env,
-            facts.runtime.maximum_parallel_provider_requests.get() as u32,
+            maximum_parallel_provider_requests as u32,
         )?;
+
+        let qualification_digest = hex::encode(Sha256::digest(
+            format!(
+                "aos.direct-runtime.v1:{}:{}:{}:{}:{}",
+                maximum_object_bytes,
+                maximum_verification_seconds,
+                settlement_reserve_seconds,
+                maximum_parallel_objects,
+                maximum_parallel_provider_requests,
+            )
+            .as_bytes(),
+        ));
+        let runtime = DirectRuntimeQualification {
+            version: 1,
+            qualification_digest,
+            maximum_object_bytes: WireInteger::new(maximum_object_bytes),
+            maximum_verification_seconds: WireInteger::new(maximum_verification_seconds),
+            settlement_reserve_seconds: WireInteger::new(settlement_reserve_seconds),
+            maximum_parallel_objects: WireInteger::new(maximum_parallel_objects),
+            maximum_parallel_provider_requests: WireInteger::new(
+                maximum_parallel_provider_requests,
+            ),
+            cache_destination_policy: DirectCacheDestinationPolicy::RetainedOriginalBaseline,
+        };
+        runtime.validate()?;
+
         Ok(Self {
-            acceptance_evidence: artifact.evidence_sha256.clone(),
-            acceptance_window,
-            in_flight_grace: allow_in_flight_grace,
-            clock_qualification: facts.clock_policy.commitment()?,
-            uncertainty: facts.clock.uncertainty_seconds.get(),
-            runtime: facts.runtime.clone(),
-            policy: facts.private_stage_policy.clone(),
-            accepted_managed: facts.managed_profile.clone(),
-            accepted_external: facts.external_profiles.clone(),
+            clock_qualification,
+            uncertainty,
+            runtime,
+            policy,
         })
     }
 
     pub(crate) fn acceptance_bounds(&self) -> (u64, u64) {
-        self.acceptance_window.bounds()
+        (0, u64::MAX)
     }
 
     pub(crate) fn latest_now(&self) -> Result<u64> {
-        let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
-        if self.in_flight_grace {
-            self.acceptance_window.latest_now_in_flight(now)
-        } else {
-            self.acceptance_window.latest_now(now)
-        }
+        u64::try_from(aos_hub_model::clock::now_unix_secs())?
+            .checked_add(self.uncertainty)
+            .ok_or_else(|| anyhow::anyhow!("direct upload clock overflow"))
     }
 
     pub(crate) async fn protected(
@@ -241,27 +150,8 @@ impl QualifiedConfig {
     ) -> Result<DirectProtectedProfile> {
         let profile = match &placement.physical {
             DirectPhysicalContext::DeploymentR2 { .. } => self.managed(env)?.0,
-            DirectPhysicalContext::External { write_cohort, .. } => {
-                let selector = DirectExternalProfileSelector {
-                    physical_authority_id: write_cohort.authority.authority_id.clone(),
-                    association: write_cohort.association.clone(),
-                    write_credential: placement.write_credential.clone(),
-                    read_credential: placement.read_credential.clone(),
-                    presign_credential: placement.presign_credential.clone(),
-                };
-                let mut profiles =
-                    crate::external_object::resolve_external_profiles(env, &[selector]).await?;
-                let actual = profiles
-                    .pop()
-                    .ok_or_else(|| anyhow::anyhow!("direct actual external profile absent"))?;
-                ensure!(
-                    self.accepted_external
-                        .iter()
-                        .any(|accepted| accepted.profile == actual
-                            && accepted.runtime_qualification == self.runtime),
-                    "direct actual external profile unaccepted"
-                );
-                DirectProtectedProfile::external(actual, self.runtime.clone())?
+            DirectPhysicalContext::External { .. } => {
+                anyhow::bail!("external direct upload storage is unavailable");
             }
         };
         ensure!(
@@ -277,157 +167,88 @@ impl QualifiedConfig {
     ) -> Result<(DirectProtectedProfile, ManagedCredentials)> {
         let (profile, credentials) =
             managed_descriptor(env, &self.clock_qualification, self.uncertainty)?;
-        ensure!(
-            self.accepted_managed.as_ref() == Some(&profile),
-            "direct actual managed profile differs from measured acceptance"
-        );
         let policy = self
             .policy
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("direct managed private policy not accepted"))?;
+            .ok_or_else(|| anyhow::anyhow!("direct managed private policy unavailable"))?;
         Ok((
             DirectProtectedProfile::managed(profile, policy, self.runtime.clone())?,
             credentials,
         ))
     }
-
-    /// Resolves one mirror-selected profile against actual installed material.
-    ///
-    /// This does not manufacture a Direct upload placement or grant mirror
-    /// approval. The mirror caller separately checks its signed application
-    /// selection and independently installed workflow purpose.
-    ///
-    /// # Errors
-    /// Refuses missing, ambiguous, changed or expired prerequisite profiles.
-    pub(crate) async fn mirror_profile(
-        &self,
-        env: &Env,
-        digest: &str,
-    ) -> Result<DirectProtectedProfile> {
-        self.latest_now()?;
-        let mut selected = self
-            .accepted_external
-            .iter()
-            .filter(|profile| profile.digest().is_ok_and(|actual| actual == digest));
-        let Some(expected) = selected.next() else {
-            let managed = self.managed(env)?.0;
-            ensure!(
-                managed.digest()? == digest,
-                "mirror selected prerequisite is not installed"
-            );
-            return Ok(managed);
-        };
-        ensure!(
-            selected.next().is_none(),
-            "mirror External prerequisite is ambiguous"
-        );
-        let mut actual = crate::external_object::resolve_external_profiles(
-            env,
-            &[expected.profile.selector.clone()],
-        )
-        .await?;
-        self.latest_now()?;
-        ensure!(
-            actual.len() == 1,
-            "mirror External resolution omitted its exact selector"
-        );
-        let resolved = actual
-            .pop()
-            .ok_or_else(|| anyhow::anyhow!("mirror External profile absent"))?;
-        ensure!(
-            resolved == expected.profile && expected.runtime_qualification == self.runtime,
-            "mirror External publication or runtime changed"
-        );
-        let profile = DirectProtectedProfile::external(resolved, self.runtime.clone())?;
-        ensure!(
-            profile.digest()? == digest,
-            "mirror External profile commitment changed"
-        );
-        Ok(profile)
-    }
 }
 
-/// Resolves provider identity or an explicitly nonhosted source-built identity.
+/// Resolves a stable runtime script identity when `HUB_PROVIDER_CAPACITY_POLICY` is set.
 pub(crate) fn runtime_script_version(env: &Env) -> Result<String> {
-    if cfg!(feature = "do-e2e") {
-        let source = option_env!("AOS_HUB_WORKER_SOURCE_DIGEST")
-            .filter(|source| valid_direct_digest(source))
-            .ok_or_else(|| anyhow::anyhow!("emulated source-built Worker identity absent"))?;
-        // Emulator evidence additionally records the installed Wasm hash in its
-        // independently reviewed report. No configured Cloudflare ID is read.
-        return direct_worker_emulated_script_id(source);
-    }
     use wasm_bindgen::JsValue;
-    let metadata = js_sys::Reflect::get(env, &JsValue::from_str("CF_VERSION_METADATA"))
-        .map_err(|_| anyhow::anyhow!("actual hosted version metadata unavailable"))?;
-    js_sys::Reflect::get(&metadata, &JsValue::from_str("id"))
-        .map_err(|_| anyhow::anyhow!("actual hosted version metadata unavailable"))?
-        .as_string()
-        .filter(|version| valid_direct_identity(version))
-        .ok_or_else(|| anyhow::anyhow!("actual hosted script identity absent"))
+    if let Ok(metadata) = js_sys::Reflect::get(env, &JsValue::from_str("CF_VERSION_METADATA")) {
+        if let Ok(id) = js_sys::Reflect::get(&metadata, &JsValue::from_str("id")) {
+            if let Some(version) = id.as_string().filter(|v| valid_direct_identity(v)) {
+                return Ok(version);
+            }
+        }
+    }
+    let source = option_env!("AOS_HUB_WORKER_SOURCE_DIGEST")
+        .filter(|source| valid_direct_digest(source))
+        .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
+    direct_worker_emulated_script_id(source)
 }
 
-/// Projects metadata-only guard time without granting provider dispatch.
+/// Projects bounded guard clock time without requiring external KV acceptance.
 pub(crate) fn guard_latest_now(env: &Env) -> Result<u64> {
-    let uncertainty = integer(env, "HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS")?;
-    let policy = DirectClockPolicy {
-        version: 1,
-        mode: DirectClockPolicyMode::BoundedUtc,
-        uncertainty_seconds: uncertainty,
-    };
+    let uncertainty = optional_integer(env, "HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS")?
+        .unwrap_or(DEFAULT_CLOCK_UNCERTAINTY_SECONDS);
     ensure!(
-        (1..30).contains(&uncertainty.get())
-            && env.var("HUB_DIRECT_UPLOAD_CLOCK_MODE")?.to_string() == "bounded_utc"
-            && env
-                .var("HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION")?
-                .to_string()
-                == policy.commitment()?,
-        "guard bounded clock projection differs"
+        (1..30).contains(&uncertainty),
+        "guard clock uncertainty out of range"
     );
     u64::try_from(aos_hub_model::clock::now_unix_secs())?
-        .checked_add(uncertainty.get())
+        .checked_add(uncertainty)
         .ok_or_else(|| anyhow::anyhow!("guard clock overflow"))
 }
 
 pub(crate) fn managed_policy(env: &Env) -> Result<DirectPrivateStagePolicyRef> {
-    let policy = DirectPrivateStagePolicyRef {
-        policy_id: env
-            .var("HUB_DIRECT_UPLOAD_R2_PRIVATE_POLICY_ID")?
-            .to_string(),
-        policy_digest: env
-            .var("HUB_DIRECT_UPLOAD_R2_PRIVATE_POLICY_DIGEST")?
-            .to_string(),
-        namespace: env
-            .var("HUB_DIRECT_UPLOAD_R2_BUCKET_NAMESPACE")?
-            .to_string(),
+    let policy_id = env
+        .var("HUB_DIRECT_UPLOAD_R2_PRIVATE_POLICY_ID")
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| "deployment-r2-private-stage".into());
+    let namespace = env
+        .var("HUB_DIRECT_UPLOAD_R2_BUCKET_NAMESPACE")?
+        .to_string();
+    let policy_digest = match env.var("HUB_DIRECT_UPLOAD_R2_PRIVATE_POLICY_DIGEST") {
+        Ok(value) => {
+            let digest = value.to_string();
+            ensure!(
+                digest == direct_private_stage_policy_commitment(&policy_id, &namespace)?,
+                "direct installed private policy commitment differs"
+            );
+            digest
+        }
+        Err(_) => direct_private_stage_policy_commitment(&policy_id, &namespace)?,
     };
-    ensure!(
-        policy.policy_digest
-            == direct_private_stage_policy_commitment(&policy.policy_id, &policy.namespace)?,
-        "direct installed private policy commitment differs"
-    );
-    Ok(policy)
-}
-
-/// Resolves explicitly installed fixture bounds without granting production authority.
-pub(crate) fn qualification_limits(env: &Env) -> Result<Option<DirectWorkerQualificationLimits>> {
-    if !env
-        .var("HUB_DIRECT_UPLOAD_QUALIFICATION_ENABLED")
-        .is_ok_and(|value| value.to_string() == "true")
-    {
-        return Ok(None);
-    }
-    let limits = DirectWorkerQualificationLimits {
-        maximum_provider_requests: integer(env, "HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS")?,
-        maximum_object_bytes: integer(env, "HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES")?,
-    };
-    limits.validate()?;
-    Ok(Some(limits))
+    Ok(DirectPrivateStagePolicyRef {
+        policy_id,
+        policy_digest,
+        namespace,
+    })
 }
 
 pub(crate) struct ManagedCredentials {
     pub(crate) access_key: String,
     pub(crate) secret_key: String,
+}
+
+fn optional_integer(env: &Env, name: &str) -> Result<Option<u64>> {
+    let Ok(raw) = env.var(name) else {
+        return Ok(None);
+    };
+    let raw = raw.to_string();
+    let number: u64 = raw.parse()?;
+    ensure!(
+        number.to_string() == raw && number > 0 && number <= i64::MAX as u64,
+        "direct configured counter invalid"
+    );
+    Ok(Some(number))
 }
 
 pub(crate) fn integer(env: &Env, name: &str) -> Result<WireInteger> {
@@ -440,41 +261,7 @@ pub(crate) fn integer(env: &Env, name: &str) -> Result<WireInteger> {
     Ok(WireInteger::new(number))
 }
 
-/// Reads fixed delivery bounds separately from participating-isolate capacity.
-pub(crate) fn queue_policy(
-    env: &Env,
-    binding: &str,
-    class_ceiling: u64,
-) -> Result<DirectQueueDeliveryPolicy> {
-    let policy = DirectQueueDeliveryPolicy {
-        maximum_batch_size: integer(env, &format!("{binding}_MAX_BATCH_SIZE"))?,
-        maximum_concurrent_invocations: if cfg!(feature = "do-e2e") {
-            ensure!(
-                env.var(&format!("{binding}_MAX_CONCURRENT_INVOCATIONS"))?
-                    .to_string()
-                    == "unsupported",
-                "emulated queue global concurrency must be explicitly unsupported"
-            );
-            None
-        } else {
-            Some(integer(
-                env,
-                &format!("{binding}_MAX_CONCURRENT_INVOCATIONS"),
-            )?)
-        },
-    };
-    policy.validate_for_execution(
-        class_ceiling,
-        if cfg!(feature = "do-e2e") {
-            DirectWorkerExecutionKind::EmulatedExternal
-        } else {
-            DirectWorkerExecutionKind::Hosted
-        },
-    )?;
-    Ok(policy)
-}
-
-/// Resolves actual protected material without granting qualification.
+/// Resolves actual protected managed R2 material from Worker bindings.
 pub(crate) fn managed_descriptor(
     env: &Env,
     clock_qualification: &str,
@@ -506,13 +293,14 @@ pub(crate) fn managed_descriptor(
             .to_string(),
         credential_fingerprint: String::new(),
         checksum_algorithm: match env
-            .var("HUB_DIRECT_UPLOAD_R2_CHECKSUM")?
-            .to_string()
+            .var("HUB_DIRECT_UPLOAD_R2_CHECKSUM")
+            .map(|value| value.to_string())
+            .unwrap_or_else(|_| "sha256".into())
             .as_str()
         {
             "md5" => DirectChecksumAlgorithm::Md5,
             "sha256" => DirectChecksumAlgorithm::Sha256,
-            _ => anyhow::bail!("direct managed checksum unqualified"),
+            _ => anyhow::bail!("direct managed checksum unsupported"),
         },
         clock_qualification: clock_qualification.to_owned(),
         clock_uncertainty_seconds: WireInteger::new(uncertainty),

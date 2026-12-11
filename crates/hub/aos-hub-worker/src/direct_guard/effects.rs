@@ -91,20 +91,7 @@ pub(super) async fn recover_publication(
                 acknowledged.etag,
             )
         }
-        DirectPhysicalContext::External { .. } => {
-            match crate::external_object::direct_final(
-                env,
-                storage,
-                &turn.admission,
-                turn.placement_id,
-                &operation_id,
-            )
-            .await
-            {
-                Ok(acknowledged) => acknowledged,
-                Err(_) => return Ok(None),
-            }
-        }
+        DirectPhysicalContext::External { .. } => return Ok(None),
     };
     let record = DirectFinalGuardRecord {
         version: 1,

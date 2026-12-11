@@ -49,13 +49,6 @@ pub(crate) async fn run_serve(
         direct_upload_acceptance_file,
         direct_upload_review_keys_file,
         direct_upload_guard_key_file,
-        external_oci_pins_file,
-        external_oci_acceptance_file,
-        external_oci_review_keys_file,
-        external_object_guard_key_file,
-        oci_sdk_emulator_acceptance_file,
-        oci_sdk_emulator_review_keys_file,
-        oci_sdk_emulator_guard_key_file,
         tls_certificate_file,
         tls_private_key_file,
         deployment_id,
@@ -173,8 +166,6 @@ pub(crate) async fn run_serve(
             )?;
         let raw_storage_key = aos_hub_native::auth::seal::read_secret_file(&storage_key_file)?;
         let storage_key = serve_helpers::trim_utf8_secret(&raw_storage_key).to_vec();
-        let mut mirror_profiles = None;
-        let mut mirror_guard_key = None;
         match (
             direct_upload_acceptance_file,
             direct_upload_review_keys_file,
@@ -184,12 +175,10 @@ pub(crate) async fn run_serve(
                 let acceptances = aos_hub_native::direct_upload::authority::NativeDirectUploadAcceptances::from_files_for_positive_recovery(
                     &acceptance_file, &review_keys_file,
                 )?;
-                mirror_profiles = Some(acceptances.clone());
                 let guard_key = aos_hub_native::auth::seal::read_secret_file(&guard_key_file)?;
                 direct_runtime = Some(Arc::new(aos_hub_native::direct_upload::authority::NativeDirectUploadRuntime::new_for_positive_recovery(
                     &worker_url, &deployment_id, &storage_key, &guard_key, acceptances,
                 )?));
-                mirror_guard_key = Some(guard_key);
             }
             (None, None, None) => {}
             _ => anyhow::bail!(
@@ -213,59 +202,6 @@ pub(crate) async fn run_serve(
         } else {
             work
         };
-        let work = match mirror_profiles {
-            Some(profiles) => work.with_mirror_profiles(profiles),
-            None => work,
-        };
-        let work = match mirror_guard_key {
-            Some(key) => work.with_mirror_guard_key(&key)?,
-            None => work,
-        };
-        let work = match (
-            external_oci_pins_file,
-            external_oci_acceptance_file,
-            external_oci_review_keys_file,
-            external_object_guard_key_file,
-        ) {
-            (Some(pins), Some(acceptance), Some(reviewers), Some(guard_file)) => {
-                let guard = aos_hub_native::auth::seal::read_secret_file(&guard_file)?;
-                let runtime = aos_hub_native::storage_work::ExternalOciRuntime::from_files(
-                    &pins,
-                    &acceptance,
-                    &reviewers,
-                    &guard,
-                )?;
-                work.with_external_oci_runtime(runtime)?
-            }
-            (None, None, None, None) => work,
-            _ => anyhow::bail!(
-                "External OCI profile, acceptance, reviewer and guard files must be configured together"
-            ),
-        };
-        let work = match (
-            oci_sdk_emulator_acceptance_file,
-            oci_sdk_emulator_review_keys_file,
-            oci_sdk_emulator_guard_key_file,
-        ) {
-            (Some(acceptance), Some(reviewers), Some(guard_file)) => {
-                let accepted =
-                    aos_hub_native::oci_sdk_emulation::NativeOciSdkEmulation::from_files(
-                        &acceptance,
-                        &reviewers,
-                        &deployment_id,
-                        &worker_url,
-                        hybrid_origin_url
-                            .as_deref()
-                            .context("OCI SDK Native origin missing")?,
-                    )?;
-                let guard = aos_hub_native::auth::seal::read_secret_file(&guard_file)?;
-                work.with_oci_sdk_emulation(accepted, &guard)?
-            }
-            (None, None, None) => work,
-            _ => anyhow::bail!(
-                "OCI emulator acceptance, reviewer and independent guard key files must be configured together"
-            ),
-        };
         let work = Arc::new(work);
         Some((deployment_id, Arc::new(ingress_key), work))
     } else {
@@ -274,19 +210,6 @@ pub(crate) async fn run_serve(
                 && direct_upload_review_keys_file.is_none()
                 && direct_upload_guard_key_file.is_none(),
             "direct runtime qualification requires hybrid topology"
-        );
-        anyhow::ensure!(
-            external_oci_pins_file.is_none()
-                && external_oci_acceptance_file.is_none()
-                && external_oci_review_keys_file.is_none()
-                && external_object_guard_key_file.is_none(),
-            "External OCI qualification requires hybrid topology"
-        );
-        anyhow::ensure!(
-            oci_sdk_emulator_acceptance_file.is_none()
-                && oci_sdk_emulator_review_keys_file.is_none()
-                && oci_sdk_emulator_guard_key_file.is_none(),
-            "OCI emulator SDK opt-in requires Hybrid topology"
         );
         None
     };

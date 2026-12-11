@@ -53,10 +53,7 @@ use worker::Env;
 
 #[cfg(feature = "do-e2e")]
 pub(crate) use e2e::e2e_assert_r2_js_shape;
-pub(crate) use inspect::{
-    inspect_documentation, inspect_guarded_git_object, inspect_guarded_git_objects,
-    read_bounded_source,
-};
+pub(crate) use inspect::read_bounded_source;
 #[cfg(feature = "worker-only")]
 pub use r2::{R2SurfaceProvider, R2SurfaceWriteProvider};
 pub(crate) use r2::{

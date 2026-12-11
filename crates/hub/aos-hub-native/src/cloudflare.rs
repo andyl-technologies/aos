@@ -68,23 +68,6 @@ use anyhow::{bail, Context, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-mod direct_upload;
-mod mirror_acceptance;
-
-pub use mirror_acceptance::{
-    activate_hybrid_mirror, activate_hybrid_mirror_live, HybridMirrorAcceptanceConfig,
-    HybridMirrorLiveAcceptanceConfig, HybridMirrorTrustConfig,
-};
-
-/// Secret-free managed R2 configuration for the hybrid direct upload broker.
-pub use direct_upload::{
-    activate_hybrid_direct_upload, deploy_hybrid, deploy_hybrid_with_extras,
-    inspect_hybrid_direct_upload, read_hybrid_direct_upload_selectors, HybridDeploySecretFiles,
-    HybridDirectUploadAcceptanceConfig, HybridDirectUploadClockConfig,
-    HybridDirectUploadDeployConfig, HybridDirectUploadQualificationConfig,
-    HybridDirectUploadQueueConfig, HybridDirectUploadTrustConfig,
-};
-
 /// The R2 binding name — must match the Worker's bindings.
 const R2_BINDING: &str = aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT;
 /// The KV binding name — must match the Worker's bindings.
@@ -336,108 +319,216 @@ pub struct DeployConfig {
     pub logpush: bool,
 }
 
-/// Optional external S3 consumer configuration rendered into a hybrid Worker's `[vars]`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HybridExternalS3Config {
-    /// JSON configuration for `HUB_EXTERNAL_OBJECT_CONSUMER`.
-    pub object_consumer: Option<String>,
-    /// JSON configuration for `HUB_EXTERNAL_DELETE_CONSUMER`.
-    pub delete_consumer: Option<String>,
-    /// Guard Durable Object namespace identifier (`HUB_EXTERNAL_GUARD_NAMESPACE_ID`).
-    pub guard_namespace_id: Option<String>,
-    /// Storage executor identifier (`HUB_EXTERNAL_STORAGE_EXECUTOR_ID`).
-    pub storage_executor_id: Option<String>,
-    /// JSON configuration for `HUB_EXTERNAL_OCI_CONSUMER`.
-    pub oci_consumer: Option<String>,
-    /// JSON configuration for `HUB_EXTERNAL_MIRROR_CONSUMER`.
-    pub mirror_consumer: Option<String>,
+/// Secret-free managed R2 configuration for the hybrid direct-upload broker.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HybridDirectUploadDeployConfig {
+    /// Expected deployment identity matching `HUB_DEPLOYMENT_ID`.
+    pub deployment_id: String,
+    /// Stable R2 bucket namespace identifier.
+    pub bucket_namespace: String,
+    /// 32-hex Cloudflare account ID.
+    pub account_id: String,
+    /// R2 bucket name matching the deployment binding.
+    pub bucket_name: String,
+    /// Scoped R2 credential identifier.
+    pub credential_id: String,
+    /// Monotonic credential generation counter.
+    pub credential_generation: u64,
+    /// External secret-version reference.
+    pub secret_version_ref: String,
+    /// Checksum algorithm (`"sha256"` or `"md5"`).
+    pub checksum_algorithm: String,
+    /// Private stage policy identifier.
+    pub private_policy_id: String,
+    /// Bounded UTC clock uncertainty in seconds (`1..30`).
+    #[serde(default = "default_clock_uncertainty_seconds")]
+    pub clock_uncertainty_seconds: u64,
 }
 
-impl HybridExternalS3Config {
-    fn validate(&self) -> Result<()> {
-        for (name, value) in [
-            (
-                "HUB_EXTERNAL_OBJECT_CONSUMER",
-                self.object_consumer.as_deref(),
-            ),
-            (
-                "HUB_EXTERNAL_DELETE_CONSUMER",
-                self.delete_consumer.as_deref(),
-            ),
-            (
-                "HUB_EXTERNAL_GUARD_NAMESPACE_ID",
-                self.guard_namespace_id.as_deref(),
-            ),
-            (
-                "HUB_EXTERNAL_STORAGE_EXECUTOR_ID",
-                self.storage_executor_id.as_deref(),
-            ),
-            ("HUB_EXTERNAL_OCI_CONSUMER", self.oci_consumer.as_deref()),
-            (
-                "HUB_EXTERNAL_MIRROR_CONSUMER",
-                self.mirror_consumer.as_deref(),
-            ),
-        ] {
-            anyhow::ensure!(
-                value.is_none_or(|raw| !raw.trim().is_empty()),
-                "{name} must not be empty when configured"
-            );
-        }
+const fn default_clock_uncertainty_seconds() -> u64 {
+    2
+}
+
+impl HybridDirectUploadDeployConfig {
+    /// Loads managed R2 direct-upload coordinates from a JSON file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or contains invalid JSON.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading direct upload profile at {}", path.display()))?;
+        serde_json::from_str(&raw)
+            .with_context(|| format!("parsing direct upload profile at {}", path.display()))
+    }
+
+    fn validate(&self, deployment_id: &str, bucket: &str) -> Result<()> {
         anyhow::ensure!(
-            self.guard_namespace_id.is_some() == self.storage_executor_id.is_some(),
-            "HUB_EXTERNAL_GUARD_NAMESPACE_ID and HUB_EXTERNAL_STORAGE_EXECUTOR_ID must be configured together"
+            self.deployment_id == deployment_id,
+            "direct upload profile deployment_id must match hybrid deployment_id"
+        );
+        anyhow::ensure!(
+            self.bucket_name == bucket,
+            "direct upload profile bucket_name must match hybrid bucket"
+        );
+        anyhow::ensure!(
+            self.account_id.len() == 32
+                && self
+                    .account_id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "direct upload profile account_id must be 32 lowercase hex chars"
+        );
+        anyhow::ensure!(
+            matches!(self.checksum_algorithm.as_str(), "sha256" | "md5"),
+            "direct upload checksum_algorithm must be sha256 or md5"
+        );
+        anyhow::ensure!(
+            (1..30).contains(&self.clock_uncertainty_seconds),
+            "direct upload clock_uncertainty_seconds must be in 1..30"
         );
         Ok(())
     }
 
-    fn render_vars(&self) -> String {
-        let mut out = String::new();
-        for (name, value) in [
-            (
-                "HUB_EXTERNAL_OBJECT_CONSUMER",
-                self.object_consumer.as_deref(),
-            ),
-            (
-                "HUB_EXTERNAL_DELETE_CONSUMER",
-                self.delete_consumer.as_deref(),
-            ),
-            (
-                "HUB_EXTERNAL_GUARD_NAMESPACE_ID",
-                self.guard_namespace_id.as_deref(),
-            ),
-            (
-                "HUB_EXTERNAL_STORAGE_EXECUTOR_ID",
-                self.storage_executor_id.as_deref(),
-            ),
-            ("HUB_EXTERNAL_OCI_CONSUMER", self.oci_consumer.as_deref()),
-            (
-                "HUB_EXTERNAL_MIRROR_CONSUMER",
-                self.mirror_consumer.as_deref(),
-            ),
-        ] {
-            if let Some(value) = value {
-                out.push_str(&format!("{name} = {}\n", toml_string(value)));
-            }
-        }
-        out
+    fn render_variables(&self) -> Result<String> {
+        let policy_digest = aos_hub_db::direct_upload::direct_private_stage_policy_commitment(
+            &self.private_policy_id,
+            &self.bucket_namespace,
+        )?;
+        Ok(format!(
+            "HUB_DIRECT_UPLOAD_MANAGED_R2 = \"true\"\n\
+             HUB_DIRECT_UPLOAD_R2_BUCKET_NAMESPACE = {}\n\
+             HUB_DIRECT_UPLOAD_R2_ACCOUNT_ID = {}\n\
+             HUB_DIRECT_UPLOAD_R2_BUCKET_NAME = {}\n\
+             HUB_DIRECT_UPLOAD_R2_CREDENTIAL_ID = {}\n\
+             HUB_DIRECT_UPLOAD_R2_CREDENTIAL_GENERATION = {}\n\
+             HUB_DIRECT_UPLOAD_R2_SECRET_VERSION_REF = {}\n\
+             HUB_DIRECT_UPLOAD_R2_CHECKSUM = {}\n\
+             HUB_DIRECT_UPLOAD_R2_PRIVATE_POLICY_ID = {}\n\
+             HUB_DIRECT_UPLOAD_R2_PRIVATE_POLICY_DIGEST = {}\n\
+             HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS = {}\n",
+            toml_string(&self.bucket_namespace),
+            toml_string(&self.account_id),
+            toml_string(&self.bucket_name),
+            toml_string(&self.credential_id),
+            toml_string(&self.credential_generation.to_string()),
+            toml_string(&self.secret_version_ref),
+            toml_string(&self.checksum_algorithm),
+            toml_string(&self.private_policy_id),
+            toml_string(&policy_digest),
+            toml_string(&self.clock_uncertainty_seconds.to_string()),
+        ))
     }
 }
+
+/// Separate bulk and metadata verification queues for direct uploads.
+#[derive(Clone, Debug)]
+pub struct HybridDirectUploadQueueConfig {
+    /// Dedicated bulk content verification queue name.
+    pub bulk: String,
+    /// Dedicated semantic metadata verification queue name.
+    pub metadata: String,
+    /// Maximum simultaneously verified objects per Worker isolate.
+    pub maximum_parallel_objects: u32,
+    /// Delivery policy for the bulk queue consumer.
+    pub bulk_delivery_policy: aos_hub_db::direct_upload::DirectQueueDeliveryPolicy,
+    /// Delivery policy for the metadata queue consumer.
+    pub metadata_delivery_policy: aos_hub_db::direct_upload::DirectQueueDeliveryPolicy,
+}
+
+impl HybridDirectUploadQueueConfig {
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.bulk.is_empty() && !self.metadata.is_empty() && self.bulk != self.metadata,
+            "direct upload bulk and metadata queues must be non-empty and distinct"
+        );
+        anyhow::ensure!(
+            (2..=32).contains(&self.maximum_parallel_objects),
+            "direct upload maximum_parallel_objects must be between 2 and 32"
+        );
+        Ok(())
+    }
+
+    fn render_bindings(&self) -> Result<String> {
+        let bulk_inv = self
+            .bulk_delivery_policy
+            .maximum_concurrent_invocations
+            .as_ref()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        let meta_inv = self
+            .metadata_delivery_policy
+            .maximum_concurrent_invocations
+            .as_ref()
+            .map(|v| v.get())
+            .unwrap_or(1);
+        Ok(format!(
+            "\n[[queues.producers]]\n\
+             binding = \"HUB_DIRECT_VERIFY_BULK\"\n\
+             queue = {bulk}\n\
+             \n[[queues.producers]]\n\
+             binding = \"HUB_DIRECT_VERIFY_METADATA\"\n\
+             queue = {meta}\n\
+             \n[[queues.consumers]]\n\
+             queue = {bulk}\n\
+             max_batch_size = {bulk_batch}\n\
+             max_concurrency = {bulk_inv}\n\
+             max_retries = {max_retries}\n\
+             dead_letter_queue = {bulk_dlq}\n\
+             \n[[queues.consumers]]\n\
+             queue = {meta}\n\
+             max_batch_size = {meta_batch}\n\
+             max_concurrency = {meta_inv}\n\
+             max_retries = {max_retries}\n\
+             dead_letter_queue = {meta_dlq}\n",
+            bulk = toml_string(&self.bulk),
+            meta = toml_string(&self.metadata),
+            bulk_batch = self.bulk_delivery_policy.maximum_batch_size.get(),
+            meta_batch = self.metadata_delivery_policy.maximum_batch_size.get(),
+            max_retries = WORKER_QUEUE_MAX_RETRIES,
+            bulk_dlq = toml_string(&queue_dlq_name(&self.bulk)),
+            meta_dlq = toml_string(&queue_dlq_name(&self.metadata)),
+        ))
+    }
+}
+
+/// Owner-private secret files applied during hybrid Worker deployment.
+#[derive(Clone, Debug, Default)]
+pub struct HybridDeploySecretFiles {
+    /// Path to `HUB_HYBRID_INGRESS_KEY`.
+    pub hybrid_ingress_key_file: Option<PathBuf>,
+    /// Path to `HUB_STORAGE_WORK_KEY`.
+    pub storage_work_key_file: Option<PathBuf>,
+    /// Path to `HUB_DIRECT_UPLOAD_GUARD_KEY`.
+    pub direct_upload_guard_key_file: Option<PathBuf>,
+    /// Path to `HUB_DIRECT_UPLOAD_JOURNAL_KEY`.
+    pub direct_upload_journal_key_file: Option<PathBuf>,
+    /// Path to `HUB_DIRECT_UPLOAD_R2_ACCESS_KEY_ID`.
+    pub direct_upload_access_key_id_file: Option<PathBuf>,
+    /// Path to `HUB_DIRECT_UPLOAD_R2_SECRET_ACCESS_KEY`.
+    pub direct_upload_secret_access_key_file: Option<PathBuf>,
+}
+
+const DIRECT_UPLOAD_BINDING: &str = "\n[[durable_objects.bindings]]\n\
+name = \"HYBRID_DIRECT_UPLOAD\"\n\
+class_name = \"HybridDirectUpload\"\n\
+\n[[migrations]]\n\
+tag = \"hybrid-direct-upload-v1\"\n\
+new_sqlite_classes = [\"HybridDirectUpload\"]\n";
 
 /// Additional hybrid Worker edge settings rendered alongside [`HybridDeployConfig`].
 ///
 /// Kept as a separate struct with defaults so callers that construct
-/// [`HybridDeployConfig`] directly inherit production-safe rate limits and
-/// observability while CLI and operator callers can supply Layer-7 hosts,
-/// external S3 consumers, custom rate-limit namespace ranges, and logpush/sampling
-/// overrides.
+/// [`HybridDeployConfig`] directly inherit production-safe observability
+/// while CLI and operator callers can supply Layer-7 hosts, custom rate-limit
+/// namespace ranges, and logpush/sampling overrides.
 #[derive(Clone, Debug)]
 pub struct HybridDeployExtras {
-    /// Account-unique rate-limit namespaces (`RL_BURST5`, `RL_BURST10`, `RL_BROWSE120`).
+    /// Account-unique rate-limit namespaces (reserved for compatibility).
     pub rate_limit_namespaces: RateLimitNamespaces,
     /// Bare DNS hostnames served through Layer-7 delivery (`HUB_LAYER7_DELIVERY_HOSTS`).
     pub layer7_delivery_hosts: Vec<String>,
-    /// Optional external S3 consumer `[vars]`.
-    pub external_s3: HybridExternalS3Config,
     /// Whether to emit the `[observability]` block.
     pub observability: bool,
     /// Fraction of invocations (`0.0`–`1.0`) sampled into Workers Logs.
@@ -451,7 +542,6 @@ impl Default for HybridDeployExtras {
         Self {
             rate_limit_namespaces: RateLimitNamespaces::default(),
             layer7_delivery_hosts: Vec::new(),
-            external_s3: HybridExternalS3Config::default(),
             observability: true,
             head_sampling_rate: 1.0,
             logpush: false,
@@ -461,8 +551,8 @@ impl Default for HybridDeployExtras {
 
 /// The Worker edge profile paired with one Native PostgreSQL Hub.
 ///
-/// Native owns SQL authority and sessions. Optional direct uploads use a
-/// purpose-specific signed acceptance registry and separate verification queues.
+/// Native owns SQL authority and sessions. Optional direct uploads use
+/// managed R2 bindings and dedicated bulk/metadata verification queues.
 #[derive(Clone, Debug)]
 pub struct HybridDeployConfig {
     /// Public Cloudflare Worker name.
@@ -479,40 +569,123 @@ pub struct HybridDeployConfig {
     pub custom_domains: Vec<String>,
     /// Whether the staged artifact includes the static asset bundle.
     pub serve_assets: bool,
-    /// Reviewed managed direct upload coordinates; signing secrets are separate.
+    /// Optional managed R2 direct-upload coordinates; signing secrets are separate.
     pub direct_upload: Option<HybridDirectUploadDeployConfig>,
-    /// Independent transport clock for an external-only direct upload broker.
-    pub direct_upload_clock: Option<HybridDirectUploadClockConfig>,
-    /// Stable independently installed reviewer and acceptance registry binding.
-    pub direct_upload_trust: Option<HybridDirectUploadTrustConfig>,
-    /// Separate reviewer role and KV binding for measured mirror and pack purposes.
-    pub mirror_trust: Option<HybridMirrorTrustConfig>,
-    /// Separate bounded queue bindings installed before qualification.
+    /// Optional separate bounded verification queues for direct uploads.
     pub direct_upload_queues: Option<HybridDirectUploadQueueConfig>,
-    /// Optional checked acceptance for matching the intended deployment bindings.
-    /// The artifact is published separately without replacing the Worker version.
-    pub direct_upload_acceptance: Option<HybridDirectUploadAcceptanceConfig>,
-    /// Enables only the separately authenticated hosted measurement endpoint.
-    pub direct_upload_conformance: bool,
-    /// Separately enabled bounded isolated qualification fixtures, never production authority.
-    pub direct_upload_qualification: Option<HybridDirectUploadQualificationConfig>,
+}
+
+/// Provisions selected hybrid resources, uploads secrets, and deploys the
+/// prebuilt hybrid Worker artifact.
+///
+/// # Errors
+///
+/// Returns an error if rendering `wrangler.toml`, staging the dist directory,
+/// reading secret files, or invoking `wrangler` fails.
+pub async fn deploy_hybrid(
+    assets: &Assets,
+    cfg: &HybridDeployConfig,
+    secret_files: &HybridDeploySecretFiles,
+    mode: DeployMode,
+) -> Result<()> {
+    deploy_hybrid_with_extras(
+        assets,
+        cfg,
+        &HybridDeployExtras::default(),
+        secret_files,
+        mode,
+    )
+    .await
+}
+
+/// Provisions selected hybrid resources with explicit extras and deploys the
+/// prebuilt hybrid Worker artifact.
+///
+/// # Errors
+///
+/// Returns an error if rendering `wrangler.toml`, staging the dist directory,
+/// reading secret files, or invoking `wrangler` fails.
+pub async fn deploy_hybrid_with_extras(
+    assets: &Assets,
+    cfg: &HybridDeployConfig,
+    extras: &HybridDeployExtras,
+    secret_files: &HybridDeploySecretFiles,
+    mode: DeployMode,
+) -> Result<()> {
+    if matches!(mode, DeployMode::Install) {
+        run_wrangler_tolerant(
+            assets,
+            &["r2".into(), "bucket".into(), "create".into(), cfg.bucket.clone()],
+            "r2 bucket",
+        )
+        .await;
+        if let Some(queues) = &cfg.direct_upload_queues {
+            for name in [
+                queues.bulk.clone(),
+                queue_dlq_name(&queues.bulk),
+                queues.metadata.clone(),
+                queue_dlq_name(&queues.metadata),
+            ] {
+                run_wrangler_tolerant(
+                    assets,
+                    &["queues".into(), "create".into(), name],
+                    "queue",
+                )
+                .await;
+            }
+        }
+    }
+
+    let rendered = render_hybrid_wrangler_toml_with_extras(cfg, extras)?;
+    let stage = tempfile::tempdir().context("creating hybrid deploy staging directory")?;
+    copy_dir_all(&assets.dist_dir, stage.path()).await?;
+    let config_path = stage.path().join("wrangler.toml");
+    tokio::fs::write(&config_path, rendered)
+        .await
+        .context("writing hybrid wrangler.toml")?;
+
+    let config_arg = config_path.display().to_string();
+    run_wrangler(
+        assets,
+        &["deploy".into(), "--config".into(), config_arg],
+        None,
+        None,
+    )
+    .await?;
+
+    let secret_pairs = [
+        ("HUB_HYBRID_INGRESS_KEY", &secret_files.hybrid_ingress_key_file),
+        ("HUB_STORAGE_WORK_KEY", &secret_files.storage_work_key_file),
+        (
+            "HUB_DIRECT_UPLOAD_GUARD_KEY",
+            &secret_files.direct_upload_guard_key_file,
+        ),
+        (
+            "HUB_DIRECT_UPLOAD_JOURNAL_KEY",
+            &secret_files.direct_upload_journal_key_file,
+        ),
+        (
+            "HUB_DIRECT_UPLOAD_R2_ACCESS_KEY_ID",
+            &secret_files.direct_upload_access_key_id_file,
+        ),
+        (
+            "HUB_DIRECT_UPLOAD_R2_SECRET_ACCESS_KEY",
+            &secret_files.direct_upload_secret_access_key_file,
+        ),
+    ];
+    for (name, path) in secret_pairs {
+        if let Some(path) = path {
+            let raw = crate::auth::seal::read_secret_file(path)
+                .with_context(|| format!("reading secret {name} at {}", path.display()))?;
+            let value = String::from_utf8(raw)
+                .with_context(|| format!("secret {name} must be UTF-8"))?;
+            put_secret(assets, name, value.trim_end_matches(['\r', '\n']), &config_path).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Renders a hybrid Worker profile without Worker-only stateful bindings.
-///
-/// Uses [`HybridDeployExtras::default`] (rate-limit namespaces 1001–1003,
-/// observability enabled at 1.0 sampling, logpush off). Call
-/// [`render_hybrid_wrangler_toml_with_extras`] to supply Layer-7 delivery hosts,
-/// external S3 consumer configuration, custom rate-limit namespaces, or
-/// observability/logpush overrides.
-///
-/// Secrets `HUB_HYBRID_INGRESS_KEY` and `HUB_STORAGE_WORK_KEY` are applied
-/// separately and must match the Native origin's key files.
-/// Direct upload additionally requires the separately installed Worker secrets
-/// `HUB_DIRECT_UPLOAD_R2_ACCESS_KEY_ID`, `HUB_DIRECT_UPLOAD_R2_SECRET_ACCESS_KEY`,
-/// `HUB_DIRECT_UPLOAD_GUARD_KEY` and `HUB_DIRECT_UPLOAD_JOURNAL_KEY`.
-/// Production dispatch requires independent acceptance of this exact unchanged
-/// hosted Worker version in the purpose-specific KV registry.
 ///
 /// # Errors
 ///
@@ -527,8 +700,8 @@ pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
 /// # Errors
 ///
 /// Returns an error for missing identity, malformed HTTPS origins, a proxy loop
-/// into the same Worker, invalid external S3 consumer pairing, invalid sampling
-/// rate, or invalid direct-upload/mirror bindings.
+/// into the same Worker, invalid sampling rate, or invalid direct-upload
+/// bindings.
 pub fn render_hybrid_wrangler_toml_with_extras(
     cfg: &HybridDeployConfig,
     extras: &HybridDeployExtras,
@@ -567,7 +740,6 @@ pub fn render_hybrid_wrangler_toml_with_extras(
         extras.head_sampling_rate.is_finite() && (0.0..=1.0).contains(&extras.head_sampling_rate),
         "hybrid head_sampling_rate must be within 0.0..=1.0"
     );
-    extras.external_s3.validate()?;
     for host in &extras.layer7_delivery_hosts {
         anyhow::ensure!(
             !host.trim().is_empty() && !host.contains(','),
@@ -590,124 +762,33 @@ pub fn render_hybrid_wrangler_toml_with_extras(
     } else {
         ""
     };
-    if let Some(clock) = &cfg.direct_upload_clock {
-        clock.validate(&cfg.deployment_id)?;
-        if let Some(profile) = &cfg.direct_upload {
-            anyhow::ensure!(
-                clock.qualification == profile.clock_qualification
-                    && clock.uncertainty_seconds == profile.clock_uncertainty_seconds,
-                "direct upload transport and managed clocks differ"
-            );
-        }
-    }
-    let (mut direct_variables, direct_binding) = match &cfg.direct_upload {
+
+    let (mut direct_variables, mut direct_bindings) = match &cfg.direct_upload {
         Some(profile) => {
             profile.validate(&cfg.deployment_id, &cfg.bucket)?;
-            (
-                profile.render_variables(),
-                direct_upload::DIRECT_UPLOAD_BINDING,
-            )
+            (profile.render_variables()?, DIRECT_UPLOAD_BINDING.to_string())
         }
-        None => match &cfg.direct_upload_clock {
-            Some(clock) => (
-                clock.render_variables(),
-                direct_upload::DIRECT_UPLOAD_BINDING,
-            ),
-            None => (String::new(), ""),
-        },
+        None => (String::new(), String::new()),
     };
-    let direct_enabled = cfg.direct_upload.is_some() || cfg.direct_upload_clock.is_some();
-    let mut direct_bindings = direct_binding.to_string();
-    if direct_enabled {
-        let trust = cfg
-            .direct_upload_trust
-            .as_ref()
-            .context("direct upload requires independent reviewer trust and acceptance registry")?;
-        let queues = cfg
-            .direct_upload_queues
-            .as_ref()
-            .context("direct upload requires separate bounded verification queues")?;
-        trust.validate()?;
+    if let Some(queues) = &cfg.direct_upload_queues {
+        anyhow::ensure!(
+            cfg.direct_upload.is_some(),
+            "direct upload queues require a managed direct-upload profile"
+        );
         queues.validate()?;
-        for (binding, policy) in [
-            ("HUB_DIRECT_VERIFY_BULK", &queues.bulk_delivery_policy),
-            (
-                "HUB_DIRECT_VERIFY_METADATA",
-                &queues.metadata_delivery_policy,
-            ),
-        ] {
-            direct_variables.push_str(&format!(
-                "{binding}_MAX_BATCH_SIZE = {}\n{binding}_MAX_CONCURRENT_INVOCATIONS = {}\n",
-                toml_string(&policy.maximum_batch_size.get().to_string()),
-                toml_string(
-                    &policy
-                        .maximum_concurrent_invocations
-                        .as_ref()
-                        .context("hosted queue invocation bound absent")?
-                        .get()
-                        .to_string()
-                ),
-            ));
-        }
-        if let Some(limits) = &cfg.direct_upload_qualification {
-            limits.validate()?;
-            direct_variables.push_str(&format!(
-                "HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS = {}\nHUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = {}\n",
-                toml_string(&limits.maximum_provider_requests.get().to_string()),
-                toml_string(&limits.maximum_object_bytes.get().to_string()),
-            ));
-        }
         direct_variables.push_str(&format!(
-            "HUB_DIRECT_UPLOAD_QUALIFICATION_ENABLED = {}\n",
-            toml_string(if cfg.direct_upload_qualification.is_some() {
-                "true"
-            } else {
-                "false"
-            }),
-        ));
-        direct_variables.push_str(&format!(
-            "HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN = {}\nHUB_DIRECT_UPLOAD_QUALIFICATION_PUBLIC_KEY = {}\nHUB_DIRECT_VERIFY_BULK_NAME = {}\nHUB_DIRECT_VERIFY_METADATA_NAME = {}\nHUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = {}\nHUB_DIRECT_UPLOAD_CONFORMANCE_ENABLED = {}\n",
-            toml_string(&cfg.external_url), toml_string(&trust.public_key),
-            toml_string(&queues.bulk), toml_string(&queues.metadata),
+            "HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN = {}\n\
+             HUB_DIRECT_VERIFY_BULK_NAME = {}\n\
+             HUB_DIRECT_VERIFY_METADATA_NAME = {}\n\
+             HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = {}\n",
+            toml_string(&cfg.external_url),
+            toml_string(&queues.bulk),
+            toml_string(&queues.metadata),
             toml_string(&queues.maximum_parallel_objects.to_string()),
-            toml_string(if cfg.direct_upload_conformance { "true" } else { "false" }),
-        ));
-        direct_bindings.push_str(&format!(
-            "\n[[kv_namespaces]]\nbinding = \"HUB_DIRECT_UPLOAD_ACCEPTANCE\"\nid = {}\n\n[version_metadata]\nbinding = \"CF_VERSION_METADATA\"\n",
-            toml_string(&trust.namespace_id),
         ));
         direct_bindings.push_str(&queues.render_bindings()?);
-    } else {
-        anyhow::ensure!(
-            cfg.direct_upload_trust.is_none()
-                && cfg.direct_upload_queues.is_none()
-                && cfg.direct_upload_acceptance.is_none()
-                && cfg.direct_upload_qualification.is_none()
-                && !cfg.direct_upload_conformance,
-            "direct upload bindings require a managed profile or transport clock"
-        );
-    }
-    anyhow::ensure!(
-        !cfg.direct_upload_conformance || cfg.direct_upload.is_some(),
-        "hosted SDK conformance requires managed R2 profile coordinates"
-    );
-    if let Some(trust) = &cfg.mirror_trust {
-        trust.validate()?;
-        anyhow::ensure!(
-            cfg.direct_upload.is_some() && cfg.direct_upload_trust.is_some(),
-            "mirror trust requires managed R2 and independently installed direct trust"
-        );
-        direct_variables.push_str(&format!(
-            "HUB_MIRROR_QUALIFICATION_PUBLIC_KEY = {}\n",
-            toml_string(&trust.public_key),
-        ));
-        direct_bindings.push_str(&format!(
-            "\n[[kv_namespaces]]\nbinding = \"HUB_MIRROR_ACCEPTANCE\"\nid = {}\n",
-            toml_string(&trust.namespace_id),
-        ));
-    }
-    if let Some(acceptance) = &cfg.direct_upload_acceptance {
-        acceptance.validate(cfg)?;
+    } else if cfg.direct_upload.is_some() {
+        anyhow::bail!("direct upload requires separate bounded verification queues");
     }
 
     let mut extra_vars = String::new();
@@ -718,7 +799,6 @@ pub fn render_hybrid_wrangler_toml_with_extras(
             toml_string(&joined)
         ));
     }
-    extra_vars.push_str(&extras.external_s3.render_vars());
 
     let logpush = if extras.logpush {
         "logpush = true\n"
@@ -761,12 +841,6 @@ pub fn render_hybrid_wrangler_toml_with_extras(
          \n[[migrations]]\n\
          tag = \"hybrid-binding-state-v1\"\n\
          new_sqlite_classes = [\"HybridBindingState\"]\n\
-         \n[[durable_objects.bindings]]\n\
-         name = \"HYBRID_AUTHORITY_STATE\"\n\
-         class_name = \"HybridAuthorityState\"\n\
-         \n[[migrations]]\n\
-         tag = \"hybrid-authority-state-v1\"\n\
-         new_sqlite_classes = [\"HybridAuthorityState\"]\n\
          {direct_bindings}\
          {observability}",
         name = toml_string(&cfg.name),
@@ -2482,13 +2556,7 @@ mod tests {
             custom_domains: vec!["hub.example.test".into()],
             serve_assets: true,
             direct_upload: None,
-            direct_upload_clock: None,
-            mirror_trust: None,
-            direct_upload_trust: None,
             direct_upload_queues: None,
-            direct_upload_acceptance: None,
-            direct_upload_conformance: false,
-            direct_upload_qualification: None,
         };
         let source = render_hybrid_wrangler_toml(&cfg).unwrap();
         let parsed: toml::Value = toml::from_str(&source).unwrap();
@@ -2521,17 +2589,7 @@ mod tests {
             parsed["migrations"][1]["new_sqlite_classes"][0].as_str(),
             Some("HybridBindingState")
         );
-        assert_eq!(
-            parsed["durable_objects"]["bindings"][2]["name"].as_str(),
-            Some("HYBRID_AUTHORITY_STATE")
-        );
-        assert_eq!(
-            parsed["migrations"][2]["new_sqlite_classes"][0].as_str(),
-            Some("HybridAuthorityState")
-        );
-        assert!(parsed["vars"]
-            .get("HUB_EXTERNAL_GUARD_NAMESPACE_ID")
-            .is_none());
+        assert_eq!(parsed["durable_objects"]["bindings"].as_array().unwrap().len(), 2);
         assert!(parsed.get("queues").is_none());
         assert!(parsed.get("kv_namespaces").is_none());
         assert!(parsed.get("triggers").is_none());
@@ -2975,19 +3033,48 @@ mod tests {
     }
 
     #[test]
-    fn rendered_hybrid_toml_emits_ratelimits_dlqs_external_s3_and_observability() {
-        let mut cfg = crate::cloudflare::direct_upload::tests::config();
+    fn rendered_hybrid_toml_emits_direct_upload_dlqs_and_observability() {
+        let cfg = HybridDeployConfig {
+            name: "aos-hybrid".into(),
+            bucket: "aos-hybrid-surfaces".into(),
+            deployment_id: "deployment-1".into(),
+            external_url: "https://hub.example.test".into(),
+            native_origin_url: "https://native.example.test".into(),
+            custom_domains: vec!["hub.example.test".into()],
+            serve_assets: true,
+            direct_upload: Some(HybridDirectUploadDeployConfig {
+                deployment_id: "deployment-1".into(),
+                bucket_namespace: "r2-ns-1".into(),
+                account_id: "0123456789abcdef0123456789abcdef".into(),
+                bucket_name: "aos-hybrid-surfaces".into(),
+                credential_id: "cred-1".into(),
+                credential_generation: 1,
+                secret_version_ref: "v1".into(),
+                checksum_algorithm: "sha256".into(),
+                private_policy_id: "private-stage-v1".into(),
+                clock_uncertainty_seconds: 2,
+            }),
+            direct_upload_queues: Some(HybridDirectUploadQueueConfig {
+                bulk: "aos-hub-verify-bulk".into(),
+                metadata: "aos-hub-verify-meta".into(),
+                maximum_parallel_objects: 4,
+                bulk_delivery_policy: aos_hub_db::direct_upload::DirectQueueDeliveryPolicy {
+                    maximum_batch_size: aos_hub_db::direct_upload::WireInteger::new(2),
+                    maximum_concurrent_invocations: Some(
+                        aos_hub_db::direct_upload::WireInteger::new(2),
+                    ),
+                },
+                metadata_delivery_policy: aos_hub_db::direct_upload::DirectQueueDeliveryPolicy {
+                    maximum_batch_size: aos_hub_db::direct_upload::WireInteger::new(4),
+                    maximum_concurrent_invocations: Some(
+                        aos_hub_db::direct_upload::WireInteger::new(2),
+                    ),
+                },
+            }),
+        };
         let extras = HybridDeployExtras {
             rate_limit_namespaces: RateLimitNamespaces::from_base(3000).unwrap(),
             layer7_delivery_hosts: vec!["edge.example.test".into(), "dl.example.test".into()],
-            external_s3: HybridExternalS3Config {
-                object_consumer: Some(r#"{"version":1,"domains":[]}"#.into()),
-                delete_consumer: Some(r#"{"version":1,"domains":[]}"#.into()),
-                guard_namespace_id: Some("guard-ns-1".into()),
-                storage_executor_id: Some("executor-1".into()),
-                oci_consumer: Some(r#"{"version":1}"#.into()),
-                mirror_consumer: Some(r#"{"version":1}"#.into()),
-            },
             observability: true,
             head_sampling_rate: 0.5,
             logpush: true,
@@ -3005,33 +3092,9 @@ mod tests {
             parsed["vars"]["HUB_LAYER7_DELIVERY_HOSTS"].as_str(),
             Some("edge.example.test,dl.example.test")
         );
-        assert_eq!(
-            parsed["vars"]["HUB_EXTERNAL_OBJECT_CONSUMER"].as_str(),
-            Some(r#"{"version":1,"domains":[]}"#)
-        );
-        assert_eq!(
-            parsed["vars"]["HUB_EXTERNAL_DELETE_CONSUMER"].as_str(),
-            Some(r#"{"version":1,"domains":[]}"#)
-        );
-        assert_eq!(
-            parsed["vars"]["HUB_EXTERNAL_GUARD_NAMESPACE_ID"].as_str(),
-            Some("guard-ns-1")
-        );
-        assert_eq!(
-            parsed["vars"]["HUB_EXTERNAL_STORAGE_EXECUTOR_ID"].as_str(),
-            Some("executor-1")
-        );
-        assert_eq!(
-            parsed["vars"]["HUB_EXTERNAL_OCI_CONSUMER"].as_str(),
-            Some(r#"{"version":1}"#)
-        );
-        assert_eq!(
-            parsed["vars"]["HUB_EXTERNAL_MIRROR_CONSUMER"].as_str(),
-            Some(r#"{"version":1}"#)
-        );
-
-        // Hybrid Workers enforce admission through OriginShield rather than
-        // unused worker-only RL_* bindings.
+        assert_eq!(parsed["vars"]["HUB_DIRECT_UPLOAD_MANAGED_R2"].as_str(), Some("true"));
+        assert!(parsed.get("kv_namespaces").is_none());
+        assert!(parsed.get("version_metadata").is_none());
         assert!(parsed.get("ratelimits").is_none());
         assert_eq!(parsed["limits"]["subrequests"].as_integer(), Some(1_000));
 
@@ -3039,19 +3102,16 @@ mod tests {
             .as_array()
             .expect("queue consumers");
         assert_eq!(consumers.len(), 2);
-        let bulk_queue = cfg.direct_upload_queues.as_ref().unwrap().bulk.clone();
-        let meta_queue = cfg.direct_upload_queues.as_ref().unwrap().metadata.clone();
         assert_eq!(
             consumers[0]["dead_letter_queue"].as_str(),
-            Some(queue_dlq_name(&bulk_queue).as_str())
+            Some(queue_dlq_name("aos-hub-verify-bulk").as_str())
         );
         assert_eq!(
             consumers[1]["dead_letter_queue"].as_str(),
-            Some(queue_dlq_name(&meta_queue).as_str())
+            Some(queue_dlq_name("aos-hub-verify-meta").as_str())
         );
 
-        // Disabling observability omits the block.
-        let mut obs_off = extras.clone();
+        let mut obs_off = extras;
         obs_off.observability = false;
         obs_off.logpush = false;
         let parsed_off: toml::Value =
@@ -3059,19 +3119,6 @@ mod tests {
                 .unwrap();
         assert!(parsed_off.get("observability").is_none());
         assert!(parsed_off.get("logpush").is_none());
-
-        // Guard namespace and storage executor must be paired.
-        let mut unpaired = extras;
-        unpaired.external_s3.storage_executor_id = None;
-        assert!(render_hybrid_wrangler_toml_with_extras(&cfg, &unpaired).is_err());
-
-        // Empty acceptance namespace is rejected at render time (must be provisioned first).
-        cfg.direct_upload_trust
-            .as_mut()
-            .unwrap()
-            .namespace_id
-            .clear();
-        assert!(render_hybrid_wrangler_toml(&cfg).is_err());
     }
 
     #[test]

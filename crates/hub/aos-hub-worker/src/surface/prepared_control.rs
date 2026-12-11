@@ -38,20 +38,8 @@ pub(crate) async fn execute(
         }
         (outcome, source_bytes)
     } else {
+        let _ = signal;
         let publication = crate::hybrid_binding::resolve_for_plan(env, plan).await?;
-        let mode = crate::external_object::installed_inventory_mode(env, &publication.snapshot)?;
-        if mode != crate::external_object::InventoryDomainMode::Unconfigured {
-            return crate::external_object::inspect_prepared_control(
-                env,
-                plan,
-                &publication,
-                signal,
-                control,
-            )
-            .await?
-            .context("prepared control requires its installed protected executor");
-        }
-        crate::external_object::deny_legacy(env, &publication.snapshot)?;
         let now = aos_hub_model::clock::now_unix_secs();
         publication.snapshot.authorizes(plan, &deployment_id, now)?;
         let fetcher = S3SurfaceFetch {

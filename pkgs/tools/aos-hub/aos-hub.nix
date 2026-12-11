@@ -92,7 +92,7 @@
       cargoRoot = "crates";
     };
     cargoRoot = "crates";
-    cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
+    cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress";
     buildDeps = [buildPkgConfig sqlite buildProtobuf aos-hub-console-dist];
     runtimeDeps = [sqlite];
   };
@@ -151,10 +151,10 @@ in
       pname = "aos-hub";
       inherit version platformSupport smokeTest meta;
 
-      # Build the control plane, fixed egress and retained authority operator tools.
+      # Build the control plane and fixed egress binary.
       # PostgreSQL is the strongly-consistent shared nonce store for replicated
       # aos-hub-egress deployments. SQLite remains available for a singleton.
-      cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance --bin aos-hub-provider-readback";
+      cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress";
 
       inherit cargoDeps cargoArtifacts cargoEnv cargoArtifactContract;
       cargoRoot = "crates";

@@ -577,17 +577,12 @@ async fn run_job(
             })?;
             let egress = worker_egress(env)?;
             let db = Arc::new(aos_hub_db::db::Database::attach(make()));
-            let legacy = crate::surface::R2SurfaceProvider::new(
-                bucket,
-                Arc::clone(&db),
-                secret_versions,
-                egress,
-            );
             let surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
-                Arc::new(crate::oci_inventory_surface::InventorySurfaceProvider::new(
-                    env.clone(),
+                Arc::new(crate::surface::R2SurfaceProvider::new(
+                    bucket,
                     Arc::clone(&db),
-                    legacy,
+                    secret_versions,
+                    egress,
                 ));
             let stats =
                 aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(

@@ -11,7 +11,7 @@
 
 use anyhow::{ensure, Result};
 
-use crate::external_object::MAX_PENDING_DESTINATION_PARTS;
+use super::copy_parts::MAX_PENDING_DESTINATION_PARTS;
 
 /// Bounds new copies across one foreground invocation, below the journal limit.
 ///
@@ -102,22 +102,13 @@ pub(super) mod journal {
     }
 
     async fn positive_parts(
-        env: &Env,
-        storage: &Storage,
-        turn: &Turn,
-        after: u32,
-        through: u32,
+        _env: &Env,
+        _storage: &Storage,
+        _turn: &Turn,
+        _after: u32,
+        _through: u32,
     ) -> Result<Vec<DirectManifestPart>> {
-        crate::external_object::acknowledged_destination_parts(
-            env,
-            storage,
-            &turn.admission,
-            &turn.complete,
-            turn.placement_id,
-            after,
-            through,
-        )
-        .await
+        anyhow::bail!("external direct upload storage is unavailable")
     }
 
     /// Advances only after independently reading every positive original receipt.

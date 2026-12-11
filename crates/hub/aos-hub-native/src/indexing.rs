@@ -34,26 +34,13 @@ pub(super) struct IndexArgs {
     /// Read exact provider-secret references from an owner-private manifest.
     #[arg(long, env = "HUB_SECRET_VERSION_MANIFEST_FILE")]
     secret_version_manifest_file: Option<PathBuf>,
-    /// Read independently signed direct provider/runtime acceptance entries.
-    #[arg(long, env = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE")]
-    direct_upload_acceptance_file: Option<PathBuf>,
-    /// Read the separately trusted direct qualification reviewer public keys.
-    #[arg(long, env = "HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE")]
-    direct_upload_review_keys_file: Option<PathBuf>,
-    /// Read the independent physical guard challenge and reply key.
-    #[arg(long, env = "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE")]
-    direct_upload_guard_key_file: Option<PathBuf>,
 }
 
 impl IndexArgs {
     fn validate(&self, database_url: Option<&str>) -> Result<()> {
         if self.topology == "native" {
             anyhow::ensure!(
-                self.hybrid_worker_url.is_none()
-                    && self.storage_work_key_file.is_none()
-                    && self.direct_upload_acceptance_file.is_none()
-                    && self.direct_upload_review_keys_file.is_none()
-                    && self.direct_upload_guard_key_file.is_none(),
+                self.hybrid_worker_url.is_none() && self.storage_work_key_file.is_none(),
                 "Worker storage configuration requires --topology hybrid"
             );
             return Ok(());
@@ -71,16 +58,6 @@ impl IndexArgs {
                 && self.storage_work_key_file.is_some(),
             "hybrid indexing requires HUB_HYBRID_WORKER_URL, HUB_DEPLOYMENT_ID, and HUB_STORAGE_WORK_KEY_FILE"
         );
-        match (
-            &self.direct_upload_acceptance_file,
-            &self.direct_upload_review_keys_file,
-            &self.direct_upload_guard_key_file,
-        ) {
-            (Some(_), Some(_), Some(_)) | (None, None, None) => {}
-            _ => anyhow::bail!(
-                "direct acceptance, review keys and independent guard key files must be configured together"
-            ),
-        }
         Ok(())
     }
 }
@@ -169,30 +146,6 @@ async fn surfaces(
                 .context("missing hybrid deployment identity")?,
             &key,
         )?;
-        // Load direct acceptance profiles and the independent guard key when
-        // configured, matching `serve`, so guarded External inspection results
-        // validate against the active accepted profile instead of failing as
-        // unexpected External evidence on a Managed client.
-        let work = match (
-            &arguments.direct_upload_acceptance_file,
-            &arguments.direct_upload_review_keys_file,
-            &arguments.direct_upload_guard_key_file,
-        ) {
-            (Some(acceptance_file), Some(review_keys_file), Some(guard_key_file)) => {
-                let acceptances =
-                    aos_hub_native::direct_upload::authority::NativeDirectUploadAcceptances::from_files_for_positive_recovery(
-                        acceptance_file,
-                        review_keys_file,
-                    )?;
-                let guard_key = aos_hub_native::auth::seal::read_secret_file(guard_key_file)?;
-                work.with_mirror_profiles(acceptances)
-                    .with_mirror_guard_key(&guard_key)?
-            }
-            (None, None, None) => work,
-            _ => anyhow::bail!(
-                "direct acceptance, review keys and independent guard key files must be configured together"
-            ),
-        };
         work.check_ready().await?;
         return Ok(Arc::new(
             aos_hub_native::storage_work::HybridSurfaceProvider::new(db, Arc::new(work)),
@@ -266,47 +219,5 @@ mod tests {
             "https://worker.example",
         ]);
         assert!(arguments.validate(None).is_err());
-        let direct_only = self::arguments(&[
-            "--topology",
-            "native",
-            "--direct-upload-acceptance-file",
-            "/private/acceptance.json",
-        ]);
-        assert!(direct_only.validate(None).is_err());
-    }
-
-    #[test]
-    fn hybrid_index_requires_complete_direct_upload_triplet() {
-        let complete = arguments(&[
-            "--topology",
-            "hybrid",
-            "--hybrid-worker-url",
-            "https://worker.example",
-            "--deployment-id",
-            "deployment-1",
-            "--storage-work-key-file",
-            "/private/key",
-            "--direct-upload-acceptance-file",
-            "/private/acceptance.json",
-            "--direct-upload-review-keys-file",
-            "/private/reviewers.json",
-            "--direct-upload-guard-key-file",
-            "/private/guard.key",
-        ]);
-        complete.validate(Some("postgresql://hub@db/hub")).unwrap();
-
-        let partial = arguments(&[
-            "--topology",
-            "hybrid",
-            "--hybrid-worker-url",
-            "https://worker.example",
-            "--deployment-id",
-            "deployment-1",
-            "--storage-work-key-file",
-            "/private/key",
-            "--direct-upload-acceptance-file",
-            "/private/acceptance.json",
-        ]);
-        assert!(partial.validate(Some("postgresql://hub@db/hub")).is_err());
     }
 }

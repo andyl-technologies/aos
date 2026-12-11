@@ -5,11 +5,6 @@
 
 use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageGrant;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
-use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
-use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use worker::Env;
 
@@ -18,7 +13,6 @@ use super::{
     config::QualifiedConfig,
     journal::{self, PartRecord},
     managed,
-    qualification_failure::{self, BeginPhase, Diagnostics},
     storage::{self, Operation, Reply},
     verification::{self, CreatedStage},
 };
@@ -57,7 +51,7 @@ pub(super) async fn begin(
     admission: &DirectUploadAdmission,
     context: &DirectRequestContext,
 ) -> Result<()> {
-    begin_with_signal(env, authority, admission, context, None, None).await
+    begin_with_signal(env, authority, admission, context, None).await
 }
 
 /// Creates original private stages with the actual request cancellation signal.
@@ -69,8 +63,7 @@ pub(super) async fn begin_with_signal(
     authority: &dyn StageAuthority,
     admission: &DirectUploadAdmission,
     context: &DirectRequestContext,
-    signal: Option<worker::web_sys::AbortSignal>,
-    diagnostics: Option<&Diagnostics>,
+    _signal: Option<worker::web_sys::AbortSignal>,
 ) -> Result<()> {
     // External EmptyPut has no qualified exact-incarnation deletion primitive.
     // Reject the whole object before creating any of its required placements.
@@ -85,10 +78,8 @@ pub(super) async fn begin_with_signal(
         "external empty direct upload unavailable"
     );
     current(authority, context, admission)?;
-    qualification_failure::enter_begin(diagnostics, BeginPhase::AdmissionJournal);
     storage::call(env, admission, Operation::Admit).await?;
     for placement in &admission.placements {
-        qualification_failure::enter_begin(diagnostics, BeginPhase::ProtectedMaterial);
         authority.protected_material(env, placement).await?;
         current(authority, context, admission)?;
         let operation_id = verification::step_id(
@@ -97,7 +88,6 @@ pub(super) async fn begin_with_signal(
             &admission.intent.client_operation_id,
             "create-stage",
         )?;
-        qualification_failure::enter_begin(diagnostics, BeginPhase::StageEffect);
         storage::effect(
             env,
             admission,
@@ -120,74 +110,7 @@ pub(super) async fn begin_with_signal(
                         })
                     }
                     DirectPhysicalContext::External { .. } => {
-                        qualification_failure::enter_begin(
-                            diagnostics,
-                            BeginPhase::ExternalPreparation,
-                        );
-                        // The journal lookup and binding resolution run before
-                        // the provider slot is taken. The executor waits for
-                        // the slot just before Begin and only then borrows a
-                        // lease: a cached lease can have only a few seconds
-                        // left. Waiting remains inside the original cutoff.
-                        let policy = super::provider_capacity::policy::installed(env)?;
-                        let fresh = || {
-                            ensure!(
-                                !signal.as_ref().is_some_and(|signal| signal.aborted()),
-                                "direct stage creation canceled"
-                            );
-                            current(authority, context, admission)
-                        };
-                        let refused = |error: &anyhow::Error| {
-                            worker::console_error!(
-                                "external_upload_preparation_refused check={}",
-                                qualification_failure::preparation_check(error)
-                            );
-                        };
-                        let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
-                            Box::pin(async {
-                                crate::external_object::prepare_stage_request_with_cutoff(
-                                    env,
-                                    admission,
-                                    placement.placement_id,
-                                    operation_id.clone(),
-                                    ExternalStageOperation::CreateStage,
-                                    context.foreground.expires_at,
-                                )
-                                .await
-                                .inspect_err(refused)
-                            })
-                        };
-                        fresh()?;
-                        let work = crate::external_object::prepare_stage_identity_with_cutoff(
-                            env,
-                            admission,
-                            placement.placement_id,
-                            operation_id.clone(),
-                            ExternalStageOperation::CreateStage,
-                            context.foreground.expires_at,
-                        )
-                        .await
-                        .inspect_err(refused)?;
-                        current(authority, context, admission)?;
-                        qualification_failure::enter_begin(
-                            diagnostics,
-                            BeginPhase::ExternalExecution,
-                        );
-                        let capacity = crate::external_object::BeginCapacity {
-                            policy: policy.as_ref(),
-                            class: super::provider_capacity::Class::Foreground,
-                            fresh: &fresh,
-                            prepare: &prepare,
-                        };
-                        Ok(CreatedStage::External {
-                            result: crate::external_object::execute_stage_reserving_before_begin(
-                                env,
-                                &work,
-                                signal.clone(),
-                                capacity,
-                            )
-                            .await?,
-                        })
+                        anyhow::bail!("external direct upload storage is unavailable")
                     }
                 }
             },
@@ -364,46 +287,8 @@ async fn grant_inner(
                 expires_at: record.expires_at,
             })
         }
-        (MaterialProfile::External { .. }, CreatedStage::External { result }) => {
-            *phase = "external_preparation";
-            let ExternalStageOutcome::Created { upload_id } = result.outcome else {
-                anyhow::bail!("direct external part stage absent");
-            };
-            let grant = ExternalStageGrant {
-                grant_id: record.grant_id.clone(),
-                grant_revision: record.grant_revision,
-                part: record.part,
-                issued_at: record.issued_at,
-                expires_at: record.expires_at,
-            };
-            let operation_id = journal::digest(&(&request.operation_id, &grant))?;
-            let work = crate::external_object::prepare_stage_request_with_cutoff(
-                env,
-                admission,
-                placement.placement_id,
-                operation_id,
-                ExternalStageOperation::RegisterParts {
-                    upload_id,
-                    grants: vec![grant],
-                },
-                context.foreground.expires_at,
-            )
-            .await?;
-            current(authority, context, admission)?;
-            *phase = "external_registration";
-            let result = crate::external_object::execute_stage(env, &work).await?;
-            *phase = "external_signing";
-            let mut grants =
-                crate::external_object::presign_registered_parts(env, &work, &result).await?;
-            *phase = "final_expiry";
-            current(authority, context, admission)?;
-            ensure!(
-                authority.latest_now()? < record.expires_at.get(),
-                "direct original grant expired before exposure"
-            );
-            grants
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("direct external delegated grant absent"))
+        (MaterialProfile::External { .. }, CreatedStage::External { .. }) => {
+            anyhow::bail!("external direct upload storage is unavailable")
         }
         _ => anyhow::bail!("direct created stage profile kind differs"),
     }
@@ -672,37 +557,9 @@ pub(super) async fn abort_one_with_signal(
                             _ => anyhow::bail!("direct original create receipt differs"),
                         }
                     }
-                    CreatedStage::External { result } => {
-                        let ExternalStageOutcome::Created { upload_id } = result.outcome else {
-                            anyhow::bail!("positively closed external stage cannot be aborted");
-                        };
-                        let work = crate::external_object::prepare_stage_request_with_cutoff(
-                            env,
-                            admission,
-                            placement.placement_id,
-                            operation_id,
-                            ExternalStageOperation::AbortStage {
-                                upload_id: upload_id.clone(),
-                            },
-                            context.foreground.expires_at,
-                        )
-                        .await?;
-                        abort_window(qualified, context)?;
-                        let result = crate::external_object::execute_stage_with_signal(
-                            env,
-                            &work,
-                            signal.clone(),
-                        )
-                        .await?;
-                        ensure!(
-                            matches!(result.outcome, ExternalStageOutcome::Aborted { .. }),
-                            "direct external abort positive receipt absent"
-                        );
-                        Ok(AbortPlacementReceipt::Multipart {
-                            placement_id: placement.placement_id,
-                            upload_id,
-                            provider_closed: true,
-                        })
+                    CreatedStage::External { .. } => {
+                        let _ = &signal;
+                        anyhow::bail!("external direct upload storage is unavailable")
                     }
                 }
             },

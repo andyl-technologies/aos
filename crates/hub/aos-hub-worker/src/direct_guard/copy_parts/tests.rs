@@ -4,9 +4,8 @@ use std::{cell::Cell, time::Duration};
 
 use aos_hub_db::direct_upload::*;
 
-use super::copy_parts;
+use super::{copy_parts, MAX_PENDING_DESTINATION_PARTS};
 use crate::direct_upload::provider_capacity::{self, Class};
-use crate::external_object::MAX_PENDING_DESTINATION_PARTS;
 
 #[tokio::test]
 async fn acknowledged_copy_waves_resume_without_repeating_provider_effects() {
