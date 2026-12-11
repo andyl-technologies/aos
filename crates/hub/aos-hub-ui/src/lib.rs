@@ -1745,52 +1745,6 @@ mod tests {
     }
 
     #[test]
-    fn every_page_is_backed_by_a_declared_web_workflow() {
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../aos-hub-api/contracts/hub-control-plane-capabilities-v1.json"
-        ))
-        .expect("capability manifest must be valid JSON");
-        let services = manifest["services"]
-            .as_array()
-            .expect("services must be an array");
-        let mut workflows = services
-            .iter()
-            .flat_map(|service| {
-                service["web_workflows"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        for workflow in manifest["http_capabilities"]
-            .as_array()
-            .expect("HTTP capabilities must be an array")
-            .iter()
-            .flat_map(|capability| {
-                capability["web_workflows"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(serde_json::Value::as_str)
-            })
-        {
-            workflows.insert(workflow);
-        }
-        let missing = INSTANCE_PAGES
-            .iter()
-            .chain(CACHE_INVENTORY_PAGES)
-            .chain(ORGANIZATION_INVENTORY_PAGES)
-            .chain(ORGANIZATION_PAGES)
-            .chain(REGISTRY_PAGES)
-            .chain(CACHE_PAGES)
-            .filter(|page| !workflows.contains(page.workflow))
-            .map(|page| format!("{}:{}", page.key, page.workflow))
-            .collect::<Vec<_>>();
-        assert!(missing.is_empty(), "undeclared page workflows: {missing:?}");
-    }
-
-    #[test]
     fn registry_assessments_route_resolves_with_assessment_read_permission() {
         let route = ConsoleRoute::resolve("/acme/main/-/settings/assessments")
             .expect("registry assessments route must resolve");

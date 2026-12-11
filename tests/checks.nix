@@ -178,19 +178,12 @@
     fleetSpec = import ../lib/testing/fleet-spec.nix {inherit lib pkgs;};
 
     entries = builtins.readDir ./fleet;
-    # TODO: Temporarily omit hub-hybrid and hub-hybrid-postgres from checks.fleet
-    # auto-discovery until the Direct External S3 fleet qualification harness is stabilized.
-    excludedFleetFiles = [
-      "hub-hybrid.nix"
-      "hub-hybrid-postgres.nix"
-    ];
     fleetFiles = builtins.filter (
       n:
         entries.${n}
         == "regular"
         && builtins.match ".*\\.nix" n != null
         && builtins.substring 0 1 n != "_"
-        && !(builtins.elem n excludedFleetFiles)
     ) (builtins.attrNames entries);
 
     loadSpec = filename: let

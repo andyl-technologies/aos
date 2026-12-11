@@ -113,10 +113,8 @@ concurrent racers for inline and block-backed bodies.
 ## Fixture refusal disposal
 
 `0001-fixture-refusal-drain.patch` and `fixture-refusal-drain.rs` modify Garage
-2.3.0 under its AGPL-3.0 license. They are used only by the separately named
-`garage-fleet-refusal-drain` derivation in
-`tests/fleet/_hub-garage-refusal-drain.nix`. The refusal-disposal changes do not
-alter the ordinary Garage derivation,
+2.3.0 under its AGPL-3.0 license for optional refusal-disposal test builds. The
+refusal-disposal changes do not alter the ordinary Garage derivation,
 features, service module, or configuration.
 
 The patched variant also defaults to the ordinary behavior. Its S3 setting is:
@@ -158,12 +156,12 @@ arithmetic overflow, checksum/transport/deadline failure, body-owner
 cancellation, and pending checksum-task cancellation. They have not been run
 merely by authoring this recipe.
 
-After source review, build this derivation using the accepted immutable runtime
-package set and this fixture source. Record the actual patched Garage ELF and
-its source/patch/vendor inputs. Use `_hub-hybrid-runtime.nix` to keep the Native,
-Worker, client, and other runtime tools on the separately selected runtime
-source. The fixture changes its registered Garage tool closure and rendered
-S3 configuration; do not label it as the original unpatched Garage artifact.
+After source review, build this optional patch variant against the selected
+immutable runtime package set and record the actual patched Garage ELF and its
+source/patch/vendor inputs. Keep the Native, Worker, client, and other runtime
+tools on the separately selected runtime source. The patched variant changes its
+Garage tool closure and rendered S3 configuration; do not label it as the
+original unpatched Garage artifact.
 
 For the narrow real TLS check, use the existing S3/Worker setup and the unchanged
 `aos-hub-provider-conformance run --config CONFIG --journal JOURNAL --output

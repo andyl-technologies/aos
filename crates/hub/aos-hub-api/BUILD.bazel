@@ -15,11 +15,6 @@ PACKAGE = aos_rust_package(
     description = "Portable Hub API messages, ProtoJSON codecs, and Connect descriptors",
 )
 
-filegroup(
-    name = "contracts",
-    srcs = glob(["contracts/**"]),
-)
-
 cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
