@@ -1,21 +1,27 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/store.json` against the Rust `crucible-store`
+//! `formal/crucible/vectors/store.json` and
+//! `formal/crucible/vectors/codecs-exec.json` against the Rust `crucible-store`
 //! `PackedBlobBackend`, `StoreGraph` write-back journal, non-aliasing fenced
-//! physical repair, and `PageGranularRamStore` implementations, plus live
-//! `crucible-model check-trace storage-gc` verification.
+//! physical repair, `PageGranularRamStore`, `ContentEnvelope`, `ContentId`, and
+//! deterministic `ciborium` CBOR implementations, plus live `crucible-model`
+//! verification.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ciborium::Value as CborValue;
+use ciborium::value::Integer as CborInteger;
 use crucible_ram::{LOGICAL_PAGE_SIZE, Limits, RegionClass, RegionDescriptor};
 use crucible_store::DecodeBudget;
+use crucible_store::content_envelope::{ContentChild, ContentEnvelope, ContentEnvelopeError};
 use crucible_store::content_store::{
     BlobHandle, ContentId, DirectoryBlobBackend, ImmutableBlobBackend, ObjectKind,
     PackedBlobBackend, PackedCompactionObservation, StoreError, StoreGraph, StoreGraphConfig,
@@ -675,5 +681,482 @@ fn live_storage_gc_ndjson_validates_against_crucible_model() -> TestResult {
         json!("compaction_not_crash_safe")
     );
 
+    Ok(())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(format!("odd-length hex string `{hex}`").into());
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let pair_str = std::str::from_utf8(pair)?;
+        let value = u8::from_str_radix(pair_str, 16)?;
+        out.push(value);
+    }
+    Ok(out)
+}
+
+fn parse_bytes_field(
+    input: &Value,
+    hex_key: &str,
+    text_key: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if let Some(hex) = input.get(hex_key).and_then(Value::as_str) {
+        return decode_hex(hex);
+    }
+    if let Some(text) = input.get(text_key).and_then(Value::as_str) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    Ok(Vec::new())
+}
+
+fn parse_object_kind(raw: &str) -> Result<(ObjectKind, u8), Box<dyn Error>> {
+    match raw {
+        "campaign-fact" => Ok((ObjectKind::CampaignFact, 0)),
+        "campaign-snapshot" => Ok((ObjectKind::CampaignSnapshot, 1)),
+        "merkle-node" => Ok((ObjectKind::MerkleNode, 2)),
+        "scenario" => Ok((ObjectKind::Scenario, 3)),
+        "configuration" => Ok((ObjectKind::Configuration, 4)),
+        "policy" => Ok((ObjectKind::Policy, 5)),
+        "exact-manifest" => Ok((ObjectKind::ExactManifest, 6)),
+        "ram-extent" => Ok((ObjectKind::RamExtent, 7)),
+        "disk-extent" => Ok((ObjectKind::DiskExtent, 8)),
+        "device-state" => Ok((ObjectKind::DeviceState, 9)),
+        "observation" => Ok((ObjectKind::Observation, 10)),
+        "finding" => Ok((ObjectKind::Finding, 11)),
+        "projection" => Ok((ObjectKind::Projection, 12)),
+        "trace" => Ok((ObjectKind::Trace, 13)),
+        other => Err(format!("unknown object kind `{other}`").into()),
+    }
+}
+
+fn fixed_bytes_hex(kind_tag: u8, id: ContentId) -> String {
+    let mut out = [0_u8; 37];
+    out[0] = kind_tag;
+    out[1..5].copy_from_slice(&id.schema_version().to_be_bytes());
+    out[5..37].copy_from_slice(&id.digest());
+    encode_hex(&out)
+}
+
+fn parse_cbor_spec(spec: &Value) -> Result<CborValue, Box<dyn Error>> {
+    let ty = spec["type"].as_str().ok_or("missing cbor value type")?;
+    match ty {
+        "uint" => {
+            let value = spec["value"].as_u64().ok_or("missing uint value")?;
+            Ok(CborValue::Integer(CborInteger::from(value)))
+        }
+        "nint" => {
+            let neg_arg = spec["neg_arg"].as_u64().ok_or("missing nint neg_arg")?;
+            let signed = -1_i128 - i128::from(neg_arg);
+            let integer = CborInteger::try_from(signed)
+                .map_err(|_| format!("nint out of ciborium range: {signed}"))?;
+            Ok(CborValue::Integer(integer))
+        }
+        "bytes" => {
+            let hex = spec["hex"].as_str().ok_or("missing bytes hex")?;
+            Ok(CborValue::Bytes(decode_hex(hex)?))
+        }
+        "text" => {
+            let text = spec["value"].as_str().ok_or("missing text value")?;
+            Ok(CborValue::Text(text.to_owned()))
+        }
+        "array" => {
+            let items = spec["items"]
+                .as_array()
+                .ok_or("missing array items")?
+                .iter()
+                .map(parse_cbor_spec)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(CborValue::Array(items))
+        }
+        "map" => {
+            let entries = spec["entries"]
+                .as_array()
+                .ok_or("missing map entries")?
+                .iter()
+                .map(|entry| -> Result<(CborValue, CborValue), Box<dyn Error>> {
+                    Ok((
+                        parse_cbor_spec(&entry["key"])?,
+                        parse_cbor_spec(&entry["value"])?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(CborValue::Map(entries))
+        }
+        "bool" => {
+            let value = spec["value"].as_bool().ok_or("missing bool value")?;
+            Ok(CborValue::Bool(value))
+        }
+        "null" => Ok(CborValue::Null),
+        other => Err(format!("unknown cbor spec type `{other}`").into()),
+    }
+}
+
+fn envelope_error_name(err: &ContentEnvelopeError) -> String {
+    match err {
+        ContentEnvelopeError::Truncated => "truncated".to_owned(),
+        ContentEnvelopeError::TrailingBytes => "trailing_bytes".to_owned(),
+        ContentEnvelopeError::Incompatible => "incompatible".to_owned(),
+        ContentEnvelopeError::InvalidIdentifier => "invalid_identifier".to_owned(),
+        ContentEnvelopeError::InvalidContentId => "invalid_content_id".to_owned(),
+        ContentEnvelopeError::NonCanonicalChildren => "non_canonical_children".to_owned(),
+        ContentEnvelopeError::LimitExceeded { limit } => format!("limit_exceeded:{limit}"),
+        ContentEnvelopeError::NonCanonical => "non_canonical".to_owned(),
+    }
+}
+
+fn run_codecs_exec(model_bin: &Path, input: &Value) -> Result<Value, Box<dyn Error>> {
+    let dir = tempdir()?;
+    let input_path = dir.path().join("codecs-exec-input.json");
+    fs::write(&input_path, serde_json::to_vec(input)?)?;
+    let output = Command::new(model_bin)
+        .arg("codecs-exec")
+        .arg(&input_path)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "crucible-model codecs-exec exited with {}: stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "crucible-model codecs-exec returned invalid JSON ({err}): stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })?;
+    Ok(parsed)
+}
+
+#[test]
+fn codecs_exec_cbor_envelope_and_content_id_vectors_match_rust() -> TestResult {
+    let vectors = load_vectors("codecs-exec.json")?;
+    let mut replayed_store = 0usize;
+    let mut deferred_jcs = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+        let op = input["op"].as_str().ok_or("missing input.op")?;
+
+        match op {
+            "jcs_canonical" | "jcs_utf16_sort" => {
+                // Replayed in `crucible-node-format/tests/formal_conformance_vectors.rs`.
+                deferred_jcs += 1;
+            }
+            "cbor_roundtrip" => {
+                let value = parse_cbor_spec(&input["value"])?;
+                let mut encoded = Vec::new();
+                ciborium::ser::into_writer(&value, &mut encoded)?;
+
+                assert_eq!(
+                    expected["ok"].as_bool().ok_or("missing expected.ok")?,
+                    true,
+                    "vector {name} expected ok"
+                );
+                assert_eq!(
+                    encode_hex(&encoded),
+                    expected["encoded_hex"]
+                        .as_str()
+                        .ok_or("missing expected.encoded_hex")?,
+                    "vector {name} cbor encoded_hex"
+                );
+                assert_eq!(
+                    u64::try_from(encoded.len())?,
+                    expected["encoded_len"]
+                        .as_u64()
+                        .ok_or("missing expected.encoded_len")?,
+                    "vector {name} cbor encoded_len"
+                );
+
+                let mut cursor = encoded.as_slice();
+                let decoded: CborValue = ciborium::de::from_reader(&mut cursor)?;
+                assert!(cursor.is_empty(), "vector {name} trailing bytes");
+                assert_eq!(
+                    decoded == value,
+                    expected["roundtrip_equal"]
+                        .as_bool()
+                        .ok_or("missing expected.roundtrip_equal")?,
+                    "vector {name} cbor roundtrip_equal"
+                );
+                replayed_store += 1;
+            }
+            "cbor_decode_raw" => {
+                let raw = decode_hex(input["hex"].as_str().ok_or("missing input.hex")?)?;
+                let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+
+                let mut cursor = raw.as_slice();
+                let decode_result: Result<CborValue, &'static str> =
+                    match ciborium::de::from_reader::<CborValue, _>(&mut cursor) {
+                        Err(_) => Err("decode_error"),
+                        Ok(_) if !cursor.is_empty() => Err("trailing_bytes"),
+                        Ok(val) => {
+                            let mut reencoded = Vec::new();
+                            ciborium::ser::into_writer(&val, &mut reencoded)?;
+                            if reencoded != raw {
+                                Err("non_canonical_length")
+                            } else {
+                                Ok(val)
+                            }
+                        }
+                    };
+
+                assert_eq!(decode_result.is_ok(), expect_ok, "vector {name} ok");
+                if !expect_ok {
+                    assert_eq!(
+                        decode_result.err(),
+                        expected["error"].as_str(),
+                        "vector {name} cbor_decode_raw error"
+                    );
+                }
+                replayed_store += 1;
+            }
+            "content_id" => {
+                let kind_str = input["kind"].as_str().ok_or("missing input.kind")?;
+                let (kind, kind_tag) = parse_object_kind(kind_str)?;
+                let schema_version = u32::try_from(
+                    input["schema_version"]
+                        .as_u64()
+                        .ok_or("missing input.schema_version")?,
+                )?;
+                let payload = parse_bytes_field(input, "payload_hex", "payload_text")?;
+
+                let cid = ContentId::for_bytes(kind, schema_version, &payload);
+                assert_eq!(
+                    cid.kind().as_str(),
+                    expected["kind"].as_str().ok_or("missing expected.kind")?,
+                    "vector {name} kind"
+                );
+                assert_eq!(
+                    u64::from(cid.schema_version()),
+                    expected["schema_version"]
+                        .as_u64()
+                        .ok_or("missing expected.schema_version")?,
+                    "vector {name} schema_version"
+                );
+                assert_eq!(
+                    encode_hex(&cid.digest()),
+                    expected["digest_hex"]
+                        .as_str()
+                        .ok_or("missing expected.digest_hex")?,
+                    "vector {name} digest_hex"
+                );
+                assert_eq!(
+                    cid.encode(),
+                    expected["encoded"]
+                        .as_str()
+                        .ok_or("missing expected.encoded")?,
+                    "vector {name} encoded"
+                );
+                assert_eq!(
+                    fixed_bytes_hex(kind_tag, cid),
+                    expected["fixed_bytes_hex"]
+                        .as_str()
+                        .ok_or("missing expected.fixed_bytes_hex")?,
+                    "vector {name} fixed_bytes_hex"
+                );
+                assert_eq!(
+                    ContentId::parse(&cid.encode()).ok() == Some(cid),
+                    expected["parse_roundtrip"]
+                        .as_bool()
+                        .ok_or("missing expected.parse_roundtrip")?,
+                    "vector {name} parse_roundtrip"
+                );
+                assert!(cid.authenticates(&payload), "vector {name} authenticates");
+                replayed_store += 1;
+            }
+            "content_envelope" => {
+                let schema_name = input["schema_name"]
+                    .as_str()
+                    .ok_or("missing input.schema_name")?;
+                let schema_version = u32::try_from(
+                    input["schema_version"]
+                        .as_u64()
+                        .ok_or("missing input.schema_version")?,
+                )?;
+                let kind_str = input
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("campaign-fact");
+                let (kind, _) = parse_object_kind(kind_str)?;
+                let body = parse_bytes_field(input, "body_hex", "body_text")?;
+
+                let mut children = BTreeSet::new();
+                if let Some(child_items) = input.get("children").and_then(Value::as_array) {
+                    for cj in child_items {
+                        let role = cj["role"].as_str().ok_or("missing child.role")?;
+                        let child_kind_str = cj
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("campaign-fact");
+                        let (child_kind, _) = parse_object_kind(child_kind_str)?;
+                        let child_ver = u32::try_from(
+                            cj.get("schema_version")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1),
+                        )?;
+                        let child_payload = parse_bytes_field(cj, "payload_hex", "payload_text")?;
+                        let child_id = ContentId::for_bytes(child_kind, child_ver, &child_payload);
+                        children.insert(ContentChild::new(role, child_id)?);
+                    }
+                }
+
+                let envelope = ContentEnvelope::new(schema_name, schema_version, children, body)?;
+                let encoded = envelope.canonical_bytes();
+                let decoded = ContentEnvelope::from_canonical_bytes(&encoded)?;
+                let env_id = envelope.content_id(kind);
+
+                let actual_roles: Vec<&str> =
+                    envelope.children().iter().map(ContentChild::role).collect();
+                let exp_roles: Vec<&str> = expected["child_roles_sorted"]
+                    .as_array()
+                    .ok_or("missing expected.child_roles_sorted")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or_else(|| "child_roles_sorted element must be str".into())
+                    })
+                    .collect::<Result<_, Box<dyn Error>>>()?;
+
+                assert_eq!(actual_roles, exp_roles, "vector {name} child_roles_sorted");
+                assert_eq!(
+                    u64::try_from(encoded.len())?,
+                    expected["encoded_len"]
+                        .as_u64()
+                        .ok_or("missing expected.encoded_len")?,
+                    "vector {name} encoded_len"
+                );
+                assert_eq!(
+                    encode_hex(&encoded),
+                    expected["encoded_hex"]
+                        .as_str()
+                        .ok_or("missing expected.encoded_hex")?,
+                    "vector {name} encoded_hex"
+                );
+                assert_eq!(
+                    decoded == envelope,
+                    expected["roundtrip_equal"]
+                        .as_bool()
+                        .ok_or("missing expected.roundtrip_equal")?,
+                    "vector {name} roundtrip_equal"
+                );
+                assert_eq!(
+                    env_id.encode(),
+                    expected["content_id"]
+                        .as_str()
+                        .ok_or("missing expected.content_id")?,
+                    "vector {name} content_id"
+                );
+                assert_eq!(
+                    encode_hex(&env_id.digest()),
+                    expected["digest_hex"]
+                        .as_str()
+                        .ok_or("missing expected.digest_hex")?,
+                    "vector {name} digest_hex"
+                );
+                replayed_store += 1;
+            }
+            "content_envelope_decode_raw" => {
+                let raw = decode_hex(input["hex"].as_str().ok_or("missing input.hex")?)?;
+                let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+                let result = ContentEnvelope::from_canonical_bytes(&raw);
+                assert_eq!(result.is_ok(), expect_ok, "vector {name} ok");
+                if let Err(err) = result {
+                    assert_eq!(
+                        envelope_error_name(&err),
+                        expected["error"].as_str().ok_or("missing expected.error")?,
+                        "vector {name} error"
+                    );
+                }
+                replayed_store += 1;
+            }
+            other => return Err(format!("unknown codecs-exec op `{other}`").into()),
+        }
+    }
+
+    assert_eq!(replayed_store, 9);
+    assert_eq!(deferred_jcs, 5);
+    assert_eq!(replayed_store + deferred_jcs, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn content_id_all_14_object_kinds_match_canonical_format_and_crucible_model() -> TestResult {
+    const ALL_KINDS: [(ObjectKind, &str, u8); 14] = [
+        (ObjectKind::CampaignFact, "campaign-fact", 0),
+        (ObjectKind::CampaignSnapshot, "campaign-snapshot", 1),
+        (ObjectKind::MerkleNode, "merkle-node", 2),
+        (ObjectKind::Scenario, "scenario", 3),
+        (ObjectKind::Configuration, "configuration", 4),
+        (ObjectKind::Policy, "policy", 5),
+        (ObjectKind::ExactManifest, "exact-manifest", 6),
+        (ObjectKind::RamExtent, "ram-extent", 7),
+        (ObjectKind::DiskExtent, "disk-extent", 8),
+        (ObjectKind::DeviceState, "device-state", 9),
+        (ObjectKind::Observation, "observation", 10),
+        (ObjectKind::Finding, "finding", 11),
+        (ObjectKind::Projection, "projection", 12),
+        (ObjectKind::Trace, "trace", 13),
+    ];
+
+    let payload = b"crucible-m7-all-object-kinds-payload";
+    let schema_version = 1_u32;
+    let model_bin = find_crucible_model_bin();
+    let mut seen_digests = BTreeSet::new();
+
+    for (kind, wire_tag, tag_byte) in ALL_KINDS {
+        assert_eq!(kind.as_str(), wire_tag);
+        let cid = ContentId::for_bytes(kind, schema_version, payload);
+        assert!(
+            seen_digests.insert(cid.digest()),
+            "ObjectKind::{wire_tag} must be domain-separated from every other kind"
+        );
+        assert_eq!(ContentId::parse(&cid.encode())?, cid);
+        assert!(cid.authenticates(payload));
+
+        if let Some(ref bin) = model_bin {
+            let input = json!({
+                "op": "content_id",
+                "kind": wire_tag,
+                "schema_version": schema_version,
+                "payload_text": std::str::from_utf8(payload)?,
+            });
+            let lean_out = run_codecs_exec(bin, &input)?;
+            assert_eq!(
+                encode_hex(&cid.digest()),
+                lean_out["digest_hex"]
+                    .as_str()
+                    .ok_or("missing lean digest_hex")?,
+                "ObjectKind::{wire_tag} digest_hex mismatch with crucible-model"
+            );
+            assert_eq!(
+                cid.encode(),
+                lean_out["encoded"].as_str().ok_or("missing lean encoded")?,
+                "ObjectKind::{wire_tag} encoded mismatch with crucible-model"
+            );
+            assert_eq!(
+                fixed_bytes_hex(tag_byte, cid),
+                lean_out["fixed_bytes_hex"]
+                    .as_str()
+                    .ok_or("missing lean fixed_bytes_hex")?,
+                "ObjectKind::{wire_tag} fixed_bytes_hex mismatch with crucible-model"
+            );
+        }
+    }
+
+    assert_eq!(seen_digests.len(), 14);
     Ok(())
 }

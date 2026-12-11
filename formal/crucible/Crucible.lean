@@ -1,13 +1,19 @@
 import Crucible.Authority
 import Crucible.Campaign
+import Crucible.Codec.Cbor
+import Crucible.Codec.ContentEnvelope
+import Crucible.Codec.Jcs
 import Crucible.Control
 import Crucible.Core.Digest
 import Crucible.Core.Machine
 import Crucible.Core.Order
 import Crucible.Core.Relation
 import Crucible.Core.Rng
+import Crucible.Core.RngExec
 import Crucible.Core.Time
 import Crucible.Core.Trace
+import Crucible.Crypto.Blake3
+import Crucible.Crypto.StableHasher
 import Crucible.DebugGateway
 import Crucible.Device.Block
 import Crucible.Device.IoCore
@@ -41,6 +47,7 @@ import Crucible.Protocol.FaultArena
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
 import Crucible.Ram
+import Crucible.Ram.MerkleExec
 import Crucible.Store
 import Crucible.Vm.Checkpoint
 import Crucible.Vm.Guest
@@ -212,6 +219,23 @@ privilege and license boundaries.
   and strict `ReadOnlyGdbFilter` allowlist.
 * `Crucible.DebugGateway` — GPL `DebugGateway` two-phase atomic backend swap,
   monotonic generation, rollback safety, and weakened counterexample.
+* `Crucible.Crypto.Blake3` — pure Lean 4.35 BLAKE3 (`hash`, `keyedHash`,
+  `deriveKey`, full 1 KiB chunk Merkle tree and CV stack) with unboxed scalar
+  7-round compression and structural digest-length/determinism theorems.
+* `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
+  `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
+* `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer
+  with UTF-16 code-unit key ordering (BMP + supplementary surrogate pairs) and
+  `"CNP/1\0"` domain-separated BLAKE3 framing.
+* `Crucible.Codec.Cbor` — deterministic CBOR encoder and strict minimal-length
+  decoder preserving map insertion order for Crucible `ciborium` wire codecs.
+* `Crucible.Codec.ContentEnvelope` — exact `CRUCOBJE` v1 binary content-envelope
+  codec and `ContentId::for_bytes` (`"crucible.content-object.v1"`).
+* `Crucible.Core.RngExec` — concrete bit-identical `keyed-blake3-v2`
+  `DecisionRng` and `DecisionStream` refining `Crucible.Core.Rng.DecisionKey`.
+* `Crucible.Ram.MerkleExec` — concrete bit-identical `PageDigest`, `leafDigest`,
+  `emptyLeafDigest`, `innerDigest`, `Geometry`, `RegionTree`, `TopologyDigest`,
+  and scoped `RamRootDigest`.
 * `Crucible.Workload` — barrel module re-exporting the zero-dependency Lean 4
   User SDK (`Env`, `Guidance`, `Spec`, `NetQueue`, `Storage`, `Main`,
   `SpatialPacing`).
