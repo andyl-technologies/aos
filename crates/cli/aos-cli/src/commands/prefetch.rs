@@ -191,8 +191,7 @@ fn update_package_hash(
     // the wrong field in files with multiple hashes (e.g. per-arch).
     let re = if let Some(old) = old_hash {
         let old_pattern = format!(r#"hash\s*=\s*"{}""#, regex::escape(old));
-        Regex::new(&old_pattern)
-            .with_context(|| format!("compiling hash regex for '{name}'"))?
+        Regex::new(&old_pattern).with_context(|| format!("compiling hash regex for '{name}'"))?
     } else {
         Regex::new(r#"hash\s*=\s*"[^"]*""#).context("compiling default hash update regex")?
     };
@@ -246,6 +245,22 @@ pub(crate) fn validate_args(packages: &[String], all: bool, jobs: usize) -> Resu
     Ok(())
 }
 
+/// Request options for `aos prefetch`.
+pub struct PrefetchRequest<'a> {
+    /// Specific package names to prefetch (empty selects placeholder hashes unless `all` is set).
+    pub packages: &'a [String],
+    /// Whether to prefetch every package source, even those with populated hashes.
+    pub all: bool,
+    /// Whether to write computed hashes back into package `.nix` files.
+    pub update: bool,
+    /// Maximum number of concurrent downloads.
+    pub jobs: usize,
+    /// Per-mirror connection timeout in seconds.
+    pub connect_timeout: u64,
+    /// Minimum transfer rate in bytes per second before aborting a slow mirror.
+    pub min_speed: u64,
+}
+
 /// `aos prefetch` — fetch package sources and report their SRI hashes.
 ///
 /// See the module docs for the selection rules (`packages`, `all`, and
@@ -260,17 +275,15 @@ pub(crate) fn validate_args(packages: &[String], all: bool, jobs: usize) -> Resu
 /// the package set fails, if none of the requested packages have `fetchurl`
 /// sources, or if any source fails to download from all of its mirrors (the
 /// remaining sources are still fetched and reported first).
-#[allow(clippy::too_many_arguments)]
-pub async fn run(
-    nix: &NixRunner,
-    printer: &Printer,
-    packages: &[String],
-    all: bool,
-    update: bool,
-    jobs: usize,
-    connect_timeout: u64,
-    min_speed: u64,
-) -> Result<()> {
+pub async fn run(nix: &NixRunner, printer: &Printer, request: &PrefetchRequest<'_>) -> Result<()> {
+    let PrefetchRequest {
+        packages,
+        all,
+        update,
+        jobs,
+        connect_timeout,
+        min_speed,
+    } = *request;
     validate_args(packages, all, jobs)?;
     let eval_start = Instant::now();
     printer.info("Querying Nix for package source metadata...");

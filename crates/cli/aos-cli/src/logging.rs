@@ -151,6 +151,18 @@ impl FilterSpec {
     }
 }
 
+/// Explicit inputs used to resolve a [`LogConfig`] without mutating ambient env vars.
+struct LogInputs<'a> {
+    verbose: u8,
+    quiet: bool,
+    json: bool,
+    color: ColorChoice,
+    daemon_default: bool,
+    rust_log: Option<&'a str>,
+    no_color: bool,
+    stderr_is_tty: bool,
+}
+
 /// Configuration for the process-global stderr tracing subscriber.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogConfig {
@@ -164,16 +176,16 @@ impl LogConfig {
         let rust_log = std::env::var("RUST_LOG").ok();
         let no_color = std::env::var_os("NO_COLOR").is_some();
         let stderr_is_tty = std::io::stderr().is_terminal();
-        Self::from_inputs(
-            0,
-            false,
-            false,
-            ColorChoice::Auto,
-            true,
-            rust_log.as_deref(),
+        Self::from_inputs(LogInputs {
+            verbose: 0,
+            quiet: false,
+            json: false,
+            color: ColorChoice::Auto,
+            daemon_default: true,
+            rust_log: rust_log.as_deref(),
             no_color,
             stderr_is_tty,
-        )
+        })
     }
 
     /// Resolves logging settings from parsed CLI flags and process environment.
@@ -187,31 +199,31 @@ impl LogConfig {
         let rust_log = std::env::var("RUST_LOG").ok();
         let no_color = std::env::var_os("NO_COLOR").is_some();
         let stderr_is_tty = std::io::stderr().is_terminal();
-        Self::from_inputs(
+        Self::from_inputs(LogInputs {
             verbose,
             quiet,
             json,
             color,
             daemon_default,
-            rust_log.as_deref(),
+            rust_log: rust_log.as_deref(),
             no_color,
             stderr_is_tty,
-        )
+        })
     }
 
     /// Builds a [`LogConfig`] from explicit inputs so policy can be tested
     /// without mutating process environment variables.
-    #[allow(clippy::too_many_arguments)]
-    fn from_inputs(
-        verbose: u8,
-        quiet: bool,
-        json: bool,
-        color: ColorChoice,
-        daemon_default: bool,
-        rust_log: Option<&str>,
-        no_color: bool,
-        stderr_is_tty: bool,
-    ) -> Self {
+    fn from_inputs(inputs: LogInputs<'_>) -> Self {
+        let LogInputs {
+            verbose,
+            quiet,
+            json,
+            color,
+            daemon_default,
+            rust_log,
+            no_color,
+            stderr_is_tty,
+        } = inputs;
         let filter = rust_log
             .and_then(FilterSpec::parse_rust_log)
             .unwrap_or_else(|| {
@@ -372,120 +384,79 @@ impl Visit for FieldVisitor {
 mod tests {
     use super::*;
 
+    fn test_inputs() -> LogInputs<'static> {
+        LogInputs {
+            verbose: 0,
+            quiet: false,
+            json: false,
+            color: ColorChoice::Never,
+            daemon_default: false,
+            rust_log: None,
+            no_color: false,
+            stderr_is_tty: false,
+        }
+    }
+
     #[test]
     fn cli_verbosity_maps_cleanly_without_rust_log() {
-        let default = LogConfig::from_inputs(
-            0,
-            false,
-            false,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let default = LogConfig::from_inputs(test_inputs());
         assert_eq!(default.filter, FilterSpec::uniform(LevelFilter::Off));
         assert!(!default.filter.allows("aos_oci", &Level::ERROR));
 
-        let quiet = LogConfig::from_inputs(
-            0,
-            true,
-            false,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let quiet = LogConfig::from_inputs(LogInputs {
+            quiet: true,
+            ..test_inputs()
+        });
         assert_eq!(quiet.filter, FilterSpec::uniform(LevelFilter::Off));
 
-        let json_default = LogConfig::from_inputs(
-            0,
-            false,
-            true,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let json_default = LogConfig::from_inputs(LogInputs {
+            json: true,
+            ..test_inputs()
+        });
         assert_eq!(json_default.filter, FilterSpec::uniform(LevelFilter::Off));
 
-        let daemon = LogConfig::from_inputs(
-            0,
-            false,
-            false,
-            ColorChoice::Never,
-            true,
-            None,
-            false,
-            false,
-        );
+        let daemon = LogConfig::from_inputs(LogInputs {
+            daemon_default: true,
+            ..test_inputs()
+        });
         assert_eq!(daemon.filter, FilterSpec::uniform(LevelFilter::Info));
         assert!(daemon.filter.allows("aos_build_server", &Level::INFO));
         assert!(!daemon.filter.allows("aos_build_server", &Level::DEBUG));
 
-        let v1 = LogConfig::from_inputs(
-            1,
-            false,
-            true,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let v1 = LogConfig::from_inputs(LogInputs {
+            verbose: 1,
+            json: true,
+            ..test_inputs()
+        });
         assert_eq!(v1.filter, FilterSpec::uniform(LevelFilter::Info));
 
-        let v2 = LogConfig::from_inputs(
-            2,
-            false,
-            true,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let v2 = LogConfig::from_inputs(LogInputs {
+            verbose: 2,
+            json: true,
+            ..test_inputs()
+        });
         assert_eq!(v2.filter, FilterSpec::uniform(LevelFilter::Debug));
 
-        let v3 = LogConfig::from_inputs(
-            3,
-            false,
-            false,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let v3 = LogConfig::from_inputs(LogInputs {
+            verbose: 3,
+            ..test_inputs()
+        });
         assert_eq!(v3.filter, FilterSpec::uniform(LevelFilter::Trace));
 
-        let v5 = LogConfig::from_inputs(
-            5,
-            false,
-            false,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let v5 = LogConfig::from_inputs(LogInputs {
+            verbose: 5,
+            ..test_inputs()
+        });
         assert_eq!(v5.filter, FilterSpec::uniform(LevelFilter::Trace));
     }
 
     #[test]
     fn rust_log_overrides_cli_verbosity_and_matches_target_prefixes() {
-        let cfg = LogConfig::from_inputs(
-            0,
-            false,
-            true,
-            ColorChoice::Never,
-            false,
-            Some("warn,aos_oci=debug,aos_oci::registry=trace"),
-            false,
-            false,
-        );
+        let cfg = LogConfig::from_inputs(LogInputs {
+            json: true,
+            rust_log: Some("warn,aos_oci=debug,aos_oci::registry=trace"),
+            ..test_inputs()
+        });
 
         assert!(cfg.filter.allows("other_crate", &Level::WARN));
         assert!(!cfg.filter.allows("other_crate", &Level::INFO));
@@ -523,16 +494,7 @@ mod tests {
 
     #[test]
     fn try_init_is_idempotent_and_never_panics() {
-        let cfg = LogConfig::from_inputs(
-            0,
-            false,
-            false,
-            ColorChoice::Never,
-            false,
-            None,
-            false,
-            false,
-        );
+        let cfg = LogConfig::from_inputs(test_inputs());
         let _first = try_init(cfg.clone());
         let second = try_init(cfg);
         assert!(!second);

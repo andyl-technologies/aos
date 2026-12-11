@@ -80,10 +80,7 @@ pub(super) struct ContainerBuildRequest<'a> {
     pub(super) verbose: u8,
 }
 
-pub(super) async fn build(
-    request: ContainerBuildRequest<'_>,
-    printer: &Printer,
-) -> Result<()> {
+pub(super) async fn build(request: ContainerBuildRequest<'_>, printer: &Printer) -> Result<()> {
     let ContainerBuildRequest {
         name,
         platform,
@@ -106,15 +103,18 @@ pub(super) async fn build(
     let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     if let Some(remote) = remote {
         ensure_definition_platform(&nix, name, &selector)?;
+        let remote_label = format!("container {name} ({selector}, {format})");
         let remote_result = crate::commands::build::run_remote_attr(
             &nix,
             printer,
-            &attr,
-            &format!("container {name} ({selector}, {format})"),
-            None,
-            remote,
-            view,
-            token,
+            &crate::commands::build::RemoteBuildRequest {
+                attr: &attr,
+                label: &remote_label,
+                target: None,
+                remote_url: remote,
+                view,
+                token,
+            },
         )
         .await?;
         let response = json!({
@@ -163,7 +163,6 @@ pub(super) async fn build(
     }
     Ok(())
 }
-
 
 pub(super) struct BuildOutput {
     pub(super) store_path: PathBuf,
@@ -231,7 +230,11 @@ pub(super) fn ensure_definition_platform(
     Ok(())
 }
 
-pub(super) fn build_attr(name: &str, platform: &PlatformSelector, format: ArtifactFormat) -> Result<String> {
+pub(super) fn build_attr(
+    name: &str,
+    platform: &PlatformSelector,
+    format: ArtifactFormat,
+) -> Result<String> {
     validate_definition_name(name)?;
     let aos_system = aos_system(platform)?;
     let suffix = match format {
@@ -305,7 +308,6 @@ pub(super) fn default_build_output(name: &str, format: ArtifactFormat) -> PathBu
     }
 }
 
-
 pub(super) fn atomic_copy(source: &Path, output: &Path) -> Result<()> {
     let parent = output_parent(output);
     ensure!(parent.is_dir(), "output parent does not exist");
@@ -332,4 +334,3 @@ pub(super) fn atomic_symlink(source: &Path, output: &Path) -> Result<()> {
     .with_context(|| format!("installing output link {}", output.display()))?;
     Ok(())
 }
-

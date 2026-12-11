@@ -5,12 +5,12 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-#[path = "../../../artifacts/aos-oci/tests/support/mod.rs"]
-mod oci_support;
 #[path = "support/cli_harness.rs"]
 mod cli_harness;
 #[path = "support/oci_hub_fixture.rs"]
 mod oci_hub_fixture;
+#[path = "../../../artifacts/aos-oci/tests/support/mod.rs"]
+mod oci_support;
 #[path = "support/registry_fixture.rs"]
 mod registry_fixture;
 
@@ -24,10 +24,10 @@ use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_native::fetch::LocalFsFetch;
 use aos_oci::{PullOptions, RegistryClient, RegistryReference};
 use aos_oci_types::{
-    to_canonical_json, ContainerDsseEnvelope, ContainerDsseSignature, ContainerRelease,
-    ContainerSignatureInput, ContainerSignatureInputEvidence, MediaType, RepositoryName,
-    Sha256Digest, Tag, CONTAINER_DSSE_SIGNATURE_NAMESPACE, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
-    CONTAINER_SIGNATURE_INPUT_SCHEMA,
+    CONTAINER_DSSE_SIGNATURE_NAMESPACE, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
+    CONTAINER_SIGNATURE_INPUT_SCHEMA, ContainerDsseEnvelope, ContainerDsseSignature,
+    ContainerRelease, ContainerSignatureInput, ContainerSignatureInputEvidence, MediaType,
+    RepositoryName, Sha256Digest, Tag, to_canonical_json,
 };
 use aos_registry_client::security::parse_signing_key;
 use base64::Engine as _;
@@ -35,8 +35,8 @@ use cli_harness::{
     assert_failure_contains, git_output_bytes as git_output, path_str, run_apr, run_apr_output,
 };
 use oci_hub_fixture::{
-    RunningHub, assert_control_sequence, assert_hub_stage_target, assert_tag, publish_output,
-    publish_signed_registry_surface, run_publish, spawn_hub,
+    PublishRunSpec, RunningHub, assert_control_sequence, assert_hub_stage_target, assert_tag,
+    publish_output, publish_signed_registry_surface, run_publish, spawn_hub,
 };
 use registry_fixture::extract_public_key;
 
@@ -207,23 +207,26 @@ async fn signed_apr_release_admits_and_publishes_the_staged_graph() -> Result<()
     }
     let stage_path = workspace.path().join("registry-stage.json");
     fs::write(&stage_path, serde_json::to_vec(&prepared)?)?;
-    assert!(hub
-        .db
-        .list_releases(hub.registry.id)
-        .await?
-        .iter()
-        .all(|release| release.semver != RELEASE));
+    assert!(
+        hub.db
+            .list_releases(hub.registry.id)
+            .await?
+            .iter()
+            .all(|release| release.semver != RELEASE)
+    );
 
     let reference = format!("{}/aos:{TARGET_TAG}", hub.authority);
     let staged = run_publish(
         &hub,
-        workspace.path(),
-        fixture.root(),
-        &release_path,
-        &signature_input_path,
-        &reference,
-        "native-release-1",
-        true,
+        &PublishRunSpec {
+            workspace: workspace.path(),
+            layout: fixture.root(),
+            release: &release_path,
+            signature_input: &signature_input_path,
+            reference: &reference,
+            idempotency_key: "native-release-1",
+            stage_only: true,
+        },
     )?;
     assert_eq!(staged["schema"], "aos.container.cli/v1");
     assert_eq!(staged["operation"], "publish");
@@ -393,13 +396,15 @@ async fn signed_apr_release_admits_and_publishes_the_staged_graph() -> Result<()
 
     let published = run_publish(
         &hub,
-        workspace.path(),
-        fixture.root(),
-        &release_path,
-        &signature_input_path,
-        &reference,
-        "native-release-1",
-        false,
+        &PublishRunSpec {
+            workspace: workspace.path(),
+            layout: fixture.root(),
+            release: &release_path,
+            signature_input: &signature_input_path,
+            reference: &reference,
+            idempotency_key: "native-release-1",
+            stage_only: false,
+        },
     )?;
     assert_eq!(published["verification"], "verified");
     assert_eq!(
@@ -409,9 +414,11 @@ async fn signed_apr_release_admits_and_publishes_the_staged_graph() -> Result<()
     assert_eq!(published["target_tag"], TARGET_TAG);
     assert_eq!(published["source_kind"], "channel");
     assert_eq!(published["required_placement_count"], 2);
-    assert!(published["topology_digest"]
-        .as_str()
-        .is_some_and(|value| { Sha256Digest::parse(value).is_ok() }));
+    assert!(
+        published["topology_digest"]
+            .as_str()
+            .is_some_and(|value| { Sha256Digest::parse(value).is_ok() })
+    );
     assert_control_sequence(&hub, None, release.oci.index.digest);
     assert_tag(
         &hub.db,
@@ -447,13 +454,15 @@ async fn signed_apr_release_admits_and_publishes_the_staged_graph() -> Result<()
     hub.observations.lock().unwrap().clear();
     let retried = run_publish(
         &hub,
-        workspace.path(),
-        fixture.root(),
-        &release_path,
-        &signature_input_path,
-        &reference,
-        "native-release-1",
-        false,
+        &PublishRunSpec {
+            workspace: workspace.path(),
+            layout: fixture.root(),
+            release: &release_path,
+            signature_input: &signature_input_path,
+            reference: &reference,
+            idempotency_key: "native-release-1",
+            stage_only: false,
+        },
     )?;
     assert_eq!(retried["publication_id"], published["publication_id"]);
     assert_eq!(retried["resource_version"], published["resource_version"]);
@@ -576,13 +585,15 @@ async fn assert_local_publication_rejections(
     let reference = format!("{}/aos:{TARGET_TAG}", hub.authority);
     let rejected = publish_output(
         hub,
-        workspace,
-        layout,
-        &noncanonical,
-        &ready_input,
-        &reference,
-        "reject-noncanonical",
-        true,
+        &PublishRunSpec {
+            workspace,
+            layout,
+            release: &noncanonical,
+            signature_input: &ready_input,
+            reference: &reference,
+            idempotency_key: "reject-noncanonical",
+            stage_only: true,
+        },
     )?;
     assert_failure_contains(&rejected, "document must use canonical JSON");
 

@@ -165,10 +165,9 @@ rust_binary(
         "tests/support/artifact_consumption_fixture.rs",
         "tests/support/initrd_contract_fixture.rs",
         "tests/support/native_deployment_fixture.rs",
-        "tests/support/release_fleet_fixture.rs",
-    ],
+    ] + glob(["tests/support/release_fleet_fixture/**/*.rs"]),
     crate_features = ["release-fleet-fixture"],
-    crate_root = "tests/support/release_fleet_fixture.rs",
+    crate_root = "tests/support/release_fleet_fixture/mod.rs",
     package = PACKAGE,
     deps = [
         "//crates/activation/aos-activation:aos_activation",
