@@ -1,14 +1,14 @@
 //! Placement-scoped object deletion job claiming, retries, receipts, and abandonment.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
 use crate::db::Database;
 use crate::value::Row;
 
 use super::types::{
-    staged_store_closure, validate_stable_key, DeletionAttempt, ObjectDeletionJobRecord,
-    RecordObjectDeletionAttemptResponse,
+    DeletionAttempt, ObjectDeletionJobRecord, RecordObjectDeletionAttemptResponse,
+    staged_store_closure, validate_stable_key,
 };
 
 /// Maximum duration a claimed physical-deletion job may stay `running` without
@@ -97,7 +97,36 @@ impl Database {
                  WHERE object.cache_id = ?1
                    AND object.nar_surface_object_id
                      = object_deletion_jobs.surface_object_id
-                   AND narinfo_presence.state <> 'missing'))",
+                   AND narinfo_presence.state <> 'missing'))
+               AND (phase <> 'narinfo' OR NOT EXISTS (
+                 SELECT 1 FROM cache_objects target
+                 JOIN cache_object_references ref_edge
+                   ON ref_edge.cache_id = target.cache_id
+                  AND (ref_edge.referenced_cache_object_id = target.id
+                    OR ref_edge.referenced_store_hash = target.store_hash)
+                 JOIN cache_objects referrer
+                   ON referrer.id = ref_edge.cache_object_id
+                  AND referrer.cache_id = ref_edge.cache_id
+                 WHERE target.cache_id = ?1
+                   AND target.narinfo_surface_object_id
+                     = object_deletion_jobs.surface_object_id
+                   AND referrer.id <> target.id
+                   AND (EXISTS (
+                     SELECT 1 FROM object_placements ref_presence
+                     WHERE ref_presence.cache_id = ?1
+                       AND ref_presence.surface_object_id
+                         = referrer.narinfo_surface_object_id
+                       AND ref_presence.placement_id
+                         = object_deletion_jobs.placement_id
+                       AND ref_presence.state <> 'missing')
+                     OR EXISTS (
+                       SELECT 1 FROM object_deletion_jobs ref_job
+                       WHERE ref_job.cache_id = ?1
+                         AND ref_job.surface_object_id
+                           = referrer.narinfo_surface_object_id
+                         AND ref_job.placement_id
+                           = object_deletion_jobs.placement_id
+                         AND ref_job.active_slot = 1))))",
                 staged_roots = staged_store_closure("?1", "?4"),
             ),
             vals![cache_id, job_id, expected_version, now],
@@ -296,6 +325,24 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
+                "UPDATE surface_placement_observations
+                 SET completeness = 'partial',
+                     observed_at = ?4,
+                     observation_version = observation_version + 1
+                 WHERE completeness = 'complete'
+                   AND placement_id = (
+                     SELECT job.placement_id
+                     FROM object_deletion_jobs job
+                     WHERE job.cache_id = ?1 AND job.job_id = ?2
+                       AND job.phase = 'narinfo'
+                       AND job.state = 'succeeded'
+                       AND job.resource_version = ?3 + 1
+                       AND job.finished_at = ?4
+                   )",
+                vals![cache_id, job_id, expected_version, finished_at],
+            )
+            .unchecked(),
+            Statement::new(
                 "UPDATE cache_gc_deletion_capacity
                  SET running_count = running_count - 1
                  WHERE cache_id = ?1 AND running_count > 0
@@ -319,13 +366,8 @@ impl Database {
                 "UPDATE object_deletion_jobs SET state = 'pending',
                    next_attempt_at = NULL, resource_version = resource_version + 1
                  WHERE cache_id = ?1 AND state = 'blocked' AND active_slot = 1
-                   AND EXISTS (SELECT 1 FROM cache_gc_action_jobs link
-                     JOIN cache_gc_action_dependencies dependency
-                       ON dependency.cache_id = link.cache_id
-                      AND dependency.plan_id = link.plan_id
-                      AND dependency.action_id = link.action_id
-                     WHERE link.cache_id = ?1
-                       AND link.job_id = object_deletion_jobs.job_id)
+                   AND attempt_count < max_attempts
+                   AND error_class IS NULL
                    AND NOT EXISTS (SELECT 1 FROM cache_gc_action_jobs link
                      JOIN cache_gc_action_dependencies dependency
                        ON dependency.cache_id = link.cache_id
@@ -340,7 +382,47 @@ impl Database {
                       AND prior.cache_id = prior_link.cache_id
                      WHERE link.cache_id = ?1
                        AND link.job_id = object_deletion_jobs.job_id
-                       AND prior.state <> 'succeeded')",
+                       AND prior.state <> 'succeeded')
+                   AND (phase <> 'nar' OR NOT EXISTS (
+                     SELECT 1 FROM cache_objects object
+                     JOIN object_placements narinfo_presence
+                       ON narinfo_presence.surface_object_id
+                         = object.narinfo_surface_object_id
+                      AND narinfo_presence.placement_id
+                         = object_deletion_jobs.placement_id
+                     WHERE object.cache_id = ?1
+                       AND object.nar_surface_object_id
+                         = object_deletion_jobs.surface_object_id
+                       AND narinfo_presence.state <> 'missing'))
+                   AND (phase <> 'narinfo' OR NOT EXISTS (
+                     SELECT 1 FROM cache_objects target
+                     JOIN cache_object_references ref_edge
+                       ON ref_edge.cache_id = target.cache_id
+                      AND (ref_edge.referenced_cache_object_id = target.id
+                        OR ref_edge.referenced_store_hash = target.store_hash)
+                     JOIN cache_objects referrer
+                       ON referrer.id = ref_edge.cache_object_id
+                      AND referrer.cache_id = ref_edge.cache_id
+                     WHERE target.cache_id = ?1
+                       AND target.narinfo_surface_object_id
+                         = object_deletion_jobs.surface_object_id
+                       AND referrer.id <> target.id
+                       AND (EXISTS (
+                         SELECT 1 FROM object_placements ref_presence
+                         WHERE ref_presence.cache_id = ?1
+                           AND ref_presence.surface_object_id
+                             = referrer.narinfo_surface_object_id
+                           AND ref_presence.placement_id
+                             = object_deletion_jobs.placement_id
+                           AND ref_presence.state <> 'missing')
+                         OR EXISTS (
+                           SELECT 1 FROM object_deletion_jobs ref_job
+                           WHERE ref_job.cache_id = ?1
+                             AND ref_job.surface_object_id
+                               = referrer.narinfo_surface_object_id
+                             AND ref_job.placement_id
+                               = object_deletion_jobs.placement_id
+                             AND ref_job.active_slot = 1))))",
                 vals![cache_id],
             )
             .unchecked(),
@@ -613,7 +695,10 @@ impl Database {
             .context("retried cache GC deletion job disappeared")
     }
 
-    /// Applies a separately reviewed abandonment and records only possible leaked bytes.
+    /// Applies a separately reviewed abandonment, records possible leaked bytes,
+    /// and cascades dependent deletion jobs to `abandoned` (clearing
+    /// `active_slot`) so permanently blocked dependents cannot wedge future
+    /// inventories.
     ///
     /// # Errors
     ///
@@ -639,12 +724,16 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "UPDATE object_deletion_jobs SET state = 'blocked',
+                "UPDATE object_deletion_jobs SET state = 'abandoned',
+                   active_slot = NULL,
+                   leaked_bytes = COALESCE(expected_size, 0),
                    error_class = 'dependency_abandoned',
                    error = 'a prerequisite deletion was abandoned',
                    next_attempt_at = NULL,
+                   finished_at = ?3,
                    resource_version = resource_version + 1
                  WHERE cache_id = ?1 AND active_slot = 1
+                   AND state IN ('pending', 'failed', 'blocked')
                    AND job_id IN (
                      WITH RECURSIVE blocked_actions(plan_id, action_id) AS (
                        SELECT dependency.plan_id, dependency.action_id
@@ -670,7 +759,7 @@ impl Database {
                       AND dependent.plan_id = blocked.plan_id
                       AND dependent.action_id = blocked.action_id
                    )",
-                vals![cache_id, job_id],
+                vals![cache_id, job_id, abandoned_at],
             )
             .unchecked(),
             Statement::new(
@@ -681,27 +770,36 @@ impl Database {
                        AND job.cache_id = link.cache_id
                      WHERE link.operation_id = topology_operations.operation_id
                        AND job.state IN ('succeeded', 'abandoned')),
-                   state = CASE WHEN NOT EXISTS (
-                     SELECT 1 FROM cache_gc_operation_jobs link
-                     JOIN object_deletion_jobs job ON job.job_id = link.job_id
-                       AND job.cache_id = link.cache_id
-                     WHERE link.operation_id = topology_operations.operation_id
-                       AND job.active_slot = 1) THEN 'failed' ELSE 'running' END,
-                   error = CASE WHEN NOT EXISTS (
-                     SELECT 1 FROM cache_gc_operation_jobs link
-                     JOIN object_deletion_jobs job ON job.job_id = link.job_id
-                       AND job.cache_id = link.cache_id
-                     WHERE link.operation_id = topology_operations.operation_id
-                       AND job.active_slot = 1)
-                     THEN 'one or more physical deletions were abandoned'
+                   state = CASE
+                     WHEN state IN ('failed', 'cancelled') THEN state
+                     WHEN NOT EXISTS (
+                       SELECT 1 FROM cache_gc_operation_jobs link
+                       JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                         AND job.cache_id = link.cache_id
+                       WHERE link.operation_id = topology_operations.operation_id
+                         AND job.active_slot = 1) THEN 'failed'
+                     ELSE 'running' END,
+                   error = CASE
+                     WHEN state IN ('failed', 'cancelled')
+                       THEN COALESCE(error, 'one or more physical deletions were abandoned')
+                     WHEN NOT EXISTS (
+                       SELECT 1 FROM cache_gc_operation_jobs link
+                       JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                         AND job.cache_id = link.cache_id
+                       WHERE link.operation_id = topology_operations.operation_id
+                         AND job.active_slot = 1)
+                       THEN 'one or more physical deletions were abandoned'
                      ELSE error END,
                    started_at = COALESCE(started_at, ?3),
-                   finished_at = CASE WHEN NOT EXISTS (
-                     SELECT 1 FROM cache_gc_operation_jobs link
-                     JOIN object_deletion_jobs job ON job.job_id = link.job_id
-                       AND job.cache_id = link.cache_id
-                     WHERE link.operation_id = topology_operations.operation_id
-                       AND job.active_slot = 1) THEN ?3 ELSE finished_at END,
+                   finished_at = CASE
+                     WHEN state IN ('failed', 'cancelled') THEN COALESCE(finished_at, ?3)
+                     WHEN NOT EXISTS (
+                       SELECT 1 FROM cache_gc_operation_jobs link
+                       JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                         AND job.cache_id = link.cache_id
+                       WHERE link.operation_id = topology_operations.operation_id
+                         AND job.active_slot = 1) THEN ?3
+                     ELSE NULL END,
                    resource_version = resource_version + 1
                  WHERE operation_id IN (
                    SELECT operation_id FROM cache_gc_operation_jobs
@@ -711,6 +809,9 @@ impl Database {
             .unchecked(),
         ];
         self.backend.checked_batch(&statements).await?;
+        let _ = self
+            .abandon_blocked_cache_gc_dependents_scoped(Some(cache_id), abandoned_at, 1000)
+            .await?;
         self.object_deletion_job(cache_id, job_id)
             .await?
             .context("abandoned cache GC deletion job disappeared")
@@ -863,7 +964,47 @@ impl Database {
                         AND prior.cache_id = prior_link.cache_id
                        WHERE link.cache_id = object_deletion_jobs.cache_id
                          AND link.job_id = object_deletion_jobs.job_id
-                         AND prior.state <> 'succeeded')))
+                         AND prior.state <> 'succeeded')
+                     AND (phase <> 'nar' OR NOT EXISTS (
+                       SELECT 1 FROM cache_objects object
+                       JOIN object_placements narinfo_presence
+                         ON narinfo_presence.surface_object_id
+                           = object.narinfo_surface_object_id
+                        AND narinfo_presence.placement_id
+                           = object_deletion_jobs.placement_id
+                       WHERE object.cache_id = object_deletion_jobs.cache_id
+                         AND object.nar_surface_object_id
+                           = object_deletion_jobs.surface_object_id
+                         AND narinfo_presence.state <> 'missing'))
+                     AND (phase <> 'narinfo' OR NOT EXISTS (
+                       SELECT 1 FROM cache_objects target
+                       JOIN cache_object_references ref_edge
+                         ON ref_edge.cache_id = target.cache_id
+                        AND (ref_edge.referenced_cache_object_id = target.id
+                          OR ref_edge.referenced_store_hash = target.store_hash)
+                       JOIN cache_objects referrer
+                         ON referrer.id = ref_edge.cache_object_id
+                        AND referrer.cache_id = ref_edge.cache_id
+                       WHERE target.cache_id = object_deletion_jobs.cache_id
+                         AND target.narinfo_surface_object_id
+                           = object_deletion_jobs.surface_object_id
+                         AND referrer.id <> target.id
+                         AND (EXISTS (
+                           SELECT 1 FROM object_placements ref_presence
+                           WHERE ref_presence.cache_id = object_deletion_jobs.cache_id
+                             AND ref_presence.surface_object_id
+                               = referrer.narinfo_surface_object_id
+                             AND ref_presence.placement_id
+                               = object_deletion_jobs.placement_id
+                             AND ref_presence.state <> 'missing')
+                           OR EXISTS (
+                             SELECT 1 FROM object_deletion_jobs ref_job
+                             WHERE ref_job.cache_id = object_deletion_jobs.cache_id
+                               AND ref_job.surface_object_id
+                                 = referrer.narinfo_surface_object_id
+                               AND ref_job.placement_id
+                                 = object_deletion_jobs.placement_id
+                               AND ref_job.active_slot = 1))))))
                  ORDER BY CASE WHEN state = 'running' THEN 0 ELSE 1 END,
                    COALESCE(next_attempt_at, created_at), job_id
                  LIMIT ?2",
@@ -1153,6 +1294,235 @@ impl Database {
             }
         }
         Ok(reclaimed)
+    }
+
+    /// Cascades permanently exhausted or dead-prerequisite deletion jobs to
+    /// `abandoned` (clearing `active_slot`) so they cannot permanently wedge
+    /// future cache inventories.
+    ///
+    /// Iterates to a fixed point (bounded by `limit`) across both intra-plan
+    /// (`cache_gc_action_dependencies`) and cross-plan referrer/sharer
+    /// dependency edges on the same placement. Healthy `blocked` jobs waiting
+    /// on live prerequisites with remaining attempts are never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds or database failure.
+    pub async fn abandon_blocked_cache_gc_dependents(&self, now: i64, limit: i64) -> Result<u64> {
+        self.abandon_blocked_cache_gc_dependents_scoped(None, now, limit)
+            .await
+    }
+
+    async fn abandon_blocked_cache_gc_dependents_scoped(
+        &self,
+        cache_filter: Option<i64>,
+        now: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        if !(1..=1000).contains(&limit) {
+            bail!("blocked deletion cascade limit must be between 1 and 1000");
+        }
+        let mut abandoned = 0_u64;
+        let max_abandoned = u64::try_from(limit).unwrap_or(1000);
+        while abandoned < max_abandoned {
+            let remaining = i64::try_from(max_abandoned - abandoned).unwrap_or(1);
+            let candidates = self
+                .backend
+                .query(
+                    "SELECT job.job_id, job.cache_id, job.resource_version,
+                            job.attempt_count, job.max_attempts
+                     FROM object_deletion_jobs job
+                     WHERE job.active_slot = 1
+                       AND job.state IN ('pending', 'failed', 'blocked')
+                       AND (CAST(?1 AS BIGINT) IS NULL OR job.cache_id = ?1)
+                       AND (
+                         (job.state = 'blocked' AND job.attempt_count >= job.max_attempts)
+                         OR (job.state = 'blocked'
+                           AND job.error_class IN ('dependency_abandoned', 'dependency_blocked'))
+                         OR EXISTS (
+                           SELECT 1 FROM cache_gc_action_jobs link
+                           JOIN cache_gc_action_dependencies dependency
+                             ON dependency.cache_id = link.cache_id
+                            AND dependency.plan_id = link.plan_id
+                            AND dependency.action_id = link.action_id
+                           JOIN cache_gc_action_jobs prior_link
+                             ON prior_link.cache_id = dependency.cache_id
+                            AND prior_link.plan_id = dependency.plan_id
+                            AND prior_link.action_id = dependency.prerequisite_action_id
+                           JOIN object_deletion_jobs prior
+                             ON prior.job_id = prior_link.job_id
+                            AND prior.cache_id = prior_link.cache_id
+                           WHERE link.cache_id = job.cache_id
+                             AND link.job_id = job.job_id
+                             AND prior.state IN ('abandoned', 'cancelled')
+                         )
+                         OR (job.phase = 'narinfo' AND EXISTS (
+                           SELECT 1 FROM cache_objects target
+                           JOIN cache_object_references ref_edge
+                             ON ref_edge.cache_id = target.cache_id
+                            AND (ref_edge.referenced_cache_object_id = target.id
+                              OR ref_edge.referenced_store_hash = target.store_hash)
+                           JOIN cache_objects referrer
+                             ON referrer.id = ref_edge.cache_object_id
+                            AND referrer.cache_id = ref_edge.cache_id
+                           JOIN object_placements ref_presence
+                             ON ref_presence.cache_id = target.cache_id
+                            AND ref_presence.surface_object_id = referrer.narinfo_surface_object_id
+                            AND ref_presence.placement_id = job.placement_id
+                            AND ref_presence.state <> 'missing'
+                           WHERE target.cache_id = job.cache_id
+                             AND target.narinfo_surface_object_id = job.surface_object_id
+                             AND referrer.id <> target.id
+                             AND EXISTS (
+                               SELECT 1 FROM object_deletion_jobs dead_ref
+                               WHERE dead_ref.cache_id = job.cache_id
+                                 AND dead_ref.surface_object_id
+                                   = referrer.narinfo_surface_object_id
+                                 AND dead_ref.placement_id = job.placement_id
+                                 AND dead_ref.state IN ('abandoned', 'cancelled')
+                             )
+                             AND NOT EXISTS (
+                               SELECT 1 FROM object_deletion_jobs live_ref
+                               WHERE live_ref.cache_id = job.cache_id
+                                 AND live_ref.surface_object_id
+                                   = referrer.narinfo_surface_object_id
+                                 AND live_ref.placement_id = job.placement_id
+                                 AND live_ref.active_slot = 1
+                             )
+                         ))
+                         OR (job.phase = 'nar' AND EXISTS (
+                           SELECT 1 FROM cache_objects sharer
+                           JOIN object_placements sharer_presence
+                             ON sharer_presence.cache_id = sharer.cache_id
+                            AND sharer_presence.surface_object_id
+                              = sharer.narinfo_surface_object_id
+                            AND sharer_presence.placement_id = job.placement_id
+                            AND sharer_presence.state <> 'missing'
+                           WHERE sharer.cache_id = job.cache_id
+                             AND sharer.nar_surface_object_id = job.surface_object_id
+                             AND EXISTS (
+                               SELECT 1 FROM object_deletion_jobs dead_sharer
+                               WHERE dead_sharer.cache_id = job.cache_id
+                                 AND dead_sharer.surface_object_id
+                                   = sharer.narinfo_surface_object_id
+                                 AND dead_sharer.placement_id = job.placement_id
+                                 AND dead_sharer.state IN ('abandoned', 'cancelled')
+                             )
+                             AND NOT EXISTS (
+                               SELECT 1 FROM object_deletion_jobs live_sharer
+                               WHERE live_sharer.cache_id = job.cache_id
+                                 AND live_sharer.surface_object_id
+                                   = sharer.narinfo_surface_object_id
+                                 AND live_sharer.placement_id = job.placement_id
+                                 AND live_sharer.active_slot = 1
+                             )
+                         ))
+                       )
+                     ORDER BY job.created_at, job.job_id
+                     LIMIT ?2",
+                    &vals![cache_filter, remaining],
+                )
+                .await?;
+            if candidates.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for row in candidates {
+                let job_id: String = row.get(0)?;
+                let cache_id: i64 = row.get(1)?;
+                let expected_version: i64 = row.get(2)?;
+                let attempt_count: i64 = row.get(3)?;
+                let max_attempts: i64 = row.get(4)?;
+                let default_class = if attempt_count >= max_attempts {
+                    "retry_exhausted"
+                } else {
+                    "dependency_abandoned"
+                };
+                let default_error = if attempt_count >= max_attempts {
+                    "physical deletion exhausted retries"
+                } else {
+                    "a prerequisite deletion was abandoned or exhausted retries"
+                };
+                let statements = [
+                    Statement::new(
+                        "UPDATE object_deletion_jobs
+                         SET state = 'abandoned',
+                             active_slot = NULL,
+                             leaked_bytes = COALESCE(expected_size, 0),
+                             error_class = COALESCE(error_class, ?5),
+                             error = COALESCE(error, ?6),
+                             next_attempt_at = NULL,
+                             finished_at = ?4,
+                             resource_version = resource_version + 1
+                         WHERE cache_id = ?1 AND job_id = ?2 AND resource_version = ?3
+                           AND active_slot = 1
+                           AND state IN ('pending', 'failed', 'blocked')",
+                        vals![
+                            cache_id,
+                            job_id,
+                            expected_version,
+                            now,
+                            default_class,
+                            default_error
+                        ],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "UPDATE topology_operations SET
+                           progress_current = (SELECT COUNT(DISTINCT link.job_id)
+                             FROM cache_gc_operation_jobs link
+                             JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                               AND job.cache_id = link.cache_id
+                             WHERE link.operation_id = topology_operations.operation_id
+                               AND job.state IN ('succeeded', 'abandoned')),
+                           state = CASE
+                             WHEN state IN ('failed', 'cancelled') THEN state
+                             WHEN NOT EXISTS (
+                               SELECT 1 FROM cache_gc_operation_jobs link
+                               JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                                 AND job.cache_id = link.cache_id
+                               WHERE link.operation_id = topology_operations.operation_id
+                                 AND job.active_slot = 1) THEN 'failed'
+                             ELSE 'running' END,
+                           error = CASE
+                             WHEN state IN ('failed', 'cancelled')
+                               THEN COALESCE(error, 'one or more physical deletions were abandoned')
+                             WHEN NOT EXISTS (
+                               SELECT 1 FROM cache_gc_operation_jobs link
+                               JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                                 AND job.cache_id = link.cache_id
+                               WHERE link.operation_id = topology_operations.operation_id
+                                 AND job.active_slot = 1)
+                               THEN 'one or more physical deletions were abandoned'
+                             ELSE error END,
+                           started_at = COALESCE(started_at, ?3),
+                           finished_at = CASE
+                             WHEN state IN ('failed', 'cancelled') THEN COALESCE(finished_at, ?3)
+                             WHEN NOT EXISTS (
+                               SELECT 1 FROM cache_gc_operation_jobs link
+                               JOIN object_deletion_jobs job ON job.job_id = link.job_id
+                                 AND job.cache_id = link.cache_id
+                               WHERE link.operation_id = topology_operations.operation_id
+                                 AND job.active_slot = 1) THEN ?3
+                             ELSE NULL END,
+                           resource_version = resource_version + 1
+                         WHERE operation_id IN (
+                           SELECT operation_id FROM cache_gc_operation_jobs
+                           WHERE cache_id = ?1 AND job_id = ?2)",
+                        vals![cache_id, job_id, now],
+                    )
+                    .unchecked(),
+                ];
+                if self.backend.checked_batch(&statements).await.is_ok() {
+                    abandoned = abandoned.saturating_add(1);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(abandoned)
     }
 }
 

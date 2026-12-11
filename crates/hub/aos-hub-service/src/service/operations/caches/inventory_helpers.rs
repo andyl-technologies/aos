@@ -45,6 +45,13 @@ impl RpcService {
         if body.len() > self.effective_max_upload_bytes().await {
             return SurfaceWriteOutcome::TooLarge;
         }
+        if let Some(ticket) = admission.as_ref()
+            && aos_hub_db::db::is_replication_cache_write_ticket_id(&ticket.ticket_id)
+        {
+            return SurfaceWriteOutcome::NotWritable(
+                "replication write tickets cannot accept client uploads",
+            );
+        }
         let intended_object_hash = hex::encode(Sha256::digest(body));
         if let Some(ticket) = admission
             .as_ref()
@@ -98,6 +105,21 @@ impl RpcService {
             }
         }
         let now = clock::now_unix_secs();
+        let (nar_object_key, referenced_narinfo_keys) = if let Some(store_hash) =
+            path.strip_suffix(".narinfo")
+            && let Ok(text) = std::str::from_utf8(body)
+            && let Some(parsed) = parse_cache_narinfo(cache.id, store_hash, text, now)
+        {
+            let referenced = parsed
+                .references
+                .into_iter()
+                .filter(|ref_hash| !ref_hash.is_empty() && ref_hash != store_hash)
+                .map(|ref_hash| format!("{ref_hash}.narinfo"))
+                .collect::<Vec<_>>();
+            (Some(parsed.nar_url), referenced)
+        } else {
+            (None, Vec::new())
+        };
         let (placement, admitted) = if let Some(ticket) = admission {
             if ticket.cache_id != cache.id
                 || ticket.object_key != path
@@ -152,6 +174,33 @@ impl RpcService {
                 }
                 Err(error) => return internal_write(error),
             };
+            if (nar_object_key.is_some() || !referenced_narinfo_keys.is_empty())
+                && self
+                    .db
+                    .assert_cache_narinfo_dependencies_present(
+                        cache.id,
+                        placement.id,
+                        path,
+                        nar_object_key.as_deref(),
+                        &referenced_narinfo_keys,
+                    )
+                    .await
+                    .is_err()
+            {
+                if ticket.state == "observing" {
+                    settle_cache_write_failure(
+                        &self.db,
+                        &ticket.ticket_id,
+                        ticket.resource_version,
+                        false,
+                        now,
+                    )
+                    .await;
+                }
+                return SurfaceWriteOutcome::NotWritable(
+                    "narinfo archive or referenced store paths are missing or deleting on placement",
+                );
+            }
             (placement, ticket)
         } else {
             let placement = match self
@@ -193,6 +242,8 @@ impl RpcService {
                     now,
                     None,
                     None,
+                    nar_object_key.as_deref(),
+                    &referenced_narinfo_keys,
                 )
                 .await
             {

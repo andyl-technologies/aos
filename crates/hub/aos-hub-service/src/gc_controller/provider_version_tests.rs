@@ -1,6 +1,6 @@
 //! SQLite regressions for cache inventory and immutable R2 deletion versions.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use aos_hub_db::db::fixtures::cache_gc::{
     deletion_fixture, stage_test_inventory_candidate_with_version,
 };
@@ -158,9 +158,11 @@ async fn cache_provider_version_flows_from_inventory_through_review_and_receipt(
     let db = inventory_fixture(Some("upload-one")).await;
     let presence = db.reusable_placement_scan_evidence(1).await.unwrap();
     assert_eq!(presence.len(), 2);
-    assert!(presence
-        .iter()
-        .all(|row| row.provider_version.as_deref() == Some("upload-one")));
+    assert!(
+        presence
+            .iter()
+            .all(|row| row.provider_version.as_deref() == Some("upload-one"))
+    );
 
     let plan = db
         .build_cache_gc_plan_topology(
@@ -175,10 +177,11 @@ async fn cache_provider_version_flows_from_inventory_through_review_and_receipt(
         .await
         .unwrap();
     assert_eq!(plan.actions.len(), 2);
-    assert!(plan
-        .actions
-        .iter()
-        .all(|action| action.expected_provider_version.as_deref() == Some("upload-one")));
+    assert!(
+        plan.actions
+            .iter()
+            .all(|action| action.expected_provider_version.as_deref() == Some("upload-one"))
+    );
 
     // A replacement with identical hash, size, and ETag still invalidates review.
     db.fixture_backend()
@@ -318,20 +321,23 @@ async fn legacy_r2_job_cannot_claim_or_invent_a_provider_version() {
         .await
         .unwrap();
 
-    assert!(db
-        .claim_cache_gc_deletion_job(1, "delete-job", 1, "legacy-attempt", 20)
-        .await
-        .is_err());
-    assert!(db
-        .object_deletion_attempt_receipt("legacy-attempt")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(db
-        .list_runnable_object_deletion_jobs(20, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.claim_cache_gc_deletion_job(1, "delete-job", 1, "legacy-attempt", 20)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.object_deletion_attempt_receipt("legacy-attempt")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.list_runnable_object_deletion_jobs(20, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         db.object_deletion_job(1, "delete-job")
             .await
@@ -400,4 +406,192 @@ async fn legacy_r2_response_finalization_and_terminal_replay_remain_safe() {
             .expected_provider_version,
         None
     );
+}
+
+#[tokio::test]
+async fn gc_controller_run_due_cascades_exhausted_jobs_and_reaps_stale_retention_refreshes() {
+    let db = inventory_fixture(Some("upload-one")).await;
+    db.fixture_backend()
+        .execute(
+            "UPDATE cache_gc_policies SET retry_max_attempts = 1 WHERE cache_id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Seed a crashed building retention refresh older than lease timeout.
+    let org_id = db.create_org("gc-ctrl-org", "GC Ctrl").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "gc-ctrl-reg", "private", &[], false)
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO registry_index
+               (registry_id, generation, last_indexed_commit, content_digest, state, indexed_at)
+             VALUES (?1, 1, 'commit-ctrl', 'digest-ctrl', 'fresh', 1)
+             ON CONFLICT(registry_id) DO UPDATE SET
+               generation = excluded.generation,
+               last_indexed_commit = excluded.last_indexed_commit,
+               content_digest = excluded.content_digest,
+               state = excluded.state,
+               indexed_at = excluded.indexed_at",
+            &[aos_hub_db::value::Value::Int(registry_id)],
+        )
+        .await
+        .unwrap();
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    let selector = r#"{"currentCatalog":true}"#;
+    let selector_digest = hex::encode(Sha256::digest(selector.as_bytes()));
+    let sub = db
+        .set_cache_retention_subscription_topology(
+            &aos_hub_db::db::SetCacheRetentionSubscriptionTopology {
+                cache_id: 1,
+                registry_id,
+                selector_json: selector.into(),
+                selector_digest: selector_digest.clone(),
+                removal_grace_secs: 60,
+                exposure_acknowledged_at: None,
+                enabled: false,
+                expected_resource_version: None,
+                expected_cache_epoch: epoch,
+                mutation_id: "mut-ctrl-sub".into(),
+                now: 50,
+            },
+        )
+        .await
+        .unwrap();
+    // Temporarily enable to start a building refresh, then leave it stranded.
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    let sub = db
+        .set_cache_retention_subscription_topology(
+            &aos_hub_db::db::SetCacheRetentionSubscriptionTopology {
+                cache_id: 1,
+                registry_id,
+                selector_json: selector.into(),
+                selector_digest: selector_digest.clone(),
+                removal_grace_secs: 60,
+                exposure_acknowledged_at: None,
+                enabled: true,
+                expected_resource_version: Some(sub.resource_version),
+                expected_cache_epoch: epoch,
+                mutation_id: "mut-ctrl-sub-on".into(),
+                now: 51,
+            },
+        )
+        .await
+        .unwrap();
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_retention_refresh_topology(&aos_hub_db::db::BeginRetentionRefresh {
+        refresh_id: "crashed-refresh-1".into(),
+        subscription_id: sub.id,
+        expected_subscription_version: sub.resource_version,
+        expected_cache_epoch: epoch,
+        selector_digest: selector_digest.clone(),
+        registry_source_revision: "commit-ctrl".into(),
+        registry_index_generation: 1,
+        registry_index_digest: "digest-ctrl".into(),
+        expected_reason_count: 0,
+        started_at: 60,
+    })
+    .await
+    .unwrap();
+    // Disable subscription so GC plan apply can proceed without waiting on the crashed refresh.
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.set_cache_retention_subscription_topology(
+        &aos_hub_db::db::SetCacheRetentionSubscriptionTopology {
+            cache_id: 1,
+            registry_id,
+            selector_json: selector.into(),
+            selector_digest,
+            removal_grace_secs: 60,
+            exposure_acknowledged_at: None,
+            enabled: false,
+            expected_resource_version: Some(sub.resource_version),
+            expected_cache_epoch: epoch,
+            mutation_id: "mut-ctrl-sub-off".into(),
+            now: 61,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Build and apply a GC plan with narinfo -> nar jobs (max_attempts = 1).
+    let plan = db
+        .build_cache_gc_plan_topology(1, "actor-scope", "user:1", "ctrl-plan", "d-ctrl", 100, 300)
+        .await
+        .unwrap();
+    db.apply_cache_gc_plan_topology(&ApplyCacheGcPlan {
+        plan_id: plan.plan_id.clone(),
+        claim_id: "ctrl-apply".into(),
+        operation_id: "ctrl-op".into(),
+        actor_scope_digest: "actor-scope".into(),
+        confirmation_hash: plan.confirmation_hash.clone(),
+        now: 101,
+    })
+    .await
+    .unwrap();
+
+    // Claim the narinfo job and let its worker crash past lease timeout.
+    let jobs = db
+        .list_cache_gc_deletion_jobs_topology(1, Some("ctrl-op"))
+        .await
+        .unwrap();
+    let narinfo = jobs.iter().find(|j| j.phase == "narinfo").unwrap();
+    let nar = jobs.iter().find(|j| j.phase == "nar").unwrap();
+    db.claim_cache_gc_deletion_job(
+        1,
+        &narinfo.job_id,
+        narinfo.resource_version,
+        "req-crash",
+        102,
+    )
+    .await
+    .unwrap();
+
+    // Running `CacheGcDeletionController::run_due` after both lease timeouts must:
+    // 1. Reclaim and cascade BOTH exhausted narinfo and dependent nar to `abandoned`,
+    //    unblocking future `begin_cache_inventory_topology`.
+    // 2. Reap the crashed `building` retention refresh to `failed`.
+    let db = Arc::new(db);
+    let controller = crate::gc_controller::CacheGcDeletionController::new(
+        Arc::clone(&db),
+        Arc::new(RecordingStorage(Arc::new(Mutex::new(None)))),
+    );
+    let run_at = 60 + aos_hub_db::db::CACHE_RETENTION_REFRESH_LEASE_TIMEOUT_SECS + 100;
+    controller.run_due(run_at, 10).await.unwrap();
+
+    assert_eq!(
+        db.object_deletion_job(1, &narinfo.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "abandoned"
+    );
+    assert_eq!(
+        db.object_deletion_job(1, &nar.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "abandoned"
+    );
+    let refresh_state: String = db
+        .fixture_backend()
+        .query_opt(
+            "SELECT state FROM cache_retention_refreshes WHERE refresh_id = 'crashed-refresh-1'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(refresh_state, "failed");
+
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(1, 3, epoch, "inv-unblocked", run_at + 1, run_at + 200)
+        .await
+        .unwrap();
 }

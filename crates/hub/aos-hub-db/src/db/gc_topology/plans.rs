@@ -2,20 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::{CheckedStatement, Statement};
 use crate::db::Database;
 
 use super::types::{
-    cache_gc_manifest_digest, digest_text, epoch_assertion_statement, epoch_update_statement,
-    staged_cache_seeds, staged_store_closure, validate_gc_policy, validate_optional_provider_version,
-    validate_stable_key, validate_store_hash, ApplyCacheGcPlan, BeginCacheGcGeneration,
-    CacheGcActionDependencyInput, CacheGcCoverageError, CacheGcPlanActionInput,
-    CacheGcPlanActionView, CacheGcPlanObjectActionInput, CacheGcPlanObjectInput,
-    CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord, CreateCacheGcPlan,
-    DELETE_CAPABILITY_MAX_AGE_SECS,
+    ApplyCacheGcPlan, BeginCacheGcGeneration, CacheGcActionDependencyInput, CacheGcCoverageError,
+    CacheGcPlanActionInput, CacheGcPlanActionView, CacheGcPlanObjectActionInput,
+    CacheGcPlanObjectInput, CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord,
+    CreateCacheGcPlan, DELETE_CAPABILITY_MAX_AGE_SECS, cache_gc_manifest_digest, digest_text,
+    epoch_assertion_statement, epoch_update_statement, staged_cache_seeds, staged_store_closure,
+    validate_gc_policy, validate_optional_provider_version, validate_stable_key,
+    validate_store_hash,
 };
 
 impl Database {
@@ -761,8 +761,9 @@ impl Database {
         {
             bail!("cache GC plan digests do not match their canonical relational inputs");
         }
-        let mut statements = vec![Statement::new(
-            "INSERT INTO cache_gc_plans
+        let mut statements = vec![
+            Statement::new(
+                "INSERT INTO cache_gc_plans
                  (plan_id, cache_id, generation_id, expected_epoch,
                   input_versions_digest, manifest_digest, actor_scope_digest,
                   confirmation_hash, created_by, request_idempotency_key,
@@ -779,23 +780,24 @@ impl Database {
                    AND generation.expected_epoch = ?4
                    AND state.epoch = ?4
                    AND head.current_mark_generation_id = generation.generation_id",
-            vals![
-                input.plan_id,
-                input.cache_id,
-                input.generation_id,
-                input.expected_epoch,
-                input.input_versions_digest,
-                input.manifest_digest,
-                input.actor_scope_digest,
-                input.confirmation_hash,
-                input.created_by,
-                input.request_idempotency_key,
-                input.request_digest,
-                input.created_at,
-                input.expires_at
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    input.plan_id,
+                    input.cache_id,
+                    input.generation_id,
+                    input.expected_epoch,
+                    input.input_versions_digest,
+                    input.manifest_digest,
+                    input.actor_scope_digest,
+                    input.confirmation_hash,
+                    input.created_by,
+                    input.request_idempotency_key,
+                    input.request_digest,
+                    input.created_at,
+                    input.expires_at
+                ],
+            )
+            .expecting(1),
+        ];
         // The v1 GC schema requires a delete-credential foreign key. R2 uses
         // a separate validated capability, so its marker stays invalid and
         // headless; no storage secret can be resolved through this row.
@@ -1297,12 +1299,7 @@ impl Database {
                ON inventory.cache_id = state.cache_id
               AND inventory.generation = state.inventory_generation
              WHERE state.cache_id = ?2 AND state.epoch = ?4
-               AND inventory.state = 'published'
-               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                 WHERE ticket.cache_id = state.cache_id AND (
-                   ticket.active_cache_slot = 1 OR
-                   (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
+               AND inventory.state = 'published'",
                 vals![
                     input.generation_id,
                     input.cache_id,
@@ -1821,7 +1818,49 @@ impl Database {
                    (SELECT COUNT(*) FROM cache_gc_action_dependencies dependency
                      WHERE dependency.cache_id = action.cache_id
                        AND dependency.plan_id = action.plan_id
-                       AND dependency.action_id = action.action_id),
+                       AND dependency.action_id = action.action_id)
+                   + CASE
+                       WHEN action.phase = 'narinfo' THEN (
+                         SELECT COUNT(*) FROM cache_objects target
+                         JOIN cache_object_references ref_edge
+                           ON ref_edge.cache_id = target.cache_id
+                          AND (ref_edge.referenced_cache_object_id = target.id
+                            OR ref_edge.referenced_store_hash = target.store_hash)
+                         JOIN cache_objects referrer
+                           ON referrer.id = ref_edge.cache_object_id
+                          AND referrer.cache_id = ref_edge.cache_id
+                         WHERE target.cache_id = action.cache_id
+                           AND target.narinfo_surface_object_id = action.surface_object_id
+                           AND referrer.id <> target.id
+                           AND (EXISTS (
+                             SELECT 1 FROM object_deletion_jobs prior_job
+                             WHERE prior_job.cache_id = action.cache_id
+                               AND prior_job.surface_object_id
+                                 = referrer.narinfo_surface_object_id
+                               AND prior_job.placement_id = action.placement_id
+                               AND prior_job.active_slot = 1)
+                             OR EXISTS (
+                               SELECT 1 FROM object_placements ref_presence
+                               WHERE ref_presence.cache_id = action.cache_id
+                                 AND ref_presence.surface_object_id
+                                   = referrer.narinfo_surface_object_id
+                                 AND ref_presence.placement_id = action.placement_id
+                                 AND ref_presence.state <> 'missing'))
+                       )
+                       WHEN action.phase = 'nar' THEN (
+                         SELECT COUNT(*) FROM cache_objects sharer
+                         WHERE sharer.cache_id = action.cache_id
+                           AND sharer.nar_surface_object_id = action.surface_object_id
+                           AND EXISTS (
+                             SELECT 1 FROM object_deletion_jobs prior_job
+                             WHERE prior_job.cache_id = action.cache_id
+                               AND prior_job.surface_object_id
+                                 = sharer.narinfo_surface_object_id
+                               AND prior_job.placement_id = action.placement_id
+                               AND prior_job.active_slot = 1)
+                       )
+                       ELSE 0
+                     END,
                    action.expected_provider_version
                  FROM cache_gc_plan_actions action
                  WHERE cache_id = ?1 AND plan_id = ?2
@@ -2006,6 +2045,34 @@ impl Database {
                 vals![cache_id, input.plan_id, input.now],
             )
             .expecting(expected_object_rows),
+            Statement::new(
+                "UPDATE surface_placement_observations
+                 SET completeness = 'partial',
+                     observed_at = ?3,
+                     observation_version = observation_version + 1
+                 WHERE completeness = 'complete'
+                   AND placement_id IN (
+                     SELECT DISTINCT action.placement_id
+                     FROM cache_gc_plan_actions action
+                     WHERE action.cache_id = ?1
+                       AND action.plan_id = ?2
+                       AND action.phase = 'narinfo'
+                     UNION
+                     SELECT DISTINCT presence.placement_id
+                     FROM cache_gc_plan_objects candidate
+                     JOIN cache_objects object
+                       ON object.id = candidate.cache_object_id
+                      AND object.cache_id = candidate.cache_id
+                     JOIN object_placements presence
+                       ON presence.cache_id = object.cache_id
+                      AND presence.surface_object_id = object.narinfo_surface_object_id
+                     WHERE candidate.cache_id = ?1
+                       AND candidate.plan_id = ?2
+                       AND presence.state <> 'missing'
+                   )",
+                vals![cache_id, input.plan_id, input.now],
+            )
+            .unchecked(),
             Statement::new(
                 "UPDATE surface_objects SET lifecycle_state = 'tombstoned',
                    tombstoned_at = ?3, resource_version = resource_version + 1,
@@ -3190,10 +3257,65 @@ pub(super) fn cache_gc_plan_apply_prefix_statements(
                        AND inventory.state = 'building'
                        AND inventory.lease_expires_at > ?5)
                    AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                     WHERE ticket.cache_id = plan.cache_id AND (
-                       ticket.active_cache_slot = 1 OR
-                       (ticket.state = 'completed'
-                         AND ticket.covered_inventory_generation IS NULL)))
+                     WHERE ticket.cache_id = plan.cache_id
+                       AND (ticket.active_cache_slot = 1 OR (
+                         ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL))
+                       AND (
+                         EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                           JOIN cache_objects candidate_obj
+                             ON candidate_obj.id = candidate.cache_object_id
+                            AND candidate_obj.cache_id = candidate.cache_id
+                           JOIN surface_objects surface
+                             ON surface.cache_id = candidate_obj.cache_id
+                            AND (surface.id = candidate_obj.narinfo_surface_object_id
+                              OR surface.id = candidate_obj.nar_surface_object_id)
+                           WHERE candidate.cache_id = plan.cache_id
+                             AND candidate.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)
+                         OR EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                           JOIN cache_objects candidate_obj
+                             ON candidate_obj.id = candidate.cache_object_id
+                            AND candidate_obj.cache_id = candidate.cache_id
+                           JOIN cache_object_references ref_edge
+                             ON ref_edge.cache_id = candidate_obj.cache_id
+                            AND (ref_edge.referenced_cache_object_id = candidate_obj.id
+                              OR ref_edge.referenced_store_hash = candidate_obj.store_hash)
+                           JOIN cache_objects referrer
+                             ON referrer.id = ref_edge.cache_object_id
+                            AND referrer.cache_id = ref_edge.cache_id
+                           JOIN surface_objects surface
+                             ON surface.cache_id = referrer.cache_id
+                            AND (surface.id = referrer.narinfo_surface_object_id
+                              OR surface.id = referrer.nar_surface_object_id)
+                           WHERE candidate.cache_id = plan.cache_id
+                             AND candidate.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)
+                         OR EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                           JOIN cache_objects candidate_obj
+                             ON candidate_obj.id = candidate.cache_object_id
+                            AND candidate_obj.cache_id = candidate.cache_id
+                           JOIN cache_object_references ref_edge
+                             ON ref_edge.cache_id = candidate_obj.cache_id
+                            AND ref_edge.cache_object_id = candidate_obj.id
+                           JOIN cache_objects dep
+                             ON dep.cache_id = ref_edge.cache_id
+                            AND (dep.id = ref_edge.referenced_cache_object_id
+                              OR dep.store_hash = ref_edge.referenced_store_hash)
+                           JOIN surface_objects surface
+                             ON surface.cache_id = dep.cache_id
+                            AND (surface.id = dep.narinfo_surface_object_id
+                              OR surface.id = dep.nar_surface_object_id)
+                           WHERE candidate.cache_id = plan.cache_id
+                             AND candidate.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)
+                         OR EXISTS (SELECT 1 FROM cache_gc_plan_actions action
+                           JOIN surface_objects surface
+                             ON surface.id = action.surface_object_id
+                            AND surface.cache_id = action.cache_id
+                           WHERE action.cache_id = plan.cache_id
+                             AND action.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)))
                    AND NOT EXISTS (
                      SELECT 1 FROM cache_retention_subscriptions subscription
                      LEFT JOIN registry_index registry
@@ -3379,4 +3501,3 @@ pub(super) fn cache_gc_plan_apply_prefix_statements(
         .expecting(1),
     ]
 }
-

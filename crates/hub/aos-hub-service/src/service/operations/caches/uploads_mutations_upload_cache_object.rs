@@ -16,6 +16,11 @@ impl RpcService {
         encoded_path: &str,
         body: &[u8],
     ) -> Result<(), RpcError> {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(ticket_id) {
+            return Err(RpcError::FailedPrecondition(
+                "replication write tickets cannot accept client uploads".into(),
+            ));
+        }
         let cache = self.binary_cache_or_not_found(cache_id).await?;
         let ticket = self
             .db
@@ -1126,11 +1131,12 @@ impl RpcService {
             return Err(SurfaceWriteOutcome::BadPath("unsafe or non-machine path"));
         }
         if let Some(path_sha256) = keymap::image_object_sha256(path)
-            && expected_sha256 != Some(path_sha256) {
-                return Err(SurfaceWriteOutcome::BadPath(
-                    "immutable image multipart upload requires its path-bound SHA-256",
-                ));
-            }
+            && expected_sha256 != Some(path_sha256)
+        {
+            return Err(SurfaceWriteOutcome::BadPath(
+                "immutable image multipart upload requires its path-bound SHA-256",
+            ));
+        }
         if expected_sha256.is_some_and(|sha256| {
             sha256.len() != 64
                 || !sha256
@@ -1209,16 +1215,16 @@ impl RpcService {
                     )
                     .await
                     .map_err(internal_write)?
-                {
-                    settle_cache_write_failure(
-                        &self.db,
-                        &single.ticket_id,
-                        single.resource_version,
-                        false,
-                        now,
-                    )
-                    .await;
-                }
+            {
+                settle_cache_write_failure(
+                    &self.db,
+                    &single.ticket_id,
+                    single.resource_version,
+                    false,
+                    now,
+                )
+                .await;
+            }
 
             for state in ["completing", "active"] {
                 if let Some(ticket) = self
@@ -1292,6 +1298,8 @@ impl RpcService {
                         now,
                         None,
                         None,
+                        None,
+                        &[],
                     )
                     .await
                 {
