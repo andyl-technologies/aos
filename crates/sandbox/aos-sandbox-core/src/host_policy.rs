@@ -9,7 +9,7 @@ use crate::alloc::{UID_SPAN, address as alloc_address, gateway as alloc_gateway}
 use crate::authz::AuthzPolicy;
 use crate::spec::{
     AttachSource, Publish, SchemaError, SecretSource, Spec, Target, as_object, field_err, get_str,
-    get_str_list, get_u32, get_u64, valid_store_path,
+    get_str_list, get_u32, get_u64, parse_terrane_base, valid_store_path,
 };
 use crate::text::beneath;
 
@@ -90,8 +90,8 @@ pub struct HostPolicy {
     pub max_cpu: u64,
     /// Maximum per-sandbox tasks limit.
     pub max_tasks: u64,
-    /// Allowed read-only base image directory store paths.
-    pub images: Vec<String>,
+    /// Allowed read-only base root tree store paths or Terrane references.
+    pub bases: Vec<String>,
     /// Allowed host roots for attachments and cache seeds.
     pub attach_roots: Vec<Root>,
     /// Allowed host roots for secret files.
@@ -110,13 +110,16 @@ pub struct HostPolicy {
     pub init: String,
     /// Optional Terrane content-addressed tree store integration policy.
     pub terrane: TerranePolicy,
+    /// Optional host directory containing an offline APM package registry
+    /// bind-mounted read-only at `/run/host/registry`.
+    pub host_registry: Option<String>,
 }
 
 /// Policy refusal reason produced by [`HostPolicy::refusals`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// Base image is not in `policy.images`.
-    Image,
+    /// Base root tree is not in `policy.bases`.
+    Base,
     /// Disk quota exceeds `policy.max_disk`.
     Disk,
     /// Memory limit exceeds `policy.max_memory`.
@@ -146,7 +149,7 @@ impl Refusal {
     #[must_use]
     pub fn code(&self) -> (&'static str, Option<String>) {
         match self {
-            Self::Image => ("image", None),
+            Self::Base => ("base", None),
             Self::Disk => ("disk", None),
             Self::Memory => ("memory", None),
             Self::Cpu => ("cpu", None),
@@ -235,13 +238,30 @@ impl HostPolicy {
                 && publish.host_port <= self.publish_high)
     }
 
+    /// Returns whether `base` is permitted by this host policy (`Sandbox.HostPolicy.allowsBase`).
+    #[must_use]
+    pub fn allows_base(&self, base: &str) -> bool {
+        if !self.bases.iter().any(|allowed| allowed == base) {
+            return false;
+        }
+        if let Some((domain, _)) = parse_terrane_base(base) {
+            self.terrane.enabled
+                && (self.terrane.domains.is_empty()
+                    || self.terrane.domains.iter().any(|d| d == &domain))
+        } else if base.starts_with("terrane:") {
+            self.terrane.enabled
+        } else {
+            true
+        }
+    }
+
     /// Evaluates every policy check against `spec` for an owner with `home` and `admin`.
     #[must_use]
     pub fn refusals(&self, home: &str, admin: bool, spec: &Spec) -> Vec<Refusal> {
         let mut out = Vec::new();
 
-        if !self.images.contains(&spec.base) {
-            out.push(Refusal::Image);
+        if !self.allows_base(&spec.base) {
+            out.push(Refusal::Base);
         }
         if spec.limits.disk > self.max_disk {
             out.push(Refusal::Disk);
@@ -384,6 +404,13 @@ impl HostPolicy {
             _ => TerranePolicy::default(),
         };
 
+        let host_registry = match obj.get("hostRegistry") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(field_err("hostRegistry", "expected string or null")),
+        };
+
         Ok(Self {
             users: get_u32(obj, "users")?,
             admins: get_u32(obj, "admins")?,
@@ -397,7 +424,7 @@ impl HostPolicy {
             max_memory: get_u64(obj, "maxMemory")?,
             max_cpu: get_u64(obj, "maxCpu")?,
             max_tasks: get_u64(obj, "maxTasks")?,
-            images: get_str_list(obj, "images")?,
+            bases: get_str_list(obj, "bases")?,
             attach_roots: parse_roots(obj, "attachRoots")?,
             secret_roots: parse_roots(obj, "secretRoots")?,
             socket_roots: parse_roots(obj, "socketRoots")?,
@@ -407,6 +434,7 @@ impl HostPolicy {
             publish_high: get_u32(obj, "publishHigh")?,
             init: get_str(obj, "init")?.to_string(),
             terrane,
+            host_registry,
         })
     }
 
@@ -436,7 +464,7 @@ impl HostPolicy {
             "maxMemory": self.max_memory,
             "maxCpu": self.max_cpu,
             "maxTasks": self.max_tasks,
-            "images": self.images,
+            "bases": self.bases,
             "attachRoots": format_roots(&self.attach_roots),
             "secretRoots": format_roots(&self.secret_roots),
             "socketRoots": format_roots(&self.socket_roots),
@@ -445,6 +473,7 @@ impl HostPolicy {
             "publishLow": self.publish_low,
             "publishHigh": self.publish_high,
             "init": self.init,
+            "hostRegistry": self.host_registry,
             "terrane": {
                 "enabled": self.terrane.enabled,
                 "store": self.terrane.store,

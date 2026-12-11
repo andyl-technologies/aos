@@ -5,9 +5,13 @@ inside an isolated AOS local sandbox rather than directly on the host.
 
 ## Core rules
 
-- Prefer `aos sandbox ...` (or `aos-sandbox ...`) with `--json` when parsing
-  structured state (`list`, `limits`, `status`, `stats`, `cache status`,
-  `inspect-files`, `create --dry-run`).
+- Prefer `aos sandbox ...` (or `aos-sandbox ...`) with `--json` (or global
+  `aos --json sandbox ...`) when parsing structured state (`list`, `limits`,
+  `status`, `stats`, `cache status`, `inspect-files`, `create --dry-run`,
+  `fork`, `hibernate`, `repair --dry-run`, `config *`, `snapshot publish`).
+- Use `aos sandbox <command> --help` (or `aos sandbox <group> --help`) to
+  inspect exact positional arguments and flags before invoking unfamiliar
+  subcommands.
 - Always validate resource ceilings first with `aos sandbox create <name> ... --dry-run --json`
   when sizing memory, disk, or attachments.
 - Never run host `git` against a sandbox export directory; always use
@@ -19,30 +23,36 @@ inside an isolated AOS local sandbox rather than directly on the host.
 
 ## Standard workflow
 
-1. **Create and start** (from a project profile or sanitized Git seed):
+1. **Create and start** (from a project profile, Terrane base tree, or sanitized Git seed):
    ```sh
    aos sandbox create work --profile dev --seed-git . --dry-run --json
    aos sandbox create work --profile dev --seed-git .
    aos sandbox start work
    ```
-2. **Execute bounded commands**:
+2. **Apply live configuration or install packages without recreating**:
+   ```sh
+   aos sandbox config sync work --config ./policy.nix --apply --json
+   aos sandbox store install work ripgrep
+   ```
+3. **Execute bounded commands**:
    ```sh
    aos sandbox exec --no-tty --timeout 300 --shell "cargo test" work
    ```
-3. **Checkpoint or branch before risky edits**:
+4. **Checkpoint, branch, or archive snapshots to Terrane before risky edits**:
    ```sh
    aos sandbox snapshot create work before-refactor
-   aos sandbox fork work alt-approach --from-snapshot before-refactor
+   aos sandbox fork work alt-approach --from-snapshot before-refactor --json
+   aos sandbox snapshot publish work before-refactor --to heads/work-checkpoint --json
    ```
-4. **Inspect or export artifacts safely**:
+5. **Inspect or export artifacts safely**:
    ```sh
    aos sandbox inspect-files work --json
    aos sandbox export git-bundle work ./work.bundle --ref HEAD
    ```
-5. **Preserve or clean up**:
+6. **Preserve or clean up**:
    ```sh
    # Pause durably across reboots
-   aos sandbox hibernate work
+   aos sandbox hibernate work --json
 
    # Or tear down cleanly when finished
    aos sandbox stop work

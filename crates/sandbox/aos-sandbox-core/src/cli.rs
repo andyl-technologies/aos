@@ -6,7 +6,9 @@
 
 use crate::addr::{Cidr, LOCALHOST, parse_dotted};
 use crate::authz::Share;
-use crate::spec::{Proto, Publish, valid_env_name, valid_env_value, valid_port, valid_store_path};
+use crate::spec::{
+    Proto, Publish, valid_base, valid_env_name, valid_env_value, valid_port, valid_store_path,
+};
 use crate::text::{parse_number, valid_name, valid_path};
 
 /// Parses a byte size with optional binary suffix `K`, `M`, `G`, or `T`.
@@ -235,6 +237,8 @@ pub enum ValueKind {
     Path,
     /// `/nix/store/<name>` path.
     StorePath,
+    /// Sandbox base root tree: `/nix/store/<name>` or `terrane:[<domain>:]<ref>`.
+    Base,
     /// Decimal number.
     Number,
     /// Byte size (`K`/`M`/`G`/`T` suffix allowed).
@@ -261,6 +265,58 @@ pub enum ValueKind {
     User,
     /// Any string.
     Free,
+}
+
+impl ValueKind {
+    /// Short placeholder token rendered in generated usage and help text.
+    #[must_use]
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Sandbox => "SANDBOX",
+            Self::Name => "NAME",
+            Self::Path => "PATH",
+            Self::StorePath => "STORE_PATH",
+            Self::Base => "BASE",
+            Self::Number => "NUMBER",
+            Self::Size => "SIZE",
+            Self::Rule => "RULE",
+            Self::Publish => "PUBLISH",
+            Self::Grant => "GRANT",
+            Self::Secret => "SECRET",
+            Self::Assign => "KEY=VALUE",
+            Self::ExportRef => "SANDBOX/EXPORT",
+            Self::Phase => "PHASE",
+            Self::Switch => "on|off",
+            Self::Signal => "SIGNAL",
+            Self::User => "USER",
+            Self::Free => "VALUE",
+        }
+    }
+
+    /// Concise human description of the accepted syntax for this value kind.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox name or numeric ID",
+            Self::Name => "identifier (letters, digits, `-`, `_`, `.`)",
+            Self::Path => "host filesystem path",
+            Self::StorePath => "`/nix/store/<name>` path",
+            Self::Base => "`/nix/store/<name>` or `terrane:[<domain>:]<ref>`",
+            Self::Number => "non-negative decimal integer",
+            Self::Size => "byte size with optional K/M/G/T suffix",
+            Self::Rule => "egress rule (`internet`, `CIDR[:ports]`, or `sandbox:<name>[:ports]`)",
+            Self::Publish => "port publish rule (`[host:]port->guest_port[/tcp|/udp]`)",
+            Self::Grant => "access grant (`user:<id>=<role>` or `group:<id>=<role>`)",
+            Self::Secret => "supplied secret (`NAME=env:VAR` or `NAME=file:PATH`)",
+            Self::Assign => "`NAME=VALUE` assignment",
+            Self::ExportRef => "`SANDBOX/EXPORT` reference",
+            Self::Phase => "`stopped`, `running`, `frozen`, or `removed`",
+            Self::Switch => "`on` or `off`",
+            Self::Signal => "signal number (`1..64`) or name (`TERM`, `KILL`, ...)",
+            Self::User => "guest username or numeric ID",
+            Self::Free => "free-form string",
+        }
+    }
 }
 
 /// Parses a POSIX signal number (`1..=64`) or name (`HUP`, `INT`, `QUIT`, `KILL`,
@@ -295,6 +351,7 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         ValueKind::Name => valid_name(raw),
         ValueKind::Path => !raw.is_empty() && !raw.contains('\0'),
         ValueKind::StorePath => valid_store_path(raw),
+        ValueKind::Base => valid_base(raw),
         ValueKind::Number => parse_number(raw).is_some(),
         ValueKind::Size => parse_size(raw).is_some(),
         ValueKind::Rule => parse_rule(raw).is_some(),
@@ -335,14 +392,33 @@ pub struct FlagDef {
 pub struct CommandDef {
     /// Command words (1 or 2 words).
     pub words: &'static [&'static str],
-    /// Positional arguments as `(field_name, kind)`.
+    /// Required positional arguments as `(field_name, kind)`.
     pub args: &'static [(&'static str, ValueKind)],
+    /// Optional trailing positional arguments as `(field_name, kind)`.
+    pub optional_args: &'static [(&'static str, ValueKind)],
     /// Whether trailing tokens after positional args form a verbatim command.
     pub rest: bool,
     /// Declared flags.
     pub flags: &'static [FlagDef],
     /// Daemon wire verb sent by this command.
     pub sends: &'static str,
+}
+
+const fn cmd_def(
+    words: &'static [&'static str],
+    args: &'static [(&'static str, ValueKind)],
+    rest: bool,
+    flags: &'static [FlagDef],
+    sends: &'static str,
+) -> CommandDef {
+    CommandDef {
+        words,
+        args,
+        optional_args: &[],
+        rest,
+        flags,
+        sends,
+    }
 }
 
 const fn flag_one(long: &'static str, kind: ValueKind) -> FlagDef {
@@ -370,7 +446,7 @@ const fn flag_switch(long: &'static str) -> FlagDef {
 }
 
 const CONFIGURE_FLAGS: &[FlagDef] = &[
-    flag_one("image", ValueKind::StorePath),
+    flag_one("base", ValueKind::Base),
     flag_many("root", ValueKind::StorePath),
     flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
@@ -394,7 +470,7 @@ const CONFIGURE_FLAGS: &[FlagDef] = &[
 ];
 
 const CREATE_FLAGS: &[FlagDef] = &[
-    flag_one("image", ValueKind::StorePath),
+    flag_one("base", ValueKind::Base),
     flag_many("root", ValueKind::StorePath),
     flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
@@ -446,115 +522,88 @@ const BOX_ARG: (&str, ValueKind) = ("sandbox", ValueKind::Sandbox);
 
 /// Complete `aos-sandbox` command table (`Sandbox.Cli.commands`).
 pub const COMMANDS: &[CommandDef] = &[
-    CommandDef {
-        words: &["create"],
-        args: &[("name", ValueKind::Name)],
-        rest: false,
-        flags: CREATE_FLAGS,
-        sends: "create",
-    },
-    CommandDef {
-        words: &["configure"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: CONFIGURE_FLAGS,
-        sends: "configure",
-    },
-    CommandDef {
-        words: &["fork"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[flag_one("from-snapshot", ValueKind::Name)],
-        sends: "fork",
-    },
-    CommandDef {
-        words: &["start"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_many("secret", ValueKind::Secret)],
-        sends: "start",
-    },
-    CommandDef {
-        words: &["stop"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[],
-        sends: "stop",
-    },
-    CommandDef {
-        words: &["freeze"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[],
-        sends: "freeze",
-    },
-    CommandDef {
-        words: &["thaw"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[],
-        sends: "thaw",
-    },
-    CommandDef {
-        words: &["hibernate"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_one("snapshot", ValueKind::Name)],
-        sends: "stop",
-    },
-    CommandDef {
-        words: &["remove"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[],
-        sends: "remove",
-    },
-    CommandDef {
-        words: &["repair"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("dry-run")],
-        sends: "repair",
-    },
-    CommandDef {
-        words: &["list"],
-        args: &[],
-        rest: false,
-        flags: &[flag_switch("all"), flag_switch("json")],
-        sends: "list",
-    },
-    CommandDef {
-        words: &["limits"],
-        args: &[],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "limits",
-    },
-    CommandDef {
-        words: &["status"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "status",
-    },
-    CommandDef {
-        words: &["logs"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[
+    cmd_def(
+        &["create"],
+        &[("name", ValueKind::Name)],
+        false,
+        CREATE_FLAGS,
+        "create",
+    ),
+    cmd_def(
+        &["configure"],
+        &[BOX_ARG],
+        false,
+        CONFIGURE_FLAGS,
+        "configure",
+    ),
+    cmd_def(
+        &["fork"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[
+            flag_one("from-snapshot", ValueKind::Name),
+            flag_switch("json"),
+        ],
+        "fork",
+    ),
+    cmd_def(
+        &["start"],
+        &[BOX_ARG],
+        false,
+        &[flag_many("secret", ValueKind::Secret)],
+        "start",
+    ),
+    cmd_def(&["stop"], &[BOX_ARG], false, &[], "stop"),
+    cmd_def(&["freeze"], &[BOX_ARG], false, &[], "freeze"),
+    cmd_def(&["thaw"], &[BOX_ARG], false, &[], "thaw"),
+    cmd_def(
+        &["hibernate"],
+        &[BOX_ARG],
+        false,
+        &[flag_one("snapshot", ValueKind::Name), flag_switch("json")],
+        "stop",
+    ),
+    cmd_def(&["remove"], &[BOX_ARG], false, &[], "remove"),
+    cmd_def(
+        &["repair"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("dry-run"), flag_switch("json")],
+        "repair",
+    ),
+    cmd_def(
+        &["list"],
+        &[],
+        false,
+        &[flag_switch("all"), flag_switch("json")],
+        "list",
+    ),
+    cmd_def(&["limits"], &[], false, &[flag_switch("json")], "limits"),
+    cmd_def(
+        &["status"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "status",
+    ),
+    cmd_def(
+        &["logs"],
+        &[BOX_ARG],
+        false,
+        &[
             flag_switch("follow"),
             flag_one("lines", ValueKind::Number),
             flag_one("since", ValueKind::Free),
             flag_switch("json"),
             flag_switch("json-lines"),
         ],
-        sends: "logs",
-    },
-    CommandDef {
-        words: &["events"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[
+        "logs",
+    ),
+    cmd_def(
+        &["events"],
+        &[BOX_ARG],
+        false,
+        &[
             flag_switch("follow"),
             flag_one("since", ValueKind::Free),
             flag_switch("audit-only"),
@@ -562,152 +611,163 @@ pub const COMMANDS: &[CommandDef] = &[
             flag_switch("json"),
             flag_switch("json-lines"),
         ],
-        sends: "events",
-    },
-    CommandDef {
-        words: &["stats"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "stats",
-    },
-    CommandDef {
-        words: &["wait"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[
+        "events",
+    ),
+    cmd_def(
+        &["stats"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "stats",
+    ),
+    cmd_def(
+        &["wait"],
+        &[BOX_ARG],
+        false,
+        &[
             flag_one("for", ValueKind::Phase),
             flag_one("timeout", ValueKind::Number),
+            flag_switch("json"),
         ],
-        sends: "wait",
-    },
-    CommandDef {
-        words: &["exec"],
-        args: &[BOX_ARG],
-        rest: true,
-        flags: RUN_FLAGS,
-        sends: "exec",
-    },
-    CommandDef {
-        words: &["shell"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[
+        "wait",
+    ),
+    cmd_def(&["exec"], &[BOX_ARG], true, RUN_FLAGS, "exec"),
+    cmd_def(
+        &["shell"],
+        &[BOX_ARG],
+        false,
+        &[
             flag_one("user", ValueKind::User),
             flag_one("group", ValueKind::User),
             flag_one("workdir", ValueKind::Free),
             flag_many("env", ValueKind::Assign),
             flag_switch("start"),
         ],
-        sends: "exec",
-    },
-    CommandDef {
-        words: &["sessions"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "sessions",
-    },
-    CommandDef {
-        words: &["forward"],
-        args: &[BOX_ARG, ("ports", ValueKind::Free)],
-        rest: false,
-        flags: &[],
-        sends: "dial",
-    },
-    CommandDef {
-        words: &["job", "list"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "job",
-    },
-    CommandDef {
-        words: &["job", "logs"],
-        args: &[BOX_ARG, ("job", ValueKind::Number)],
-        rest: false,
-        flags: &[flag_switch("follow")],
-        sends: "job",
-    },
-    CommandDef {
-        words: &["job", "wait"],
-        args: &[BOX_ARG, ("job", ValueKind::Number)],
-        rest: false,
-        flags: &[],
-        sends: "job",
-    },
-    CommandDef {
-        words: &["job", "kill"],
-        args: &[BOX_ARG, ("job", ValueKind::Number)],
-        rest: false,
-        flags: &[flag_one("signal", ValueKind::Signal)],
-        sends: "job",
-    },
-    CommandDef {
-        words: &["snapshot", "create"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[],
-        sends: "snapshot",
-    },
-    CommandDef {
-        words: &["snapshot", "list"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "snapshots",
-    },
-    CommandDef {
-        words: &["snapshot", "delete"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[],
-        sends: "snapshot-delete",
-    },
+        "exec",
+    ),
+    cmd_def(
+        &["sessions"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "sessions",
+    ),
+    cmd_def(
+        &["forward"],
+        &[BOX_ARG, ("ports", ValueKind::Free)],
+        false,
+        &[],
+        "dial",
+    ),
+    cmd_def(
+        &["job", "list"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "job",
+    ),
+    cmd_def(
+        &["job", "logs"],
+        &[BOX_ARG, ("job", ValueKind::Number)],
+        false,
+        &[flag_switch("follow")],
+        "job",
+    ),
+    cmd_def(
+        &["job", "wait"],
+        &[BOX_ARG, ("job", ValueKind::Number)],
+        false,
+        &[],
+        "job",
+    ),
+    cmd_def(
+        &["job", "kill"],
+        &[BOX_ARG, ("job", ValueKind::Number)],
+        false,
+        &[flag_one("signal", ValueKind::Signal)],
+        "job",
+    ),
+    cmd_def(
+        &["snapshot", "create"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[],
+        "snapshot",
+    ),
+    cmd_def(
+        &["snapshot", "list"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "snapshots",
+    ),
+    cmd_def(
+        &["snapshot", "delete"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[],
+        "snapshot-delete",
+    ),
+    cmd_def(
+        &["snapshot", "publish"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[
+            flag_one("to", ValueKind::Free),
+            flag_one("domain", ValueKind::Free),
+            flag_switch("json"),
+        ],
+        "snapshot-publish",
+    ),
     CommandDef {
         words: &["restore"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
+        args: &[BOX_ARG],
+        optional_args: &[("name", ValueKind::Name)],
         rest: false,
-        flags: &[],
+        flags: &[
+            flag_one("from-terrane", ValueKind::Free),
+            flag_one("domain", ValueKind::Free),
+            flag_switch("json"),
+        ],
         sends: "restore",
     },
-    CommandDef {
-        words: &["store", "add"],
-        args: &[BOX_ARG, ("add", ValueKind::StorePath)],
-        rest: false,
-        flags: &[],
-        sends: "roots",
-    },
-    CommandDef {
-        words: &["store", "install"],
-        args: &[BOX_ARG, ("package", ValueKind::Free)],
-        rest: false,
-        flags: &[],
-        sends: "roots",
-    },
-    CommandDef {
-        words: &["store", "remove"],
-        args: &[BOX_ARG, ("remove", ValueKind::StorePath)],
-        rest: false,
-        flags: &[],
-        sends: "roots",
-    },
-    CommandDef {
-        words: &["store", "list"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "status",
-    },
-    CommandDef {
-        words: &["attach"],
-        args: &[
+    cmd_def(
+        &["store", "add"],
+        &[BOX_ARG, ("add", ValueKind::StorePath)],
+        false,
+        &[],
+        "roots",
+    ),
+    cmd_def(
+        &["store", "install"],
+        &[BOX_ARG, ("package", ValueKind::Free)],
+        true,
+        &[],
+        "roots",
+    ),
+    cmd_def(
+        &["store", "remove"],
+        &[BOX_ARG, ("remove", ValueKind::StorePath)],
+        false,
+        &[],
+        "roots",
+    ),
+    cmd_def(
+        &["store", "list"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "status",
+    ),
+    cmd_def(
+        &["attach"],
+        &[
             BOX_ARG,
             ("name", ValueKind::Name),
             ("source", ValueKind::Free),
         ],
-        rest: false,
-        flags: &[
+        false,
+        &[
             flag_switch("write"),
             flag_switch("replace"),
             flag_switch("export"),
@@ -717,137 +777,213 @@ pub const COMMANDS: &[CommandDef] = &[
             flag_one("subpath", ValueKind::Free),
             flag_switch("follow"),
         ],
-        sends: "attach",
-    },
-    CommandDef {
-        words: &["detach"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[],
-        sends: "detach",
-    },
-    CommandDef {
-        words: &["export", "create"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[flag_one("subpath", ValueKind::Free), flag_switch("freeze")],
-        sends: "export",
-    },
-    CommandDef {
-        words: &["export", "list"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "exports",
-    },
-    CommandDef {
-        words: &["export", "delete"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[],
-        sends: "export-delete",
-    },
-    CommandDef {
-        words: &["export", "path"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[],
-        sends: "export-view",
-    },
-    CommandDef {
-        words: &["export", "git-bundle"],
-        args: &[BOX_ARG, ("output", ValueKind::Path)],
-        rest: false,
-        flags: &[flag_one("ref", ValueKind::Free)],
-        sends: "exec",
-    },
-    CommandDef {
-        words: &["export", "terrane"],
-        args: &[BOX_ARG, ("ref", ValueKind::Free)],
-        rest: false,
-        flags: &[
+        "attach",
+    ),
+    cmd_def(
+        &["detach"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[],
+        "detach",
+    ),
+    cmd_def(
+        &["export", "create"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[flag_one("subpath", ValueKind::Free), flag_switch("freeze")],
+        "export",
+    ),
+    cmd_def(
+        &["export", "list"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "exports",
+    ),
+    cmd_def(
+        &["export", "delete"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[],
+        "export-delete",
+    ),
+    cmd_def(
+        &["export", "path"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[flag_switch("json")],
+        "export-view",
+    ),
+    cmd_def(
+        &["export", "git-bundle"],
+        &[BOX_ARG, ("output", ValueKind::Path)],
+        false,
+        &[flag_one("ref", ValueKind::Free)],
+        "exec",
+    ),
+    cmd_def(
+        &["export", "terrane"],
+        &[BOX_ARG, ("ref", ValueKind::Free)],
+        false,
+        &[
             flag_one("subpath", ValueKind::Free),
             flag_one("domain", ValueKind::Free),
             flag_switch("freeze"),
             flag_one("message", ValueKind::Free),
             flag_switch("json"),
         ],
-        sends: "export",
-    },
-    CommandDef {
-        words: &["refresh"],
-        args: &[BOX_ARG, ("name", ValueKind::Name)],
-        rest: false,
-        flags: &[],
-        sends: "attach",
-    },
-    CommandDef {
-        words: &["inspect-files"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[
+        "export",
+    ),
+    cmd_def(
+        &["refresh"],
+        &[BOX_ARG, ("name", ValueKind::Name)],
+        false,
+        &[],
+        "attach",
+    ),
+    cmd_def(
+        &["inspect-files"],
+        &[BOX_ARG],
+        false,
+        &[
             flag_one("export", ValueKind::Name),
             flag_one("subpath", ValueKind::Free),
             flag_switch("json"),
         ],
-        sends: "export-view",
-    },
-    CommandDef {
-        words: &["net", "allow"],
-        args: &[BOX_ARG, ("rule", ValueKind::Rule)],
-        rest: false,
-        flags: &[],
-        sends: "allow",
-    },
-    CommandDef {
-        words: &["net", "deny"],
-        args: &[BOX_ARG, ("rule", ValueKind::Rule)],
-        rest: false,
-        flags: &[],
-        sends: "deny",
-    },
-    CommandDef {
-        words: &["net", "show"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "status",
-    },
-    CommandDef {
-        words: &["share"],
-        args: &[BOX_ARG, ("grant", ValueKind::Grant)],
-        rest: false,
-        flags: &[flag_one("as", ValueKind::User)],
-        sends: "share",
-    },
-    CommandDef {
-        words: &["unshare"],
-        args: &[BOX_ARG, ("subject", ValueKind::Free)],
-        rest: false,
-        flags: &[],
-        sends: "share",
-    },
-    CommandDef {
-        words: &["access"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "access",
-    },
-    CommandDef {
-        words: &["cache", "clear"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[],
-        sends: "cache-clear",
-    },
-    CommandDef {
-        words: &["cache", "status"],
-        args: &[BOX_ARG],
-        rest: false,
-        flags: &[flag_switch("json")],
-        sends: "status",
-    },
+        "export-view",
+    ),
+    cmd_def(
+        &["net", "allow"],
+        &[BOX_ARG, ("rule", ValueKind::Rule)],
+        false,
+        &[],
+        "allow",
+    ),
+    cmd_def(
+        &["net", "deny"],
+        &[BOX_ARG, ("rule", ValueKind::Rule)],
+        false,
+        &[],
+        "deny",
+    ),
+    cmd_def(
+        &["net", "show"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "status",
+    ),
+    cmd_def(
+        &["share"],
+        &[BOX_ARG, ("grant", ValueKind::Grant)],
+        false,
+        &[flag_one("as", ValueKind::User)],
+        "share",
+    ),
+    cmd_def(
+        &["unshare"],
+        &[BOX_ARG, ("subject", ValueKind::Free)],
+        false,
+        &[],
+        "share",
+    ),
+    cmd_def(
+        &["access"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "access",
+    ),
+    cmd_def(&["cache", "clear"], &[BOX_ARG], false, &[], "cache-clear"),
+    cmd_def(
+        &["cache", "status"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "status",
+    ),
+    cmd_def(
+        &["config", "sync"],
+        &[BOX_ARG],
+        false,
+        &[
+            flag_many("config", ValueKind::Path),
+            flag_switch("apply"),
+            flag_switch("clear"),
+            flag_switch("json"),
+        ],
+        "config-sync",
+    ),
+    cmd_def(
+        &["config", "status"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "list"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "add"],
+        &[BOX_ARG, ("file", ValueKind::Path)],
+        false,
+        &[flag_one("name", ValueKind::Free), flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "replace"],
+        &[
+            BOX_ARG,
+            ("name", ValueKind::Free),
+            ("file", ValueKind::Path),
+        ],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "remove"],
+        &[BOX_ARG, ("name", ValueKind::Free)],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "diff"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "apply"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "rollback"],
+        &[BOX_ARG],
+        false,
+        &[
+            flag_one("generation", ValueKind::Number),
+            flag_switch("json"),
+        ],
+        "exec",
+    ),
+    cmd_def(
+        &["config", "discard"],
+        &[BOX_ARG],
+        false,
+        &[flag_switch("json")],
+        "exec",
+    ),
 ];
 
 /// CLI parse error (`Sandbox.Cli.Error`).
@@ -1080,7 +1216,15 @@ pub fn parse(tokens: &[String]) -> Result<Invocation, CliError> {
             return Err(CliError::BadValue((*field).to_string(), raw.clone()));
         }
     }
-    if let Some(extra) = args.get(command.args.len()) {
+    let req_len = command.args.len();
+    for (offset, (field, kind)) in command.optional_args.iter().enumerate() {
+        if let Some(raw) = args.get(req_len + offset)
+            && !accepts(*kind, raw)
+        {
+            return Err(CliError::BadValue((*field).to_string(), raw.clone()));
+        }
+    }
+    if let Some(extra) = args.get(req_len + command.optional_args.len()) {
         return Err(CliError::ExtraArgument(extra.clone()));
     }
 
@@ -1112,6 +1256,26 @@ pub fn pick(visible: &[(u64, String)], typed: &str) -> Result<u64, CliError> {
     }
 }
 
+fn format_command_synopsis(cmd: &CommandDef) -> String {
+    let name = cmd.words.join(" ");
+    let mut args: Vec<String> = cmd
+        .args
+        .iter()
+        .map(|(field, _)| format!("<{field}>"))
+        .collect();
+    args.extend(
+        cmd.optional_args
+            .iter()
+            .map(|(field, _)| format!("[<{field}>]")),
+    );
+    let rest = if cmd.rest { " [-- <cmd>...]" } else { "" };
+    if args.is_empty() {
+        format!("{name}{rest}")
+    } else {
+        format!("{name} {}{rest}", args.join(" "))
+    }
+}
+
 /// Renders a concise usage summary derived directly from [`COMMANDS`].
 #[must_use]
 pub fn render_help(program: &str) -> String {
@@ -1121,20 +1285,140 @@ pub fn render_help(program: &str) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "Commands:");
     for cmd in COMMANDS {
-        let name = cmd.words.join(" ");
-        let args: Vec<String> = cmd
-            .args
-            .iter()
-            .map(|(field, _)| format!("<{field}>"))
-            .collect();
-        let rest = if cmd.rest { " [-- <cmd>...]" } else { "" };
-        if args.is_empty() {
-            let _ = writeln!(out, "  {name}{rest}");
-        } else {
-            let _ = writeln!(out, "  {name} {}{rest}", args.join(" "));
-        }
+        let _ = writeln!(out, "  {}", format_command_synopsis(cmd));
     }
     let _ = writeln!(out, "  completions <bash|fish|zsh>");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Run `{program} <command> --help` for per-command arguments and flags."
+    );
+    out
+}
+
+/// Renders detailed per-command or command-group help derived from [`COMMANDS`].
+///
+/// Accepts 1 or 2 command words (exact names or unambiguous prefixes, mirroring
+/// [`parse`]). Returns `None` when `words` does not identify a known command or
+/// command group.
+#[must_use]
+pub fn render_command_help(program: &str, words: &[&str]) -> Option<String> {
+    use std::fmt::Write;
+
+    let first_raw = *words.first()?;
+    if first_raw == "completions" {
+        if words.len() > 1 {
+            return None;
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "Usage: {program} completions <bash|fish|zsh>");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Prints a shell completion script for `{program}` to standard output."
+        );
+        return Some(out);
+    }
+
+    let top_words: Vec<&str> = COMMANDS
+        .iter()
+        .filter_map(|cmd| cmd.words.first().copied())
+        .collect();
+    let first = resolve(&top_words, first_raw).ok()?;
+    let group: Vec<&CommandDef> = COMMANDS
+        .iter()
+        .filter(|cmd| cmd.words.first().copied() == Some(first))
+        .collect();
+
+    if let Some(&cmd) = group.iter().find(|cmd| cmd.words.len() == 1) {
+        return Some(render_single_command_help(program, cmd));
+    }
+
+    if let Some(&second_raw) = words.get(1) {
+        let sub_words: Vec<&str> = group
+            .iter()
+            .filter_map(|cmd| cmd.words.get(1).copied())
+            .collect();
+        let second = resolve(&sub_words, second_raw).ok()?;
+        let cmd = group.into_iter().find(|cmd| cmd.words == [first, second])?;
+        return Some(render_single_command_help(program, cmd));
+    }
+
+    // Two-word group requested without a subcommand (e.g. `aos sandbox config --help`).
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Usage: {program} {first} <subcommand> [args...] [flags...]"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Subcommands:");
+    for cmd in group {
+        let _ = writeln!(out, "  {}", format_command_synopsis(cmd));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Run `{program} {first} <subcommand> --help` for flags and argument formats."
+    );
+    Some(out)
+}
+
+fn render_single_command_help(program: &str, cmd: &CommandDef) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let flags_suffix = if cmd.flags.is_empty() {
+        ""
+    } else {
+        " [flags...]"
+    };
+    let _ = writeln!(
+        out,
+        "Usage: {program} {}{flags_suffix}",
+        format_command_synopsis(cmd)
+    );
+
+    if !cmd.args.is_empty() || !cmd.optional_args.is_empty() || cmd.rest {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Arguments:");
+        for (field, kind) in cmd.args {
+            let _ = writeln!(out, "  <{field}>  {}", kind.description());
+        }
+        for (field, kind) in cmd.optional_args {
+            let _ = writeln!(out, "  [<{field}>]  {} (optional)", kind.description());
+        }
+        if cmd.rest {
+            let _ = writeln!(out, "  [-- <cmd>...]  trailing verbatim command arguments");
+        }
+    }
+
+    if !cmd.flags.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Flags:");
+        let specs: Vec<(String, String)> = cmd
+            .flags
+            .iter()
+            .map(|flag| {
+                let left = match flag.value {
+                    Some(kind) => format!("--{} <{}>", flag.long, kind.placeholder()),
+                    None => format!("--{}", flag.long),
+                };
+                let mut right = match flag.value {
+                    Some(kind) => kind.description().to_string(),
+                    None => "boolean switch".to_string(),
+                };
+                if flag.many {
+                    right.push_str(" (repeatable)");
+                }
+                (left, right)
+            })
+            .collect();
+        let width = specs.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+        for (left, right) in specs {
+            let _ = writeln!(out, "  {left:<width$}  {right}");
+        }
+    }
+
     out
 }
 
@@ -1287,5 +1571,62 @@ pub fn generate_completions(bin_name: &str, shell: &str) -> Option<String> {
             Some(out)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, render_command_help, render_help};
+
+    #[test]
+    fn render_command_help_covers_single_group_two_word_and_completions() {
+        let create = render_command_help("aos sandbox", &["create"]).expect("create help");
+        assert!(create.contains("Usage: aos sandbox create <name> [flags...]"));
+        assert!(create.contains("--base <BASE>"));
+        assert!(create.contains("(repeatable)"));
+        assert!(create.contains("--json"));
+
+        let config_group =
+            render_command_help("aos sandbox", &["config"]).expect("config group help");
+        assert!(config_group.contains("Subcommands:"));
+        assert!(config_group.contains("config sync <sandbox>"));
+        assert!(config_group.contains("config rollback <sandbox>"));
+
+        let config_sync =
+            render_command_help("aos sandbox", &["config", "sync"]).expect("config sync help");
+        assert!(config_sync.contains("Usage: aos sandbox config sync <sandbox> [flags...]"));
+        assert!(config_sync.contains("--config <PATH>"));
+        assert!(config_sync.contains("--apply"));
+
+        let restore = render_command_help("aos sandbox", &["restore"]).expect("restore help");
+        assert!(restore.contains("[<name>]"));
+        assert!(restore.contains("--from-terrane <VALUE>"));
+
+        let completions =
+            render_command_help("aos sandbox", &["completions"]).expect("completions help");
+        assert!(completions.contains("completions <bash|fish|zsh>"));
+
+        assert!(render_command_help("aos sandbox", &["nonexistent"]).is_none());
+        assert!(render_help("aos sandbox").contains("--help"));
+    }
+
+    #[test]
+    fn structured_commands_accept_json_flag() {
+        for tokens in [
+            vec!["fork", "dev", "copy", "--json"],
+            vec!["hibernate", "dev", "--json"],
+            vec!["repair", "dev", "--dry-run", "--json"],
+            vec!["wait", "dev", "--for", "running", "--json"],
+            vec!["export", "path", "dev", "out", "--json"],
+        ] {
+            let owned: Vec<String> = tokens.into_iter().map(str::to_string).collect();
+            let parsed = parse(&owned).expect("command accepts --json");
+            assert!(
+                parsed
+                    .flags
+                    .iter()
+                    .any(|(name, val)| name == "json" && val.is_none())
+            );
+        }
     }
 }

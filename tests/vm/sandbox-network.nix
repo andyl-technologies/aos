@@ -26,7 +26,7 @@
     systemName = "server-sandbox-network";
   };
 
-  baseImage = "${pkgs.aos-sandbox-base-image}";
+  sandboxBase = "${pkgs.aos-sandbox-base}";
   pythonPkg = "${pkgs.python3}";
   pythonBin = "${pkgs.python3}/bin/python3";
 in
@@ -43,7 +43,7 @@ in
       import textwrap
       import time
 
-      BASE_IMAGE = ${builtins.toJSON baseImage}
+      SANDBOX_BASE = ${builtins.toJSON sandboxBase}
       PY_PKG = ${builtins.toJSON pythonPkg}
       PY = ${builtins.toJSON pythonBin}
 
@@ -178,17 +178,17 @@ in
       #    for Alice, plus `gamma` for Bob.
       alpha_id = int(run_as(
           "alice",
-          f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
+          f"aos-sandbox create alpha --base {shlex.quote(SANDBOX_BASE)} --root {shlex.quote(PY_PKG)} "
           "--dns off --disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
       beta_id = int(run_as(
           "alice",
-          f"aos-sandbox create beta --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
+          f"aos-sandbox create beta --base {shlex.quote(SANDBOX_BASE)} --root {shlex.quote(PY_PKG)} "
           "--dns on --publish 127.0.0.1:18080:8000 --disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
       gamma_id = int(run_as(
           "bob",
-          f"aos-sandbox create gamma --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
+          f"aos-sandbox create gamma --base {shlex.quote(SANDBOX_BASE)} --root {shlex.quote(PY_PKG)} "
           "--dns off --disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
 
@@ -427,13 +427,13 @@ in
       # Non-admin publishing non-loopback `0.0.0.0:18081:8000` MUST be refused!
       fail_as(
           "alice",
-          f"aos-sandbox create badpub --image {shlex.quote(BASE_IMAGE)} --publish 0.0.0.0:18081:8000",
+          f"aos-sandbox create badpub --base {shlex.quote(SANDBOX_BASE)} --publish 0.0.0.0:18081:8000",
       )
 
       # Admin publishing non-loopback `0.0.0.0:18082:8000` is allowed!
       run_as(
           "admin",
-          f"aos-sandbox create admpub --image {shlex.quote(BASE_IMAGE)} --publish 0.0.0.0:18082:8000",
+          f"aos-sandbox create admpub --base {shlex.quote(SANDBOX_BASE)} --publish 0.0.0.0:18082:8000",
       )
       run_as("admin", "aos-sandbox start admpub")
       run_as("admin", "aos-sandbox stop admpub")
@@ -442,7 +442,7 @@ in
       # Port conflict: a second sandbox publishing the SAME `127.0.0.1:18080:8000` MUST fail to start!
       run_as(
           "alice",
-          f"aos-sandbox create conflict --image {shlex.quote(BASE_IMAGE)} --publish 127.0.0.1:18080:8000",
+          f"aos-sandbox create conflict --base {shlex.quote(SANDBOX_BASE)} --publish 127.0.0.1:18080:8000",
       )
       fail_as("alice", "aos-sandbox start conflict")
       run_as("alice", "aos-sandbox remove conflict")

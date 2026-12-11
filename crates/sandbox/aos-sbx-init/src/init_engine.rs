@@ -237,7 +237,7 @@ fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
         env_cstrings.push(gen_path);
     }
     if let Ok(path_env) = CString::new(
-        "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     ) {
         env_cstrings.push(path_env);
     }

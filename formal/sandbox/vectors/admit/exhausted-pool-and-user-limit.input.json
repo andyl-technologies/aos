@@ -12,7 +12,7 @@
     "maxMemory": 268435456,
     "maxCpu": 100,
     "maxTasks": 64,
-    "images": [
+    "bases": [
       "/nix/store/base-image"
     ],
     "attachRoots": [

@@ -9,28 +9,28 @@ description = "Single-host Linux sandbox daemon, helpers, PID 1, and CLI for AOS
 workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+aos-activation = { workspace = true }
+aos-core = { workspace = true }
 aos-sandbox-core = { workspace = true }
 aos-sbx-init = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 ed25519-dalek = { workspace = true }
+hex = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mount", "net", "process", "termios", "thread"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-terrane-authz = { workspace = true }
-terrane-cache-core = { workspace = true }
+sha2 = { workspace = true }
 terrane-checkout = { workspace = true }
 terrane-core = { workspace = true }
 terrane-format = { workspace = true }
 terrane-host-ipc = { workspace = true }
 terrane-index = { workspace = true }
-terrane-mount = { workspace = true }
 terrane-pack = { workspace = true }
 terrane-store = { workspace = true }
-terrane-surfaces = { workspace = true }
-terrane-trust = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 zbus = { workspace = true }
@@ -73,3 +73,7 @@ path = "src/bin/aos_sbx_bind.rs"
 [[bin]]
 name = "aos-sbx-logs"
 path = "src/bin/aos_sbx_logs.rs"
+
+[[bin]]
+name = "aos-sandbox-ability-handler"
+path = "src/bin/aos_sandbox_ability_handler.rs"

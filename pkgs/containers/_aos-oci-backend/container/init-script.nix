@@ -13,6 +13,9 @@
   bakedRootsPath ? "${rootPrefix}/usr/lib/aos-container/baked-roots",
   deploymentPath ? null,
   defaultCommand ? ["/bin/bash"],
+  loadNixDb ? true,
+  validateStorePaths ? loadNixDb,
+  setupOnly ? false,
 }: let
   rootPath = path: "${rootPrefix}${path}";
   initPath = lib.makeBinPath [pkgs.nix pkgs.coreutils pkgs.findutils pkgs.grep pkgs.util-linux];
@@ -25,7 +28,11 @@ in ''
   #!${pkgs.bash}/bin/bash
   set -euo pipefail
 
-  prepare_only=0
+  prepare_only=${
+    if setupOnly
+    then "1"
+    else "0"
+  }
   if [ "''${1-}" = --setup-only ]; then
     [ "$#" -eq 1 ] || { printf 'aos-container-init: --setup-only takes no arguments\n' >&2; exit 1; }
     prepare_only=1
@@ -71,10 +78,14 @@ in ''
   }
 
   validate_embedded_inventory() {
+    ${lib.optionalString loadNixDb ''
     [ -r "$registration" ] \
       || fail "embedded closure registration is missing: $registration"
+  ''}
+    ${lib.optionalString validateStorePaths ''
     [ -r "$store_paths" ] \
       || fail "embedded closure inventory is missing: $store_paths"
+  ''}
     [ -r "$baked_roots" ] \
       || fail "embedded baked-root inventory is missing: $baked_roots"
 
@@ -89,8 +100,10 @@ in ''
       if [[ ! "$baked_root" =~ ^/nix/store/[0-9a-z]{32}-[^/]+$ ]]; then
         fail "embedded baked root is not a canonical store path: $baked_root"
       fi
-      grep -Fx "$baked_root" "$store_paths" >/dev/null \
-        || fail "baked root is absent from the embedded closure: $baked_root"
+      ${lib.optionalString validateStorePaths ''
+    grep -Fx "$baked_root" "$store_paths" >/dev/null \
+      || fail "baked root is absent from the embedded closure: $baked_root"
+  ''}
       [ -e "$root_prefix$baked_root" ] \
         || fail "baked root bytes are absent from the image: $baked_root"
       root_count=$((root_count + 1))
@@ -232,15 +245,17 @@ in ''
   mkdir -p "$gcroots_dir"
   reconcile_baked_roots
 
-  nix_store --init \
-    || fail "could not initialize the local Nix database; /nix must be writable"
-  nix_store --load-db < "$registration" \
-    || fail "could not load the embedded Nix registration into the local database"
+  ${lib.optionalString loadNixDb ''
+    nix_store --init \
+      || fail "could not initialize the local Nix database; /nix must be writable"
+    nix_store --load-db < "$registration" \
+      || fail "could not load the embedded Nix registration into the local database"
 
-  while IFS= read -r baked_root || [ -n "$baked_root" ]; do
-    nix_store --check-validity "$baked_root" \
-      || fail "registered baked root is invalid: $baked_root"
-  done < "$baked_roots"
+    while IFS= read -r baked_root || [ -n "$baked_root" ]; do
+      nix_store --check-validity "$baked_root" \
+        || fail "registered baked root is invalid: $baked_root"
+    done < "$baked_roots"
+  ''}
 
   # APM generations live below a directory Nix already scans as GC roots.
   # `/var/lib/profiles` is an image-authored symlink to this real directory.
@@ -253,7 +268,8 @@ in ''
     ${lib.escapeShellArg (rootPath "/root/.local/share/apm/remote")} \
     ${lib.escapeShellArg (rootPath "/root/.local/state/apm")} \
     ${lib.escapeShellArg (rootPath "/var/cache/apm")} \
-    ${lib.escapeShellArg (rootPath "/var/lib/apm")}
+    ${lib.escapeShellArg (rootPath "/var/lib/apm")} \
+    ${lib.escapeShellArg (rootPath "/var/lib/apm/container-runtime")}
 
   if [ "$store_writable" -ne 1 ]; then
     read_only_fresh=$(mktemp "$state_dir/.aos-container-read-only.fresh.XXXXXXXXXX") \

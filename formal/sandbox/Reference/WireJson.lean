@@ -135,7 +135,14 @@ def parseRequest (j : Json) : Except String Wire.Request := do
   | "job" => return .job (← id) (← j.getObjValAs? Nat "job") (← parseAction (← j.getObjVal? "action"))
   | "dial" => return .dial (← id) (← j.getObjValAs? Nat "port")
   | "snapshot" => return .snapshot (← id) (← name)
-  | "restore" => return .restore (← id) (← name)
+  | "snapshot-publish" => return .snapshotPublish (← id) (← name)
+  | "restore" =>
+    match textOpt j "name" with
+    | some n => return .restore (← id) n
+    | none =>
+      match j.getObjVal? "from_terrane" with
+      | .ok ft => return .restore (← id) (← textField ft "ref")
+      | .error _ => throw "missing restore name or from_terrane"
   | "snapshot-delete" => return .snapshotDelete (← id) (← name)
   | "roots" => return .roots (← id) (textItems j "add") (textItems j "remove")
   | "attach" =>
@@ -151,6 +158,7 @@ def parseRequest (j : Json) : Except String Wire.Request := do
   | "share" => return .share (← id) (← (items j "grants").mapM parseGrant)
   | "cache-clear" => .cacheClear <$> id
   | "repair" => .repair <$> id
+  | "config-sync" => .configSync <$> id
   | other => throw s!"unknown verb {other}"
 
 def opName : Lifecycle.Op → String

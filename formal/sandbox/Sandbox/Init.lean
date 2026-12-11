@@ -209,7 +209,7 @@ the spec's variables, and last the request's. -/
 def environment (spec : Spec) (account : Account) (command : Wire.Command) (term : Option Text) :
     List (Text × Value) :=
   let fixed : List (Text × Value) :=
-    [(t!"PATH", .literal t!"/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"),
+    [(t!"PATH", .literal t!"/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"),
      (t!"HOME", .literal account.home), (t!"USER", .literal account.name),
      (t!"LOGNAME", .literal account.name), (t!"SHELL", .literal account.shell),
      (t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")]

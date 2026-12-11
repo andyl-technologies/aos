@@ -65,8 +65,10 @@ impl SystemdClient {
 
     /// Starts the transient `systemd-nspawn` service for a sandbox, passing
     /// `exec_sock` via `ExtraFileDescriptors` so PID 1 inherits it as FD 3.
-    /// When `config_bind_ro` is `Some(spec)`, mounts the host-layered Nix
-    /// configuration directory read-only at `/run/host/config`.
+    /// When `has_host_config` is `true`, uses the extended 300-second startup
+    /// timeout for first-boot `/run/host/config/modules` convergence.
+    /// When `host_registry` points to an existing directory on the host,
+    /// bind-mounts it read-only at `/run/host/registry` for offline `apm install`.
     ///
     /// # Errors
     /// Returns an error if `StartTransientUnit` or waiting for the start job fails.
@@ -76,20 +78,13 @@ impl SystemdClient {
         spec: &Spec,
         nspawn_bin: &str,
         exec_sock: OwnedFd,
-        config_bind_ro: Option<&str>,
+        has_host_config: bool,
+        host_registry: Option<&str>,
     ) -> Result<(), String> {
         let unit_name = unit(host.id);
         let _ = self.reset_failed_unit(&unit_name).await;
 
-        let mut full_argv = Vec::new();
-        full_argv.push(nspawn_bin.to_string());
-        let mut rendered = unit_argv(host, spec);
-        if let Some(bind_spec) = config_bind_ro
-            && let Some(sep_idx) = rendered.iter().position(|arg| arg == "--")
-        {
-            rendered.insert(sep_idx, format!("--bind-ro={bind_spec}"));
-        }
-        full_argv.extend(rendered);
+        let full_argv = build_nspawn_argv(nspawn_bin, host, spec, host_registry);
 
         let mut props: Vec<(String, Value<'_>)> = Vec::new();
         let mut device_allow: Vec<(String, String)> = Vec::new();
@@ -150,8 +145,8 @@ impl SystemdClient {
         props.push(("ExtraFileDescriptors".to_string(), Value::from(extra_fds)));
 
         // Allow sufficient startup time for Phase-1/Phase-2 native abilities
-        // activation and optional first-boot `/run/host/config` convergence.
-        let timeout_usec: u64 = if config_bind_ro.is_some() {
+        // activation and optional first-boot `/run/host/config/modules` convergence.
+        let timeout_usec: u64 = if has_host_config {
             300_000_000
         } else {
             180_000_000
@@ -605,6 +600,35 @@ impl SystemdClient {
         }
         Err(format!("timed out waiting for systemd job on {unit_name}"))
     }
+}
+
+/// Builds the full `systemd-nspawn` argument vector, inserting an optional
+/// read-only `/run/host/registry` bind mount right before `--` when
+/// `host_registry` refers to an existing host directory.
+#[must_use]
+pub fn build_nspawn_argv(
+    nspawn_bin: &str,
+    host: &UnitHost,
+    spec: &Spec,
+    host_registry: Option<&str>,
+) -> Vec<String> {
+    let mut full_argv = Vec::new();
+    full_argv.push(nspawn_bin.to_string());
+    full_argv.extend(unit_argv(host, spec));
+
+    if let Some(dir) = host_registry
+        && !dir.is_empty()
+        && Path::new(dir).is_dir()
+    {
+        let bind_arg = format!("--bind-ro={dir}:/run/host/registry");
+        if let Some(sep_idx) = full_argv.iter().position(|arg| arg == "--") {
+            full_argv.insert(sep_idx, bind_arg);
+        } else {
+            full_argv.push(bind_arg);
+        }
+    }
+
+    full_argv
 }
 
 fn read_cgroup_metrics(cgroup: &str, obs: &mut ObservedUnit) {

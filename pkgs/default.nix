@@ -152,6 +152,10 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         pkgs = packageSet;
       }
     );
+  mkSandboxBase = import ./system/_aos-sandbox-guest/mk-sandbox-base.nix {
+    inherit lib ociTools;
+    pkgs = self;
+  };
 
   # Use stdenv's mkDerivation (includes cc-wrapper and tools in PATH),
   # wrapped to inject nuke-references into every package's buildDeps so
@@ -585,7 +589,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
       inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage mkAutotoolsPackage mkCmakePackage mkMesonPackage mkPythonPackage;
-      inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence;
+      inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence mkSandboxBase;
       inherit callPackage;
       inherit (lib) mkShell;
       inherit (cargoArtifactsSupport) mkCargoDummySource;

@@ -188,6 +188,18 @@ architecture, disk size, and base image (add `--json` for structured output).
 `aos vm stop` signals the recorded QEMU process (`--force` sends `SIGKILL`),
 and `aos vm rm` deletes a stopped VM's persistent disk and firmware state.
 
+## Choose between `aos vm`, `aos container`, and `aos sandbox`
+
+| Command | Boundary | Configuration & packages | Typical use |
+| --- | --- | --- | --- |
+| `aos vm` | Full QEMU/KVM virtual machine with its own kernel and UEFI disk | `host.nix` via QEMU `fw_cfg`, `apm` inside the VM | Testing full OS images, kernel/storage changes, or workloads requiring a separate kernel |
+| `aos container` | OCI image built from AOS package modules | Baked at build time via `pkgs.ociTools`, runtime mounts/env | Shipping services to container registries and external OCI runtimes |
+| `aos sandbox` | Single-host `systemd-nspawn` user/network/mount namespaces + XFS project quota | Shared `pkgs.mkSandboxBase` root tree, live `aos sandbox config`, `credential.deliver`, `store install` (`apm`/Nix), Terrane bases/snapshots | Fast isolated dev environments, untrusted builds, snapshots/forks, and agent tasks |
+
+For the full sandbox workflow, run `aos sandbox <command> --help` or read
+[Local sandboxes](sandbox.md). Both `aos --json sandbox <command>` and
+`aos sandbox <command> --json` emit machine-readable JSON.
+
 ## Choose output for people or automation
 
 Global output modes are explicit:
@@ -232,14 +244,16 @@ aos completions zsh > _aos
 aos completions fish > aos.fish
 ```
 
-The generated script covers the `aos` command tree by default. Generate `apm`
-completions directly with `apm completions`, or generate scripts for any
-installed binary via `aos completions --command`:
+The generated script covers the `aos` command tree by default — including every
+`aos sandbox` subcommand and flag derived from the formal sandbox CLI grammar.
+Generate `apm` completions directly with `apm completions`, or generate scripts
+for any installed binary via `aos completions --command`:
 
 ```sh
 apm completions bash > apm.bash
 aos completions bash --command apm > apm.bash
 aos completions bash --command apr > apr.bash
+aos completions bash --command aos-sandbox > aos-sandbox.bash
 ```
 
 ## Inspect documentation

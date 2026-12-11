@@ -42,11 +42,11 @@ pub async fn aos_main() {
         color,
     );
     if let Commands::Sandbox { args } = &cli.command {
-        let mut forwarded = args.clone();
-        if cli.json && !forwarded.iter().any(|a| a == "--json") {
-            forwarded.push("--json".to_string());
-        }
-        let code = aos_sandbox::cli_app::run_cli_with_name("aos sandbox", &forwarded);
+        let code = aos_sandbox::cli_app::run_cli_with_options(
+            "aos sandbox",
+            args,
+            aos_sandbox::cli_app::CliRunOptions { json: cli.json },
+        );
         process::exit(code);
     }
     if let Commands::Terrane { args } = &cli.command {

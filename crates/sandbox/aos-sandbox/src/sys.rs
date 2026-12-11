@@ -669,6 +669,35 @@ pub fn mount_idmapped_bind(
     noexec: bool,
     recursive: bool,
 ) -> io::Result<()> {
+    mount_idmapped_bind_with_beneath(
+        source,
+        target,
+        userns_fd,
+        read_only,
+        nosuid_nodev,
+        noexec,
+        recursive,
+        false,
+    )
+}
+
+/// Clones a mount tree via `open_tree(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`,
+/// applies optional ID-mapping and mount attributes, and attaches it onto
+/// `target` (optionally beneath an existing mount via `MOVE_MOUNT_BENEATH`).
+///
+/// # Errors
+/// Returns an I/O error if `open_tree`, `mount_setattr`, or `move_mount` fails.
+#[allow(clippy::too_many_arguments)]
+pub fn mount_idmapped_bind_with_beneath(
+    source: &Path,
+    target: &Path,
+    userns_fd: Option<BorrowedFd<'_>>,
+    read_only: bool,
+    nosuid_nodev: bool,
+    noexec: bool,
+    recursive: bool,
+    beneath: bool,
+) -> io::Result<()> {
     let mut flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
     if recursive {
         flags |= libc::AT_RECURSIVE as u32;
@@ -698,6 +727,7 @@ pub fn mount_idmapped_bind(
         nosuid_nodev,
         noexec,
         recursive,
+        beneath,
     )
 }
 
@@ -716,8 +746,7 @@ pub fn mount_idmapped_bind_fd(
     noexec: bool,
     recursive: bool,
 ) -> io::Result<()> {
-    let mut flags =
-        libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | (libc::AT_EMPTY_PATH as u32);
+    let mut flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | (libc::AT_EMPTY_PATH as u32);
     if recursive {
         flags |= libc::AT_RECURSIVE as u32;
     }
@@ -744,9 +773,11 @@ pub fn mount_idmapped_bind_fd(
         nosuid_nodev,
         noexec,
         recursive,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mount_idmapped_tree_fd(
     tree: OwnedFd,
     target: &Path,
@@ -755,8 +786,8 @@ fn mount_idmapped_tree_fd(
     nosuid_nodev: bool,
     noexec: bool,
     recursive: bool,
+    beneath: bool,
 ) -> io::Result<()> {
-
     let mut attr_set: u64 = 0;
     if read_only {
         attr_set |= 0x0000_0001; // MOUNT_ATTR_RDONLY
@@ -806,7 +837,7 @@ fn mount_idmapped_tree_fd(
         }
     }
 
-    move_mount_fd(tree.as_fd(), target, false)
+    move_mount_fd(tree.as_fd(), target, beneath)
 }
 
 /// Moves a detached mount FD onto `target`, optionally beneath an existing mount (`MOVE_MOUNT_BENEATH`).
@@ -1436,9 +1467,8 @@ pub fn open_under_allowed_roots_as_user(
                 // Verify traverse permission (`X_OK`) on directories.
                 if require_dir {
                     // SAFETY: Checking `X_OK` on `"."` inside the opened directory FD.
-                    let rc = unsafe {
-                        libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), libc::X_OK, 0)
-                    };
+                    let rc =
+                        unsafe { libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), libc::X_OK, 0) };
                     if rc != 0 {
                         // SAFETY: Exit child on missing search permission.
                         unsafe { libc::_exit(13) };

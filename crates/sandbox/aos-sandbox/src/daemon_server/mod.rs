@@ -1,0 +1,416 @@
+//! Socket-activated root daemon (`aos-sandboxd`).
+//!
+//! Keeps zero mutable state in memory between requests (aside from the
+//! ephemeral live-session host-caller correlation table in [`exec`]). Every
+//! connection reads one length-prefixed JSON frame, identifies the client via
+//! `SO_PEERCRED`, opens and validates `/etc/aos/sandbox/policy.json`, and runs
+//! locks -> checks -> audit -> changes -> reply in the exact order specified by
+//! `Sandbox.Daemon`.
+//!
+//! # Submodules
+//! - [`context`]: per-request [`RequestCtx`](context::RequestCtx), audit helpers, and sandbox lock/authz guards.
+//! - [`helpers`]: privileged `aos-sbx-*` helper runners and store/bind sync wrappers.
+//! - [`identity`]: host peer credential resolution and guest `/etc/passwd` + `/etc/group` lookup.
+//! - [`config_modules`]: host-layered Nix configuration module validation and atomic persistence.
+//! - [`create_fork`]: `create`, dry-run admission, seeding, and `fork`.
+//! - [`activation`]: strict resource activation/teardown, secret staging, and startup recovery.
+//! - [`lifecycle`]: `start`, `stop`, `repair`, `freeze`, `thaw`, `remove`, and `wait`.
+//! - [`observe`]: `list`, `limits`, `status`, `stats`, `logs`, `events`, `sessions`, `access`, and `share`.
+//! - [`exec`]: `exec`, `job`, `dial`, and session registry.
+//! - [`storage`]: `snapshot`, `restore`, `snapshot-delete`, `snapshots`, `roots`, `attach`, `detach`, and `cache-clear`.
+//! - [`exports`]: `export`, Terrane publish, `export-delete`, `export-view`, and `exports`.
+//! - [`configure_net`]: `configure`, `allow`, `deny`, and `aos-sbx-net` firewall helpers.
+
+mod activation;
+mod config_modules;
+mod configure_net;
+mod context;
+mod create_fork;
+mod exec;
+mod exports;
+mod helpers;
+mod identity;
+mod lifecycle;
+mod observe;
+mod storage;
+
+use std::fs;
+use std::io;
+use std::os::fd::{AsFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use aos_sandbox_core::authz::{Response, is_host};
+use aos_sandbox_core::layout::{POLICY_PATH, RUN_ROOT, STATE_ROOT, daemon_socket};
+use aos_sandbox_core::report::AuditRecord;
+use aos_sandbox_core::wire::{Request, RequestKind, WireResult};
+use serde_json::json;
+
+use crate::audit::{AUDIT_JOURNAL_SOCKET, write_audit};
+use crate::ipc::{FrameError, read_json_frame, write_json_frame};
+use crate::state::load_host_policy;
+use crate::sys::peer_cred;
+use crate::systemd::SystemdClient;
+
+use context::{AuditLogger, RequestCtx};
+pub use identity::{
+    ResolvedGuestIdentity, resolve_guest_identity_from_root, select_login_shell_argv,
+};
+
+/// Daemon runtime configuration resolved from environment or defaults.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Path to `/etc/aos/sandbox/policy.json`.
+    pub policy_path: PathBuf,
+    /// Path to `/run/aos-sandbox/daemon.sock`.
+    pub socket_path: PathBuf,
+    /// Path to the `aos-audit` journald socket.
+    pub audit_socket: PathBuf,
+    /// Path to `systemd-nspawn`.
+    pub nspawn_bin: String,
+    /// Path to `systemd-socket-proxyd`.
+    pub socket_proxyd_bin: String,
+    /// Fixed PATH for helper executables.
+    pub helper_path: String,
+}
+
+impl DaemonConfig {
+    /// Builds configuration from environment overrides and canonical defaults.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            policy_path: PathBuf::from(
+                std::env::var("AOS_SANDBOX_POLICY").unwrap_or_else(|_| POLICY_PATH.to_string()),
+            ),
+            socket_path: PathBuf::from(
+                std::env::var("AOS_SANDBOX_SOCKET").unwrap_or_else(|_| daemon_socket()),
+            ),
+            audit_socket: PathBuf::from(
+                std::env::var("AOS_SANDBOX_AUDIT_SOCKET")
+                    .unwrap_or_else(|_| AUDIT_JOURNAL_SOCKET.to_string()),
+            ),
+            nspawn_bin: std::env::var("AOS_SANDBOX_NSPAWN")
+                .unwrap_or_else(|_| "systemd-nspawn".to_string()),
+            socket_proxyd_bin: std::env::var("AOS_SANDBOX_SOCKET_PROXYD")
+                .unwrap_or_else(|_| "systemd-socket-proxyd".to_string()),
+            helper_path: std::env::var("AOS_SANDBOX_HELPER_PATH")
+                .or_else(|_| std::env::var("PATH"))
+                .unwrap_or_else(|_| "/run/current-system/sw/bin".to_string()),
+        }
+    }
+}
+
+/// Starts `aos-sandboxd`: runs startup crash recovery, then serves client connections.
+///
+/// # Errors
+/// Returns an error if listener creation or systemd connection fails.
+pub async fn run_daemon(config: DaemonConfig) -> Result<(), String> {
+    fs::create_dir_all(Path::new(STATE_ROOT).join("sandboxes"))
+        .map_err(|e| format!("create state root: {e}"))?;
+    let _ = fs::set_permissions(STATE_ROOT, fs::Permissions::from_mode(0o700));
+    fs::create_dir_all(RUN_ROOT).map_err(|e| format!("create run root: {e}"))?;
+    let _ = fs::set_permissions(RUN_ROOT, fs::Permissions::from_mode(0o755));
+
+    let config = Arc::new(config);
+    let systemd = Arc::new(SystemdClient::connect().await?);
+    activation::recover_on_startup(&config, &systemd).await;
+
+    let std_listener =
+        acquire_listener(&config.socket_path).map_err(|e| format!("bind daemon socket: {e}"))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set listener nonblocking: {e}"))?;
+    let listener = tokio::net::UnixListener::from_std(std_listener)
+        .map_err(|e| format!("wrap async unix listener: {e}"))?;
+    let rt_handle = tokio::runtime::Handle::current();
+
+    loop {
+        let (tokio_stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("accept client: {err}")),
+        };
+        let std_stream = match tokio_stream.into_std() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("aos-sandboxd: convert client stream: {err}");
+                continue;
+            }
+        };
+        if let Err(err) = std_stream.set_nonblocking(false) {
+            eprintln!("aos-sandboxd: set client stream blocking: {err}");
+            continue;
+        }
+        let cfg = Arc::clone(&config);
+        let sys = Arc::clone(&systemd);
+        let handle = rt_handle.clone();
+        // Run each connection on its own blocking thread driven by the shared
+        // Tokio runtime so long-lived `wait`, `logs --follow`, and `create --seed`
+        // connections never head-of-line block other clients.
+        std::thread::spawn(move || {
+            if let Err(err) = handle.block_on(handle_connection(&cfg, &sys, std_stream)) {
+                eprintln!("aos-sandboxd: connection error: {err}");
+            }
+        });
+    }
+}
+
+fn acquire_listener(socket_path: &Path) -> io::Result<UnixListener> {
+    // Check systemd socket activation (`LISTEN_FDS`).
+    if let Ok(fds_str) = std::env::var("LISTEN_FDS")
+        && fds_str.trim().parse::<u32>().ok() == Some(1)
+    {
+        // SAFETY: Systemd passed listening socket on FD 3 (`SD_LISTEN_FDS_START`).
+        return Ok(unsafe { UnixListener::from_raw_fd(3) });
+    }
+
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if socket_path.exists() {
+        let _ = fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o666))?;
+    Ok(listener)
+}
+
+async fn handle_connection(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    mut stream: UnixStream,
+) -> Result<(), String> {
+    let cred = peer_cred(stream.as_fd()).map_err(|e| format!("SO_PEERCRED: {e}"))?;
+    let raw_req = match read_json_frame(&mut stream) {
+        Ok(val) => val,
+        Err(FrameError::TooLarge(_)) | Err(FrameError::Eof) => return Ok(()),
+        Err(_) => {
+            let audit = AuditRecord {
+                verb: "invalid".to_string(),
+                sandbox: None,
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            };
+            let reply = if write_audit(&config.audit_socket, &audit).is_err() {
+                json!({"version": 1, "result": "unavailable"})
+            } else {
+                json!({"version": 1, "result": "invalid"})
+            };
+            let _ = write_json_frame(&mut stream, &reply);
+            return Ok(());
+        }
+    };
+
+    let policy = match load_host_policy(Some(&config.policy_path)) {
+        Ok(pol) => pol,
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut stream,
+                &json!({"version": 1, "result": "unavailable", "message": err.to_string()}),
+            );
+            return Ok(());
+        }
+    };
+
+    let (peer_home, peer) = identity::resolve_host_peer(cred);
+    let request = match Request::from_json(&raw_req) {
+        Ok(req) => req,
+        Err(_) => {
+            let audit = AuditRecord {
+                verb: "invalid".to_string(),
+                sandbox: None,
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Invalid,
+                created: None,
+                detail: None,
+            };
+            let reply = if write_audit(&config.audit_socket, &audit).is_err() {
+                json!({"version": 1, "result": "unavailable"})
+            } else {
+                json!({"version": 1, "result": "invalid"})
+            };
+            let _ = write_json_frame(&mut stream, &reply);
+            return Ok(());
+        }
+    };
+
+    let authz_pol = policy.authz_policy();
+    // Global host-peer gate: sandbox UIDs are always denied before any state inspection.
+    if !is_host(&authz_pol, &peer) {
+        let audit = AuditLogger::new(&config.audit_socket);
+        let reply = audit.audit_and_reply(
+            AuditRecord {
+                verb: request.verb().to_string(),
+                sandbox: target_sandbox_id(&request),
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Decided(Response::Denied),
+                created: None,
+                detail: None,
+            },
+            json!({"version": 1, "result": "denied"}),
+        );
+        let _ = write_json_frame(&mut stream, &reply);
+        return Ok(());
+    }
+
+    let ctx = RequestCtx::new(config, &policy, cred, peer, peer_home, systemd, &raw_req);
+    dispatch_request(&ctx, request, &mut stream).await
+}
+
+async fn dispatch_request(
+    ctx: &RequestCtx<'_>,
+    request: Request,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    match request {
+        Request::List => observe::handle_list(ctx, stream).await?,
+        Request::Limits => observe::handle_limits(ctx, stream),
+        Request::Create { spec, grants, seed } => {
+            create_fork::handle_create(ctx, spec, grants, seed, stream)?;
+        }
+        Request::Fork { id, name, .. } => create_fork::handle_fork(ctx, id, name, stream).await?,
+        Request::Start { id, .. } => lifecycle::handle_start(ctx, id, stream).await?,
+        Request::Stop(id) => lifecycle::handle_stop(ctx, id, stream).await?,
+        Request::Repair(id) => lifecycle::handle_repair(ctx, id, stream).await?,
+        Request::Freeze(id) => lifecycle::handle_freeze(ctx, id, stream).await?,
+        Request::Thaw(id) => lifecycle::handle_thaw(ctx, id, stream).await?,
+        Request::Remove(id) => lifecycle::handle_remove(ctx, id, stream).await?,
+        Request::Status(id) => observe::handle_status(ctx, id, stream).await?,
+        Request::Stats(id) => observe::handle_stats(ctx, id, stream).await?,
+        Request::Access(id) => observe::handle_access(ctx, id, stream).await?,
+        Request::Sessions(id) => observe::handle_sessions(ctx, id, stream).await?,
+        Request::Wait(id) => lifecycle::handle_wait(ctx, id, stream).await?,
+        Request::Snapshots(id) => storage::handle_snapshots(ctx, id, stream).await?,
+        Request::Exports(id) => exports::handle_exports(ctx, id, stream).await?,
+        Request::Exec { id, command } => exec::handle_exec(ctx, id, command, stream).await?,
+        Request::Job { id, job, action } => exec::handle_job(ctx, id, job, action, stream).await?,
+        Request::Dial { id, port } => exec::handle_dial(ctx, id, port, stream).await?,
+        Request::Logs(id) => observe::handle_logs(ctx, id, stream).await?,
+        Request::Events(id) => observe::handle_events(ctx, id, stream).await?,
+        Request::Snapshot { id, name } => storage::handle_snapshot(ctx, id, name, stream).await?,
+        Request::SnapshotPublish { id, name } => {
+            storage::handle_snapshot_publish(ctx, id, name, stream).await?;
+        }
+        Request::Restore { id, name } => storage::handle_restore(ctx, id, name, stream).await?,
+        Request::SnapshotDelete { id, name } => {
+            storage::handle_snapshot_delete(ctx, id, name, stream).await?;
+        }
+        Request::CacheClear(id) => storage::handle_cache_clear(ctx, id, stream).await?,
+        Request::Share { id, grants } => observe::handle_share(ctx, id, grants, stream).await?,
+        Request::Configure { id, spec } => {
+            configure_net::handle_configure(ctx, id, spec, stream).await?;
+        }
+        Request::ConfigSync(id) => {
+            configure_net::handle_config_sync(ctx, id, stream).await?;
+        }
+        Request::Roots { id, add, remove } => {
+            storage::handle_roots(ctx, id, add, remove, stream).await?;
+        }
+        Request::Attach {
+            id,
+            attachment,
+            replace,
+        } => storage::handle_attach(ctx, id, attachment, replace, stream).await?,
+        Request::Detach { id, name } => storage::handle_detach(ctx, id, name, stream).await?,
+        Request::Export { id, name, subpath } => {
+            exports::handle_export(ctx, id, name, subpath, stream).await?;
+        }
+        Request::ExportDelete { id, name } => {
+            exports::handle_export_delete(ctx, id, name, stream).await?;
+        }
+        Request::ExportView { id, name } => {
+            exports::handle_export_view(ctx, id, name, stream).await?;
+        }
+        Request::Allow { id, rule } => configure_net::handle_allow(ctx, id, rule, stream).await?,
+        Request::Deny { id, rule } => configure_net::handle_deny(ctx, id, rule, stream).await?,
+    }
+
+    Ok(())
+}
+
+fn target_sandbox_id(req: &Request) -> Option<u64> {
+    match req.kind() {
+        RequestKind::Operate(id, _) | RequestKind::Share(id) => Some(id),
+        RequestKind::Global | RequestKind::Create => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unit_sandbox_id_extracts_numeric_prefix() {
+        assert_eq!(
+            activation::parse_unit_sandbox_id("aos-sandbox-42.service"),
+            Some(42)
+        );
+        assert_eq!(
+            activation::parse_unit_sandbox_id("aos-sandbox-7-pub-0.socket"),
+            Some(7)
+        );
+        assert_eq!(
+            activation::parse_unit_sandbox_id("other-unit.service"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_config_modules_accepts_valid_and_rejects_invalid() {
+        assert_eq!(config_modules::parse_config_modules(None).unwrap(), None);
+
+        let valid = json!([
+            {"name": "00-host-net.nix", "content": "{ }"},
+            {"name": "00-host-user.nix", "content": "{ }"}
+        ]);
+        let parsed = config_modules::parse_config_modules(Some(&valid))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.len(), 2);
+
+        let bad_name = json!([{"name": "evil.nix", "content": "{ }"}]);
+        assert!(config_modules::parse_config_modules(Some(&bad_name)).is_err());
+
+        let dup = json!([
+            {"name": "00-host-a.nix", "content": "{}"},
+            {"name": "00-host-a.nix", "content": "{}"}
+        ]);
+        assert!(config_modules::parse_config_modules(Some(&dup)).is_err());
+    }
+
+    #[test]
+    fn extract_supplied_secrets_decodes_base64_entries() {
+        let req = json!({
+            "secrets": {
+                "api_key": "aGVsbG8=",
+                "ignored": "!!!not-base64!!!"
+            }
+        });
+        let map = activation::extract_supplied_secrets(&req);
+        assert_eq!(
+            map.get("api_key").map(Vec::as_slice),
+            Some(b"hello".as_slice())
+        );
+        assert!(!map.contains_key("ignored"));
+    }
+
+    #[test]
+    fn target_sandbox_id_matches_request_kind() {
+        assert_eq!(target_sandbox_id(&Request::List), None);
+        assert_eq!(target_sandbox_id(&Request::Status(9)), Some(9));
+        assert_eq!(
+            target_sandbox_id(&Request::Share {
+                id: 12,
+                grants: Vec::new()
+            }),
+            Some(12)
+        );
+    }
+}

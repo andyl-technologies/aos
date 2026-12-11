@@ -137,6 +137,14 @@ struct Cli {
     /// Number of worker threads serving /dev/fuse requests.
     #[arg(long, default_value_t = 4)]
     workers: usize,
+
+    /// Owner UID reported on FUSE inodes and mount options (e.g. sandbox slot uid_first).
+    #[arg(long)]
+    uid: Option<u32>,
+
+    /// Owner GID reported on FUSE inodes and mount options (e.g. sandbox slot gid_first).
+    #[arg(long)]
+    gid: Option<u32>,
 }
 
 fn validate_inherited_fuse_fd(raw_fd: i32) -> Result<OwnedFd, String> {
@@ -232,6 +240,8 @@ fn start_mounted_generation(
         owns_lease: lease.owns_lease(),
         passthrough: cli.passthrough,
         workers: cli.workers.max(1),
+        uid: cli.uid.unwrap_or(0),
+        gid: cli.gid.unwrap_or(0),
     };
     let server = Arc::new(
         FuseServer::with_lease(index, config, Arc::clone(cache), lease)
@@ -240,7 +250,9 @@ fn start_mounted_generation(
     let shutdown = server.shutdown_handle();
 
     // SAFETY: `getuid` and `getgid` are thread-safe, infallible POSIX queries.
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let (default_uid, default_gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let uid = cli.uid.unwrap_or(default_uid);
+    let gid = cli.gid.unwrap_or(default_gid);
 
     match mount_fuse_detached(fuse_fd.as_fd(), 0o040_555, uid, gid) {
         Ok(detached) => {
@@ -325,6 +337,8 @@ fn run_inherited_fd(
         owns_lease: lease.owns_lease(),
         passthrough: cli.passthrough,
         workers: cli.workers.max(1),
+        uid: cli.uid.unwrap_or(0),
+        gid: cli.gid.unwrap_or(0),
     };
     let server = Arc::new(
         FuseServer::with_lease(index, config, cache, lease)
