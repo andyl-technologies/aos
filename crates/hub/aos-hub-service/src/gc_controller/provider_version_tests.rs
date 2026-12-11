@@ -595,3 +595,65 @@ async fn gc_controller_run_due_cascades_exhausted_jobs_and_reaps_stale_retention
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn reclaimed_deletion_job_re_dispatches_same_request_id_with_higher_claim_epoch() {
+    let db = deletion_fixture().await;
+    let first_claim = db
+        .claim_cache_gc_deletion_job_owned(
+            1,
+            "delete-job",
+            1,
+            "req-initial-crash",
+            "dead-worker",
+            200,
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_claim.attempt_count, 1);
+    assert_eq!(first_claim.claim_epoch, 1);
+
+    let recorded = Arc::new(Mutex::new(None));
+    let db = Arc::new(db);
+    let controller = crate::gc_controller::CacheGcDeletionController::with_owner_token(
+        Arc::clone(&db),
+        Arc::new(RecordingStorage(Arc::clone(&recorded))),
+        "live-worker",
+    );
+
+    // Before lease expiry, the live worker skips the claimed job.
+    assert_eq!(controller.run_due(199, 10).await.unwrap().examined, 0);
+
+    // At lease expiry, run_due reclaims the job without burning attempt_count,
+    // claims it under claim_epoch = 2, and re-dispatches the exact same request_id.
+    let stats = controller.run_due(200, 10).await.unwrap();
+    assert_eq!(stats.failed, 1);
+    assert!(recorded.lock().unwrap().is_some());
+    let receipt = db
+        .object_deletion_attempt_receipt("req-initial-crash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "finalized");
+    assert_eq!(receipt.attempt_number, 1);
+    let receipt_count: i64 = db
+        .fixture_backend()
+        .query_opt(
+            "SELECT COUNT(*) FROM object_deletion_attempt_receipts WHERE job_id = 'delete-job'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(receipt_count, 1);
+    let job = db
+        .object_deletion_job(1, "delete-job")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.attempt_count, 1);
+    assert_eq!(job.claim_epoch, 2);
+}

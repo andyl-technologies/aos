@@ -36,13 +36,39 @@ pub struct DeletionControllerStats {
 pub struct CacheGcDeletionController {
     db: Arc<Database>,
     storage: Arc<dyn SurfaceWriteProvider>,
+    owner_token: String,
 }
 
 impl CacheGcDeletionController {
-    /// Builds a controller over shared database and placement-write ports.
+    /// Builds a controller over shared database and placement-write ports with
+    /// a fresh unique lease owner token.
     #[must_use]
     pub fn new(db: Arc<Database>, storage: Arc<dyn SurfaceWriteProvider>) -> Self {
-        Self { db, storage }
+        Self {
+            db,
+            storage,
+            owner_token: format!("gc-del-{}", uuid::Uuid::new_v4().simple()),
+        }
+    }
+
+    /// Builds a controller with an explicit durable lease owner token.
+    #[must_use]
+    pub fn with_owner_token(
+        db: Arc<Database>,
+        storage: Arc<dyn SurfaceWriteProvider>,
+        owner_token: impl Into<String>,
+    ) -> Self {
+        Self {
+            db,
+            storage,
+            owner_token: owner_token.into(),
+        }
+    }
+
+    /// Returns this controller's durable worker lease owner token.
+    #[must_use]
+    pub fn owner_token(&self) -> &str {
+        &self.owner_token
     }
 
     /// Processes up to `limit` due or crash-recoverable jobs.
@@ -56,6 +82,10 @@ impl CacheGcDeletionController {
         let _ = self
             .db
             .reclaim_stale_cache_gc_deletion_jobs(now, limit)
+            .await?;
+        let _ = self
+            .db
+            .settle_expired_object_deletion_receipts(None, now, limit)
             .await?;
         let _ = self
             .db
@@ -99,53 +129,85 @@ impl CacheGcDeletionController {
                 .context("running deletion job has no durable request receipt")?
         } else {
             let request_id = deletion_request_id(&job);
+            let lease_expires_at =
+                now.saturating_add(aos_hub_db::db::CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS);
             job = self
                 .db
-                .claim_cache_gc_deletion_job(
+                .claim_cache_gc_deletion_job_owned(
                     job.cache_id,
                     &job.job_id,
                     job.resource_version,
                     &request_id,
+                    &self.owner_token,
+                    lease_expires_at,
                     now,
                 )
                 .await?;
+            // Fetch the active attempt receipt rather than indexing by
+            // `request_id` so reclaimed attempts reuse their original
+            // `request_id` without minting a duplicate request (`CACHE-7`).
             self.db
-                .object_deletion_attempt_receipt(&request_id)
+                .current_object_deletion_attempt_receipt(job.cache_id, &job.job_id)
                 .await?
                 .context("claimed deletion request receipt disappeared")?
         };
 
         let receipt = if receipt.state == "requested" {
             let response = self.perform_backend_delete(&receipt).await;
-            self.db
-                .record_object_deletion_attempt_response(&RecordObjectDeletionAttemptResponse {
-                    request_id: receipt.request_id.clone(),
-                    cache_id: receipt.cache_id,
-                    job_id: receipt.job_id.clone(),
-                    outcome: response.0,
-                    response_etag: response.1,
-                    response_hash: response.2,
-                    response_size: response.3,
-                    error_class: response.4,
-                    response_detail: response.5,
-                    responded_at: now,
-                })
-                .await?
+            let record = RecordObjectDeletionAttemptResponse {
+                request_id: receipt.request_id.clone(),
+                cache_id: receipt.cache_id,
+                job_id: receipt.job_id.clone(),
+                outcome: response.0,
+                response_etag: response.1,
+                response_hash: response.2,
+                response_size: response.3,
+                error_class: response.4,
+                response_detail: response.5,
+                responded_at: now,
+            };
+            if let Some(owner) = job.lease_owner.as_deref()
+                && job.claim_epoch > 0
+            {
+                self.db
+                    .record_object_deletion_attempt_response_owned(&record, owner, job.claim_epoch)
+                    .await?
+            } else {
+                self.db
+                    .record_object_deletion_attempt_response(&record)
+                    .await?
+            }
         } else {
             receipt
         };
 
         match receipt.outcome.as_deref() {
             Some("deleted" | "not_found") => {
-                self.db
-                    .succeed_cache_gc_deletion_job(
-                        job.cache_id,
-                        &job.job_id,
-                        job.resource_version,
-                        &receipt.request_id,
-                        now,
-                    )
-                    .await?;
+                if let Some(owner) = job.lease_owner.as_deref()
+                    && job.claim_epoch > 0
+                {
+                    self.db
+                        .succeed_cache_gc_deletion_job_owned(
+                            job.cache_id,
+                            &job.job_id,
+                            job.resource_version,
+                            owner,
+                            job.claim_epoch,
+                            &receipt.request_id,
+                            now,
+                        )
+                        .await?;
+                } else {
+                    self.db
+                        .succeed_cache_gc_deletion_job(
+                            job.cache_id,
+                            &job.job_id,
+                            job.resource_version,
+                            &receipt.request_id,
+                            now,
+                        )
+                        .await?;
+                }
                 Ok(true)
             }
             Some("precondition_failed" | "backend_error") => {
@@ -160,21 +222,42 @@ impl CacheGcDeletionController {
                     job.attempt_count,
                 );
                 let next_attempt_at = now.checked_add(delay).unwrap_or(i64::MAX);
-                self.db
-                    .fail_cache_gc_deletion_job(
-                        job.cache_id,
-                        &job.job_id,
-                        job.resource_version,
-                        &receipt.request_id,
-                        receipt.error_class.as_deref().unwrap_or("backend_error"),
-                        receipt
-                            .response_detail
-                            .as_deref()
-                            .unwrap_or("physical deletion failed"),
-                        next_attempt_at,
-                        now,
-                    )
-                    .await?;
+                let error_class = receipt.error_class.as_deref().unwrap_or("backend_error");
+                let error_detail = receipt
+                    .response_detail
+                    .as_deref()
+                    .unwrap_or("physical deletion failed");
+                if let Some(owner) = job.lease_owner.as_deref()
+                    && job.claim_epoch > 0
+                {
+                    self.db
+                        .fail_cache_gc_deletion_job_owned(
+                            job.cache_id,
+                            &job.job_id,
+                            job.resource_version,
+                            owner,
+                            job.claim_epoch,
+                            &receipt.request_id,
+                            error_class,
+                            error_detail,
+                            next_attempt_at,
+                            now,
+                        )
+                        .await?;
+                } else {
+                    self.db
+                        .fail_cache_gc_deletion_job(
+                            job.cache_id,
+                            &job.job_id,
+                            job.resource_version,
+                            &receipt.request_id,
+                            error_class,
+                            error_detail,
+                            next_attempt_at,
+                            now,
+                        )
+                        .await?;
+                }
                 Ok(false)
             }
             _ => anyhow::bail!("deletion attempt has no final backend outcome"),
