@@ -1,9 +1,9 @@
 //! Handles hub authentication and local profile management commands.
 
 use crate::cli::HubProfileCmd;
-use crate::commands::hub::output::{format_aligned_table, print_hub_json};
+use crate::commands::hub::output::print_hub_json;
 use anyhow::Result;
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{Printer, format_table};
 
 /// Handles `aos hub login` through device authorization or explicit bootstrap.
 ///
@@ -100,7 +100,7 @@ pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> 
                     ]
                 })
                 .collect::<Vec<_>>();
-            for line in format_aligned_table(
+            for line in format_table(
                 &[
                     "ORIGIN",
                     "ACTIVE",

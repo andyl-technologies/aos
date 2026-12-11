@@ -8,7 +8,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use console::Style;
 use indicatif::ProgressDrawTarget;
 
 use super::format::{format_bytes, format_size, format_table};
@@ -143,14 +142,12 @@ fn hidden_progress_does_not_attach_to_multi_progress() {
 
 #[test]
 fn table_aligns_multibyte_utf8_cells_by_display_width() {
-    let style = Style::new();
     let lines = format_table(
         &["Name", "Status"],
         &[
             vec!["café".to_string(), "ok".to_string()],
             vec!["plain".to_string(), "ready".to_string()],
         ],
-        &style,
     );
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0], "Name   Status");

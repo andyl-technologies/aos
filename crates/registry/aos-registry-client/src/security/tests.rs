@@ -1,9 +1,7 @@
 //! Unit tests for registry signing keys, trust stores, and SSH signature verification.
 
 use super::*;
-use aos_nar::cache::{
-    NarCompression, NarInfoSigner, StaticNarInfoInput, render_static_narinfo,
-};
+use aos_nar::cache::{NarCompression, NarInfoSigner, StaticNarInfoInput, render_static_narinfo};
 use aos_nar::info;
 use tempfile::TempDir;
 
@@ -43,7 +41,7 @@ fn same_ed25519_key_material_verifies_git_tag_and_narinfo_sig() {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let raw_public_key = signing_key.verifying_key().to_bytes();
     let ssh_public_b64 = keypair.public_key_base64();
-    let nix_public_b64 = base64::engine::general_purpose::STANDARD.encode(raw_public_key);
+    let nix_public_b64 = aos_core::encoding::encode_base64(&raw_public_key);
 
     let aos_trust_key = keypair.trust_key_line(registry);
     let nix_trusted_public_key = format!("{registry}:{nix_public_b64}");
@@ -91,11 +89,9 @@ fn same_ed25519_key_material_verifies_git_tag_and_narinfo_sig() {
             "release 1.0.0",
         ],
     );
-    assert!(
-        verify_tag_signature(&repo, "1.0.0", std::slice::from_ref(&aos_trust_key)).unwrap()
-    );
+    assert!(verify_tag_signature(&repo, "1.0.0", std::slice::from_ref(&aos_trust_key)).unwrap());
 
-    let signer_secret_b64 = base64::engine::general_purpose::STANDARD.encode(seed);
+    let signer_secret_b64 = aos_core::encoding::encode_base64(&seed);
     let signer =
         NarInfoSigner::from_key_content(&format!("{registry}:{signer_secret_b64}")).unwrap();
     let refs = vec!["/nix/store/ref111-libc".to_string()];
@@ -115,9 +111,7 @@ fn same_ed25519_key_material_verifies_git_tag_and_narinfo_sig() {
     let (sig_name, sig_b64) = parsed.signatures[0].split_once(':').unwrap();
     assert_eq!(sig_name, registry);
 
-    let signature_bytes = base64::engine::general_purpose::STANDARD
-        .decode(sig_b64)
-        .unwrap();
+    let signature_bytes = aos_core::encoding::decode_base64_canonical(sig_b64).unwrap();
     let signature = ed25519_dalek::Signature::try_from(signature_bytes.as_slice()).unwrap();
     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&raw_public_key).unwrap();
     let fingerprint_refs = vec!["/nix/store/ref111-libc".to_string()];

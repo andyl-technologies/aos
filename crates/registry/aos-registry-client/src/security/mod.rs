@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aos_sshsig::TrustedEd25519Key;
-use base64::Engine;
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 
@@ -774,13 +772,10 @@ pub fn parse_signing_key(key_str: &str) -> Result<(String, String, String)> {
 /// the decoded key bytes.  If the key cannot be decoded, the hash is
 /// computed over the raw base64 string instead.
 pub fn key_fingerprint(public_key: &str) -> String {
-    let engine = base64::engine::general_purpose::STANDARD;
-    let bytes = engine
-        .decode(public_key)
+    let bytes = aos_core::encoding::decode_base64_canonical(public_key)
         .unwrap_or_else(|_| public_key.as_bytes().to_vec());
 
-    let hash = Sha256::digest(&bytes);
-    let full_hex = hex::encode(hash);
+    let full_hex = aos_core::digest::sha256_hex(&bytes);
     full_hex[..8].to_string()
 }
 
