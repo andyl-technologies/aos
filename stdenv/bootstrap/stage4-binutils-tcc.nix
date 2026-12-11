@@ -16,6 +16,8 @@
   diffutils, # Output of stage4-diffutils-tcc.nix
   gnumake, # GNU Make 3.79.1 from TCC
   gawk, # GNU awk 3.0.6 from TCC
+  posix-tools,
+  tar,
   buildPlatform,
   ...
 }: let
@@ -23,9 +25,10 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.binutils.url;
-    sha256 = sources.binutils.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.binutils) url hash;
   };
 
   # Shell script to replace broken sed pipeline in autoconf-generated configure.
@@ -333,8 +336,11 @@ in
         export PATH="$TMPDIR/wrappers:$PATH"
 
         # Copy source to writable directory (store files are read-only)
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "binutils-2.20.1";
+          format = "bz2";
+        }}
         cd $TMPDIR/src
 
         ${lib.freezeAutotoolsMtimes}

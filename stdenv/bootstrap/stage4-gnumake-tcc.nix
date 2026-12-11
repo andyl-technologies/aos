@@ -13,15 +13,19 @@
   tinycc, # Output of stage3-tinycc.nix (TCC with Mes libc)
   bash, # Output of stage4-bash-tcc.nix (bash shell)
   coreutils, # Output of stage4-coreutils-tcc.nix (cp, mkdir, etc.)
+  posix-tools,
+  tar,
   buildPlatform,
   ...
 }: let
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.gnumake.url;
-    sha256 = sources.gnumake.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.gnumake) url hash;
   };
 in
   builtins.derivation {
@@ -45,8 +49,10 @@ in
         CC=${tinycc}/bin/tcc
 
         # Copy source to writable directory (store files are read-only)
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "make-${sources.gnumake.version}";
+        }}
         cd $TMPDIR/src
 
         # ── Create output directories ────────────────────────────────────────

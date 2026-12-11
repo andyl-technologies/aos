@@ -31,10 +31,10 @@
   ...
 }: let
   system = buildPlatform.system;
-  # The release tarball ships with all submodules already resolved, which
-  # is nice because one of them (mescc-tools) lives on the flaky
-  # git.savannah.nongnu.org. This unpacks to the same tree a submodule
-  # checkout would, with no eval-time submodule re-resolution.
+  # Sole intentional eval-time builtins.fetchTarball in stdenv/: stage 1 builds
+  # untar/ungz from this ~300 KiB seed archive using only stage 0 hex0/kaemNix,
+  # so no bootstrapped archive unpacker exists yet. The release tarball ships
+  # with all submodules already resolved, avoiding flaky Savannah fetches.
   src = builtins.fetchTarball {
     url = "https://github.com/oriansj/stage0-posix/releases/download/Release_1.9.1/stage0-posix-1.9.1.tar.gz";
     sha256 = "sha256-7ttlkYWAsVZuQpmxDrcxvnpIkaeGYEFmUY7PdmBtNOI=";
