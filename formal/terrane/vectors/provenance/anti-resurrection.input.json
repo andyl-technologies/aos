@@ -1,0 +1,33 @@
+{
+  "grace": 86400,
+  "l1Variants": [],
+  "listLag": 3600,
+  "now": 200000,
+  "op": "antiResurrection",
+  "probe": {
+    "attestedAt": 50,
+    "content": "c-bad",
+    "key": "pkg-bad",
+    "tokenId": "tok-1",
+    "unsignedPayload": "p-bad",
+    "variant": "v-bad"
+  },
+  "recalls": [
+    {
+      "kind": "payload",
+      "reason": "compromised",
+      "recalledAt": 100,
+      "target": "p-bad"
+    }
+  ],
+  "walVariants": [
+    {
+      "attestedAt": 50,
+      "content": "c-bad",
+      "key": "pkg-bad",
+      "tokenId": "tok-1",
+      "unsignedPayload": "p-bad",
+      "variant": "v-bad"
+    }
+  ]
+}

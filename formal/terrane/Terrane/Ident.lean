@@ -54,7 +54,10 @@ blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
 * `domain_injective`: distinct kinds have distinct domain strings.
 * `domain_no_zero`: no domain string holds a zero byte.
 * `preimage_injective`: the hashed input determines the kind and the bytes.
-* `collisionFree`: if BLAKE3 has no collisions, `id` is `CollisionFree`.
+* `idWith_collisionFree`, `id_eq_or_collides`: under any injective hash `h`,
+  equal identifiers agree on both kind and bytes; for BLAKE3-256, equal
+  identifiers either agree or exhibit an explicit collision between their exact
+  preimages.
 * `parse_text`, `text_of_parse`: an identifier and its text correspond one to
   one.
 * `text_injective`: different 32-byte identifiers have different texts.
@@ -204,9 +207,14 @@ its bytes. -/
 def preimage (kind : Kind) (bytes : Bytes) : Bytes :=
   domain kind ++ 0x00 :: bytes
 
-/-- The identifier of `bytes` as an object of `kind`. -/
+/-- The identifier of `bytes` as an object of `kind` under an arbitrary
+byte-string hash function `h`. -/
+def idWith (h : Bytes → Bytes) : Hash :=
+  fun kind bytes => ⟨h (preimage kind bytes)⟩
+
+/-- The identifier of `bytes` as an object of `kind` (BLAKE3-256). -/
 def id : Hash :=
-  fun kind bytes => ⟨Blake3.hash256 (preimage kind bytes)⟩
+  idWith Blake3.hash256
 
 /-- An identifier is 32 bytes. -/
 theorem id_length (kind : Kind) (bytes : Bytes) : (id kind bytes).bytes.length = 32 :=
@@ -246,15 +254,22 @@ theorem preimage_injective {k₁ k₂ : Kind} {b₁ b₂ : Bytes}
   have split := zero_terminated_injective (domain_no_zero k₁) (domain_no_zero k₂) same
   exact ⟨domain_injective split.1, split.2⟩
 
-/-- If BLAKE3 has no collisions, neither do identifiers, across kinds as well
-as within one. The hypothesis is the cryptographic assumption; everything
-else about `CollisionFree id` is proved here. -/
-theorem collisionFree (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) :
-    CollisionFree id := by
+/-- Under any injective hash function `h` (`Blake3.HashInjective h`), `idWith h`
+is collision-free across all kinds and byte strings. -/
+theorem idWith_collisionFree {h : Bytes → Bytes} (inj : Blake3.HashInjective h) :
+    CollisionFree (idWith h) := by
   intro k₁ k₂ b₁ b₂ same
-  have digests : Blake3.hash256 (preimage k₁ b₁) = Blake3.hash256 (preimage k₂ b₂) :=
-    congrArg Digest.bytes same
-  exact preimage_injective (blake3 _ _ digests)
+  exact preimage_injective (inj (congrArg Digest.bytes same))
+
+/-- Concrete pair-collision dichotomy for `id`: two `(kind, bytes)` pairs with
+the same BLAKE3 identifier either agree on both kind and bytes, or their exact
+domain-separated preimages collide under `Blake3.hash256`. -/
+theorem id_eq_or_collides {k₁ k₂ : Kind} {b₁ b₂ : Bytes}
+    (same : id k₁ b₁ = id k₂ b₂) :
+    (k₁ = k₂ ∧ b₁ = b₂) ∨ Blake3.Collides Blake3.hash256 (preimage k₁ b₁) (preimage k₂ b₂) := by
+  by_cases hPre : preimage k₁ b₁ = preimage k₂ b₂
+  · exact .inl (preimage_injective hPre)
+  · exact .inr ⟨hPre, congrArg Digest.bytes same⟩
 
 /-! ## Sealed-file ids -/
 
@@ -263,30 +278,66 @@ here in the shared identity module so `Terrane.Host.Seal`, `Terrane.Format.Index
 and `Terrane.Composefs` all agree on the same content identifier. -/
 def fileDomain : Bytes := ascii "terrane-file-v1"
 
+/-- What is hashed for a sealed file: `fileDomain`, a zero byte, and the whole
+file's bytes. -/
+def filePreimage (bytes : Bytes) : Bytes :=
+  fileDomain ++ 0x00 :: bytes
+
+/-- The id of a sealed file under an arbitrary byte-string hash function `h`. -/
+def fileIdWith (h : Bytes → Bytes) (bytes : Bytes) : Digest :=
+  ⟨h (filePreimage bytes)⟩
+
 /-- The id of a sealed file: BLAKE3-256 of `fileDomain`, a zero byte, and the
 whole file's bytes. -/
 def fileId (bytes : Bytes) : Digest :=
-  ⟨Blake3.hash256 (fileDomain ++ 0x00 :: bytes)⟩
+  fileIdWith Blake3.hash256 bytes
 
 /-- A sealed-file id is 32 bytes. -/
 theorem fileId_length (bytes : Bytes) : (fileId bytes).bytes.length = 32 :=
   Blake3.hash256_length _
 
-/-- If BLAKE3 has no collisions, two files with one sealed-file id have the
-same bytes. -/
-theorem fileId_injective (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {a b : Bytes}
-    (same : fileId a = fileId b) : a = b := by
-  have inputs := blake3 _ _ (congrArg Digest.bytes same)
-  exact (zero_terminated_injective (by decide) (by decide) inputs).2
+/-- Sealed-file preimages uniquely determine the file's bytes. -/
+theorem filePreimage_injective {a b : Bytes} (same : filePreimage a = filePreimage b) :
+    a = b :=
+  (zero_terminated_injective (by decide) (by decide) same).2
 
-/-- If BLAKE3 has no collisions, a sealed-file id is never the id of a
-chunk, manifest, node, commit, pack, or token. -/
-theorem fileId_ne_id (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) (kind : Kind)
-    (file object : Bytes) : fileId file ≠ id kind object := by
+/-- Sealed-file preimages never coincide with any `Ident.preimage kind object`. -/
+theorem filePreimage_ne_preimage (kind : Kind) (file object : Bytes) :
+    filePreimage file ≠ preimage kind object := by
   intro same
-  have inputs := blake3 _ _ (congrArg Digest.bytes same)
-  have domains := (zero_terminated_injective (by decide) (domain_no_zero kind) inputs).1
+  have domains := (zero_terminated_injective (by decide) (domain_no_zero kind) same).1
   cases kind <;> exact absurd domains (by decide)
+
+/-- Under any injective hash function `h`, `fileIdWith h` is injective. -/
+theorem fileIdWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h) {a b : Bytes}
+    (same : fileIdWith h a = fileIdWith h b) : a = b :=
+  filePreimage_injective (inj (congrArg Digest.bytes same))
+
+/-- Under any injective hash function `h`, `fileIdWith h` is domain-separated
+from every `idWith h kind object`. -/
+theorem fileIdWith_ne_idWith {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    (kind : Kind) (file object : Bytes) : fileIdWith h file ≠ idWith h kind object := by
+  intro same
+  exact filePreimage_ne_preimage kind file object (inj (congrArg Digest.bytes same))
+
+/-- Concrete pair-collision dichotomy for `fileId`: two files with the same
+sealed-file id either have equal bytes or their exact `filePreimage`s collide
+under `Blake3.hash256`. -/
+theorem fileId_eq_or_collides {a b : Bytes} (same : fileId a = fileId b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (filePreimage a) (filePreimage b) := by
+  by_cases hPre : filePreimage a = filePreimage b
+  · exact .inl (filePreimage_injective hPre)
+  · exact .inr ⟨hPre, congrArg Digest.bytes same⟩
+
+/-- Concrete pair-collision dichotomy for `fileId` vs `id`: a sealed-file id
+never equals an object id unless their exact preimages collide under
+`Blake3.hash256`. -/
+theorem fileId_ne_id_or_collides (kind : Kind) (file object : Bytes) :
+    fileId file ≠ id kind object ∨
+      Blake3.Collides Blake3.hash256 (filePreimage file) (preimage kind object) := by
+  by_cases same : fileId file = id kind object
+  · exact .inr ⟨filePreimage_ne_preimage kind file object, congrArg Digest.bytes same⟩
+  · exact .inl same
 
 /-! ## Text form -/
 

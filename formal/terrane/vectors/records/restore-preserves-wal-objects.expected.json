@@ -1,0 +1,37 @@
+{
+  "bucket": [
+    {
+      "hex": "8350f0e0d0c0b0a0908070605040302010000150000102030405060708090a0b0c0d0e0f",
+      "key": "STORE"
+    },
+    {
+      "hex": "deadbeef",
+      "key": "public/wal/writer-1/00000000000000000001.wal"
+    },
+    {
+      "hex": "cafebabe",
+      "key": "public/wal/writer-1/packs/ca/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10.pack"
+    }
+  ],
+  "permits": false,
+  "requests": [
+    {
+      "hex": "8350f0e0d0c0b0a0908070605040302010000150000102030405060708090a0b0c0d0e0f",
+      "key": "STORE",
+      "op": "swap",
+      "tag": 0
+    },
+    {
+      "key": "gc/lease",
+      "op": "delete"
+    },
+    {
+      "key": "gc/trash-wal/public/writer-1/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10",
+      "op": "delete"
+    },
+    {
+      "key": "public/leases/compact",
+      "op": "delete"
+    }
+  ]
+}

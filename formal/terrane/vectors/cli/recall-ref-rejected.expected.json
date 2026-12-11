@@ -1,0 +1,8 @@
+{
+  "status": 2,
+  "error": "badValue",
+  "about": [
+    "digest",
+    "heads/main"
+  ]
+}

@@ -1,0 +1,14 @@
+{"staging": [],
+ "sealed": ["good"],
+ "removed":
+ [{"reason": "verityDigestMismatch", "name": "renamed", "from": "sealed"},
+  {"reason": "verityDigestMismatch",
+   "name": "missing-digest",
+   "from": "sealed"}],
+ "quarantined": [],
+ "pending": [],
+ "now": 10,
+ "missing": [],
+ "ledger": {"resident": 0, "reserved": 0, "pending": 0},
+ "leases": [],
+ "entries": []}

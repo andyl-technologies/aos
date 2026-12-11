@@ -1,0 +1,14 @@
+{
+  "results": [
+    {
+      "accepted": true,
+      "effectiveAttestedAt": 490,
+      "label": "matching-store"
+    },
+    {
+      "accepted": false,
+      "effectiveAttestedAt": 490,
+      "label": "foreign-store-rejected"
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "bindings": [
+    {
+      "attestedAt": 200,
+      "hash": "0000000000000000000000000000000a",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "app",
+      "payload": "app-bin",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000b",
+          "name": "lib-expected",
+          "narPayload": "shared-lib-bytes"
+        }
+      ],
+      "variant": "app-v1"
+    },
+    {
+      "attestedAt": 150,
+      "hash": "0000000000000000000000000000000b",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "lib-spoofed",
+      "payload": "shared-lib-bytes",
+      "refs": [],
+      "variant": "lib-v1"
+    }
+  ],
+  "op": "nixClosure",
+  "roots": [
+    "0000000000000000000000000000000a"
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ]
+    }
+  ]
+}

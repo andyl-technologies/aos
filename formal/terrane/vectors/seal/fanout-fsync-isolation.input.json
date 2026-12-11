@@ -1,0 +1,76 @@
+{
+ "steps": [
+  {
+   "do": "create",
+   "name": 1,
+   "inode": 1
+  },
+  {
+   "do": "write",
+   "name": 1,
+   "bytes": "aa-file"
+  },
+  {
+   "do": "close",
+   "name": 1
+  },
+  {
+   "do": "verity",
+   "name": 1
+  },
+  {
+   "do": "chmod",
+   "name": 1
+  },
+  {
+   "do": "fsync",
+   "name": 1
+  },
+  {
+   "do": "link",
+   "name": 1,
+   "id": "aa-file",
+   "length": 7
+  },
+  {
+   "do": "create",
+   "name": 2,
+   "inode": 2
+  },
+  {
+   "do": "write",
+   "name": 2,
+   "bytes": "bb-file"
+  },
+  {
+   "do": "close",
+   "name": 2
+  },
+  {
+   "do": "verity",
+   "name": 2
+  },
+  {
+   "do": "chmod",
+   "name": 2
+  },
+  {
+   "do": "fsync",
+   "name": 2
+  },
+  {
+   "do": "link",
+   "name": 2,
+   "id": "bb-file",
+   "length": 7
+  },
+  {
+   "do": "fsyncDir",
+   "fanout": "aa"
+  },
+  {
+   "do": "crash",
+   "keep": []
+  }
+ ]
+}

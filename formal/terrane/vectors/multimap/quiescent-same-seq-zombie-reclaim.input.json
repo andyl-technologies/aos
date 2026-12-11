@@ -1,0 +1,30 @@
+{
+  "op": "catalogGc",
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "events": [
+    {
+      "kind": "compact",
+      "domain": "public",
+      "seq": 1,
+      "compactorEpoch": 2,
+      "newPacks": [],
+      "objects": []
+    },
+    {
+      "kind": "zombieCompact",
+      "domain": "public",
+      "seq": 1,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": []
+    },
+    {"kind": "tick", "elapsed": 400},
+    {"kind": "mark"},
+    {"kind": "deleteManifest", "domain": "public", "compactorEpoch": 1, "seq": 1}
+  ]
+}

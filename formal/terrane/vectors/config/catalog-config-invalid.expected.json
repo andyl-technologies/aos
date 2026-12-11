@@ -1,0 +1,13 @@
+{"problems":
+ [{"problem": "zeroWriterTtl", "about": []},
+  {"problem": "zeroReaderTtl", "about": []},
+  {"problem": "graceTooShort", "about": []},
+  {"problem": "badCatalogId", "about": []},
+  {"problem": "noSnapshotKeys", "about": []},
+  {"problem": "badTsKeyLength", "about": []},
+  {"problem": "duplicateTsKey", "about": []},
+  {"problem": "badCompactLease", "about": []},
+  {"problem": "zeroMinFreshness", "about": []},
+  {"problem": "badQuorumRule", "about": []},
+  {"problem": "badRoutePrefix", "about": []},
+  {"problem": "duplicateRoutePrefix", "about": []}]}

@@ -1,5 +1,6 @@
 import Terrane.Authz
 import Terrane.Cbor
+import Terrane.Format.Layout
 import Terrane.Ident
 import Terrane.Sha256
 
@@ -18,6 +19,8 @@ A token is one canonical CBOR value (`Terrane.Cbor`), built from arrays:
 ```text
 token    [root, bytes signature, [link, ...]]
 root     [text subject, [grant, ...], uint expiry, bytes holder]
+       | [text subject, [grant, ...], uint expiry, bytes holder, claims]  (only when claims ≠ [])
+claims   [[text key, text value], ...]           strictly ascending by key
 link     [block, bytes signature]
 block    [[grant, ...], [caveat, ...], bytes holder]
 grant    [domain, pattern, [verb, ...]]
@@ -25,13 +28,16 @@ domain   uint 0 (public) | text name (private)
 pattern  [[segment, ...], uint 0 | uint 1]      1 when the pattern ends in **
 segment  text name (literal) | uint 0 (*)
 verb     uint: 0 read, 1 fork, 2 commit, 3 tag, 4 admin
-caveat   [uint 0, uint time] | [uint 1, pattern] | [uint 2, [text, ...], uint epoch]
+caveat   [uint 0, uint time]
+       | [uint 1, pattern]
+       | [uint 3, [[text qualifiedKey, text value], ...]]  non-empty, strictly sorted by (k, v)
+         (tag 2 is permanently reserved and rejected on decode)
 ```
 
 A holder key is 32 bytes and a signature is 64 bytes. Every CBOR major type 3
 text string obeys RFC 8949 UTF-8: `subject`, `method`, and `target` satisfy
 `validUtf8`, and private domain names, literal pattern segments, and ref path
-components (in epoch caveats and request preimages) satisfy `validUtf8Name`.
+components (in request preimages) satisfy `validUtf8Name`.
 `decode` accepts bytes exactly when they are the canonical encoding of a
 well-formed token (`wellFormed`), so a token has one byte string.
 
@@ -73,7 +79,7 @@ terrane-token-root-v1     root
 terrane-token-block-v1    [bytes previous signature, block]
 terrane-request-v1        [bytes previous signature, request, text method,
                            text target, bytes body hash, uint timestamp,
-                           bytes nonce]
+                           bytes nonce (, bytes selectorHash)?]
 request                   [domain, uint 0 | [text, ...], verb]
 ```
 
@@ -88,15 +94,19 @@ Token.id = BLAKE3("terrane-token-v1\0" ++ "terrane-token-root-v1\0" ++ CBOR(root
 ```
 
 Implementations MUST reproduce both prefixes in that exact order so token
-identifiers in commits, ref logs, and audit trails match byte for byte.
+identifiers in commits, WAL entries, catalog variants, and audit trails match
+byte for byte.
 
 The previous signature chains each block to the one before it and each
 request to the token's last block. `request` is what `Authz` decides on: the
 domain, the ref (0 when the request is about the domain's objects), and the
 verb. The rest is the HTTP request the signature is bound to (`Envelope`):
 the method, the request target (path and query exactly as sent), the SHA-256
-of the body, the timestamp, and a 16-byte nonce. The gateway rebuilds the
-envelope from the request it received, so a signature moved to another
+of the body, the timestamp, a 16-byte nonce, and—when a catalog request
+carries a non-empty `Terrane-Selector` header (`selectorBytes`)—an optional
+8th element holding `BLAKE3(selectorBytes)` (`Envelope.selectorHash`, omitted
+when empty so non-selector requests preserve the 7-element encoding). The
+gateway rebuilds the envelope from the request it received, so a signature moved to another
 method, URL, body, time, or nonce does not verify (`request_bound`).
 
 Different well-formed messages have different bytes (`Message.bytes_injective`),
@@ -207,21 +217,71 @@ theorem collect_map {α : Type} {write : α → Value} {one : Value → Option �
     simp [collect, inverse first List.mem_cons_self,
       ih fun a mem => inverse a (List.mem_cons_of_mem _ mem)]
 
-/-- Whether a domain is valid in a token: a private domain name is a valid
-UTF-8 protocol name (`validUtf8Name`). -/
-def domainValid : Domain → Bool
-  | .public => true
-  | .private name => validUtf8Name name
+/-- Canonical disclosure-domain validity (`Domains.Domain.valid`): `.public`, or
+a private domain of `1..63` `[a-z0-9.-]` bytes distinct from `"public"` and
+satisfying `validUtf8Name`. -/
+abbrev domainValid : Domain → Bool := Domain.valid
 
 /-- Whether a pattern segment is valid: a literal segment is a valid UTF-8
-protocol name (`validUtf8Name`). -/
+protocol name (`validUtf8Name`) and is neither `*` (`[0x2A]`) nor `**`
+(`[0x2A, 0x2A]`), matching `Authz.Segment.wellFormed`. -/
 def segmentValid : Segment → Bool
-  | .literal name => validUtf8Name name
+  | .literal name => validUtf8Name name && decide (name ≠ [0x2A]) && decide (name ≠ [0x2A, 0x2A])
   | .any => true
 
-/-- Whether every literal segment of a pattern is a valid UTF-8 protocol name. -/
+/-- Whether a pattern is wire-valid: every segment passes `segmentValid` and the
+pattern is not empty (`⟨[], false⟩`), matching `Authz.Pattern.wellFormed` plus
+strict UTF-8 protocol-name validation on literals. -/
 def patternValid (pattern : Pattern) : Bool :=
-  pattern.segments.all segmentValid
+  pattern.segments.all segmentValid && (pattern.rest || !pattern.segments.isEmpty)
+
+/-- Every wire-valid pattern segment satisfies `Authz.Segment.wellFormed`. -/
+theorem segmentValid_iff_wellFormed_utf8 (s : Segment) :
+    segmentValid s = true ↔
+      s.wellFormed = true ∧ (∀ name, s = .literal name → validUtf8Name name = true) := by
+  cases s with
+  | any => simp [segmentValid, Authz.Segment.wellFormed]
+  | literal name =>
+    simp only [segmentValid, Authz.Segment.wellFormed, Bool.and_eq_true, decide_eq_true_eq,
+      Authz.Segment.literal.injEq, forall_eq']
+    constructor
+    · rintro ⟨⟨hUtf8, hNe1⟩, hNe2⟩
+      exact ⟨⟨⟨validName_of_validUtf8Name hUtf8, hNe1⟩, hNe2⟩, hUtf8⟩
+    · rintro ⟨⟨⟨_, hNe1⟩, hNe2⟩, hUtf8⟩
+      exact ⟨⟨hUtf8, hNe1⟩, hNe2⟩
+
+/-- `patternValid` aligns strictly with `Authz.Pattern.wellFormed` (rejecting
+empty `⟨[], false⟩` and wildcard literals `*` / `**`), additionally enforcing
+`validUtf8Name` on every literal segment. -/
+theorem patternValid_iff_wellFormed_utf8 (pattern : Pattern) :
+    patternValid pattern = true ↔
+      pattern.wellFormed = true ∧
+        (∀ name, Authz.Segment.literal name ∈ pattern.segments → validUtf8Name name = true) := by
+  simp only [patternValid, Authz.Pattern.wellFormed, Bool.and_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨hSegs, hNonEmpty⟩
+    refine ⟨⟨fun s hs => ((segmentValid_iff_wellFormed_utf8 s).mp (hSegs s hs)).1, hNonEmpty⟩,
+      fun name hMem => ((segmentValid_iff_wellFormed_utf8 _).mp (hSegs _ hMem)).2 name rfl⟩
+  · rintro ⟨⟨hWf, hNonEmpty⟩, hUtf8⟩
+    refine ⟨fun s hs => ?_, hNonEmpty⟩
+    refine (segmentValid_iff_wellFormed_utf8 s).mpr ⟨hWf s hs, ?_⟩
+    intro name hEq
+    subst hEq
+    exact hUtf8 name hs
+
+/-- Every wire-valid pattern is well-formed under `Authz.Pattern.wellFormed`. -/
+theorem patternValid_implies_wellFormed {pattern : Pattern} (h : patternValid pattern = true) :
+    pattern.wellFormed = true :=
+  ((patternValid_iff_wellFormed_utf8 pattern).mp h).1
+
+/-- The empty pattern `⟨[], false⟩` is rejected by `patternValid`. -/
+theorem patternValid_empty_false : patternValid ⟨[], false⟩ = false := rfl
+
+/-- Wildcard literals `*` and `**` are rejected by `patternValid`. -/
+theorem patternValid_wildcard_literal_false (rest : Bool) :
+    patternValid ⟨[.literal [0x2A]], rest⟩ = false ∧
+      patternValid ⟨[.literal [0x2A, 0x2A]], rest⟩ = false := by
+  decide +revert
 
 /-- Whether every component of a ref path is a valid UTF-8 protocol name. -/
 def pathValid (path : Path) : Bool :=
@@ -231,16 +291,75 @@ def pathValid (path : Path) : Bool :=
 def grantValid (grant : Grant) : Bool :=
   domainValid grant.domain && patternValid grant.pattern
 
-/-- Whether a caveat's pattern or ref path is valid. -/
+/-- Whether a list of `(key, value)` root claims is strictly sorted by key (so
+no duplicate keys exist and wire representation is unique). -/
+def claimsSorted : List (Bytes × Bytes) → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => decide (a.1 < b.1) && claimsSorted (b :: rest)
+
+/-- Whether a list of `(qualifiedKey, value)` provenance caveat requirements is
+strictly sorted lexicographically by `(k, v)`, allowing multi-valued label
+requirements while keeping canonical uniqueness. -/
+def provenanceSorted : List (Bytes × Bytes) → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest =>
+    (decide (a.1 < b.1) || (decide (a.1 = b.1) && decide (a.2 < b.2))) &&
+      provenanceSorted (b :: rest)
+
+/-- Qualified prefix for origin provenance labels (`origin.<name>`). -/
+def originKeyPrefix : Bytes := ascii "origin."
+
+/-- Qualified prefix for endorsed provenance labels (`endorsed.<name>`). -/
+def endorsedKeyPrefix : Bytes := ascii "endorsed."
+
+/-- Whether a `Caveat.provenance` qualified key is strictly scoped to
+`"origin.<validUtf8Name>"` or `"endorsed.<validUtf8Name>"`. Forbids `"local.*"`
+(host-local labels cannot be constrained in portable token caveats) and
+unscoped keys. -/
+def provenanceKeyValid (k : Bytes) : Bool :=
+  (k.take originKeyPrefix.length == originKeyPrefix &&
+    validUtf8Name (k.drop originKeyPrefix.length)) ||
+  (k.take endorsedKeyPrefix.length == endorsedKeyPrefix &&
+    validUtf8Name (k.drop endorsedKeyPrefix.length))
+
+/-- Local labels (`"local.*"`) are never valid `Caveat.provenance` keys. -/
+theorem provenanceKeyValid_local_false (rest : Bytes) :
+    provenanceKeyValid (ascii "local." ++ rest) = false := by
+  have h1 : ((ascii "local." ++ rest).take originKeyPrefix.length == originKeyPrefix) = false := by
+    refine beq_false_of_ne fun heq => ?_
+    have h0 := congrArg List.head? heq
+    simp [originKeyPrefix, ascii] at h0
+  have h2 : ((ascii "local." ++ rest).take endorsedKeyPrefix.length == endorsedKeyPrefix) = false := by
+    refine beq_false_of_ne fun heq => ?_
+    have h0 := congrArg List.head? heq
+    simp [endorsedKeyPrefix, ascii] at h0
+  simp [provenanceKeyValid, h1, h2]
+
+/-- Whether a list of canonical root claims is valid: strictly sorted unique
+keys, valid UTF-8 protocol name keys, and `0x00`-free valid UTF-8 values. -/
+def claimsValid (claims : List (Bytes × Bytes)) : Bool :=
+  claimsSorted claims &&
+    claims.all fun kv => validUtf8Name kv.1 && validUtf8 kv.2 && !kv.2.contains 0x00
+
+/-- Whether a `Caveat.provenance` label list is valid: non-empty, strictly
+sorted by `(k, v)`, valid qualified keys, and `0x00`-free valid UTF-8 values. -/
+def provenanceLabelsValid (labels : List (Bytes × Bytes)) : Bool :=
+  !labels.isEmpty && provenanceSorted labels &&
+    labels.all fun kv => provenanceKeyValid kv.1 && validUtf8 kv.2 && !kv.2.contains 0x00
+
+/-- Whether a caveat's pattern or provenance labels are valid. -/
 def caveatValid : Caveat → Bool
   | .before _ => true
   | .ref pattern => patternValid pattern
-  | .epoch name _ => pathValid name
+  | .provenance labels => provenanceLabelsValid labels
 
-/-- Whether an authority block's text fields are valid: its subject is valid
-UTF-8 (`validUtf8`) and every grant is valid. -/
+/-- Whether an authority block's text fields and claims are valid: its subject
+is valid UTF-8 (`validUtf8`), every grant is valid, and its optional claims
+are canonical and valid UTF-8. -/
 def rootValid (block : RootBlock) : Bool :=
-  validUtf8 block.subject && block.grants.all grantValid
+  validUtf8 block.subject && block.grants.all grantValid && claimsValid block.claims
 
 /-- Whether an attenuation block's grants and caveats are valid. -/
 def blockValid (block : Block) : Bool :=
@@ -263,11 +382,10 @@ def domainValue : Domain → Value
   | .public => .uint 0
   | .private name => .text name
 
-/-- Reads a domain. Refuses private domain names that are not valid UTF-8
-protocol names (`validUtf8Name`). -/
+/-- Reads a domain. Refuses private domain names that fail `Domain.valid`. -/
 def domainOf : Value → Option Domain
   | .uint 0 => some .public
-  | .text name => if validUtf8Name name then some (.private name) else none
+  | .text name => if (Domain.private name).valid then some (.private name) else none
   | _ => none
 
 /-- The number of a verb. -/
@@ -292,10 +410,10 @@ def segmentValue : Segment → Value
   | .literal name => .text name
   | .any => .uint 0
 
-/-- Reads a pattern segment. Refuses literal segments that are not valid
-UTF-8 protocol names (`validUtf8Name`). -/
+/-- Reads a pattern segment. Refuses literal segments that fail `segmentValid`
+(non-UTF-8 protocol names or wildcard literals `"*"` / `"**"`). -/
 def segmentOf : Value → Option Segment
-  | .text name => if validUtf8Name name then some (.literal name) else none
+  | .text name => if segmentValid (.literal name) then some (.literal name) else none
   | .uint 0 => some .any
   | _ => none
 
@@ -303,12 +421,17 @@ def segmentOf : Value → Option Segment
 def patternValue (pattern : Pattern) : Value :=
   .array [.array (pattern.segments.map segmentValue), .uint (if pattern.rest then 1 else 0)]
 
-/-- Reads a pattern. -/
+/-- Reads a pattern, enforcing `patternValid` (non-empty unless `rest = true`,
+and every segment valid). -/
 def patternOf : Value → Option Pattern
   | .array [.array segments, .uint flag] =>
     match collect segmentOf segments, flag with
-    | some segments, 0 => some ⟨segments, false⟩
-    | some segments, 1 => some ⟨segments, true⟩
+    | some segments, 0 =>
+      let pat : Pattern := ⟨segments, false⟩
+      if patternValid pat then some pat else none
+    | some segments, 1 =>
+      let pat : Pattern := ⟨segments, true⟩
+      if patternValid pat then some pat else none
     | _, _ => none
   | _ => none
 
@@ -339,29 +462,90 @@ def grantOf : Value → Option Grant
     | _, _, _ => none
   | _ => none
 
-/-- A caveat: a number for its kind, then its fields. -/
+/-- Encodes a canonical claim list as an array of `[text key, text value]`
+pairs. -/
+def claimsValue (claims : List (Bytes × Bytes)) : Value :=
+  .array (claims.map fun kv => .array [.text kv.1, .text kv.2])
+
+/-- Reads one `[text key, text value]` pair, refusing invalid UTF-8 keys/values
+or `0x00` bytes in values. -/
+def claimPairOf : Value → Option (Bytes × Bytes)
+  | .array [.text k, .text v] =>
+    if validUtf8Name k && validUtf8 v && !v.contains 0x00 then some (k, v) else none
+  | _ => none
+
+/-- Reads a canonical claim list, requiring strict key ordering and valid
+UTF-8 keys/values. -/
+def claimsOf : Value → Option (List (Bytes × Bytes))
+  | .array items =>
+    match collect claimPairOf items with
+    | some claims => if claimsSorted claims then some claims else none
+    | none => none
+  | _ => none
+
+/-- Reads one `[text qualifiedKey, text value]` pair for `Caveat.provenance`,
+refusing `0x00` bytes in values. -/
+def provenancePairOf : Value → Option (Bytes × Bytes)
+  | .array [.text k, .text v] =>
+    if provenanceKeyValid k && validUtf8 v && !v.contains 0x00 then some (k, v) else none
+  | _ => none
+
+/-- Reads a `Caveat.provenance` label list, requiring non-emptiness, strict
+`(k, v)` ordering, and valid qualified UTF-8 keys/values. -/
+def provenanceLabelsOf : Value → Option (List (Bytes × Bytes))
+  | .array items =>
+    match collect provenancePairOf items with
+    | some labels =>
+      if !labels.isEmpty && provenanceSorted labels then some labels else none
+    | none => none
+  | _ => none
+
+/-- A caveat: a number for its kind, then its fields. Tag `2` (retired
+`Caveat.epoch`) is permanently reserved and never emitted or decoded. -/
 def caveatValue : Caveat → Value
   | .before time => .array [.uint 0, .uint time]
   | .ref pattern => .array [.uint 1, patternValue pattern]
-  | .epoch name value => .array [.uint 2, pathValue name, .uint value]
+  | .provenance labels => .array [.uint 3, claimsValue labels]
 
-/-- Reads a caveat. -/
+/-- Reads a caveat. CBOR tag `2` (retired `Caveat.epoch`) is explicitly
+reserved and rejected (`none`). -/
 def caveatOf : Value → Option Caveat
   | .array [.uint 0, .uint time] => some (.before time)
   | .array [.uint 1, pattern] => (patternOf pattern).map .ref
-  | .array [.uint 2, name, .uint value] => (pathOf name).map fun name => .epoch name value
+  | .array (.uint 2 :: _) => none
+  | .array [.uint 3, labels] => (provenanceLabelsOf labels).map .provenance
   | _ => none
 
-/-- The authority block: subject, grants, expiry, holder key. -/
-def rootValue (block : RootBlock) : Value :=
-  .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
-    .bytes block.holder]
+/-- Retired CBOR caveat tag `2` is permanently reserved and unconditionally
+rejected on decode for every payload shape. -/
+theorem caveatOf_tag2_reserved (rest : List Value) :
+    caveatOf (.array (.uint 2 :: rest)) = none :=
+  rfl
 
-/-- Reads an authority block. Refuses a subject that is not valid UTF-8. -/
+/-- The authority block: subject, grants, expiry, holder key, and an optional
+5th element carrying non-empty canonical claims. When `claims = []`, emits the
+exact 4-element array for backwards compatibility with all v1 tokens. -/
+def rootValue (block : RootBlock) : Value :=
+  if block.claims.isEmpty then
+    .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
+      .bytes block.holder]
+  else
+    .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
+      .bytes block.holder, claimsValue block.claims]
+
+/-- Reads an authority block. Refuses a subject that is not valid UTF-8, and
+refuses an empty 5th element so canonical encoding stays injective. -/
 def rootOf : Value → Option RootBlock
   | .array [.text subject, .array grants, .uint expiry, .bytes holder] =>
     if validUtf8 subject then
-      (collect grantOf grants).map fun grants => ⟨subject, grants, expiry, holder⟩
+      (collect grantOf grants).map fun grants => ⟨subject, grants, expiry, holder, []⟩
+    else none
+  | .array [.text subject, .array grants, .uint expiry, .bytes holder, claims] =>
+    if validUtf8 subject then
+      match collect grantOf grants, claimsOf claims with
+      | some grants, some cs =>
+        if cs.isEmpty then none else some ⟨subject, grants, expiry, holder, cs⟩
+      | _, _ => none
     else none
   | _ => none
 
@@ -435,15 +619,18 @@ theorem segment_roundtrip {segment : Segment} (valid : segmentValid segment = tr
     segmentOf (segmentValue segment) = some segment := by
   cases segment with
   | any => rfl
-  | literal name => simp [segmentValue, segmentOf, segmentValid] at valid ⊢; exact valid
+  | literal name =>
+    simp [segmentValue, segmentOf, valid]
 
 /-- A valid pattern is read back. -/
 theorem pattern_roundtrip {pattern : Pattern} (valid : patternValid pattern = true) :
     patternOf (patternValue pattern) = some pattern := by
   obtain ⟨segments, rest⟩ := pattern
-  simp only [patternValid, List.all_eq_true] at valid
-  have read := collect_map fun s mem => segment_roundtrip (valid s mem)
-  cases rest <;> simp [patternValue, patternOf, read]
+  have hSegs : ∀ s ∈ segments, segmentValid s = true := by
+    simp only [patternValid, Bool.and_eq_true, List.all_eq_true] at valid
+    exact valid.1
+  have read := collect_map fun s mem => segment_roundtrip (hSegs s mem)
+  cases rest <;> simp [patternValue, patternOf, read, valid]
 
 /-- A valid ref name is read back. -/
 theorem path_roundtrip {path : Path} (valid : pathValid path = true) :
@@ -461,20 +648,49 @@ theorem grant_roundtrip {grant : Grant} (valid : grantValid grant = true) :
     collect_map fun v _ => verb_roundtrip v
   simp [grantValue, grantOf, domain_roundtrip valid.1, pattern_roundtrip valid.2, verbs]
 
+/-- Valid canonical claims are read back. -/
+theorem claims_roundtrip {claims : List (Bytes × Bytes)} (valid : claimsValid claims = true) :
+    claimsOf (claimsValue claims) = some claims := by
+  simp only [claimsValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have pairs : collect claimPairOf (claims.map fun kv => Value.array [.text kv.1, .text kv.2]) =
+      some claims :=
+    collect_map fun kv mem => by
+      have h := valid.2 kv mem
+      simp only [claimPairOf, h.1.1, h.1.2, h.2, Bool.and_self, ↓reduceIte]
+  simp [claimsValue, claimsOf, pairs, valid.1]
+
+/-- Valid provenance caveat labels are read back. -/
+theorem provenanceLabels_roundtrip {labels : List (Bytes × Bytes)}
+    (valid : provenanceLabelsValid labels = true) :
+    provenanceLabelsOf (claimsValue labels) = some labels := by
+  simp only [provenanceLabelsValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have pairs : collect provenancePairOf (labels.map fun kv => Value.array [.text kv.1, .text kv.2]) =
+      some labels :=
+    collect_map fun kv mem => by
+      have h := valid.2 kv mem
+      simp only [provenancePairOf, h.1.1, h.1.2, h.2, Bool.and_self, ↓reduceIte]
+  simp [claimsValue, provenanceLabelsOf, pairs, valid.1.1, valid.1.2]
+
 /-- A valid caveat is read back. -/
 theorem caveat_roundtrip {caveat : Caveat} (valid : caveatValid caveat = true) :
     caveatOf (caveatValue caveat) = some caveat := by
   cases caveat with
   | before _ => rfl
   | ref pattern => simp [caveatValue, caveatOf, pattern_roundtrip valid]
-  | epoch name value => simp [caveatValue, caveatOf, path_roundtrip valid]
+  | provenance labels => simp [caveatValue, caveatOf, provenanceLabels_roundtrip valid]
 
 /-- A valid authority block is read back. -/
 theorem root_roundtrip {block : RootBlock} (valid : rootValid block = true) :
     rootOf (rootValue block) = some block := by
+  obtain ⟨subject, grants, expiry, holder, claims⟩ := block
   simp only [rootValid, Bool.and_eq_true, List.all_eq_true] at valid
-  have grants := collect_map fun g mem => grant_roundtrip (valid.2 g mem)
-  simp [rootValue, rootOf, valid.1, grants]
+  have hGrants := collect_map fun g mem => grant_roundtrip (valid.1.2 g mem)
+  cases claims with
+  | nil =>
+    simp [rootValue, rootOf, valid.1.1, hGrants]
+  | cons hd tl =>
+    have hClaims := claims_roundtrip valid.2
+    simp [rootValue, rootOf, valid.1.1, hGrants, hClaims]
 
 /-- A valid attenuation block is read back. -/
 theorem block_roundtrip {block : Block} (valid : blockValid block = true) :
@@ -531,24 +747,29 @@ def maxCaveatsPerBlock : Nat := 64
 /-- Maximum number of segments in any ref pattern. -/
 def maxPatternSegments : Nat := 64
 
+/-- Maximum number of claims in a root authority block or provenance caveat. -/
+def maxClaims : Nat := 64
+
 /-- Whether a pattern respects the segment-count bound (`maxPatternSegments`). -/
 def patternWithinLimits (pattern : Pattern) : Bool :=
   decide (pattern.segments.length ≤ maxPatternSegments)
 
-/-- Whether a caveat respects the pattern segment bound. -/
+/-- Whether a caveat respects the pattern segment and claim bounds. -/
 def caveatWithinLimits : Caveat → Bool
   | .before _ => true
   | .ref pattern => patternWithinLimits pattern
-  | .epoch _ _ => true
+  | .provenance labels => decide (labels.length ≤ maxClaims)
 
 /-- Whether a token and its encoded byte length stay within the wire DoS
 bounds: total bytes at most `maxTokenBytes`, chain length at most `maxLinks`,
 grants per block at most `maxGrantsPerBlock`, caveats per block at most
-`maxCaveatsPerBlock`, and pattern segments at most `maxPatternSegments`. -/
+`maxCaveatsPerBlock`, pattern segments at most `maxPatternSegments`, and
+root claims at most `maxClaims`. -/
 def withinLimits (token : Token) (encodedLen : Nat) : Bool :=
   decide (encodedLen ≤ maxTokenBytes) &&
     decide (token.links.length ≤ maxLinks) &&
     decide (token.root.grants.length ≤ maxGrantsPerBlock) &&
+    decide (token.root.claims.length ≤ maxClaims) &&
     (token.root.grants.all fun grant => patternWithinLimits grant.pattern) &&
     (token.links.all fun link =>
       decide (link.block.grants.length ≤ maxGrantsPerBlock) &&
@@ -573,38 +794,54 @@ def wellFormed (token : Token) : Bool :=
 def encode (token : Token) : Bytes :=
   Cbor.encode (tokenValue token)
 
-/-- The token some bytes denote. The last test states strictness: the bytes
-must be the encoding of the token read from them. A reader that decodes CBOR
-strictly and matches the shapes above exactly performs the same test. -/
+/-- The token some bytes denote. Rejects inputs exceeding `maxTokenBytes` before
+decoding CBOR, enforces `withinLimits` alongside `wellFormed`, and requires
+strict canonical re-encoding. -/
 def decode (bytes : Bytes) : Option Token :=
-  match (Cbor.decode bytes).bind tokenOf with
-  | some token => if wellFormed token && encode token == bytes then some token else none
-  | none => none
+  if bytes.length > maxTokenBytes then none
+  else
+    match (Cbor.decode bytes).bind tokenOf with
+    | some token =>
+      if wellFormed token && withinLimits token bytes.length && encode token == bytes then
+        some token
+      else none
+    | none => none
 
-/-- A well-formed token is read back from its bytes. -/
-theorem decode_encode {token : Token} (wf : wellFormed token = true) :
+/-- A well-formed token within wire DoS limits is read back from its bytes. -/
+theorem decode_encode {token : Token} (wf : wellFormed token = true)
+    (lim : withinLimits token (encode token).length = true) :
     decode (encode token) = some token := by
   have parts : (tokenValue token).wellFormed = true ∧ tokenValid token = true := by
     simp only [wellFormed, Bool.and_eq_true] at wf
     exact ⟨wf.1.1, wf.2⟩
-  simp [decode, encode, Cbor.decode_encode _ parts.1, token_roundtrip parts.2, wf]
+  have hLen : (encode token).length ≤ maxTokenBytes := by
+    simp only [withinLimits, Bool.and_eq_true, decide_eq_true_eq] at lim
+    exact lim.1.1.1.1.1
+  have hNotGt : ¬ (encode token).length > maxTokenBytes := by omega
+  have hEnc : Cbor.decode (encode token) = some (tokenValue token) :=
+    Cbor.decode_encode _ parts.1
+  simp [decode, hNotGt, hEnc, token_roundtrip parts.2, wf, lim]
 
-/-- `decode` accepts exactly the encodings of well-formed tokens: a token has
-one byte string, and nothing else is read as a token. -/
+/-- `decode` accepts exactly the encodings of well-formed, limit-respecting
+tokens: a token has one byte string, and nothing else is read as a token. -/
 theorem decode_eq_some_iff (bytes : Bytes) (token : Token) :
-    decode bytes = some token ↔ wellFormed token = true ∧ encode token = bytes := by
+    decode bytes = some token ↔
+      wellFormed token = true ∧ withinLimits token bytes.length = true ∧ encode token = bytes := by
   constructor
   · intro read
     unfold decode at read
     split at read
-    · split at read
-      · next checked =>
-        cases read
-        simpa using checked
-      · cases read
     · cases read
-  · rintro ⟨wf, rfl⟩
-    exact decode_encode wf
+    · split at read
+      · split at read
+        · next checked =>
+          cases read
+          simp only [Bool.and_eq_true, beq_iff_eq] at checked
+          exact ⟨checked.1.1, checked.1.2, checked.2⟩
+        · cases read
+      · cases read
+  · rintro ⟨wf, lim, rfl⟩
+    exact decode_encode wf lim
 
 /-! ## Signed messages -/
 
@@ -622,6 +859,11 @@ structure Envelope where
   timestamp : Nat
   /-- Sixteen bytes the signer never uses twice. -/
   nonce : Bytes
+  /-- Optional BLAKE3-256 digest of the canonical CBOR `Provenance.Selector`
+  bytes (`[]` when the request uses the default selector, preserving the
+  7-element CBOR array; 32 bytes when an explicit selector is supplied,
+  encoded as an 8th array element). -/
+  selectorHash : Bytes := []
   deriving DecidableEq, Repr
 
 /-- Whether an envelope's CBOR text fields (`method` and `target`) are valid
@@ -651,8 +893,10 @@ def Message.value : Message → Value
   | .root signed => rootValue signed
   | .block previous signed => .array [.bytes previous, blockValue signed]
   | .request previous asked envelope =>
-    .array [.bytes previous, requestValue asked, .text envelope.method, .text envelope.target,
-      .bytes envelope.bodyHash, .uint envelope.timestamp, .bytes envelope.nonce]
+    let base : List Value :=
+      [.bytes previous, requestValue asked, .text envelope.method, .text envelope.target,
+       .bytes envelope.bodyHash, .uint envelope.timestamp, .bytes envelope.nonce]
+    .array (if envelope.selectorHash.isEmpty then base else base ++ [.bytes envelope.selectorHash])
 
 /-- The bytes a signature is made over: the domain string, a zero byte, and
 the canonical encoding of the signed fields. -/
@@ -695,15 +939,29 @@ theorem Message.bytes_injective {a b : Message} (wa : a.wellFormed = true)
     simp only [block_roundtrip wa.2, block_roundtrip wb.2, Option.some.injEq] at read
     rw [value.1, read]
   · simp only [Message.valid, Bool.and_eq_true] at wa wb
-    simp only [Message.value, Value.array.injEq, List.cons.injEq, Value.bytes.injEq,
-      Value.text.injEq, Value.uint.injEq] at value
-    obtain ⟨previous, asked, method, target, hash, time, nonce, -⟩ := value
-    have read := congrArg requestOf asked
-    simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
-    obtain ⟨_, _, _, _, _⟩ := e
-    obtain ⟨_, _, _, _, _⟩ := f
-    simp only at method target hash time nonce
-    rw [previous, read, method, target, hash, time, nonce]
+    simp only [Message.value] at value
+    cases he : e.selectorHash.isEmpty <;> cases hf : f.selectorHash.isEmpty <;>
+      simp only [he, hf, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, Value.array.injEq, List.cons.injEq,
+        Value.bytes.injEq, Value.text.injEq, Value.uint.injEq] at value
+    · obtain ⟨previous, asked, method, target, hash, time, nonce, selH, -⟩ := value
+      have read := congrArg requestOf asked
+      simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
+      obtain ⟨_, _, _, _, _, _⟩ := e
+      obtain ⟨_, _, _, _, _, _⟩ := f
+      simp only at method target hash time nonce selH
+      rw [previous, read, method, target, hash, time, nonce, selH]
+    · simp at value
+    · simp at value
+    · obtain ⟨previous, asked, method, target, hash, time, nonce, -⟩ := value
+      have read := congrArg requestOf asked
+      simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
+      have heNil : e.selectorHash = [] := List.isEmpty_iff.mp he
+      have hfNil : f.selectorHash = [] := List.isEmpty_iff.mp hf
+      obtain ⟨_, _, _, _, _, _⟩ := e
+      obtain ⟨_, _, _, _, _, _⟩ := f
+      simp only at method target hash time nonce heNil hfNil
+      rw [previous, read, method, target, hash, time, nonce, heNil, hfNil]
 
 /-- The message a preimage of `Authz` stands for, for a request received in
 `envelope`. -/
@@ -752,14 +1010,13 @@ have signed, all of them well-formed; the hypothesis says a signature that
 verifies under an issuer key exists only for those. This is
 `Authz.authorize_issued` for the concrete encoding. -/
 theorem issued_of_authorize {issued : RootBlock → Prop} {issuers : List Key} {now : Nat}
-    {epochs : Domain → Path → Nat}
     (unforgeable : ∀ key, key ∈ issuers → ∀ message signature,
       verify key message signature = true →
         ∃ block, issued block ∧ (Message.root block).wellFormed = true ∧
           message = (Message.root block).bytes)
     {token : Token} (wf : (Message.root token.root).wellFormed = true) {request : Request}
     {possession : Signature}
-    (allowed : authorize (scheme verify envelope) issuers now epochs token request possession =
+    (allowed : authorize (scheme verify envelope) issuers now token request possession =
       true) :
     issued token.root :=
   authorize_issued (formed := fun preimage => preimageWellFormed envelope preimage = true)
@@ -872,6 +1129,16 @@ theorem decode_encode : ∀ bytes : Bytes, decode (encode bytes) = some bytes
       value_symbol (a.toNat % 4 * 16) (by omega), first, clear, UInt8.ofNat_toNat, ↓reduceIte]
   | [] => rfl
 
+/-- Exact encoded character length of unpadded base64url. -/
+theorem encode_length : ∀ bytes : Bytes, (encode bytes).length = (bytes.length * 4 + 2) / 3
+  | _ :: _ :: _ :: rest => by
+    have ih := encode_length rest
+    simp only [encode, List.length_cons, ih]
+    omega
+  | [_, _] => by simp [encode]
+  | [_] => by simp [encode]
+  | [] => rfl
+
 end Base64
 
 /-! ## Headers -/
@@ -892,13 +1159,14 @@ not this scheme or does not hold a well-formed token. -/
 def parseAuthorization (value : Bytes) : Option Token :=
   if value.take 8 = authorizationScheme then (Base64.decode (value.drop 8)).bind decode else none
 
-/-- A well-formed token is read back from its header. -/
-theorem parseAuthorization_authorization {token : Token} (wf : wellFormed token = true) :
+/-- A well-formed, limit-respecting token is read back from its header. -/
+theorem parseAuthorization_authorization {token : Token} (wf : wellFormed token = true)
+    (lim : withinLimits token (encode token).length = true) :
     parseAuthorization (authorization token) = some token := by
   have length : authorizationScheme.length = 8 := by decide
   unfold parseAuthorization authorization
   rw [List.take_left' length, List.drop_left' length]
-  simp [Base64.decode_encode, decode_encode wf]
+  simp [Base64.decode_encode, decode_encode wf lim]
 
 /-- The name of the header that carries the request's proof of possession. -/
 def proofName : Bytes := ascii "Terrane-Proof"
@@ -948,21 +1216,223 @@ theorem Proof.parse_header {proof : Proof} (wf : proof.wellFormed = true) :
     have three : 3 < Cbor.limit := by decide
     have nonce : 16 < Cbor.limit := by decide
     have signature : 64 < Cbor.limit := by decide
-    simp [Proof.value, Cbor.Value.wellFormed, Cbor.wellFormedItems, wf.1.1, wf.1.2, wf.2, three,
-      nonce, signature]
+    simp [Proof.value, Cbor.Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+      Cbor.Value.depth, Cbor.maxCborDepth, wf.1.1, wf.1.2, wf.2, three, nonce, signature]
   simp only [Proof.parse, Proof.header, Base64.decode_encode, Option.bind_some,
     Cbor.decode_encode _ valueWf]
   simp only [Proof.value]
   simp [wf]
 
+/-- The HTTP header name carrying an explicit canonical CBOR
+`Provenance.Selector` (unpadded base64url). -/
+def selectorHeaderName : Bytes :=
+  Ident.ascii "Terrane-Selector"
+
+/-- Maximum allowed byte length of a decoded canonical CBOR `Terrane-Selector`
+payload (4 KiB), preventing oversized CBOR allocations before decoding. -/
+def maxSelectorBytes : Nat := 4096
+
+/-- Maximum allowed character length of an unpadded base64url `Terrane-Selector`
+HTTP header value (`ceil(4096 * 4 / 3) = 5462`), enforced BEFORE invoking
+base64 decoding so servers can reject oversized headers in O(1) without
+allocating decode buffers. -/
+def maxSelectorHeaderChars : Nat := 5462
+
+/-- Encodes canonical CBOR `Provenance.Selector` bytes into the unpadded
+base64url `Terrane-Selector` HTTP header value. -/
+def selectorHeader (selectorCborBytes : Bytes) : Bytes :=
+  Base64.encode selectorCborBytes
+
+/-- Decodes a `Terrane-Selector` HTTP header value (unpadded base64url,
+rejecting empty headers, headers exceeding `maxSelectorHeaderChars` before
+base64 decoding, padding, non-canonical trailing bits, and decoded payloads
+outside `1..maxSelectorBytes`). -/
+def parseSelectorHeader (headerVal : Bytes) : Option Bytes :=
+  if headerVal.isEmpty || maxSelectorHeaderChars < headerVal.length then none
+  else
+    (Base64.decode headerVal).bind fun bs =>
+      if !bs.isEmpty && bs.length ≤ maxSelectorBytes then some bs else none
+
+/-- An empty `Terrane-Selector:` header value is rejected rather than silently
+falling back to a default selector. -/
+theorem parseSelectorHeader_empty : parseSelectorHeader [] = none := rfl
+
+/-- Every non-empty canonical CBOR selector payload within `maxSelectorBytes`
+round-trips exactly through `selectorHeader` and `parseSelectorHeader`. -/
+theorem parseSelectorHeader_selectorHeader {bs : Bytes} (hPos : 0 < bs.length)
+    (hLen : bs.length ≤ maxSelectorBytes) :
+    parseSelectorHeader (selectorHeader bs) = some bs := by
+  have hEncLen : (Base64.encode bs).length = (bs.length * 4 + 2) / 3 := Base64.encode_length bs
+  have hEncPos : (Base64.encode bs).isEmpty = false := by
+    have hGt : 0 < (Base64.encode bs).length := by rw [hEncLen]; omega
+    cases hE : Base64.encode bs with
+    | nil => rw [hE] at hGt; simp at hGt
+    | cons _ _ => rfl
+  have hEncBound : ¬ (maxSelectorHeaderChars < (Base64.encode bs).length) := by
+    rw [hEncLen]; unfold maxSelectorHeaderChars maxSelectorBytes at *; omega
+  have hBsNe : bs ≠ [] := List.ne_nil_of_length_pos hPos
+  simp [parseSelectorHeader, selectorHeader, hEncPos, hEncBound, Base64.decode_encode,
+    hBsNe, hLen]
+
+/-- Every decoded `Terrane-Selector` header payload is non-empty, within
+`maxSelectorBytes`, and came from a header value within `maxSelectorHeaderChars`. -/
+theorem parseSelectorHeader_within_limit {headerVal bs : Bytes}
+    (h : parseSelectorHeader headerVal = some bs) :
+    0 < headerVal.length ∧ headerVal.length ≤ maxSelectorHeaderChars ∧
+      0 < bs.length ∧ bs.length ≤ maxSelectorBytes := by
+  unfold parseSelectorHeader at h
+  split at h
+  · cases h
+  · rename_i hHdr
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hHdr
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨raw, _, hIf⟩ := h
+    split at hIf
+    · rename_i hOk
+      cases hIf
+      simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hOk
+      have hHdrPos : 0 < headerVal.length := by
+        cases headerVal with
+        | nil => simp at hHdr
+        | cons _ _ => simp
+      have hBsPos : 0 < bs.length := by
+        cases bs with
+        | nil => simp at hOk
+        | cons _ _ => simp
+      exact ⟨hHdrPos, Nat.not_lt.mp hHdr.2, hBsPos, hOk.2⟩
+    · cases hIf
+
+/-! ## Token Bundle File Format (`--token FILE`, `Exposure.tokenFile`) -/
+
+/-- A token bundle stored on disk (mode `0600`) pairing a canonical encoded
+`Authz.Token` with its 32-byte Ed25519 holder private seed. -/
+structure TokenBundle where
+  /-- The authorization token carried in the bundle. -/
+  token : Token
+  /-- The 32-byte Ed25519 holder private seed matching `token.holder`. -/
+  secretKey : Bytes
+  deriving DecidableEq, Repr
+
+/-- Whether a `TokenBundle` is wire-valid: the token is well-formed and within
+`withinLimits`, and `secretKey` is 32 bytes. -/
+def TokenBundle.wellFormed (b : TokenBundle) : Bool :=
+  Format.Token.wellFormed b.token && withinLimits b.token (encode b.token).length &&
+    (b.secretKey.length == keySize)
+
+/-- Canonical CBOR `Format.Layout` for on-disk token bundle files:
+`[token_cbor_bytes, holder_privkey_32B]`. -/
+def tokenBundleLayout : Format.Layout TokenBundle where
+  toValue b := .array [.bytes (encode b.token), .bytes b.secretKey]
+  fromValue
+    | .array [.bytes tokBytes, .bytes sk] =>
+      if sk.length = keySize then
+        (decode tokBytes).map fun tok => ⟨tok, sk⟩
+      else none
+    | _ => none
+
+/-- `tokenBundleLayout` is exact: every accepted CBOR value re-encodes identically. -/
+theorem tokenBundleLayout_exact : tokenBundleLayout.Exact := by
+  intro v b h
+  unfold tokenBundleLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · rename_i tokBytes sk
+    split at h
+    · simp only [Option.map_eq_some_iff] at h
+      obtain ⟨tok, hDec, rfl⟩ := h
+      have hEnc := (decode_eq_some_iff tokBytes tok).mp hDec
+      simp [hEnc.2.2]
+    · cases h
+  · cases h
+
+/-- A `TokenBundle` is valid for `tokenBundleLayout` iff `b.wellFormed = true`. -/
+theorem tokenBundleLayout_valid_iff (b : TokenBundle) :
+    tokenBundleLayout.Valid b ↔ b.wellFormed = true := by
+  cases b with
+  | mk tok sk =>
+    simp only [Format.Layout.Valid, TokenBundle.wellFormed, Bool.and_eq_true, beq_iff_eq]
+    constructor
+    · rintro ⟨_, hFrom⟩
+      unfold tokenBundleLayout at hFrom
+      dsimp only at hFrom
+      split at hFrom
+      · rename_i hSk
+        simp only [Option.map_eq_some_iff] at hFrom
+        obtain ⟨tok', hDec, hEq⟩ := hFrom
+        cases hEq
+        have hRes := (decode_eq_some_iff _ tok).mp hDec
+        exact ⟨⟨hRes.1, hRes.2.1⟩, hSk⟩
+      · cases hFrom
+    · rintro ⟨⟨hTokWf, hTokLim⟩, hSk⟩
+      have hTwo : (2 : Nat) < Cbor.limit := by decide
+      have hKeyLim : keySize < Cbor.limit := by decide
+      have hEncLen : (encode tok).length < Cbor.limit := by
+        simp only [withinLimits, Bool.and_eq_true, decide_eq_true_eq] at hTokLim
+        have hMax : maxTokenBytes < Cbor.limit := by decide
+        omega
+      refine ⟨?_, ?_⟩
+      · simp [tokenBundleLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+          Cbor.Value.depth, Cbor.maxCborDepth, hTwo, hEncLen, hSk, hKeyLim]
+      · simp only [tokenBundleLayout, hSk, ↓reduceIte, Option.map_eq_some_iff]
+        exact ⟨tok, decode_encode hTokWf hTokLim, rfl⟩
+
+/-- Canonical CBOR bytes of a `TokenBundle`. -/
+def encodeTokenBundle (b : TokenBundle) : Bytes :=
+  tokenBundleLayout.encode b
+
+/-- Strict decoder for on-disk `TokenBundle` files. -/
+def decodeTokenBundle (bs : Bytes) : Option TokenBundle :=
+  tokenBundleLayout.decode bs
+
+/-- `decodeTokenBundle` accepts exactly the encodings of well-formed bundles. -/
+theorem decodeTokenBundle_eq_some_iff (bs : Bytes) (b : TokenBundle) :
+    decodeTokenBundle bs = some b ↔ b.wellFormed = true ∧ encodeTokenBundle b = bs := by
+  rw [← tokenBundleLayout_valid_iff]
+  exact Format.Layout.decode_eq_some_iff tokenBundleLayout_exact bs b
+
 /-- The envelope of a received request: its method, its target, the hash of
-its body, and the timestamp and nonce of its proof. -/
-def Envelope.of (method target body : Bytes) (proof : Proof) : Envelope where
+its body, the timestamp and nonce of its proof, and the optional BLAKE3 digest
+of any explicit canonical CBOR `Provenance.Selector` bytes. -/
+def Envelope.of (method target body : Bytes) (proof : Proof) (selectorBytes : Bytes := []) :
+    Envelope where
   method := method
   target := target
   bodyHash := Sha256.hash body
   timestamp := proof.timestamp
   nonce := proof.nonce
+  selectorHash := if selectorBytes.isEmpty then [] else Blake3.hash256 selectorBytes
+
+/-- **Selector Signature Binding (`envelope_binds_selector`):**
+Two well-formed request signatures with identical preimage bytes MUST carry the
+same `selectorBytes` (unless they exhibit a concrete BLAKE3-256 collision
+`s₁ ≠ s₂ ∧ Blake3.hash256 s₁ = Blake3.hash256 s₂`). A MitM therefore cannot
+strip, inject, or modify `selectorBytes` without invalidating
+`Terrane-Proof`. -/
+theorem envelope_binds_selector {verify verify' : Key → Bytes → Signature → Bool}
+    {m₁ t₁ b₁ s₁ m₂ t₂ b₂ s₂ : Bytes} {pr₁ pr₂ : Proof}
+    {p q : Signature} {x y : Request}
+    (wa : preimageWellFormed (Envelope.of m₁ t₁ b₁ pr₁ s₁) (.request p x) = true)
+    (wb : preimageWellFormed (Envelope.of m₂ t₂ b₂ pr₂ s₂) (.request q y) = true)
+    (same : (scheme verify (Envelope.of m₁ t₁ b₁ pr₁ s₁)).encode (.request p x) =
+      (scheme verify' (Envelope.of m₂ t₂ b₂ pr₂ s₂)).encode (.request q y)) :
+    s₁ = s₂ ∨ (s₁ ≠ s₂ ∧ Blake3.hash256 s₁ = Blake3.hash256 s₂) := by
+  have hEnv := (request_bound wa wb same).1
+  have hSel : (Envelope.of m₁ t₁ b₁ pr₁ s₁).selectorHash =
+      (Envelope.of m₂ t₂ b₂ pr₂ s₂).selectorHash :=
+    congrArg Envelope.selectorHash hEnv
+  simp only [Envelope.of] at hSel
+  cases hs₁ : s₁.isEmpty <;> cases hs₂ : s₂.isEmpty <;>
+    simp only [hs₁, hs₂, Bool.false_eq_true, ↓reduceIte] at hSel
+  · by_cases hEq : s₁ = s₂
+    · exact .inl hEq
+    · exact .inr ⟨hEq, hSel⟩
+  · have hLen : (Blake3.hash256 s₁).length = 0 := congrArg List.length hSel
+    have h32 := Blake3.hash256_length s₁
+    omega
+  · have hLen : (Blake3.hash256 s₂).length = 0 := (congrArg List.length hSel).symm
+    have h32 := Blake3.hash256_length s₂
+    omega
+  · exact .inl ((List.isEmpty_iff.mp hs₁).trans (List.isEmpty_iff.mp hs₂).symm)
 
 /-! ## Freshness -/
 

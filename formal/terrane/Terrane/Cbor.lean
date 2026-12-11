@@ -4,7 +4,7 @@ import Terrane.Base
 # Canonical encoding
 
 Every structured object Terrane stores or signs (a manifest, a tree node, a
-commit, a pack index, a token block, a ref record) is one `Value` written
+commit, a pack index, a token block, a WAL segment, a catalog manifest) is one `Value` written
 with `encode`. An object's identifier is a hash of those bytes, so the
 encoding must give one byte string per value and one value per byte string.
 This module defines the encoding and proves both.
@@ -42,19 +42,22 @@ values, no indefinite lengths, no map keys other than unsigned integers.
   a map whose keys are not strictly ascending, a truncated item, and any byte
   after the item (`decode`). A reader built on a general CBOR library must
   turn on its strict mode and reject the rest itself.
-* Treat the content of a text string as bytes. This layer does not inspect
-  it; the module that defines a text field says what it may hold. A reader
-  must not reject or normalize it here.
-
-`decode` carries a fuel count equal to the input's length. Each level of
-nesting costs at least one byte, so the fuel never runs out on a canonical
-encoding; it only makes the function total.
+* Enforce strict RFC 8949 UTF-8 validity on every text string (major type 3):
+  both `Value.wellFormed (.text b)` and `decode` check `validUtf8 b` and refuse
+  invalid UTF-8 sequences (such as lone surrogates, overlong forms, or bytes
+  `0xFF`). Arbitrary binary data belongs in byte strings (major type 2).
+* Bound container nesting depth to `maxCborDepth` (32): `decode` runs
+  `item maxCborDepth bytes` rather than passing `bytes.length` as fuel, so an
+  adversarial multi-megabyte chain of `0x81` headers is rejected after at most
+  32 nested levels before any layout decoder runs.
 
 ## Theorems
 
 * `decode_encode`: a well-formed value is read back from its encoding.
 * `encode_of_decode`: bytes that decode to a value are that value's encoding.
-* `wellFormed_of_decode`: a decoded value is well-formed.
+* `wellFormed_of_decode`: a decoded value is well-formed (including `depth ≤ maxCborDepth`).
+* `decode_rejects_excessive_depth`: inputs nested deeper than `maxCborDepth`
+  (including repeated `0x81` chains) decode to `none`.
 * `decode_eq_some_iff`: `decode` accepts exactly the encodings of well-formed
   values.
 * `encode_injective`: different well-formed values have different encodings.
@@ -83,6 +86,36 @@ inductive Value where
 
 /-- The bound on every integer and every length: 2^64. -/
 def limit : Nat := 18446744073709551616
+
+/-- Maximum CBOR nesting depth accepted by `decode` and `Value.wellFormed`.
+Leaves (`.uint`, `.bytes`, `.text`, empty `.array`/`.map`) have depth 1; each
+enclosing non-empty `.array` or `.map` adds 1. Bounding `decode` to 32 levels
+prevents stack/recursion-depth DoS on adversarial `0x81` chains while staying
+well above every Terrane stored layout. -/
+def maxCborDepth : Nat := 32
+
+mutual
+
+/-- Nesting depth of a CBOR value: 1 for primitive scalars (`.uint`, `.bytes`,
+`.text`) and `1 + max_child_depth` for containers (`.array`, `.map`). -/
+def Value.depth : Value → Nat
+  | .uint _ => 1
+  | .bytes _ => 1
+  | .text _ => 1
+  | .array items => 1 + depthItems items
+  | .map entries => 1 + depthEntries entries
+
+/-- Maximum nesting depth among the items of an array (0 when empty). -/
+def depthItems : List Value → Nat
+  | [] => 0
+  | item :: rest => max item.depth (depthItems rest)
+
+/-- Maximum nesting depth among the values of a map (0 when empty). -/
+def depthEntries : List (Nat × Value) → Nat
+  | [] => 0
+  | (_, value) :: rest => max value.depth (depthEntries rest)
+
+end
 
 /-! ## Encoding -/
 
@@ -131,15 +164,18 @@ end
 mutual
 
 /-- Whether a value can be written: every integer and length is below 2^64,
-and every map's keys are strictly ascending. -/
+every text string is valid UTF-8 (RFC 8949), every map's keys are strictly
+ascending, and container nesting depth is at most `maxCborDepth` (32). -/
 def Value.wellFormed : Value → Bool
   | .uint n => n < limit
   | .bytes b => b.length < limit
-  | .text b => b.length < limit
-  | .array items => items.length < limit && wellFormedItems items
+  | .text b => b.length < limit && validUtf8 b
+  | .array items =>
+    items.length < limit && decide (1 + depthItems items ≤ maxCborDepth) &&
+      wellFormedItems items
   | .map entries =>
-    entries.length < limit && decide ((entries.map (·.1)).Pairwise (· < ·)) &&
-      wellFormedEntries entries
+    entries.length < limit && decide (1 + depthEntries entries ≤ maxCborDepth) &&
+      decide ((entries.map (·.1)).Pairwise (· < ·)) && wellFormedEntries entries
 
 /-- Whether every item of an array is well-formed. -/
 def wellFormedItems : List Value → Bool
@@ -207,7 +243,10 @@ def item : Nat → Bytes → Option (Value × Bytes)
       match major with
       | 0 => some (.uint n, rest)
       | 2 => if n ≤ rest.length then some (.bytes (rest.take n), rest.drop n) else none
-      | 3 => if n ≤ rest.length then some (.text (rest.take n), rest.drop n) else none
+      | 3 =>
+        if n ≤ rest.length && validUtf8 (rest.take n) then
+          some (.text (rest.take n), rest.drop n)
+        else none
       | 4 =>
         match sequence (item fuel) n rest with
         | some (items, rest) => some (.array items, rest)
@@ -220,9 +259,9 @@ def item : Nat → Bytes → Option (Value × Bytes)
       | _ => none
 
 /-- The value a byte string encodes, or `none` if it is not exactly one
-canonical item. -/
+canonical item within `maxCborDepth` (32) nesting levels. -/
 def decode (bytes : Bytes) : Option Value :=
-  match item bytes.length bytes with
+  match item maxCborDepth bytes with
   | some (value, []) => some value
   | _ => none
 
@@ -329,6 +368,39 @@ theorem head_length_pos (major n : Nat) : 0 < (head major n).length := by
   repeat' split
   all_goals simp
 
+/-- A head is at most 9 bytes. -/
+theorem head_length_le (major n : Nat) : (head major n).length ≤ 9 := by
+  unfold head
+  repeat' split
+  all_goals simp [bigEndian_length]
+
+/-- A head whose argument fits in one byte (`n < 256`) is at most 2 bytes. -/
+theorem head_length_of_lt_256 (major n : Nat) (h : n < 256) : (head major n).length ≤ 2 := by
+  unfold head
+  split
+  · simp
+  · simp [bigEndian_length]
+
+/-- A head whose argument fits in two bytes (`n < 65536`) is at most 3 bytes. -/
+theorem head_length_of_lt_65536 (major n : Nat) (h : n < 65536) : (head major n).length ≤ 3 := by
+  unfold head
+  split
+  · simp
+  · split
+    · simp [bigEndian_length]
+    · simp [bigEndian_length]
+
+/-- A head whose argument fits in four bytes (`n < 2^32`) is at most 5 bytes. -/
+theorem head_length_of_lt_u32 (major n : Nat) (h : n < 4294967296) : (head major n).length ≤ 5 := by
+  unfold head
+  split
+  · simp
+  · split
+    · simp [bigEndian_length]
+    · split
+      · simp [bigEndian_length]
+      · simp [bigEndian_length]
+
 /-- Reading a first byte built from a major type and an info value. -/
 private theorem readHead_cons {major info : Nat} (rest : Bytes) (hm : major < 8) (hi : info < 32) :
     readHead (UInt8.ofNat (major * 32 + info) :: rest) =
@@ -412,6 +484,19 @@ theorem encodeItems_eq_flatMap (items : List Value) : encodeItems items = items.
   | nil => simp [encodeItems]
   | cons first rest ih => simp [encodeItems, ih]
 
+/-- If every item in an array encodes to at most `bound` bytes, the array's
+encoded items take at most `items.length * bound` bytes. -/
+theorem encodeItems_length_le (items : List Value) (bound : Nat)
+    (each : ∀ v ∈ items, (encode v).length ≤ bound) :
+    (encodeItems items).length ≤ items.length * bound := by
+  induction items with
+  | nil => simp [encodeItems]
+  | cons first rest ih =>
+    have hFirst := each first List.mem_cons_self
+    have hRest := ih fun v hv => each v (List.mem_cons_of_mem _ hv)
+    simp only [encodeItems, List.length_append, List.length_cons, Nat.succ_mul]
+    omega
+
 /-- A map's content is its entries' encodings, concatenated: each key's head,
 then its value. -/
 theorem encodeEntries_eq_flatMap (entries : List (Nat × Value)) :
@@ -439,6 +524,46 @@ theorem wellFormedEntries_iff (entries : List (Nat × Value)) :
     obtain ⟨key, value⟩ := first
     simp [wellFormedEntries, ih, and_assoc]
 
+/-- Every CBOR value has nesting depth at least 1. -/
+theorem Value.depth_pos (v : Value) : 1 ≤ v.depth := by
+  cases v <;> simp [Value.depth]
+
+/-- An array's child depth is at most `d` iff every item has depth at most `d`. -/
+theorem depthItems_le_iff (items : List Value) (d : Nat) :
+    depthItems items ≤ d ↔ ∀ v ∈ items, v.depth ≤ d := by
+  induction items with
+  | nil => simp [depthItems]
+  | cons first rest ih =>
+    simp only [depthItems, Nat.max_le, ih, List.mem_cons, forall_eq_or_imp]
+
+/-- Mapping a bounded-depth value constructor over a list bounds `depthItems`. -/
+theorem depthItems_map_le {α : Type} (f : α → Value) (xs : List α) (d : Nat)
+    (h : ∀ x ∈ xs, (f x).depth ≤ d) : depthItems (xs.map f) ≤ d :=
+  (depthItems_le_iff _ d).mpr fun _ hv => by
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hv
+    exact h x hx
+
+/-- A map's child depth is at most `d` iff every entry's value has depth at most `d`. -/
+theorem depthEntries_le_iff (entries : List (Nat × Value)) (d : Nat) :
+    depthEntries entries ≤ d ↔ ∀ e ∈ entries, e.2.depth ≤ d := by
+  induction entries with
+  | nil => simp [depthEntries]
+  | cons first rest ih =>
+    obtain ⟨key, value⟩ := first
+    simp only [depthEntries, Nat.max_le, ih, List.mem_cons, forall_eq_or_imp]
+
+/-- Every well-formed CBOR value has nesting depth at most `maxCborDepth`. -/
+theorem Value.depth_le_of_wellFormed {v : Value} (wf : v.wellFormed = true) :
+    v.depth ≤ maxCborDepth := by
+  cases v with
+  | uint _ | bytes _ | text _ => simp [Value.depth, maxCborDepth]
+  | array items =>
+    simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
+    exact wf.1.2
+  | map entries =>
+    simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
+    exact wf.1.1.2
+
 /-! ## Reading what was written -/
 
 /-- An encoding is at least one byte. -/
@@ -450,12 +575,12 @@ theorem encode_length_pos (v : Value) : 0 < (encode v).length := by
 
 mutual
 
-/-- With fuel for its length, a well-formed value is read back from its
+/-- With fuel for its nesting depth, a well-formed value is read back from its
 encoding, leaving what follows. -/
 theorem item_encode : ∀ (v : Value) (fuel : Nat) (rest : Bytes),
-    v.wellFormed = true → (encode v).length ≤ fuel → item fuel (encode v ++ rest) = some (v, rest)
+    v.wellFormed = true → v.depth ≤ fuel → item fuel (encode v ++ rest) = some (v, rest)
   | v, 0, _, _, fits => by
-    have := encode_length_pos v
+    have := Value.depth_pos v
     omega
   | .uint n, fuel + 1, rest, wf, _ => by
     simp only [Value.wellFormed, decide_eq_true_eq] at wf
@@ -464,46 +589,45 @@ theorem item_encode : ∀ (v : Value) (fuel : Nat) (rest : Bytes),
     simp only [Value.wellFormed, decide_eq_true_eq] at wf
     simp [encode, item, List.append_assoc, readHead_head (major := 2) (b ++ rest) (by decide) wf]
   | .text b, fuel + 1, rest, wf, _ => by
-    simp only [Value.wellFormed, decide_eq_true_eq] at wf
-    simp [encode, item, List.append_assoc, readHead_head (major := 3) (b ++ rest) (by decide) wf]
+    simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
+    simp [encode, item, List.append_assoc, readHead_head (major := 3) (b ++ rest) (by decide) wf.1,
+      wf.2]
   | .array items, fuel + 1, rest, wf, fits => by
     simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
-    have lead := head_length_pos 4 items.length
-    simp only [encode, List.length_append] at fits
+    simp only [Value.depth] at fits
     have inner := sequence_encodeItems items fuel rest wf.2 (by omega)
     simp [encode, item, List.append_assoc,
-      readHead_head (major := 4) (encodeItems items ++ rest) (by decide) wf.1, inner]
+      readHead_head (major := 4) (encodeItems items ++ rest) (by decide) wf.1.1, inner]
   | .map entries, fuel + 1, rest, wf, fits => by
     simp only [Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
-    have lead := head_length_pos 5 entries.length
-    simp only [encode, List.length_append] at fits
+    simp only [Value.depth] at fits
     have inner := sequence_encodeEntries entries fuel rest wf.2 (by omega)
     simp [encode, item, List.append_assoc,
-      readHead_head (major := 5) (encodeEntries entries ++ rest) (by decide) wf.1.1, inner, wf.1.2]
+      readHead_head (major := 5) (encodeEntries entries ++ rest) (by decide) wf.1.1.1, inner, wf.1.2]
 
 /-- The items of an array are read back in order. -/
 theorem sequence_encodeItems : ∀ (items : List Value) (fuel : Nat) (rest : Bytes),
-    wellFormedItems items = true → (encodeItems items).length ≤ fuel →
+    wellFormedItems items = true → depthItems items ≤ fuel →
       sequence (item fuel) items.length (encodeItems items ++ rest) = some (items, rest)
   | [], _, _, _, _ => by simp [encodeItems, sequence]
   | first :: others, fuel, rest, wf, fits => by
     simp only [wellFormedItems, Bool.and_eq_true] at wf
-    simp only [encodeItems, List.length_append] at fits
-    have one := item_encode first fuel (encodeItems others ++ rest) wf.1 (by omega)
-    have more := sequence_encodeItems others fuel rest wf.2 (by omega)
+    simp only [depthItems, Nat.max_le] at fits
+    have one := item_encode first fuel (encodeItems others ++ rest) wf.1 fits.1
+    have more := sequence_encodeItems others fuel rest wf.2 fits.2
     simp [encodeItems, sequence, List.append_assoc, one, more]
 
 /-- The entries of a map are read back in order. -/
 theorem sequence_encodeEntries : ∀ (entries : List (Nat × Value)) (fuel : Nat) (rest : Bytes),
-    wellFormedEntries entries = true → (encodeEntries entries).length ≤ fuel →
+    wellFormedEntries entries = true → depthEntries entries ≤ fuel →
       sequence (entry (item fuel)) entries.length (encodeEntries entries ++ rest) =
         some (entries, rest)
   | [], _, _, _, _ => by simp [encodeEntries, sequence]
   | (key, value) :: others, fuel, rest, wf, fits => by
     simp only [wellFormedEntries, Bool.and_eq_true, decide_eq_true_eq] at wf
-    simp only [encodeEntries, List.length_append] at fits
-    have one := item_encode value fuel (encodeEntries others ++ rest) wf.1.2 (by omega)
-    have more := sequence_encodeEntries others fuel rest wf.2 (by omega)
+    simp only [depthEntries, Nat.max_le] at fits
+    have one := item_encode value fuel (encodeEntries others ++ rest) wf.1.2 fits.1
+    have more := sequence_encodeEntries others fuel rest wf.2 fits.2
     have key := readHead_head (major := 0) (encode value ++ (encodeEntries others ++ rest))
       (by decide) wf.1.1
     simp [encodeEntries, sequence, entry, List.append_assoc, key, one, more]
@@ -541,17 +665,19 @@ theorem sequence_sound {α : Type} {one : Bytes → Option (α × Bytes)} {write
         obtain ⟨rfl, length, othersGood⟩ := ih _ _ _ readOthers
         simpa [length, firstGood] using othersGood
 
-/-- An item that is read is a well-formed value, and the bytes read are its
-encoding. -/
+/-- An item that is read with `fuel ≤ maxCborDepth` is a well-formed value with
+`v.depth ≤ fuel`, and the bytes read are its encoding. -/
 theorem item_sound : ∀ (fuel : Nat) (bytes : Bytes) (v : Value) (rest : Bytes),
-    item fuel bytes = some (v, rest) → bytes = encode v ++ rest ∧ v.wellFormed = true := by
+    fuel ≤ maxCborDepth →
+    item fuel bytes = some (v, rest) →
+      bytes = encode v ++ rest ∧ v.wellFormed = true ∧ v.depth ≤ fuel := by
   intro fuel
   induction fuel with
   | zero =>
-    intro bytes v rest h
+    intro bytes v rest _ h
     simp [item] at h
   | succ fuel ih =>
-    intro bytes v rest h
+    intro bytes v rest hFuelLe h
     simp only [item] at h
     split at h
     · simp at h
@@ -560,26 +686,34 @@ theorem item_sound : ∀ (fuel : Nat) (bytes : Bytes) (v : Value) (rest : Bytes)
       split at h
       · simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
-        simp [encode, Value.wellFormed, inRange]
+        simp [encode, Value.wellFormed, Value.depth, inRange]
       · split at h
         · rename_i long
           simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          simp [encode, Value.wellFormed, List.length_take, Nat.min_eq_left long, inRange]
+          simp [encode, Value.wellFormed, Value.depth, List.length_take, Nat.min_eq_left long, inRange]
         · simp at h
       · split at h
-        · rename_i long
+        · rename_i ok
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
           simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          simp [encode, Value.wellFormed, List.length_take, Nat.min_eq_left long, inRange]
+          simp [encode, Value.wellFormed, Value.depth, List.length_take, Nat.min_eq_left ok.1, inRange, ok.2]
         · simp at h
       · split at h
         · rename_i items last readItems
           simp only [Option.some.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          obtain ⟨rfl, length, good⟩ := sequence_sound (write := encode) ih _ _ _ _ readItems
-          simpa [encode, Value.wellFormed, encodeItems_eq_flatMap, wellFormedItems_iff, length,
-            inRange] using good
+          obtain ⟨rfl, length, good⟩ :=
+            sequence_sound (write := encode) (fun b a r hr => ih b a r (by omega) hr) _ _ _ _ readItems
+          have hDepthItems : depthItems items ≤ fuel :=
+            (depthItems_le_iff items fuel).mpr fun x hx => (good x hx).2
+          have hDepthCap : 1 + depthItems items ≤ maxCborDepth := by omega
+          have hWfItems : wellFormedItems items = true :=
+            (wellFormedItems_iff items).mpr fun x hx => (good x hx).1
+          refine ⟨by simp [encode, encodeItems_eq_flatMap, length, List.append_assoc], ?_, ?_⟩
+          · simp [Value.wellFormed, length, inRange, hDepthCap, hWfItems]
+          · simp only [Value.depth]; omega
         · simp at h
       · split at h
         · rename_i entries last readEntries
@@ -588,7 +722,8 @@ theorem item_sound : ∀ (fuel : Nat) (bytes : Bytes) (v : Value) (rest : Bytes)
             simp only [Option.some.injEq, Prod.mk.injEq] at h
             obtain ⟨rfl, rfl⟩ := h
             have entrySound : ∀ bytes (e : Nat × Value) rest, entry (item fuel) bytes = some (e, rest) →
-                bytes = (head 0 e.1 ++ encode e.2) ++ rest ∧ (e.1 < limit ∧ e.2.wellFormed = true) := by
+                bytes = (head 0 e.1 ++ encode e.2) ++ rest ∧
+                  (e.1 < limit ∧ e.2.wellFormed = true ∧ e.2.depth ≤ fuel) := by
               intro bytes e rest readEntry
               simp only [entry] at readEntry
               split at readEntry
@@ -598,14 +733,19 @@ theorem item_sound : ∀ (fuel : Nat) (bytes : Bytes) (v : Value) (rest : Bytes)
                 · rename_i value afterValue readValue
                   simp only [Option.some.injEq, Prod.mk.injEq] at readEntry
                   obtain ⟨rfl, rfl⟩ := readEntry
-                  obtain ⟨rfl, valueGood⟩ := ih _ _ _ readValue
-                  simp [keyRange, valueGood]
+                  obtain ⟨rfl, valueGood, valueDepth⟩ := ih _ _ _ (by omega) readValue
+                  simp [keyRange, valueGood, valueDepth]
                 · simp at readEntry
               · simp at readEntry
             obtain ⟨rfl, length, good⟩ := sequence_sound entrySound _ _ _ _ readEntries
-            simp only [encode, Value.wellFormed, encodeEntries_eq_flatMap, wellFormedEntries_iff,
-              length, List.append_assoc, Bool.and_eq_true, decide_eq_true_eq]
-            exact ⟨trivial, ⟨inRange, ascending⟩, good⟩
+            have hDepthEntries : depthEntries entries ≤ fuel :=
+              (depthEntries_le_iff entries fuel).mpr fun e he => (good e he).2.2
+            have hDepthCap : 1 + depthEntries entries ≤ maxCborDepth := by omega
+            have hWfEntries : wellFormedEntries entries = true :=
+              (wellFormedEntries_iff entries).mpr fun e he => ⟨(good e he).1, (good e he).2.1⟩
+            refine ⟨by simp [encode, encodeEntries_eq_flatMap, length, List.append_assoc], ?_, ?_⟩
+            · simp [Value.wellFormed, length, inRange, hDepthCap, ascending, hWfEntries]
+            · simp only [Value.depth]; omega
           · simp at h
         · simp at h
       · simp at h
@@ -614,7 +754,7 @@ theorem item_sound : ∀ (fuel : Nat) (bytes : Bytes) (v : Value) (rest : Bytes)
 
 /-- A well-formed value is read back from its encoding. -/
 theorem decode_encode (v : Value) (wf : v.wellFormed = true) : decode (encode v) = some v := by
-  have read := item_encode v (encode v).length [] wf (Nat.le_refl _)
+  have read := item_encode v maxCborDepth [] wf (Value.depth_le_of_wellFormed wf)
   rw [List.append_nil] at read
   simp [decode, read]
 
@@ -627,10 +767,10 @@ theorem encode_of_decode {bytes : Bytes} {v : Value} (h : decode bytes = some v)
   · rename_i value read
     simp only [Option.some.injEq] at h
     subst h
-    simpa using (item_sound _ _ _ _ read).1.symm
+    simpa using (item_sound _ _ _ _ (Nat.le_refl _) read).1.symm
   · simp at h
 
-/-- A decoded value is well-formed. -/
+/-- A decoded value is well-formed (including `v.depth ≤ maxCborDepth`). -/
 theorem wellFormed_of_decode {bytes : Bytes} {v : Value} (h : decode bytes = some v) :
     v.wellFormed = true := by
   unfold decode at h
@@ -638,7 +778,7 @@ theorem wellFormed_of_decode {bytes : Bytes} {v : Value} (h : decode bytes = som
   · rename_i value read
     simp only [Option.some.injEq] at h
     subst h
-    exact (item_sound _ _ _ _ read).2
+    exact (item_sound _ _ _ _ (Nat.le_refl _) read).2.1
   · simp at h
 
 /-- `decode` accepts exactly the encodings of well-formed values. -/
@@ -663,9 +803,8 @@ after another are therefore read back one way only. -/
 theorem encode_append_injective {v w : Value} {rest rest' : Bytes} (hv : v.wellFormed = true)
     (hw : w.wellFormed = true) (same : encode v ++ rest = encode w ++ rest') :
     v = w ∧ rest = rest' := by
-  let fuel := (encode v).length + (encode w).length
-  have readV := item_encode v fuel rest hv (Nat.le_add_right _ _)
-  have readW := item_encode w fuel rest' hw (Nat.le_add_left _ _)
+  have readV := item_encode v maxCborDepth rest hv (Value.depth_le_of_wellFormed hv)
+  have readW := item_encode w maxCborDepth rest' hw (Value.depth_le_of_wellFormed hw)
   rw [same, readW] at readV
   simp only [Option.some.injEq, Prod.mk.injEq] at readV
   exact ⟨readV.1.symm, readV.2.symm⟩
@@ -675,5 +814,37 @@ the same bytes. -/
 theorem decode_unique {a b : Bytes} {v : Value} (ha : decode a = some v) (hb : decode b = some v) :
     a = b := by
   rw [← encode_of_decode ha, ← encode_of_decode hb]
+
+/-- A chain of `fuel` nested 1-element array headers (`0x81`) exhausts `item fuel`
+regardless of what follows. -/
+theorem item_rejects_nested_arrays : ∀ (fuel : Nat) (rest : Bytes),
+    item fuel (List.replicate fuel 0x81 ++ rest) = none
+  | 0, _ => rfl
+  | fuel + 1, rest => by
+    have hHead : readHead (0x81 :: (List.replicate fuel 0x81 ++ rest)) =
+        some (4, 1, List.replicate fuel 0x81 ++ rest) := rfl
+    simp only [List.replicate_succ, List.cons_append, item, hHead, sequence,
+      item_rejects_nested_arrays fuel rest]
+
+/-- **Bounded CBOR Nesting Depth (`decode_rejects_excessive_depth`):**
+`decode` refuses any CBOR structure nested beyond `maxCborDepth` (32) levels:
+1. No byte string can decode to any `v : Value` with `maxCborDepth < v.depth`.
+2. Both the minimal over-depth chain `List.replicate maxCborDepth 0x81 ++ [0x00]`
+   (depth 33) and `List.replicate (maxCborDepth + 1) 0x81 ++ [0x00]` (depth 34)
+   decode to `none`. -/
+theorem decode_rejects_excessive_depth :
+    (∀ (bytes : Bytes) (v : Value), maxCborDepth < v.depth → decode bytes ≠ some v) ∧
+    decode (List.replicate maxCborDepth 0x81 ++ [0x00]) = none ∧
+    decode (List.replicate (maxCborDepth + 1) 0x81 ++ [0x00]) = none := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro bytes v hDeep hDec
+    have hLe := Value.depth_le_of_wellFormed (wellFormed_of_decode hDec)
+    omega
+  · simp [decode, item_rejects_nested_arrays maxCborDepth [0x00]]
+  · have hEq : List.replicate (maxCborDepth + 1) (0x81 : UInt8) ++ [0x00] =
+        List.replicate maxCborDepth 0x81 ++ (0x81 :: [0x00]) := by
+      rw [List.replicate_succ', List.append_assoc, List.singleton_append]
+    rw [hEq]
+    simp [decode, item_rejects_nested_arrays maxCborDepth (0x81 :: [0x00])]
 
 end Terrane.Cbor

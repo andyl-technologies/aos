@@ -1,0 +1,7 @@
+{"words": ["recall", "payload"],
+ "flags":
+ [{"value": "/etc/terrane/admin.token", "name": "token"},
+  {"value": "unsigned-leak", "name": "reason"},
+  {"value": "https://store.example/", "name": "store"}],
+ "args":
+ ["blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"]}

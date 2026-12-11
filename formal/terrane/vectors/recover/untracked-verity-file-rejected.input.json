@@ -1,0 +1,37 @@
+{
+  "limit": 100,
+  "grace": 5,
+  "now": 10,
+  "verify": "fast",
+  "staging": [],
+  "pending": [],
+  "expectedVerity": {
+    "tracked": "verity-tracked"
+  },
+  "sealed": [
+    {
+      "id": "tracked",
+      "content": "tracked",
+      "verity": true,
+      "mode": "440",
+      "verityDigest": "verity-tracked"
+    },
+    {
+      "id": "untracked",
+      "content": "rogue-content",
+      "verity": true,
+      "mode": "440",
+      "verityDigest": "verity-rogue"
+    },
+    {
+      "id": "untracked-no-digest",
+      "content": "rogue-2",
+      "verity": true,
+      "mode": "440",
+      "verityDigest": null
+    }
+  ],
+  "entries": [],
+  "quarantined": [],
+  "leases": []
+}

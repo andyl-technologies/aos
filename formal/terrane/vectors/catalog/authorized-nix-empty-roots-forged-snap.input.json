@@ -1,0 +1,21 @@
+{
+  "now": 1000,
+  "op": "authorizedNixClosure",
+  "roots": [],
+  "tamperSnapshot": true,
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "hydra",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "hydra"
+        }
+      ]
+    }
+  ]
+}

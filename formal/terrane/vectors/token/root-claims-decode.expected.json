@@ -1,0 +1,23 @@
+{"token":
+ {"subject": "writer-ci",
+  "signature":
+  "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+  "grants":
+  [{"verbs": ["commit"], "pattern": "wal/writer-ci", "domain": "public"}],
+  "expiry": 1900000000,
+  "claims":
+  [{"value": "hermetic-x86", "key": "builder"},
+   {"value": "writer-ci", "key": "writer_id"}],
+  "blocks":
+  [{"signature":
+    "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "holder":
+    "2222222222222222222222222222222222222222222222222222222222222222",
+    "grants":
+    [{"verbs": ["commit"], "pattern": "wal/writer-ci", "domain": "public"}],
+    "caveats":
+    [{"provenance":
+      [{"value": "pass", "key": "endorsed.qa"},
+       {"value": "hermetic-a", "key": "origin.builder"},
+       {"value": "hermetic-b", "key": "origin.builder"}]}]}]}}

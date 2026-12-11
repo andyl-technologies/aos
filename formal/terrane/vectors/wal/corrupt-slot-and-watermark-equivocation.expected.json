@@ -1,0 +1,13 @@
+{"watermarkEquivocationScan":
+ {"writer": "w1", "status": "corruptChain", "seq": 1, "reason": "equivocation"},
+ "watermarkCorruptSlotScan":
+ {"writer": "w1",
+  "status": "corruptChain",
+  "seq": 1,
+  "reason": "corruptSegment"},
+ "oversizedSegmentRejected": true,
+ "corruptSlotScan":
+ {"writer": "w1",
+  "status": "corruptChain",
+  "seq": 1,
+  "reason": "corruptSegment"}}

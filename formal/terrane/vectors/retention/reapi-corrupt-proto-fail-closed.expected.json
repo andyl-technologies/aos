@@ -1,0 +1,113 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "file",
+                "contents": "c 950 ac/sha256/9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c\nu 0 ac/sha256/9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c\nc 100 cas/sha256/d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738\nu 0 cas/sha256/d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738\n"
+              },
+              "name": "used"
+            }
+          ]
+        },
+        "name": ".terrane"
+      },
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "result-unparseable"
+                    },
+                    "name": "9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "ac"
+      },
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "expired-cas-blob"
+                    },
+                    "name": "d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "cas"
+      }
+    ]
+  },
+  "side": [
+    {
+      "time": 950,
+      "path": [
+        "ac",
+        "sha256",
+        "9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c"
+      ],
+      "kind": "carried"
+    },
+    {
+      "time": 0,
+      "path": [
+        "ac",
+        "sha256",
+        "9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c"
+      ],
+      "kind": "used"
+    },
+    {
+      "time": 100,
+      "path": [
+        "cas",
+        "sha256",
+        "d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738"
+      ],
+      "kind": "carried"
+    },
+    {
+      "time": 0,
+      "path": [
+        "cas",
+        "sha256",
+        "d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738"
+      ],
+      "kind": "used"
+    }
+  ],
+  "removed": [
+    [
+      "ac",
+      "sha256",
+      "9d59c69c667da508d7efba351a95b2805880e820ed5334c678e27330f4cd2268"
+    ]
+  ]
+}

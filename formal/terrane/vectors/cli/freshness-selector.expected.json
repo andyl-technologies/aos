@@ -1,0 +1,8 @@
+{"words": ["status"],
+ "flags":
+ [{"value":
+   "tier:100:miss:origin.builder=official-ci;local:env=prod;fresh:strict:300",
+   "name": "selector"},
+  {"value": "strict:300", "name": "freshness"},
+  {"value": "https://store.example/", "name": "store"}],
+ "args": []}

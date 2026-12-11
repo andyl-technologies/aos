@@ -1,0 +1,17 @@
+{
+  "route": {
+    "writer": "writer-1",
+    "route": "walAppend",
+    "domain": "public"
+  },
+  "required": {
+    "verb": "commit",
+    "ref": "wal/writer-1",
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/wal/writer-1",
+    "method": "POST"
+  },
+  "condition": null
+}

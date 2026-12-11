@@ -1,0 +1,42 @@
+{
+  "cases": [
+    {
+      "attestedAt": 1050,
+      "label": "valid-survives-pull-expiry",
+      "serverCreatedAt": 1000,
+      "tokenExpiry": 1200,
+      "writer": "writer-good"
+    },
+    {
+      "attestedAt": 1100,
+      "label": "expired-at-server-creation",
+      "serverCreatedAt": 1200,
+      "tokenExpiry": 1000,
+      "writer": "writer-exp"
+    },
+    {
+      "attestedAt": 2000,
+      "label": "future-attestedAt-skew",
+      "serverCreatedAt": 1000,
+      "tokenExpiry": 5000,
+      "writer": "writer-skew"
+    },
+    {
+      "attestedAt": 1000,
+      "label": "narrow-wrong-ref-grant",
+      "narrowWrongRef": true,
+      "serverCreatedAt": 1000,
+      "tokenExpiry": 5000,
+      "writer": "writer-ref"
+    },
+    {
+      "attestedAt": 1000,
+      "corruptSig": true,
+      "label": "corrupt-signature",
+      "serverCreatedAt": 1000,
+      "tokenExpiry": 5000,
+      "writer": "writer-bad"
+    }
+  ],
+  "op": "pullValidation"
+}

@@ -32,10 +32,14 @@ What an implementer must do:
   the fork, so the history records who accepted the fork. The target ref then
   advances to the new commit, which is a fast-forward (`fold_advances`).
 * Compute blame from the graph and the trees alone (`blame`). Trees carry no
-  provenance. Starting at the head, step to the first parent while it holds
-  the same value at the path; otherwise step to the first later parent that
-  holds it and record the commit stepped from as a merge that carried the
-  value; stop at the commit none of whose parents holds it.
+  provenance. Starting at the head, if the first parent holds the same value
+  at the path, follow it — recording the commit in `carriedBy` unless every
+  later parent also holds the value AND yields the exact same blame provenance
+  (`blameFrom`); otherwise step to the first later parent that holds the value
+  and record the commit in `carriedBy`; stop at the commit none of whose
+  parents holds it. Implementations on DAGs with diamond merges MUST memoize
+  `blameFrom` by commit ID so each reachable commit is evaluated at most once
+  (`O(|V| + |E|)` rather than exponential in diamond depth).
 
 Theorems:
 
@@ -57,9 +61,14 @@ Theorems:
   reachable; a commit on the head and a fold pass it, a rollback or reset
   does not.
 * `blame_spec`: the introducing commit is the head or an ancestor of it and
-  holds the head's value; every recorded merge lies between the two and
-  received the value through a second or later parent.
+  holds the head's value; every recorded merge in `carriedBy` lies between the
+  two and carried the value across a parent disagreement (either through a
+  second-or-later parent or by keeping the first parent's value when a later
+  parent differed in value or blame provenance).
 * `blame_introduces`: no parent of the introducing commit holds the value.
+* `blame_cut_set`: general DAG cut-set property — every ancestor `t₂` of
+  `head` that does not hold `head`'s value is an ancestor of at least one
+  commit in `introduced :: carriedBy`.
 * `build_sound`: the executable builder only produces ranked histories.
 -/
 
@@ -464,9 +473,10 @@ theorem fastForward_mergeBases {h : History τ} (sound : Sound h) {target fork :
 /-! ## Fold -/
 
 /-- What a fold computed: the content of the commit to write. The caller adds
-the author, time, message, and signature, stores the commit, and moves the
-target ref to it with one compare-and-swap that expects the head it folded
-onto. If that compare-and-swap fails, the fold starts over from the new head. -/
+the author, time, message, and signature, stores the commit, and appends a
+signed WAL `RefOp` advancing the target ref from the head it folded onto. If a
+concurrent writer already advanced the target ref, the fold starts over from
+the new head. -/
 structure Folded (τ : Type) where
   /-- The merge base that was used. -/
   base : Digest
@@ -486,21 +496,25 @@ inductive FoldError (ε : Type) where
   /-- The trees conflict under the merge's policy. -/
   | conflict (detail : ε)
 
-/-- Folds the fork's head into the target's head: finds the one merge base,
-merges `(base tree, target tree, fork tree)` with the given three-way merge,
-and names the parents `[target, fork]`. -/
+/-- Folds the fork's head into the target's head: checks that both heads are
+stored (returning `.error .unknown` if either is missing), finds the one merge
+base, merges `(base tree, target tree, fork tree)` with the given three-way
+merge, and names the parents `[target, fork]`. -/
 def fold {ε : Type} (merge : τ → τ → τ → Except ε τ) (h : History τ) (target fork : Digest) :
     Except (FoldError ε) (Folded τ) :=
-  match mergeBases h target fork with
-  | [] => .error .unrelated
-  | [base] =>
-    match h.store base, h.store target, h.store fork with
-    | some b, some t, some f =>
-      match merge b.tree t.tree f.tree with
-      | .ok tree => .ok ⟨base, tree, [target, fork]⟩
-      | .error detail => .error (.conflict detail)
-    | _, _, _ => .error .unknown
-  | bases => .error (.ambiguous bases)
+  match h.store target, h.store fork with
+  | some t, some f =>
+    match mergeBases h target fork with
+    | [] => .error .unrelated
+    | [base] =>
+      match h.store base with
+      | some b =>
+        match merge b.tree t.tree f.tree with
+        | .ok tree => .ok ⟨base, tree, [target, fork]⟩
+        | .error detail => .error (.conflict detail)
+      | none => .error .unknown
+    | bases => .error (.ambiguous bases)
+  | _, _ => .error .unknown
 
 /-- A successful fold used the only merge base, merged the three stored
 trees in the order base, target, fork, and names the parents target first. -/
@@ -512,18 +526,30 @@ theorem fold_ok {ε : Type} {merge : τ → τ → τ → Except ε τ} {h : His
         merge b.tree t.tree f.tree = .ok folded.tree := by
   unfold fold at ok
   split at ok
-  · exact nomatch ok
-  · next base only =>
-    have unique : mergeBase? h target fork = some base := by simp [mergeBase?, only]
+  · next t f ht hf =>
     split at ok
-    · next b t f hb ht hf =>
+    · exact nomatch ok
+    · next base only =>
+      have unique : mergeBase? h target fork = some base := by simp [mergeBase?, only]
       split at ok
-      · next tree merged =>
-        cases ok
-        exact ⟨rfl, unique, (mergeBase?_unique sound unique).1, b, t, f, hb, ht, hf, merged⟩
+      · next b hb =>
+        split at ok
+        · next tree merged =>
+          cases ok
+          exact ⟨rfl, unique, (mergeBase?_unique sound unique).1, b, t, f, hb, ht, hf, merged⟩
+        · exact nomatch ok
       · exact nomatch ok
     · exact nomatch ok
   · exact nomatch ok
+
+/-- Folding when either head is absent from the store fails with `.unknown`
+rather than `.unrelated`. -/
+theorem fold_unknown_head {ε : Type} (merge : τ → τ → τ → Except ε τ) (h : History τ)
+    {target fork : Digest} (missing : h.store target = none ∨ h.store fork = none) :
+    fold merge h target fork = .error .unknown := by
+  rcases missing with hT | hF
+  · simp [fold, hT]
+  · cases hT : h.store target <;> simp [fold, hT, hF]
 
 /-- Storing a commit with parents `[target, fork]` puts both heads in its
 history, so moving the target ref to it is a fast-forward and loses nothing
@@ -609,15 +635,28 @@ structure Blame where
   /-- The commit that introduced the value: it holds the value and none of
   its parents does. -/
   introduced : Digest
-  /-- The merges that carried the value towards the head, newest first: each
-  received it through a second or later parent, not through its first. -/
+  /-- The merge commits that carried the value towards the head across a parent
+  disagreement, newest first: either the merge took the value through a second
+  or later parent, or it kept the first parent's value while at least one later
+  parent disagreed on `path`. -/
   carriedBy : List Digest
   deriving DecidableEq, Repr
 
-/-- Walks back from `c`, which holds `value` at `path`. While the first
-parent holds the value the walk follows it. Otherwise it follows the first
-later parent that holds it and records `c` as a carrying merge. When no
-parent holds the value, `c` introduced it. -/
+/-- Walks back from `c`, which holds `value` at `path`. When the first parent
+holds the value, the walk follows it, recording `c` in `carriedBy` unless EVERY
+later parent also holds `value` AND has the exact same blame provenance
+(`blameFrom ... q == earlier`). Requiring equal provenance across all parents
+blocks the agreeing-parents evil revert-merge attack (`T1 → T2 → U_rev`,
+`U_m = [T1, U_rev]`) while leaving unanimous same-origin merges clean.
+Otherwise it follows the first later parent that holds it and records `c` in
+`carriedBy`. When no parent holds the value, `c` introduced it.
+
+**Implementation note for Rust implementers:** Because the unanimous-merge
+check evaluates `blameFrom` on every parent of a merge commit, a naive
+unmemoized recursion takes exponential time on chains of diamond merges.
+Implementations MUST memoize `blameFrom` by commit ID (`HashMap<Digest, Blame>`)
+for a given `(path, value)` query, giving linear `O(|V| + |E|)` time over the
+reachable commit DAG. -/
 def blameFrom [DecidableEq ν] (s : Store τ) (entryAt : τ → Path → Option ν) (path : Path)
     (value : ν) : Nat → Digest → Blame
   | 0, c => ⟨c, []⟩
@@ -629,7 +668,11 @@ def blameFrom [DecidableEq ν] (s : Store τ) (entryAt : τ → Path → Option 
       match commit.parents with
       | [] => ⟨c, []⟩
       | first :: others =>
-        if holds first then blameFrom s entryAt path value fuel first
+        if holds first then
+          let earlier := blameFrom s entryAt path value fuel first
+          if others.all (fun q => holds q && blameFrom s entryAt path value fuel q == earlier) then
+            earlier
+          else ⟨earlier.introduced, c :: earlier.carriedBy⟩
         else
           match others.find? holds with
           | none => ⟨c, []⟩
@@ -644,10 +687,12 @@ def blame [DecidableEq ν] (h : History τ) (entryAt : τ → Path → Option ν
     blameFrom h.store entryAt path value h.count head
 
 /-- The merge `m` carried a value from `origin` towards `head`: `m` is `head`
-or an ancestor of it, and `origin` reaches a second or later parent of `m`. -/
+or an ancestor of it, `m` is a merge commit (`2 ≤ commit.parents.length`), and
+`origin` reaches one of `m`'s parents. -/
 def Carried (s : Store τ) (origin m head : Digest) : Prop :=
   Reaches s m head ∧
-    ∃ commit p, s m = some commit ∧ p ∈ commit.parents.drop 1 ∧ Reaches s origin p
+    ∃ commit p, s m = some commit ∧ 2 ≤ commit.parents.length ∧
+      p ∈ commit.parents ∧ Reaches s origin p
 
 /-- What every blame walk guarantees, whatever the fuel. -/
 theorem blameFrom_spec [DecidableEq ν] {s : Store τ} {entryAt : τ → Path → Option ν} {path : Path}
@@ -671,22 +716,115 @@ theorem blameFrom_spec [DecidableEq ν] {s : Store τ} {entryAt : τ → Path �
           have parent : Parent s first c := ⟨commit, hc, by simp [parents]⟩
           have ⟨reaches, same, carried⟩ :=
             blameFrom_spec fuel first (of_decide_eq_true firstHolds)
-          exact ⟨.step parent reaches, same, fun m mem =>
-            let ⟨between, later⟩ := carried m mem
-            ⟨.step parent between, later⟩⟩
+          split
+          · exact ⟨.step parent reaches, same, fun m mem =>
+              let ⟨between, later⟩ := carried m mem
+              ⟨.step parent between, later⟩⟩
+          · next disagree =>
+            have hOthersNonempty : others ≠ [] := by
+              intro hNil
+              simp [hNil] at disagree
+            have hLen : 2 ≤ commit.parents.length := by
+              rw [parents]
+              cases others with
+              | nil => exact absurd rfl hOthersNonempty
+              | cons _ _ => simp
+            refine ⟨.step parent reaches, same, fun m inList => ?_⟩
+            rcases List.mem_cons.mp inList with rfl | inEarlier
+            · exact ⟨.self _, commit, first, hc, hLen, by simp [parents], reaches⟩
+            · have ⟨between, later⟩ := carried m inEarlier
+              exact ⟨.step parent between, later⟩
         · split
           · exact stay
           · next p found =>
             have mem : p ∈ others := List.mem_of_find?_eq_some found
             have parent : Parent s p c := ⟨commit, hc, by simp [parents, mem]⟩
+            have hLen : 2 ≤ commit.parents.length := by
+              rw [parents]
+              cases others with
+              | nil => cases mem
+              | cons _ _ => simp
             have pHolds : valueAt s entryAt p path = some value := by
               simpa using List.find?_some found
             have ⟨reaches, same, carried⟩ := blameFrom_spec fuel p pHolds
             refine ⟨.step parent reaches, same, fun m inList => ?_⟩
             rcases List.mem_cons.mp inList with rfl | inEarlier
-            · exact ⟨.self _, commit, p, hc, by simp [parents, mem], reaches⟩
+            · exact ⟨.self _, commit, p, hc, hLen, by simp [parents, mem], reaches⟩
             · have ⟨between, later⟩ := carried m inEarlier
               exact ⟨.step parent between, later⟩
+
+/-- In a ranked history, `blameFrom` is independent of fuel once `rank c ≤ fuel`.
+Supplying any fuel covering `rank c` (in particular any `fuel ≥ h.count` for a
+stored commit) yields the exact same `Blame`. -/
+theorem blameFrom_fuel_irrel [DecidableEq ν] {rank : Digest → Nat} {h : History τ}
+    (ranked : Ranked rank h) {entryAt : τ → Path → Option ν} {path : Path} {value : ν} :
+    ∀ (f₁ f₂ : Nat) (c : Digest), rank c ≤ f₁ → rank c ≤ f₂ →
+      blameFrom h.store entryAt path value f₁ c = blameFrom h.store entryAt path value f₂ c
+  | 0, 0, _, _, _ => rfl
+  | 0, f₂ + 1, c, h₁, _ => by
+    simp only [blameFrom]
+    cases hc : h.store c with
+    | none => rfl
+    | some commit =>
+      cases hp : commit.parents with
+      | nil => simp [hp]
+      | cons first others =>
+        have hLt := ((ranked c commit hc).2 first (by simp [hp])).2
+        omega
+  | f₁ + 1, 0, c, _, h₂ => by
+    simp only [blameFrom]
+    cases hc : h.store c with
+    | none => rfl
+    | some commit =>
+      cases hp : commit.parents with
+      | nil => simp [hp]
+      | cons first others =>
+        have hLt := ((ranked c commit hc).2 first (by simp [hp])).2
+        omega
+  | f₁ + 1, f₂ + 1, c, h₁, h₂ => by
+    simp only [blameFrom]
+    cases hc : h.store c with
+    | none => rfl
+    | some commit =>
+      cases hp : commit.parents with
+      | nil => simp [hp]
+      | cons first others =>
+        simp only [hp]
+        have hLower : ∀ q ∈ commit.parents, rank q ≤ f₁ ∧ rank q ≤ f₂ := fun q mem => by
+          have hLt := ((ranked c commit hc).2 q mem).2
+          omega
+        have hFirstEq := blameFrom_fuel_irrel ranked (entryAt := entryAt) (path := path) (value := value)
+          f₁ f₂ first (hLower first (by simp [hp])).1 (hLower first (by simp [hp])).2
+        have hAllExt : ∀ (l : List Digest) (p q : Digest → Bool),
+            (∀ x ∈ l, p x = q x) → l.all p = l.all q := by
+          intro l p q hExt
+          induction l with
+          | nil => rfl
+          | cons o os ih =>
+            simp only [List.all_cons, hExt o List.mem_cons_self,
+              ih (fun x hx => hExt x (List.mem_cons_of_mem _ hx))]
+        have hAllEq :
+            others.all (fun q => decide (valueAt h.store entryAt q path = some value) &&
+              (blameFrom h.store entryAt path value f₁ q ==
+                blameFrom h.store entryAt path value f₁ first)) =
+            others.all (fun q => decide (valueAt h.store entryAt q path = some value) &&
+              (blameFrom h.store entryAt path value f₂ q ==
+                blameFrom h.store entryAt path value f₂ first)) := by
+          refine hAllExt others _ _ fun q hq => ?_
+          have hqEq := blameFrom_fuel_irrel ranked (entryAt := entryAt) (path := path) (value := value)
+            f₁ f₂ q (hLower q (by simp [hp, hq])).1 (hLower q (by simp [hp, hq])).2
+          rw [hqEq, hFirstEq]
+        by_cases hFirst : decide (valueAt h.store entryAt first path = some value) = true
+        · simp only [hFirst, ↓reduceIte]
+          rw [hAllEq, hFirstEq]
+        · simp only [hFirst]
+          cases hFind : others.find? (fun q => decide (valueAt h.store entryAt q path = some value)) with
+          | none => simp
+          | some q =>
+            have hqMem : q ∈ others := List.mem_of_find?_eq_some hFind
+            have hqEq := blameFrom_fuel_irrel ranked (entryAt := entryAt) (path := path) (value := value)
+              f₁ f₂ q (hLower q (by simp [hp, hqMem])).1 (hLower q (by simp [hp, hqMem])).2
+            simp [hqEq]
 
 /-- With fuel covering the rank of the starting commit, the walk stops only
 at a commit none of whose parents holds the value. -/
@@ -715,7 +853,9 @@ theorem blameFrom_introduces [DecidableEq ν] {rank : Digest → Nat} {h : Histo
           have := ((ranked c commit hc).2 q mem).2
           by omega
         split at parent
-        · exact blameFrom_introduces ranked fuel first (lower first (by simp [parents])) p parent
+        · split at parent
+          · exact blameFrom_introduces ranked fuel first (lower first (by simp [parents])) p parent
+          · exact blameFrom_introduces ranked fuel first (lower first (by simp [parents])) p parent
         · next firstMisses =>
           split at parent
           · next noneHolds =>
@@ -731,9 +871,10 @@ theorem blameFrom_introduces [DecidableEq ν] {rank : Digest → Nat} {h : Histo
             exact blameFrom_introduces ranked fuel q (lower q (by simp [parents, mem])) p parent
 
 /-- Blame answers with a commit that is the head or an ancestor of it and
-whose value at the path equals the head's. Every merge it lists lies on the
-way from that commit to the head and received the value through a second or
-later parent. -/
+whose value at the path equals the head's. Every merge it lists in `carriedBy`
+lies on the way from that commit to the head and carried the value across a
+parent disagreement (either through a second-or-later parent or by keeping the
+first parent's value when a later parent differed in value or blame provenance). -/
 theorem blame_spec [DecidableEq ν] {h : History τ} {entryAt : τ → Path → Option ν} {head : Digest}
     {path : Path} {found : Blame} (answer : blame h entryAt head path = some found) :
     Reaches h.store found.introduced head ∧
@@ -768,6 +909,96 @@ theorem blame_introduces [DecidableEq ν] {h : History τ} (sound : Sound h)
     | some commit =>
       have bound := Nat.le_of_lt (ranked head commit stored).1
       exact blameFrom_introduces ranked h.count head bound p (answer ▸ parent)
+
+/-- General DAG cut-set helper on `blameFrom`: with fuel covering `rank c`,
+every ancestor `t₂` of `c` that does not hold `value` at `path` is an ancestor
+of at least one commit in `found.introduced :: found.carriedBy`. -/
+theorem blameFrom_cut_set [DecidableEq ν] {rank : Digest → Nat} {h : History τ}
+    (ranked : Ranked rank h) {entryAt : τ → Path → Option ν} {path : Path} {value : ν} :
+    ∀ (fuel : Nat) (c : Digest), rank c ≤ fuel →
+      ∀ t₂, Ancestor h.store t₂ c → valueAt h.store entryAt t₂ path ≠ some value →
+      ∃ m ∈ (blameFrom h.store entryAt path value fuel c).introduced ::
+            (blameFrom h.store entryAt path value fuel c).carriedBy,
+        Ancestor h.store t₂ m
+  | 0, c, bound, t₂, anc, _ => by
+    obtain ⟨p, parent, _⟩ := anc
+    exact absurd (ranked.parent_lt parent) (by omega)
+  | fuel + 1, c, bound, t₂, anc, differs => by
+    obtain ⟨p, ⟨commit, hc, hpMem⟩, hReach⟩ := anc
+    have hAncC : Ancestor h.store t₂ c := ⟨p, ⟨commit, hc, hpMem⟩, hReach⟩
+    cases hParents : commit.parents with
+    | nil =>
+      rw [hParents] at hpMem
+      cases hpMem
+    | cons first others =>
+      simp only [blameFrom, hc, hParents]
+      cases hFirst : decide (valueAt h.store entryAt first path = some value) with
+      | true =>
+        simp only [↓reduceIte]
+        cases hUnan :
+            others.all (fun q => decide (valueAt h.store entryAt q path = some value) &&
+              (blameFrom h.store entryAt path value fuel q ==
+                blameFrom h.store entryAt path value fuel first)) with
+        | true =>
+          simp only [↓reduceIte]
+          rw [hParents] at hpMem
+          have hpRank : rank p ≤ fuel := by
+            have := ((ranked c commit hc).2 p (hParents ▸ hpMem)).2
+            omega
+          have ⟨hpHolds, hpBlame⟩ :
+              valueAt h.store entryAt p path = some value ∧
+                blameFrom h.store entryAt path value fuel p =
+                  blameFrom h.store entryAt path value fuel first := by
+            rcases List.mem_cons.mp hpMem with rfl | hpOthers
+            · exact ⟨of_decide_eq_true hFirst, rfl⟩
+            · have hAll := List.all_eq_true.mp hUnan p hpOthers
+              simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hAll
+              exact hAll
+          have hAncP : Ancestor h.store t₂ p := by
+            cases hReach with
+            | self => exact absurd hpHolds differs
+            | step parent' reach' => exact ⟨_, parent', reach'⟩
+          have ih := blameFrom_cut_set ranked fuel p hpRank t₂ hAncP differs
+          rw [hpBlame] at ih
+          exact ih
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          exact ⟨c, List.mem_cons_of_mem _ List.mem_cons_self, hAncC⟩
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        cases hFind : others.find? (fun q => decide (valueAt h.store entryAt q path = some value)) with
+        | none =>
+          exact ⟨c, List.mem_cons_self, hAncC⟩
+        | some q =>
+          exact ⟨c, List.mem_cons_of_mem _ List.mem_cons_self, hAncC⟩
+
+/-- **General DAG Cut-Set Theorem (`blame_cut_set`):**
+In any sound history, if `blame h entryAt head path = some found`, then EVERY
+ancestor `t₂` of `head` that does not hold `head`'s value at `path` (e.g., an
+override, revert, or deletion `T2` on ANY branch of an arbitrary DAG) is an
+ancestor of at least one commit in `found.introduced :: found.carriedBy`.
+Thus no untrusted merge or revert-merge anywhere in the DAG can resurrect an
+older value past `t₂` without placing at least one commit descending from `t₂`
+in `found.introduced :: found.carriedBy` for `Trust.Selector.Admits` to check. -/
+theorem blame_cut_set [DecidableEq ν] {h : History τ} (sound : Sound h)
+    {entryAt : τ → Path → Option ν} {head : Digest} {path : Path} {found : Blame}
+    (answer : blame h entryAt head path = some found)
+    {t₂ : Digest} (anc : Ancestor h.store t₂ head)
+    (differs : valueAt h.store entryAt t₂ path ≠ valueAt h.store entryAt head path) :
+    ∃ m ∈ found.introduced :: found.carriedBy, Ancestor h.store t₂ m := by
+  obtain ⟨rank, ranked⟩ := sound
+  unfold blame at answer
+  cases holds : valueAt h.store entryAt head path with
+  | none => simp [holds] at answer
+  | some value =>
+    rw [holds, Option.map_some, Option.some.injEq] at answer
+    rw [holds] at differs
+    cases stored : h.store head with
+    | none => simp [valueAt, stored] at holds
+    | some commit =>
+      have bound := Nat.le_of_lt (ranked head commit stored).1
+      rw [← answer]
+      exact blameFrom_cut_set ranked h.count head bound t₂ anc differs
 
 /-! ## Building a history -/
 

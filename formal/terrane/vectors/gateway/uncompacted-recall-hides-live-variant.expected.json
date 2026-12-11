@@ -1,0 +1,15 @@
+{"status": 200,
+ "remembered": [{"timestamp": 100, "nonce": "ur-1"}],
+ "outcome": "ok",
+ "effects": [],
+ "detail": null,
+ "bytes":
+ "844a68656164732f6d61696e582011111111111111111111111111111111111111111111111111111111111111115820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa46686561642d61",
+ "body":
+ {"row":
+  {"variantId":
+   "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "metadata": "head-a",
+   "key": "heads/main",
+   "contentId":
+   "blake3:1111111111111111111111111111111111111111111111111111111111111111"}}}

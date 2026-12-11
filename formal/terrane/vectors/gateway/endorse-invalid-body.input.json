@@ -1,0 +1,41 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [],
+  "now": 100,
+  "request": {
+    "method": "POST",
+    "url": "/v1/public/provenance/endorse",
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "provenance/**",
+          "verbs": [
+            "commit"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "n6",
+      "signature": {
+        "key": "client-key"
+      }
+    },
+    "body": {
+      "hex": "deadbeef"
+    }
+  }
+}

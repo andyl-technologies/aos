@@ -1,0 +1,60 @@
+{
+  "effects": [
+    {
+      "do": "has",
+      "objects": [
+        "c2",
+        "t2",
+        "f1",
+        "f2"
+      ],
+      "site": "remote"
+    },
+    {
+      "do": "fetch",
+      "objects": [
+        "f2",
+        "c2",
+        "t2"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "putDeltaPack",
+      "members": [
+        "f2"
+      ],
+      "site": "remote"
+    },
+    {
+      "do": "putDeltaIndex",
+      "members": [
+        "f2"
+      ],
+      "site": "remote"
+    },
+    {
+      "do": "putDeltaPack",
+      "members": [
+        "c2",
+        "t2"
+      ],
+      "site": "remote"
+    },
+    {
+      "do": "putDeltaIndex",
+      "members": [
+        "c2",
+        "t2"
+      ],
+      "site": "remote"
+    },
+    {
+      "do": "appendCatalogWal",
+      "key": "abc-pkg",
+      "ns": "nix",
+      "site": "remote",
+      "target": "c2"
+    }
+  ]
+}

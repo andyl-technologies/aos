@@ -1,0 +1,58 @@
+{
+  "op": "reapiAc",
+  "actionPayload": "action-mixed-barrier",
+  "depth": 2,
+  "casBlobs": [
+    {"payload": "prod-recalled-out", "files": [], "subdirs": []},
+    {"payload": "dev-fallback-out", "files": [], "subdirs": []}
+  ],
+  "bindings": [
+    {
+      "variant": "v-prod-recalled",
+      "result": "res-prod-recalled",
+      "attestedAt": 200,
+      "directBlobs": ["prod-recalled-out"],
+      "outputTrees": [],
+      "labels": [{"scope": "origin", "key": "tier", "value": "prod"}]
+    },
+    {
+      "variant": "v-prod-incomplete",
+      "result": "res-prod-incomplete",
+      "attestedAt": 300,
+      "directBlobs": ["missing-cas-blob"],
+      "outputTrees": [],
+      "labels": [{"scope": "origin", "key": "tier", "value": "prod"}]
+    },
+    {
+      "variant": "v-dev-complete",
+      "result": "res-dev-complete",
+      "attestedAt": 400,
+      "directBlobs": ["dev-fallback-out"],
+      "outputTrees": [],
+      "labels": [{"scope": "origin", "key": "tier", "value": "dev"}]
+    }
+  ],
+  "recalls": [
+    {
+      "kind": "actionPayload",
+      "reason": "compromised-prod-build",
+      "target": "res-prod-recalled"
+    }
+  ],
+  "tiers": [
+    {
+      "name": "prod",
+      "priority": 20,
+      "requiredLabels": [{"scope": "origin", "key": "tier", "value": "prod"}],
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": false
+    },
+    {
+      "name": "dev",
+      "priority": 10,
+      "requiredLabels": [{"scope": "origin", "key": "tier", "value": "dev"}],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

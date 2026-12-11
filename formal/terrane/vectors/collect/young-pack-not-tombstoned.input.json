@@ -1,94 +1,52 @@
 {
- "graph": [
-  {
-   "id": "c1",
-   "refs": [
-    "t1"
-   ]
+  "graph": [],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
   },
-  {
-   "id": "t1",
-   "refs": []
+  "state": {
+    "now": 200,
+    "lease": 1,
+    "packs": [
+      {
+        "id": "young-pack",
+        "members": [
+          "x"
+        ],
+        "born": 100,
+        "tombstone": null
+      }
+    ]
   },
-  {
-   "id": "x",
-   "refs": []
-  },
-  {
-   "id": "c9",
-   "refs": [
-    "t9"
-   ]
-  },
-  {
-   "id": "t9",
-   "refs": []
-  }
- ],
- "timing": {
-  "window": 10,
-  "grace": 100,
-  "delay": 20,
-  "skew": 2,
-  "listLag": 5
- },
- "state": {
-  "now": 200,
-  "lease": 0,
-  "packs": [
-   {
-    "id": "p-live",
-    "members": [
-     "c1",
-     "t1"
-    ],
-    "born": 0,
-    "tombstone": null
-   }
-  ],
-  "refs": [
-   {
-    "name": "heads/main",
-    "created": 0,
-    "head": "c1"
-   }
+  "steps": [
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "tombstonePack",
+      "epoch": 1,
+      "pack": "young-pack"
+    },
+    {
+      "op": "tick",
+      "elapsed": 200
+    },
+    {
+      "op": "tombstonePack",
+      "epoch": 1,
+      "pack": "young-pack"
+    },
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "tombstonePack",
+      "epoch": 1,
+      "pack": "young-pack"
+    }
   ]
- },
- "steps": [
-  {
-   "op": "upload",
-   "writer": "w",
-   "pack": "p-new",
-   "members": [
-    "x"
-   ]
-  },
-  {
-   "op": "mark",
-   "epoch": 0
-  },
-  {
-   "op": "tombstone",
-   "epoch": 0,
-   "pack": "p-new"
-  },
-  {
-   "op": "tick",
-   "elapsed": 100
-  },
-  {
-   "op": "tombstone",
-   "epoch": 0,
-   "pack": "p-new"
-  },
-  {
-   "op": "tick",
-   "elapsed": 1
-  },
-  {
-   "op": "tombstone",
-   "epoch": 0,
-   "pack": "p-new"
-  }
- ]
 }

@@ -1,0 +1,17 @@
+{"tree": {"dir": {}},
+ "staged":
+ {"nars": ["1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968"],
+  "narinfos":
+  ["StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\n"]},
+ "responses":
+ [{"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit",
+   "status": 429,
+   "result": "refused",
+   "error": "stagingFull"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit",
+   "status": 429,
+   "result": "refused",
+   "error": "stagingFull"}]}

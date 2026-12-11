@@ -1,0 +1,20 @@
+{
+  "agreesWithAuthorizedSelect": true,
+  "authorizedRows": [
+    {
+      "key": "heads/alpha",
+      "metadata": "alpha-hydra"
+    },
+    {
+      "key": "heads/gamma",
+      "metadata": "gamma-dev"
+    }
+  ],
+  "forgedSnapshotRejected": true,
+  "fullScanCount": 4,
+  "hotcacheParity": true,
+  "noRecalledReturned": true,
+  "overlappingShardCount": 1,
+  "shardCount": 1,
+  "staleTimestampRejected": true
+}

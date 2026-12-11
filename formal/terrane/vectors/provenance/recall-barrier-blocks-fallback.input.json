@@ -1,0 +1,58 @@
+{
+  "domain": "public",
+  "freshness": "monotonic",
+  "localFloorSeq": 5,
+  "now": 1000,
+  "op": "routing",
+  "queryKey": "pkg-a",
+  "recalls": [
+    {
+      "kind": "content",
+      "reason": "cve-1",
+      "target": "c-prod"
+    }
+  ],
+  "snapshotSeq": 5,
+  "tiers": [
+    {
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": false,
+      "name": "prod",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "release", "scope": "endorsed", "value": "prod" }
+      ]
+    },
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 5,
+      "requiredLabels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ]
+    }
+  ],
+  "variants": [
+    {
+      "attestedAt": 200,
+      "content": "c-prod",
+      "key": "pkg-a",
+      "labels": [
+        { "key": "release", "scope": "endorsed", "value": "prod" }
+      ],
+      "metadata": "prod-recalled",
+      "variant": "v-prod"
+    },
+    {
+      "attestedAt": 150,
+      "content": "c-ci",
+      "key": "pkg-a",
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "metadata": "ci-fallback-blocked",
+      "variant": "v-ci"
+    }
+  ]
+}

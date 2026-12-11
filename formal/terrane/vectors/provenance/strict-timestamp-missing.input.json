@@ -1,0 +1,34 @@
+{
+  "domain": "public",
+  "freshness": "strict",
+  "localFloorSeq": 1,
+  "maxAge": 300,
+  "now": 1000,
+  "op": "routing",
+  "queryKey": "pkg-a",
+  "snapshotSeq": 2,
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ]
+    }
+  ],
+  "timestamp": null,
+  "variants": [
+    {
+      "attestedAt": 900,
+      "content": "c-good",
+      "key": "pkg-a",
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "metadata": "ci-good",
+      "variant": "v-good"
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+ "commits": [
+  {
+   "id": "base",
+   "signer": "alice",
+   "parents": [],
+   "holds": [
+    "clean"
+   ]
+  },
+  {
+   "id": "u-bad",
+   "signer": "mallory",
+   "parents": [
+    "base"
+   ],
+   "holds": [
+    "clean",
+    "backdoor"
+   ]
+  },
+  {
+   "id": "u-clean",
+   "signer": "mallory",
+   "parents": [
+    "u-bad"
+   ],
+   "holds": [
+    "clean"
+   ]
+  },
+  {
+   "id": "fold",
+   "signer": "alice",
+   "parents": [
+    "base",
+    "u-clean"
+   ],
+   "holds": [
+    "clean"
+   ]
+  },
+  {
+   "id": "u-resurrect",
+   "signer": "mallory",
+   "parents": [
+    "fold",
+    "u-bad"
+   ],
+   "holds": [
+    "clean",
+    "backdoor"
+   ]
+  }
+ ],
+ "refs": [
+  {
+   "name": "heads/main",
+   "commit": "fold"
+  }
+ ],
+ "head": "u-resurrect",
+ "selector": {
+  "kind": "acceptedBy",
+  "keys": [
+   "alice"
+  ],
+  "baseline": "heads/main"
+ },
+ "entries": [
+  {
+   "name": "clean",
+   "introducedBy": "base",
+   "carriedBy": []
+  },
+  {
+   "name": "backdoor",
+   "introducedBy": "u-bad",
+   "carriedBy": [
+    "u-resurrect"
+   ]
+  }
+ ]
+}

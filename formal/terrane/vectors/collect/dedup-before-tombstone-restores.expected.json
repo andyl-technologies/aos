@@ -1,20 +1,17 @@
-{"steps":
+{"walCount": 1,
+ "steps":
  [{"accepted": true},
   {"accepted": true},
   {"accepted": true},
   {"accepted": true},
   {"accepted": true},
-  {"reason": "waitNotOver", "accepted": false},
+  {"accepted": true},
   {"accepted": true},
   {"reason": "memberNeeded", "accepted": false},
   {"accepted": true}],
- "resolvable": ["c1", "t1", "x"],
- "refs":
- [{"retired": [], "name": "heads/main", "head": "c1", "created": 0},
-  {"retired": [], "name": "heads/a", "head": "x", "created": 200}],
- "readable": ["c1", "t1", "x"],
- "packs":
- [{"tombstone": null, "members": ["c1", "t1"], "id": "p-live", "born": 0},
-  {"tombstone": null, "members": ["x"], "id": "p-old", "born": 0}],
- "now": 220,
- "lease": 0}
+ "resolvable": ["shared"],
+ "readable": ["shared"],
+ "packs": [{"tombstone": null, "members": ["shared"], "id": "p1", "born": 0}],
+ "now": 800,
+ "manifests": [],
+ "lease": 1}

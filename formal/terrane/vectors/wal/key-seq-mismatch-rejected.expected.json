@@ -1,0 +1,14 @@
+{
+  "results": [
+    {
+      "accepted": true,
+      "effectiveAttestedAt": 490,
+      "label": "matching-key-seq"
+    },
+    {
+      "accepted": false,
+      "effectiveAttestedAt": 490,
+      "label": "key-seq-mismatch-rejected"
+    }
+  ]
+}

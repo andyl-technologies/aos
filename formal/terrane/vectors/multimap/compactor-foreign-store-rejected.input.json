@@ -1,0 +1,10 @@
+{
+  "op": "compactionEdge",
+  "observedMaxEpoch": 4,
+  "newHolder": "compactor-new",
+  "storeNow": 1000,
+  "newTerm": 600,
+  "margin": 30,
+  "crossEpochEquivocation": false,
+  "foreignManifestStore": true
+}

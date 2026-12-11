@@ -304,17 +304,51 @@ structure Body where
   stored : Bytes
   deriving DecidableEq, Repr
 
+/-- Maximum decoded (decompressed) byte length permitted for a body of each
+kind. Enforced by `Body.sound` and `Pack.verify` to bound memory use and
+stop decompression bombs. Non-storable kinds (`pack`, `token`) have limit 0. -/
+def maxDecompressed : Kind → Nat
+  | .chunk => 4 * 1024 * 1024
+  | .manifest => 16 * 1024 * 1024
+  | .node => 16 * 1024 * 1024
+  | .commit => 1024 * 1024
+  | .pack => 0
+  | .token => 0
+
+/-- Maximum compressed/stored byte length permitted on the wire for a frame of
+`(codec, kind)`. Raw bodies may not exceed `maxDecompressed kind`; zstd bodies
+allow up to 64 KiB of frame/block header overhead on incompressible payloads
+while blocking multi-MB/4 GiB zstd padding bombs (`Raw_Block` / skippable
+padding). -/
+def maxStored (codec : Codec) (kind : Kind) : Nat :=
+  match codec with
+  | .raw => maxDecompressed kind
+  | .zstd => maxDecompressed kind + 65536
+
+/-- Every per-(codec, kind) stored length bound sits strictly below the 2^32
+frame-length wire limit. -/
+theorem maxStored_lt_limit (codec : Codec) (kind : Kind) : maxStored codec kind < limit := by
+  cases codec <;> cases kind <;> decide
+
+/-- Maximum RFC 8878 zstd `WindowLog` permitted during decompression: 23
+(8 MiB maximum decoding window). Concrete `decompress` implementations MUST
+also require a single standard RFC 8878 frame, no trailing bytes, no
+skippable frames, and no dictionary ID. -/
+def maxZstdWindowLog : Nat := 23
+
 /-- Whether a body can be framed: a storable kind, a 32-byte identifier, and
-fewer than 2^32 stored bytes. -/
+stored length within `maxStored b.codec b.kind` (which also implies `< limit`). -/
 def Body.wellFormed (b : Body) : Bool :=
-  storable b.kind && b.id.bytes.length == 32 && decide (b.stored.length < limit)
+  storable b.kind && b.id.bytes.length == 32 && decide (b.stored.length ≤ maxStored b.codec b.kind)
 
 /-- The frame of a body: 38 bytes of kind, identifier, codec, and length,
 then the stored bytes. -/
 def frame (b : Body) : Bytes :=
   kindByte b.kind :: (b.id.bytes ++ b.codec.byte :: (le32 b.stored.length ++ b.stored))
 
-/-- Reads one frame and returns its body with the bytes after it. -/
+/-- Reads one frame and returns its body with the bytes after it, rejecting
+frames whose declared stored length exceeds `maxStored codec kind` or the
+available input bytes. -/
 def frame? : Bytes → Option (Body × Bytes)
   | [] => none
   | k :: bytes =>
@@ -322,7 +356,7 @@ def frame? : Bytes → Option (Body × Bytes)
     | some kind, some (id, c :: bytes) =>
       match Codec.ofByte c, take? 4 bytes with
       | some codec, some (size, bytes) =>
-        if fromLe size ≤ bytes.length then
+        if fromLe size ≤ maxStored codec kind && fromLe size ≤ bytes.length then
           some (⟨kind, ⟨id⟩, codec, bytes.take (fromLe size)⟩, bytes.drop (fromLe size))
         else none
       | _, _ => none
@@ -344,7 +378,8 @@ theorem frame?_frame {b : Body} (wf : b.wellFormed = true) (rest : Bytes) :
     frame? (frame b ++ rest) = some (b, rest) := by
   obtain ⟨kind, ⟨id⟩, codec, stored⟩ := b
   simp only [Body.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
-  obtain ⟨⟨kindOk, idLength⟩, small⟩ := wf
+  obtain ⟨⟨kindOk, idLength⟩, storedSmall⟩ := wf
+  have small : stored.length < limit := Nat.lt_of_le_of_lt storedSmall (maxStored_lt_limit codec kind)
   have sizeValue := fromLe_le32 small
   have sizeLength := le32_length stored.length
   simp only [frame, List.cons_append, List.append_assoc]
@@ -357,7 +392,8 @@ theorem frame?_frame {b : Body} (wf : b.wellFormed = true) (rest : Bytes) :
     rw [List.length_append]
     omega
   simp only [frame?, kindOfByte_kindByte kindOk, readId, Codec.ofByte_byte, readSize, sizeValue,
-    fits, ↓reduceIte, List.take_left' rfl, List.drop_left' rfl]
+    storedSmall, fits, decide_true, Bool.and_self, ↓reduceIte, List.take_left' rfl,
+    List.drop_left' rfl]
 
 /-- The position of a `(kind, id)` in the order of a pack and of its index:
 the big-endian number of the kind byte followed by the identifier. For
@@ -486,23 +522,6 @@ theorem scan_never_mixed {pack : Bytes} {bodies : List Body} (scanned : scan pac
 
 /-! ## Codecs -/
 
-/-- Maximum decoded (decompressed) byte length permitted for a body of each
-kind. Enforced by `Body.sound` and `Pack.verify` to bound memory use and
-stop decompression bombs. Non-storable kinds (`pack`, `token`) have limit 0. -/
-def maxDecompressed : Kind → Nat
-  | .chunk => 4 * 1024 * 1024
-  | .manifest => 16 * 1024 * 1024
-  | .node => 16 * 1024 * 1024
-  | .commit => 1024 * 1024
-  | .pack => 0
-  | .token => 0
-
-/-- Maximum RFC 8878 zstd `WindowLog` permitted during decompression: 23
-(8 MiB maximum decoding window). Concrete `decompress` implementations MUST
-also require a single standard RFC 8878 frame, no trailing bytes, no
-skippable frames, and no dictionary ID. -/
-def maxZstdWindowLog : Nat := 23
-
 /-- The decoded bytes of a body, or `none` when a zstd body does not
 decompress. -/
 def Body.content (decompress : Bytes → Option Bytes) (b : Body) : Option Bytes :=
@@ -510,14 +529,17 @@ def Body.content (decompress : Bytes → Option Bytes) (b : Body) : Option Bytes
   | .raw => some b.stored
   | .zstd => decompress b.stored
 
-/-- Whether a body is what its frame says: it decodes, its decoded length
-does not exceed `maxDecompressed b.kind`, and the decoded bytes hash to its
-identifier under its kind. -/
+/-- Whether a body is what its frame says: its kind is storable in a pack, its
+stored length is within `maxStored b.codec b.kind`, it decodes, its decoded
+length does not exceed `maxDecompressed b.kind`, and the decoded bytes hash to
+its identifier under its kind. -/
 def Body.sound (hash : Hash) (decompress : Bytes → Option Bytes) (b : Body) : Bool :=
-  match b.content decompress with
-  | some bytes =>
-    decide (bytes.length ≤ maxDecompressed b.kind) && decide (hash b.kind bytes = b.id)
-  | none => false
+  storable b.kind &&
+    decide (b.stored.length ≤ maxStored b.codec b.kind) &&
+    match b.content decompress with
+    | some bytes =>
+      decide (bytes.length ≤ maxDecompressed b.kind) && decide (hash b.kind bytes = b.id)
+    | none => false
 
 /-- The body a writer stores for an object's bytes under a chosen codec. -/
 def Body.store (hash : Hash) (compress : Bytes → Bytes) (codec : Codec) (kind : Kind)
@@ -537,29 +559,53 @@ theorem store_content {compress : Bytes → Bytes} {decompress : Bytes → Optio
     (Body.store hash compress codec kind bytes).content decompress = some bytes := by
   cases codec <;> simp [Body.store, Body.content, inverse]
 
-/-- A stored body within its per-kind decoded size bound passes the check
-every reader and the gateway apply. -/
+/-- A stored body of a storable kind within its per-kind decoded and stored
+size bounds passes the check every reader and the gateway apply. -/
 theorem store_sound {compress : Bytes → Bytes} {decompress : Bytes → Option Bytes}
     (inverse : ∀ b, decompress (compress b) = some b) (hash : Hash) (codec : Codec) (kind : Kind)
-    (bytes : Bytes) (bounded : bytes.length ≤ maxDecompressed kind) :
+    (bytes : Bytes) (hStorable : storable kind = true)
+    (bounded : bytes.length ≤ maxDecompressed kind)
+    (storedBounded : (codec = .zstd → (compress bytes).length ≤ maxStored .zstd kind)) :
     (Body.store hash compress codec kind bytes).sound hash decompress = true := by
   have decoded := store_content inverse hash codec kind bytes
+  have hStored : (Body.store hash compress codec kind bytes).stored.length ≤ maxStored codec kind := by
+    cases codec with
+    | raw => simpa [Body.store, maxStored] using bounded
+    | zstd => simpa [Body.store] using storedBounded rfl
   unfold Body.sound
   rw [decoded]
-  simp [Body.store, bounded]
+  have hStored' : (Body.store hash compress codec kind bytes).stored.length ≤
+      maxStored (Body.store hash compress codec kind bytes).codec
+        (Body.store hash compress codec kind bytes).kind := hStored
+  rw [decide_eq_true hStored']
+  simp [Body.store, hStorable, bounded]
 
-/-- A sound body decodes to at most `maxDecompressed b.kind` bytes and hashes
-to its identifier. -/
+/-- A sound body has a storable kind, stored length at most
+`maxStored b.codec b.kind`, decodes to at most `maxDecompressed b.kind` bytes,
+and hashes to its identifier. -/
 theorem Body.sound_bounded {hash : Hash} {decompress : Bytes → Option Bytes} {b : Body}
     (ok : b.sound hash decompress = true) :
-    ∃ bytes, b.content decompress = some bytes ∧
-      bytes.length ≤ maxDecompressed b.kind ∧ hash b.kind bytes = b.id := by
+    storable b.kind = true ∧
+      b.stored.length ≤ maxStored b.codec b.kind ∧
+      ∃ bytes, b.content decompress = some bytes ∧
+        bytes.length ≤ maxDecompressed b.kind ∧ hash b.kind bytes = b.id := by
   unfold Body.sound at ok
-  split at ok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨hStorable, hStored⟩, hDec⟩ := ok
+  split at hDec
   · rename_i bytes decoded
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
-    exact ⟨bytes, decoded, ok.1, ok.2⟩
-  · cases ok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hDec
+    exact ⟨hStorable, hStored, bytes, decoded, hDec.1, hDec.2⟩
+  · cases hDec
+
+/-- Any body whose stored length exceeds `maxStored b.codec b.kind` fails both
+`Body.wellFormed` and `Body.sound` (blocking zstd padding bombs before
+decompression). -/
+theorem Body.stored_bomb_rejected (hash : Hash) (decompress : Bytes → Option Bytes) {b : Body}
+    (oversized : maxStored b.codec b.kind < b.stored.length) :
+    b.wellFormed = false ∧ b.sound hash decompress = false := by
+  have notLe : ¬ b.stored.length ≤ maxStored b.codec b.kind := by omega
+  exact ⟨by simp [Body.wellFormed, notLe], by simp [Body.sound, notLe]⟩
 
 /-- Any body whose decoded length exceeds `maxDecompressed b.kind` fails
 `Body.sound` (even if its hash matches). -/

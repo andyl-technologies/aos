@@ -1,0 +1,108 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "res-file-leaf"
+                    },
+                    "name": "88e7a7617c241f30412b14e4825a94a3c4a4eb7c3692f5b577608414b3bd14bc"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "ac"
+      },
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-proto"
+                    },
+                    "name": "aff43685f0b35af330e1770393257f110c01e61f244951749098919a5233ecdb"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "corrupt-dir-proto"
+                    },
+                    "name": "bb51002b2da4ef59362f44babed386106453e46320ae08f62fd570536c6a2f50"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "elf-binary-not-a-directory"
+                    },
+                    "name": "c13a29e06bc8fd082a1b865706f2ce628a0b83eadbcbc8a695541c77791d5824"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-missing-leaf"
+                    },
+                    "name": "f78b4cf4b6995655308c3e0f00ce183a84522dc2775a6999eb418ce70c6679cf"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "cas"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "written": true,
+      "verb": "commit"
+    },
+    {
+      "verb": "read",
+      "result": "res-file-leaf"
+    },
+    {
+      "verb": "commit",
+      "refused": "notFound"
+    },
+    {
+      "verb": "read",
+      "result": null
+    },
+    {
+      "verb": "commit",
+      "refused": "notFound"
+    },
+    {
+      "verb": "read",
+      "result": null
+    },
+    {
+      "verb": "commit",
+      "refused": "notFound"
+    },
+    {
+      "verb": "read",
+      "result": null
+    }
+  ]
+}

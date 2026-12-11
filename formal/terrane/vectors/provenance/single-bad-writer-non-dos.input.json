@@ -1,0 +1,16 @@
+{
+  "op": "singleBadWriterNonDos",
+  "domain": "public",
+  "now": 1000,
+  "tiers": [
+    {
+      "name": "hydra",
+      "priority": 100,
+      "requiredLabels": [
+        { "scope": "origin", "key": "builder", "value": "hydra" }
+      ],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

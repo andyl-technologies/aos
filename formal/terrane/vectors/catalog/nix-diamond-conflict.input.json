@@ -1,0 +1,121 @@
+{
+  "bindings": [
+    {
+      "attestedAt": 200,
+      "hash": "0000000000000000000000000000000a",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "app",
+      "payload": "app-bin",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000c",
+          "name": "left",
+          "narPayload": "left-bytes"
+        },
+        {
+          "hash": "0000000000000000000000000000000d",
+          "name": "right",
+          "narPayload": "right-bytes"
+        }
+      ],
+      "variant": "app-v1"
+    },
+    {
+      "attestedAt": 150,
+      "hash": "0000000000000000000000000000000c",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "left",
+      "payload": "left-bytes",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000f",
+          "name": "comm",
+          "narPayload": "comm-v1-bytes"
+        }
+      ],
+      "variant": "left-v1"
+    },
+    {
+      "attestedAt": 150,
+      "hash": "0000000000000000000000000000000d",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "right",
+      "payload": "right-bytes",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000f",
+          "name": "comm",
+          "narPayload": "comm-v2-bytes"
+        }
+      ],
+      "variant": "right-v1"
+    },
+    {
+      "attestedAt": 100,
+      "hash": "0000000000000000000000000000000f",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "comm",
+      "payload": "comm-v1-bytes",
+      "refs": [],
+      "variant": "comm-v1"
+    },
+    {
+      "attestedAt": 120,
+      "hash": "0000000000000000000000000000000f",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "comm",
+      "payload": "comm-v2-bytes",
+      "refs": [],
+      "variant": "comm-v2"
+    }
+  ],
+  "op": "nixClosure",
+  "roots": [
+    "0000000000000000000000000000000a"
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ]
+    }
+  ]
+}

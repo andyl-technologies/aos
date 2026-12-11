@@ -1,0 +1,5 @@
+{"effects":
+ [{"target": "artifact-compromised",
+   "site": "home",
+   "global": true,
+   "do": "putRecall"}]}

@@ -1,0 +1,92 @@
+{
+  "actionPayload": "action-1",
+  "bindings": [
+    {
+      "attestedAt": 100,
+      "directBlobs": [
+        "out-direct"
+      ],
+      "kind": "live",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "outputTrees": [],
+      "result": "res-tier1-old",
+      "variant": "ac-t1-live"
+    },
+    {
+      "attestedAt": 200,
+      "directBlobs": [
+        "out-direct"
+      ],
+      "kind": "tombstone",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "outputTrees": [],
+      "result": "res-tier1-tomb",
+      "variant": "ac-t1-tomb"
+    },
+    {
+      "attestedAt": 500,
+      "directBlobs": [
+        "out-direct"
+      ],
+      "kind": "live",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "community"
+        }
+      ],
+      "outputTrees": [],
+      "result": "res-tier2-fallback",
+      "variant": "ac-t2-live"
+    }
+  ],
+  "casBlobs": [
+    {
+      "children": [],
+      "payload": "out-direct"
+    }
+  ],
+  "depth": 3,
+  "op": "reapiAc",
+  "tiers": [
+    {
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": true,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ]
+    },
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "community",
+      "priority": 5,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "community"
+        }
+      ]
+    }
+  ]
+}

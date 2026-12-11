@@ -124,7 +124,7 @@ A tree is given as the value at each path it holds; a path is its components
 joined by `/`. `carriedBy` lists the carrying merges newest first. `absent`
 means the head has nothing at the path. -/
 
-def parsePath (text : String) : Path := Refs.split (bytes text)
+def parsePath (text : String) : Path := SlashPath.split (bytes text)
 
 def parseTree (item : Json) : Except String (List (Path × String)) := do
   let entries ← item.getObjValAs? (List Json) "tree"
@@ -144,88 +144,261 @@ def blame (j : Json) : Except String Json := do
       pure (Json.mkObj [("introduced", digestJson found.introduced),
         ("carriedBy", digestsJson found.carriedBy)])
 
-/-! ## `refs`
+/-! ## `refs`: CRDT `ns = "refs"` resolution and `RefOp` codec
 
 ```text
-input:  {"delay": n,
-         "refs": [{"name": N, "record": R}, ...],
-         "writes": [{"name": N, "expected": R | null, "new": R, "fence": n,
-                     "descends": B, "now": n}, ...]}
-R:      {"target": D | null, "seq": n, "epoch": n,
-         "retired": [{"commit": D, "time": n}, ...]}
-output: {"outcomes": ["written" | "badName" | "fenced" | "conflict" | "invalid", ...],
-         "refs": [{"name": N, "record": R}, ...]}
+Mode 1 (CRDT head resolution):
+input:  {"name": S,
+         "ops": [{"kind": "advance", "target": D, "supersedes": [D, ...],
+                  "attestedAt": N, "variantId": D}
+               | {"kind": "delete", "supersedes": [D, ...],
+                  "attestedAt": N, "variantId": D}, ...]}
+output: {"valid": BOOL, "space": "heads" | "tags" | "jobs" | null,
+         "key": S | null, "activeHeads": [D, ...],
+         "resolved": D | null, "ambiguous": BOOL}
+
+Mode 2 (RefOp CBOR roundtrip):
+input:  {"encodeOp": OP} | {"decodeOp": HEX}
+output: {"hex": HEX | null} | {"op": OP | null}
 ```
+-/
 
-`refs` is the store before the writes; the writes are attempted in order.
-A `null` target is a deleted branch. `expected` is `null` or absent when the
-writer read that the ref does not exist. `fence` is optional: the epoch the
-writer's token names. `descends` (default false) is the claim that the new
-commit descends from the replaced one, `now` (default 0) the store's time of
-the write, and `delay` (default 28800) how long a replaced commit is
-retained. `retired` may be left out of an input record when empty. The output lists one outcome per write, then the
-record of every valid name mentioned, in order of first mention; names with
-no record are left out. -/
-
-def parseRecord (j : Json) : Except String Refs.Record := do
-  let target ← match j.getObjVal? "target" with
-    | .ok (.str text) => Refs.Target.commit <$> parseDigest text
-    | .ok .null => pure Refs.Target.deleted
-    | _ => throw "target must be a digest or null"
-  let retired ← match j.getObjValAs? (List Json) "retired" with
-    | .ok entries => entries.mapM fun entry => do
-        pure (← digestField entry "commit", ← entry.getObjValAs? Nat "time")
+def parseRefOp (j : Json) : Except String Refs.RefOp := do
+  let supersedes ← match j.getObjValAs? (List String) "supersedes" with
+    | .ok xs => xs.mapM parseDigest
     | .error _ => pure []
-  pure ⟨target, ← j.getObjValAs? Nat "seq", ← j.getObjValAs? Nat "epoch", retired⟩
+  match ← j.getObjValAs? String "kind" with
+  | "advance" =>
+    let target ← digestField j "target"
+    pure (.advance target supersedes)
+  | "delete" => pure (.delete supersedes)
+  | other => throw s!"unknown RefOp kind: {other}"
 
-def parseRecordOpt (j : Json) (key : String) : Except String (Option Refs.Record) :=
-  match j.getObjVal? key with
-  | .ok .null | .error _ => pure none
-  | .ok record => some <$> parseRecord record
+def refOpJson : Refs.RefOp → Json
+  | .advance target sup =>
+    Json.mkObj [("kind", "advance"), ("target", digestJson target),
+      ("supersedes", digestsJson sup)]
+  | .delete sup =>
+    Json.mkObj [("kind", "delete"), ("supersedes", digestsJson sup)]
 
-def recordJson (record : Refs.Record) : Json :=
-  Json.mkObj [
-    ("target", match record.target with
-      | .commit id => digestJson id
-      | .deleted => Json.null),
-    ("seq", toJson record.seq),
-    ("epoch", toJson record.epoch),
-    ("retired", Json.arr (record.retired.map fun (commit, time) =>
-      Json.mkObj [("commit", digestJson commit), ("time", toJson time)]).toArray)]
+def spaceName : Refs.Space → String
+  | .heads => "heads"
+  | .tags => "tags"
+  | .jobs => "jobs"
 
-def outcomeName : Refs.Outcome → String
-  | .written => "written"
-  | .badName => "badName"
-  | .fenced => "fenced"
-  | .conflict => "conflict"
-  | .invalid => "invalid"
+def hexOfBytes (bs : Bytes) : String :=
+  String.ofList <| bs.flatMap fun b =>
+    let hexDigit (n : Nat) : Char :=
+      if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+    [hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)]
+
+def unhexOfBytes (s : String) : Except String Bytes := do
+  let cs := s.toList
+  if cs.length % 2 ≠ 0 then throw "odd hex length"
+  let nibble (c : Char) : Except String Nat :=
+    if '0' ≤ c ∧ c ≤ '9' then pure (c.toNat - 48)
+    else if 'a' ≤ c ∧ c ≤ 'f' then pure (c.toNat - 87)
+    else throw s!"bad hex char: {c}"
+  let rec go : List Char → Except String Bytes
+    | [] => pure []
+    | a :: b :: rest => do
+      let hi ← nibble a
+      let lo ← nibble b
+      let tl ← go rest
+      pure (UInt8.ofNat (hi * 16 + lo) :: tl)
+    | _ => throw "odd hex length"
+  go cs
+
+def refOpTarget : Refs.RefOp → Option Digest
+  | .advance cid _ => some cid
+  | .delete _ => none
 
 def refs (j : Json) : Except String Json := do
-  let delay := (j.getObjValAs? Nat "delay").toOption.getD 28800
-  let initial ← (← j.getObjValAs? (List Json) "refs").mapM fun item => do
-    let text ← item.getObjValAs? String "name"
-    match Refs.Name.parse (bytes text) with
-    | some name => pure (name, ← parseRecord (← item.getObjVal? "record"))
-    | none => throw s!"not a ref name: {text}"
-  let writes ← (← j.getObjValAs? (List Json) "writes").mapM fun item => do
-    let fence := (item.getObjValAs? Nat "fence").toOption
-    let descends := (item.getObjValAs? Bool "descends").toOption.getD false
-    let now := (item.getObjValAs? Nat "now").toOption.getD 0
-    pure (bytes (← item.getObjValAs? String "name"), ← parseRecordOpt item "expected",
-      ← parseRecord (← item.getObjVal? "new"), fence, descends, now)
-  let start : Refs.State := ⟨fun name => initial.lookup name, []⟩
-  let (outcomes, final) := writes.foldl (init := (#[], start)) fun (outcomes, state) write =>
-    let (name, expected, new, fence, descends, now) := write
-    let (outcome, next) := Refs.attemptText delay state name expected new fence descends now
-    (outcomes.push (Json.str (outcomeName outcome)), next)
-  let names := (initial.map (·.1) ++ writes.filterMap fun write => Refs.Name.parse write.1).eraseDups
-  let records ← names.filterMapM fun name =>
-    match final.refs name with
-    | none => pure none
-    | some record => do
-      let rendered ← bytesJson name.render
-      pure (some (Json.mkObj [("name", rendered), ("record", recordJson record)]))
-  pure (Json.mkObj [("outcomes", Json.arr outcomes), ("refs", Json.arr records.toArray)])
+  if let .ok opJson := j.getObjVal? "encodeOp" then
+    let op ← parseRefOp opJson
+    let encoded := Refs.encodeRefOp op
+    let hexOut :=
+      if Refs.decodeRefOp encoded == some op then Json.str (hexOfBytes encoded)
+      else Json.null
+    return Json.mkObj [("hex", hexOut)]
+  if let .ok hexStr := j.getObjValAs? String "decodeOp" then
+    let bs ← unhexOfBytes hexStr
+    return Json.mkObj [("op", match Refs.decodeRefOp bs with
+      | some op => refOpJson op
+      | none => Json.null)]
+  let nameStr ← j.getObjValAs? String "name"
+  let opsJson ← j.getObjValAs? (List Json) "ops"
+  let ancJson := (j.getObjValAs? (List Json) "ancestors").toOption.getD []
+  let ancTable ← ancJson.mapM fun item => do
+    let id ← digestField item "commit"
+    let ancs ← (← item.getObjValAs? (List String) "ancestors").mapM parseDigest
+    pure (id, ancs)
+  let ancestorsOf (d : Digest) : List Digest := (ancTable.lookup d).getD []
+  let recalledJson := (j.getObjValAs? (List String) "recalled").toOption.getD []
+  let recalledDigests ← recalledJson.mapM parseDigest
+  let recalls : Provenance.RecallSet :=
+    ⟨Provenance.canonicalizeRecalls (recalledDigests.map fun d => ⟨.contentDigest d, [], 0⟩)⟩
+  let parsedName := Refs.Name.parse (bytes nameStr)
+  let dummyName : Refs.Name := parsedName.getD ⟨.heads, [bytes "invalid"]⟩
+  let bindings ← opsJson.mapM fun item => do
+    let op ← parseRefOp item
+    let attestedAt := (item.getObjValAs? Nat "attestedAt").toOption.getD 0
+    let variantId ← match item.getObjValAs? String "variantId" with
+      | .ok v => parseDigest v
+      | .error _ => pure ⟨List.replicate 32 0⟩
+    let contentId := (refOpTarget op).getD ⟨List.replicate 32 0⟩
+    let labelsJson := (item.getObjValAs? (List Json) "labels").toOption.getD []
+    let labels ← labelsJson.mapM fun lj => do
+      let k ← lj.getObjValAs? String "key"
+      let v ← lj.getObjValAs? String "value"
+      pure (⟨.origin, bytes k, bytes v⟩ : Provenance.ScopedLabel)
+    let variant : Provenance.Variant := {
+      ns := Refs.refsNamespace
+      key := dummyName.render
+      variantId := variantId
+      contentId := contentId
+      unsignedPayloadHash := variantId
+      metadata := Refs.encodeRefOp op
+      attestedAt := attestedAt
+      writerTokenId := ⟨List.replicate 32 0⟩
+      rawSignature := []
+      labels := labels
+    }
+    pure (⟨dummyName, op, variant⟩ : Refs.RefBinding)
+  if let .ok tiersJson := j.getObjValAs? (List Json) "tiers" then
+    let tiers ← tiersJson.mapM fun tj => do
+      let tname := bytes (← tj.getObjValAs? String "name")
+      let prio ← tj.getObjValAs? Nat "priority"
+      let reqLabsJson := (tj.getObjValAs? (List Json) "requiredLabels").toOption.getD []
+      let reqLabs ← reqLabsJson.mapM fun lj => do
+        let k ← lj.getObjValAs? String "key"
+        let v ← lj.getObjValAs? String "value"
+        pure (⟨.origin, bytes k, bytes v⟩ : Provenance.ScopedLabel)
+      let fbMiss := (tj.getObjValAs? Bool "allowFallbackOnMiss").toOption.getD false
+      let fbRec := (tj.getObjValAs? Bool "allowFallbackOnRecall").toOption.getD false
+      pure (⟨tname, reqLabs, prio, fbMiss, fbRec⟩ : Provenance.Tier)
+    let rawTombsJson := (j.getObjValAs? (List Json) "rawTombstones").toOption.getD []
+    let rawTombs ← rawTombsJson.mapM fun item => do
+      let attestedAt := (item.getObjValAs? Nat "attestedAt").toOption.getD 0
+      let variantId ← match item.getObjValAs? String "variantId" with
+        | .ok v => parseDigest v
+        | .error _ => pure ⟨List.replicate 32 0⟩
+      let labelsJson := (item.getObjValAs? (List Json) "labels").toOption.getD []
+      let labels ← labelsJson.mapM fun lj => do
+        let k ← lj.getObjValAs? String "key"
+        let v ← lj.getObjValAs? String "value"
+        pure (⟨.origin, bytes k, bytes v⟩ : Provenance.ScopedLabel)
+      pure ({
+        ns := Refs.refsNamespace
+        key := dummyName.render
+        variantId := variantId
+        contentId := Wal.genesisHash
+        unsignedPayloadHash := variantId
+        metadata := []
+        attestedAt := attestedAt
+        writerTokenId := ⟨List.replicate 32 0⟩
+        rawSignature := []
+        labels := labels
+        kind := .tombstone
+      } : Provenance.Variant)
+    let allVars := bindings.map Refs.RefBinding.variant ++ rawTombs
+    let catId : Bytes := List.replicate 16 0x42
+    let snapKey : Bytes := List.replicate 32 0x71
+    let sigScheme : Format.Commit.Scheme := {
+      verify := fun _ _ _ => true
+      publicKey := fun _ => snapKey
+      sign := fun _ _ => List.replicate 64 0x01
+    }
+    let authScheme : Authz.Scheme := {
+      verify := fun _ _ _ => true
+      encode := fun _ => []
+    }
+    let env : Provenance.RouterEnv := {
+      catalogId := catId
+      domain := .public
+      sigScheme := sigScheme
+      authScheme := authScheme
+      issuers := []
+      snapshotKeys := [snapKey]
+      tsKeys := []
+      now := 1000
+    }
+    let snap : Provenance.Snapshot := {
+      catalogId := catId
+      domain := .public
+      manifestSeq := 1
+      catalogRoot := ⟨List.replicate 32 0⟩
+      recalls := recalls
+      recallRoot := recalls.root
+      manifestHash := ⟨List.replicate 32 0⟩
+      signer := snapKey
+      signature := List.replicate 64 0x01
+    }
+    let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
+    match parsedName with
+    | none =>
+      return Json.mkObj [("valid", false), ("space", Json.null), ("key", Json.null), ("resolved", Json.null)]
+    | some name =>
+      let keyStr ← bytesJson name.render
+      let picked := match name.space with
+        | .tags => Refs.resolveTagWithVariants env snap none allVars bindings sel name
+        | .heads | .jobs => Refs.resolveBranchWithVariants env snap none ancestorsOf allVars bindings sel name
+      return Json.mkObj [
+        ("valid", true),
+        ("space", Json.str (spaceName name.space)),
+        ("key", keyStr),
+        ("resolved", match picked.map (·.contentId) with
+          | some d => digestJson d
+          | none => Json.null)
+      ]
+  let tierBindings ← match j.getObjVal? "requiredOrigin" with
+    | .ok reqJ => do
+      let rk ← reqJ.getObjValAs? String "key"
+      let rv ← reqJ.getObjValAs? String "value"
+      let reqLab : Provenance.ScopedLabel := ⟨.origin, bytes rk, bytes rv⟩
+      let tier : Provenance.Tier := {
+        name := bytes "trusted"
+        priority := 10
+        requiredLabels := [reqLab]
+        allowFallbackOnMiss := false
+        allowFallbackOnRecall := false
+      }
+      pure (bindings.filter fun b => b.variant.satisfiesTier [] tier)
+    | .error _ => pure bindings
+  let heads := Refs.activeHeads ancestorsOf recalls tierBindings
+  let headDigests := heads.filterMap fun b => refOpTarget b.op
+  match parsedName with
+  | none =>
+    pure (Json.mkObj [
+      ("valid", false),
+      ("space", Json.null),
+      ("key", Json.null),
+      ("activeHeads", digestsJson headDigests),
+      ("resolved", Json.null),
+      ("ambiguous", decide (headDigests.length > 1))
+    ])
+  | some name =>
+    let keyStr ← bytesJson name.render
+    let best := Provenance.pickBestVariant (heads.map (·.variant))
+    let (resolved, ambiguous) :=
+      match name.space with
+      | .tags =>
+        -- Tag resolves to earliest attested non-recalled advance (first-wins immutability)
+        let nonRec := tierBindings.filter fun b =>
+          !Provenance.isRecalled recalls b.variant && (refOpTarget b.op).isSome
+        let picked := Refs.pickEarliestVariant (nonRec.map (·.variant))
+        (picked.map (·.contentId), false)
+      | .heads | .jobs =>
+        if headDigests.length == 1 then (headDigests.head?, false)
+        else (best.map (·.contentId), decide (headDigests.length > 1))
+    pure (Json.mkObj [
+      ("valid", true),
+      ("space", Json.str (spaceName name.space)),
+      ("key", keyStr),
+      ("activeHeads", digestsJson headDigests),
+      ("resolved", match resolved with | some d => digestJson d | none => Json.null),
+      ("ambiguous", ambiguous)
+    ])
 
 /-! ## `shards`
 

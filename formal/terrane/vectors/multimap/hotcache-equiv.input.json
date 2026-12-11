@@ -1,0 +1,64 @@
+{
+  "bloomBits": 4,
+  "op": "hotcache",
+  "queries": [
+    {
+      "key": "pkg-a",
+      "ns": "nix"
+    },
+    {
+      "key": "pkg-c",
+      "ns": "nix"
+    },
+    {
+      "key": "missing-1",
+      "ns": "nix"
+    },
+    {
+      "key": "missing-2",
+      "ns": "nix"
+    },
+    {
+      "key": "act-1",
+      "ns": "reapi"
+    }
+  ],
+  "records": [
+    {
+      "attestedAt": 100,
+      "content": "c1",
+      "key": "pkg-a",
+      "ns": "nix",
+      "variant": "v1"
+    },
+    {
+      "attestedAt": 110,
+      "content": "c2",
+      "key": "pkg-a",
+      "ns": "nix",
+      "variant": "v2"
+    },
+    {
+      "attestedAt": 120,
+      "content": "c3",
+      "key": "pkg-b",
+      "ns": "nix",
+      "variant": "v3"
+    },
+    {
+      "attestedAt": 130,
+      "content": "c4",
+      "key": "pkg-c",
+      "ns": "nix",
+      "variant": "v4"
+    },
+    {
+      "attestedAt": 140,
+      "content": "c5",
+      "key": "act-1",
+      "ns": "reapi",
+      "variant": "v5"
+    }
+  ],
+  "shardSize": 2
+}

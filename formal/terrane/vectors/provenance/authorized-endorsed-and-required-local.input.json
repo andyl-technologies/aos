@@ -1,0 +1,70 @@
+{
+  "domain": "public",
+  "endorsements": [
+    {
+      "labelKey": "qa",
+      "labelValue": "pass",
+      "signer": "qa-1"
+    },
+    {
+      "labelKey": "qa",
+      "labelValue": "pass",
+      "signer": "qa-2"
+    }
+  ],
+  "freshness": "strict",
+  "l1Records": [],
+  "localLabels": [
+    {
+      "key": "site",
+      "value": "dc1"
+    }
+  ],
+  "maxAge": 120,
+  "minFreshness": 300,
+  "now": 1000,
+  "op": "authorizedSelect",
+  "queryKey": "pkg-a",
+  "queryNs": "nix",
+  "quorumPolicies": [
+    {
+      "authorizedEndorsers": ["qa-1", "qa-2"],
+      "labelKey": "qa",
+      "labelValue": "pass",
+      "threshold": 2
+    }
+  ],
+  "requiredLocal": [
+    {
+      "key": "qa",
+      "scope": "endorsed",
+      "value": "pass"
+    },
+    {
+      "key": "site",
+      "scope": "local",
+      "value": "dc1"
+    }
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "hydra-ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "hydra"
+        }
+      ]
+    }
+  ],
+  "tokenProvenanceCaveat": [
+    {
+      "qualifiedKey": "endorsed.qa",
+      "value": "pass"
+    }
+  ]
+}

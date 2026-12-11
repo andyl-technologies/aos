@@ -1,0 +1,106 @@
+{
+  "finalManifestSeqs": [
+    3,
+    2,
+    1
+  ],
+  "finalPackIds": [
+    "d-15",
+    "p-1",
+    "p-3"
+  ],
+  "finalWalCount": 0,
+  "probeRecalledAfterTrace": null,
+  "steps": [
+    {
+      "allowed": true,
+      "kind": "writerStart",
+      "manifestCount": 0,
+      "packCount": 0,
+      "recallCount": 0,
+      "step": 0,
+      "storeNow": 0,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "writerAppendWal",
+      "manifestCount": 0,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 1,
+      "storeNow": 0,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "compact",
+      "manifestCount": 1,
+      "packCount": 2,
+      "recallCount": 0,
+      "step": 2,
+      "storeNow": 0,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "zombieCompact",
+      "manifestCount": 2,
+      "packCount": 2,
+      "recallCount": 0,
+      "step": 3,
+      "storeNow": 0,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "tick",
+      "manifestCount": 2,
+      "packCount": 2,
+      "recallCount": 0,
+      "step": 4,
+      "storeNow": 90000,
+      "walCount": 1
+    },
+    {
+      "allowed": false,
+      "kind": "deleteWal",
+      "manifestCount": 2,
+      "packCount": 2,
+      "recallCount": 0,
+      "step": 5,
+      "storeNow": 90000,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "compact",
+      "manifestCount": 3,
+      "packCount": 3,
+      "recallCount": 0,
+      "step": 6,
+      "storeNow": 90000,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "tick",
+      "manifestCount": 3,
+      "packCount": 3,
+      "recallCount": 0,
+      "step": 7,
+      "storeNow": 180000,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "deleteWal",
+      "manifestCount": 3,
+      "packCount": 3,
+      "recallCount": 0,
+      "step": 8,
+      "storeNow": 180000,
+      "walCount": 0
+    }
+  ]
+}

@@ -58,6 +58,11 @@ Theorems:
   every path one side left as in the base reads as on the other side. So
   when the two sides changed different paths, the result has both sets of
   changes.
+* `merge_comm`: three-way merge with policy `fail` is commutative
+  (`merge .fail b o t = merge .fail b t o`), producing the exact same tree
+  or exact same conflict path list regardless of branch order.
+* `merge_sizeConsistent`: merging `SizeConsistent` trees produces a
+  `SizeConsistent` tree.
 -/
 
 namespace Terrane.Algebra
@@ -1053,5 +1058,210 @@ theorem merge_takes_ours {policy : Policy} {b o t r : Node} (co : Canonical o)
     (fun _ h => Option.some.inj h ▸ co) (fun _ h => Option.some.inj h ▸ ct) clean
     (by simpa [walk_some] using unchanged)
   simpa [resolve, eq, walk_some] using taken
+
+/-- `names` is commutative for any two lists of byte strings. -/
+theorem names_comm (xs ys : List Bytes) : names xs ys = names ys xs := by
+  fun_induction names xs ys with
+  | case1 ys => cases ys <;> simp [names]
+  | case2 x xs => simp [names]
+  | case3 x xs y ys lt ih =>
+    have notGt : ¬ y < x := fun h => List.lt_irrefl x (List.lt_trans lt h)
+    conv => rhs; rw [names]
+    simp only [notGt, lt, ↓reduceIte]
+    rw [ih]
+  | case4 x xs y ys notLt lt ih =>
+    conv => rhs; rw [names]
+    simp only [lt, ↓reduceIte]
+    rw [ih]
+  | case5 x xs y ys notLt notGt ih =>
+    have eq : x = y := List.le_antisymm (List.not_lt.mp notGt) (List.not_lt.mp notLt)
+    subst eq
+    conv => rhs; rw [names]
+    simp only [List.lt_irrefl, ↓reduceIte]
+    rw [ih]
+
+/-- The union of two directories' names is commutative. -/
+theorem union_comm (a b : Entries) : union a b = union b a :=
+  names_comm _ _
+
+private theorem diverge_symm {b o t : Option Node} : Diverge b o t ↔ Diverge b t o :=
+  ⟨fun ⟨h1, h2, h3⟩ => ⟨h1.symm, h3, h2⟩, fun ⟨h1, h2, h3⟩ => ⟨h1.symm, h3, h2⟩⟩
+
+private theorem bothDirs_symm {o t : Option Node} : BothDirs o t ↔ BothDirs t o :=
+  ⟨fun ⟨oe, te, ho, ht⟩ => ⟨te, oe, ht, ho⟩, fun ⟨te, oe, ht, ho⟩ => ⟨oe, te, ho, ht⟩⟩
+
+/-- `conflictsAt` is commutative in `ours` and `theirs`. -/
+theorem conflictsAt_comm (o : Option Node) : ∀ (b t : Option Node),
+    conflictsAt b o t = conflictsAt b t o := by
+  induction o using slot_induct with
+  | leaf o notDir =>
+    intro b t
+    by_cases diverge : Diverge b o t
+    · have notDirs : ¬ BothDirs o t := fun ⟨oe, _, ho, _⟩ => notDir oe ho
+      rw [conflictsAt_clash diverge notDirs,
+        conflictsAt_clash (diverge_symm.mp diverge) (mt bothDirs_symm.mp notDirs)]
+    · rw [conflictsAt_settled diverge, conflictsAt_settled (mt diverge_symm.mpr diverge)]
+  | dir oe ih =>
+    intro b t
+    by_cases diverge : Diverge b (some (.dir oe)) t
+    · by_cases dirs : BothDirs (some (.dir oe)) t
+      · obtain ⟨oe', te, ho, ht⟩ := dirs
+        cases ho
+        subst ht
+        rw [conflictsAt_dirs diverge, conflictsAt_dirs (diverge_symm.mp diverge), union_comm oe te]
+        congr 1
+        funext n
+        rw [ih n (slot b n) (find n te)]
+      · rw [conflictsAt_clash diverge dirs,
+          conflictsAt_clash (diverge_symm.mp diverge) (mt bothDirs_symm.mp dirs)]
+    · rw [conflictsAt_settled diverge, conflictsAt_settled (mt diverge_symm.mpr diverge)]
+
+/-- Without conflicts, `mergeAt .ours` is commutative in `ours` and `theirs`. -/
+theorem mergeAt_comm (o : Option Node) : ∀ (b t : Option Node),
+    conflictsAt b o t = [] → mergeAt .ours b o t = mergeAt .ours b t o := by
+  have settled_comm : ∀ {b o t : Option Node}, ¬ Diverge b o t →
+      mergeAt .ours b o t = mergeAt .ours b t o := by
+    intro b o t settled
+    rw [mergeAt_settled .ours settled, mergeAt_settled .ours (mt diverge_symm.mpr settled)]
+    by_cases h1 : o = t
+    · subst h1; simp
+    · by_cases h2 : o = b
+      · by_cases h3 : t = b
+        · exact absurd (h2.trans h3.symm) h1
+        · simp [h2, h3]
+      · have h3 : t = b := Classical.byContradiction fun h3 => settled ⟨h1, h2, h3⟩
+        simp [h2, h3]
+  induction o using slot_induct with
+  | leaf o notDir =>
+    intro b t clean
+    by_cases diverge : Diverge b o t
+    · exfalso
+      have notDirs : ¬ BothDirs o t := fun ⟨oe, _, ho, _⟩ => notDir oe ho
+      rw [conflictsAt_clash diverge notDirs] at clean
+      cases clean
+    · exact settled_comm diverge
+  | dir oe ih =>
+    intro b t clean
+    by_cases diverge : Diverge b (some (.dir oe)) t
+    · by_cases dirs : BothDirs (some (.dir oe)) t
+      · obtain ⟨oe', te, ho, ht⟩ := dirs
+        cases ho
+        subst ht
+        rw [conflictsAt_dirs diverge] at clean
+        rw [mergeAt_dirs .ours diverge, mergeAt_dirs .ours (diverge_symm.mp diverge), union_comm oe te]
+        congr 2
+        refine keyed_congr fun n inUnion => ?_
+        have inUnion' : n ∈ union oe te := by rwa [union_comm]
+        have subClean : conflictsAt (slot b n) (find n oe) (find n te) = [] :=
+          List.map_eq_nil_iff.mp (List.flatMap_eq_nil_iff.mp clean n inUnion')
+        exact ih n (slot b n) (find n te) subClean
+      · exfalso
+        rw [conflictsAt_clash diverge dirs] at clean
+        cases clean
+    · exact settled_comm diverge
+
+/-- Three-way merge with policy `fail` is commutative: swapping `ours` and
+`theirs` yields the exact same merged tree or exact same conflict path list. -/
+theorem merge_comm (b o t : Node) : merge .fail b o t = merge .fail b t o := by
+  simp only [merge]
+  have hConf : conflicts b o t = conflicts b t o := conflictsAt_comm (some o) (some b) (some t)
+  rw [hConf]
+  cases hC : conflicts b t o with
+  | cons p ps => rfl
+  | nil =>
+    have clean : conflictsAt (some b) (some o) (some t) = [] := hConf.trans hC
+    have hM : mergeAt .ours (some b) (some o) (some t) = mergeAt .ours (some b) (some t) (some o) :=
+      mergeAt_comm (some o) (some b) (some t) clean
+    obtain ⟨r, hr⟩ := mergeAt_present .ours (some b) o t
+    have hr' : mergeAt .ours (some b) (some t) (some o) = some r := hM.symm.trans hr
+    simp [resolve, hr, hr']
+
+/-- A slot is size-consistent when the node it holds, if any, is `SizeConsistent`. -/
+def SizeConsistentSlot (cs : ContentRef → Option Nat) (s : Option Node) : Prop :=
+  ∀ x, s = some x → SizeConsistent cs x
+
+/-- The slots of a size-consistent slot are size-consistent. -/
+theorem sizeConsistent_slot {cs : ContentRef → Option Nat} {parent : Option Node}
+    (ok : SizeConsistentSlot cs parent) (name : Bytes) :
+    SizeConsistentSlot cs (slot parent name) := by
+  intro x found
+  cases parent with
+  | none => simp [slot, entries, find] at found
+  | some node =>
+    cases node with
+    | dir es => exact (ok _ rfl).find found
+    | file => simp [slot, entries, find] at found
+    | symlink => simp [slot, entries, find] at found
+
+/-- Merging size-consistent slots gives a size-consistent slot. -/
+theorem mergeAt_sizeConsistent {cs : ContentRef → Option Nat} (side : Side) (o : Option Node) :
+    ∀ b t : Option Node,
+      SizeConsistentSlot cs b → SizeConsistentSlot cs o → SizeConsistentSlot cs t →
+      SizeConsistentSlot cs (mergeAt side b o t) := by
+  induction o using slot_induct with
+  | leaf o notDir =>
+    intro b t _ so st
+    by_cases diverge : Diverge b o t
+    · rw [mergeAt_clash side diverge fun ⟨oe, _, ho, _⟩ => notDir oe ho]
+      cases side
+      · exact so
+      · exact st
+    · rw [mergeAt_settled side diverge]
+      split
+      · exact st
+      · exact so
+  | dir oe ih =>
+    intro b t sb so st
+    by_cases diverge : Diverge b (some (.dir oe)) t
+    · by_cases dirs : BothDirs (some (.dir oe)) t
+      · obtain ⟨oe', te, ho, ht⟩ := dirs
+        cases ho
+        subst ht
+        rw [mergeAt_dirs side diverge]
+        intro x eq
+        cases eq
+        have okO := so _ rfl
+        have okT := st _ rfl
+        refine .dir _ fun n x mem => ?_
+        exact ih n (slot b n) (find n te) (sizeConsistent_slot sb n)
+          (fun y found => okO.find found) (fun y found => okT.find found) x
+          (mem_keyed mem).2
+      · rw [mergeAt_clash side diverge dirs]
+        cases side
+        · exact so
+        · exact st
+    · rw [mergeAt_settled side diverge]
+      split
+      · exact st
+      · exact so
+
+/-- Merging size-consistent trees gives a size-consistent tree under every
+merge policy (`ours`, `theirs`, `fail`). -/
+theorem merge_sizeConsistent {cs : ContentRef → Option Nat} {policy : Policy} {b o t r : Node}
+    (sb : SizeConsistent cs b) (so : SizeConsistent cs o) (st : SizeConsistent cs t)
+    (done : merge policy b o t = .ok r) : SizeConsistent cs r := by
+  have slots : ∀ {x : Node}, SizeConsistent cs x → SizeConsistentSlot cs (some x) := by
+    intro x ok y eq
+    cases eq
+    exact ok
+  have resolved : ∀ side, SizeConsistent cs (resolve side b o t) := by
+    intro side
+    obtain ⟨m, eq⟩ := mergeAt_present side (some b) o t
+    have ok := mergeAt_sizeConsistent side (some o) (some b) (some t) (slots sb) (slots so) (slots st)
+    simp only [resolve, eq, Option.getD_some]
+    exact ok m eq
+  cases policy with
+  | ours =>
+    cases done
+    exact resolved .ours
+  | theirs =>
+    cases done
+    exact resolved .theirs
+  | fail =>
+    simp only [merge] at done
+    split at done
+    · cases done
+      exact resolved .ours
+    · cases done
 
 end Terrane.Algebra

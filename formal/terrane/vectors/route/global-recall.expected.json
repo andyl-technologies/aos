@@ -1,0 +1,4 @@
+{"route": {"route": "globalRecall"},
+ "required":
+ {"verb": "admin", "ref": "provenance/global-recall", "domain": "public"},
+ "rendered": {"url": "/v1/provenance/recall", "method": "POST"}}

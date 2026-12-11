@@ -1,0 +1,5 @@
+{"problems":
+ [{"problem": "badCacheDirectory", "about": ["/"]},
+  {"problem": "badTokenFile", "about": ["/srv/main"]},
+  {"problem": "graceTooShort", "about": []},
+  {"problem": "badIpcDir", "about": ["/"]}]}

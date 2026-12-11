@@ -1,0 +1,8 @@
+{
+  "authzAllowed": true,
+  "freshnessPolicyOk": true,
+  "queryNsValid": true,
+  "selectedMetadata": "from-wal-a",
+  "tokenAdmittedSelector": true,
+  "writersDistinct": true
+}

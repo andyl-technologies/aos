@@ -1,0 +1,8 @@
+{"words": ["recall", "content"],
+ "flags":
+ [{"value": null, "name": "global"},
+  {"value": "/etc/terrane/admin.token", "name": "token"},
+  {"value": "global-compromise", "name": "reason"},
+  {"value": "https://store.example/", "name": "store"}],
+ "args":
+ ["blake3:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"]}

@@ -1,16 +1,71 @@
-{"effects":
- [{"site": "home", "ref": "heads/main", "do": "readRef"},
-  {"site": "home", "ref": "heads/pr/7", "do": "readRef"},
-  {"site": "home", "objects": ["c3", "c2"], "do": "fetch"},
-  {"objects": ["m", "t2", "f1", "f2"], "do": "prepare"},
-  {"do": "sign", "commit": "m"},
-  {"site": "home", "objects": ["m", "t2", "f1", "f2"], "do": "has"},
-  {"site": "home", "members": ["m"], "do": "putPack"},
-  {"site": "home", "members": ["m"], "do": "putIndex"},
-  {"site": "home",
-   "ref": "heads/main",
-   "new": "m",
-   "expect": "c3",
-   "do": "swapRef",
-   "descends": true},
-  {"site": "home", "ref": "heads/main", "do": "writeLog"}]}
+{
+  "effects": [
+    {
+      "do": "readRef",
+      "ref": "heads/main",
+      "site": "home"
+    },
+    {
+      "do": "readRef",
+      "ref": "heads/pr/7",
+      "site": "home"
+    },
+    {
+      "do": "fetch",
+      "objects": [
+        "c3",
+        "c2"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "prepare",
+      "objects": [
+        "m",
+        "t2",
+        "f1",
+        "f2"
+      ]
+    },
+    {
+      "commit": "m",
+      "do": "sign"
+    },
+    {
+      "do": "has",
+      "objects": [
+        "m",
+        "t2",
+        "f1",
+        "f2"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "putDeltaPack",
+      "members": [
+        "m"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "putDeltaIndex",
+      "members": [
+        "m"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "appendWal",
+      "op": {
+        "advance": "m",
+        "parents": [
+          "c3",
+          "c2"
+        ]
+      },
+      "ref": "heads/main",
+      "site": "home"
+    }
+  ]
+}

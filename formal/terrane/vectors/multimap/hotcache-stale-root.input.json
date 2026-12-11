@@ -1,0 +1,21 @@
+{
+  "bloomBits": 16,
+  "op": "hotcache",
+  "queries": [
+    {
+      "key": "pkg-a",
+      "ns": "nix"
+    }
+  ],
+  "records": [
+    {
+      "attestedAt": 100,
+      "content": "c1",
+      "key": "pkg-a",
+      "ns": "nix",
+      "variant": "v1"
+    }
+  ],
+  "shardSize": 2,
+  "staleRoot": true
+}

@@ -1,0 +1,23 @@
+{"walCount": 0,
+ "steps":
+ [{"accepted": true},
+  {"reason": "memberNeeded", "accepted": false},
+  {"reason": "memberNeeded", "accepted": false}],
+ "resolvable": ["shared", "secret"],
+ "readable": ["shared", "secret"],
+ "packs":
+ [{"tombstone": null, "members": ["shared"], "id": "pub-pack", "born": 0},
+  {"tombstone": null, "members": ["secret"], "id": "priv-pack", "born": 0}],
+ "now": 500,
+ "manifests":
+ [{"seq": 1,
+   "objects": [],
+   "domain": "public",
+   "createdAt": 0,
+   "compactorEpoch": 1},
+  {"seq": 1,
+   "objects": ["shared", "secret"],
+   "domain": "private:team-a",
+   "createdAt": 0,
+   "compactorEpoch": 1}],
+ "lease": 1}

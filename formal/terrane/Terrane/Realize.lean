@@ -230,10 +230,18 @@ def treeSees (sealing : ContentRef → Digest) (store : Digest → Option Bytes)
       bytes := (Format.Index.referenceOf node).bind fun content => store (sealing content) }
 
 /-- What the FUSE server presents at a path: attributes and target from the
-index, bytes from the sealed file whose id the index records. -/
+index, empty bytes for a zero-size regular file (matching `Fuse.step .openFile`,
+which allocates `.emptyFile` without invoking `env.obtain`), and bytes from the
+sealed file whose id the index records for a non-empty regular file. -/
 def fuseSees (index : Index) (store : Digest → Option Bytes) (path : Path) : Option Seen :=
   (Fuse.attrAt index path).map fun attr =>
-    { attr := portable attr, target := Fuse.linkAt index path, bytes := (Fuse.sealedAt index path).bind store }
+    { attr := portable attr
+      target := Fuse.linkAt index path
+      bytes :=
+        if attr.kind = .regular then
+          if attr.size = 0 then some []
+          else (Fuse.sealedAt index path).bind store
+        else none }
 
 /-- What the kernel presents at a path from an image built from the given
 lines: the portable attributes on the path's line; for a link, the payload as its
@@ -260,20 +268,53 @@ structure Faithful (sealing : ContentRef → Digest) (store : Digest → Option 
   empty : ∀ path executable content, Tree.lookup tree path = some (.file executable 0 content) →
     store (sealing content) = some []
 
-/-- The FUSE mount presents the tree. -/
+/-- Discharges `Faithful.empty` from `Tree.SizeConsistent`: a size-consistent
+tree with a standard sealed-directory layout is automatically `Faithful`, with
+no unverified empty-file assumption. -/
+theorem Faithful.of_sizeConsistent {sealing : ContentRef → Digest} {store : Digest → Option Bytes}
+    {sealedDir : Bytes → Option Bytes} {tree : Node}
+    (layout : ∀ id, sealedDir (Composefs.payloadPath id) = store id)
+    (consistent : Tree.SizeConsistent (fun ref => (store (sealing ref)).map List.length) tree) :
+    Faithful sealing store sealedDir tree where
+  layout := layout
+  empty := fun path executable content found => by
+    have ok := consistent.lookup found
+    cases ok with
+    | file _ _ _ hSize =>
+      cases hStore : store (sealing content) with
+      | none => simp [hStore] at hSize
+      | some bytes =>
+        rw [hStore] at hSize
+        simp only [Option.map_some, Option.some.injEq] at hSize
+        rw [List.eq_nil_of_length_eq_zero hSize]
+
+/-- The FUSE mount presents the tree whenever every zero-size file in the tree
+maps to `some []` in `store`. -/
 theorem fuse_sees {index : Index} (valid : Format.Index.Valid index) (store : Digest → Option Bytes)
+    (empty : ∀ path executable content,
+      Tree.lookup index.tree path = some (.file executable 0 content) →
+      store (index.sealing content) = some [])
     (path : Path) : fuseSees index store path = treeSees index.sealing store index.tree path := by
   unfold fuseSees treeSees
   rw [Fuse.attrAt_tree valid, Fuse.linkAt_tree valid, Fuse.sealedAt_tree valid]
-  cases Tree.lookup index.tree path with
+  cases here : Tree.lookup index.tree path with
   | none => rfl
-  | some node => cases node <;> simp [Format.Index.targetOf, Format.Index.referenceOf]
+  | some node =>
+    cases node with
+    | file executable size content =>
+      by_cases hZero : size = 0
+      · subst hZero
+        simp [Mount.attr, Format.Index.targetOf, Format.Index.referenceOf,
+          empty path executable content here]
+      · simp [Mount.attr, Format.Index.targetOf, Format.Index.referenceOf, hZero]
+    | symlink target => simp [Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
+    | dir entries => simp [Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
 
 /-- The dump's line for a path is the line of the tree's node there. -/
 theorem find_line (sealing : ContentRef → Digest) (verity : Digest → Bytes) {tree : Node}
     (canonical : Tree.Canonical tree) (path : Path) :
     ((Composefs.lines sealing verity tree).find? fun entry => entry.path = path) =
-      (Tree.lookup tree path).map (Composefs.line sealing verity path) := by
+      (Tree.lookup tree path).map (fun node => Composefs.line sealing verity path node) := by
   cases here : Tree.lookup tree path with
   | none =>
     refine List.find?_eq_none.mpr fun entry member => ?_
@@ -320,6 +361,39 @@ theorem image_sees {sealing : ContentRef → Digest} {store : Digest → Option 
     | symlink target => simp [Composefs.line, Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
     | dir entries => simp [Composefs.line, Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
 
+/-- Direct observational equivalence from the sealed-directory layout alone
+(no `Faithful.empty` hypothesis needed, because both `fuseSees` and `imageSees`
+serve `some []` for every zero-size regular file without touching `store`). -/
+theorem same_view_of_layout {index : Index} (valid : Format.Index.Valid index)
+    {store : Digest → Option Bytes} {sealedDir : Bytes → Option Bytes}
+    (layout : ∀ id, sealedDir (Composefs.payloadPath id) = store id)
+    (verity : Digest → Bytes) (path : Path) :
+    fuseSees index store path = imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path := by
+  unfold fuseSees imageSees
+  rw [Fuse.attrAt_tree valid, Fuse.linkAt_tree valid, Fuse.sealedAt_tree valid,
+    find_line index.sealing verity valid.canonical path]
+  cases Tree.lookup index.tree path with
+  | none => rfl
+  | some node =>
+    cases node with
+    | file executable size content =>
+      by_cases hZero : size = 0
+      · subst hZero
+        simp [Composefs.line, Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
+      · simp [Composefs.line, Mount.attr, Format.Index.targetOf, Format.Index.referenceOf, hZero, layout]
+    | symlink target => simp [Composefs.line, Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
+    | dir entries => simp [Composefs.line, Mount.attr, Format.Index.targetOf, Format.Index.referenceOf]
+
+/-- Path existence agrees between FUSE and composefs from the sealed-directory
+layout alone (no `Faithful.empty` hypothesis needed). -/
+theorem same_names_of_layout {index : Index} (valid : Format.Index.Valid index)
+    {store : Digest → Option Bytes} {sealedDir : Bytes → Option Bytes}
+    (layout : ∀ id, sealedDir (Composefs.payloadPath id) = store id)
+    (verity : Digest → Bytes) (path : Path) :
+    (fuseSees index store path).isSome =
+      (imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path).isSome := by
+  rw [same_view_of_layout valid layout]
+
 /-- Observational equivalence: at every path the FUSE mount and the image
 mount of one tree present the same kind, mode, link count, owner, and time,
 the same size of a file or link, the same link target, and the same file
@@ -327,8 +401,8 @@ bytes. -/
 theorem same_view {index : Index} (valid : Format.Index.Valid index) {store : Digest → Option Bytes}
     {sealedDir : Bytes → Option Bytes} (faithful : Faithful index.sealing store sealedDir index.tree)
     (verity : Digest → Bytes) (path : Path) :
-    fuseSees index store path = imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path := by
-  rw [fuse_sees valid, image_sees valid.canonical faithful]
+    fuseSees index store path = imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path :=
+  same_view_of_layout valid faithful.layout verity path
 
 /-- A path exists under one realization exactly when it exists under the
 other, so every directory has the same names under both. -/
@@ -336,8 +410,8 @@ theorem same_names {index : Index} (valid : Format.Index.Valid index) {store : D
     {sealedDir : Bytes → Option Bytes} (faithful : Faithful index.sealing store sealedDir index.tree)
     (verity : Digest → Bytes) (path : Path) :
     (fuseSees index store path).isSome =
-      (imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path).isSome := by
-  rw [same_view valid faithful]
+      (imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path).isSome :=
+  same_names_of_layout valid faithful.layout verity path
 
 /-! ## Directory order -/
 
@@ -411,37 +485,49 @@ structure ImageOrder (entries : List Composefs.Line) (sealedDir : Bytes → Opti
   /-- EROFS directory order: names ascend strictly by bytes. -/
   ascending : ∀ path names, imageNames path = some names → names.Pairwise (· < ·)
 
-/-- A directory read returns the same names in the same order under both
-realizations: the tree's names, ascending by bytes. -/
-theorem same_order {index : Index} (valid : Format.Index.Valid index) {store : Digest → Option Bytes}
-    {sealedDir : Bytes → Option Bytes} (faithful : Faithful index.sealing store sealedDir index.tree)
+/-- Directory ordering equivalence from the valid index and `ImageOrder` alone
+(no `Faithful.empty` or sealed-directory layout hypothesis needed). -/
+theorem same_order_of_layout {index : Index} (valid : Format.Index.Valid index)
+    {sealedDir : Bytes → Option Bytes}
     (verity : Digest → Bytes) {imageNames : Path → Option (List Bytes)}
     (order : ImageOrder (Composefs.lines index.sealing verity index.tree) sealedDir imageNames) (path : Path) :
     fuseNames index path = imageNames path := by
-  have sees := image_sees valid.canonical faithful verity
+  have kindOf : ∀ p, (imageSees (Composefs.lines index.sealing verity index.tree) sealedDir p).map (·.attr.kind) =
+      (Tree.lookup index.tree p).map fun node => (Mount.attr node).kind := by
+    intro p
+    unfold imageSees
+    rw [find_line index.sealing verity valid.canonical p]
+    cases Tree.lookup index.tree p with
+    | none => rfl
+    | some node => rfl
+  have isSomeOf : ∀ p, (imageSees (Composefs.lines index.sealing verity index.tree) sealedDir p).isSome =
+      (Tree.lookup index.tree p).isSome := by
+    intro p
+    unfold imageSees
+    rw [find_line index.sealing verity valid.canonical p]
+    cases Tree.lookup index.tree p <;> rfl
   have kind := order.directories path
   rw [fuse_names valid]
   cases listed : imageNames path with
   | none =>
-    rw [listed, sees] at kind
+    rw [listed, kindOf] at kind
     unfold treeNames
     cases here : Tree.lookup index.tree path with
     | none => rfl
     | some node =>
       cases node with
-      | dir entries => simp [treeSees, here, portable, Mount.attr] at kind
+      | dir entries => simp [here, Mount.attr] at kind
       | file executable size content => rfl
       | symlink target => rfl
   | some names =>
-    rw [listed, sees] at kind
+    rw [listed, kindOf] at kind
     have directory := kind.mp rfl
-    unfold treeSees at directory
     cases here : Tree.lookup index.tree path with
     | none => simp [here] at directory
     | some node =>
       cases node with
-      | file executable size content => simp [here, portable, Mount.attr] at directory
-      | symlink target => simp [here, portable, Mount.attr] at directory
+      | file executable size content => simp [here, Mount.attr] at directory
+      | symlink target => simp [here, Mount.attr] at directory
       | dir entries =>
         have canonical := Tree.canonical_lookup valid.canonical here
         have own : treeNames index.tree path = some (entries.map (·.1)) := by simp [treeNames, here]
@@ -449,8 +535,8 @@ theorem same_order {index : Index} (valid : Format.Index.Valid index) {store : D
         congr 1
         refine ascending_unique (tree_names_ascending valid.canonical own) (order.ascending path names listed)
           fun name => ?_
-        rw [order.complete path names listed name, sees, treeSees, Tree.lookup_append, here]
-        simp only [Option.bind_some, Option.isSome_map, Tree.lookup, Tree.child]
+        rw [order.complete path names listed name, isSomeOf, Tree.lookup_append, here]
+        simp only [Option.bind_some, Tree.lookup, Tree.child]
         constructor
         · intro member
           obtain ⟨item, inEntries, rfl⟩ := List.mem_map.mp member
@@ -460,6 +546,15 @@ theorem same_order {index : Index} (valid : Format.Index.Valid index) {store : D
           cases found : Tree.find name entries with
           | none => simp [found] at resolves
           | some child => exact List.mem_map.mpr ⟨(name, child), Tree.mem_of_find found, rfl⟩
+
+/-- A directory read returns the same names in the same order under both
+realizations: the tree's names, ascending by bytes. -/
+theorem same_order {index : Index} (valid : Format.Index.Valid index)
+    {sealedDir : Bytes → Option Bytes}
+    (verity : Digest → Bytes) {imageNames : Path → Option (List Bytes)}
+    (order : ImageOrder (Composefs.lines index.sealing verity index.tree) sealedDir imageNames) (path : Path) :
+    fuseNames index path = imageNames path :=
+  same_order_of_layout valid verity order path
 
 /-! ## Exposures -/
 

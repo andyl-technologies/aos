@@ -1,0 +1,22 @@
+{
+  "words": [
+    "endorse"
+  ],
+  "flags": [
+    {
+      "value": "qa=passed",
+      "name": "label"
+    },
+    {
+      "value": "/etc/terrane/qa.key",
+      "name": "key"
+    },
+    {
+      "value": "9999",
+      "name": "expires"
+    }
+  ],
+  "args": [
+    "heads/main"
+  ]
+}

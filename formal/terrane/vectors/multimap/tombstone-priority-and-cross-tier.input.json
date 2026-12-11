@@ -1,0 +1,82 @@
+{
+  "op": "tombstoneRetention",
+  "now": 1000,
+  "ttl": 300,
+  "variants": [
+    {
+      "ns": "nix",
+      "key": "k-untrusted-pin",
+      "variant": "v-trusted-live",
+      "content": "c-trusted-live",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 500,
+      "metadata": "trusted-live-kept",
+      "kind": "live",
+      "priority": 10
+    },
+    {
+      "ns": "nix",
+      "key": "k-untrusted-pin",
+      "variant": "v-untrusted-tomb",
+      "content": "c-untrusted-tomb",
+      "labels": [],
+      "attestedAt": 600,
+      "metadata": "untrusted-expired-tomb-evicted",
+      "kind": "tombstone",
+      "priority": 0
+    },
+    {
+      "ns": "nix",
+      "key": "k-cross-tier",
+      "variant": "v-trusted-tomb",
+      "content": "c-trusted-tomb",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 600,
+      "metadata": "trusted-expired-tomb-guards-newer-low-prio-live",
+      "kind": "tombstone",
+      "priority": 10
+    },
+    {
+      "ns": "nix",
+      "key": "k-cross-tier",
+      "variant": "v-low-prio-newer-live",
+      "content": "c-low-prio-newer-live",
+      "labels": [],
+      "attestedAt": 950,
+      "metadata": "low-prio-newer-live-kept",
+      "kind": "live",
+      "priority": 0
+    },
+    {
+      "ns": "nix",
+      "key": "k-collapse",
+      "variant": "v-old-tomb",
+      "content": "c-old-tomb",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 850,
+      "metadata": "older-redundant-tomb-collapsed",
+      "kind": "tombstone",
+      "priority": 5
+    },
+    {
+      "ns": "nix",
+      "key": "k-collapse",
+      "variant": "v-new-tomb",
+      "content": "c-new-tomb",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 950,
+      "metadata": "newer-subsuming-tomb-kept",
+      "kind": "tombstone",
+      "priority": 5
+    }
+  ],
+  "protectedMetadata": ["trusted-live-kept"]
+}

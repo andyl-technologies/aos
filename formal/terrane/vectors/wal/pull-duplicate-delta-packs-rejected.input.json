@@ -1,0 +1,20 @@
+{
+  "op": "pullValidation",
+  "cases": [
+    {
+      "label": "valid-no-dup-delta-packs",
+      "writer": "builder-1",
+      "tokenExpiry": 1000,
+      "serverCreatedAt": 500,
+      "attestedAt": 495
+    },
+    {
+      "label": "duplicate-delta-packs-rejected",
+      "writer": "builder-1",
+      "tokenExpiry": 1000,
+      "serverCreatedAt": 500,
+      "attestedAt": 495,
+      "duplicateDeltaPacks": true
+    }
+  ]
+}

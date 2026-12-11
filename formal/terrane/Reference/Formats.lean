@@ -5,7 +5,6 @@ import Terrane.Format.Node
 import Terrane.Format.TreeId
 import Terrane.Format.TreeLoad
 import Terrane.Format.Commit
-import Terrane.Format.RefRecord
 import Reference.Tree
 import Reference.Content
 
@@ -13,7 +12,7 @@ import Reference.Content
 # Reference commands: Formats
 
 The bytes of stored objects, as an implementation must reproduce them:
-`gear`, `manifest`, `node`, `treeid`, `commit`, `refrecord`, and `store`.
+`gear`, `manifest`, `node`, `treeid`, `commit`, and `store`.
 These vectors are the byte-level conformance suite. Every identifier here is
 a real BLAKE3 identifier and every `hex` is a canonical encoding. The
 answers come from `Terrane.Format`; this file only translates JSON.
@@ -278,6 +277,28 @@ partial def treeFromJson (j : Json) : Except String (Terrane.Node × List Conten
 
 /-- The `treeid` command. -/
 def treeid (j : Json) : Except String Json := do
+  if (j.getObjValAs? Bool "dagBomb").toOption.getD false then
+    let leafA : Format.Node.Stored := .leaf [(utf8 "a", .symlink (utf8 "t1"))]
+    let leafB : Format.Node.Stored := .leaf [(utf8 "b", .symlink (utf8 "t2"))]
+    let leafD : Format.Node.Stored := .leaf [(utf8 "d", .symlink (utf8 "t3"))]
+    let s0 : Format.Node.Stored := .inner 1 [Format.Node.summary leafA, Format.Node.summary leafB]
+    -- Adversarial sibling `s1` reuses `leafB` (whose `lastName = "b" <= s0.lastName = "b"`):
+    -- locally sorted (`"b" < "d"`), valid node, but violates disjoint `(lo, hi]` interval!
+    let s1 : Format.Node.Stored := .inner 1 [Format.Node.summary leafB, Format.Node.summary leafD]
+    let rootNode : Format.Node.Stored := .inner 2 [Format.Node.summary s0, Format.Node.summary s1]
+    let allNodes := [leafA, leafB, leafD, s0, s1, rootNode]
+    let objs := allNodes.map Format.Node.object
+    let fetch : Content.Fetch := fun id => (objs.find? (·.id == id)).map (·.body)
+    let rootId := Format.Node.idOf rootNode
+    let s1DecodesLocally := (Format.Node.decode (Format.Node.encode s1)).isSome
+    let dirLoaded := (Format.Node.dirItems fetch rootId).isSome
+    let treeLoaded := (Format.Node.load fetch rootId 4).isSome
+    return Json.mkObj [
+      ("root", digestToJson rootId),
+      ("s1DecodesLocally", s1DecodesLocally),
+      ("dirLoaded", dirLoaded),
+      ("load", treeLoaded)
+    ]
   let (tree, content) ← treeFromJson (← j.getObjVal? "tree")
   if !Tree.canonical tree then return Json.mkObj [("error", "notCanonical")]
   if !Format.Node.representable tree then return Json.mkObj [("error", "notRepresentable")]
@@ -350,50 +371,9 @@ def commit (j : Json) : Except String Json := do
   | .error _ =>
     return decoded commitToJson (Format.Commit.decode (← unhex (← j.getObjValAs? String "decode")))
 
-/-! ## `refrecord`: the ref record encoding and its entity tag
-
-```text
-input:  {"encode": RECORD} | {"decode": HEX}
-output: {"hex": HEX, "tag": STRING} | RECORD | null
-RECORD: {"target": D | null, "seq": N, "epoch": N, "retired": [[D, N], ...]}
-```
-
-A `null` target is a deleted ref. `tag` is `Format.RefRecord.tag`, the
-entity tag a gateway reports. -/
-
-/-- A ref record as JSON. -/
-def recordToJson (r : Refs.Record) : Json :=
-  Json.mkObj [
-    ("target", match r.target with
-      | .commit id => digestToJson id
-      | .deleted => Json.null),
-    ("seq", r.seq), ("epoch", r.epoch),
-    ("retired", Json.arr (r.retired.map fun (id, time) =>
-      Json.arr #[digestToJson id, toJson time]).toArray)]
-
-/-- Reads a ref record. -/
-def recordFromJson (j : Json) : Except String Refs.Record := do
-  let target ← match ← j.getObjVal? "target" with
-    | .null => pure Refs.Target.deleted
-    | id => Refs.Target.commit <$> digestFromJson id
-  return ⟨target, ← j.getObjValAs? Nat "seq", ← j.getObjValAs? Nat "epoch",
-    ← pairsFromJson (← j.getObjVal? "retired")⟩
-
-/-- The `refrecord` command. -/
-def refrecord (j : Json) : Except String Json := do
-  match j.getObjVal? "encode" with
-  | .ok description =>
-    let record ← recordFromJson description
-    return encoded Format.RefRecord.layout record fun _ =>
-      [("tag", Json.str (String.ofList ((Format.RefRecord.tag record).map fun b =>
-        Char.ofNat b.toNat)))]
-  | .error _ =>
-    return decoded recordToJson
-      (Format.RefRecord.decode (← unhex (← j.getObjValAs? String "decode")))
-
 /-- The `terrane-model` commands of this area: name and JSON function. -/
 def commands : List (String × (Json → Except String Json)) :=
   [("gear", gear), ("manifest", manifest), ("node", node), ("treeid", treeid),
-    ("commit", commit), ("refrecord", refrecord), ("store", store)]
+    ("commit", commit), ("store", store)]
 
 end Reference.Formats

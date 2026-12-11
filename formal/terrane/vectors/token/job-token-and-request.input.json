@@ -40,12 +40,6 @@
           },
           {
             "ref": "heads/**"
-          },
-          {
-            "epoch": {
-              "ref": "heads/pr/7",
-              "value": 2
-            }
           }
         ]
       }
@@ -53,10 +47,10 @@
   },
   "request": {
     "domain": "public",
-    "ref": "heads/pr/7",
+    "ref": "wal/job-7",
     "verb": "commit",
-    "method": "PUT",
-    "target": "/v1/public/refs/heads/pr/7",
+    "method": "POST",
+    "target": "/v1/public/wal/job-7",
     "body": "record-bytes",
     "timestamp": 1700000000,
     "nonce": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"

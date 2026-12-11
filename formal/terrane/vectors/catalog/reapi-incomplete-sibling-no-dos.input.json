@@ -1,0 +1,44 @@
+{
+  "op": "reapiAc",
+  "actionPayload": "action-dos-test",
+  "depth": 2,
+  "casBlobs": [
+    {"payload": "complete-out", "files": [], "subdirs": []}
+  ],
+  "bindings": [
+    {
+      "variant": "v-incomplete-newer",
+      "result": "res-incomplete",
+      "attestedAt": 500,
+      "directBlobs": ["missing-blob"],
+      "outputTrees": [],
+      "labels": [{"scope": "origin", "key": "builder", "value": "ci"}]
+    },
+    {
+      "variant": "v-corrupt-newest",
+      "result": "res-corrupt",
+      "attestedAt": 600,
+      "corruptResult": true,
+      "directBlobs": [],
+      "outputTrees": [],
+      "labels": [{"scope": "origin", "key": "builder", "value": "ci"}]
+    },
+    {
+      "variant": "v-complete-older",
+      "result": "res-complete-ok",
+      "attestedAt": 100,
+      "directBlobs": ["complete-out"],
+      "outputTrees": [],
+      "labels": [{"scope": "origin", "key": "builder", "value": "ci"}]
+    }
+  ],
+  "tiers": [
+    {
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [{"scope": "origin", "key": "builder", "value": "ci"}],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

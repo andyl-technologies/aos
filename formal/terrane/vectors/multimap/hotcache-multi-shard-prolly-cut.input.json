@@ -1,0 +1,56 @@
+{
+  "bloomBits": 32,
+  "op": "hotcache",
+  "queries": [
+    {
+      "key": "aaa-pkg",
+      "ns": "nix"
+    },
+    {
+      "key": "cut-015",
+      "ns": "nix"
+    },
+    {
+      "key": "zzz-pkg",
+      "ns": "nix"
+    },
+    {
+      "key": "tail-key",
+      "ns": "reapi"
+    },
+    {
+      "key": "missing-pkg",
+      "ns": "nix"
+    }
+  ],
+  "records": [
+    {
+      "attestedAt": 100,
+      "content": "c0",
+      "key": "aaa-pkg",
+      "ns": "nix",
+      "variant": "v0"
+    },
+    {
+      "attestedAt": 105,
+      "content": "c15",
+      "key": "cut-015",
+      "ns": "nix",
+      "variant": "v15"
+    },
+    {
+      "attestedAt": 110,
+      "content": "c99",
+      "key": "zzz-pkg",
+      "ns": "nix",
+      "variant": "v99"
+    },
+    {
+      "attestedAt": 120,
+      "content": "c-tail",
+      "key": "tail-key",
+      "ns": "reapi",
+      "variant": "v-tail"
+    }
+  ]
+}

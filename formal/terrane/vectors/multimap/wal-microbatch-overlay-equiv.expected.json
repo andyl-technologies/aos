@@ -1,0 +1,9 @@
+{"singleSegmentCount": 3,
+ "shouldFlushAfter3": true,
+ "shouldFlushAfter1": false,
+ "overlayExactMatch": true,
+ "deltaPacksDistinct": true,
+ "dedupedDeltaPackCount": 2,
+ "budgetMaxKeyBytes": 2048,
+ "batchedSegmentValid": true,
+ "batchedEntryCount": 3}

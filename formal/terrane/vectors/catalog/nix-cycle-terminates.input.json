@@ -1,0 +1,70 @@
+{
+  "bindings": [
+    {
+      "attestedAt": 100,
+      "hash": "0000000000000000000000000000000a",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "app",
+      "payload": "app-cyc",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000a",
+          "name": "app",
+          "narPayload": "app-cyc"
+        },
+        {
+          "hash": "0000000000000000000000000000000b",
+          "name": "dep",
+          "narPayload": "dep-cyc"
+        }
+      ],
+      "variant": "app-cyc"
+    },
+    {
+      "attestedAt": 100,
+      "hash": "0000000000000000000000000000000b",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "dep",
+      "payload": "dep-cyc",
+      "refs": [
+        {
+          "hash": "0000000000000000000000000000000a",
+          "name": "app",
+          "narPayload": "app-cyc"
+        }
+      ],
+      "variant": "dep-cyc"
+    }
+  ],
+  "op": "nixClosure",
+  "roots": [
+    "0000000000000000000000000000000a"
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ]
+    }
+  ]
+}

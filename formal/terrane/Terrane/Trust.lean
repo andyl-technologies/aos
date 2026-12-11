@@ -13,11 +13,14 @@ Origin comes from the commit graph, never from the tree. Trees hold no
 provenance. For each entry, blame gives its provenance (`Origin`): both its
 introducing commit (the commit that first gave the entry its present value on
 the walked path) and `carriedBy`, every merge commit that carried that value
-through a second-or-later parent towards the head. Checking `carriedBy` is
+across a parent disagreement towards the head (whether taking the value through
+a second-or-later parent or keeping the first parent's value when a later
+parent differed in value or blame provenance). Checking `carriedBy` is
 essential: without it, an untrusted merge commit `U` with `parents = [T2, T1]`
-could resurrect a deleted or patched file from an older trusted commit `T1`
-past `T2` and pass a selector that checked only `introduced`
-(`untrusted_rollback_rejected`).
+or `[T1, T2]` (or an agreeing-parents revert-merge `[T1, U_rev]`) could
+resurrect a deleted or patched file from an older trusted commit `T1` past `T2`
+and pass a selector that checked only `introduced`
+(`untrusted_rollback_rejected`, `History.blame_cut_set`).
 
 For each commit the graph gives its signer key and its parents. A fold is a
 commit with two or more parents; the first parent is the branch that was
@@ -106,12 +109,14 @@ structure History (Commit Key : Type) where
 
 /-- The provenance of an entry as blame reports it: the commit that
 introduced the entry's value, together with every merge commit that carried
-that value through a second-or-later parent towards the head. -/
+that value across a parent disagreement towards the head (either through a
+second-or-later parent, or keeping the first parent's value when a later parent
+differed in value or blame provenance). -/
 structure Origin (Commit : Type) where
   /-- The commit that introduced the value. -/
   introduced : Commit
-  /-- The merge commits that carried the value through a second-or-later
-  parent, newest first. -/
+  /-- The merge commits that carried the value across a parent disagreement
+  towards the head, newest first. -/
   carriedBy : List Commit
   deriving DecidableEq, Repr
 
@@ -159,11 +164,14 @@ inductive Selector (Key : Type) where
   | acceptedBy (keys : List Key) (baseline : Option Path)
   deriving Repr
 
-/-- `Folded h head keys c`: in the history of `head`, some commit signed by
-one of `keys` has `c` as one of its second-or-later parents or as an ancestor
-of one. -/
-def Folded (h : History Commit Key) (head : Commit) (keys : List Key) (c : Commit) : Prop :=
-  ∃ fold, Reaches h head fold ∧ h.signer fold ∈ keys ∧
+/-- `Folded h head keys holds c`: in the history of `head`, some commit signed by
+one of `keys` whose own tree actually holds the entry (`holds fold = true`) has
+`c` as one of its second-or-later parents or as an ancestor of one. Requiring
+`holds fold = true` prevents a trusted fold of a cleaned-up branch from vouching
+for entries that were deleted or reverted before the fold. -/
+def Folded (h : History Commit Key) (head : Commit) (keys : List Key)
+    (holds : Commit → Bool) (c : Commit) : Prop :=
+  ∃ fold, Reaches h head fold ∧ h.signer fold ∈ keys ∧ holds fold = true ∧
     ∃ side, side ∈ (h.parents fold).drop 1 ∧ Reaches h side c
 
 /-- `FirstLine h b c`: commit `c` is on the first-parent line of `b`. It is
@@ -181,31 +189,34 @@ def Direct (h : History Commit Key) (resolve : Path → Option Commit) (keys : L
   ∃ b, baseline.bind resolve = some b ∧ FirstLine h b c ∧ h.signer c ∈ keys
 
 /-- Whether a single introducing commit `c` is accepted by `keys` (with
-optional `baseline`) in a view at `head`: either folded in by `keys`, or
+optional `baseline`) in a view at `head` for an entry held by commits matching
+`holds`: either folded in by `keys` at a fold commit that holds the entry, or
 signed directly by `keys` on `baseline`'s first-parent line. -/
 def Accepted (h : History Commit Key) (resolve : Path → Option Commit) (head : Commit)
-    (keys : List Key) (baseline : Option Path) (c : Commit) : Prop :=
-  Folded h head keys c ∨ Direct h resolve keys baseline c
+    (keys : List Key) (baseline : Option Path) (holds : Commit → Bool) (c : Commit) : Prop :=
+  Folded h head keys holds c ∨ Direct h resolve keys baseline c
 
 /-- Whether a carrying merge commit `m` is accepted by `keys` in a view at
-`head`: either a trusted key folded `m` in, or a trusted key signed `m`
-itself (for example, when `m` is the trusted fold commit). -/
+`head` for an entry held by commits matching `holds`: either a trusted key
+folded `m` in at a fold commit that holds the entry, or a trusted key signed
+`m` itself (for example, when `m` is the trusted fold commit). -/
 def CarriedAccepted (h : History Commit Key) (head : Commit) (keys : List Key)
-    (m : Commit) : Prop :=
-  Folded h head keys m ∨ h.signer m ∈ keys
+    (holds : Commit → Bool) (m : Commit) : Prop :=
+  Folded h head keys holds m ∨ h.signer m ∈ keys
 
 /-- Whether an entry with provenance `origin` (both its introducing commit
-and every merge commit that carried it through a second-or-later parent)
-passes the selector in a view whose head is `head`. `resolve` gives the head
+and every merge commit that carried it across a parent disagreement) passes the
+selector in a view whose head is `head`, where `holds fold` reports whether
+`fold`'s tree holds this entry's `(path, value)`. `resolve` gives the head
 commit of each ref. -/
-def Selector.Admits (h : History Commit Key) (resolve : Path → Option Commit) (head : Commit) :
-    Selector Key → Origin Commit → Prop
+def Selector.Admits (h : History Commit Key) (resolve : Path → Option Commit) (head : Commit)
+    (holds : Commit → Bool) : Selector Key → Origin Commit → Prop
   | .any, _ => True
   | .introducedBy keys, origin =>
     h.signer origin.introduced ∈ keys ∧ ∀ m ∈ origin.carriedBy, h.signer m ∈ keys
   | .acceptedBy keys baseline, origin =>
-    Accepted h resolve head keys baseline origin.introduced ∧
-      ∀ m ∈ origin.carriedBy, CarriedAccepted h head keys m
+    Accepted h resolve head keys baseline holds origin.introduced ∧
+      ∀ m ∈ origin.carriedBy, CarriedAccepted h head keys holds m
 
 /-! ## The executable test -/
 
@@ -231,9 +242,9 @@ def onFirstLine (h : History Commit Key) : Nat → Commit → Commit → Bool
 
 /-- Bounded check for `Folded`. -/
 def folded [DecidableEq Key] (h : History Commit Key) (fuel : Nat) (commits : List Commit)
-    (head : Commit) (keys : List Key) (c : Commit) : Bool :=
+    (head : Commit) (keys : List Key) (holds : Commit → Bool) (c : Commit) : Bool :=
   commits.any fun fold =>
-    reaches h fuel head fold && decide (h.signer fold ∈ keys) &&
+    reaches h fuel head fold && decide (h.signer fold ∈ keys) && holds fold &&
       ((h.parents fold).drop 1).any fun side => reaches h fuel side c
 
 /-- Bounded check for `Direct`. -/
@@ -245,19 +256,21 @@ def direct [DecidableEq Key] (h : History Commit Key) (fuel : Nat)
   | none => false
 
 /-- The selector test an implementation runs on an entry's provenance
-`origin` (`introduced` and `carriedBy`). `commits` lists the commits of the
-view's history and `fuel` bounds the length of a parent chain. -/
+`origin` (`introduced` and `carriedBy`) and tree-presence predicate `holds`.
+`commits` lists the commits of the view's history and `fuel` bounds the length
+of a parent chain. -/
 def Selector.admits [DecidableEq Key] (h : History Commit Key) (fuel : Nat) (commits : List Commit)
-    (resolve : Path → Option Commit) (head : Commit) : Selector Key → Origin Commit → Bool
+    (resolve : Path → Option Commit) (head : Commit) (holds : Commit → Bool) :
+    Selector Key → Origin Commit → Bool
   | .any, _ => true
   | .introducedBy keys, origin =>
     decide (h.signer origin.introduced ∈ keys) &&
       origin.carriedBy.all fun m => decide (h.signer m ∈ keys)
   | .acceptedBy keys baseline, origin =>
-    (folded h fuel commits head keys origin.introduced ||
+    (folded h fuel commits head keys holds origin.introduced ||
       direct h fuel resolve keys baseline origin.introduced) &&
       origin.carriedBy.all fun m =>
-        folded h fuel commits head keys m || decide (h.signer m ∈ keys)
+        folded h fuel commits head keys holds m || decide (h.signer m ∈ keys)
 
 /-- The bounded walk finds exactly the ancestors. `rank` witnesses that the
 graph has no cycle; a commit's generation number will do. -/
@@ -330,15 +343,16 @@ theorem onFirstLine_iff {h : History Commit Key} (rank : Commit → Nat)
 theorem folded_iff [DecidableEq Key] {h : History Commit Key} (rank : Commit → Nat)
     (acyclic : ∀ c p, p ∈ h.parents c → rank p < rank c) {fuel : Nat}
     (enough : ∀ c, rank c ≤ fuel) {commits : List Commit} {head : Commit}
-    (listed : ∀ c, Reaches h head c → c ∈ commits) (keys : List Key) (c : Commit) :
-    folded h fuel commits head keys c = true ↔ Folded h head keys c := by
+    (listed : ∀ c, Reaches h head c → c ∈ commits) (keys : List Key) (holds : Commit → Bool)
+    (c : Commit) :
+    folded h fuel commits head keys holds c = true ↔ Folded h head keys holds c := by
   simp only [folded, Folded, List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq,
     reaches_iff rank acyclic (enough _)]
   constructor
-  · rintro ⟨fold, _, ⟨inHistory, signed⟩, side⟩
-    exact ⟨fold, inHistory, signed, side⟩
-  · rintro ⟨fold, inHistory, signed, side⟩
-    exact ⟨fold, listed fold inHistory, ⟨inHistory, signed⟩, side⟩
+  · rintro ⟨fold, _, ⟨⟨inHistory, signed⟩, hHolds⟩, side⟩
+    exact ⟨fold, inHistory, signed, hHolds, side⟩
+  · rintro ⟨fold, inHistory, signed, hHolds, side⟩
+    exact ⟨fold, listed fold inHistory, ⟨⟨inHistory, signed⟩, hHolds⟩, side⟩
 
 /-- The bounded baseline check agrees with `Direct`. -/
 theorem direct_iff [DecidableEq Key] {h : History Commit Key} (rank : Commit → Nat)
@@ -356,10 +370,10 @@ enough fuel and `commits` lists every commit of the head's history. -/
 theorem admits_iff [DecidableEq Key] {h : History Commit Key} (rank : Commit → Nat)
     (acyclic : ∀ c p, p ∈ h.parents c → rank p < rank c) {fuel : Nat}
     (enough : ∀ c, rank c ≤ fuel) {commits : List Commit} (resolve : Path → Option Commit)
-    {head : Commit} (listed : ∀ c, Reaches h head c → c ∈ commits) (selector : Selector Key)
-    (origin : Origin Commit) :
-    selector.admits h fuel commits resolve head origin = true ↔
-      selector.Admits h resolve head origin := by
+    {head : Commit} (listed : ∀ c, Reaches h head c → c ∈ commits) (holds : Commit → Bool)
+    (selector : Selector Key) (origin : Origin Commit) :
+    selector.admits h fuel commits resolve head holds origin = true ↔
+      selector.Admits h resolve head holds origin := by
   cases selector with
   | any => simp [Selector.admits, Selector.Admits]
   | introducedBy keys =>
@@ -371,25 +385,27 @@ theorem admits_iff [DecidableEq Key] {h : History Commit Key} (rank : Commit →
 
 /-- `any` passes every entry. -/
 theorem admits_any [DecidableEq Key] (h : History Commit Key) (fuel : Nat) (commits : List Commit)
-    (resolve : Path → Option Commit) (head : Commit) (origin : Origin Commit) :
-    Selector.any.admits h fuel commits resolve head origin = true := rfl
+    (resolve : Path → Option Commit) (head : Commit) (holds : Commit → Bool)
+    (origin : Origin Commit) :
+    Selector.any.admits h fuel commits resolve head holds origin = true := rfl
 
 /-- Narrowing the key set only removes entries: what passes for a set of
 keys passes for every larger set. -/
 theorem admits_narrow [DecidableEq Key] (h : History Commit Key) (fuel : Nat)
     (commits : List Commit) (resolve : Path → Option Commit) (head : Commit)
-    (origin : Origin Commit) (baseline : Option Path) {narrow wide : List Key}
-    (subset : ∀ key, key ∈ narrow → key ∈ wide) :
-    ((Selector.introducedBy narrow).admits h fuel commits resolve head origin = true →
-        (Selector.introducedBy wide).admits h fuel commits resolve head origin = true) ∧
-      ((Selector.acceptedBy narrow baseline).admits h fuel commits resolve head origin = true →
-        (Selector.acceptedBy wide baseline).admits h fuel commits resolve head origin = true) := by
+    (holds : Commit → Bool) (origin : Origin Commit) (baseline : Option Path)
+    {narrow wide : List Key} (subset : ∀ key, key ∈ narrow → key ∈ wide) :
+    ((Selector.introducedBy narrow).admits h fuel commits resolve head holds origin = true →
+        (Selector.introducedBy wide).admits h fuel commits resolve head holds origin = true) ∧
+      ((Selector.acceptedBy narrow baseline).admits h fuel commits resolve head holds origin = true →
+        (Selector.acceptedBy wide baseline).admits h fuel commits resolve head holds origin = true) := by
   have foldedMono : ∀ c,
-      folded h fuel commits head narrow c = true → folded h fuel commits head wide c = true := by
+      folded h fuel commits head narrow holds c = true →
+        folded h fuel commits head wide holds c = true := by
     intro c
     simp only [folded, List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-    rintro ⟨fold, isListed, ⟨inHistory, signed⟩, side⟩
-    exact ⟨fold, isListed, ⟨inHistory, subset _ signed⟩, side⟩
+    rintro ⟨fold, isListed, ⟨⟨inHistory, signed⟩, hHolds⟩, side⟩
+    exact ⟨fold, isListed, ⟨⟨inHistory, subset _ signed⟩, hHolds⟩, side⟩
   have directMono : ∀ c,
       direct h fuel resolve narrow baseline c = true →
         direct h fuel resolve wide baseline c = true := by
@@ -477,18 +493,18 @@ theorem mem_viewItems (passes : Origin Commit → Bool) (originOf : Name → Ori
 variable {h : History Commit Key} {resolve : Path → Option Commit}
 
 /-- The rule of `acceptedBy`, as one statement: an entry passes exactly when
-its introducing commit is folded in by a trusted key or signed directly on
-the baseline, and every carrying merge is itself folded in or signed by a
-trusted key. -/
-theorem acceptedBy_iff (head : Commit) (origin : Origin Commit) (keys : List Key)
-    (baseline : Option Path) :
-    (Selector.acceptedBy keys baseline).Admits h resolve head origin ↔
-      ((∃ fold, Reaches h head fold ∧ h.signer fold ∈ keys ∧
+its introducing commit is folded in by a trusted key at a fold commit that
+actually holds the entry or signed directly on the baseline, and every carrying
+merge is itself folded in at such a fold commit or signed by a trusted key. -/
+theorem acceptedBy_iff (head : Commit) (holds : Commit → Bool) (origin : Origin Commit)
+    (keys : List Key) (baseline : Option Path) :
+    (Selector.acceptedBy keys baseline).Admits h resolve head holds origin ↔
+      ((∃ fold, Reaches h head fold ∧ h.signer fold ∈ keys ∧ holds fold = true ∧
           ∃ side, side ∈ (h.parents fold).drop 1 ∧ Reaches h side origin.introduced) ∨
         ∃ b, baseline.bind resolve = some b ∧ FirstLine h b origin.introduced ∧
           h.signer origin.introduced ∈ keys) ∧
       ∀ m ∈ origin.carriedBy,
-        (∃ fold, Reaches h head fold ∧ h.signer fold ∈ keys ∧
+        (∃ fold, Reaches h head fold ∧ h.signer fold ∈ keys ∧ holds fold = true ∧
           ∃ side, side ∈ (h.parents fold).drop 1 ∧ Reaches h side m) ∨
         h.signer m ∈ keys :=
   Iff.rfl
@@ -496,11 +512,11 @@ theorem acceptedBy_iff (head : Commit) (origin : Origin Commit) (keys : List Key
 /-- With no baseline, or a baseline ref that does not exist, only folds count
 for the introducing commit (while carrying merges still pass when signed or
 folded by a trusted key). -/
-theorem acceptedBy_no_baseline (head : Commit) (origin : Origin Commit) (keys : List Key)
-    {baseline : Option Path} (missing : baseline.bind resolve = none) :
-    (Selector.acceptedBy keys baseline).Admits h resolve head origin ↔
-      Folded h head keys origin.introduced ∧
-        ∀ m ∈ origin.carriedBy, CarriedAccepted h head keys m := by
+theorem acceptedBy_no_baseline (head : Commit) (holds : Commit → Bool) (origin : Origin Commit)
+    (keys : List Key) {baseline : Option Path} (missing : baseline.bind resolve = none) :
+    (Selector.acceptedBy keys baseline).Admits h resolve head holds origin ↔
+      Folded h head keys holds origin.introduced ∧
+        ∀ m ∈ origin.carriedBy, CarriedAccepted h head keys holds m := by
   simp [Selector.Admits, Accepted, Direct, missing]
 
 /-- Work nobody trusted has signed or folded in is invisible. If no commit of
@@ -508,57 +524,60 @@ the view's history that has `origin.introduced` as itself or an ancestor is
 signed by one of the keys, the entry fails `acceptedBy keys`, with any
 baseline. This is a job's branch before review: every commit from the
 introducing one up to the head is signed by the job's own key. -/
-theorem unfolded_invisible {head : Commit} {origin : Origin Commit} {keys : List Key}
-    (baseline : Option Path) (inHistory : Reaches h head origin.introduced)
+theorem unfolded_invisible {head : Commit} {holds : Commit → Bool} {origin : Origin Commit}
+    {keys : List Key} (baseline : Option Path) (inHistory : Reaches h head origin.introduced)
     (unsigned : ∀ m, Reaches h head m → Reaches h m origin.introduced → h.signer m ∉ keys) :
-    ¬ (Selector.acceptedBy keys baseline).Admits h resolve head origin := by
-  rintro ⟨⟨fold, foldInHistory, signed, side, isSide, reach⟩ | ⟨_, -, -, signed⟩, -⟩
+    ¬ (Selector.acceptedBy keys baseline).Admits h resolve head holds origin := by
+  rintro ⟨⟨fold, foldInHistory, signed, _, side, isSide, reach⟩ | ⟨_, -, -, signed⟩, -⟩
   · exact unsigned fold foldInHistory (.step (List.mem_of_mem_drop isSide) reach) signed
   · exact unsigned origin.introduced inHistory (.self _) signed
 
-/-- A fold by a trusted key makes the work visible. `fold` is the commit a
-fold writes: its first parent is the target's old head and `tip`, the folded
-branch's head, is a later parent. Every entry introduced on that branch
-(whose carrying merges are `fold` itself or merges on the folded branch)
-passes `acceptedBy keys` in a view at the fold commit. -/
-theorem folded_visible {fold tip : Commit} {origin : Origin Commit} {keys : List Key}
-    (baseline : Option Path) (isSide : tip ∈ (h.parents fold).drop 1)
-    (signed : h.signer fold ∈ keys) (onBranch : Reaches h tip origin.introduced)
+/-- A fold by a trusted key makes the work visible when the fold commit's tree
+holds the entry (`holds fold = true`). `fold` is the commit a fold writes: its
+first parent is the target's old head and `tip`, the folded branch's head, is a
+later parent. Every entry introduced on that branch and present in `fold`'s tree
+(whose carrying merges are `fold` itself or merges on the folded branch) passes
+`acceptedBy keys` in a view at the fold commit. -/
+theorem folded_visible {fold tip : Commit} {holds : Commit → Bool} {origin : Origin Commit}
+    {keys : List Key} (baseline : Option Path) (isSide : tip ∈ (h.parents fold).drop 1)
+    (signed : h.signer fold ∈ keys) (presentAtFold : holds fold = true)
+    (onBranch : Reaches h tip origin.introduced)
     (carried : ∀ m ∈ origin.carriedBy, m = fold ∨ Reaches h tip m) :
-    (Selector.acceptedBy keys baseline).Admits h resolve fold origin := by
-  refine ⟨.inl ⟨fold, .self fold, signed, tip, isSide, onBranch⟩, fun m mem => ?_⟩
+    (Selector.acceptedBy keys baseline).Admits h resolve fold holds origin := by
+  refine ⟨.inl ⟨fold, .self fold, signed, presentAtFold, tip, isSide, onBranch⟩, fun m mem => ?_⟩
   rcases carried m mem with rfl | onSide
   · exact .inr signed
-  · exact .inl ⟨fold, .self fold, signed, tip, isSide, onSide⟩
+  · exact .inl ⟨fold, .self fold, signed, presentAtFold, tip, isSide, onSide⟩
 
 /-- A trusted key's own commit on the baseline is visible, with no fold over
 it, in a view at any head, provided no untrusted merge carried it. -/
-theorem baseline_visible {head b : Commit} {origin : Origin Commit} {keys : List Key} {ref : Path}
-    (named : resolve ref = some b) (onLine : FirstLine h b origin.introduced)
-    (signed : h.signer origin.introduced ∈ keys)
+theorem baseline_visible {head b : Commit} {holds : Commit → Bool} {origin : Origin Commit}
+    {keys : List Key} {ref : Path} (named : resolve ref = some b)
+    (onLine : FirstLine h b origin.introduced) (signed : h.signer origin.introduced ∈ keys)
     (carried : ∀ m ∈ origin.carriedBy, h.signer m ∈ keys) :
-    (Selector.acceptedBy keys (some ref)).Admits h resolve head origin :=
+    (Selector.acceptedBy keys (some ref)).Admits h resolve head holds origin :=
   ⟨.inr ⟨b, named, onLine, signed⟩, fun m mem => .inr (carried m mem)⟩
 
 /-- In an acyclic history, a commit cannot be folded in by any commit in its
 own history: any such fold would lie above a strict descendant of itself. -/
 theorem not_folded_self {rank : Commit → Nat}
     (acyclic : ∀ c p, p ∈ h.parents c → rank p < rank c)
-    (u : Commit) (keys : List Key) : ¬ Folded h u keys u := by
-  rintro ⟨fold, uToFold, _, side, isSide, sideToU⟩
+    (u : Commit) (keys : List Key) (holds : Commit → Bool) : ¬ Folded h u keys holds u := by
+  rintro ⟨fold, uToFold, _, _, side, isSide, sideToU⟩
   have r1 := uToFold.rank_le acyclic
   have r2 := acyclic fold side (List.mem_of_mem_drop isSide)
   have r3 := sideToU.rank_le acyclic
   omega
 
 /-- Any entry carried through a merge commit `m` that is neither signed by
-`keys` nor folded in by `keys` is rejected by both `introducedBy` and
-`acceptedBy`. -/
-theorem untrusted_carry_rejected {head m : Commit} {origin : Origin Commit} {keys : List Key}
-    (baseline : Option Path) (carried : m ∈ origin.carriedBy) (untrusted : h.signer m ∉ keys)
-    (notFolded : ¬ Folded h head keys m) :
-    ¬ (Selector.introducedBy keys).Admits h resolve head origin ∧
-      ¬ (Selector.acceptedBy keys baseline).Admits h resolve head origin := by
+`keys` nor folded in by `keys` at a fold commit holding the entry is rejected
+by both `introducedBy` and `acceptedBy`. -/
+theorem untrusted_carry_rejected {head m : Commit} {holds : Commit → Bool}
+    {origin : Origin Commit} {keys : List Key} (baseline : Option Path)
+    (carried : m ∈ origin.carriedBy) (untrusted : h.signer m ∉ keys)
+    (notFolded : ¬ Folded h head keys holds m) :
+    ¬ (Selector.introducedBy keys).Admits h resolve head holds origin ∧
+      ¬ (Selector.acceptedBy keys baseline).Admits h resolve head holds origin := by
   constructor
   · rintro ⟨-, allCarried⟩
     exact untrusted (allCarried m carried)
@@ -568,31 +587,45 @@ theorem untrusted_carry_rejected {head m : Commit} {origin : Origin Commit} {key
     · exact untrusted signedM
 
 /-- Untrusted merge rollback is rejected by both `introducedBy` and
-`acceptedBy`.
-
-Suppose trusted commits `t1` and `t2` are signed by keys in `keys` (`t1`
-introduced an entry that `t2` subsequently deleted or patched), and an
-untrusted merge commit `u` (`h.signer u ∉ keys`) with `parents = [t2, t1]`
-resurrects that entry from `t1` past `t2`. Blame at `head = u` produces
-`origin = ⟨t1, [u]⟩`. Even though `t1` is trusted (and may sit directly on
-`baseline`), `u ∈ origin.carriedBy` causes `origin` to be rejected by both
-`introducedBy keys` and `acceptedBy keys baseline` for every `resolve` and
-`baseline`. -/
+`acceptedBy`. -/
 theorem untrusted_rollback_rejected {rank : Commit → Nat}
     (acyclic : ∀ c p, p ∈ h.parents c → rank p < rank c)
-    {keys : List Key} (baseline : Option Path) {t1 t2 u : Commit}
+    {keys : List Key} (baseline : Option Path) (holds : Commit → Bool) {t1 t2 u : Commit}
     (_trusted1 : h.signer t1 ∈ keys) (_trusted2 : h.signer t2 ∈ keys)
     (_merges : h.parents u = [t2, t1]) (untrusted : h.signer u ∉ keys) :
-    ¬ (Selector.introducedBy keys).Admits h resolve u ⟨t1, [u]⟩ ∧
-      ¬ (Selector.acceptedBy keys baseline).Admits h resolve u ⟨t1, [u]⟩ :=
-  untrusted_carry_rejected baseline List.mem_cons_self untrusted (not_folded_self acyclic u keys)
+    ¬ (Selector.introducedBy keys).Admits h resolve u holds ⟨t1, [u]⟩ ∧
+      ¬ (Selector.acceptedBy keys baseline).Admits h resolve u holds ⟨t1, [u]⟩ :=
+  untrusted_carry_rejected baseline List.mem_cons_self untrusted
+    (not_folded_self acyclic u keys holds)
+
+/-- A reverted/deleted entry from an ancestor `uBad` of a folded side branch
+cannot be resurrected by a trusted fold `fold` whose tree does not hold that
+entry (`holds fold = false`): even if every trusted commit reachable from `head`
+lacks the entry (`∀ c, Reaches h head c → h.signer c ∈ keys → holds c = false`),
+no `Folded` witness exists for `uBad`, so an untrusted commit `uBad` is rejected
+under `acceptedBy` for every `resolve` and `baseline` (and any `carriedBy`). -/
+theorem reverted_folded_commit_cannot_resurrect {head uBad : Commit} {holds : Commit → Bool}
+    {keys : List Key} (baseline : Option Path) (carried : List Commit)
+    (untrustedBad : h.signer uBad ∉ keys)
+    (noTrustedHolds : ∀ c, Reaches h head c → h.signer c ∈ keys → holds c = false) :
+    ¬ Folded h head keys holds uBad ∧
+      ¬ (Selector.acceptedBy keys baseline).Admits h resolve head holds ⟨uBad, carried⟩ := by
+  have notFolded : ¬ Folded h head keys holds uBad := by
+    rintro ⟨fold, reachFold, signedFold, holdsFold, _⟩
+    have hFalse := noTrustedHolds fold reachFold signedFold
+    rw [hFalse] at holdsFold
+    cases holdsFold
+  refine ⟨notFolded, ?_⟩
+  rintro ⟨foldedBad | ⟨_, _, _, signedBad⟩, -⟩
+  · exact notFolded foldedBad
+  · exact untrustedBad signedBad
 
 /-- An entry that passes in a view at one commit passes in a view at every
 descendant of that commit: later commits never revoke an acceptance. -/
 theorem Selector.Admits.stable {selector : Selector Key} {head head' : Commit}
-    {origin : Origin Commit} (later : Reaches h head' head)
-    (passed : selector.Admits h resolve head origin) :
-    selector.Admits h resolve head' origin := by
+    {holds : Commit → Bool} {origin : Origin Commit} (later : Reaches h head' head)
+    (passed : selector.Admits h resolve head holds origin) :
+    selector.Admits h resolve head' holds origin := by
   cases selector with
   | any => trivial
   | introducedBy keys => exact passed

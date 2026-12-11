@@ -1,0 +1,42 @@
+{
+  "encode": {
+    "blocks": [
+      {
+        "caveats": [
+          {
+            "provenance": [
+              {
+                "key": "local.tier",
+                "value": "prod"
+              }
+            ]
+          }
+        ],
+        "grants": [
+          {
+            "domain": "public",
+            "pattern": "**",
+            "verbs": [
+              "read"
+            ]
+          }
+        ],
+        "holder": "2222222222222222222222222222222222222222222222222222222222222222",
+        "signature": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      }
+    ],
+    "expiry": 1900000000,
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "**",
+        "verbs": [
+          "read"
+        ]
+      }
+    ],
+    "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+    "signature": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "subject": "reader-ci"
+  }
+}

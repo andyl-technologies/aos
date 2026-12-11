@@ -1,0 +1,42 @@
+{
+  "op": "packDir",
+  "entries": [
+    {
+      "object": "obj-c",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 128,
+      "length": 64
+    },
+    {
+      "object": "obj-a",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 0,
+      "length": 128
+    },
+    {
+      "object": "obj-d",
+      "domain": "private:team-a",
+      "pack": "pack-2",
+      "offset": 0,
+      "length": 512
+    },
+    {
+      "object": "obj-b",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 512,
+      "length": 256
+    },
+    {
+      "object": "obj-e",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 0,
+      "length": 1024
+    }
+  ],
+  "queryHit": "obj-d",
+  "queryMiss": "obj-absent"
+}

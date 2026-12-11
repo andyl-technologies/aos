@@ -1,0 +1,11 @@
+{
+  "args": [
+    "status",
+    "--selector",
+    "tier:100:miss:origin.builder=official-ci;local:env=prod;fresh:strict:300",
+    "--freshness",
+    "strict:300",
+    "--store",
+    "https://store.example/"
+  ]
+}

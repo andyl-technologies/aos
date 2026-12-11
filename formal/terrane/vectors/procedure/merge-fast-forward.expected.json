@@ -1,11 +1,40 @@
-{"effects":
- [{"site": "home", "ref": "heads/main", "do": "readRef"},
-  {"site": "home", "objects": ["c1", "c2"], "do": "fetch"},
-  {"site": "home", "objects": ["c2"], "do": "has"},
-  {"site": "home",
-   "ref": "heads/main",
-   "new": "c2",
-   "expect": "c1",
-   "do": "swapRef",
-   "descends": true},
-  {"site": "home", "ref": "heads/main", "do": "writeLog"}]}
+{
+  "effects": [
+    {
+      "do": "readRef",
+      "ref": "heads/main",
+      "site": "home"
+    },
+    {
+      "do": "fetch",
+      "objects": [
+        "c1",
+        "c2"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "has",
+      "objects": [
+        "c2",
+        "c1",
+        "t2",
+        "t1",
+        "f1",
+        "f2"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "appendWal",
+      "op": {
+        "advance": "c2",
+        "parents": [
+          "c1"
+        ]
+      },
+      "ref": "heads/main",
+      "site": "home"
+    }
+  ]
+}

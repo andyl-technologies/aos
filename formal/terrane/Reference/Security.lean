@@ -177,11 +177,19 @@ def parseGrant (j : Json) : Except String Grant := do
     verbs := ← (← j.getObjValAs? (List String) "verbs").mapM parseVerb
   }
 
+def parseClaims (j : Json) : Except String (List (Bytes × Bytes)) := do
+  let raw := fieldOr (List Json) j "claims" []
+  raw.mapM fun entry => do
+    pure (bytes (← entry.getObjValAs? String "key"), bytes (← entry.getObjValAs? String "value"))
+
 def parseCaveat (j : Json) : Except String Caveat := do
   if let .ok time := j.getObjValAs? Nat "before" then return .before time
   if let .ok source := j.getObjValAs? String "ref" then return .ref (← parsePattern source)
-  let fence ← j.getObjVal? "epoch"
-  return .epoch (refName (← fence.getObjValAs? String "ref")) (← fence.getObjValAs? Nat "value")
+  if let .ok labels := j.getObjValAs? (List Json) "provenance" then
+    let pairs ← labels.mapM fun entry => do
+      pure (bytes (← entry.getObjValAs? String "key"), bytes (← entry.getObjValAs? String "value"))
+    return .provenance pairs
+  throw "unknown caveat (expected before, ref, or provenance)"
 
 def parseBlock (j : Json) : Except String Block := do
   return {
@@ -198,6 +206,7 @@ def parseToken (j : Json) : Except String Token := do
     grants := ← (← j.getObjValAs? (List Json) "grants").mapM parseGrant
     expiry := ← j.getObjValAs? Nat "expiry"
     holder := bytes (← j.getObjValAs? String "holder")
+    claims := ← parseClaims j
   }
   let signature ← parseSignature (← j.getObjVal? "signature") (.root root)
   let mut token : Token := { root, signature, links := [] }
@@ -215,19 +224,9 @@ def parseRequest (j : Json) : Except String Request := do
     verb := ← parseVerb (← j.getObjValAs? String "verb")
   }
 
-/-- The epoch of every ref: the listed value, else 0. -/
-def parseEpochs (rows : List Json) : Except String (Domains.Domain → Path → Nat) := do
-  let table ← rows.mapM fun row => do
-    let domain ← domainField row "domain"
-    let name ← row.getObjValAs? String "ref"
-    let epoch ← row.getObjValAs? Nat "epoch"
-    pure ((domain, refName name), epoch)
-  return fun domain name => (table.lookup (domain, name)).getD 0
-
 def run (j : Json) : Except String Json := do
   let issuers := (← j.getObjValAs? (List String) "issuers").map bytes
   let now ← j.getObjValAs? Nat "now"
-  let epochs ← parseEpochs (fieldOr (List Json) j "epochs" [])
   let token ← parseToken (← j.getObjVal? "token")
   let request ← parseRequest (← j.getObjVal? "request")
   let preimage := Preimage.request token.lastSignature request
@@ -235,12 +234,12 @@ def run (j : Json) : Except String Json := do
     match j.getObjVal? "possession" with
     | .ok signed => parseSignature signed preimage
     | .error _ => pure []
-  let allowed := authorize scheme issuers now epochs token request possession
+  let allowed := authorize scheme issuers now token request possession
   return Json.mkObj [
     ("decision", Json.str (if allowed then "allow" else "refuse")),
     ("verified", toJson (token.verified scheme issuers)),
     ("possession", toJson (scheme.verify token.holder (scheme.encode preimage) possession)),
-    ("permitted", toJson (token.scope.permits now epochs request)),
+    ("permitted", toJson (token.scope.permits now request)),
     ("readable", toJson (token.readable.map domainText))
   ]
 
@@ -296,6 +295,10 @@ structure Setting where
   resolve : Path → Option String
   head : String
   selector : Selector String
+  /-- Per-commit optional list of entry names held by that commit's tree;
+  `none` means the fixture did not specify per-commit tree membership (all
+  entries assumed present). -/
+  commitHolds : String → Option (List String)
 
 def parseSelector (j : Json) : Except String (Selector String) := do
   match ← j.getObjValAs? String "kind" with
@@ -318,11 +321,12 @@ def parseSetting (j : Json) : Except String Setting := do
     let id ← row.getObjValAs? String "id"
     let signer ← row.getObjValAs? String "signer"
     let parents ← row.getObjValAs? (List String) "parents"
-    pure (id, signer, parents)
+    let holds := (row.getObjValAs? (List String) "holds").toOption
+    pure (id, signer, parents, holds)
   let ids := commits.map (·.1)
   let head ← j.getObjValAs? String "head"
   known ids head
-  for (_, _, parents) in commits do
+  for (_, _, parents, _) in commits do
     parents.forM (known ids)
   let refs ← (fieldOr (List Json) j "refs" []).mapM fun row => do
     let commit ← row.getObjValAs? String "commit"
@@ -331,12 +335,13 @@ def parseSetting (j : Json) : Except String Setting := do
   return {
     history := {
       signer := fun id => ((commits.lookup id).map (·.1)).getD ""
-      parents := fun id => ((commits.lookup id).map (·.2)).getD []
+      parents := fun id => ((commits.lookup id).map (·.2.1)).getD []
     }
     ids
     resolve := fun name => refs.lookup name
     head
     selector := ← parseSelector (← j.getObjVal? "selector")
+    commitHolds := fun id => (commits.lookup id).bind (·.2.2)
   }
 
 def run (j : Json) : Except String Json := do
@@ -349,9 +354,13 @@ def run (j : Json) : Except String Json := do
     carried.forM (known setting.ids)
     pure (name, (⟨commit, carried⟩ : Origin String))
   -- A parent chain in an acyclic graph is no longer than the commit list.
-  let passes := setting.selector.admits setting.history setting.ids.length setting.ids
-    setting.resolve setting.head
-  let shown := viewItems passes (fun name => (entries.lookup name).getD (Origin.direct "")) entries
+  let holdsFor (name : String) (commit : String) : Bool :=
+    match setting.commitHolds commit with
+    | none => true
+    | some held => held.contains name
+  let shown := entries.filter fun (name, orig) =>
+    setting.selector.admits setting.history setting.ids.length setting.ids
+      setting.resolve setting.head (holdsFor name) orig
   return Json.mkObj [("visible", toJson (shown.map (·.1)))]
 
 def runView (j : Json) : Except String Json := do
@@ -366,8 +375,16 @@ def runView (j : Json) : Except String Json := do
   match ← Reference.Tree.canonicalField j "tree" with
   | .error refusal => return refusal
   | .ok tree =>
+    let decodeSeg (seg : Bytes) : String :=
+      match String.fromUTF8? (ByteArray.mk seg.toArray) with
+      | some s => s
+      | none => String.ofList (seg.map fun b => Char.ofNat b.toNat)
+    let holdsOf (path : Path) (commit : String) : Bool :=
+      match setting.commitHolds commit with
+      | none => true
+      | some held => held.contains (String.intercalate "/" (path.map decodeSeg))
     let keep := setting.selector.keeps setting.history setting.ids.length setting.ids
-      setting.resolve setting.head fun path => introduced.lookup path
+      setting.resolve setting.head holdsOf fun path => introduced.lookup path
     return Json.mkObj [("tree", Reference.Tree.nodeToJson (viewTree keep tree))]
 
 end Trust
@@ -412,16 +429,24 @@ namespace Domains
 
 open Terrane.Domains
 
+def parseCatalogRoot (j : Json) : Except String CatalogRoot := do
+  let ns := bytes ((j.getObjValAs? String "ns").toOption.getD "refs")
+  let key := bytes (← match j.getObjValAs? String "key" with
+    | .ok k => pure k
+    | .error _ => j.getObjValAs? String "name")
+  let target := digest (← match j.getObjValAs? String "target" with
+    | .ok t => pure t
+    | .error _ => j.getObjValAs? String "commit")
+  pure ⟨ns, key, target⟩
+
 def parseShelf (j : Json) : Except String Shelf := do
   let packs ← (fieldOr (List Json) j "packs" []).mapM fun row => do
     let id ← row.getObjValAs? String "id"
     let members ← row.getObjValAs? (List String) "members"
     pure (digest id, members.map digest)
-  let refs ← (fieldOr (List Json) j "refs" []).mapM fun row => do
-    let name ← row.getObjValAs? String "name"
-    let commit ← row.getObjValAs? String "commit"
-    pure (refName name, digest commit)
-  return { packs, refs }
+  let manifests ← (fieldOr (List Json) j "manifests" [] ++ fieldOr (List Json) j "refs" []).mapM parseCatalogRoot
+  let wals ← (fieldOr (List Json) j "wals" []).mapM parseCatalogRoot
+  return { packs, manifests, wals }
 
 def parseStore (rows : List Json) : Except String Store := do
   let shelves ← rows.mapM fun row => do
@@ -434,12 +459,19 @@ def parseQuery (j : Json) : Except String Query := do
   | "has" => return .has domain ((← j.getObjValAs? (List String) "ids").map digest)
   | "index" => return .index domain (digest (← j.getObjValAs? String "pack"))
   | "presign" => return .presign domain (digest (← j.getObjValAs? String "pack"))
-  | "ref" => return .ref domain (refName (← j.getObjValAs? String "name"))
+  | "catalog" =>
+    let ns := bytes ((j.getObjValAs? String "ns").toOption.getD "refs")
+    let key := bytes (← j.getObjValAs? String "key")
+    return .catalog domain ns key
+  | "ref" =>
+    return .catalog domain (bytes "refs") (bytes (← j.getObjValAs? String "name"))
+  | "catalogPrefix" =>
+    let ns := bytes ((j.getObjValAs? String "ns").toOption.getD "refs")
+    let pre := bytes ((j.getObjValAs? String "prefix").toOption.getD "")
+    return .catalogPrefix domain ns pre
   | "refs" =>
-    return .refs domain
-      (match j.getObjValAs? String "prefix" with
-      | .ok pre => refName pre
-      | .error _ => [])
+    let pre := bytes ((j.getObjValAs? String "prefix").toOption.getD "")
+    return .catalogPrefix domain (bytes "refs") pre
   | "publish" => return .publish domain (digest (← j.getObjValAs? String "commit"))
   | other => throw s!"unknown query {other}"
 
@@ -456,27 +488,29 @@ def answerJson : Answer → Json
   | .url none => Json.mkObj [("url", Json.null)]
   | .url (some (domain, pack)) =>
     Json.mkObj [("url", Json.mkObj [("domain", domainJson domain), ("pack", idJson pack)])]
-  | .commit none => Json.mkObj [("commit", Json.null)]
-  | .commit (some id) => Json.mkObj [("commit", idJson id)]
-  | .names refs =>
-    Json.mkObj [("refs", Json.arr (refs.map fun (name, commit) =>
-      Json.mkObj [("name", Json.str (refText name)), ("commit", idJson commit)]).toArray)]
+  | .targets ids => Json.mkObj [("targets", Json.arr (ids.map idJson).toArray)]
+  | .entries rows =>
+    Json.mkObj [("entries", Json.arr (rows.map fun (key, target) =>
+      Json.mkObj [("key", Json.str (text key)), ("target", idJson target)]).toArray)]
   | .accepted ok => Json.mkObj [("accepted", toJson ok)]
 
 /-- The fold of the input, when it names one. -/
 structure Fold where
   source : Domain
   target : Domain
-  name : Path
-  commit : Digest
+  root : CatalogRoot
   pack : Digest
 
 def parseFold (j : Json) : Except String Fold := do
+  let ns := bytes ((j.getObjValAs? String "ns").toOption.getD "refs")
+  let key := bytes (← match j.getObjValAs? String "key" with
+    | .ok k => pure k
+    | .error _ => j.getObjValAs? String "name")
+  let commit := digest (← j.getObjValAs? String "commit")
   return {
     source := ← domainField j "source"
     target := ← domainField j "target"
-    name := refName (← j.getObjValAs? String "name")
-    commit := digest (← j.getObjValAs? String "commit")
+    root := ⟨ns, key, commit⟩
     pack := digest (← j.getObjValAs? String "pack")
   }
 
@@ -498,11 +532,11 @@ def run (j : Json) : Except String Json := do
   let mut fields : List (String × Json) := []
   if let .ok foldJson := j.getObjVal? "fold" then
     let fold ← parseFold foldJson
-    match before.foldFrom children fuel fold.source fold.target fold.name fold.commit fold.pack with
+    match before.foldFrom children fuel fold.source fold.target fold.root fold.pack with
     | none => return Json.mkObj [("error", Json.str "fold")]
     | some after =>
       store := after
-      let copied := foldMembers children fuel before fold.target fold.commit
+      let copied := foldMembers children fuel before fold.target fold.root.target
       fields := [("copied", Json.arr (copied.map idJson).toArray)]
   let answers := queries.map fun query => answerJson (observe children fuel readable store query)
   if !references.isEmpty then

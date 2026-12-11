@@ -1,0 +1,20 @@
+{"walCount": 0,
+ "steps":
+ [{"reason": "staleCompactorEpoch", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "manifestNotDeleteable", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resolvable": ["a"],
+ "readable": ["a"],
+ "packs": [{"tombstone": null, "members": ["a"], "id": "p1", "born": 0}],
+ "now": 800,
+ "manifests":
+ [{"seq": 1,
+   "objects": ["a"],
+   "domain": "public",
+   "createdAt": 0,
+   "compactorEpoch": 2}],
+ "lease": 1}

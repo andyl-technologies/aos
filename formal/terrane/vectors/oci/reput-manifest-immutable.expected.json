@@ -1,0 +1,75 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "layer one bytes"},
+          "name":
+          "27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76"},
+         {"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
+          "name":
+          "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"}]},
+       "name": "sha256"}]},
+    "name": "blobs"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "dir", "entries": []}, "name": "manifest-refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"config\":\"a\",\"layers\":[\"one\"]}"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "manifests"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents": "application/vnd.oci.image.manifest.v1+json"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "media-types"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\n27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\n"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "symlink",
+              "target":
+              "../manifests/sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"},
+             "name": "latest"},
+            {"node":
+             {"type": "symlink",
+              "target":
+              "../manifests/sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"},
+             "name": "retagged"}]},
+          "name": "tags"}]},
+       "name": "library:app"}]},
+    "name": "repos"}]},
+ "responses":
+ [{"verb": "commit",
+   "created":
+   "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"},
+  {"verb": "commit", "refused": "denied"}]}

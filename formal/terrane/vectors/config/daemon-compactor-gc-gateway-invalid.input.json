@@ -1,0 +1,56 @@
+{
+  "tiers": [
+    {
+      "kind": "bucket",
+      "location": "s3://terrane-home/store",
+      "home": true
+    }
+  ],
+  "issuers": [
+    "0101010101010101010101010101010101010101010101010101010101010101"
+  ],
+  "cache": {
+    "directory": "/var/cache/terrane",
+    "limit": 1073741824,
+    "grace": 600,
+    "tokenFile": "relative/cache.token"
+  },
+  "exposures": [
+    {
+      "view": "heads/nix",
+      "domain": "public",
+      "surface": "nix",
+      "endpoint": "127.0.0.1:8080",
+      "reader": "following",
+      "writer": "manual",
+      "tokenFile": "/etc/terrane/nix.token",
+      "selector": "bad-unstructured-selector"
+    }
+  ],
+  "gateway": {
+    "address": "0.0.0.0:8443",
+    "maxPack": 134217728,
+    "defaultSelector": "bad-default-selector",
+    "maxScanLimit": 0,
+    "accessTouchTokenFile": "relative/touch.token"
+  },
+  "compactor": {
+    "holder": "",
+    "snapshotKeyFile": "relative/snapshot.key",
+    "tsKeyFile": "/etc/terrane/../timestamp.key",
+    "pollSeconds": 0,
+    "timestampTtl": 0,
+    "bloomBits": 0,
+    "trustedTouchWriters": [
+      "gw-1",
+      "",
+      "gw-1"
+    ]
+  },
+  "gc": {
+    "holder": "",
+    "leaseTerm": 30,
+    "leaseMargin": 30,
+    "sweepSeconds": 0
+  }
+}

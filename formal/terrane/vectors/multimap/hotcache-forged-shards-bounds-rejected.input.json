@@ -1,0 +1,49 @@
+{
+  "bloomBits": 16,
+  "forgedShards": "bounds",
+  "op": "hotcache",
+  "queries": [
+    {
+      "key": "pkg-a",
+      "ns": "nix"
+    },
+    {
+      "key": "pkg-c",
+      "ns": "nix"
+    },
+    {
+      "key": "act-1",
+      "ns": "reapi"
+    }
+  ],
+  "records": [
+    {
+      "attestedAt": 100,
+      "content": "c1",
+      "key": "pkg-a",
+      "ns": "nix",
+      "variant": "v1"
+    },
+    {
+      "attestedAt": 110,
+      "content": "c2",
+      "key": "pkg-a",
+      "ns": "nix",
+      "variant": "v2"
+    },
+    {
+      "attestedAt": 120,
+      "content": "c3",
+      "key": "pkg-c",
+      "ns": "nix",
+      "variant": "v3"
+    },
+    {
+      "attestedAt": 140,
+      "content": "c5",
+      "key": "act-1",
+      "ns": "reapi",
+      "variant": "v5"
+    }
+  ]
+}

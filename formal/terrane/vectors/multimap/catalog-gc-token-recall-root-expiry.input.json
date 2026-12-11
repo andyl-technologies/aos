@@ -1,0 +1,44 @@
+{
+  "op": "catalogGc",
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "events": [
+    {
+      "kind": "addRecall",
+      "entry": {
+        "kind": "token",
+        "target": "tok-leaked",
+        "tokenExpiry": 500,
+        "reason": "attenuated-short",
+        "recalledAt": 0
+      },
+      "rootExpiry": 2000
+    },
+    {
+      "kind": "addRecall",
+      "entry": {
+        "kind": "token",
+        "target": "tok-leaked",
+        "tokenExpiry": 2000,
+        "reason": "root-bound",
+        "recalledAt": 0
+      },
+      "rootExpiry": 2000
+    },
+    {"kind": "tick", "elapsed": 1000},
+    {"kind": "pruneRecall"},
+    {
+      "kind": "addRecall",
+      "entry": {
+        "kind": "content",
+        "target": "c-forged-ts",
+        "reason": "forged-recalled-at",
+        "recalledAt": 500
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "op": "authorizedSelect",
+  "domain": "public",
+  "now": 1000,
+  "freshness": "monotonic",
+  "narrowRefScope": true,
+  "queryNs": "nix",
+  "queryKey": "pkg-a",
+  "tiers": [
+    {
+      "name": "hydra",
+      "priority": 10,
+      "requiredLabels": [
+        {"scope": "origin", "key": "builder", "value": "hydra"}
+      ],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

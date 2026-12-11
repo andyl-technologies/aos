@@ -1,0 +1,17 @@
+{
+  "capacity": 100,
+  "probation": [
+    {"key": "u1", "size": 10, "accessed": false},
+    {"key": "u2", "size": 10, "accessed": false},
+    {"key": "u3", "size": 10, "accessed": false},
+    {"key": "u4", "size": 10, "accessed": false},
+    {"key": "u5", "size": 10, "accessed": false},
+    {"key": "u6", "size": 10, "accessed": false},
+    {"key": "c1", "size": 10, "accessed": false}
+  ],
+  "main": [],
+  "pinned": [],
+  "covered": ["c1"],
+  "need": 10,
+  "limit": 4
+}

@@ -89,10 +89,12 @@ structure Index where
 def Row.rank (row : Row) : Nat :=
   rankOf row.kind row.id
 
-/-- Whether a row can be written: a storable kind, a 32-byte identifier, and
-non-overflowing frame bounds (`offset + frameHeaderSize + length < limit`). -/
+/-- Whether a row can be written: a storable kind, a 32-byte identifier,
+stored length within `maxStored row.codec row.kind`, and non-overflowing frame
+bounds (`offset + frameHeaderSize + length < limit`). -/
 def Row.wellFormed (row : Row) : Bool :=
   storable row.kind && row.id.bytes.length == 32 &&
+    decide (row.length ≤ maxStored row.codec row.kind) &&
     decide (row.offset + frameHeaderSize + row.length < limit)
 
 /-- The pack flag of an index's rows: that of its first row. -/
@@ -149,7 +151,7 @@ theorem row?_rowBytes {row : Row} (wf : row.wellFormed = true) (rest : Bytes) :
     row? (rowBytes row ++ rest) = some (row, rest) := by
   obtain ⟨kind, ⟨id⟩, codec, offset, length⟩ := row
   simp only [Row.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
-  obtain ⟨⟨kindOk, idLength⟩, frameSmall⟩ := wf
+  obtain ⟨⟨⟨kindOk, idLength⟩, _⟩, frameSmall⟩ := wf
   have offsetSmall : offset < limit := by omega
   have lengthSmall : length < limit := by omega
   have readId := take?_append (codec.byte :: (le32 offset ++ (le32 length ++ rest))) idLength
@@ -515,15 +517,15 @@ theorem indexFor_wellFormed {hash : Hash}
     | cons _ _ => rfl
   have rows : ∀ row ∈ (indexFor hash pack bodies).rows, row.wellFormed = true := by
     intro row inRows
-    obtain ⟨b, mem, kind, id, -, length, fetched⟩ := (index_describes hash scanned).1 row inRows
+    obtain ⟨b, mem, kind, id, codec, length, fetched⟩ := (index_describes hash scanned).1 row inRows
     have wf := body_wellFormed scanned mem
     have width := frame_length wf
     have taken := congrArg List.length fetched
     simp only [range, span, List.length_take, List.length_drop, width] at taken
     simp only [Body.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
     simp only [Row.wellFormed, frameHeaderSize, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
-      kind, id, length]
-    exact ⟨wf.1, by omega⟩
+      kind, id, codec, length]
+    exact ⟨wf, by omega⟩
   have uniformRows : ∀ row ∈ (indexFor hash pack bodies).rows,
       flagOfKind row.kind = rowsFlag (indexFor hash pack bodies).rows := by
     intro row inRows
@@ -648,7 +650,7 @@ theorem verify_bounded {hash : Hash} {decompress : Bytes → Option Bytes} {clai
     (mem : b ∈ bodies) :
     ∃ bytes, b.content decompress = some bytes ∧
       bytes.length ≤ maxDecompressed b.kind ∧ hash b.kind bytes = b.id :=
-  Body.sound_bounded ((verify_ok_iff.mp accepted).2.1 b mem)
+  (Body.sound_bounded ((verify_ok_iff.mp accepted).2.1 b mem)).2.2
 
 /-- Every body of an accepted pack is what its frame says: it decodes, and
 the decoded bytes hash to its identifier under its kind. -/
@@ -697,5 +699,29 @@ theorem verified_read {hash : Hash} (free : CollisionFree hash)
     ∃ b, extract pack offset length = some b ∧ b.content decompress = some object := by
   obtain ⟨b, mem, -, id, -, -, fetched⟩ := lookup_only hash (verify_ok_iff.mp accepted).1 found
   exact ⟨b, fetched, (verified_exact free accepted mem id.symm).2⟩
+
+/-- `decodeIndex` rejects any index containing a row whose stored `length`
+exceeds `maxStored row.codec row.kind`. -/
+theorem decodeIndex_rejects_oversized_row {bytes : Bytes} {index : Index} {row : Row}
+    (hMem : row ∈ index.rows) (oversized : maxStored row.codec row.kind < row.length) :
+    decodeIndex bytes ≠ some index := by
+  intro hDec
+  have wf := ((decodeIndex_eq_some_iff bytes index).mp hDec).1
+  simp only [Index.wellFormed, Bool.and_eq_true, List.all_eq_true] at wf
+  have hRow := wf.1.1.1.2 row hMem
+  simp only [Row.wellFormed, Bool.and_eq_true, decide_eq_true_eq] at hRow
+  omega
+
+/-- `verify` rejects any pack containing a body whose stored length exceeds
+`maxStored b.codec b.kind` (such as a zstd padding bomb). -/
+theorem verify_rejects_stored_bomb (hash : Hash) (decompress : Bytes → Option Bytes)
+    (claimed : Digest) {pack index : Bytes} {bodies : List Body} {b : Body}
+    (hMem : b ∈ bodies) (oversized : maxStored b.codec b.kind < b.stored.length) :
+    verify hash decompress claimed pack index ≠ .ok bodies := by
+  intro hOk
+  have hSound := ((verify_ok_iff).mp hOk).2.1 b hMem
+  have hFalse := (Body.stored_bomb_rejected hash decompress oversized).2
+  rw [hFalse] at hSound
+  cases hSound
 
 end Terrane.Format.Pack

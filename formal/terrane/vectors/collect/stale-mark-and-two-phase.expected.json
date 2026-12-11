@@ -1,0 +1,15 @@
+{"walCount": 0,
+ "steps":
+ [{"reason": "noMarkStarted", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "markBudgetExceeded", "accepted": false}],
+ "resolvable": ["a"],
+ "readable": ["a"],
+ "packs": [{"tombstone": null, "members": ["a"], "id": "p1", "born": 0}],
+ "now": 650,
+ "manifests": [],
+ "lease": 1}

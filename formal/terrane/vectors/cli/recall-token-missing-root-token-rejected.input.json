@@ -1,0 +1,11 @@
+{
+  "args": [
+    "recall",
+    "token",
+    "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "--token",
+    "/etc/terrane/admin.token",
+    "--reason",
+    "missing-root-token-must-fail"
+  ]
+}

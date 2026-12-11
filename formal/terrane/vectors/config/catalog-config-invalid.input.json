@@ -1,0 +1,54 @@
+{
+ "tiers": [
+  {
+   "kind": "bucket",
+   "location": "s3://terrane-home/store",
+   "home": true
+  }
+ ],
+ "issuers": [
+  "0101010101010101010101010101010101010101010101010101010101010101"
+ ],
+ "cache": null,
+ "exposures": [],
+ "catalog": {
+  "catalogId": "010203",
+  "snapshotKeys": [],
+  "tsKeys": [
+   "3333333333333333333333333333333333333333333333333333333333333333",
+   "3333333333333333333333333333333333333333333333333333333333333333",
+   "abcd"
+  ],
+  "compactLeaseTerm": 60,
+  "compactLeaseMargin": 60,
+  "minFreshness": 0,
+  "quorumRules": [
+   {
+    "labelKey": "",
+    "labelValue": "prod",
+    "authorizedEndorsers": [],
+    "threshold": 0
+   }
+  ],
+  "routes": [
+   {
+    "prefix": "public/wal",
+    "cred": "writer-cred",
+    "bucket": "primary-bucket",
+    "mode": "createOnly"
+   },
+   {
+    "prefix": "public/wal",
+    "cred": "compactor-cred",
+    "bucket": "primary-bucket",
+    "mode": "readWrite"
+   }
+  ]
+ },
+ "timing": {
+  "writerTtl": 0,
+  "readerTtl": 0,
+  "listLag": 30,
+  "grace": 10
+ }
+}

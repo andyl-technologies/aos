@@ -1,0 +1,29 @@
+{
+  "results": [
+    {
+      "accepted": true,
+      "effectiveAttestedAt": 1000,
+      "label": "valid-survives-pull-expiry"
+    },
+    {
+      "accepted": false,
+      "effectiveAttestedAt": 1100,
+      "label": "expired-at-server-creation"
+    },
+    {
+      "accepted": false,
+      "effectiveAttestedAt": 1000,
+      "label": "future-attestedAt-skew"
+    },
+    {
+      "accepted": false,
+      "effectiveAttestedAt": 1000,
+      "label": "narrow-wrong-ref-grant"
+    },
+    {
+      "accepted": false,
+      "effectiveAttestedAt": 1000,
+      "label": "corrupt-signature"
+    }
+  ]
+}

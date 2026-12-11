@@ -1,0 +1,17 @@
+{
+  "reloadScan": {
+    "attributedSeqs": [
+      3
+    ],
+    "entryKeys": [
+      "k3"
+    ],
+    "status": "ok",
+    "tipSeq": 3
+  },
+  "staleScan": {
+    "expectedSeq": 1,
+    "status": "gapDetected",
+    "writer": "writer-a"
+  }
+}

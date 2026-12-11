@@ -1,0 +1,7 @@
+{"status": 200,
+ "remembered": [{"timestamp": 1000, "nonce": "n-presign-eof"}],
+ "outcome": "ok",
+ "effects": [],
+ "detail": null,
+ "bytes": "8180",
+ "body": {"links": [null]}}

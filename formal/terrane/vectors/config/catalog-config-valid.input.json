@@ -1,0 +1,77 @@
+{
+ "tiers": [
+  {
+   "kind": "directory",
+   "location": "file:///var/lib/terrane/store",
+   "home": false
+  },
+  {
+   "kind": "bucket",
+   "location": "s3://terrane-home/store",
+   "home": true
+  }
+ ],
+ "issuers": [
+  "0101010101010101010101010101010101010101010101010101010101010101"
+ ],
+ "cache": {
+  "directory": "/var/cache/terrane",
+  "limit": 68719476736,
+  "grace": 600
+ },
+ "exposures": [
+  {
+   "view": "heads/main",
+   "surface": "mount",
+   "endpoint": "/srv/main",
+   "reader": "following",
+   "writer": null,
+   "tokenFile": "/etc/terrane/mount.token"
+  }
+ ],
+ "timing": {
+  "writerTtl": 60,
+  "readerTtl": 60,
+  "listLag": 30,
+  "grace": 150
+ },
+ "stagingAge": 3600,
+ "catalog": {
+  "catalogId": "00112233445566778899aabbccddeeff",
+  "snapshotKeys": [
+   "1111111111111111111111111111111111111111111111111111111111111111",
+   "2222222222222222222222222222222222222222222222222222222222222222"
+  ],
+  "tsKeys": [
+   "3333333333333333333333333333333333333333333333333333333333333333"
+  ],
+  "compactLeaseTerm": 300,
+  "compactLeaseMargin": 60,
+  "minFreshness": 30,
+  "quorumRules": [
+   {
+    "labelKey": "release",
+    "labelValue": "prod",
+    "authorizedEndorsers": [
+     "4444444444444444444444444444444444444444444444444444444444444444",
+     "5555555555555555555555555555555555555555555555555555555555555555"
+    ],
+    "threshold": 2
+   }
+  ],
+  "routes": [
+   {
+    "prefix": "",
+    "cred": "reader-cred",
+    "bucket": "primary-bucket",
+    "mode": "readOnly"
+   },
+   {
+    "prefix": "public/wal/",
+    "cred": "writer-cred",
+    "bucket": "primary-bucket",
+    "mode": "createOnly"
+   }
+  ]
+ }
+}

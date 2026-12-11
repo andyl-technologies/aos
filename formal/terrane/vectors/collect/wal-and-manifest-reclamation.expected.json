@@ -1,0 +1,22 @@
+{"walCount": 0,
+ "steps":
+ [{"reason": "walNotCovered", "accepted": false},
+  {"accepted": true},
+  {"reason": "walNotCovered", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "manifestPinned", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resolvable": ["a"],
+ "readable": ["a"],
+ "packs": [{"tombstone": null, "members": ["a"], "id": "p1", "born": 0}],
+ "now": 800,
+ "manifests":
+ [{"seq": 2,
+   "objects": ["a"],
+   "domain": "public",
+   "createdAt": 500,
+   "compactorEpoch": 1}],
+ "lease": 1}

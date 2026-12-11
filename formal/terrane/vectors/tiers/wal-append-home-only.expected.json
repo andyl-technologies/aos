@@ -1,0 +1,14 @@
+{
+  "acknowledged": true,
+  "caches": [
+    {
+      "blobs": [],
+      "writable": true
+    }
+  ],
+  "catalog": [
+    "seg-1"
+  ],
+  "home": [],
+  "wal": "seg-1"
+}

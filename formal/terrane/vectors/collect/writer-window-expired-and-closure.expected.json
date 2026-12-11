@@ -1,0 +1,17 @@
+{"walCount": 1,
+ "steps":
+ [{"reason": "noWriterSession", "accepted": false},
+  {"accepted": true},
+  {"reason": "closureMissing", "accepted": false},
+  {"reason": "tokenExpired", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "writerExpired", "accepted": false}],
+ "resolvable": ["root", "leaf"],
+ "readable": ["root", "leaf"],
+ "packs":
+ [{"tombstone": null, "members": ["root"], "id": "p-root", "born": 0},
+  {"tombstone": null, "members": ["leaf"], "id": "d1", "born": 500}],
+ "now": 650,
+ "manifests": [],
+ "lease": 1}

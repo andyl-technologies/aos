@@ -1,0 +1,20 @@
+{
+  "surviving": [
+    "newer-same-trust-tomb",
+    "high-trust-live-kept",
+    "untrusted-tomb-cannot-delete",
+    "older-protected-live",
+    "expired-tomb-kept-by-guard"
+  ],
+  "fixpointSurviving": [
+    "newer-same-trust-tomb",
+    "high-trust-live-kept",
+    "untrusted-tomb-cannot-delete",
+    "older-protected-live",
+    "expired-tomb-kept-by-guard"
+  ],
+  "evicted": [
+    "old-live-superseded",
+    "solo-expired-tomb-evicted"
+  ]
+}
