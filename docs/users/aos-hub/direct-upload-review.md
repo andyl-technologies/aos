@@ -22,29 +22,18 @@ readiness; install its fixed values before capturing the unchanged script.
 
 ## Collect and select actual inputs
 
-The source-built Cloudflare package supplies `aos-hub-direct-qualification`.
-Select actual regular source files and their dependency classes in its private
-manifest. Its protected isolated run creates no logical publication authority:
-
-```sh
-aos-hub-direct-qualification \
-  --origin "$WORKER_ORIGIN" \
-  --control-key-file "$QUALIFICATION_KEY_FILE" \
-  --identity-file deployment-identity.json \
-  --manifest-file qualification-sources.json \
-  --output-dir qualification-observations
-```
-
-Retain the immutable original, complete authenticated control replies and their
-MAC records. Independently inspect their provenance and exact installed
-source/script/profile. A pending run, unknown effect, terminal replay or missing
-same-isolate overlap cannot substitute for positive fresh measurements.
-The driver checks protected reply authentication during capture. The reviewer
-tool checks selected file commitments and internal consistency; it does not
-verify the private control-key MAC itself or establish actual network provenance
-from arbitrary operator files. Independent human review of retained captures,
-authentication records and installation observations completes that evidence
-chain before selecting a candidate hash for signing.
+Capture the protected deployment identity and isolated qualification
+observations against the unchanged deployed Worker before preparing a review
+selection. Retain the immutable original, complete authenticated control replies
+and their MAC records. Independently inspect their provenance and exact
+installed source/script/profile. A pending run, unknown effect, terminal replay
+or missing same-isolate overlap cannot substitute for positive fresh
+measurements. The reviewer tool checks selected file commitments and internal
+consistency; it does not verify the private control-key MAC itself or establish
+actual network provenance from arbitrary operator files. Independent human
+review of retained captures, authentication records and installation
+observations completes that evidence chain before selecting a candidate hash for
+signing.
 Every selected receipt must explicitly identify a fresh verification. Provider
 counter differences describe activity in that isolate during the interval;
 they cannot attribute unrelated overlapping dispatches to the selected object.

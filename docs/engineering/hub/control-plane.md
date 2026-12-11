@@ -121,32 +121,20 @@ original plan even after that plan has changed or deleted the resource. The
 service and its atomic apply transaction are the only production mutation
 path; direct table seed helpers are compiled only into test fixtures.
 
-## Capability manifest
+## API and runtime parity
 
-[`hub-control-plane-capabilities-v1.json`](../../../crates/hub/aos-hub-api/contracts/hub-control-plane-capabilities-v1.json)
-is the closed, versioned parity contract. Its HTTP entries identify
-non-Connect authentication endpoints. Its service entries identify the
-audience, owning API methods, CLI command families, and Web workflows for one
-protobuf service. Native and Worker are the only supported runtimes.
+The canonical protobuf definitions under `api/proto/aos/hub/` and the generated
+`aos-hub-api` crate are the single source of truth for Hub control-plane RPCs,
+wire types, and Connect paths. Native and Worker are the only supported
+runtimes. Non-Connect HTTP endpoints are limited to the authentication,
+account, invitation, and public browsing routes listed below. The service
+authorization implementation is the authority for each method's permission and
+scope.
 
-The `aos-hub-api` `contract_inventory` integration tests compare this manifest
-with the generated protobuf descriptor. API generation itself reads only the
-canonical protobuf sources under `api/proto/`, independent of browser code.
-Every API method appears exactly once. Every method owned by an `end-user` or
-`public` service must also be referenced by the browser client.
-An exact method may instead have a non-empty `web_method_exceptions` reason
-when another browser call returns the same complete model or the action is an
-explicit retained authentication ceremony. Unknown, duplicate, and stale
-exceptions fail the integration gate. The service authorization
-implementation is the authority for each method's permission and scope; the
-manifest does not duplicate that security policy.
-
-Browser method coverage recognizes generated path identifiers only as Rust
-code, excluding comments and string literals, so prose cannot satisfy the
-gate. The native console integration suite exercises a zero-membership session
-exchange. The real-workerd deployment fixture exchanges a browser session and
-completes an authenticated read plus one reviewed plan/apply mutation through
-the production Worker route stack.
+The native console integration suite exercises a zero-membership session
+exchange. The real-workerd deployment fixture (`pkgs/tools/aos-hub-worker-do-e2e.nix`)
+exchanges a browser session and completes an authenticated read plus one
+reviewed plan/apply mutation through the production Worker route stack.
 
 ## Browser application boundary
 
@@ -392,10 +380,6 @@ aliases, dual-write paths, or feature flags; every management mutation is an
 - account password, passkey, and session management;
 - invitation and device-code activation; and
 - public registry, package, release, channel, image, and byte-delivery pages.
-
-Repository guards in `crates/hub/aos-hub-api/tests/contract_inventory.rs` fail
-if a management handler outside these classes, a direct database mutation, or a
-management POST route appears.
 
 ## Public browser
 

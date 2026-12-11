@@ -412,16 +412,16 @@ which part.
   data-plane writes has an admission kind: it opens a session, writes within
   one (and carries a session field), compares a version (and carries a
   version field), or is addressed by content.
-- **Code today.** The classifier's rules
-  (`crates/hub/aos-hub-model/src/retained_control/classifier.rs:146-430`,
-  `:436-680`) check exact request fields for two of the four lifecycle
-  methods, and allow-list the 32 data-plane paths with no admission kind.
-- **Status.** confirmed for the classifier. The handlers were not opened, so
+- **Code today.** Request-shape and admission-kind rules are specified in the
+  Lean model (`Hub.Control.MethodTable`) against `api/proto/aos/hub/v1/hub.proto`;
+  there is no runtime or compile-time Rust enforcement of per-class request
+  field shapes or data-plane admission kinds.
+- **Status.** confirmed. The handlers were not opened, so
   whether each field mapped to a version by its name is in fact compared is
   not known.
 - **Consequence.** A data-plane write or lifecycle method can be added or
-  changed with a request that cannot carry the guard its class relies on,
-  and the classifier accepts it.
+  changed with a request that cannot carry the guard its class relies on
+  without a Rust-side build failure.
 - **Support.** `quiet_names_only`, `bound_carries`, `table_checked`,
   `table_admissions`; vectors `method-class/data-plane-writes`,
   `method-class/lifecycle-replay-ceremony`.
@@ -529,10 +529,9 @@ confirmed.
 - The webhook retry delay and the limit of six attempts
   (`crates/hub/aos-hub-model/src/webhook.rs:301-306`, `:40`), fixed by
   `backoffSecs_eq` and the vector `webhook/backoff-schedule`.
-- Method classification completeness (formerly `CTL-26`): both
-  `crates/hub/aos-hub-api/contracts/hub-api-manifest-v1.json` and
-  `crates/hub/aos-hub-model/tests/fixtures/retained-control-method-classification-v1.json`
-  now contain 476 methods with 0 missing and 0 extra, and
+- Method classification completeness (formerly `CTL-26`):
+  `formal/hub/Hub/Control/MethodTable.lean` classifies all 476 methods of
+  `api/proto/aos/hub/v1/hub.proto` with 0 missing and 0 extra, and
   `IdentityService/ListMemberships` is classified as `read`.
 - The webhook cap of 100 per organization is a guarded insert under the
   organization row lock (`db/queries/webhooks/delivery_mutations.rs:132-158`),

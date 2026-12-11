@@ -47,10 +47,9 @@ hosted provider qualification:
 
 - `checks.fleet.hub-native-container` qualifies the Native Hub container image
   in AOS-built containerd/runc.
-- `tests/fleet/hub-hybrid.nix` runs a multi-VM contract test with separate
-  client, PostgreSQL Native Hub, Miniflare/workerd Worker with R2 emulation,
-  and Garage S3 machines, comparing hybrid against Worker-only on the same
-  signed fixtures.
+- `pkgs/tools/aos-hub-worker-do-e2e.nix` and `tests/native/hub-worker-only.py`
+  exercise the packaged Worker runtime and production control-plane and data
+  paths locally in workerd/Miniflare.
 - Rust unit and integration tests across `aos-hub-db`, `aos-hub-service`,
   `aos-hub-native`, and `aos-hub-worker` verify protocol codecs, fencing,
   idempotency, and failure modes.
