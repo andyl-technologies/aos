@@ -41,6 +41,12 @@ pub(crate) const REGISTRY_SIGNING_PURPOSES: &[(&str, &str)] = &[
     ("channel_frontier", "Channel frontier"),
 ];
 
+/// Supported principal kinds accepted by `AbilityDeploymentService/PlanConfigureReporter`.
+pub(crate) const ABILITY_REPORTER_PRINCIPAL_KINDS: &[(&str, &str)] = &[
+    ("user", "User (email)"),
+    ("service_account", "Service account (<org>/<name>)"),
+];
+
 /// Returns whether every declared immutable object in `publication` is verified.
 ///
 /// Publications with zero immutable objects satisfy the barrier immediately.
@@ -335,6 +341,239 @@ pub(crate) fn format_cvss_tenths(tenths: u32) -> String {
 #[must_use]
 pub(crate) fn container_publication_is_positive(state: &str) -> bool {
     state == "ready"
+}
+
+/// Returns whether a container publication transaction can be aborted.
+///
+/// The Hub only aborts in-progress `"preparing"` transactions; `"ready"`,
+/// `"committing"`, `"aborted"`, and `"failed"` records are immutable.
+#[must_use]
+pub(crate) fn container_publication_can_abort(state: &str) -> bool {
+    state == "preparing"
+}
+
+/// Validates and builds a `ContainerService/GetContainerPublication` request
+/// scoped to `registry` for registry-level publisher inspection.
+///
+/// # Errors
+///
+/// Returns an error when `registry` or `publication_id` is empty.
+pub(crate) fn build_get_container_publication_request(
+    registry: &str,
+    publication_id: &str,
+) -> Result<aos_hub_api::GetContainerPublicationRequest, String> {
+    let registry = registry.trim();
+    if registry.is_empty() {
+        return Err("Registry identifier is required to inspect a publication.".to_string());
+    }
+    let publication_id = publication_id.trim();
+    if publication_id.is_empty() {
+        return Err("Publication ID is required.".to_string());
+    }
+    Ok(aos_hub_api::GetContainerPublicationRequest {
+        publication_id: publication_id.to_string(),
+        registry: registry.to_string(),
+    })
+}
+
+/// Validates and builds a `ContainerService/AbortContainerPublication` request
+/// from an inspected container publication record.
+///
+/// # Errors
+///
+/// Returns an error when the publication is not in an abortable state, omits a
+/// valid positive resource version, or the idempotency key violates the 1..=128
+/// byte backend bound.
+pub(crate) fn build_abort_container_publication_request(
+    publication: &aos_hub_api::ContainerPublication,
+    idempotency_key: &str,
+) -> Result<aos_hub_api::AbortContainerPublicationRequest, String> {
+    if !container_publication_can_abort(&publication.state) {
+        return Err(format!(
+            "Container publication in state '{}' cannot be aborted.",
+            publication.state
+        ));
+    }
+    let publication_id = publication.publication_id.trim();
+    if publication_id.is_empty() {
+        return Err("Publication ID is required to abort.".to_string());
+    }
+    let version = publication.resource_version.trim();
+    if !version.parse::<i64>().is_ok_and(|value| value >= 1) {
+        return Err(
+            "A positive publication resource version is required to abort safely.".to_string(),
+        );
+    }
+    let key = idempotency_key.trim();
+    if key.is_empty() || key.len() > 128 {
+        return Err("Idempotency key must be between 1 and 128 bytes.".to_string());
+    }
+    Ok(aos_hub_api::AbortContainerPublicationRequest {
+        publication_id: publication_id.to_string(),
+        expected_resource_version: version.to_string(),
+        idempotency_key: key.to_string(),
+    })
+}
+
+/// Validates an ability-deployment slot name against the backend `LocalKey`
+/// grammar (`1..=128` ASCII bytes from `[A-Za-z0-9._-]`).
+///
+/// # Errors
+///
+/// Returns an error if `deployment` is empty, exceeds 128 bytes, or contains
+/// disallowed characters.
+pub(crate) fn validate_ability_deployment_key(deployment: &str) -> Result<String, String> {
+    let trimmed = deployment.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Deployment slot must be between 1 and 128 characters.".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "Deployment slot may contain only ASCII letters, digits, '.', '_', and '-'."
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and builds an `AbilityDeploymentService/PlanConfigureReporter`
+/// request matching backend principal, version, and revocation rules.
+///
+/// # Errors
+///
+/// Returns an error if the registry, deployment slot, principal kind/reference,
+/// version, or idempotency key is invalid.
+pub(crate) fn build_plan_configure_ability_reporter_request(
+    registry: &str,
+    deployment: &str,
+    principal_kind: &str,
+    principal_ref: &str,
+    enabled: bool,
+    expected_resource_version: &str,
+    idempotency_key: &str,
+) -> Result<aos_hub_api::PlanConfigureAbilityDeploymentReporterRequest, String> {
+    let registry = registry.trim();
+    if registry.is_empty() {
+        return Err("Registry identifier is required.".to_string());
+    }
+    let deployment = validate_ability_deployment_key(deployment)?;
+    let principal_kind = principal_kind.trim();
+    let principal_ref = principal_ref.trim();
+    match principal_kind {
+        "user" => {
+            if principal_ref.is_empty() || !principal_ref.contains('@') {
+                return Err("User principal reference must be an existing email address.".into());
+            }
+        }
+        "service_account" => {
+            let valid = principal_ref
+                .split_once('/')
+                .is_some_and(|(org, name)| !org.trim().is_empty() && !name.trim().is_empty());
+            if !valid {
+                return Err("Service account principal reference must be '<org>/<name>'.".into());
+            }
+        }
+        _ => {
+            return Err("Principal kind must be 'user' or 'service_account'.".to_string());
+        }
+    }
+    let version_text = expected_resource_version.trim();
+    let expected_resource_version = if version_text.is_empty() {
+        0_u64
+    } else {
+        version_text
+            .parse::<u64>()
+            .map_err(|_| "Expected resource version must be a non-negative integer.".to_string())?
+    };
+    if !enabled && expected_resource_version == 0 {
+        return Err(
+            "Revoking an enrolled reporter requires its current positive resource version."
+                .to_string(),
+        );
+    }
+    let idempotency_key = idempotency_key.trim();
+    if idempotency_key.is_empty() {
+        return Err("Idempotency key is required.".to_string());
+    }
+    Ok(aos_hub_api::PlanConfigureAbilityDeploymentReporterRequest {
+        registry: registry.to_string(),
+        deployment,
+        principal_kind: principal_kind.to_string(),
+        principal_ref: principal_ref.to_string(),
+        enabled,
+        expected_resource_version,
+        idempotency_key: idempotency_key.to_string(),
+    })
+}
+
+/// Validates and builds an `AbilityDeploymentService/GetPackageOverlay` request.
+///
+/// # Errors
+///
+/// Returns an error if any required package-reference locator field is missing
+/// or the deployment slot name is invalid.
+pub(crate) fn build_get_package_ability_overlay_request(
+    registry: &str,
+    deployment: &str,
+    registry_commit: &str,
+    package: &str,
+    version: &str,
+    platform: &str,
+) -> Result<aos_hub_api::GetPackageAbilityDeploymentRequest, String> {
+    let registry = registry.trim();
+    if registry.is_empty() {
+        return Err("Registry identifier is required.".to_string());
+    }
+    let deployment = validate_ability_deployment_key(deployment)?;
+    let registry_commit = registry_commit.trim();
+    if registry_commit.is_empty() {
+        return Err("Registry commit OID is required.".to_string());
+    }
+    let package = package.trim();
+    if package.is_empty() {
+        return Err("Package name is required.".to_string());
+    }
+    let version = version.trim();
+    if version.is_empty() {
+        return Err("Package version is required.".to_string());
+    }
+    let platform = platform.trim();
+    if platform.is_empty() {
+        return Err("Platform is required (for example x86_64-linux).".to_string());
+    }
+    Ok(aos_hub_api::GetPackageAbilityDeploymentRequest {
+        registry: registry.to_string(),
+        deployment,
+        registry_commit: registry_commit.to_string(),
+        package: package.to_string(),
+        version: version.to_string(),
+        platform: platform.to_string(),
+    })
+}
+
+/// Decodes and pretty-prints canonical deployment overlay JSON bytes for
+/// operator inspection.
+///
+/// # Errors
+///
+/// Returns an error when the response bytes are not valid UTF-8.
+pub(crate) fn format_ability_deployment_overlay_json(
+    canonical_json: &[u8],
+) -> Result<String, String> {
+    if canonical_json.is_empty() {
+        return Ok(String::new());
+    }
+    let raw = std::str::from_utf8(canonical_json)
+        .map_err(|_| "Deployment overlay payload is not valid UTF-8.".to_string())?;
+    match serde_json::from_str::<serde_json::Value>(raw)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+    {
+        Ok(pretty) => Ok(pretty),
+        Err(_) => Ok(raw.to_string()),
+    }
 }
 
 /// Formats one OCI platform descriptor as `os/arch[/variant]`, avoiding bare `"/"`.
@@ -897,5 +1136,172 @@ mod tests {
             Some(500),
             "internal error"
         ));
+    }
+
+    #[test]
+    fn container_publication_inspect_and_abort_helpers_enforce_backend_contract() {
+        assert!(container_publication_can_abort("preparing"));
+        assert!(!container_publication_can_abort("ready"));
+        assert!(!container_publication_can_abort("aborted"));
+        assert!(!container_publication_can_abort("failed"));
+        assert!(!container_publication_can_abort("committing"));
+
+        let inspect = build_get_container_publication_request(" acme/core ", " pub-123 ")
+            .expect("valid inspect request");
+        assert_eq!(inspect.registry, "acme/core");
+        assert_eq!(inspect.publication_id, "pub-123");
+        assert!(build_get_container_publication_request("", "pub-123").is_err());
+        assert!(build_get_container_publication_request("acme/core", "  ").is_err());
+
+        let mut publication = aos_hub_api::ContainerPublication {
+            publication_id: "pub-123".to_string(),
+            registry: "acme/core".to_string(),
+            repository: "app".to_string(),
+            state: "preparing".to_string(),
+            resource_version: "3".to_string(),
+            ..Default::default()
+        };
+        let abort = build_abort_container_publication_request(&publication, "web-abort-1")
+            .expect("valid abort request");
+        assert_eq!(abort.publication_id, "pub-123");
+        assert_eq!(abort.expected_resource_version, "3");
+        assert_eq!(abort.idempotency_key, "web-abort-1");
+
+        assert!(build_abort_container_publication_request(&publication, "").is_err());
+        assert!(build_abort_container_publication_request(&publication, &"k".repeat(129)).is_err());
+
+        publication.resource_version = "0".to_string();
+        assert!(build_abort_container_publication_request(&publication, "k").is_err());
+
+        publication.resource_version = "3".to_string();
+        publication.state = "ready".to_string();
+        assert!(build_abort_container_publication_request(&publication, "k").is_err());
+    }
+
+    #[test]
+    fn ability_deployment_reporter_and_overlay_builders_validate_inputs() {
+        assert_eq!(
+            validate_ability_deployment_key(" prod-us_1.a ").expect("valid local key"),
+            "prod-us_1.a"
+        );
+        assert!(validate_ability_deployment_key("").is_err());
+        assert!(validate_ability_deployment_key("bad/slot").is_err());
+        assert!(validate_ability_deployment_key(&"a".repeat(129)).is_err());
+
+        let enroll = build_plan_configure_ability_reporter_request(
+            " acme/core ",
+            " production ",
+            "user",
+            " ops@acme.test ",
+            true,
+            "",
+            "key-1",
+        )
+        .expect("valid user enrollment");
+        assert_eq!(enroll.registry, "acme/core");
+        assert_eq!(enroll.deployment, "production");
+        assert_eq!(enroll.principal_kind, "user");
+        assert_eq!(enroll.principal_ref, "ops@acme.test");
+        assert!(enroll.enabled);
+        assert_eq!(enroll.expected_resource_version, 0);
+
+        let sa = build_plan_configure_ability_reporter_request(
+            "acme/core",
+            "staging",
+            "service_account",
+            "acme/deployer",
+            true,
+            "2",
+            "key-2",
+        )
+        .expect("valid service account enrollment");
+        assert_eq!(sa.principal_kind, "service_account");
+        assert_eq!(sa.principal_ref, "acme/deployer");
+        assert_eq!(sa.expected_resource_version, 2);
+
+        // Revoking requires a positive version.
+        assert!(
+            build_plan_configure_ability_reporter_request(
+                "acme/core",
+                "production",
+                "user",
+                "ops@acme.test",
+                false,
+                "0",
+                "key-3",
+            )
+            .is_err()
+        );
+        let revoke = build_plan_configure_ability_reporter_request(
+            "acme/core",
+            "production",
+            "user",
+            "ops@acme.test",
+            false,
+            "1",
+            "key-4",
+        )
+        .expect("valid revocation");
+        assert!(!revoke.enabled);
+        assert_eq!(revoke.expected_resource_version, 1);
+
+        // Malformed principal references and kinds fail validation.
+        assert!(
+            build_plan_configure_ability_reporter_request(
+                "acme/core",
+                "production",
+                "service_account",
+                "missing-slash",
+                true,
+                "0",
+                "key-5",
+            )
+            .is_err()
+        );
+        assert!(
+            build_plan_configure_ability_reporter_request(
+                "acme/core",
+                "production",
+                "token",
+                "abc",
+                true,
+                "0",
+                "key-6",
+            )
+            .is_err()
+        );
+
+        let overlay = build_get_package_ability_overlay_request(
+            " acme/core ",
+            " production ",
+            " deadbeef ",
+            " nginx ",
+            " 1.27.0 ",
+            " x86_64-linux ",
+        )
+        .expect("valid overlay lookup");
+        assert_eq!(overlay.registry, "acme/core");
+        assert_eq!(overlay.deployment, "production");
+        assert_eq!(overlay.registry_commit, "deadbeef");
+        assert_eq!(overlay.package, "nginx");
+        assert_eq!(overlay.version, "1.27.0");
+        assert_eq!(overlay.platform, "x86_64-linux");
+
+        assert!(
+            build_get_package_ability_overlay_request(
+                "acme/core",
+                "production",
+                "",
+                "nginx",
+                "1.27.0",
+                "x86_64-linux"
+            )
+            .is_err()
+        );
+
+        let pretty = format_ability_deployment_overlay_json(br#"{"sequence":1,"ok":true}"#)
+            .expect("pretty overlay json");
+        assert!(pretty.contains("\"sequence\": 1"));
+        assert!(format_ability_deployment_overlay_json(&[0xff, 0xfe]).is_err());
     }
 }

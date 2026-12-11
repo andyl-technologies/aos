@@ -685,11 +685,25 @@
     },
     {
       "service": "AbilityDeploymentService",
-      "audience": "operator",
-      "cli_families": [],
-      "web_workflows": [],
-      "exclusion": "Private reviewed reporter enrollment, bounded authenticated reports, and audit reads remain explicit typed API operations; authorized package pages render a bounded read projection.",
-      "methods": ["PlanConfigureReporter", "ConfigureReporter", "ReportPackageOverlay", "GetPackageOverlay"]
+      "audience": "end-user",
+      "cli_families": [
+        "registry configuration"
+      ],
+      "web_workflows": [
+        "registry-configuration"
+      ],
+      "web_method_exceptions": [
+        {
+          "method": "ReportPackageOverlay",
+          "reason": "Machine-only deployment reporter callback authenticated by an enrolled principal; the browser never submits runtime deployment reports."
+        }
+      ],
+      "methods": [
+        "PlanConfigureReporter",
+        "ConfigureReporter",
+        "ReportPackageOverlay",
+        "GetPackageOverlay"
+      ]
     },
     {
       "service": "ChannelService",
@@ -772,16 +786,8 @@
           "reason": "Verified container publication is currently initiated by the CLI; the browser workflow does not yet admit a signed release declaration."
         },
         {
-          "method": "GetContainerPublication",
-          "reason": "Verified container publication state is currently resumed by the CLI; the browser workflow is not yet implemented."
-        },
-        {
           "method": "CommitContainerPublication",
           "reason": "Verified container publication is currently committed by the CLI; the browser workflow does not yet expose the confirmation step."
-        },
-        {
-          "method": "AbortContainerPublication",
-          "reason": "Verified container publication is currently aborted by the CLI; the browser workflow does not yet expose publication recovery controls."
         }
       ],
       "methods": [

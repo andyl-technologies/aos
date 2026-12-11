@@ -250,11 +250,13 @@ pub(crate) fn plan_new_consumer_grant_request(
     }
 }
 
-/// Builds a consumer-scope grant revocation plan request carrying the grant CAS.
+/// Builds a consumer-scope grant revocation plan request carrying the grant CAS
+/// and any exact live-pin resolutions.
 #[must_use]
 pub(crate) fn plan_revoke_consumer_grant_request(
     grant: &aos_hub_api::ConsumerScopeGrant,
     idempotency_key: String,
+    pin_resolutions: Vec<aos_hub_api::PinResolution>,
 ) -> aos_hub_api::PlanConsumerScopeGrantRequest {
     aos_hub_api::PlanConsumerScopeGrantRequest {
         resource_kind: grant.resource_kind.clone(),
@@ -263,8 +265,394 @@ pub(crate) fn plan_revoke_consumer_grant_request(
         consumer_scope_key: grant.consumer_scope_key.clone(),
         expected_resource_version: grant.resource_version.clone(),
         idempotency_key,
-        pin_resolutions: Vec::new(),
+        pin_resolutions,
     }
+}
+
+/// Editable browser form state for one [`aos_hub_api::PinResolution`] entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PinResolutionDraft {
+    /// Exact live pin identifier being resolved.
+    pub(crate) pin_id: String,
+    /// Optional observed target kind (`endpoint`, `listener`, `route`, `placement`).
+    pub(crate) target_kind: String,
+    /// Optional observed source target stable ID.
+    pub(crate) source_target_stable_id: String,
+    /// Selected resolution action (`"release"`, `"move_endpoint"`, or `"replace_route"`).
+    pub(crate) action: String,
+    /// Allowed action strings advertised by the Hub, or empty for manual rows.
+    pub(crate) allowed_actions: Vec<String>,
+    /// Expected source resource version CAS for the pinned resource.
+    pub(crate) expected_source_resource_version: String,
+    /// Replacement endpoint or route stable ID (used by `move_endpoint` / `replace_route`).
+    pub(crate) replacement_stable_id: String,
+    /// Replacement endpoint or route generation number.
+    pub(crate) replacement_generation: String,
+    /// Replacement configuration or content digest.
+    pub(crate) replacement_configuration_digest: String,
+    /// Replacement target resource version CAS.
+    pub(crate) replacement_expected_resource_version: String,
+}
+
+impl PinResolutionDraft {
+    /// Creates an empty manual draft row defaulting to `"release"`.
+    #[must_use]
+    pub(crate) fn blank_manual() -> Self {
+        Self {
+            action: "release".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Returns the action choices available for this row.
+    #[must_use]
+    pub(crate) fn available_actions(&self) -> Vec<&'static str> {
+        if self.allowed_actions.is_empty() {
+            return vec!["release", "move_endpoint", "replace_route"];
+        }
+        let mut actions = Vec::new();
+        for action in ["release", "move_endpoint", "replace_route"] {
+            if self.allowed_actions.iter().any(|allowed| allowed == action) {
+                actions.push(action);
+            }
+        }
+        if actions.is_empty() {
+            vec!["release", "move_endpoint", "replace_route"]
+        } else {
+            actions
+        }
+    }
+}
+
+/// Maps proto [`aos_hub_api::PinResolutionAction`] integer values to canonical
+/// browser action names.
+#[must_use]
+pub(crate) fn pin_resolution_action_names(allowed_actions: &[i32]) -> Vec<String> {
+    let mut names = Vec::new();
+    for raw in allowed_actions {
+        let name = match aos_hub_api::PinResolutionAction::try_from(*raw).ok() {
+            Some(aos_hub_api::PinResolutionAction::MoveEndpoint) => Some("move_endpoint"),
+            Some(aos_hub_api::PinResolutionAction::ReplaceRoute) => Some("replace_route"),
+            Some(aos_hub_api::PinResolutionAction::Release) => Some("release"),
+            Some(aos_hub_api::PinResolutionAction::Unspecified) | None => None,
+        };
+        if let Some(name) = name
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Builds an initial editable [`PinResolutionDraft`] from one observed live pin impact.
+#[must_use]
+pub(crate) fn pin_resolution_draft_from_impact(
+    impact: &aos_hub_api::TopologyPinImpact,
+) -> PinResolutionDraft {
+    let allowed_actions = pin_resolution_action_names(&impact.allowed_actions);
+    let action = if allowed_actions.iter().any(|value| value == "release") {
+        "release".to_string()
+    } else {
+        allowed_actions
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "release".to_string())
+    };
+    let (replacement_stable_id, replacement_expected_resource_version) =
+        if matches!(impact.target_kind.as_str(), "endpoint" | "listener") {
+            (
+                impact.target_stable_id.clone(),
+                impact.expected_source_resource_version.clone(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+    PinResolutionDraft {
+        pin_id: impact.pin_id.clone(),
+        target_kind: impact.target_kind.clone(),
+        source_target_stable_id: impact.target_stable_id.clone(),
+        action,
+        allowed_actions,
+        expected_source_resource_version: impact.expected_source_resource_version.clone(),
+        replacement_stable_id,
+        replacement_generation: String::new(),
+        replacement_configuration_digest: String::new(),
+        replacement_expected_resource_version,
+    }
+}
+
+/// Seeds editable resolution drafts from a slice of observed live pin impacts.
+#[must_use]
+pub(crate) fn pin_resolution_drafts_from_impacts(
+    impacts: &[aos_hub_api::TopologyPinImpact],
+) -> Vec<PinResolutionDraft> {
+    impacts
+        .iter()
+        .map(pin_resolution_draft_from_impact)
+        .collect()
+}
+
+/// Merges newly observed live pin impacts into existing user drafts, preserving
+/// user-edited actions and replacement fields for matching pin IDs.
+#[must_use]
+pub(crate) fn merge_pin_resolution_drafts_from_impacts(
+    existing: &[PinResolutionDraft],
+    impacts: &[aos_hub_api::TopologyPinImpact],
+) -> Vec<PinResolutionDraft> {
+    impacts
+        .iter()
+        .map(|impact| {
+            let fresh = pin_resolution_draft_from_impact(impact);
+            if let Some(previous) = existing
+                .iter()
+                .find(|draft| draft.pin_id.trim() == impact.pin_id)
+            {
+                let action = if fresh.allowed_actions.is_empty()
+                    || fresh
+                        .allowed_actions
+                        .iter()
+                        .any(|allowed| allowed == &previous.action)
+                {
+                    previous.action.clone()
+                } else {
+                    fresh.action.clone()
+                };
+                let expected_source_resource_version =
+                    if previous.expected_source_resource_version.trim().is_empty() {
+                        fresh.expected_source_resource_version
+                    } else {
+                        previous.expected_source_resource_version.clone()
+                    };
+                PinResolutionDraft {
+                    pin_id: fresh.pin_id,
+                    target_kind: fresh.target_kind,
+                    source_target_stable_id: fresh.source_target_stable_id,
+                    action,
+                    allowed_actions: fresh.allowed_actions,
+                    expected_source_resource_version,
+                    replacement_stable_id: previous.replacement_stable_id.clone(),
+                    replacement_generation: previous.replacement_generation.clone(),
+                    replacement_configuration_digest: previous
+                        .replacement_configuration_digest
+                        .clone(),
+                    replacement_expected_resource_version: previous
+                        .replacement_expected_resource_version
+                        .clone(),
+                }
+            } else {
+                fresh
+            }
+        })
+        .collect()
+}
+
+/// Validates editable [`PinResolutionDraft`] rows and encodes them as exact
+/// [`aos_hub_api::PinResolution`] messages matching backend seal checks.
+///
+/// # Errors
+///
+/// Returns an error if any pin ID is blank or duplicated, if an action is
+/// disallowed for the pin's target kind, or if required CAS versions,
+/// generations, or replacement target fields are missing or invalid.
+pub(crate) fn build_pin_resolutions(
+    drafts: &[PinResolutionDraft],
+) -> Result<Vec<aos_hub_api::PinResolution>, String> {
+    use std::collections::BTreeSet;
+
+    let mut seen_ids = BTreeSet::new();
+    let mut resolutions = Vec::with_capacity(drafts.len());
+
+    for draft in drafts {
+        let pin_id = draft.pin_id.trim();
+        if pin_id.is_empty() {
+            return Err("Every pin resolution row requires a pin ID.".to_string());
+        }
+        if !seen_ids.insert(pin_id.to_string()) {
+            return Err(format!("Duplicate pin resolution for '{pin_id}'."));
+        }
+
+        let source_version = draft.expected_source_resource_version.trim();
+        if !source_version.parse::<i64>().is_ok_and(|value| value > 0) {
+            return Err(format!(
+                "Pin '{pin_id}' requires a positive expected source resource version."
+            ));
+        }
+
+        let action = draft.action.trim();
+        if !draft.allowed_actions.is_empty()
+            && !draft
+                .allowed_actions
+                .iter()
+                .any(|allowed| allowed == action)
+        {
+            return Err(format!(
+                "Action '{action}' is not allowed for pin '{pin_id}'."
+            ));
+        }
+
+        let resolution = match action {
+            "release" => aos_hub_api::pin_resolution::Resolution::Release(
+                aos_hub_api::ReleasePinResolution {
+                    expected_source_resource_version: source_version.to_string(),
+                },
+            ),
+            "move_endpoint" => {
+                if !draft.target_kind.is_empty()
+                    && !matches!(draft.target_kind.as_str(), "endpoint" | "listener")
+                {
+                    return Err(format!(
+                        "Pin '{pin_id}' targets '{}' and cannot use move_endpoint.",
+                        draft.target_kind
+                    ));
+                }
+                let replacement_id = draft.replacement_stable_id.trim();
+                if replacement_id.is_empty() {
+                    return Err(format!(
+                        "Pin '{pin_id}' requires a replacement endpoint stable ID."
+                    ));
+                }
+                if !draft.source_target_stable_id.is_empty()
+                    && replacement_id != draft.source_target_stable_id
+                {
+                    return Err(format!(
+                        "Endpoint move for pin '{pin_id}' must target another generation of '{}'.",
+                        draft.source_target_stable_id
+                    ));
+                }
+                let replacement_generation = parse_positive_generation(
+                    &draft.replacement_generation,
+                    &format!("Pin '{pin_id}' replacement endpoint generation"),
+                )?;
+                let digest = draft.replacement_configuration_digest.trim();
+                if digest.is_empty() {
+                    return Err(format!(
+                        "Pin '{pin_id}' requires the replacement endpoint generation digest."
+                    ));
+                }
+                let target_version = draft.replacement_expected_resource_version.trim();
+                if !target_version.parse::<i64>().is_ok_and(|value| value > 0) {
+                    return Err(format!(
+                        "Pin '{pin_id}' requires a positive replacement endpoint resource version."
+                    ));
+                }
+                aos_hub_api::pin_resolution::Resolution::MoveEndpoint(
+                    aos_hub_api::MoveEndpointPinResolution {
+                        replacement_endpoint: Some(aos_hub_api::PinResolutionTarget {
+                            resource_kind: "endpoint".to_string(),
+                            resource_stable_id: replacement_id.to_string(),
+                            resource_generation: replacement_generation,
+                            configuration_digest: digest.to_string(),
+                            expected_resource_version: target_version.to_string(),
+                        }),
+                        expected_source_resource_version: source_version.to_string(),
+                    },
+                )
+            }
+            "replace_route" => {
+                if !draft.target_kind.is_empty() && draft.target_kind != "route" {
+                    return Err(format!(
+                        "Pin '{pin_id}' targets '{}' and cannot use replace_route.",
+                        draft.target_kind
+                    ));
+                }
+                let replacement_id = draft.replacement_stable_id.trim();
+                if replacement_id.is_empty() {
+                    return Err(format!(
+                        "Pin '{pin_id}' requires a replacement route stable ID."
+                    ));
+                }
+                if !draft.source_target_stable_id.is_empty()
+                    && replacement_id == draft.source_target_stable_id
+                {
+                    return Err(format!(
+                        "Route replacement for pin '{pin_id}' must name a different route than '{}'.",
+                        draft.source_target_stable_id
+                    ));
+                }
+                let replacement_generation = parse_positive_generation(
+                    &draft.replacement_generation,
+                    &format!("Pin '{pin_id}' replacement route generation"),
+                )?;
+                let digest = draft.replacement_configuration_digest.trim();
+                if digest.is_empty() {
+                    return Err(format!(
+                        "Pin '{pin_id}' requires the replacement route configuration digest."
+                    ));
+                }
+                let target_version = draft.replacement_expected_resource_version.trim();
+                if !target_version.parse::<i64>().is_ok_and(|value| value > 0) {
+                    return Err(format!(
+                        "Pin '{pin_id}' requires a positive replacement route resource version."
+                    ));
+                }
+                aos_hub_api::pin_resolution::Resolution::ReplaceRoute(
+                    aos_hub_api::ReplaceRoutePinResolution {
+                        replacement_route: Some(aos_hub_api::PinResolutionTarget {
+                            resource_kind: "route".to_string(),
+                            resource_stable_id: replacement_id.to_string(),
+                            resource_generation: replacement_generation,
+                            configuration_digest: digest.to_string(),
+                            expected_resource_version: target_version.to_string(),
+                        }),
+                        expected_source_resource_version: source_version.to_string(),
+                    },
+                )
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported pin resolution action '{other}' for pin '{pin_id}'."
+                ));
+            }
+        };
+
+        resolutions.push(aos_hub_api::PinResolution {
+            pin_id: pin_id.to_string(),
+            resolution: Some(resolution),
+        });
+    }
+
+    Ok(resolutions)
+}
+
+/// Validates and builds a `PlanActivateNetworkPolicyRevision` or
+/// `PlanRetireNetworkPolicyRevision` request.
+///
+/// Only `"coordinated"` activations carry `pin_resolutions`; `"overlap"`
+/// activations and retirements always submit an empty resolution vector as
+/// required by the backend.
+///
+/// # Errors
+///
+/// Returns an error if coordinated activation has invalid pin resolution drafts.
+pub(crate) fn plan_network_policy_lifecycle_request(
+    boundary_id: &str,
+    revision: i64,
+    activate: bool,
+    activation_mode: &str,
+    default_for_new_plans: bool,
+    expected_resource_version: &str,
+    idempotency_key: String,
+    pin_resolution_drafts: &[PinResolutionDraft],
+) -> Result<aos_hub_api::PlanNetworkPolicyLifecycleRequest, String> {
+    let pin_resolutions = if activate && activation_mode == "coordinated" {
+        build_pin_resolutions(pin_resolution_drafts)?
+    } else {
+        Vec::new()
+    };
+    Ok(aos_hub_api::PlanNetworkPolicyLifecycleRequest {
+        boundary_id: boundary_id.to_string(),
+        revision,
+        activation_mode: if activate {
+            activation_mode.to_string()
+        } else {
+            String::new()
+        },
+        default_for_new_plans: activate && default_for_new_plans,
+        expected_resource_version: expected_resource_version.to_string(),
+        idempotency_key,
+        pin_resolutions,
+    })
 }
 
 /// Extracts active explicit consumer scopes eligible for generation carry-forward.
@@ -1445,9 +1833,148 @@ mod tests {
             state: "active".to_string(),
             ..Default::default()
         };
-        let revoke = plan_revoke_consumer_grant_request(&existing, "k2".to_string());
+        let revoke = plan_revoke_consumer_grant_request(&existing, "k2".to_string(), Vec::new());
         assert_eq!(revoke.expected_resource_version, "7");
+        assert!(revoke.pin_resolutions.is_empty());
         assert_eq!(active_explicit_grant_scopes(&[existing]), vec!["org:beta"]);
+    }
+
+    #[test]
+    fn pin_resolutions_seed_merge_validate_and_attach_to_grant_and_boundary_plans() {
+        let ep_impact = aos_hub_api::TopologyPinImpact {
+            pin_id: "pin:ep-1".to_string(),
+            target_kind: "endpoint".to_string(),
+            target_stable_id: "ep:edge".to_string(),
+            target_generation: 1,
+            configuration_digest: "sha256:old".to_string(),
+            expected_source_resource_version: "4".to_string(),
+            allowed_actions: vec![
+                aos_hub_api::PinResolutionAction::MoveEndpoint as i32,
+                aos_hub_api::PinResolutionAction::Release as i32,
+            ],
+        };
+        let route_impact = aos_hub_api::TopologyPinImpact {
+            pin_id: "pin:route-1".to_string(),
+            target_kind: "route".to_string(),
+            target_stable_id: "route:primary".to_string(),
+            target_generation: 2,
+            configuration_digest: "sha256:r1".to_string(),
+            expected_source_resource_version: "9".to_string(),
+            allowed_actions: vec![
+                aos_hub_api::PinResolutionAction::ReplaceRoute as i32,
+                aos_hub_api::PinResolutionAction::Release as i32,
+            ],
+        };
+
+        let mut drafts =
+            pin_resolution_drafts_from_impacts(&[ep_impact.clone(), route_impact.clone()]);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].action, "release");
+        assert_eq!(drafts[0].replacement_stable_id, "ep:edge");
+        assert_eq!(drafts[0].replacement_expected_resource_version, "4");
+        assert_eq!(drafts[1].action, "release");
+
+        // Switch endpoint to move_endpoint and route to replace_route.
+        drafts[0].action = "move_endpoint".to_string();
+        drafts[0].replacement_generation = "2".to_string();
+        drafts[0].replacement_configuration_digest = "sha256:ep-gen-2".to_string();
+
+        drafts[1].action = "replace_route".to_string();
+        drafts[1].replacement_stable_id = "route:backup".to_string();
+        drafts[1].replacement_generation = "3".to_string();
+        drafts[1].replacement_configuration_digest = "sha256:r2".to_string();
+        drafts[1].replacement_expected_resource_version = "5".to_string();
+
+        // Merging refreshed impacts preserves existing user choices for matching pin IDs.
+        let merged = merge_pin_resolution_drafts_from_impacts(&drafts, &[ep_impact, route_impact]);
+        assert_eq!(merged[0].action, "move_endpoint");
+        assert_eq!(merged[0].replacement_generation, "2");
+        assert_eq!(merged[1].action, "replace_route");
+        assert_eq!(merged[1].replacement_stable_id, "route:backup");
+
+        let built = build_pin_resolutions(&merged).expect("valid pin resolutions");
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[0].pin_id, "pin:ep-1");
+        assert!(matches!(
+            built[0].resolution,
+            Some(aos_hub_api::pin_resolution::Resolution::MoveEndpoint(ref mv))
+                if mv.expected_source_resource_version == "4"
+                    && mv.replacement_endpoint.as_ref().is_some_and(|t| {
+                        t.resource_kind == "endpoint"
+                            && t.resource_stable_id == "ep:edge"
+                            && t.resource_generation == 2
+                    })
+        ));
+        assert!(matches!(
+            built[1].resolution,
+            Some(aos_hub_api::pin_resolution::Resolution::ReplaceRoute(ref rep))
+                if rep.expected_source_resource_version == "9"
+                    && rep.replacement_route.as_ref().is_some_and(|t| {
+                        t.resource_kind == "route"
+                            && t.resource_stable_id == "route:backup"
+                            && t.resource_generation == 3
+                    })
+        ));
+
+        // Duplicate pin IDs, same-route replacements, wrong endpoint stable IDs, and disallowed actions fail.
+        let dup = vec![merged[0].clone(), merged[0].clone()];
+        assert!(build_pin_resolutions(&dup).is_err());
+
+        let mut same_route = merged[1].clone();
+        same_route.replacement_stable_id = "route:primary".to_string();
+        assert!(build_pin_resolutions(&[same_route]).is_err());
+
+        let mut wrong_endpoint = merged[0].clone();
+        wrong_endpoint.replacement_stable_id = "ep:other".to_string();
+        assert!(build_pin_resolutions(&[wrong_endpoint]).is_err());
+
+        let mut disallowed = merged[0].clone();
+        disallowed.action = "replace_route".to_string();
+        assert!(build_pin_resolutions(&[disallowed]).is_err());
+
+        // Coordinated activation attaches resolutions; overlap and retire omit them.
+        let coordinated = plan_network_policy_lifecycle_request(
+            "boundary:corp",
+            2,
+            true,
+            "coordinated",
+            true,
+            "3",
+            "k-coord".to_string(),
+            &merged,
+        )
+        .expect("coordinated lifecycle plan");
+        assert_eq!(coordinated.activation_mode, "coordinated");
+        assert!(coordinated.default_for_new_plans);
+        assert_eq!(coordinated.pin_resolutions.len(), 2);
+
+        let overlap = plan_network_policy_lifecycle_request(
+            "boundary:corp",
+            2,
+            true,
+            "overlap",
+            true,
+            "3",
+            "k-overlap".to_string(),
+            &merged,
+        )
+        .expect("overlap lifecycle plan");
+        assert!(overlap.pin_resolutions.is_empty());
+
+        let retire = plan_network_policy_lifecycle_request(
+            "boundary:corp",
+            1,
+            false,
+            "coordinated",
+            true,
+            "3",
+            "k-retire".to_string(),
+            &merged,
+        )
+        .expect("retire lifecycle plan");
+        assert!(retire.activation_mode.is_empty());
+        assert!(!retire.default_for_new_plans);
+        assert!(retire.pin_resolutions.is_empty());
     }
 
     #[test]
