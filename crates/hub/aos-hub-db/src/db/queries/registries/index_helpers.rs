@@ -954,8 +954,10 @@ impl Database {
             index_cas_stmt,
         ];
         checked_stmts.extend(roster_floor_stmts);
-        checked_stmts.extend(stmts.into_iter().map(Statement::unchecked));
         if had_container_admin_projections || has_container_admin_projections {
+            // Lock and advance oci_registry_state before deleting or inserting
+            // any container-release projection rows so OCI GC apply and
+            // purge-fence acquisition serialize on the same row.
             checked_stmts.extend([
                 Statement::new(
                     "INSERT INTO oci_registry_state
@@ -974,6 +976,7 @@ impl Database {
                 ),
             ]);
         }
+        checked_stmts.extend(stmts.into_iter().map(Statement::unchecked));
         if has_container_admin_projections && self.oci_catalog_retired(registry_id).await? {
             bail!("registry OCI catalog is retired; container releases cannot be re-projected");
         }
