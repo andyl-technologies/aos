@@ -2,21 +2,27 @@
 
 use super::*;
 
-// crucible-lint: allow rust-allow -- forwarding admission joins frame, topology, action, opportunity, recipients, and authored limits.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "forwarding admission joins independently authenticated frame and resource owners"
-)]
+/// Selector and mutation kind for one forwarding-mutation effect.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkForwardingMutationPolicy<'a> {
+    pub(in crate::vm_lifecycle::network_faults) selector: &'a FaultObjectId,
+    pub(in crate::vm_lifecycle::network_faults) mutation:
+        &'a crucible_engine::model::NetworkForwardingMutationKind,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_forwarding_mutation(
     payload: &[u8],
-    topology: &crucible_engine::model::WorldFaultTopology,
-    action: &ResolvedBindingAction,
-    opportunity: &FaultOpportunity,
-    selector: &FaultObjectId,
-    mutation: &crucible_engine::model::NetworkForwardingMutationKind,
+    context: FrameActionContext<'_>,
+    policy: NetworkForwardingMutationPolicy<'_>,
     recipients: &mut Option<Vec<FaultObjectId>>,
-    resource_limits: FaultResourceLimits,
 ) -> Result<(), SchedulerError> {
+    let FrameActionContext {
+        action,
+        opportunity,
+        topology,
+        resource_limits,
+        ..
+    } = context;
+    let NetworkForwardingMutationPolicy { selector, mutation } = policy;
     if !network_packet_selector_matches(payload, topology, selector, action)? {
         return Ok(());
     }
@@ -82,22 +88,37 @@ pub(in crate::vm_lifecycle::network_faults) fn apply_network_forwarding_mutation
     Ok(())
 }
 
-// crucible-lint: allow rust-allow -- firewall evaluation joins payload, effects, state, topology, action, and opportunity atomically.
-#[allow(clippy::too_many_arguments)]
+/// Disposition, matcher, and state-machine parameters for one firewall rule.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkFirewallPolicy<'a> {
+    pub(in crate::vm_lifecycle::network_faults) disposition:
+        crucible_engine::model::NetworkFirewallAction,
+    pub(in crate::vm_lifecycle::network_faults) typed_reject: Option<&'a FaultObjectId>,
+    pub(in crate::vm_lifecycle::network_faults) rule: &'a FaultObjectId,
+    pub(in crate::vm_lifecycle::network_faults) state_machine: &'a FaultObjectId,
+    pub(in crate::vm_lifecycle::network_faults) transition_event: &'a FaultObjectId,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_firewall(
     payload: &[u8],
     effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
     state: &mut NetworkEffectRuntimeState,
-    topology: &crucible_engine::model::WorldFaultTopology,
-    action: &ResolvedBindingAction,
-    opportunity: &FaultOpportunity,
-    disposition: crucible_engine::model::NetworkFirewallAction,
-    typed_reject: Option<&FaultObjectId>,
-    rule: &FaultObjectId,
-    state_machine: &FaultObjectId,
-    transition_event: &FaultObjectId,
+    context: FrameActionContext<'_>,
+    policy: NetworkFirewallPolicy<'_>,
     typed_response: &mut Option<FaultObjectId>,
 ) -> Result<Option<u64>, SchedulerError> {
+    let FrameActionContext {
+        action,
+        opportunity,
+        topology,
+        ..
+    } = context;
+    let NetworkFirewallPolicy {
+        disposition,
+        typed_reject,
+        rule,
+        state_machine,
+        transition_event,
+    } = policy;
     if !network_packet_selector_matches(payload, topology, rule, action)? {
         return Ok(None);
     }

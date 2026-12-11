@@ -1,5 +1,15 @@
 //! Whole-world execution and durable publication reconciliation.
 
+use crucible_engine::{SchedulerError, SchedulerOperationalFailureClass};
+
+use crate::{
+    AttemptCheckpointResult, AttemptExecutionContext, AttemptExecutionDisposition,
+    AttemptExecutionProduct, AttemptExecutionReconciliationStep, AttemptWorkerFailure,
+    CheckpointHandoffFailure, CrucibleAttemptExecution, CrucibleExecutionOutcome,
+    CrucibleMaterializationTier, QemuFreshAttemptDriver, QemuFreshAttemptLifecycle,
+    QemuFreshAttemptLifecycleOwner, QemuFreshDriveOutcome, QemuFreshExecutionRunnerError,
+};
+
 use super::*;
 
 /// Whole-world runner result before durable publication reconciliation.

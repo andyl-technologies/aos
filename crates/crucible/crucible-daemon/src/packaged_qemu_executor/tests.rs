@@ -3,25 +3,41 @@
 // crucible-lint: allow panic-shortcut -- fixtures use panic shortcuts for failure localization.
 #![allow(clippy::expect_used)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::{ProductionFaultEvidenceSnapshot, ProductionVmNodeReplayLaunchProfile};
+use crate::assignment_ledger::AttemptRuntimeState;
+use crate::executor_pool::LocalExecutorOperationalSnapshot;
+use crate::executor_supervisor::LocalExecutionActivity;
+use crate::qemu_campaign_lifecycle::QemuObservedFreshAttemptLifecycleFactory;
+use crate::{
+    AuthenticatedQemuHotForkSourceBasisError, DirectoryHotCheckpointFallbackRetentionStore,
+    ExecutionCancellation, ExecutionCheckpointRequest, ExecutorCapacity,
+    ExecutorLoopbackEndpointConfig, ExecutorLoopbackServerConfig,
+    GuestSelectableBoundaryDiagnosticConfig, HotCheckpointFallback, HotCheckpointHotnessSignals,
+    HotCheckpointLimits, LocalCheckpointPromotionWorker, ProductionFaultEvidenceSnapshot,
+    ProductionVmLifecycleConfig, ProductionVmNodeReplayLaunchProfile,
+    QemuAttemptHostResourceFactory, QemuAttemptHostResourceOwner,
+};
 use crucible_campaign::{
-    AssignmentId, AttemptId, BudgetGrant, CampaignCommandId, CampaignControlAction,
-    CampaignLineage, CampaignLineageId, CampaignMode, CampaignOperationalStatus, CampaignPolicy,
-    CampaignSeed, CampaignWorldStatus, ConfigurationId, ControlRequest, CoverageProjection,
+    AssignmentId, AttemptId, AttemptResourceLimits, BudgetGrant, CampaignCommandId,
+    CampaignControlAction, CampaignHash, CampaignLineage, CampaignLineageId, CampaignMode,
+    CampaignName, CampaignOperationalStatus, CampaignPolicy, CampaignRepository, CampaignSeed,
+    CampaignWorldStatus, ConfigurationId, ControlRequest, CoverageProjection, DaemonEpoch,
     ExactCheckpointId, ExactRational, ExecutionId, ExecutionRetentionIntent, ExecutorClient,
-    ExplorerPolicy, FairnessPolicy, FindingCandidateBundle, FindingCandidateBundleId,
-    FindingCandidateCore, FindingExactPins, FindingExactRetention,
-    FindingExactRetentionDisposition, FindingExactRetentionIncomplete, FindingKind,
-    FindingMinimizationEvidence, FindingSignature, FindingSignatureMinimizationEvidence,
-    FindingTarget, MeasurementSet, Observation, ObservationCandidate, PinChange, PinRequest,
-    PinRetention, ProgressiveWideningPolicy, PropertyVerdictSet, PuctPolicy, RetentionPolicy,
-    ScenarioDefId, StopOutcome, SubmitAttemptRequest,
+    ExecutorCompatibilityProfile, ExecutorMaterializationCapability, ExplorerPolicy,
+    FairnessPolicy, FindingCandidateBundle, FindingCandidateBundleId, FindingCandidateCore,
+    FindingExactPins, FindingExactRetention, FindingExactRetentionDisposition,
+    FindingExactRetentionIncomplete, FindingKind, FindingMinimizationEvidence, FindingSignature,
+    FindingSignatureMinimizationEvidence, FindingTarget, MeasurementSet, Observation,
+    ObservationCandidate, PinChange, PinRequest, PinRetention, ProgressiveWideningPolicy,
+    PropertyVerdictSet, PuctPolicy, RetentionPolicy, ScenarioArtifactId, ScenarioDefId,
+    StopOutcome, SubmitAttemptRequest,
 };
 use crucible_engine::{
     Configuration, ContentHash, ExecutionFingerprint, FingerprintSample, Icount, NodeId, Plan,
@@ -29,9 +45,9 @@ use crucible_engine::{
     ScenarioDefForm, SchedulerError, SchedulerEventLogEntry, Seed, VirtualTime, World,
 };
 use crucible_qemu_host::{
-    QemuChildProcessContract, QemuLaunchArtifactIdentityError, QemuLaunchResourceRequirements,
-    QemuNodeChild, QemuNodeSelectablePendingRequest, QemuParkedCampaignMarker,
-    QemuPreparedRunDirectory,
+    LinuxQemuAttemptHostConfig, QemuChildProcessContract, QemuLaunchArtifactIdentityError,
+    QemuLaunchResourceRequirements, QemuNodeChild, QemuNodeSelectablePendingRequest,
+    QemuParkedCampaignMarker, QemuPreparedRunDirectory, QemuVmRealizationError,
 };
 use crucible_qemu_protocol::SelectionReply;
 use crucible_store::content_store::{
@@ -1807,4 +1823,10 @@ fn packaged_scenario_catalog_charges_an_exact_aggregate_byte_bound() {
     ));
 }
 
+mod compose_helpers;
 mod lifecycle_recovery;
+
+pub(crate) use compose_helpers::compose_packaged_qemu_executor_for_scenarios;
+use compose_helpers::{
+    compose_packaged_qemu_executor, compose_packaged_qemu_executor_with_checkpoint_promotions,
+};

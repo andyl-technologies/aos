@@ -5,6 +5,21 @@ use super::*;
 mod boundary_eval;
 
 /// Owns the production signal continuation at the pre-routing network seam.
+/// Authenticated runtime inputs required to restore [`ProductionFaultNetworkInterceptor`].
+pub(in crate::vm_lifecycle) struct NetworkFaultRestoreRequest<'a> {
+    pub(in crate::vm_lifecycle) plan: crucible_engine::model::FaultSignalPlan,
+    pub(in crate::vm_lifecycle) artifacts: Option<Arc<dyn SignalArtifactProvider>>,
+    pub(in crate::vm_lifecycle) scenario_seed: ContentHash,
+    pub(in crate::vm_lifecycle) checkpoint: ProductionFaultRuntimeCheckpoint,
+    pub(in crate::vm_lifecycle) host_manifests: crucible_engine::model::HostFaultAdapterManifests,
+    pub(in crate::vm_lifecycle) nodes: &'a mut QemuNodeSet,
+    pub(in crate::vm_lifecycle) topology: crucible_engine::model::WorldFaultTopology,
+    pub(in crate::vm_lifecycle) links: Vec<crucible_engine::LinkDef>,
+    pub(in crate::vm_lifecycle) scheduler: &'a mut SingleScheduler,
+    pub(in crate::vm_lifecycle) pending_outputs: &'a mut Vec<crucible_engine::BackendNetworkOutput>,
+    pub(in crate::vm_lifecycle) observations: super::storage_faults::ProductionStorageObservations,
+}
+
 #[derive(Clone)]
 pub(in crate::vm_lifecycle) struct ProductionFaultNetworkInterceptor {
     pub(super) runtime: Arc<Mutex<ProductionFaultRuntime>>,
@@ -85,89 +100,35 @@ impl ProductionFaultNetworkInterceptor {
     /// Returns [`SchedulerError`] when the runtime has no paired network state,
     /// its schema/bounds are invalid, scheduler restoration fails, or the
     /// independently recomputed continuation identity differs.
-    // crucible-lint: allow rust-allow -- restore authenticates and atomically stages each independent runtime owner.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "restore authenticates and atomically stages each independent runtime owner"
-    )]
-    // crucible-lint: allow rust-allow -- restore binds every authenticated subsystem in one call.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::vm_lifecycle) fn restore(
-        plan: crucible_engine::model::FaultSignalPlan,
-        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
-        scenario_seed: ContentHash,
-        checkpoint: ProductionFaultRuntimeCheckpoint,
-        host_manifests: crucible_engine::model::HostFaultAdapterManifests,
-        nodes: &mut QemuNodeSet,
-        topology: crucible_engine::model::WorldFaultTopology,
-        links: Vec<crucible_engine::LinkDef>,
-        scheduler: &mut SingleScheduler,
-        pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
-        observations: super::storage_faults::ProductionStorageObservations,
+        request: NetworkFaultRestoreRequest<'_>,
     ) -> Result<(Self, VirtualTime), SchedulerError> {
-        Self::restore_inner(
-            plan,
-            artifacts,
-            scenario_seed,
-            checkpoint,
-            host_manifests,
-            nodes,
-            topology,
-            links,
-            scheduler,
-            pending_outputs,
-            observations,
-            false,
-        )
+        Self::restore_inner(request, false)
     }
 
-    // crucible-lint: allow rust-allow -- hot-fork restore binds every authenticated subsystem in one call.
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::vm_lifecycle) fn restore_hot_fork(
-        plan: crucible_engine::model::FaultSignalPlan,
-        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
-        scenario_seed: ContentHash,
-        checkpoint: ProductionFaultRuntimeCheckpoint,
-        host_manifests: crucible_engine::model::HostFaultAdapterManifests,
-        nodes: &mut QemuNodeSet,
-        topology: crucible_engine::model::WorldFaultTopology,
-        links: Vec<crucible_engine::LinkDef>,
-        scheduler: &mut SingleScheduler,
-        pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
-        observations: super::storage_faults::ProductionStorageObservations,
+        request: NetworkFaultRestoreRequest<'_>,
     ) -> Result<(Self, VirtualTime), SchedulerError> {
-        Self::restore_inner(
-            plan,
-            artifacts,
-            scenario_seed,
-            checkpoint,
-            host_manifests,
-            nodes,
-            topology,
-            links,
-            scheduler,
-            pending_outputs,
-            observations,
-            true,
-        )
+        Self::restore_inner(request, true)
     }
 
-    // crucible-lint: allow rust-allow -- shared restore helper keeps hot-fork fingerprint mode explicit.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn restore_inner(
-        plan: crucible_engine::model::FaultSignalPlan,
-        artifacts: Option<Arc<dyn SignalArtifactProvider>>,
-        scenario_seed: ContentHash,
-        checkpoint: ProductionFaultRuntimeCheckpoint,
-        host_manifests: crucible_engine::model::HostFaultAdapterManifests,
-        nodes: &mut QemuNodeSet,
-        topology: crucible_engine::model::WorldFaultTopology,
-        links: Vec<crucible_engine::LinkDef>,
-        scheduler: &mut SingleScheduler,
-        pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
-        observations: super::storage_faults::ProductionStorageObservations,
+        request: NetworkFaultRestoreRequest<'_>,
         hot_fork_inherited_fingerprints: bool,
     ) -> Result<(Self, VirtualTime), SchedulerError> {
+        let NetworkFaultRestoreRequest {
+            plan,
+            artifacts,
+            scenario_seed,
+            checkpoint,
+            host_manifests,
+            nodes,
+            topology,
+            links,
+            scheduler,
+            pending_outputs,
+            observations,
+        } = request;
         let resource_limits = plan.resource_limits();
         let staged = stage_network_restore(&checkpoint, scheduler, resource_limits)?;
         staged

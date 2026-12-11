@@ -381,7 +381,9 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
         }
         let current = self.load_attempt(key)?;
         if current != expected {
-            return Ok(AttemptStateCas::Conflict { current });
+            return Ok(AttemptStateCas::Conflict {
+                current: current.map(Box::new),
+            });
         }
         self.advance_retention_state()?;
         let path = self.attempt_path(key);

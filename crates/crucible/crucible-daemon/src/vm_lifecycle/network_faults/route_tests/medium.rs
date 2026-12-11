@@ -177,18 +177,22 @@ fn shared_medium_serial_arbitration_reschedules_by_declared_order() {
         let mut first_effects = crucible_engine::ResolvedNetworkFrameEffects::default();
         let mut state = NetworkEffectRuntimeState::default();
         let first_release = apply_network_shared_medium(
-            &mut first_payload,
-            &mut first_effects,
-            &mut state,
-            &mut [],
+            NetworkSharedMediumRuntime {
+                payload: &mut first_payload,
+                effects: &mut first_effects,
+                state: &mut state,
+                pending_outputs: &mut [],
+            },
             &topology,
             &action,
             &first_opportunity,
             ContentHash::from_bytes(b"serial-medium"),
-            &resources,
-            &id("serial-medium-policy"),
-            1,
-            Some(1_000_000_000),
+            NetworkSharedMediumPolicy {
+                resources: &resources,
+                policy_id: &id("serial-medium-policy"),
+                transmit_power_femtowatts: 1,
+                service_rate_bps: Some(1_000_000_000),
+            },
         )
         .unwrap_or_else(|error| panic!("first serial contender: {error}"))
         .unwrap_or_else(|| panic!("first serial contender must defer"));
@@ -203,18 +207,22 @@ fn shared_medium_serial_arbitration_reschedules_by_declared_order() {
         let mut second_payload = vec![0x00];
         let mut second_effects = crucible_engine::ResolvedNetworkFrameEffects::default();
         let second_release = apply_network_shared_medium(
-            &mut second_payload,
-            &mut second_effects,
-            &mut state,
-            &mut pending,
+            NetworkSharedMediumRuntime {
+                payload: &mut second_payload,
+                effects: &mut second_effects,
+                state: &mut state,
+                pending_outputs: &mut pending,
+            },
             &topology,
             &action,
             &second_opportunity,
             ContentHash::from_bytes(b"serial-medium"),
-            &resources,
-            &id("serial-medium-policy"),
-            1,
-            Some(1_000_000_000),
+            NetworkSharedMediumPolicy {
+                resources: &resources,
+                policy_id: &id("serial-medium-policy"),
+                transmit_power_femtowatts: 1,
+                service_rate_bps: Some(1_000_000_000),
+            },
         )
         .unwrap_or_else(|error| panic!("second serial contender: {error}"))
         .unwrap_or_else(|| panic!("second serial contender must defer"));
@@ -261,18 +269,22 @@ fn shared_medium_fixed_slots_follow_canonical_resource_order() {
         let mut effects = crucible_engine::ResolvedNetworkFrameEffects::default();
         releases.push(
             apply_network_shared_medium(
-                &mut payload,
-                &mut effects,
-                &mut state,
-                &mut pending,
+                NetworkSharedMediumRuntime {
+                    payload: &mut payload,
+                    effects: &mut effects,
+                    state: &mut state,
+                    pending_outputs: &mut pending,
+                },
                 &topology,
                 &action,
                 &opportunity,
                 ContentHash::from_bytes(b"fixed-medium"),
-                &resources,
-                &policy_id,
-                1,
-                Some(1_000_000_000),
+                NetworkSharedMediumPolicy {
+                    resources: &resources,
+                    policy_id: &policy_id,
+                    transmit_power_femtowatts: 1,
+                    service_rate_bps: Some(1_000_000_000),
+                },
             )
             .unwrap_or_else(|error| panic!("fixed-slot contender: {error}"))
             .unwrap_or_else(|| panic!("fixed-slot contender must defer")),
@@ -303,18 +315,22 @@ fn shared_medium_contention_retries_and_terminal_outcomes_are_exact() {
     let mut first_effects = crucible_engine::ResolvedNetworkFrameEffects::default();
     let mut state = NetworkEffectRuntimeState::default();
     let first_release = apply_network_shared_medium(
-        &mut first_payload,
-        &mut first_effects,
-        &mut state,
-        &mut [],
+        NetworkSharedMediumRuntime {
+            payload: &mut first_payload,
+            effects: &mut first_effects,
+            state: &mut state,
+            pending_outputs: &mut [],
+        },
         &topology,
         &action,
         &first_opportunity,
         scenario_seed,
-        &resources,
-        &policy_id,
-        1,
-        Some(1_000_000_000),
+        NetworkSharedMediumPolicy {
+            resources: &resources,
+            policy_id: &policy_id,
+            transmit_power_femtowatts: 1,
+            service_rate_bps: Some(1_000_000_000),
+        },
     )
     .unwrap_or_else(|error| panic!("first contention frame: {error}"))
     .unwrap_or_else(|| panic!("first contention frame must defer"));
@@ -337,18 +353,22 @@ fn shared_medium_contention_retries_and_terminal_outcomes_are_exact() {
     let mut second_payload = vec![2];
     let mut second_effects = crucible_engine::ResolvedNetworkFrameEffects::default();
     let second_release = apply_network_shared_medium(
-        &mut second_payload,
-        &mut second_effects,
-        &mut state,
-        &mut pending,
+        NetworkSharedMediumRuntime {
+            payload: &mut second_payload,
+            effects: &mut second_effects,
+            state: &mut state,
+            pending_outputs: &mut pending,
+        },
         &topology,
         &action,
         &second_opportunity,
         scenario_seed,
-        &resources,
-        &policy_id,
-        1,
-        Some(1_000_000_000),
+        NetworkSharedMediumPolicy {
+            resources: &resources,
+            policy_id: &policy_id,
+            transmit_power_femtowatts: 1,
+            service_rate_bps: Some(1_000_000_000),
+        },
     )
     .unwrap_or_else(|error| panic!("retried contention frame: {error}"))
     .unwrap_or_else(|| panic!("retried contention frame must defer"));
@@ -402,18 +422,22 @@ fn shared_medium_contention_retries_and_terminal_outcomes_are_exact() {
         let mut first_effects = crucible_engine::ResolvedNetworkFrameEffects::default();
         let mut state = NetworkEffectRuntimeState::default();
         let release = apply_network_shared_medium(
-            &mut first_payload,
-            &mut first_effects,
-            &mut state,
-            &mut [],
+            NetworkSharedMediumRuntime {
+                payload: &mut first_payload,
+                effects: &mut first_effects,
+                state: &mut state,
+                pending_outputs: &mut [],
+            },
             &topology,
             &action,
             &first_opportunity,
             scenario_seed,
-            &resources,
-            &policy_id,
-            1,
-            Some(1_000_000_000),
+            NetworkSharedMediumPolicy {
+                resources: &resources,
+                policy_id: &policy_id,
+                transmit_power_femtowatts: 1,
+                service_rate_bps: Some(1_000_000_000),
+            },
         )
         .unwrap_or_else(|error| panic!("terminal first frame: {error}"))
         .unwrap_or_else(|| panic!("terminal first frame must defer"));
@@ -427,18 +451,22 @@ fn shared_medium_contention_retries_and_terminal_outcomes_are_exact() {
         let mut second_payload = vec![0xf0];
         let mut second_effects = crucible_engine::ResolvedNetworkFrameEffects::default();
         apply_network_shared_medium(
-            &mut second_payload,
-            &mut second_effects,
-            &mut state,
-            &mut pending,
+            NetworkSharedMediumRuntime {
+                payload: &mut second_payload,
+                effects: &mut second_effects,
+                state: &mut state,
+                pending_outputs: &mut pending,
+            },
             &topology,
             &action,
             &second_opportunity,
             scenario_seed,
-            &resources,
-            &policy_id,
-            2,
-            Some(1_000_000_000),
+            NetworkSharedMediumPolicy {
+                resources: &resources,
+                policy_id: &policy_id,
+                transmit_power_femtowatts: 2,
+                service_rate_bps: Some(1_000_000_000),
+            },
         )
         .unwrap_or_else(|error| panic!("terminal second frame: {error}"));
         match collision {

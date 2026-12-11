@@ -78,12 +78,13 @@ use envoy_boot::EnvoyParallelBoot;
 use event_log_retention::{RetainedChoiceDiscoveries, append_event_entries, append_quantum};
 pub use lifecycle_trait::QemuModeledAttemptLifecycle;
 use lifecycle_trait::{savepoint_event_prefix_digest, savepoint_event_prefix_digest_iter};
-#[cfg(test)]
-use network_fault_boundary::validate_network_fault_boundary;
 use network_fault_boundary::{
-    NetworkFaultMarkerTracker, discover_or_resolve_initial_network_fault_choice,
-    discover_quantum_network_fault_choice, resolve_default_network_fault_choice,
+    InitialNetworkFaultBoundary, NetworkFaultMarkerTracker, QuantumNetworkFaultBoundary,
+    discover_or_resolve_initial_network_fault_choice, discover_quantum_network_fault_choice,
+    resolve_default_network_fault_choice,
 };
+#[cfg(test)]
+use network_fault_boundary::{NetworkFaultBoundaryCheck, validate_network_fault_boundary};
 use observation_candidate::{
     build_observation_candidate, build_observation_candidate_with_supplemental, project_boundary,
 };

@@ -18,6 +18,7 @@ mod ordered_nested_map_entries;
 mod production_evidence;
 mod resource_limits;
 mod route;
+pub(super) use campaign_state::CampaignMarkerRelease;
 use campaign_state::CampaignMarkerReleaseRecord;
 #[cfg(test)]
 use campaign_state::validate_campaign_replay_restore;
@@ -83,7 +84,7 @@ mod state;
 
 use checkpoint::*;
 use control_transforms::*;
-pub(super) use interceptor::ProductionFaultNetworkInterceptor;
+pub(super) use interceptor::{NetworkFaultRestoreRequest, ProductionFaultNetworkInterceptor};
 use state::*;
 pub(super) use state::{ProductionFaultEvaluationCursor, SharedProductionFaultEvaluationCursor};
 

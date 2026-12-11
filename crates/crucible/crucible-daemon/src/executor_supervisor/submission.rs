@@ -17,7 +17,7 @@ where
         request: &SubmitAttemptRequest,
     ) -> Result<SubmitPreflight, LocalExecutorError<L::Error>> {
         if let Some(response) = self.assignment_response(request)? {
-            return Ok(SubmitPreflight::Resolved(response));
+            return Ok(SubmitPreflight::Resolved(Box::new(response)));
         }
         if request.daemon_epoch() != self.daemon_epoch {
             return self
@@ -27,7 +27,7 @@ where
                         reason: ExecutorRejection::Unauthorized,
                     },
                 )
-                .map(SubmitPreflight::Resolved);
+                .map(|response| SubmitPreflight::Resolved(Box::new(response)));
         }
         Ok(SubmitPreflight::NeedsValidation)
     }

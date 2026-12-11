@@ -294,38 +294,50 @@ fn shared_medium_and_custody_admission_share_the_authored_queue_budget() {
     let mut first = [1_u8];
     let first_opportunity = medium_opportunity("sender-a", 1, &first);
     apply_network_shared_medium_with_limits(
-        &mut first,
-        &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
-        &mut state,
-        &mut [],
-        &topology,
-        &action,
-        &first_opportunity,
-        ContentHash::from_bytes(b"resource-medium"),
-        &resources,
-        &policy,
-        1,
-        Some(1_000_000_000),
-        limits,
+        NetworkSharedMediumRuntime {
+            payload: &mut first,
+            effects: &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
+            state: &mut state,
+            pending_outputs: &mut [],
+        },
+        FrameActionContext {
+            action: &action,
+            opportunity: &first_opportunity,
+            scenario_seed: ContentHash::from_bytes(b"resource-medium"),
+            topology: &topology,
+            resource_limits: limits,
+        },
+        NetworkSharedMediumPolicy {
+            resources: &resources,
+            policy_id: &policy,
+            transmit_power_femtowatts: 1,
+            service_rate_bps: Some(1_000_000_000),
+        },
     )
     .unwrap_or_else(|error| panic!("first medium reservation should fit: {error}"));
     let mut second = [2_u8];
     let second_opportunity = medium_opportunity("sender-b", 2, &second);
     let error = scheduler_error(
         apply_network_shared_medium_with_limits(
-            &mut second,
-            &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
-            &mut state,
-            &mut [],
-            &topology,
-            &action,
-            &second_opportunity,
-            ContentHash::from_bytes(b"resource-medium"),
-            &resources,
-            &policy,
-            1,
-            Some(1_000_000_000),
-            limits,
+            NetworkSharedMediumRuntime {
+                payload: &mut second,
+                effects: &mut crucible_engine::ResolvedNetworkFrameEffects::default(),
+                state: &mut state,
+                pending_outputs: &mut [],
+            },
+            FrameActionContext {
+                action: &action,
+                opportunity: &second_opportunity,
+                scenario_seed: ContentHash::from_bytes(b"resource-medium"),
+                topology: &topology,
+                resource_limits: limits,
+            },
+            NetworkSharedMediumPolicy {
+                resources: &resources,
+                policy_id: &policy,
+                transmit_power_femtowatts: 1,
+                service_rate_bps: Some(1_000_000_000),
+            },
         ),
         "the second medium reservation must exceed the aggregate queue budget",
     );

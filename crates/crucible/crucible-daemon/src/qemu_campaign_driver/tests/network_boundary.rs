@@ -285,29 +285,29 @@ fn network_fault_marker_rejects_a_frame_before_the_quiescent_barrier() {
     let expected = BTreeSet::from([node("node-a")]);
 
     assert!(
-        validate_network_fault_boundary(
-            marker.entries[0].sequence(),
-            VirtualTime { ticks: 500 },
-            VirtualTime { ticks: 500 },
-            Some(&SchedulerQuiescence::default()),
-            &expected,
-            0,
-            &marker.entries,
-            &frame.entries,
-        )
+        validate_network_fault_boundary(NetworkFaultBoundaryCheck {
+            marker_sequence: marker.entries[0].sequence(),
+            marker_at: VirtualTime { ticks: 500 },
+            frontier: VirtualTime { ticks: 500 },
+            quiescence: Some(&SchedulerQuiescence::default()),
+            expected_nodes: &expected,
+            pending_network_outputs: 0,
+            retained: &marker.entries,
+            new_entries: &frame.entries,
+        })
         .is_err()
     );
     assert!(
-        validate_network_fault_boundary(
-            marker.entries[0].sequence(),
-            VirtualTime { ticks: 500 },
-            VirtualTime { ticks: 500 },
-            Some(&SchedulerQuiescence::default()),
-            &expected,
-            0,
-            &marker.entries,
-            &[],
-        )
+        validate_network_fault_boundary(NetworkFaultBoundaryCheck {
+            marker_sequence: marker.entries[0].sequence(),
+            marker_at: VirtualTime { ticks: 500 },
+            frontier: VirtualTime { ticks: 500 },
+            quiescence: Some(&SchedulerQuiescence::default()),
+            expected_nodes: &expected,
+            pending_network_outputs: 0,
+            retained: &marker.entries,
+            new_entries: &[],
+        })
         .is_ok()
     );
 }
@@ -798,16 +798,16 @@ fn barrier_quiescence_rejects_non_parked_and_control_blockers_fail_closed() {
         ],
     };
     assert!(
-        validate_network_fault_boundary(
-            marker_seq,
-            VirtualTime { ticks: 500 },
-            VirtualTime { ticks: 500 },
-            Some(&parked_quiescence),
-            &expected,
-            0,
-            &entries,
-            &[],
-        )
+        validate_network_fault_boundary(NetworkFaultBoundaryCheck {
+            marker_sequence: marker_seq,
+            marker_at: VirtualTime { ticks: 500 },
+            frontier: VirtualTime { ticks: 500 },
+            quiescence: Some(&parked_quiescence),
+            expected_nodes: &expected,
+            pending_network_outputs: 0,
+            retained: &entries,
+            new_entries: &[],
+        })
         .is_ok()
     );
 
@@ -825,16 +825,16 @@ fn barrier_quiescence_rejects_non_parked_and_control_blockers_fail_closed() {
         }],
     };
     assert!(
-        validate_network_fault_boundary(
-            marker_seq,
-            VirtualTime { ticks: 500 },
-            VirtualTime { ticks: 500 },
-            Some(&pending_event_quiescence),
-            &expected,
-            0,
-            &entries,
-            &[],
-        )
+        validate_network_fault_boundary(NetworkFaultBoundaryCheck {
+            marker_sequence: marker_seq,
+            marker_at: VirtualTime { ticks: 500 },
+            frontier: VirtualTime { ticks: 500 },
+            quiescence: Some(&pending_event_quiescence),
+            expected_nodes: &expected,
+            pending_network_outputs: 0,
+            retained: &entries,
+            new_entries: &[],
+        })
         .is_err()
     );
 
@@ -1068,6 +1068,7 @@ fn incremental_network_fault_marker_tracker_matches_full_scan_across_quanta() {
 fn non_next_choice_stop_resolves_default_followup_and_releases_parked_vms() {
     use super::super::event_log_retention::RetainedChoiceDiscoveries;
     use super::super::network_fault_boundary::{
+        NetworkFaultBoundaryObservation, QuantumNetworkFaultBoundary,
         discover_quantum_network_fault_choice, next_network_fault_selectable_with_tracker,
         resolve_default_network_fault_choice,
     };
@@ -1148,12 +1149,14 @@ fn non_next_choice_stop_resolves_default_followup_and_releases_parked_vms() {
     let pending_default = discover_quantum_network_fault_choice(
         &mut lifecycle,
         &input,
-        &tracker,
-        &resolved_branches,
-        &mut outcome,
-        false,
-        &discoveries,
-        false,
+        QuantumNetworkFaultBoundary {
+            tracker: &tracker,
+            resolved_branches: &resolved_branches,
+            outcome: &mut outcome,
+            was_parallel_boot: false,
+            discoveries: &discoveries,
+            replay_target_present: false,
+        },
     )
     .expect("followup barrier succeeds")
     .expect("non-NextChoice stop returns pending default selectable");
@@ -1181,14 +1184,16 @@ fn non_next_choice_stop_resolves_default_followup_and_releases_parked_vms() {
         next_network_fault_selectable_with_tracker(
             &mut lifecycle,
             &input,
-            &outcome.configuration,
-            &tracker,
-            &[],
-            &resolved_branches,
-            VirtualTime {
-                ticks: followup_tick + crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            NetworkFaultBoundaryObservation {
+                parent: &outcome.configuration,
+                tracker: &tracker,
+                new_entries: &[],
+                branches: &resolved_branches,
+                frontier: VirtualTime {
+                    ticks: followup_tick + crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+                },
+                quiescence: Some(&SchedulerQuiescence::default()),
             },
-            Some(&SchedulerQuiescence::default()),
         )
         .expect("committed release proof passes cleanly")
         .is_none()

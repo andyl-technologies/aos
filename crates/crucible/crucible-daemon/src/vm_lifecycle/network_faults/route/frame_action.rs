@@ -3,6 +3,7 @@
 use super::*;
 
 /// Immutable admission context shared across one frame-level effect application.
+#[derive(Clone, Copy)]
 pub(in super::super) struct FrameActionContext<'a> {
     pub(in super::super) action: &'a ResolvedBindingAction,
     pub(in super::super) opportunity: &'a FaultOpportunity,
@@ -360,10 +361,12 @@ pub(in super::super) fn apply_network_frame_action_with_limits(
                 opportunity,
                 scenario_seed,
                 topology,
-                membership_version,
-                drop_members.as_ref(),
-                selection.as_ref(),
-                retain_count.as_ref(),
+                NetworkRecipientSubsetPolicy {
+                    membership_version,
+                    drop_members: drop_members.as_ref(),
+                    selection: selection.as_ref(),
+                    retain_count: retain_count.as_ref(),
+                },
             )?;
         }
         NetworkEffectSpecification::FirewallDisposition {
