@@ -81,7 +81,7 @@ release; explicit immutable pins remain reproducible.
 ## External signing boundary
 
 Release commands never read private keys. The coordinator
-(`crates/release/aos-release-coordinator/src/signer.rs`) runs a signer
+(`crates/release/aos-release-coordinator/src/signer/`) runs a signer
 executable with the `sign-exchange-v1` protocol: one canonical signing request
 on standard input, followed by the exact public payload, and one canonical
 response on standard output. A successful exchange writes nothing to standard
