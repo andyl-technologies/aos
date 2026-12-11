@@ -595,10 +595,12 @@ states what is proved; this list is what is open.
 
 `hub-model COMMAND INPUT` reads one JSON input and prints the model's answer,
 computed by the definitions the theorems are about.
-`formal/hub/vectors/COMMAND.json` holds that command's cases. Each case has a
-`name`, an `input`, and the `expected` answer. `hub-model replay vectors`
-checks every case, and `hub-model record vectors` rewrites the answers in one
-standard layout, so a recorded file changes only where an answer changed.
+`formal/hub/vectors/<area>.json` (where `<area>` is the command name listed in
+the tables below, such as `sql-batch` or `store`) holds that command's cases.
+Each case has a `name`, an `input`, and the `expected` answer.
+`hub-model replay vectors` checks every case, and `hub-model record vectors`
+rewrites the answers in one standard layout, so a recorded file changes only
+where an answer changed.
 
 The second column names the programs that must reproduce the command's
 vectors, as `Hub.Programs` assigns them. Beside these 132 commands,

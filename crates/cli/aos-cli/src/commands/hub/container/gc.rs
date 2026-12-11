@@ -36,8 +36,10 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcCmd) -> Resul
             print_topology_message(printer, &response)
         }
         HubContainerGcCmd::Apply(apply) => {
-            if !confirm_destructive(apply.apply.yes, "reviewed container garbage-collection plan")?
-            {
+            if !confirm_destructive(
+                apply.apply.yes,
+                "reviewed container garbage-collection plan",
+            )? {
                 printer.info("container garbage-collection application cancelled");
                 return Ok(());
             }
@@ -132,36 +134,38 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcCmd) -> Resul
         } => {
             list(
                 printer,
-                access,
-                registry,
-                resource,
-                run_id.as_deref(),
-                state.as_deref(),
-                pagination.page_size.unwrap_or_default(),
-                pagination.page_token.as_deref().unwrap_or_default(),
+                ContainerGcListQuery {
+                    access,
+                    registry,
+                    resource,
+                    run_id: run_id.as_deref(),
+                    state: state.as_deref(),
+                    page_size: pagination.page_size.unwrap_or_default(),
+                    page_token: pagination.page_token.as_deref().unwrap_or_default(),
+                },
             )
             .await
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn list(
-    printer: &Printer,
-    access: &HubAccessArgs,
-    registry: &str,
-    resource: &str,
-    run_id: Option<&str>,
-    state: Option<&str>,
+struct ContainerGcListQuery<'a> {
+    access: &'a HubAccessArgs,
+    registry: &'a str,
+    resource: &'a str,
+    run_id: Option<&'a str>,
+    state: Option<&'a str>,
     page_size: u32,
-    page_token: &str,
-) -> Result<()> {
-    let client = client(access).await?;
-    let page_token = page_token.to_string();
+    page_token: &'a str,
+}
 
-    match resource {
+async fn list(printer: &Printer, query: ContainerGcListQuery<'_>) -> Result<()> {
+    let client = client(query.access).await?;
+    let page_token = query.page_token.to_string();
+
+    match query.resource {
         "runs" => {
-            if run_id.is_some() {
+            if query.run_id.is_some() {
                 anyhow::bail!("--run-id is invalid for --resource runs");
             }
             topology_read::<_, hub_types::ListContainerGcRunsResponse>(
@@ -169,17 +173,17 @@ async fn list(
                 &client,
                 Method::ListContainerGcRuns,
                 &hub_types::ListContainerGcRunsRequest {
-                    registry: registry.to_string(),
-                    state: state.unwrap_or_default().to_string(),
-                    page_size,
+                    registry: query.registry.to_string(),
+                    state: query.state.unwrap_or_default().to_string(),
+                    page_size: query.page_size,
                     page_token,
                 },
             )
             .await
         }
         "candidates" => {
-            let run_id = run_id.context("--run-id is required")?;
-            if state.is_some() {
+            let run_id = query.run_id.context("--run-id is required")?;
+            if query.state.is_some() {
                 anyhow::bail!("--state is valid only for runs and placement-actions");
             }
             topology_read::<_, hub_types::ListContainerGcCandidatesResponse>(
@@ -187,17 +191,17 @@ async fn list(
                 &client,
                 Method::ListContainerGcCandidates,
                 &hub_types::ListContainerGcCandidatesRequest {
-                    registry: registry.to_string(),
+                    registry: query.registry.to_string(),
                     run_id: run_id.to_string(),
-                    page_size,
+                    page_size: query.page_size,
                     page_token,
                 },
             )
             .await
         }
         "blockers" => {
-            let run_id = run_id.context("--run-id is required")?;
-            if state.is_some() {
+            let run_id = query.run_id.context("--run-id is required")?;
+            if query.state.is_some() {
                 anyhow::bail!("blocker lists do not accept --state filters");
             }
             topology_read::<_, hub_types::ListContainerGcBlockersResponse>(
@@ -205,25 +209,25 @@ async fn list(
                 &client,
                 Method::ListContainerGcBlockers,
                 &hub_types::ListContainerGcBlockersRequest {
-                    registry: registry.to_string(),
+                    registry: query.registry.to_string(),
                     run_id: run_id.to_string(),
-                    page_size,
+                    page_size: query.page_size,
                     page_token,
                 },
             )
             .await
         }
         "placement-actions" => {
-            let run_id = run_id.context("--run-id is required")?;
+            let run_id = query.run_id.context("--run-id is required")?;
             topology_read::<_, hub_types::ListContainerGcPlacementActionsResponse>(
                 printer,
                 &client,
                 Method::ListContainerGcPlacementActions,
                 &hub_types::ListContainerGcPlacementActionsRequest {
-                    registry: registry.to_string(),
+                    registry: query.registry.to_string(),
                     run_id: run_id.to_string(),
-                    state: state.unwrap_or_default().to_string(),
-                    page_size,
+                    state: query.state.unwrap_or_default().to_string(),
+                    page_size: query.page_size,
                     page_token,
                 },
             )

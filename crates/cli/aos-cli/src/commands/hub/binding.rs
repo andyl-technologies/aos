@@ -1,15 +1,18 @@
 //! Handles hub binding commands and their domain-specific request validation.
 
 use crate::cli::{
-    HubBindingCmd, HubBindingCreateCmd, HubBindingCredentialCmd, HubBindingCredentialRotateCmd,
-    HubBindingCredentialSetCmd, HubBindingCredentialValidateCmd, HubBindingDeleteCmd,
-    HubBindingGrantCmd, HubBindingRevokeCmd, HubBindingWriteRevisionCmd,
+    HubAccessArgs, HubBindingCmd, HubBindingCreateCmd, HubBindingCreatePlanArgs,
+    HubBindingCredentialCmd, HubBindingCredentialRotateCmd, HubBindingCredentialRotatePlanArgs,
+    HubBindingCredentialSetCmd, HubBindingCredentialSetPlanArgs, HubBindingCredentialValidateCmd,
+    HubBindingCredentialValidatePlanArgs, HubBindingDeleteCmd, HubBindingDeletePlanArgs,
+    HubBindingGrantCmd, HubBindingGrantPlanArgs, HubBindingRevokeCmd, HubBindingRevokePlanArgs,
+    HubBindingWriteRevisionCmd, HubPaginationArgs,
 };
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_consumer_scope_mutation, apply_delete_topology_resource, plan_consumer_scope_mutation,
-    plan_delete_topology_resource, topology_apply, topology_operation_apply, topology_plan,
-    topology_read, topology_stable_id,
+    ConsumerScopeMutationPlan, apply_consumer_scope_mutation, apply_delete_topology_resource,
+    plan_consumer_scope_mutation, plan_delete_topology_resource, topology_apply,
+    topology_operation_apply, topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -111,387 +114,443 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
             include_granted,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListBindingsResponse>(
+            binding_list(
                 printer,
-                &client,
-                HubTopologyMethod::ListBindings,
-                &hub_types::ListBindingsRequest {
-                    owner_scope_key: organization_scope_key(&client, org.as_deref()).await?,
-                    page_size: pagination.page_size.unwrap_or_default(),
-                    page_token: pagination.page_token.clone().unwrap_or_default(),
-                    include_granted: *include_granted,
-                },
+                access,
+                org.as_deref(),
+                *include_granted,
+                pagination,
             )
             .await
         }
         HubBindingCmd::Show {
             access,
             binding_ref,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetBindingResponse>(
+        } => binding_show(printer, access, binding_ref).await,
+        HubBindingCmd::Create { command } => binding_create(printer, command).await,
+        HubBindingCmd::Credential { command } => binding_credential(printer, command).await,
+        HubBindingCmd::WriteRevision { command } => binding_write_revision(printer, command).await,
+        HubBindingCmd::Grant { command } => binding_grant(printer, command).await,
+        HubBindingCmd::Revoke { command } => binding_revoke(printer, command).await,
+        HubBindingCmd::Delete { command } => binding_delete(printer, command).await,
+    }
+}
+
+async fn binding_list(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    org: Option<&str>,
+    include_granted: bool,
+    pagination: &HubPaginationArgs,
+) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    topology_read::<_, hub_types::ListBindingsResponse>(
+        printer,
+        &client,
+        HubTopologyMethod::ListBindings,
+        &hub_types::ListBindingsRequest {
+            owner_scope_key: organization_scope_key(&client, org).await?,
+            page_size: pagination.page_size.unwrap_or_default(),
+            page_token: pagination.page_token.clone().unwrap_or_default(),
+            include_granted,
+        },
+    )
+    .await
+}
+
+async fn binding_show(printer: &Printer, access: &HubAccessArgs, binding_ref: &str) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    topology_read::<_, hub_types::GetBindingResponse>(
+        printer,
+        &client,
+        HubTopologyMethod::GetBinding,
+        &hub_types::GetBindingRequest {
+            binding: Some(parse_binding_ref(binding_ref)?),
+        },
+    )
+    .await
+}
+
+fn build_binding_provider(
+    args: &HubBindingCreatePlanArgs,
+) -> Result<hub_types::binding_spec::Provider> {
+    match args.kind.as_str() {
+        "local-fs" => {
+            if args.root.is_none() {
+                anyhow::bail!("local-fs bindings require --root");
+            }
+            if args.bucket.is_some()
+                || args.prefix.is_some()
+                || args.endpoint.is_some()
+                || args.region.is_some()
+                || args.access_mode.is_some()
+                || args.bucket_binding.is_some()
+            {
+                anyhow::bail!("local-fs bindings reject object-storage options");
+            }
+        }
+        "s3" | "r2" => {
+            if args.root.is_some() || args.bucket_binding.is_some() {
+                anyhow::bail!("s3/r2 bindings reject --root and --bucket-binding");
+            }
+            if args.bucket.is_none()
+                || args.endpoint.is_none()
+                || args.region.is_none()
+                || args.access_mode.is_none()
+            {
+                anyhow::bail!(
+                    "s3/r2 bindings require --bucket, --endpoint, --region, and --access"
+                );
+            }
+        }
+        "deployment-r2" => {
+            if args.bucket_binding.is_none() {
+                anyhow::bail!("deployment-r2 bindings require --bucket-binding");
+            }
+            if args.root.is_some()
+                || args.bucket.is_some()
+                || args.prefix.is_some()
+                || args.endpoint.is_some()
+                || args.region.is_some()
+                || args.access_mode.is_some()
+            {
+                anyhow::bail!("deployment-r2 bindings reject filesystem and HTTP provider options");
+            }
+        }
+        kind => anyhow::bail!("unsupported binding kind '{kind}'"),
+    }
+
+    let parsed_endpoint = args
+        .endpoint
+        .as_deref()
+        .map(parse_storage_endpoint)
+        .transpose()?;
+    match args.kind.as_str() {
+        "local-fs" => Ok(hub_types::binding_spec::Provider::LocalFilesystem(
+            hub_types::LocalFilesystemStorageProvider {
+                root_path: args.root.clone().unwrap_or_default(),
+            },
+        )),
+        "s3" => Ok(hub_types::binding_spec::Provider::S3(
+            hub_types::S3StorageProvider {
+                bucket: args.bucket.clone().unwrap_or_default(),
+                prefix: args.prefix.clone().unwrap_or_default(),
+                endpoint: parsed_endpoint,
+                signing_region: args.region.clone().unwrap_or_default(),
+                access_mode: args.access_mode.clone().unwrap_or_default(),
+            },
+        )),
+        "r2" => Ok(hub_types::binding_spec::Provider::R2(
+            hub_types::R2StorageProvider {
+                bucket: args.bucket.clone().unwrap_or_default(),
+                prefix: args.prefix.clone().unwrap_or_default(),
+                endpoint: parsed_endpoint,
+                signing_region: args.region.clone().unwrap_or_default(),
+                access_mode: args.access_mode.clone().unwrap_or_default(),
+            },
+        )),
+        "deployment-r2" => Ok(hub_types::binding_spec::Provider::DeploymentR2(
+            hub_types::DeploymentR2StorageProvider {
+                bucket_binding: args.bucket_binding.clone().unwrap_or_default(),
+            },
+        )),
+        other => anyhow::bail!("unsupported binding kind '{other}'"),
+    }
+}
+
+async fn binding_create(printer: &Printer, command: &HubBindingCreateCmd) -> Result<()> {
+    match command {
+        HubBindingCreateCmd::Plan(args) => {
+            let provider = build_binding_provider(args)?;
+            let client = hub_client(
+                &args.request.access.hub,
+                args.request.access.token.as_deref(),
+            )
+            .await?;
+            topology_plan(
                 printer,
                 &client,
-                HubTopologyMethod::GetBinding,
-                &hub_types::GetBindingRequest {
-                    binding: Some(parse_binding_ref(binding_ref)?),
+                HubTopologyMethod::PlanCreateBinding,
+                &hub_types::PlanBindingMutationRequest {
+                    stable_id: topology_stable_id(args.stable_id.as_deref(), "storage-binding"),
+                    owner_scope_key: organization_scope_key(&client, args.org.as_deref()).await?,
+                    spec: Some(hub_types::BindingSpec {
+                        name: args.name.clone(),
+                        provider: Some(provider),
+                    }),
+                    idempotency_key: args.request.idempotency_key.clone(),
+                    expected_resource_version: args.if_version.clone().unwrap_or_default(),
+                    ..Default::default()
+                },
+                &args.request.idempotency_key,
+            )
+            .await
+        }
+        HubBindingCreateCmd::Apply(apply) => {
+            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+            topology_apply::<_, hub_types::BindingResponse, _>(
+                printer,
+                &client,
+                HubTopologyMethod::CreateBinding,
+                apply,
+                |plan_id, idempotency_key, confirmation_hash| {
+                    hub_types::ApplyBindingMutationRequest {
+                        plan_id: plan_id.into(),
+                        idempotency_key: idempotency_key.into(),
+                        confirmation_hash: confirmation_hash.into(),
+                    }
                 },
             )
             .await
         }
-        HubBindingCmd::Create { command } => match command {
-            HubBindingCreateCmd::Plan(crate::cli::HubBindingCreatePlanArgs {
-                request,
-                org,
-                name,
-                stable_id,
-                kind,
-                root,
-                endpoint,
-                region,
-                access_mode,
-                bucket,
-                prefix,
-                bucket_binding,
-                if_version,
-            }) => {
-                match kind.as_str() {
-                    "local-fs" => {
-                        if root.is_none() {
-                            anyhow::bail!("local-fs bindings require --root");
-                        }
-                        if bucket.is_some()
-                            || prefix.is_some()
-                            || endpoint.is_some()
-                            || region.is_some()
-                            || access_mode.is_some()
-                            || bucket_binding.is_some()
-                        {
-                            anyhow::bail!("local-fs bindings reject object-storage options");
-                        }
-                    }
-                    "s3" | "r2" => {
-                        if root.is_some() || bucket_binding.is_some() {
-                            anyhow::bail!("s3/r2 bindings reject --root and --bucket-binding");
-                        }
-                        if bucket.is_none()
-                            || endpoint.is_none()
-                            || region.is_none()
-                            || access_mode.is_none()
-                        {
-                            anyhow::bail!(
-                                "s3/r2 bindings require --bucket, --endpoint, --region, and --access"
-                            );
-                        }
-                    }
-                    "deployment-r2" => {
-                        if bucket_binding.is_none() {
-                            anyhow::bail!("deployment-r2 bindings require --bucket-binding");
-                        }
-                        if root.is_some()
-                            || bucket.is_some()
-                            || prefix.is_some()
-                            || endpoint.is_some()
-                            || region.is_some()
-                            || access_mode.is_some()
-                        {
-                            anyhow::bail!(
-                                "deployment-r2 bindings reject filesystem and HTTP provider options"
-                            );
-                        }
-                    }
-                    _ => anyhow::bail!("unsupported binding kind '{kind}'"),
-                }
-                let parsed_endpoint = endpoint
-                    .as_deref()
-                    .map(parse_storage_endpoint)
-                    .transpose()?;
-                let provider = match kind.as_str() {
-                    "local-fs" => hub_types::binding_spec::Provider::LocalFilesystem(
-                        hub_types::LocalFilesystemStorageProvider {
-                            root_path: root.clone().unwrap_or_default(),
-                        },
-                    ),
-                    "s3" => hub_types::binding_spec::Provider::S3(hub_types::S3StorageProvider {
-                        bucket: bucket.clone().unwrap_or_default(),
-                        prefix: prefix.clone().unwrap_or_default(),
-                        endpoint: parsed_endpoint,
-                        signing_region: region.clone().unwrap_or_default(),
-                        access_mode: access_mode.clone().unwrap_or_default(),
-                    }),
-                    "r2" => hub_types::binding_spec::Provider::R2(hub_types::R2StorageProvider {
-                        bucket: bucket.clone().unwrap_or_default(),
-                        prefix: prefix.clone().unwrap_or_default(),
-                        endpoint: parsed_endpoint,
-                        signing_region: region.clone().unwrap_or_default(),
-                        access_mode: access_mode.clone().unwrap_or_default(),
-                    }),
-                    "deployment-r2" => hub_types::binding_spec::Provider::DeploymentR2(
-                        hub_types::DeploymentR2StorageProvider {
-                            bucket_binding: bucket_binding.clone().unwrap_or_default(),
-                        },
-                    ),
-                    other => anyhow::bail!("unsupported binding kind '{other}'"),
-                };
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanCreateBinding,
-                    &hub_types::PlanBindingMutationRequest {
-                        stable_id: topology_stable_id(stable_id.as_deref(), "storage-binding"),
-                        owner_scope_key: organization_scope_key(&client, org.as_deref()).await?,
-                        spec: Some(hub_types::BindingSpec {
-                            name: name.clone(),
-                            provider: Some(provider),
-                        }),
-                        idempotency_key: request.idempotency_key.clone(),
-                        expected_resource_version: if_version.clone().unwrap_or_default(),
-                        ..Default::default()
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubBindingCreateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::BindingResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::CreateBinding,
-                    apply,
-                    |plan_id, idempotency_key, confirmation_hash| {
-                        hub_types::ApplyBindingMutationRequest {
-                            plan_id: plan_id.into(),
-                            idempotency_key: idempotency_key.into(),
-                            confirmation_hash: confirmation_hash.into(),
-                        }
-                    },
-                )
-                .await
-            }
-        },
-        HubBindingCmd::Credential { command } => binding_credential(printer, command).await,
-        HubBindingCmd::WriteRevision { command } => binding_write_revision(printer, command).await,
-        HubBindingCmd::Grant { command } => match command {
-            HubBindingGrantCmd::Plan(crate::cli::HubBindingGrantPlanArgs {
-                request,
-                binding_ref,
-                consumer_scope,
-                if_version,
-                pin_resolution_file,
-            }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let binding_stable_id = binding_grant_stable_id(&client, binding_ref).await?;
-                plan_consumer_scope_mutation(
-                    printer,
+    }
+}
+
+async fn binding_grant(printer: &Printer, command: &HubBindingGrantCmd) -> Result<()> {
+    match command {
+        HubBindingGrantCmd::Plan(HubBindingGrantPlanArgs {
+            request,
+            binding_ref,
+            consumer_scope,
+            if_version,
+            pin_resolution_file,
+        }) => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let binding_stable_id = binding_grant_stable_id(&client, binding_ref).await?;
+            plan_consumer_scope_mutation(
+                printer,
+                ConsumerScopeMutationPlan {
                     request,
-                    "binding",
-                    &binding_stable_id,
-                    0,
+                    resource_kind: "binding",
+                    resource_id: &binding_stable_id,
+                    resource_generation: 0,
                     consumer_scope,
-                    if_version.as_deref(),
-                    pin_resolution_file.as_deref(),
-                    HubTopologyMethod::PlanGrantBindingScope,
-                )
+                    if_version: if_version.as_deref(),
+                    pin_resolution_file: pin_resolution_file.as_deref(),
+                },
+                HubTopologyMethod::PlanGrantBindingScope,
+            )
+            .await
+        }
+        HubBindingGrantCmd::Apply(apply) => {
+            apply_consumer_scope_mutation(printer, apply, HubTopologyMethod::GrantBindingScope)
                 .await
-            }
-            HubBindingGrantCmd::Apply(apply) => {
-                apply_consumer_scope_mutation(printer, apply, HubTopologyMethod::GrantBindingScope)
-                    .await
-            }
-        },
-        HubBindingCmd::Revoke { command } => match command {
-            HubBindingRevokeCmd::Plan(crate::cli::HubBindingRevokePlanArgs {
-                request,
-                binding_ref,
-                consumer_scope,
-                if_version,
-                pin_resolution_file,
-            }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let binding_stable_id = binding_grant_stable_id(&client, binding_ref).await?;
-                plan_consumer_scope_mutation(
-                    printer,
+        }
+    }
+}
+
+async fn binding_revoke(printer: &Printer, command: &HubBindingRevokeCmd) -> Result<()> {
+    match command {
+        HubBindingRevokeCmd::Plan(HubBindingRevokePlanArgs {
+            request,
+            binding_ref,
+            consumer_scope,
+            if_version,
+            pin_resolution_file,
+        }) => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let binding_stable_id = binding_grant_stable_id(&client, binding_ref).await?;
+            plan_consumer_scope_mutation(
+                printer,
+                ConsumerScopeMutationPlan {
                     request,
-                    "binding",
-                    &binding_stable_id,
-                    0,
+                    resource_kind: "binding",
+                    resource_id: &binding_stable_id,
+                    resource_generation: 0,
                     consumer_scope,
-                    if_version.as_deref(),
-                    pin_resolution_file.as_deref(),
-                    HubTopologyMethod::PlanRevokeBindingScope,
-                )
+                    if_version: if_version.as_deref(),
+                    pin_resolution_file: pin_resolution_file.as_deref(),
+                },
+                HubTopologyMethod::PlanRevokeBindingScope,
+            )
+            .await
+        }
+        HubBindingRevokeCmd::Apply(apply) => {
+            apply_consumer_scope_mutation(printer, apply, HubTopologyMethod::RevokeBindingScope)
                 .await
-            }
-            HubBindingRevokeCmd::Apply(apply) => {
-                apply_consumer_scope_mutation(printer, apply, HubTopologyMethod::RevokeBindingScope)
-                    .await
-            }
-        },
-        HubBindingCmd::Delete { command } => match command {
-            HubBindingDeleteCmd::Plan(crate::cli::HubBindingDeletePlanArgs {
+        }
+    }
+}
+
+async fn binding_delete(printer: &Printer, command: &HubBindingDeleteCmd) -> Result<()> {
+    match command {
+        HubBindingDeleteCmd::Plan(HubBindingDeletePlanArgs {
+            request,
+            binding_ref,
+            if_version,
+        }) => {
+            plan_delete_topology_resource(
+                printer,
                 request,
                 binding_ref,
                 if_version,
-            }) => {
-                plan_delete_topology_resource(
-                    printer,
-                    request,
-                    binding_ref,
-                    if_version,
-                    HubTopologyMethod::PlanDeleteBinding,
-                )
-                .await
-            }
-            HubBindingDeleteCmd::Apply(apply) => {
-                apply_delete_topology_resource(printer, apply, HubTopologyMethod::DeleteBinding)
-                    .await
-            }
-        },
+                HubTopologyMethod::PlanDeleteBinding,
+            )
+            .await
+        }
+        HubBindingDeleteCmd::Apply(apply) => {
+            apply_delete_topology_resource(printer, apply, HubTopologyMethod::DeleteBinding).await
+        }
     }
 }
 
 async fn binding_credential(printer: &Printer, command: &HubBindingCredentialCmd) -> Result<()> {
     match command {
-        HubBindingCredentialCmd::Set { command } => match command {
-            HubBindingCredentialSetCmd::Plan(crate::cli::HubBindingCredentialSetPlanArgs {
-                request,
-                binding_ref,
-                purpose,
-                secret_version_ref,
-                credential_fingerprint,
-                if_version,
-            }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanSetBindingCredential,
-                    &hub_types::PlanBindingCredentialRequest {
-                        binding_id: binding_ref.clone(),
-                        purpose: purpose.clone(),
-                        secret_version_ref: secret_version_ref.clone(),
-                        expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
-                        expected_current_generation: 0,
-                        credential_fingerprint: credential_fingerprint.clone(),
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubBindingCredentialSetCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::BindingCredentialResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::SetBindingCredential,
-                    apply,
-                    |plan_id, idempotency_key, confirmation_hash| {
-                        hub_types::ApplyBindingCredentialRequest {
-                            plan_id: plan_id.into(),
-                            idempotency_key: idempotency_key.into(),
-                            confirmation_hash: confirmation_hash.into(),
-                        }
-                    },
-                )
-                .await
-            }
-        },
-        HubBindingCredentialCmd::Rotate { command } => match command {
-            HubBindingCredentialRotateCmd::Plan(crate::cli::HubBindingCredentialRotatePlanArgs {
-                request,
-                binding_ref,
-                purpose,
-                from_generation,
-                secret_version_ref,
-                credential_fingerprint,
-                if_version,
-            }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanRotateBindingCredential,
-                    &hub_types::PlanBindingCredentialRequest {
-                        binding_id: binding_ref.clone(),
-                        purpose: purpose.clone(),
-                        secret_version_ref: secret_version_ref.clone(),
-                        expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
-                        expected_current_generation: i64::try_from(*from_generation)?,
-                        credential_fingerprint: credential_fingerprint.clone(),
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubBindingCredentialRotateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::BindingCredentialResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::RotateBindingCredential,
-                    apply,
-                    |plan_id, idempotency_key, confirmation_hash| {
-                        hub_types::ApplyBindingCredentialRequest {
-                            plan_id: plan_id.into(),
-                            idempotency_key: idempotency_key.into(),
-                            confirmation_hash: confirmation_hash.into(),
-                        }
-                    },
-                )
-                .await
-            }
-        },
-        HubBindingCredentialCmd::Validate { command } => match command {
-            HubBindingCredentialValidateCmd::Plan(crate::cli::HubBindingCredentialValidatePlanArgs {
-                request,
-                binding_ref,
-                purpose,
-                if_version,
-            }) => {
-                anyhow::ensure!(
-                    !if_version.is_empty(),
-                    "binding credential validation requires a non-empty --if-version"
-                );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanValidateBindingCredential,
-                    &hub_types::PlanValidateBindingCredentialRequest {
-                        binding_id: binding_ref.clone(),
-                        purpose: purpose.clone().unwrap_or_default(),
-                        generation: 0,
-                        expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubBindingCredentialValidateCmd::Apply(apply) => {
-                let client =
-                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
-                        .await?;
-                topology_operation_apply(
-                    printer,
-                    &client,
-                    HubTopologyMethod::ValidateBindingCredential,
-                    apply,
-                )
-                .await
-            }
-        },
+        HubBindingCredentialCmd::Set { command } => binding_credential_set(printer, command).await,
+        HubBindingCredentialCmd::Rotate { command } => {
+            binding_credential_rotate(printer, command).await
+        }
+        HubBindingCredentialCmd::Validate { command } => {
+            binding_credential_validate(printer, command).await
+        }
+    }
+}
+
+async fn binding_credential_set(
+    printer: &Printer,
+    command: &HubBindingCredentialSetCmd,
+) -> Result<()> {
+    match command {
+        HubBindingCredentialSetCmd::Plan(HubBindingCredentialSetPlanArgs {
+            request,
+            binding_ref,
+            purpose,
+            secret_version_ref,
+            credential_fingerprint,
+            if_version,
+        }) => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
+                printer,
+                &client,
+                HubTopologyMethod::PlanSetBindingCredential,
+                &hub_types::PlanBindingCredentialRequest {
+                    binding_id: binding_ref.clone(),
+                    purpose: purpose.clone(),
+                    secret_version_ref: secret_version_ref.clone(),
+                    expected_resource_version: if_version.clone().unwrap_or_default(),
+                    idempotency_key: request.idempotency_key.clone(),
+                    expected_current_generation: 0,
+                    credential_fingerprint: credential_fingerprint.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubBindingCredentialSetCmd::Apply(apply) => {
+            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+            topology_apply::<_, hub_types::BindingCredentialResponse, _>(
+                printer,
+                &client,
+                HubTopologyMethod::SetBindingCredential,
+                apply,
+                |plan_id, idempotency_key, confirmation_hash| {
+                    hub_types::ApplyBindingCredentialRequest {
+                        plan_id: plan_id.into(),
+                        idempotency_key: idempotency_key.into(),
+                        confirmation_hash: confirmation_hash.into(),
+                    }
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn binding_credential_rotate(
+    printer: &Printer,
+    command: &HubBindingCredentialRotateCmd,
+) -> Result<()> {
+    match command {
+        HubBindingCredentialRotateCmd::Plan(HubBindingCredentialRotatePlanArgs {
+            request,
+            binding_ref,
+            purpose,
+            from_generation,
+            secret_version_ref,
+            credential_fingerprint,
+            if_version,
+        }) => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
+                printer,
+                &client,
+                HubTopologyMethod::PlanRotateBindingCredential,
+                &hub_types::PlanBindingCredentialRequest {
+                    binding_id: binding_ref.clone(),
+                    purpose: purpose.clone(),
+                    secret_version_ref: secret_version_ref.clone(),
+                    expected_resource_version: if_version.clone().unwrap_or_default(),
+                    idempotency_key: request.idempotency_key.clone(),
+                    expected_current_generation: i64::try_from(*from_generation)?,
+                    credential_fingerprint: credential_fingerprint.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubBindingCredentialRotateCmd::Apply(apply) => {
+            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+            topology_apply::<_, hub_types::BindingCredentialResponse, _>(
+                printer,
+                &client,
+                HubTopologyMethod::RotateBindingCredential,
+                apply,
+                |plan_id, idempotency_key, confirmation_hash| {
+                    hub_types::ApplyBindingCredentialRequest {
+                        plan_id: plan_id.into(),
+                        idempotency_key: idempotency_key.into(),
+                        confirmation_hash: confirmation_hash.into(),
+                    }
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn binding_credential_validate(
+    printer: &Printer,
+    command: &HubBindingCredentialValidateCmd,
+) -> Result<()> {
+    match command {
+        HubBindingCredentialValidateCmd::Plan(HubBindingCredentialValidatePlanArgs {
+            request,
+            binding_ref,
+            purpose,
+            if_version,
+        }) => {
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "binding credential validation requires a non-empty --if-version"
+            );
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
+                printer,
+                &client,
+                HubTopologyMethod::PlanValidateBindingCredential,
+                &hub_types::PlanValidateBindingCredentialRequest {
+                    binding_id: binding_ref.clone(),
+                    purpose: purpose.clone().unwrap_or_default(),
+                    generation: 0,
+                    expected_resource_version: if_version.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubBindingCredentialValidateCmd::Apply(apply) => {
+            let client =
+                hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
+            topology_operation_apply(
+                printer,
+                &client,
+                HubTopologyMethod::ValidateBindingCredential,
+                apply,
+            )
+            .await
+        }
     }
 }
 

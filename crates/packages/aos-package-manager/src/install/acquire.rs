@@ -9,12 +9,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{OutputMode, Printer};
 
 use crate::resolve::{ResolvedClosure, collect_unique_metas, resolve_multiple};
+use crate::verify::verify_downloads;
 use aos_deployment::store::temp_roots::TemporaryRoots;
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::{RegistrySet, store_path_hash};
+
+use super::native;
+use super::output::{InstallResultSummary, install_result_json};
+use super::{
+    AcquireOutcome, AcquiredInstall, InstallOptions, PlannedInstall,
+    verify_secondary_artifact_downloads,
+};
 
 /// Resolves and imports signed package closures while retaining their inputs.
 ///
@@ -61,7 +69,7 @@ pub(crate) async fn acquire(
             "native package acquisition requires an authenticated signed release graph"
         );
     }
-    let secondary = super::collect_secondary_artifacts(&closures)?;
+    let secondary = super::plan::collect_secondary_artifacts(&closures)?;
     let store_paths = metadata
         .iter()
         .map(|package| package.store_path.clone())
@@ -78,7 +86,7 @@ pub(crate) async fn acquire(
         .as_mut()
         .context("package acquisition temporary roots were not initialized")?;
     lease.retain(store_paths.iter().cloned(), &Default::default())?;
-    super::verify_install_provenance_from_cache_with_policy(config, &closures)?;
+    super::provenance::verify_install_provenance_from_cache_with_policy(config, &closures)?;
 
     // Enforce the complete signed graph even when its objects are already local.
     // Anonymous members are authoritative too, not only named package metadata.
@@ -112,7 +120,7 @@ pub(crate) async fn acquire(
         .filter(|package| missing_set.contains(package.store_path.as_str()))
         .copied()
         .collect::<Vec<_>>();
-    let mut requests = super::build_download_requests(&closures, &missing_metadata, config)?;
+    let mut requests = super::plan::build_download_requests(&closures, &missing_metadata, config)?;
     requests.extend(super::build_secondary_artifact_download_requests(
         registries, &secondary, &missing, false, config,
     )?);
@@ -154,6 +162,133 @@ pub(crate) async fn acquire(
     }
 
     Ok(closures)
+}
+
+/// Stage 2: download missing NARs, verify hashes against the trust graph,
+/// import into the store (unless `download_only`), and realize native modules.
+pub(super) async fn acquire_install(
+    config: &ApmConfig,
+    packages: &[String],
+    options: &InstallOptions<'_>,
+    plan: &mut PlannedInstall,
+    printer: &Printer,
+) -> Result<AcquireOutcome> {
+    let json_mode = printer.mode() == OutputMode::Json;
+    let mut downloaded_count = 0;
+    let mut imported_count = 0;
+
+    if !plan.resolved.is_empty() {
+        printer.step(3, 7, "Downloading packages...");
+
+        let cache_dir = config.nar_cache_path();
+        let results = crate::download::download_nars_with_engine(
+            Arc::clone(&plan.engine),
+            &plan.resolved,
+            &cache_dir,
+            config.settings.parallel_downloads,
+            printer,
+        )
+        .await?;
+        downloaded_count = results.len();
+
+        printer.step(4, 7, "Verifying downloads...");
+        let trust_root_refs: Vec<(&str, &str)> = plan
+            .trust_roots
+            .iter()
+            .map(|(registry, hash)| (registry.as_str(), hash.as_str()))
+            .collect();
+        let trust_ctx = plan.registries.trust_context_for_roots(&trust_root_refs);
+        verify_downloads(&results, &trust_ctx, printer)?;
+        verify_secondary_artifact_downloads(&results, &plan.secondary_artifacts)?;
+
+        if options.download_only {
+            native::realize_modules(
+                config,
+                &plan.registries,
+                &plan.closures,
+                printer,
+                true,
+                &mut plan.temporary_roots,
+            )
+            .await?;
+            if json_mode {
+                printer.json(&install_result_json(&InstallResultSummary {
+                    status: "downloaded",
+                    packages,
+                    closures: &plan.closures,
+                    options,
+                    dry_run: false,
+                    resolved_downloads: &plan.resolved,
+                    downloaded: downloaded_count,
+                    imported: 0,
+                    generation: None,
+                }));
+            }
+            printer.success(&format!(
+                "Downloaded {} NAR(s); no profile changes made.",
+                results.len(),
+            ));
+            return Ok(AcquireOutcome::DownloadOnlyDone);
+        }
+
+        printer.step(5, 7, "Importing packages...");
+        if let Some(lease) = plan.temporary_roots.as_mut() {
+            lease.retain(
+                results.iter().map(|result| result.store_path.clone()),
+                &Default::default(),
+            )?;
+        }
+        for result in &results {
+            crate::store::import_nar(&result.local_path, &result.narinfo)
+                .await
+                .with_context(|| format!("importing {}", result.store_path))?;
+        }
+        imported_count = results.len();
+    } else {
+        printer.info("All packages already in store, skipping download.");
+        if options.download_only {
+            native::realize_modules(
+                config,
+                &plan.registries,
+                &plan.closures,
+                printer,
+                true,
+                &mut plan.temporary_roots,
+            )
+            .await?;
+            if json_mode {
+                printer.json(&install_result_json(&InstallResultSummary {
+                    status: "downloaded",
+                    packages,
+                    closures: &plan.closures,
+                    options,
+                    dry_run: false,
+                    resolved_downloads: &[],
+                    downloaded: 0,
+                    imported: 0,
+                    generation: None,
+                }));
+            }
+            printer.info("Download only -- no profile changes made.");
+            return Ok(AcquireOutcome::DownloadOnlyDone);
+        }
+    }
+
+    let realized_modules = native::realize_modules(
+        config,
+        &plan.registries,
+        &plan.closures,
+        printer,
+        false,
+        &mut plan.temporary_roots,
+    )
+    .await?;
+
+    Ok(AcquireOutcome::Acquired(AcquiredInstall {
+        downloaded_count,
+        imported_count,
+        realized_modules,
+    }))
 }
 
 #[cfg(test)]
