@@ -188,6 +188,7 @@ pub struct ProductionVmLifecycleConfig {
     ram_policy: Option<crucible_qemu_host::RamPolicy>,
     memory_budget: Option<crucible_qemu_host::MemoryBudget>,
     ram_page_store: Option<Arc<dyn crucible_store::content_store::ImmutableBlobBackend>>,
+    formal_sink: Option<Arc<dyn crucible_engine::FormalEventSink>>,
 }
 
 #[derive(Clone)]
@@ -280,6 +281,7 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
             .field("ram_policy", &self.ram_policy)
             .field("memory_budget_configured", &self.memory_budget.is_some())
             .field("ram_page_store_configured", &self.ram_page_store.is_some())
+            .field("formal_sink_configured", &self.formal_sink.is_some())
             .finish()
     }
 }

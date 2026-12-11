@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -22,7 +22,10 @@ use crate::TransportError;
 use crate::framing::{
     TransportLimits, read_blob_sync, read_frame_sync, write_blob_sync, write_frame_sync,
 };
-use crate::handler::{CnpServiceHandler, SessionState, dispatch_control_envelope};
+use crate::handler::{
+    CnpEnvelopeObservation, CnpEnvelopeObserver, CnpServiceHandler, SessionState,
+    dispatch_control_envelope_observed, notify_cnp_observer,
+};
 use crate::peer_cred::{PeerCredPolicy, PeerCredentials, verify_peer_cred_sync};
 
 /// Blocking CNP/1 client connected over a `SOCK_STREAM` Unix domain socket.
@@ -302,6 +305,8 @@ pub struct CnpServer {
     socket_path: PathBuf,
     limits: TransportLimits,
     policy: PeerCredPolicy,
+    observer: Option<Arc<dyn CnpEnvelopeObserver>>,
+    next_session_seq: Arc<AtomicU64>,
 }
 
 /// Background server handle returned by [`CnpServer::spawn`].
@@ -363,7 +368,20 @@ impl CnpServer {
             socket_path,
             limits,
             policy,
+            observer: None,
+            next_session_seq: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Attaches an observation-only [`CnpEnvelopeObserver`] notified whenever
+    /// peer credentials are checked or an envelope is dispatched.
+    ///
+    /// Observer callbacks run strictly after authorization or dispatch inside
+    /// `catch_unwind` and never perturb [`PeerCredPolicy`] or wire bytes.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn CnpEnvelopeObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Returns the bound Unix socket path.
@@ -380,7 +398,15 @@ impl CnpServer {
     /// Returns [`TransportError`] if accepting fails.
     pub fn serve_one(&self, handler: &mut dyn CnpServiceHandler) -> Result<(), TransportError> {
         let (stream, _) = self.listener.accept()?;
-        serve_sync_connection(stream, handler, self.limits, &self.policy);
+        let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        serve_sync_connection(
+            stream,
+            handler,
+            self.limits,
+            &self.policy,
+            seq,
+            self.observer.as_deref(),
+        );
         Ok(())
     }
 
@@ -400,6 +426,8 @@ impl CnpServer {
         let socket_path = self.socket_path.clone();
         let limits = self.limits;
         let policy = self.policy;
+        let observer = self.observer;
+        let next_session_seq = self.next_session_seq;
         let listener = self.listener;
 
         let join = thread::spawn(move || {
@@ -410,7 +438,15 @@ impl CnpServer {
                             break;
                         }
                         let _ = stream.set_nonblocking(false);
-                        serve_sync_connection(stream, handler.as_mut(), limits, &policy);
+                        let seq = next_session_seq.fetch_add(1, Ordering::Relaxed);
+                        serve_sync_connection(
+                            stream,
+                            handler.as_mut(),
+                            limits,
+                            &policy,
+                            seq,
+                            observer.as_deref(),
+                        );
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -433,8 +469,18 @@ fn serve_sync_connection(
     handler: &mut dyn CnpServiceHandler,
     limits: TransportLimits,
     policy: &PeerCredPolicy,
+    session_seq: u64,
+    observer: Option<&dyn CnpEnvelopeObserver>,
 ) {
+    let session_id = observer.map(|_| format!("cnp-session-{session_seq}"));
     if verify_peer_cred_sync(&stream, policy).is_err() {
+        notify_cnp_observer(observer, || CnpEnvelopeObservation {
+            session_id: session_id.clone().unwrap_or_default(),
+            request_id: 0,
+            method: "peer_cred",
+            peer_authorized: false,
+            accepted: false,
+        });
         return;
     }
 
@@ -463,6 +509,13 @@ fn serve_sync_connection(
             CnpPayload::BlobPutHeader(header) => {
                 if let Err(err_frame) = session.require_ready() {
                     let reply = CnpEnvelope::new(request_id, CnpPayload::Error(err_frame));
+                    notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                        session_id: session_id.clone().unwrap_or_default(),
+                        request_id,
+                        method: "blob_put",
+                        peer_authorized: true,
+                        accepted: false,
+                    });
                     let _ = write_frame_sync(&mut stream, &reply, active_limits.max_frame_bytes);
                     break;
                 }
@@ -472,6 +525,14 @@ fn serve_sync_connection(
                             Ok(content) => CnpPayload::BlobPutAck(BlobPutAck { content }),
                             Err(err) => CnpPayload::Error(err),
                         };
+                        let accepted = !matches!(payload, CnpPayload::Error(_));
+                        notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                            session_id: session_id.clone().unwrap_or_default(),
+                            request_id,
+                            method: "blob_put",
+                            peer_authorized: true,
+                            accepted,
+                        });
                         let reply = CnpEnvelope::new(request_id, payload);
                         if write_frame_sync(&mut stream, &reply, active_limits.max_frame_bytes)
                             .is_err()
@@ -480,6 +541,13 @@ fn serve_sync_connection(
                         }
                     }
                     Err(error) => {
+                        notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                            session_id: session_id.clone().unwrap_or_default(),
+                            request_id,
+                            method: "blob_put",
+                            peer_authorized: true,
+                            accepted: false,
+                        });
                         let reply =
                             CnpEnvelope::new(request_id, CnpPayload::Error(error.to_error_frame()));
                         let _ =
@@ -491,12 +559,26 @@ fn serve_sync_connection(
             CnpPayload::BlobGetRequest(req) => {
                 if let Err(err_frame) = session.require_ready() {
                     let reply = CnpEnvelope::new(request_id, CnpPayload::Error(err_frame));
+                    notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                        session_id: session_id.clone().unwrap_or_default(),
+                        request_id,
+                        method: "blob_get",
+                        peer_authorized: true,
+                        accepted: false,
+                    });
                     let _ = write_frame_sync(&mut stream, &reply, active_limits.max_frame_bytes);
                     break;
                 }
                 match handler.get_blob(&req.hash) {
                     Ok((content, bytes)) => {
                         if content.length.get() > active_limits.max_blob_bytes {
+                            notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                                session_id: session_id.clone().unwrap_or_default(),
+                                request_id,
+                                method: "blob_get",
+                                peer_authorized: true,
+                                accepted: false,
+                            });
                             let reply = CnpEnvelope::new(
                                 request_id,
                                 CnpPayload::Error(ErrorFrame {
@@ -512,6 +594,13 @@ fn serve_sync_connection(
                             );
                             continue;
                         }
+                        notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                            session_id: session_id.clone().unwrap_or_default(),
+                            request_id,
+                            method: "blob_get",
+                            peer_authorized: true,
+                            accepted: true,
+                        });
                         let header = CnpEnvelope::new(
                             request_id,
                             CnpPayload::BlobGetHeader(BlobGetHeader { content }),
@@ -524,6 +613,13 @@ fn serve_sync_connection(
                         }
                     }
                     Err(err_frame) => {
+                        notify_cnp_observer(observer, || CnpEnvelopeObservation {
+                            session_id: session_id.clone().unwrap_or_default(),
+                            request_id,
+                            method: "blob_get",
+                            peer_authorized: true,
+                            accepted: false,
+                        });
                         let reply = CnpEnvelope::new(request_id, CnpPayload::Error(err_frame));
                         if write_frame_sync(&mut stream, &reply, active_limits.max_frame_bytes)
                             .is_err()
@@ -534,7 +630,14 @@ fn serve_sync_connection(
                 }
             }
             _ => {
-                let reply = dispatch_control_envelope(handler, &mut session, envelope);
+                let reply = dispatch_control_envelope_observed(
+                    handler,
+                    &mut session,
+                    envelope,
+                    session_id.as_deref().unwrap_or(""),
+                    true,
+                    observer,
+                );
                 let frame_limit = session.limits().max_frame_bytes;
                 if write_frame_sync(&mut stream, &reply, frame_limit).is_err() {
                     break;

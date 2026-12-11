@@ -241,3 +241,121 @@ async fn async_round_trip_lifecycle_and_blob_streaming() -> TestResult {
     handle.stop().await;
     Ok(())
 }
+
+#[test]
+fn server_observer_records_dispatched_envelopes_without_perturbing_peer_cred_or_wire_protocol()
+-> TestResult {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use crucible_node_transport::{CnpEnvelopeObservation, CnpEnvelopeObserver};
+
+    struct RecordingObserver(Mutex<Vec<CnpEnvelopeObservation>>);
+    impl CnpEnvelopeObserver for RecordingObserver {
+        fn observe(&self, observation: CnpEnvelopeObservation) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(observation);
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (router, node_id) = make_router(dir.path())?;
+    let sock = dir.path().join("cnp-observed.sock");
+    let limits = TransportLimits {
+        max_frame_bytes: 64 * 1024,
+        max_blob_bytes: 128 * 1024,
+        max_chunk_bytes: 1024,
+    };
+
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let server = CnpServer::bind(&sock, limits, PeerCredPolicy::same_uid())?
+        .with_observer(Arc::clone(&observer) as Arc<dyn CnpEnvelopeObserver>);
+    let handle = server.spawn(Box::new(router))?;
+
+    let mut client = CnpClient::connect(&sock, "obs-coord", limits, &PeerCredPolicy::same_uid())?;
+    let act = client.activate_world(WorldActivationRequest {
+        world_id: Id::new("world/obs")?,
+        barrier_epoch: U64::new(1),
+        node_id: node_id.clone(),
+        initial_position: Position::ZERO,
+        config_ref: None,
+    })?;
+    assert!(act.ready);
+
+    let step = client.step(StepRequest {
+        node_id,
+        target_ceiling: Position::at_ps(5_000),
+        max_quantum_ps: None,
+    })?;
+    assert_eq!(step.reached.time_ps.get(), 5_000);
+
+    let put_ref = client.put_blob(b"observed-blob", "application/octet-stream")?;
+    let (_, fetched) = client.get_blob(put_ref.hash)?;
+    assert_eq!(fetched, b"observed-blob");
+
+    let shutdown = client.shutdown(ShutdownRequest {
+        node_id: None,
+        reason: None,
+    })?;
+    assert!(shutdown.clean);
+    handle.stop();
+
+    let recorded = observer
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let methods: Vec<(&str, bool, bool)> = recorded
+        .iter()
+        .map(|ev| (ev.method, ev.peer_authorized, ev.accepted))
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            ("handshake", true, true),
+            ("activate_world", true, true),
+            ("step", true, true),
+            ("blob_put", true, true),
+            ("blob_get", true, true),
+            ("shutdown", true, true),
+        ]
+    );
+    assert!(recorded.iter().all(|ev| ev.session_id == "cnp-session-1"));
+
+    // Server-side PeerCredPolicy rejection must still fail closed and emit
+    // peer_authorized=false, accepted=false.
+    let (router2, _) = make_router(dir.path())?;
+    let denied_sock = dir.path().join("cnp-denied.sock");
+    let denied_observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let impossible_uid = rustix::process::geteuid().as_raw().wrapping_add(54321);
+    let denied_server = CnpServer::bind(
+        &denied_sock,
+        limits,
+        PeerCredPolicy::allow_uids(vec![impossible_uid]),
+    )?
+    .with_observer(Arc::clone(&denied_observer) as Arc<dyn CnpEnvelopeObserver>);
+    let denied_handle = denied_server.spawn(Box::new(router2))?;
+
+    assert!(
+        CnpClient::connect(
+            &denied_sock,
+            "rejected",
+            limits,
+            &PeerCredPolicy::same_uid()
+        )
+        .is_err()
+    );
+    denied_handle.stop();
+
+    let denied_events = denied_observer
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(denied_events.len(), 1);
+    assert_eq!(denied_events[0].method, "peer_cred");
+    assert!(!denied_events[0].peer_authorized);
+    assert!(!denied_events[0].accepted);
+    Ok(())
+}

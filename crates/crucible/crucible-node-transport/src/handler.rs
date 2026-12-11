@@ -1,6 +1,7 @@
 //! CNP/1 service handler trait, multi-node router, and session state machine.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crucible_node_format::{
     CNP_PROTOCOL_VERSION, CaptureCheckpointRequest, CaptureCheckpointResponse, CnpEnvelope,
@@ -194,16 +195,103 @@ pub trait CnpServiceHandler: Send {
     }
 }
 
+/// Pure observation record emitted when a CNP/1 session evaluates peer
+/// authorization or dispatches a request envelope.
+///
+/// Mirrors the `cnp_envelope_dispatched` wire schema on the
+/// `crucible.formal-oracle.v1` `barrier` channel while keeping
+/// `crucible-node-transport` free of engine dependencies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CnpEnvelopeObservation {
+    /// Stable identifier of the CNP/1 transport session.
+    pub session_id: String,
+    /// Wire request identifier carried by the incoming [`CnpEnvelope`] (`0` on
+    /// connection-level peer authorization failures).
+    pub request_id: u64,
+    /// Canonical `snake_case` CNP/1 method label (for example `"handshake"`,
+    /// `"activate_world"`, `"step"`, `"pause"`, `"capture_checkpoint"`,
+    /// `"restore_checkpoint"`, `"blob_put"`, `"blob_get"`, `"shutdown"`, or
+    /// `"peer_cred"`).
+    pub method: &'static str,
+    /// `true` when `SO_PEERCRED` peer authorization succeeded for the session.
+    pub peer_authorized: bool,
+    /// `true` when the request was accepted without returning a CNP/1
+    /// [`ErrorFrame`].
+    pub accepted: bool,
+}
+
+/// Infallible observer hook notified whenever a CNP/1 transport server checks
+/// peer credentials or dispatches an envelope.
+///
+/// Invocations are strictly isolated via [`std::panic::catch_unwind`] and
+/// return `()` so telemetry can never perturb [`crate::PeerCredPolicy`]
+/// enforcement, [`SessionState`] transitions, or CNP/1 wire bytes.
+pub trait CnpEnvelopeObserver: Send + Sync {
+    /// Records one observed CNP/1 dispatch or authorization rejection.
+    fn observe(&self, observation: CnpEnvelopeObservation);
+}
+
+/// Returns the canonical `snake_case` method name for a [`CnpPayload`].
+#[must_use]
+pub const fn cnp_payload_method_name(payload: &CnpPayload) -> &'static str {
+    match payload {
+        CnpPayload::HandshakeRequest(_) => "handshake",
+        CnpPayload::WorldActivationRequest(_) => "activate_world",
+        CnpPayload::StepRequest(_) => "step",
+        CnpPayload::PauseRequest(_) => "pause",
+        CnpPayload::CaptureCheckpointRequest(_) => "capture_checkpoint",
+        CnpPayload::RestoreCheckpointRequest(_) => "restore_checkpoint",
+        CnpPayload::ShutdownRequest(_) => "shutdown",
+        CnpPayload::BlobPutHeader(_) => "blob_put",
+        CnpPayload::BlobGetRequest(_) => "blob_get",
+        _ => "unexpected",
+    }
+}
+
+/// Delivers one lazily constructed [`CnpEnvelopeObservation`] to `observer`,
+/// isolating any observer panic via `catch_unwind`.
+#[inline]
+pub(crate) fn notify_cnp_observer(
+    observer: Option<&dyn CnpEnvelopeObserver>,
+    make: impl FnOnce() -> CnpEnvelopeObservation,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let observation = make();
+    let _ = catch_unwind(AssertUnwindSafe(|| observer.observe(observation)));
+}
+
 /// Dispatches one control-plane request envelope against `handler` and `session`.
 ///
 /// Blob streaming frames (`BlobPutHeader` and `BlobGetRequest`) are handled by
 /// the endpoint loop so the byte stream remains strictly synchronized.
-pub(crate) fn dispatch_control_envelope(
+#[must_use]
+pub fn dispatch_control_envelope(
     handler: &mut dyn CnpServiceHandler,
     session: &mut SessionState,
     request: CnpEnvelope,
 ) -> CnpEnvelope {
+    dispatch_control_envelope_observed(handler, session, request, "", true, None)
+}
+
+/// Dispatches one control-plane request envelope against `handler` and
+/// `session`, optionally notifying `observer` after producing the wire reply.
+///
+/// When `observer` is `None`, zero observation allocations occur. When `Some`,
+/// the observer runs strictly after dispatch inside `catch_unwind` so it cannot
+/// alter the returned [`CnpEnvelope`] or [`SessionState`].
+#[must_use]
+pub fn dispatch_control_envelope_observed(
+    handler: &mut dyn CnpServiceHandler,
+    session: &mut SessionState,
+    request: CnpEnvelope,
+    session_id: &str,
+    peer_authorized: bool,
+    observer: Option<&dyn CnpEnvelopeObserver>,
+) -> CnpEnvelope {
     let request_id = request.request_id.get();
+    let method = cnp_payload_method_name(&request.payload);
     let reply_payload = match request.payload {
         CnpPayload::HandshakeRequest(handshake) => match session.accept_handshake(&handshake) {
             Ok(negotiated) => {
@@ -266,7 +354,16 @@ pub(crate) fn dispatch_control_envelope(
         },
     };
 
-    CnpEnvelope::new(request_id, reply_payload)
+    let accepted = !matches!(reply_payload, CnpPayload::Error(_));
+    let reply = CnpEnvelope::new(request_id, reply_payload);
+    notify_cnp_observer(observer, || CnpEnvelopeObservation {
+        session_id: session_id.to_owned(),
+        request_id,
+        method,
+        peer_authorized,
+        accepted,
+    });
+    reply
 }
 
 /// Multi-node CNP/1 router aggregating distinct node providers behind one Unix
@@ -458,5 +555,149 @@ impl CnpServiceHandler for CnpRouter {
             message: format!("blob {} not found", hash.digest),
             retryable: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::sync::{Mutex, PoisonError};
+
+    use crucible_node_format::Position;
+
+    use crate::framing::write_frame_sync;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    struct VecCnpObserver {
+        events: Mutex<Vec<CnpEnvelopeObservation>>,
+    }
+
+    impl VecCnpObserver {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<CnpEnvelopeObservation> {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl CnpEnvelopeObserver for VecCnpObserver {
+        fn observe(&self, observation: CnpEnvelopeObservation) {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(observation);
+        }
+    }
+
+    struct PanickingCnpObserver;
+
+    impl CnpEnvelopeObserver for PanickingCnpObserver {
+        fn observe(&self, _observation: CnpEnvelopeObservation) {
+            panic!("CNP observer panic must never perturb envelope dispatch");
+        }
+    }
+
+    #[test]
+    fn dispatch_observer_is_zero_perturbation_and_panic_isolated() -> TestResult {
+        let requests = vec![
+            CnpEnvelope::new(
+                1,
+                CnpPayload::StepRequest(StepRequest {
+                    node_id: NodeId::new("node/0")?,
+                    target_ceiling: Position::at_ps(1_000),
+                    max_quantum_ps: None,
+                }),
+            ),
+            CnpEnvelope::new(
+                2,
+                CnpPayload::HandshakeRequest(HandshakeRequest {
+                    protocol_version: CNP_PROTOCOL_VERSION,
+                    client_name: "test-coord".to_owned(),
+                    max_frame_bytes: U64::new(64 * 1024),
+                    max_blob_bytes: U64::new(128 * 1024),
+                }),
+            ),
+            CnpEnvelope::new(
+                3,
+                CnpPayload::ShutdownRequest(ShutdownRequest {
+                    node_id: None,
+                    reason: Some("done".to_owned()),
+                }),
+            ),
+        ];
+
+        let run_sequence = |observer: Option<&dyn CnpEnvelopeObserver>| -> Result<
+            (Vec<Vec<u8>>, SessionPhase),
+            Box<dyn Error>,
+        > {
+            let mut router = CnpRouter::new("observer-router", 64 * 1024);
+            let mut session = SessionState::new(TransportLimits::default());
+            let mut wire_replies = Vec::with_capacity(requests.len());
+            for req in requests.clone() {
+                let reply = match observer {
+                    Some(obs) => dispatch_control_envelope_observed(
+                        &mut router,
+                        &mut session,
+                        req,
+                        "cnp-session-1",
+                        true,
+                        Some(obs),
+                    ),
+                    None => dispatch_control_envelope(&mut router, &mut session, req),
+                };
+                let mut frame = Vec::new();
+                write_frame_sync(&mut frame, &reply, TransportLimits::default().max_frame_bytes)?;
+                wire_replies.push(frame);
+            }
+            Ok((wire_replies, session.phase()))
+        };
+
+        let baseline = run_sequence(None)?;
+        let recording = VecCnpObserver::new();
+        let observed = run_sequence(Some(&recording))?;
+        let panicked = run_sequence(Some(&PanickingCnpObserver))?;
+
+        // Wire bytes and resulting session state must be 100% byte-identical.
+        assert_eq!(observed, baseline);
+        assert_eq!(panicked, baseline);
+        assert_eq!(baseline.1, SessionPhase::Shutdown);
+
+        assert_eq!(
+            recording.snapshot(),
+            vec![
+                CnpEnvelopeObservation {
+                    session_id: "cnp-session-1".to_owned(),
+                    request_id: 1,
+                    method: "step",
+                    peer_authorized: true,
+                    accepted: false,
+                },
+                CnpEnvelopeObservation {
+                    session_id: "cnp-session-1".to_owned(),
+                    request_id: 2,
+                    method: "handshake",
+                    peer_authorized: true,
+                    accepted: true,
+                },
+                CnpEnvelopeObservation {
+                    session_id: "cnp-session-1".to_owned(),
+                    request_id: 3,
+                    method: "shutdown",
+                    peer_authorized: true,
+                    accepted: true,
+                },
+            ]
+        );
+        Ok(())
     }
 }
