@@ -265,6 +265,93 @@ def refs (j : Json) : Except String Json := do
       labels := labels
     }
     pure (⟨dummyName, op, variant⟩ : Refs.RefBinding)
+  if let .ok tiersJson := j.getObjValAs? (List Json) "tiers" then
+    let tiers ← tiersJson.mapM fun tj => do
+      let tname := bytes (← tj.getObjValAs? String "name")
+      let prio ← tj.getObjValAs? Nat "priority"
+      let reqLabsJson := (tj.getObjValAs? (List Json) "requiredLabels").toOption.getD []
+      let reqLabs ← reqLabsJson.mapM fun lj => do
+        let k ← lj.getObjValAs? String "key"
+        let v ← lj.getObjValAs? String "value"
+        pure (⟨.origin, bytes k, bytes v⟩ : Provenance.ScopedLabel)
+      let fbMiss := (tj.getObjValAs? Bool "allowFallbackOnMiss").toOption.getD false
+      let fbRec := (tj.getObjValAs? Bool "allowFallbackOnRecall").toOption.getD false
+      pure (⟨tname, reqLabs, prio, fbMiss, fbRec⟩ : Provenance.Tier)
+    let rawTombsJson := (j.getObjValAs? (List Json) "rawTombstones").toOption.getD []
+    let rawTombs ← rawTombsJson.mapM fun item => do
+      let attestedAt := (item.getObjValAs? Nat "attestedAt").toOption.getD 0
+      let variantId ← match item.getObjValAs? String "variantId" with
+        | .ok v => parseDigest v
+        | .error _ => pure ⟨List.replicate 32 0⟩
+      let labelsJson := (item.getObjValAs? (List Json) "labels").toOption.getD []
+      let labels ← labelsJson.mapM fun lj => do
+        let k ← lj.getObjValAs? String "key"
+        let v ← lj.getObjValAs? String "value"
+        pure (⟨.origin, bytes k, bytes v⟩ : Provenance.ScopedLabel)
+      pure ({
+        ns := Refs.refsNamespace
+        key := dummyName.render
+        variantId := variantId
+        contentId := Wal.genesisHash
+        unsignedPayloadHash := variantId
+        metadata := []
+        attestedAt := attestedAt
+        writerTokenId := ⟨List.replicate 32 0⟩
+        rawSignature := []
+        labels := labels
+        kind := .tombstone
+      } : Provenance.Variant)
+    let allVars := bindings.map Refs.RefBinding.variant ++ rawTombs
+    let catId : Bytes := List.replicate 16 0x42
+    let snapKey : Bytes := List.replicate 32 0x71
+    let sigScheme : Format.Commit.Scheme := {
+      verify := fun _ _ _ => true
+      publicKey := fun _ => snapKey
+      sign := fun _ _ => List.replicate 64 0x01
+    }
+    let authScheme : Authz.Scheme := {
+      verify := fun _ _ _ => true
+      encode := fun _ => []
+    }
+    let env : Provenance.RouterEnv := {
+      catalogId := catId
+      domain := .public
+      sigScheme := sigScheme
+      authScheme := authScheme
+      issuers := []
+      snapshotKeys := [snapKey]
+      tsKeys := []
+      now := 1000
+    }
+    let snap : Provenance.Snapshot := {
+      catalogId := catId
+      domain := .public
+      manifestSeq := 1
+      catalogRoot := ⟨List.replicate 32 0⟩
+      recalls := recalls
+      recallRoot := recalls.root
+      manifestHash := ⟨List.replicate 32 0⟩
+      signer := snapKey
+      signature := List.replicate 64 0x01
+    }
+    let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
+    match parsedName with
+    | none =>
+      return Json.mkObj [("valid", false), ("space", Json.null), ("key", Json.null), ("resolved", Json.null)]
+    | some name =>
+      let keyStr ← bytesJson name.render
+      let picked := match name.space with
+        | .tags => Refs.resolveTagWithVariants env snap none allVars bindings sel name
+        | .heads => Refs.resolveBranchWithVariants env snap none ancestorsOf allVars bindings sel name
+        | .jobs => none
+      return Json.mkObj [
+        ("valid", true),
+        ("space", Json.str (spaceName name.space)),
+        ("key", keyStr),
+        ("resolved", match picked.map (·.contentId) with
+          | some d => digestJson d
+          | none => Json.null)
+      ]
   let tierBindings ← match j.getObjVal? "requiredOrigin" with
     | .ok reqJ => do
       let rk ← reqJ.getObjValAs? String "key"

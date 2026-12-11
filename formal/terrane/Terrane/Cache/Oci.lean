@@ -2284,8 +2284,9 @@ def parseOciVariant (v : Variant) : Option OciVariantKind :=
 * `0`: `.tag` (roots)
 * `1`: non-referrer image index (`.manifest` with `subject = none`, `!manifestRefs.isEmpty`)
 * `2`: non-referrer leaf image (`.manifest` with `subject = none`, `manifestRefs.isEmpty`)
-* `3`: referrer manifest (`.manifest` with `subject = some _`) or `.referrer` index record
-* `4`: `.blob` (leaves)
+* `3`: referrer leaf manifest (`.manifest` with `subject = some _`)
+* `4`: `.referrer` index record (`r/<repo>:<subject>:<referrer>`)
+* `5`: `.blob` (leaves)
 Every protection edge in `ociProtectedByLive` strictly increases `ociStratum`,
 making self-pinning and cycles of ANY length mathematically impossible! -/
 def ociStratum : OciVariantKind → Nat
@@ -2294,11 +2295,11 @@ def ociStratum : OciVariantKind → Nat
     if mmeta.subject.isSome then 3
     else if mmeta.manifestRefs.isEmpty then 2
     else 1
-  | .referrer _ _ _ _ => 3
-  | .blob _ _ => 4
+  | .referrer _ _ _ _ => 4
+  | .blob _ _ => 5
 
 /-- Dependency protection predicate for OCI compaction retention over `ns = "oci"`.
-Every protection edge strictly increases the 4-stratum OCI DAG rank
+Every protection edge strictly increases the 5-stratum OCI DAG rank
 (`ociStratum u < ociStratum v`):
 * **Deletion tombstones (`v.kind == .tombstone`) and corrupt variants
   (`parseOciVariant v = none`) NEVER protect themselves** and tombstones NEVER
@@ -2308,12 +2309,14 @@ Every protection edge strictly increases the 4-stratum OCI DAG rank
   `parseOciVariant`, EVERY parseable live `ns = "oci"` variant is protected.
   Untrusted entries (`isTrustedVariant u = false`, corrupt OR parseable) have
   ZERO effect on `ociProtectedByLive`!
-* **Strictly acyclic 4-stratum dependency protection:**
-  * Stratum 0 (`.tag`) protects any target `.manifest` (Strata 1–3) or `.referrer` (Stratum 3).
+* **Strictly acyclic 5-stratum dependency protection:**
+  * Stratum 0 (`.tag`) protects any target `.manifest` (Strata 1–3) or `.referrer` (Stratum 4).
   * Stratum 1 (non-referrer index) protects its leaf child manifests (Strata 2–3),
-    its referrers (Stratum 3), and its blobs (Stratum 4).
-  * Stratum 2 (non-referrer leaf image) protects its referrers (Stratum 3) and blobs (Stratum 4).
-  * Stratum 3 (referrer manifest) protects its blobs (Stratum 4).
+    its referrers (Stratum 3 & 4), and its blobs (Stratum 5).
+  * Stratum 2 (non-referrer leaf image) protects its referrers (Stratum 3 & 4) and blobs (Stratum 5).
+  * Stratum 3 (subject-carrying leaf manifest `M`) protects its own `r/<repo>:<S>:<M>`
+    referrer index record (Stratum 4) and its blobs (Stratum 5), preserving `Sound.manifests`
+    even when `S` is absent or expires.
   * Untagged fresh indexes and subject images protect their closures within TTL,
     while expired self-references and detached cycles (`M1 ↔ M2`) NEVER self-pin! -/
 def ociProtectedByLive (isTrustedVariant : Variant → Bool := fun _ => true)
@@ -2339,12 +2342,15 @@ def ociProtectedByLive (isTrustedVariant : Variant → Bool := fun _ => true)
                   (mmeta.manifestRefs.isEmpty && uMeta.manifestRefs.contains digest) ||
                   (mmeta.subject == some d))
               | _ => false
-        | .referrer repo subj _ _ =>
+        | .referrer repo subj ref _ =>
           live.any fun u =>
             u.ns == ociNamespace && u.kind == .live && isTrustedVariant u &&
               match parseOciVariant u with
               | some (.tag r _ target) => r == repo && target == subj
-              | some (.manifest r d uMeta) => r == repo && d == subj && uMeta.subject.isNone
+              | some (.manifest r d uMeta) =>
+                r == repo &&
+                  ((d == subj && uMeta.subject.isNone) ||
+                    (d == ref && uMeta.subject == some subj))
               | _ => false
         | .blob hash _ =>
           live.any fun u =>
@@ -2354,7 +2360,10 @@ def ociProtectedByLive (isTrustedVariant : Variant → Bool := fun _ => true)
               | _ => false
 
 /-- Unified compaction-driven retention policy for OCI under `ns = "oci"`.
-Deletion tombstones carry 0 payload bytes for quota accounting. -/
+Deletion tombstones carry 0 payload bytes for quota accounting, and trusted
+variants (`isTrustedVariant v = true`) receive higher `evictionPriority` (`1`)
+than untrusted variants (`0`), activating priority-gated anti-resurrection and
+untrusted-tombstone non-pinning in `Multimap.Retention`. -/
 def ociRetentionPolicy (ociRet : Multimap.Retention.NsRetention)
     (sizeOf : Variant → Nat)
     (isTrustedVariant : Variant → Bool := fun _ => true) : Multimap.Retention.RetentionPolicy where
@@ -2362,6 +2371,7 @@ def ociRetentionPolicy (ociRet : Multimap.Retention.NsRetention)
   sizeOf := fun v => if v.kind == .tombstone then 0 else sizeOf v
   protectedByLive := ociProtectedByLive isTrustedVariant
   nsRank := fun ns => if ns == ociNamespace then 0 else 1
+  evictionPriority := fun v => if isTrustedVariant v then 1 else 0
 
 /-- `ociRetentionPolicy`'s protection predicate is monotone in the live set. -/
 theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
@@ -2631,11 +2641,10 @@ theorem ociProtected_strict_stratum (isTrustedVariant : Variant → Bool)
         | blob _ _ | referrer _ _ _ _ => cases huMatch
         | tag _ _ _ => simp [ociStratum]
         | manifest r d uMeta =>
-          simp only [Bool.and_eq_true, beq_iff_eq] at huMatch
-          have huSubjFalse : uMeta.subject.isSome = false := by
-            cases hS : uMeta.subject <;> simp [hS] at huMatch ⊢
-          simp only [ociStratum, huSubjFalse, Bool.false_eq_true, ↓reduceIte]
-          split <;> omega
+          simp only [ociStratum]
+          split
+          · omega
+          · split <;> omega
     | blob hash sz =>
       obtain ⟨u, huIn, huCond⟩ := List.any_eq_true.mp hProt
       simp only [Bool.and_eq_true, beq_iff_eq] at huCond
@@ -2949,7 +2958,9 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
       ociProtectedByLive isTrustedVariant live w) ∧
     (∀ ttl, ociRet.ttl = some ttl →
       Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
-      (∀ u ∈ variants, u.kind = .live → u.ns = v.ns → u.key = v.key → v.attestedAt < u.attestedAt) →
+      (∀ u ∈ variants, u.kind = .live → u.ns = v.ns → u.key = v.key →
+        (isTrustedVariant v = true → isTrustedVariant u = true) ∧
+        v.attestedAt < u.attestedAt) →
       v ∉ (Multimap.Retention.planCompactionRetention
             (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
             recalls touches now variants).survivingVariants ∧
@@ -3016,13 +3027,24 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
           have hvAfterTtl := (List.mem_filter.mp hvStep).1
           have hCond := (List.mem_filter.mp hvAfterTtl).2
           have hNoGuard : Multimap.Retention.tombstoneGuardsLive pol live v = false := by
-            simp only [Multimap.Retention.tombstoneGuardsLive, pol, ociRetentionPolicy,
-              hvTomb, beq_self_eq_true, Bool.true_and, List.any_eq_false]
+            simp only [Multimap.Retention.tombstoneGuardsLive, Multimap.Retention.tombstoneBeats,
+              pol, ociRetentionPolicy, hvTomb, beq_self_eq_true, Bool.true_and, List.any_eq_false]
             intro u hu
             simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_and]
             intro hUL hPrio
-            have hGt := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
-            omega
+            have ⟨hTrust, hGt⟩ := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
+            cases hTv : isTrustedVariant v <;> cases hTu : isTrustedVariant u
+            · simp only [hTv, hTu, Bool.false_eq_true, ↓reduceIte] at hPrio
+              rcases hPrio with hLt | ⟨_, hBeat⟩
+              · omega
+              · rcases hBeat with h1 | ⟨hEq, _⟩ <;> omega
+            · simp only [hTv, hTu, Bool.false_eq_true, ↓reduceIte] at hPrio
+              rcases hPrio with hLt | ⟨hEq, _⟩ <;> omega
+            · exact absurd (hTrust hTv) (by simp [hTu])
+            · simp only [hTv, hTu, ↓reduceIte] at hPrio
+              rcases hPrio with hLt | ⟨_, hBeat⟩
+              · omega
+              · rcases hBeat with h1 | ⟨hEq, _⟩ <;> omega
           have hProtF : effPol.protectedByLive live v = false := by
             show (ociProtectedByLive isTrustedVariant live v ||
               Multimap.Retention.tombstoneGuardsLive pol live v) = false
@@ -3039,5 +3061,116 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
       (fun u hu => (List.mem_filter.mp (List.mem_filter.mp hu).1).1) hvSurv
   exact ⟨hSingle, fun hvFix => hSingle (Multimap.Retention.fixpoint_subset_single_pass
     (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants hvFix)⟩
+
+/-- **Stratum-3 Subject Manifest Protects Its Own Referrer Index Record
+(`ociRetention_subject_manifest_protects_referrer_index`):**
+Whenever a surviving live trusted Stratum-3 manifest `manVar`
+(`mmeta.subject = some subjDigest`) is present in `plan.survivingVariants`, its
+own Stratum-4 `r/<repo>:<subjDigest>:<manDigest>` referrer index record
+`idxVar ∈ variants` MUST survive — even when `subjDigest` is absent or expired! -/
+theorem ociRetention_subject_manifest_protects_referrer_index
+    (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool := fun _ => true)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant)
+    {manVar idxVar : Variant} {repo subjDigest manDigest : Bytes}
+    {mmeta : ManifestMeta} {rm : ReferrerMeta}
+    (hIdxMem : idxVar ∈ variants) (hNotRec : isRecalled recalls idxVar = false)
+    (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSupersedes t idxVar = false)
+    (hManNs : manVar.ns = ociNamespace) (hManLive : manVar.kind = .live)
+    (hManTrusted : isTrustedVariant manVar = true)
+    (hManParse : parseOciVariant manVar = some (.manifest repo manDigest mmeta))
+    (hManSubj : mmeta.subject = some subjDigest)
+    (hIdxNs : idxVar.ns = ociNamespace) (hIdxLive : idxVar.kind = .live)
+    (hIdxParse : parseOciVariant idxVar = some (.referrer repo subjDigest manDigest rm)) :
+    (manVar ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants →
+      idxVar ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants) ∧
+    (manVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants →
+      idxVar ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants) := by
+  have mkProt : ∀ {live : List Variant}, manVar ∈ live →
+      ociProtectedByLive isTrustedVariant live idxVar = true := by
+    intro live hMIn
+    unfold ociProtectedByLive
+    simp only [hIdxNs, hIdxLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+      hIdxParse]
+    split
+    · rfl
+    · refine List.any_eq_true.mpr ⟨manVar, hMIn, ?_⟩
+      simp [hManNs, hManLive, hManTrusted, hManParse, hManSubj]
+  have hNotSub : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSubsumesTombstone
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant) t idxVar = false := fun _ _ _ => by
+    simp [Multimap.Retention.tombstoneSubsumesTombstone, hIdxLive]
+  refine ⟨fun hM => ?_, fun hM => ?_⟩
+  · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hIdxMem hNotRec hNotSup hNotSub
+      (mkProt hM)
+  · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hIdxMem hNotRec hNotSup hNotSub
+      (mkProt hM)
+
+/-- **OCI Untrusted-Tombstone Non-Pinning & Cross-Tier Anti-Resurrection
+(`oci_untrusted_tombstone_cannot_pin_trusted`):**
+Because `ociRetentionPolicy` assigns `evictionPriority = 1` to trusted variants
+and `0` to untrusted variants:
+1. An untrusted tombstone `t` (`isTrustedVariant t = false`) can NEVER pin a
+   key whose live variants are trusted (`isTrustedVariant v = true`), and is
+   evicted once its idle TTL expires.
+2. A non-recalled, non-subsumed trusted tombstone `t` (`isTrustedVariant t = true`)
+   ALWAYS outlives any surviving untrusted live variant `v` for `(t.ns, t.key)`,
+   even when `v.attestedAt > t.attestedAt`! -/
+theorem oci_untrusted_tombstone_cannot_pin_trusted
+    (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant) :
+    (∀ t, t.kind = .tombstone → t.ns = ociNamespace → isTrustedVariant t = false →
+      (∀ v ∈ variants, v.kind = .live → v.ns = t.ns → v.key = t.key → isTrustedVariant v = true) →
+      ∀ ttl, ociRet.ttl = some ttl →
+        Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) t + ttl ≤ now →
+        t ∉ (Multimap.Retention.planCompactionRetention
+          (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+          recalls touches now variants).survivingVariants) ∧
+    (∀ t v, t ∈ variants → isRecalled recalls t = false → t.kind = .tombstone →
+      isTrustedVariant t = true →
+      (∀ u ∈ variants, isRecalled recalls u = false →
+        Multimap.Retention.tombstoneSubsumesTombstone
+          (ociRetentionPolicy ociRet sizeOf isTrustedVariant) u t = false) →
+      v ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants →
+      v.kind = .live → v.ns = t.ns → v.key = t.key → isTrustedVariant v = false →
+      t ∈ (Multimap.Retention.planCompactionRetention
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants) := by
+  let pol := ociRetentionPolicy ociRet sizeOf isTrustedVariant
+  refine ⟨?_, ?_⟩
+  · intro t htKind htNs htUntrust hAllTrust ttl hTtl hExp
+    have hUnprot : ∀ live, pol.protectedByLive live t = false := fun live => by
+      simp [pol, ociRetentionPolicy, ociProtectedByLive, htKind]
+    have hHigher : ∀ v ∈ variants, v.kind = .live → v.ns = t.ns → v.key = t.key →
+        pol.evictionPriority t < pol.evictionPriority v := by
+      intro v hv hL hN hK
+      have hTv := hAllTrust v hv hL hN hK
+      simp [pol, ociRetentionPolicy, htUntrust, hTv]
+    have hByNs : (pol.byNs t.ns).ttl = some ttl := by
+      simp [pol, ociRetentionPolicy, htNs, hTtl]
+    exact (Multimap.Retention.untrusted_tombstone_cannot_pin_trusted_key pol recalls touches now
+      variants htKind hUnprot hHigher).2 ttl hByNs hExp
+  · intro t v htMem htNotRec htKind htTrust hNotSub hvSurv hvKind hNs hKey hvUntrust
+    have hLower : pol.evictionPriority v < pol.evictionPriority t := by
+      simp [pol, ociRetentionPolicy, htTrust, hvUntrust]
+    exact Multimap.Retention.trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches
+      now variants (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant)
+      htMem htNotRec htKind hNotSub hvSurv hvKind hNs hKey hLower
 
 end Terrane.Cache.Oci

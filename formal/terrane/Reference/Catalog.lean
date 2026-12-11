@@ -616,8 +616,11 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
     let d := newM.manifest.domain
     let acc := Collect.Catalog.acceptedManifestsIn s d
     let effRec := Collect.Catalog.effectiveRecalls s d
+    let surv := (Multimap.Retention.planCompactionRetention
+      (Multimap.Retention.ttlOnlyPolicy tm.variantTtl) effRec [] s.storeNow
+      (Collect.Catalog.domainVariants s d)).survivingVariants
     let isEvictable (v : Provenance.Variant) : Bool :=
-      decide (v.attestedAt + tm.variantTtl ≤ s.storeNow) || Provenance.isRecalled effRec v
+      Provenance.isRecalled effRec v || !surv.contains v
     decide (s.latestSeq d < newM.manifest.seq) &&
       (s.manifests.all fun m =>
         m.manifest.domain != d || m.manifest.compactorEpoch != newM.manifest.compactorEpoch ||
@@ -636,9 +639,10 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
          Multimap.acceptManifest (some prev.manifest) newM.manifest &&
            (prev.variants.all fun v => newM.variants.contains v || isEvictable v) &&
            (newM.variants.all fun v =>
-             prev.variants.contains v ||
-               s.wals.any fun w =>
-                 w.domain == d && w.variants.contains v && !Provenance.isRecalled effRec v)) &&
+             !Provenance.isRecalled effRec v &&
+               (prev.variants.contains v ||
+                 s.wals.any fun w =>
+                   w.domain == d && w.variants.contains v))) &&
       (s.wals.all fun w =>
         if w.domain == d && decide (w.segment.header.seq ≤ (newM.manifest.watermarkOf w.writer).seq) then
           w.variants.all fun v => newM.variants.contains v || isEvictable v
@@ -1014,6 +1018,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let forgedSrcVariant ← optFieldAs? (α := Bool) j "forgedSrcVariant" false
     let srcIsTombstone ← optFieldAs? (α := Bool) j "srcIsTombstone" false
     let supersedingSrcTombstone ← optFieldAs? (α := Bool) j "supersedingSrcTombstone" false
+    let untrustedSrcTombstone ← optFieldAs? (α := Bool) j "untrustedSrcTombstone" false
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
     let promoterIssuerSecret := if unauthorizedPromoter then "rogue-issuer" else "issuer-secret"
     let promoterWriter := utf8 "promoter-1"
@@ -1072,7 +1077,20 @@ private def runMultimap (j : Json) : Except String Json := do
       (if recallContentInSrc then [⟨.contentDigest srcEntry.contentId, utf8 "compromised-content", now - 10⟩] else []) ++
       (if recallUnsignedInSrc then [⟨.unsignedPayload (Wal.computeUnsignedPayloadHash srcDom srcEntry), utf8 "compromised-payload", now - 10⟩] else []) ++
       (if recallTokenInSrc then [⟨.tokenId srcTokId (now + 5000), utf8 "compromised-token", now - 10⟩] else [])
-    let srcWalVars := if supersedingSrcTombstone then [srcVar, supTombVar] else [srcVar]
+    let untrustedTombVar : Provenance.Variant := {
+      ns := srcEntry.ns, key := srcEntry.key,
+      variantId := mkDigest "src-untrusted-tombstone",
+      contentId := Wal.genesisHash,
+      unsignedPayloadHash := Wal.genesisHash,
+      writerTokenId := mkDigest "untrusted-tok", rawSignature := [],
+      labels := [],
+      attestedAt := now - 10, metadata := [],
+      kind := .tombstone
+    }
+    let srcWalVars :=
+      [srcVar] ++
+        (if supersedingSrcTombstone then [supTombVar] else []) ++
+        (if untrustedSrcTombstone then [untrustedTombVar] else [])
     let srcWal : Collect.Catalog.StoredWal String String :=
       ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50⟩
     let st0 : Collect.Catalog.CatalogState String String := {
@@ -1205,9 +1223,18 @@ private def runMultimap (j : Json) : Except String Json := do
         pn.2.length == Format.Keys.nonceBytes && st0.packs.all fun old => old.id != pn.1.id
     let srcNotTombstoned :=
       srcVar.kind == .live && srcEntry.kind == .live &&
-      !((Collect.Catalog.domainVariants st0 srcDom).any fun t =>
-        t.kind == .tombstone && !Provenance.isRecalled effSrc t &&
-          t.ns == srcVar.ns && t.key == srcVar.key && Provenance.variantBetter t srcVar)
+      ((Collect.Catalog.acceptedManifestsIn st0 srcDom).all fun m =>
+        if manifestLiveBool tm st0 m then
+          m.variants.all fun t =>
+            if Provenance.isRecalled effSrc t then true
+            else !Multimap.Retention.tombstoneSupersedes t srcVar
+        else true) &&
+      (st0.wals.all fun w =>
+        if w.domain == srcDom then
+          w.variants.all fun t =>
+            if Provenance.isRecalled effSrc t then true
+            else !Multimap.Retention.tombstoneSupersedes t srcVar
+        else true)
     let allowed := srcLive && srcBound && notRecalled && segOk && endorsementsOk && writerAndClosureOk && packsOk && srcNotTombstoned
     let st1 := if allowed then Domains.CatalogPromote.promoteApply symbolicHash symbolicAuthScheme
       tm st0 req else st0
