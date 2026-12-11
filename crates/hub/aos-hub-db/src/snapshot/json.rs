@@ -82,6 +82,28 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
             let _ = parse(value)?;
             Ok(Some(PrivateDependencyReason::OpaqueJson))
         }
+        _ if key.starts_with("publication_incarnation:")
+            || key.starts_with("registry_key_roster_floor:") =>
+        {
+            let integer = value
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("snapshot numeric setting is invalid"))?;
+            ensure!(
+                integer.to_string() == value,
+                "snapshot numeric setting is invalid"
+            );
+            Ok(None)
+        }
+        _ if key.starts_with("write_authority_fenced_generation:") => {
+            let integer = value
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("snapshot numeric setting is invalid"))?;
+            ensure!(
+                integer > 0 && integer.to_string() == value,
+                "snapshot numeric setting is invalid"
+            );
+            Ok(None)
+        }
         _ => anyhow::bail!("snapshot instance configuration key is unclassified"),
     }
 }

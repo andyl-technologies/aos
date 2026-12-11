@@ -15,7 +15,7 @@ impl Database {
             snapshot,
             indexed_placement_id,
             image_presence,
-            None,
+            &RegistryIndexInstallFence::default(),
             None,
         )
         .await
@@ -27,7 +27,7 @@ impl Database {
         snapshot: &IndexSnapshot,
         indexed_placement_id: Option<i64>,
         image_presence: Option<(&[VerifiedRegistryImageObject], i64)>,
-        expected_index_generation: Option<Option<i64>>,
+        install_fence: &RegistryIndexInstallFence,
         roster_version: Option<u64>,
     ) -> Result<()> {
         match (
@@ -45,13 +45,22 @@ impl Database {
 
         self.assert_registry_index_mutation_source(registry_id, indexed_placement_id)
             .await?;
-        let existing_index_generation = match expected_index_generation {
+        let existing_index_generation = match install_fence.expected_generation {
             Some(expected) => expected,
             None => self
                 .index_status(registry_id)
                 .await?
                 .map(|status| status.generation),
         };
+        let (install_pre_guards, install_post_pins) =
+            Self::registry_index_install_fence_statements(
+                registry_id,
+                existing_index_generation,
+                install_fence,
+                snapshot.refs_digest.as_deref(),
+                (!snapshot.commit.is_empty()).then_some(snapshot.commit.as_str()),
+                true,
+            )?;
         let effective_roster_version = roster_version.or(snapshot.roster_version);
         let roster_floor_stmts = self
             .key_roster_floor_guard_statements(
@@ -949,10 +958,13 @@ impl Database {
                 )?);
             }
         }
-        let mut checked_stmts = vec![
-            Self::registry_index_mutation_guard(registry_id, indexed_placement_id),
-            index_cas_stmt,
-        ];
+        let mut checked_stmts = vec![Self::registry_index_mutation_guard(
+            registry_id,
+            indexed_placement_id,
+        )];
+        checked_stmts.extend(install_pre_guards);
+        checked_stmts.push(index_cas_stmt);
+        checked_stmts.extend(install_post_pins);
         checked_stmts.extend(roster_floor_stmts);
         if had_container_admin_projections || has_container_admin_projections {
             // Lock and advance oci_registry_state before deleting or inserting
@@ -1069,9 +1081,220 @@ impl Database {
         Ok(())
     }
 
-    /// Fences one index transaction against pointer-writing publication and
-    /// source-topology changes. Abandoned `preparing` publications do not
-    /// modify visible pointers and therefore do not freeze indexing.
+    /// Builds atomic build-owner and publication-head fencing statements for
+    /// installing a registry index snapshot or empty-index marker (`PUB-I1`).
+    ///
+    /// Returns `(pre_guards, post_pin_statements)` where `pre_guards` must run
+    /// under the `registries` row lock before mutating index tables and
+    /// `post_pin_statements` run after `registry_index` has been inserted or
+    /// updated.
+    pub(in crate::db) fn registry_index_install_fence_statements(
+        registry_id: i64,
+        expected_generation: Option<i64>,
+        fence: &RegistryIndexInstallFence,
+        snapshot_refs_digest: Option<&str>,
+        snapshot_commit: Option<&str>,
+        allow_head_pin: bool,
+    ) -> Result<(Vec<CheckedStatement>, Vec<CheckedStatement>)> {
+        let mut pre_guards = Vec::new();
+        let mut post_pins = Vec::new();
+
+        // 1. Build-owner lease fence on `registry_index_build_heads`.
+        if let Some(owner) = &fence.build_owner {
+            crate::db::registry_index_build::validate_registry_index_build_hex(
+                &owner.build_id,
+                "registry index build id",
+                &[32, 64],
+            )?;
+            crate::db::registry_index_build::validate_registry_index_build_hex(
+                &owner.owner_token,
+                "registry index build owner token",
+                &[32],
+            )?;
+            if owner.now < 0 {
+                bail!("registry index build owner timestamp cannot be negative");
+            }
+            if let Some(base_generation) = expected_generation {
+                pre_guards.push(
+                    Statement::new(
+                        "UPDATE registry_index_build_heads
+                            SET resource_version = resource_version
+                          WHERE registry_id = ?1
+                            AND build_id = ?2
+                            AND owner_token = ?3
+                            AND state = 'building'
+                            AND lease_expires_at > ?4
+                            AND base_generation = ?5",
+                        vals![
+                            registry_id,
+                            owner.build_id.as_str(),
+                            owner.owner_token.as_str(),
+                            owner.now,
+                            base_generation
+                        ],
+                    )
+                    .expecting(1),
+                );
+            } else {
+                pre_guards.push(
+                    Statement::new(
+                        "UPDATE registry_index_build_heads
+                            SET resource_version = resource_version
+                          WHERE registry_id = ?1
+                            AND build_id = ?2
+                            AND owner_token = ?3
+                            AND state = 'building'
+                            AND lease_expires_at > ?4",
+                        vals![
+                            registry_id,
+                            owner.build_id.as_str(),
+                            owner.owner_token.as_str(),
+                            owner.now
+                        ],
+                    )
+                    .expecting(1),
+                );
+            }
+        } else {
+            let now = unix_now();
+            pre_guards.push(
+                Statement::new(
+                    "UPDATE registries
+                        SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM registry_index_build_heads build
+                           WHERE build.registry_id = ?1
+                             AND build.state = 'building'
+                             AND build.lease_expires_at > ?2
+                        )",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
+            );
+        }
+
+        // 2. Publication-head pin against `registry_publication_state` and
+        //    `registry_publications`.
+        match &fence.expected_publication_id {
+            Some(Some(publication_id)) => {
+                validate_key_bytes(publication_id, "expected publication id", 64)?;
+                if !allow_head_pin {
+                    bail!(
+                        "cannot mark registry index empty while a committed publication head exists"
+                    );
+                }
+                let head_guard = match (snapshot_refs_digest, snapshot_commit) {
+                    (Some(refs_digest), Some(commit)) => Statement::new(
+                        "UPDATE registry_publication_state
+                            SET updated_at = updated_at
+                          WHERE registry_id = ?1
+                            AND current_publication_id = ?2
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = ?2
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'ready'
+                                 AND pub.refs_digest = ?3
+                                 AND (pub.default_commit IS NULL OR pub.default_commit = ?4)
+                            )",
+                        vals![registry_id, publication_id.as_str(), refs_digest, commit],
+                    )
+                    .expecting(1),
+                    (Some(refs_digest), None) => Statement::new(
+                        "UPDATE registry_publication_state
+                            SET updated_at = updated_at
+                          WHERE registry_id = ?1
+                            AND current_publication_id = ?2
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = ?2
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'ready'
+                                 AND pub.refs_digest = ?3
+                            )",
+                        vals![registry_id, publication_id.as_str(), refs_digest],
+                    )
+                    .expecting(1),
+                    (None, Some(commit)) => Statement::new(
+                        "UPDATE registry_publication_state
+                            SET updated_at = updated_at
+                          WHERE registry_id = ?1
+                            AND current_publication_id = ?2
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = ?2
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'ready'
+                                 AND (pub.default_commit IS NULL OR pub.default_commit = ?3)
+                            )",
+                        vals![registry_id, publication_id.as_str(), commit],
+                    )
+                    .expecting(1),
+                    (None, None) => Statement::new(
+                        "UPDATE registry_publication_state
+                            SET updated_at = updated_at
+                          WHERE registry_id = ?1
+                            AND current_publication_id = ?2
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = ?2
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'ready'
+                            )",
+                        vals![registry_id, publication_id.as_str()],
+                    )
+                    .expecting(1),
+                };
+                pre_guards.push(head_guard);
+                post_pins.push(
+                    Statement::new(
+                        "INSERT INTO registry_index_publication_state
+                           (registry_id, publication_id)
+                         VALUES (?1, ?2)
+                         ON CONFLICT(registry_id) DO UPDATE SET
+                           publication_id = excluded.publication_id",
+                        vals![registry_id, publication_id.as_str()],
+                    )
+                    .unchecked(),
+                );
+            }
+            Some(None) => {
+                pre_guards.push(
+                    Statement::new(
+                        "UPDATE registries
+                            SET updated_at = updated_at
+                          WHERE id = ?1
+                            AND NOT EXISTS (
+                              SELECT 1 FROM registry_publication_state ps
+                               WHERE ps.registry_id = ?1
+                                 AND ps.current_publication_id IS NOT NULL
+                            )",
+                        vals![registry_id],
+                    )
+                    .expecting(1),
+                );
+                if allow_head_pin {
+                    post_pins.push(
+                        Statement::new(
+                            "DELETE FROM registry_index_publication_state
+                              WHERE registry_id = ?1",
+                            vals![registry_id],
+                        )
+                        .unchecked(),
+                    );
+                }
+            }
+            None => {}
+        }
+
+        Ok((pre_guards, post_pins))
+    }
+
+    /// Fences one index transaction against pointer-writing publication,
+    /// post-restore quarantine, and source-topology changes. Abandoned
+    /// `preparing` publications do not modify visible pointers and therefore
+    /// do not freeze indexing.
     pub(in crate::db) fn registry_index_mutation_guard(
         registry_id: i64,
         indexed_placement_id: Option<i64>,
@@ -1080,6 +1303,11 @@ impl Database {
             Some(placement_id) => Statement::new(
                 "UPDATE registries SET updated_at = updated_at
                  WHERE id = ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
                    AND NOT EXISTS (
                      SELECT 1 FROM registry_publications publication
                      WHERE publication.registry_id = registries.id
@@ -1107,6 +1335,11 @@ impl Database {
             None => Statement::new(
                 "UPDATE registries SET updated_at = updated_at
                  WHERE id = ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
                    AND NOT EXISTS (
                      SELECT 1 FROM registry_publications publication
                      WHERE publication.registry_id = registries.id

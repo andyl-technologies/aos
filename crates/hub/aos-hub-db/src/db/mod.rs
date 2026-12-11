@@ -456,6 +456,12 @@ mod external_copy;
 mod mirror_imports;
 mod mirror_publication;
 mod native_direct_upload;
+mod publication_restore;
+pub(crate) use publication_restore::write_authority_fenced_generation_config_key;
+pub use publication_restore::{
+    PUBLICATION_INCARNATION_CONFIG_PREFIX, RegistryPostRestoreEvidence, RegistryPostRestoreReport,
+    WRITE_AUTHORITY_FENCED_GENERATION_CONFIG_PREFIX, format_incarnation_publish_lease_token,
+};
 mod publish_lease;
 pub use publish_lease::DEFAULT_ABANDONED_PUBLICATION_TTL_SECS;
 mod registry_accounting;

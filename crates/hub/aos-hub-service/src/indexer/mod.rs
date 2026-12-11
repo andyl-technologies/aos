@@ -185,6 +185,23 @@ pub async fn index_and_record_from_placement(
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
 ) -> Result<IndexOutcome> {
+    index_and_record_with_build_owner(db, fetch, registry, indexed_placement_id, None).await
+}
+
+/// Indexes a registry from one known placement under an optional active
+/// `registry_index_build_heads` lease `(build_id, owner_token)` (`PUB-I1`) and
+/// records the resulting state.
+///
+/// # Errors
+///
+/// Returns the indexing error after recording it.
+pub async fn index_and_record_with_build_owner(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+) -> Result<IndexOutcome> {
     if db.registry_has_active_publication(registry.id).await? {
         return Ok(pending_outcome());
     }
@@ -192,7 +209,9 @@ pub async fn index_and_record_from_placement(
         .index_status(registry.id)
         .await?
         .map_or(0, |status| status.generation);
-    match index_registry(db, fetch, registry, indexed_placement_id).await {
+    match index_registry_with_build_owner(db, fetch, registry, indexed_placement_id, build_owner)
+        .await
+    {
         Ok(outcome) => Ok(outcome),
         Err(err) => {
             let detail = format!("{err:#}");
@@ -281,6 +300,25 @@ pub async fn index_registry(
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
 ) -> Result<IndexOutcome> {
+    index_registry_with_build_owner(db, fetch, registry, indexed_placement_id, None).await
+}
+
+/// Indexes one registry under an optional active `registry_index_build_heads`
+/// lease `(build_id, owner_token)` (`PUB-I1`), pinning installation to both
+/// the pre-fetch `registry_index.generation` and
+/// `registry_publication_state.current_publication_id`.
+///
+/// # Errors
+///
+/// Returns an error if surface reads, signature/tree verification, build-owner
+/// fencing, publication-head pinning, or persistence fail.
+pub async fn index_registry_with_build_owner(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+) -> Result<IndexOutcome> {
     let span = tracing::info_span!(
         "registry_index",
         index_run = %uuid::Uuid::new_v4().simple(),
@@ -288,7 +326,9 @@ pub async fn index_registry(
         placement_id = ?indexed_placement_id,
     );
     async {
-        let outcome = index_registry_with_leases(db, fetch, registry, indexed_placement_id).await;
+        let outcome =
+            index_registry_with_leases(db, fetch, registry, indexed_placement_id, build_owner)
+                .await;
         tracing::info!(success = outcome.is_ok(), "registry index run completed");
         outcome
     }
@@ -302,6 +342,7 @@ async fn index_registry_with_leases(
     fetch: &dyn SurfaceFetch,
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
 ) -> Result<IndexOutcome> {
     let mut snapshot_leases = Vec::new();
     let outcome = index_registry_inner(
@@ -309,6 +350,7 @@ async fn index_registry_with_leases(
         fetch,
         registry,
         indexed_placement_id,
+        build_owner,
         &mut snapshot_leases,
     )
     .await;

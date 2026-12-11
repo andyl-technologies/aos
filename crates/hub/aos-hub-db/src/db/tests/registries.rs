@@ -1975,3 +1975,402 @@ async fn pointer_fence_and_watermark_restore_enforce_head_lease_and_verified_pre
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn index_install_fences_build_owner_and_pins_current_publication_head() {
+    use crate::db::{
+        NewRegistryPublication, NewSurfacePlacementSpec, RegistryIndexBuildClaim,
+        RegistryIndexBuildOwnerFence, RegistryIndexInstallFence, RegistryPublicationManifestObject,
+        SetRegistryPublicationPlacement, SurfaceTarget,
+    };
+
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("index-head-pin", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/index-head-pin"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "index-head-pin".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Commit pub-1 as authoritative head.
+    let commit1 = "1".repeat(40);
+    let refs1 = "a".repeat(64);
+    let hash1 = "b".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-1".into(),
+        registry_id,
+        generation: "gen-1".into(),
+        manifest_digest: "c".repeat(64),
+        refs_digest: refs1.clone(),
+        default_commit: Some(commit1.clone()),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-1",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash1.clone(),
+            expected_size: 10,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let head_obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+        .await
+        .unwrap()
+        .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-1".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 10,
+    })
+    .await
+    .unwrap();
+    db.record_registry_publication_object_presence(
+        "pub-1",
+        head_obj.id,
+        placement.id,
+        &hash1,
+        10,
+        Some("\"etag-1\""),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.advance_registry_publication("pub-1", "preparing", "writing_pointers", 11)
+            .await
+            .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let p = db
+        .begin_registry_pointer_advance(
+            "pub-1",
+            p.id,
+            p.resource_version,
+            p.watermark_resource_version.unwrap(),
+            11,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        "pub-1",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        12,
+    )
+    .await
+    .unwrap();
+    let state = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, "pub-1", state.resource_version, 13)
+        .await
+        .unwrap();
+
+    // Claim a build lease on `registry_index_build_heads`.
+    let build_id = "1".repeat(32);
+    let now = aos_hub_model::clock::now_unix_secs();
+    let RegistryIndexBuildClaim::Acquired {
+        owner_token,
+        base_generation,
+        ..
+    } = db
+        .claim_registry_index_build(registry_id, &build_id, now, 300)
+        .await
+        .unwrap()
+    else {
+        panic!("expected index build claim");
+    };
+
+    let snap_pub1 = IndexSnapshot {
+        commit: commit1.clone(),
+        name: "Indexed pub-1".into(),
+        refs_digest: Some(refs1.clone()),
+        ..Default::default()
+    };
+
+    // Unowned install while an active build lease exists is refused.
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: None,
+            },
+        )
+        .await
+        .is_err(),
+        "unowned install must be refused while a live build lease holds the registry"
+    );
+
+    // Wrong owner token or expired build lease is refused.
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: "f".repeat(32),
+                    now,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: owner_token.clone(),
+                    now: now + 600,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Snapshot with mismatched refs_digest or mismatched publication head is refused.
+    let wrong_refs_snap = IndexSnapshot {
+        commit: commit1.clone(),
+        name: "Wrong refs".into(),
+        refs_digest: Some("9".repeat(64)),
+        ..Default::default()
+    };
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &wrong_refs_snap,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: owner_token.clone(),
+                    now,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Marking empty while a committed publication head exists is refused.
+    assert!(
+        db.mark_index_empty_from_placement_fenced(
+            registry_id,
+            placement.id,
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: owner_token.clone(),
+                    now,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Exact build owner + head pin succeeds and records `registry_index_publication_state`.
+    db.apply_snapshot_from_placement_fenced(
+        registry_id,
+        &snap_pub1,
+        Some(placement.id),
+        &RegistryIndexInstallFence {
+            expected_generation: Some(Some(base_generation)),
+            expected_publication_id: Some(Some("pub-1".into())),
+            build_owner: Some(RegistryIndexBuildOwnerFence {
+                build_id: build_id.clone(),
+                owner_token: owner_token.clone(),
+                now,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.registry_index_publication_id(registry_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("pub-1")
+    );
+
+    // Commit pub-2 as the newer head, then confirm an index build pinned to
+    // stale pub-1 is refused even with a valid build lease!
+    let status1 = db.index_status(registry_id).await.unwrap().unwrap();
+    db.complete_registry_index_build(
+        registry_id,
+        &build_id,
+        &owner_token,
+        base_generation,
+        base_generation + 1,
+        status1.generation,
+        status1.content_digest.as_deref(),
+        now + 1,
+    )
+    .await
+    .unwrap();
+
+    let commit2 = "2".repeat(40);
+    let refs2 = "e".repeat(64);
+    let hash2 = "d".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-2".into(),
+        registry_id,
+        generation: "gen-2".into(),
+        manifest_digest: "f".repeat(64),
+        refs_digest: refs2.clone(),
+        default_commit: Some(commit2.clone()),
+        parent_publication_id: Some("pub-1".into()),
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-2",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash2.clone(),
+            expected_size: 12,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-2".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 20,
+    })
+    .await
+    .unwrap();
+    db.record_registry_publication_object_presence(
+        "pub-2",
+        head_obj.id,
+        placement.id,
+        &hash2,
+        12,
+        Some("\"etag-2\""),
+        20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.advance_registry_publication("pub-2", "preparing", "writing_pointers", 21)
+            .await
+            .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let p = db
+        .begin_registry_pointer_advance(
+            "pub-2",
+            p.id,
+            p.resource_version,
+            p.watermark_resource_version.unwrap(),
+            21,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        "pub-2",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        22,
+    )
+    .await
+    .unwrap();
+    let state = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, "pub-2", state.resource_version, 23)
+        .await
+        .unwrap();
+
+    let build2 = "2".repeat(32);
+    let RegistryIndexBuildClaim::Acquired {
+        owner_token: owner2,
+        base_generation: base2,
+        ..
+    } = db
+        .claim_registry_index_build(registry_id, &build2, now + 2, 300)
+        .await
+        .unwrap()
+    else {
+        panic!("expected second build claim");
+    };
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base2)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build2.clone(),
+                    owner_token: owner2.clone(),
+                    now: now + 2,
+                }),
+            },
+        )
+        .await
+        .is_err(),
+        "stale index install built against superseded pub-1 must be refused after pub-2 committed"
+    );
+}
