@@ -1,15 +1,16 @@
 import Lean.Data.Json
 import Terrane.Store
-import Terrane.Publish
+import Terrane.Procedure
 import Terrane.Collect.Check
 import Terrane.Tiers
 
 /-!
 # Reference commands: Storage
 
-`publish`, `collect`, and `tiers`: the publication procedure, the collector
-protocol, and reads and writes through tiers. Objects, packs, refs, and
-writers are named by strings. The object graph is given as a list of
+`publish`, `collect`, and `tiers`: pack planning (`Procedure.packPlan`), the
+unified catalog collector checker (`Terrane.Collect.Check` over
+`Terrane.Collect.Catalog`), and reads and writes through tiers. Objects and
+packs are named by strings. The object graph is given as a list of
 `{"id": S, "refs": [S, ...]}`; an object missing from the list references
 nothing.
 -/
@@ -35,6 +36,9 @@ def optionJson : Option String → Json
 def stringsJson (items : List String) : Json :=
   Json.arr (items.map Json.str).toArray
 
+def utf8 (s : String) : Bytes :=
+  s.toUTF8.toList
+
 /-- The graph a list of `{"id", "refs"}` describes, and enough fuel to walk
 it: one round more than the identifiers it names. -/
 def parseGraph (entries : List Json) : Except String (Graph String × Nat) := do
@@ -45,32 +49,39 @@ def parseGraph (entries : List Json) : Except String (Graph String × Nat) := do
 
 /-! ## `publish`
 
-```text
-input:  {"objects": [{"id": S, "refs": [S, ...], "data": B}, ...],
-         "present": [S, ...],
-         "ref": S, "expect": S | null, "commit": S,
-         "crash": N | null}
-output: {"effects": [{"op": "putPack" | "putIndex", "members": [S, ...]}
-                     | {"op": "swapRef", "ref": S, "expect": S | null, "commit": S}, ...],
-         "performed": N,
-         "packs": [[S, ...], ...], "indexes": [[S, ...], ...],
-         "head": S | null,
-         "residue": [[S, ...], ...]}
-```
-
-`objects` are the objects of the commit being published; `data` marks
-chunks. `present` are the objects `has` answers yes for; before the
-procedure they sit in one indexed pack, and `ref` holds `expect`. `crash` is
-the number of effects that reach the store before the writer dies; `null`
-runs them all. The output is the procedure's effects in order, how many were
-performed, the store afterwards, and `residue`: the packs holding nothing
-the ref reaches. -/
+Exercises `Procedure.packPlan` (splitting missing objects into data and
+metadata packs, omitting empty packs) and replays the resulting pack/index/swap
+sequence up to an optional `crash` point. -/
 
 namespace Publish
 
-open Terrane.Publish
+inductive SimEffect where
+  | putPack (members : List String)
+  | putIndex (members : List String)
+  | swapRef (ref : String) (expect : Option String) (commit : String)
 
-def effectJson : Effect String String → Json
+structure SimState where
+  packs : List (List String)
+  indexes : List (List String)
+  refs : String → Option String
+
+def simHeld (s : SimState) (o : String) : Bool :=
+  s.indexes.any fun members => s.packs.contains members && members.contains o
+
+def simApply (g : Graph String) (fuel : Nat) (s : SimState) : SimEffect → SimState
+  | .putPack members =>
+    if s.packs.contains members then s else { s with packs := s.packs ++ [members] }
+  | .putIndex members =>
+    if s.indexes.contains members then s else { s with indexes := s.indexes ++ [members] }
+  | .swapRef r expect c =>
+    let ok :=
+      decide (s.refs r = expect) &&
+        match closure? g fuel [c] with
+        | some objs => objs.all (simHeld s)
+        | none => false
+    if ok then { s with refs := fun x => if x = r then some c else s.refs x } else s
+
+def effectJson : SimEffect → Json
   | .putPack members => Json.mkObj [("op", "putPack"), ("members", stringsJson members)]
   | .putIndex members => Json.mkObj [("op", "putIndex"), ("members", stringsJson members)]
   | .swapRef ref expect commit =>
@@ -86,157 +97,338 @@ def run (j : Json) : Except String Json := do
   let ref ← j.getObjValAs? String "ref"
   let expect := optional String j "expect"
   let commit ← j.getObjValAs? String "commit"
-  let effects := procedure (fun o => data.contains o) (fun o => present.contains o) objects ref
-    expect commit
+  let planned := Procedure.packPlan (fun o => data.contains o) (fun o => present.contains o) objects
+  let effects : List SimEffect :=
+    (planned.flatMap fun members => [.putPack members, .putIndex members]) ++
+      [.swapRef ref expect commit]
   let performed := (optional Nat j "crash").getD effects.length
   let stored := if present.isEmpty then [] else [present]
-  let initial : State String String :=
+  let initial : SimState :=
     { packs := stored, indexes := stored, refs := fun r => if r = ref then expect else none }
-  let final := Terrane.Publish.run g fuel initial (effects.take performed)
+  let final := (effects.take performed).foldl (simApply g fuel) initial
   let head := final.refs ref
   let reached := (closure? g fuel head.toList).getD []
+  let residue := final.packs.filter fun members => members.all fun o => !reached.contains o
   return Json.mkObj
     [("effects", Json.arr (effects.map effectJson).toArray),
      ("performed", toJson (min performed effects.length)),
      ("packs", Json.arr (final.packs.map stringsJson).toArray),
      ("indexes", Json.arr (final.indexes.map stringsJson).toArray),
      ("head", optionJson head),
-     ("residue", Json.arr ((residue final reached).map stringsJson).toArray)]
+     ("residue", Json.arr (residue.map stringsJson).toArray)]
 
 end Publish
 
 /-! ## `collect`
 
-```text
-input:  {"graph": [{"id": S, "refs": [S, ...]}, ...],
-         "timing": {"window": N, "grace": N, "delay": N, "skew": N, "listLag": N},
-         "state": {"now": N, "lease": N,
-                   "packs": [{"id": S, "members": [S, ...], "born": N, "tombstone": N | null}, ...],
-                   "refs": [REF, ...],
-                   "writers": [{"id": S, "first": N, "known": [S, ...], "seen": [S, ...]}, ...],
-                   "mark": {"taken": N, "live": [S, ...]} | null},
-         "steps": [STEP, ...]}
-REF:    {"name": S, "created": N, "head": S | null,
-         "retired": [{"commit": S, "at": N}, ...]}
-STEP:   {"op": "has", "writer": S, "object": S}
-      | {"op": "read", "writer": S, "ref": S}
-      | {"op": "upload", "writer": S, "pack": S, "members": [S, ...]}
-      | {"op": "commit", "writer": S, "ref": S, "expect": S | null, "commit": S,
-         "descends": B}
-      | {"op": "abandon", "writer": S}
-      | {"op": "unref", "ref": S}
-      | {"op": "mark", "epoch": N, "live": [S, ...]}
-      | {"op": "mark", "epoch": N}
-      | {"op": "tombstone" | "restore" | "delete", "epoch": N, "pack": S}
-      | {"op": "compact", "epoch": N, "pack": S, "members": [S, ...]}
-      | {"op": "takeover"}
-      | {"op": "tick", "elapsed": N}
-output: {"steps": [{"accepted": true} | {"accepted": false, "reason": R}, ...],
-         "now": N, "lease": N,
-         "packs": [{"id": S, "members": [S, ...], "born": N, "tombstone": N | null}, ...],
-         "refs": [REF, ...],
-         "resolvable": [S, ...], "readable": [S, ...]}
-```
-
-`timing` may be omitted; the deployed constants apply. Fields of `state`
-other than `now` may be omitted and are then empty. A `read` step reads
-whatever the ref holds. `descends` may be omitted and is then false. A `mark` step without `live` takes the model's own
-mark of every ref, retained values included. A refused step changes
-nothing and the steps after it still run. `R` is the name of a
-`Terrane.Collect.Refusal`. `resolvable` lists the objects `has` answers yes
-for at the end, and `readable` the objects some pack holds. -/
+Replays a sequence of `Terrane.Collect.Catalog.CatalogEvent` steps through the
+decidable verifier `Terrane.Collect.Check.replay` (sound and complete for
+`CatalogAllowed`), reporting each step's verdict and the resulting state. -/
 
 namespace Collect
 
-open Terrane.Collect
+open Terrane.Collect.Catalog
+open Terrane.Collect.Check
 
-abbrev St := State String String String String
+abbrev St := CatalogState String String
 
-def parseTiming (j : Json) : Except String Timing := do
+def mkDigest (s : String) : Digest :=
+  ⟨Blake3.hash256 (utf8 s)⟩
+
+def symbolicHash : Hash :=
+  fun k bs => ⟨Blake3.hash256 (Ident.domain k ++ 0x00 :: bs)⟩
+
+def symbolicAuthScheme : Authz.Scheme where
+  encode
+    | .root r =>
+      Cbor.encode (.array [.uint 0, .bytes r.subject, .uint r.expiry, .bytes r.holder])
+    | .block prev b =>
+      Cbor.encode (.array [.uint 1, .bytes prev, .uint b.caveats.length])
+    | .request prev act =>
+      Cbor.encode (.array [.uint 2, .bytes prev, .uint (if act.domain == .public then 0 else 1)])
+  verify _ _ _ := true
+
+def parseDomain (s : String) : Domains.Domain :=
+  if s == "public" then .public
+  else if s.startsWith "private:" then .«private» (utf8 (s.drop 8).toString)
+  else .«private» (utf8 s)
+
+def domainStr : Domains.Domain → String
+  | .public => "public"
+  | .«private» name => "private:" ++ String.fromUTF8! (ByteArray.mk name.toArray)
+
+def parseTiming (j : Json) : Except String CatalogTiming := do
   match j.getObjVal? "timing" with
-  | .error _ => return Timing.standard
+  | .error _ | .ok .null => return CatalogTiming.standard
   | .ok t =>
-    return { window := ← t.getObjValAs? Nat "window", grace := ← t.getObjValAs? Nat "grace",
-             delay := ← t.getObjValAs? Nat "delay", skew := ← t.getObjValAs? Nat "skew",
-             listLag := ← t.getObjValAs? Nat "listLag" }
+    return {
+      writerTtl := ← t.getObjValAs? Nat "writerTtl"
+      readerTtl := ← t.getObjValAs? Nat "readerTtl"
+      listLag := ← t.getObjValAs? Nat "listLag"
+      grace := ← t.getObjValAs? Nat "grace"
+      variantTtl := (optional Nat t "variantTtl").getD CatalogTiming.standard.variantTtl
+    }
 
 def parsePack (j : Json) : Except String (Pack String String) := do
-  return { id := ← j.getObjValAs? String "id", members := listed String j "members",
-           born := ← j.getObjValAs? Nat "born", tombstone := optional Nat j "tombstone" }
+  return {
+    id := ← j.getObjValAs? String "id"
+    members := listed String j "members"
+    born := ← j.getObjValAs? Nat "born"
+    tombstone := optional Nat j "tombstone"
+  }
 
-def parseRef (j : Json) : Except String (Ref String String) := do
-  let retired ← (listed Json j "retired").mapM fun entry => do
-    return (← entry.getObjValAs? String "commit", ← entry.getObjValAs? Nat "at")
-  return { name := ← j.getObjValAs? String "name", created := ← j.getObjValAs? Nat "created",
-           head := optional String j "head", retired := retired }
+def parseWatermarks (j : Json) (key : String) : Except String (List (Bytes × Wal.Watermark)) := do
+  (listed Json j key).mapM fun entry => do
+    let w := utf8 (← entry.getObjValAs? String "writer")
+    let seq ← entry.getObjValAs? Nat "seq"
+    let h := mkDigest (s!"wm-{seq}")
+    return (w, ⟨seq, h⟩)
+
+def defaultCatalogId : Bytes := List.replicate 16 0xAA
+
+def mkManifest (dom : Domains.Domain) (epoch seq : Nat) (wms : List (Bytes × Wal.Watermark))
+    (recallRoot : Digest) (prevSeq : Nat := 0) (prevHash : Digest := Wal.genesisHash) :
+    Multimap.Manifest :=
+  { catalogId := defaultCatalogId
+    domain := dom
+    seq := seq
+    prevSeq := prevSeq
+    prevManifestHash := prevHash
+    compactorEpoch := epoch
+    treeRoot := mkDigest s!"root-{epoch}-{seq}"
+    packDirRoot := mkDigest s!"pd-{epoch}-{seq}"
+    recallRoot := recallRoot
+    watermarks := wms
+    createdAt := seq }
+
+partial def parseManifest (j : Json) : Except String (StoredManifest String String) := do
+  let dom := parseDomain ((optional String j "domain").getD "public")
+  let epoch := (optional Nat j "compactorEpoch").getD 1
+  let seq ← j.getObjValAs? Nat "seq"
+  let (prevSeq, prevHash) ← match j.getObjVal? "prevManifest" with
+    | .ok (.obj pm) =>
+      let prev ← parseManifest (.obj pm)
+      pure (prev.manifest.seq, Multimap.manifestHash prev.manifest)
+    | _ =>
+      let ps := (optional Nat j "prevSeq").getD (if seq == 1 then 0 else seq - 1)
+      let ph := (optional String j "prevManifestHash").map mkDigest |>.getD Wal.genesisHash
+      pure (ps, ph)
+  let wms ← parseWatermarks j "watermarks"
+  let recallRoot := (optional String j "recallRoot").map mkDigest |>.getD (Provenance.RecallSet.mk []).root
+  return {
+    manifest := mkManifest dom epoch seq wms recallRoot prevSeq prevHash
+    packs := listed String j "packs"
+    objects := listed String j "objects"
+    variants := []
+    createdAt := (optional Nat j "createdAt").getD 0
+  }
+
+def mkWalSegment (dom : Domains.Domain) (writer : Bytes) (seq baseL1 expiry : Nat)
+    (deltaPacks : List (String × Bytes)) : Wal.Segment :=
+  let root : Authz.RootBlock := ⟨utf8 "writer", [], expiry, List.replicate 32 0x11, []⟩
+  let tok : Authz.Token := ⟨root, List.replicate 64 0x22, []⟩
+  { header := {
+      catalogId := defaultCatalogId
+      domain := dom
+      writerId := writer
+      seq := seq
+      prevWalHash := Wal.genesisHash
+      baseL1Epoch := baseL1
+      token := tok
+      segmentMerkleRoot := Wal.genesisHash
+      deltaPacks := deltaPacks.map fun pn => (mkDigest pn.1, pn.2)
+      filterSummary := []
+      signer := []
+      signature := []
+    }
+    entries := [] }
+
+def parseWal (j : Json) : Except String (StoredWal String String) := do
+  let dom := parseDomain ((optional String j "domain").getD "public")
+  let writer := utf8 (← j.getObjValAs? String "writer")
+  let seq ← j.getObjValAs? Nat "seq"
+  let baseL1 := (optional Nat j "baseL1Epoch").getD 0
+  let expiry := (optional Nat j "tokenExpiry").getD 999999
+  let deltas := (listed String j "deltaPacks").map fun pid => (pid, List.replicate Format.Keys.nonceBytes 0x42)
+  return {
+    domain := dom
+    writer := writer
+    segment := mkWalSegment dom writer seq baseL1 expiry deltas
+    baseL1Epoch := baseL1
+    contentIds := listed String j "contentIds"
+    variants := []
+    deltaPacks := deltas
+    writerStartedAt := (optional Nat j "writerStartedAt").getD 0
+    createdAt := (optional Nat j "createdAt").getD 0
+  }
+
+def parseMark (j : Json) : Except String (CatalogMark String String) := do
+  let liveDelta := (listed String j "liveDeltaPacks").map fun pid =>
+    (pid, List.replicate Format.Keys.nonceBytes 0x42)
+  let liveEpochs ← (listed Json j "liveEpochs").mapM fun e => do
+    return (parseDomain ((optional String e "domain").getD "public"),
+      ← e.getObjValAs? Nat "compactorEpoch", ← e.getObjValAs? Nat "seq")
+  let liveWalBase ← (listed Json j "liveWalBaseSeqs").mapM fun e => do
+    return (parseDomain ((optional String e "domain").getD "public"), ← e.getObjValAs? Nat "seq")
+  return {
+    taken := ← j.getObjValAs? Nat "taken"
+    live := listed String j "live"
+    liveDeltaPacks := liveDelta
+    liveEpochs := liveEpochs
+    liveWalBaseSeqs := liveWalBase
+  }
 
 def parseState (j : Json) : Except String St := do
+  let packs ← (listed Json j "packs").mapM parsePack
+  let manifests ← (listed Json j "manifests").mapM parseManifest
+  let wals ← (listed Json j "wals").mapM parseWal
   let writers ← (listed Json j "writers").mapM fun w => do
-    return (← w.getObjValAs? String "id",
-      ({ first := ← w.getObjValAs? Nat "first", known := listed String w "known",
-         seen := listed String w "seen" } : Writer String))
+    return ({
+      domain := parseDomain ((optional String w "domain").getD "public")
+      writerId := utf8 (← w.getObjValAs? String "writer")
+      tokenId := mkDigest ((optional String w "tokenId").getD "tok")
+      baseL1Epoch := (optional Nat w "baseL1Epoch").getD 0
+      startedAt := ← w.getObjValAs? Nat "startedAt"
+      deduped := listed String w "deduped"
+    } : ActiveWriter String)
+  let readers ← (listed Json j "readers").mapM fun r => do
+    return ({
+      domain := parseDomain ((optional String r "domain").getD "public")
+      manifestEpoch := (optional Nat r "manifestEpoch").getD 1
+      manifestSeq := ← r.getObjValAs? Nat "manifestSeq"
+      loadedAt := ← r.getObjValAs? Nat "loadedAt"
+    } : ActiveReader)
   let mark ← match j.getObjVal? "mark" with
-    | .ok (.obj m) =>
-      pure (some ({ taken := ← (Json.obj m).getObjValAs? Nat "taken",
-                    live := listed String (Json.obj m) "live" } : Mark String))
+    | .ok (.obj m) => some <$> parseMark (.obj m)
     | _ => pure none
-  return { packs := ← (listed Json j "packs").mapM parsePack
-           refs := ← (listed Json j "refs").mapM parseRef
-           writers := fun w => writers.lookup w
-           lease := (optional Nat j "lease").getD 0
-           mark := mark
-           now := ← j.getObjValAs? Nat "now" }
+  let probes ← (listed Json j "probes").mapM fun pr => do
+    return (utf8 (← pr.getObjValAs? String "key"), ← pr.getObjValAs? Nat "createdAt")
+  let latestPairs ← (listed Json j "latestSeq").mapM fun e => do
+    return (parseDomain (← e.getObjValAs? String "domain"), ← e.getObjValAs? Nat "seq")
+  let epochPairs ← (listed Json j "compactorEpoch").mapM fun e => do
+    return (parseDomain (← e.getObjValAs? String "domain"), ← e.getObjValAs? Nat "epoch")
+  let derivedLatest (d : Domains.Domain) : Nat :=
+    (manifests.filter fun m => m.manifest.domain == d).foldl (fun acc m => max acc m.manifest.seq) 0
+  let derivedEpoch (d : Domains.Domain) : Nat :=
+    (manifests.filter fun m => m.manifest.domain == d).foldl
+      (fun acc m => max acc m.manifest.compactorEpoch) 0
+  return {
+    packs := packs
+    manifests := manifests
+    wals := wals
+    writers := writers
+    readers := readers
+    probes := probes
+    lease := (optional Nat j "lease").getD 0
+    compactorEpoch := fun d => (epochPairs.lookup d).getD (derivedEpoch d)
+    mark := mark
+    markStarted := optional Nat j "markStarted"
+    latestSeq := fun d => (latestPairs.lookup d).getD (derivedLatest d)
+    storeNow := ← j.getObjValAs? Nat "now"
+  }
 
-def parseStep (j : Json) : Except String (Input String String String String) := do
+def parseStep (j : Json) : Except String (Input String String) := do
   let op ← j.getObjValAs? String "op"
-  let text := fun key => j.getObjValAs? String key
-  let number := fun key => j.getObjValAs? Nat key
+  let dom := parseDomain ((optional String j "domain").getD "public")
   match op with
-  | "has" => return .event (.has (← text "writer") (← text "object"))
-  | "read" => return .readRef (← text "writer") (← text "ref")
-  | "upload" => return .event (.upload (← text "writer") (← text "pack") (listed String j "members"))
-  | "commit" =>
-    return .event (.commit (← text "writer") (← text "ref") (optional String j "expect")
-      (← text "commit") ((optional Bool j "descends").getD false))
-  | "abandon" => return .event (.abandon (← text "writer"))
-  | "unref" => return .event (.unref (← text "ref"))
+  | "writerStart" =>
+    return .event (.writerStart dom (utf8 (← j.getObjValAs? String "writer"))
+      (mkDigest ((optional String j "tokenId").getD "tok"))
+      (← j.getObjValAs? Nat "baseL1Epoch"))
+  | "writerDedup" =>
+    return .event (.writerDedup dom (utf8 (← j.getObjValAs? String "writer"))
+      (← j.getObjValAs? String "object"))
+  | "writerAppendWal" =>
+    let writer := utf8 (← j.getObjValAs? String "writer")
+    let seq ← j.getObjValAs? Nat "seq"
+    let baseL1 := (optional Nat j "baseL1Epoch").getD 0
+    let expiry := (optional Nat j "tokenExpiry").getD 999999
+    let newPacks ← (listed Json j "deltaPacks").mapM fun pj => do
+      let pk ← parsePack pj
+      return (pk, List.replicate Format.Keys.nonceBytes 0x42)
+    let seg := mkWalSegment dom writer seq baseL1 expiry (newPacks.map fun pn => (pn.1.id, pn.2))
+    return .event (.writerAppendWal dom writer seg newPacks (listed String j "contentIds") [])
+  | "writerFinish" =>
+    return .event (.writerFinish dom (utf8 (← j.getObjValAs? String "writer")))
+  | "readerLoad" =>
+    return .event (.readerLoad dom (← j.getObjValAs? Nat "manifestSeq"))
+  | "compact" =>
+    let newPacks ← (listed Json j "newPacks").mapM parsePack
+    let newM ← parseManifest (← j.getObjVal? "manifest")
+    return .event (.compact newPacks newM)
+  | "zombieCompact" =>
+    let newPacks ← (listed Json j "newPacks").mapM parsePack
+    let zM ← parseManifest (← j.getObjVal? "manifest")
+    return .event (.zombieCompact newPacks zM)
   | "mark" =>
-    match optional (List String) j "live" with
-    | some live => return .event (.mark (← number "epoch") live)
-    | none => return .markAll (← number "epoch")
-  | "markStart" => return .event (.markStart (← number "epoch"))
-  | "markEnd" => return .event (.markEnd (← number "epoch") (listed String j "live"))
-  | "tombstone" => return .event (.tombstone (← number "epoch") (← text "pack"))
-  | "restore" => return .event (.restore (← number "epoch") (← text "pack"))
-  | "delete" => return .event (.delete (← number "epoch") (← text "pack"))
-  | "compact" => return .event (.compact (← number "epoch") (← text "pack") (listed String j "members"))
+    match j.getObjVal? "mark" with
+    | .ok (.obj m) => return .event (.mark (← j.getObjValAs? Nat "epoch") (← parseMark (.obj m)))
+    | _ => return .markAll (← j.getObjValAs? Nat "epoch")
+  | "markStart" =>
+    return .event (.markStart (← j.getObjValAs? Nat "epoch"))
+  | "markEnd" =>
+    return .event (.markEnd (← j.getObjValAs? Nat "epoch") (← parseMark (← j.getObjVal? "mark")))
+  | "tombstonePack" =>
+    return .event (.tombstonePack (← j.getObjValAs? Nat "epoch") (← j.getObjValAs? String "pack"))
+  | "restorePack" =>
+    return .event (.restorePack (← j.getObjValAs? Nat "epoch") (← j.getObjValAs? String "pack"))
+  | "deleteWal" =>
+    return .event (.deleteWal (← j.getObjValAs? Nat "epoch") dom
+      (utf8 (← j.getObjValAs? String "writer")) (← j.getObjValAs? Nat "seq"))
+  | "deletePack" =>
+    return .event (.deletePack (← j.getObjValAs? Nat "epoch") (← j.getObjValAs? String "pack"))
+  | "deleteManifest" =>
+    return .event (.deleteManifest (← j.getObjValAs? Nat "epoch") dom
+      (← j.getObjValAs? Nat "compactorEpoch") (← j.getObjValAs? Nat "seq"))
+  | "createProbe" =>
+    return .event (.createProbe (utf8 (← j.getObjValAs? String "key")))
+  | "deleteProbe" =>
+    return .event (.deleteProbe (← j.getObjValAs? Nat "epoch") (utf8 (← j.getObjValAs? String "key")))
   | "takeover" => return .event .takeover
-  | "tick" => return .event (.tick (← number "elapsed"))
+  | "tick" => return .event (.tick (← j.getObjValAs? Nat "elapsed"))
   | other => throw s!"unknown step {other}"
 
 def refusalName : Refusal → String
+  | .badBaseL1 => "badBaseL1"
+  | .staleBaseL1 => "staleBaseL1"
   | .notResolvable => "notResolvable"
-  | .noSuchRef => "noSuchRef"
-  | .noSession => "noSession"
-  | .windowExpired => "windowExpired"
-  | .refMoved => "refMoved"
-  | .notDescendant => "notDescendant"
+  | .noWriterSession => "noWriterSession"
+  | .writerExpired => "writerExpired"
+  | .badWalBaseL1 => "badWalBaseL1"
   | .closureMissing => "closureMissing"
-  | .outOfFuel => "outOfFuel"
+  | .duplicateWalSeq => "duplicateWalSeq"
+  | .variantNotCovered => "variantNotCovered"
+  | .badTokenRoot => "badTokenRoot"
+  | .tokenExpired => "tokenExpired"
+  | .badVariantToken => "badVariantToken"
+  | .badPack => "badPack"
+  | .noSuchManifest => "noSuchManifest"
+  | .badCompactSeq => "badCompactSeq"
+  | .duplicateManifestKey => "duplicateManifestKey"
+  | .staleCompactorEpoch => "staleCompactorEpoch"
+  | .badTimestamp => "badTimestamp"
+  | .badRecallRoot => "badRecallRoot"
+  | .badManifestChain => "badManifestChain"
+  | .missingWalCoverage => "missingWalCoverage"
+  | .badZombieManifest => "badZombieManifest"
   | .staleLease => "staleLease"
-  | .incompleteMark => "incompleteMark"
-  | .noMark => "noMark"
   | .noMarkStarted => "noMarkStarted"
   | .markBudgetExceeded => "markBudgetExceeded"
-  | .staleMark => "staleMark"
+  | .incompleteMark => "incompleteMark"
+  | .noMark => "noMark"
   | .noSuchPack => "noSuchPack"
   | .alreadyTombstoned => "alreadyTombstoned"
-  | .tooYoung => "tooYoung"
+  | .staleMark => "staleMark"
+  | .deltaPackLive => "deltaPackLive"
   | .memberNeeded => "memberNeeded"
+  | .walNotCovered => "walNotCovered"
   | .notTombstoned => "notTombstoned"
   | .waitNotOver => "waitNotOver"
-  | .packExists => "packExists"
-  | .sourceMissing => "sourceMissing"
+  | .manifestPinned => "manifestPinned"
+  | .manifestNotDeleteable => "manifestNotDeleteable"
+  | .badRecall => "badRecall"
+  | .probeTooYoung => "probeTooYoung"
+  | .outOfFuel => "outOfFuel"
 
 def verdictJson : Option Refusal → Json
   | none => Json.mkObj [("accepted", true)]
@@ -246,23 +438,33 @@ def packJson (p : Pack String String) : Json :=
   Json.mkObj [("id", p.id), ("members", stringsJson p.members), ("born", toJson p.born),
     ("tombstone", match p.tombstone with | some t => toJson t | none => Json.null)]
 
-def refJson (r : Ref String String) : Json :=
-  Json.mkObj [("name", r.name), ("created", toJson r.created), ("head", optionJson r.head),
-    ("retired", Json.arr (r.retired.map fun entry =>
-      Json.mkObj [("commit", entry.1), ("at", toJson entry.2)]).toArray)]
+def manifestJson (m : StoredManifest String String) : Json :=
+  Json.mkObj [
+    ("domain", domainStr m.manifest.domain),
+    ("compactorEpoch", toJson m.manifest.compactorEpoch),
+    ("seq", toJson m.manifest.seq),
+    ("objects", stringsJson m.objects),
+    ("createdAt", toJson m.createdAt)
+  ]
 
 def run (j : Json) : Except String Json := do
   let (g, fuel) ← parseGraph (listed Json j "graph")
   let timing ← parseTiming j
+  let packDomPairs ← (listed Json j "packDomains").mapM fun entry => do
+    return (← entry.getObjValAs? String "pack", parseDomain (← entry.getObjValAs? String "domain"))
+  let packDomain : String → Domains.Domain := fun pid => (packDomPairs.lookup pid).getD .public
   let initial ← parseState (← j.getObjVal? "state")
   let steps ← (listed Json j "steps").mapM parseStep
-  let (verdicts, final) := replay timing g fuel initial steps
+  let (verdicts, final) :=
+    replay symbolicHash symbolicAuthScheme timing packDomain g (fun _ => []) fuel initial steps
   return Json.mkObj
     [("steps", Json.arr (verdicts.map verdictJson).toArray),
-     ("now", toJson final.now), ("lease", toJson final.lease),
+     ("now", toJson final.storeNow),
+     ("lease", toJson final.lease),
      ("packs", Json.arr (final.packs.map packJson).toArray),
-     ("refs", Json.arr (final.refs.map refJson).toArray),
-     ("resolvable", stringsJson (resolvableSet final.packs).eraseDups),
+     ("manifests", Json.arr (final.manifests.map manifestJson).toArray),
+     ("walCount", toJson final.wals.length),
+     ("resolvable", stringsJson (Collect.Check.resolvableSet final.packs).eraseDups),
      ("readable", stringsJson (final.packs.flatMap Pack.members).eraseDups)]
 
 end Collect

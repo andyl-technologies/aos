@@ -1,4 +1,3 @@
-import Terrane.Collect
 import Terrane.Format.Keys
 import Terrane.Format.Manifest
 import Terrane.Format.RefRecord
@@ -37,20 +36,21 @@ with another format number does not decode. The UUID names the store: host
 caches and a collector's working state are keyed by it.
 
 **The lease.** One collector at a time holds `gc/lease`. `epoch` is the
-lease epoch of `Terrane.Collect` (`State.lease`): it is the only field of
-the lease that protocol reads, every collector step names it, and a takeover
-writes the old epoch plus one (`takeover_epoch`, `takeover_is_collect`).
+lease epoch of `Terrane.Collect.Catalog` (`CatalogState.lease`): it is the only
+field of the lease that protocol reads, every collector step names it, and a
+takeover writes the old epoch plus one (`takeover_epoch`, bridged in
+`Terrane.Collect.Catalog.takeover_is_catalogStep`).
 `expiry` is when the holder stops acting unless it renews; a new collector
 waits for it before taking over a lease of its own store. `holder` is for
 people. `store` is the UUID of the store the lease was taken in.
 
 **The tombstone.** A tombstone's presence is its meaning. Its value records
 the epoch of the collector that wrote it, which no decision reads, and the
-store time at which it was written. The wait of `Terrane.Collect` is
-measured from the tombstone's time; a collector takes that time to be the
+store time at which it was written. The grace wait of `Terrane.Collect.Catalog`
+is measured from the tombstone's time; a collector takes that time to be the
 later of `written` and the key's modification time as the store reports it
 (`Tombstone.since`), so the wait is never shorter than the protocol's
-(`since_waited`).
+(`Terrane.Collect.Catalog.since_waited_catalog`).
 
 **The log entry.** After a ref swap succeeds the writer stores the new ref
 record again under `logs/<ref name>/<seq>`, with the token identifier and
@@ -81,15 +81,12 @@ A restore never touches a ref, a log entry, a pack, or an index
   `decodeTombstone_eq_some_iff`, `decodeLogEntry_eq_some_iff`: each decoder
   accepts exactly the encodings of valid records, so a record has one byte
   string and a byte string one record.
-* `takeover_epoch`, `takeover_is_collect`: a takeover raises the epoch by
-  one, which is the collector protocol's takeover step.
+* `takeover_epoch`: a takeover raises the epoch by one.
 * `permits_epoch`: a collector that may act names the lease's epoch.
 * `takeover_permits`: the collector that took over may act.
 * `foreign_lease_refused`, `stale_holding_refused`: no collector acts across
   store identities.
 * `copy_same_store`: a copy of a bucket is the same store.
-* `since_waited`: the tombstone time a collector uses never shortens the
-  protocol's wait.
 * `restore_entries`: what a restore leaves under every key.
 * `restore_store`, `restore_lease`, `restore_live`: the fresh record, no
   lease, no tombstone.
@@ -630,18 +627,6 @@ theorem takeover_epoch (store : StoreRecord) (holder : Bytes) (now term : Nat) (
     (takeover store holder now term (some lease)).epoch = lease.epoch + 1 :=
   rfl
 
-/-- A takeover is the collector protocol's takeover step: when the
-protocol's lease epoch is the epoch of the lease in the store, it is so
-again afterwards. The epoch is the one field of the lease the protocol
-reads. -/
-theorem takeover_is_collect {ι α ρ ω : Type} [DecidableEq ι] [DecidableEq α] [DecidableEq ρ]
-    [DecidableEq ω] (tm : Collect.Timing) (state : Collect.State ι α ρ ω) (store : StoreRecord)
-    (holder : Bytes)
-    (now term : Nat) (lease : Lease) (agrees : state.lease = lease.epoch) :
-    (Collect.apply tm state .takeover).lease =
-      (takeover store holder now term (some lease)).epoch := by
-  simp [Collect.apply, takeover, agrees]
-
 /-- A renewal keeps the epoch: the same collector goes on, with its marks. -/
 theorem renew_epoch (lease : Lease) (now term : Nat) : (lease.renew now term).epoch = lease.epoch :=
   rfl
@@ -709,7 +694,7 @@ theorem copy_same_store {original copy : Keys.Key → Option Bytes}
 
 /-- The time a collector takes a tombstone to have been written at: the
 later of the time in its value and the key's modification time as the store
-reports it. This is the `tombstone` time of the pack in `Terrane.Collect`. -/
+reports it. This is the `tombstone` time of the pack in `Terrane.Collect.Catalog`. -/
 def Tombstone.since (tombstone : Tombstone) (modified : Nat) : Nat :=
   max tombstone.written modified
 
@@ -723,19 +708,6 @@ def packView {ι α : Type} (id : ι) (members : List α) (born : Nat)
     members := members
     born := born
     tombstone := tombstone.map fun (value, modified) => value.since modified }
-
-/-- The time a collector uses never shortens the wait. When the protocol's
-`waited` holds of a pack viewed this way, the mark was taken at least
-`delay` after the store's own modification time of the tombstone and at
-least `delay` after the time written in it. -/
-theorem since_waited {ι α : Type} {tm : Collect.Timing} {mark : Collect.Mark α} {id : ι}
-    {members : List α} {born modified : Nat} {tombstone : Tombstone}
-    (waited :
-      Collect.waited tm mark (packView id members born (some (tombstone, modified))) = true) :
-    modified + tm.delay ≤ mark.taken ∧ tombstone.written + tm.delay ≤ mark.taken := by
-  simp only [Collect.waited, packView, Option.map_some, Tombstone.since, decide_eq_true_eq]
-    at waited
-  omega
 
 /-- A pack with no tombstone key is a pack the protocol sees without one. -/
 theorem packView_live {ι α : Type} (id : ι) (members : List α) (born : Nat) :

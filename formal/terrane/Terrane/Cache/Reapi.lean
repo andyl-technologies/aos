@@ -2042,6 +2042,13 @@ theorem updateActionResultChecked_sound {st next : CatalogState}
     validHash action.hash = true ∧
       action.size < Format.Keys.seqLimit ∧
       next.acResults.lookup (action.alg, action.hash, action.size) = some result ∧
+      next.batch = st.batch.stageEntry {
+        ns := reapiAcNamespace
+        key := actionKey action
+        contentId := actionResultContentId result
+        metadata := []
+        attestedAt := st.now
+      } [] ∧
       ∃ out, direct result = some out ∧
         (∀ d ∈ out.directBlobs, (readBlob st.toStore d).isSome = true) ∧
         (∀ k d, DirReachable st.toStore parseDir k out.outputTrees d →
@@ -2086,7 +2093,7 @@ theorem updateActionResultChecked_sound {st next : CatalogState}
           subst hEq
           have ⟨hDirAll, hFileAll⟩ := expandTreesChecked_complete depth out.outputTrees treeBlobs hExp
           refine ⟨hHashOk, of_decide_eq_true hSizeOk,
-            by simp [lookup_upsertAcMap], out, rfl,
+            by simp [lookup_upsertAcMap], rfl, out, rfl,
             fun d hd => hAllPresent d (List.mem_append_left _ hd),
             fun k d hR => hAllPresent d (List.mem_append_right _ (hDirAll k d hR)),
             fun k f hF => hAllPresent f (List.mem_append_right _ (hFileAll k f hF))⟩

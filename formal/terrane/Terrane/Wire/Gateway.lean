@@ -533,16 +533,6 @@ theorem verified_sound {config : Config} {pack : Digest} {bytes : Bytes} {index 
     exact rowsFrom_ids 8 bodies
   · cases accepted
 
-/-- The gateway's tombstone rule is the collector protocol's: an upload may
-remove a tombstone exactly when `Collect.young` holds of the pack as the
-protocol sees it. -/
-theorem recent_young (timing : Collect.Timing) (now : Nat) (id : Digest) (members : List Digest)
-    (born : Nat) (mark : Records.Tombstone × Nat) :
-    Collect.young timing now (Records.packView id members born (some mark)) =
-      recent timing now mark := by
-  obtain ⟨value, modified⟩ := mark
-  rfl
-
 /-- Every effect of a pack PUT stores that pack under the fresh per-upload
 nonce `config.packNonce`, with the uploaded bytes and derived index; `servePackPut`
 never deletes tombstones or reuses an older `<id>-<nonce>` key. -/
@@ -775,7 +765,7 @@ theorem packPut_pending {config : Config} {domain : Domain} {pack : Digest}
 theorem writeRef_effects {config : Config} {current : Option Refs.Record} {domain : Domain}
     {write : Refs.Write} {lost : Response} {effect : Effect}
     (mem : effect ∈ (writeRef config current domain write lost).2) :
-    Refs.check config.timing.delay current write = .written ∧
+    Refs.check config.timing.grace current write = .written ∧
       (effect = .swapRef domain write.name write.expected write.new ∨
         effect = .appendLog domain write.name (logEntry config write.new)) := by
   unfold writeRef at mem
@@ -795,7 +785,7 @@ theorem refPut_effects {config : Config} {readable : List Domain} {domain : Doma
     ∃ expected new,
       (effect = .swapRef domain name expected new ∨
         effect = .appendLog domain name (logEntry config new)) ∧
-      Refs.check config.timing.delay ((shelves domain).record name)
+      Refs.check config.timing.grace ((shelves domain).record name)
         ⟨name, expected, new, fence token (refPath name),
           ancestry config ((shelves domain).record name) new, now⟩ = .written ∧
       closed config.toReader readable shelves domain new.target = true ∧
@@ -868,7 +858,7 @@ theorem ref_put_checked {config : Config} {readable : List Domain} {route : Rout
     (swapped : .swapRef domain name expected new ∈
       (serve config readable shelves now token request route).2) :
     route = .refPut domain name ∧
-      Refs.check config.timing.delay ((shelves domain).record name)
+      Refs.check config.timing.grace ((shelves domain).record name)
         ⟨name, expected, new, fence token (refPath name),
           ancestry config ((shelves domain).record name) new, now⟩ = .written ∧
       closed config.toReader readable shelves domain new.target = true ∧

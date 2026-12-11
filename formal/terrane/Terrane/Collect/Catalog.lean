@@ -1,4 +1,5 @@
-import Terrane.Collect
+import Terrane.Store
+import Terrane.Domains
 import Terrane.Relation
 import Terrane.Multimap.Manifest
 import Terrane.Multimap.Retention
@@ -7,31 +8,30 @@ import Terrane.Format.KeyListing
 import Terrane.Format.Records
 
 /-!
-# Unified Multi-Domain Ref + Catalog Garbage Collection
+# Unified Multi-Domain Catalog Garbage Collection
 
 Compaction (`Terrane.Multimap.Manifest`) ONLY creates immutable packs and
 numbered L1 manifests and advances per-writer watermarks — it NEVER deletes
-WAL segments or old packs inline. Deletion belongs exclusively to the unified
+WAL segments or old packs inline. Deletion belongs exclusively to the sole
 multi-domain garbage collector (`Terrane.Collect.Catalog`), modeled here as a
 full labeled transition system (`CatalogEvent` / `CatalogAllowed` /
 `CatalogStep` / `Star`) with **ZERO omniscient oracles and ZERO mutable ghost
 fields**:
 
-* **Unified Ref + Catalog GC on shared `<domain>/packs/`:**
-  * Both Git-style refs (`s.refs`) and catalog roots (`acceptedManifests s`,
-    `s.wals`) share `<domain>/packs/` under a single unified mark
-    (`CatalogComplete` unions `s.refs ∪ acceptedManifests s ∪ s.wals`) and
-    combined timing `CatalogTiming.unified refTm catTm`, eliminating split-brain
-    between Ref-GC and Catalog-GC (`unified_ref_catalog_gc_safe`).
+* **Single Unified Root Class (`acceptedManifests ∪ wals`):**
+  * Every surface (Nix, REAPI, OCI, Actions, Git/filesystem trees) lives in the
+    unified WAL + L1 multimap catalog, sharing `<domain>/packs/` under a single
+    collector mark (`CatalogComplete` unions `acceptedManifests s ∪ s.wals`) and
+    single timing block `CatalogTiming`.
 * **Multi-domain isolation & cross-domain `public` protection (`Domains.mayReference`):**
-  * Packs carry `packDomain : ι → Domains.Domain`; every ref, manifest, WAL,
+  * Packs carry `packDomain : ι → Domains.Domain`; every manifest, WAL,
     writer, and reader is tagged with its `Domains.Domain`, and every domain
     tracks its own `(latestSeq d, compactorEpoch d)`.
-  * Every root (ref, manifest, WAL, active writer) may ONLY reference packs in
+  * Every root (manifest, WAL, active writer) may ONLY reference packs in
     a domain permitted by `Domains.mayReference ownerDomain (packDomain p.id)`
     (`catalog_public_closed`, `catalog_private_closed`).
-  * Marking `public` packs unions roots from `e/refs/`, `e/manifests/`, and
-    `e/wal/` across EVERY domain `e` with `Domains.mayReference e .public = true`
+  * Marking `public` packs unions roots from `e/manifests/` and `e/wal/` across
+    EVERY domain `e` with `Domains.mayReference e .public = true`
     (`cross_domain_catalog_preserves_public`).
 * **Nonce-qualified WAL delta packs & dedicated `gc/trash-wal/` tombstones:**
   * `StoredWal.deltaPacks : List (ι × Bytes)` pairs each delta pack with its
@@ -62,7 +62,7 @@ open Terrane.Multimap
 
 variable {ι α : Type}
 
-/-- Timing parameters governing unified Ref + Catalog GC grace horizons. -/
+/-- Timing parameters governing unified Catalog GC grace horizons. -/
 structure CatalogTiming where
   /-- Maximum lifetime of an in-flight writer session (`writer_ttl`). -/
   writerTtl : Nat
@@ -74,7 +74,7 @@ structure CatalogTiming where
   and wait period before a tombstoned pack may be deleted. -/
   grace : Nat
   /-- Catalog variant retention TTL after `attestedAt`, enabling non-append-only
-  L1 eviction of expired Nix/REAPI cache entries during compaction. -/
+  L1 eviction of expired cache entries during compaction. -/
   variantTtl : Nat := 30 * 24 * 3600
   deriving DecidableEq, Repr
 
@@ -96,7 +96,7 @@ theorem CatalogTiming.standard_valid : CatalogTiming.standard.Valid :=
   ⟨by decide, by decide⟩
 
 /-- Phase 1 (root-listing snapshot) duration budget for non-atomic two-phase
-catalog mark (`markStart` → `markEnd`), mirroring `Collect.Timing.markBudget`:
+catalog mark (`markStart` → `markEnd`):
 `grace - (max writerTtl readerTtl + 2 * listLag)`. -/
 def CatalogTiming.markBudget (tm : CatalogTiming) : Nat :=
   tm.grace - (max tm.writerTtl tm.readerTtl + 2 * tm.listLag)
@@ -107,31 +107,6 @@ theorem CatalogTiming.markBudget_pos {tm : CatalogTiming} (valid : tm.Valid) :
   have hw := valid.grace_exceeds_writer
   have hr := valid.grace_exceeds_reader
   simp only [CatalogTiming.markBudget]
-  omega
-
-/-- Combined Ref-GC + Catalog-GC timing dominating both `Collect.Timing`
-(`window + skew`, `listLag`, `delay`) and `CatalogTiming`
-(`writerTtl`, `readerTtl`, `listLag`, `grace`) so a single collector on shared
-`<domain>/packs/` safely protects both refs and catalog manifests/WALs. -/
-def CatalogTiming.unified (refTm : Collect.Timing) (catTm : CatalogTiming) : CatalogTiming where
-  writerTtl := max catTm.writerTtl (refTm.window + refTm.skew)
-  readerTtl := max catTm.readerTtl (refTm.window + refTm.skew)
-  listLag := max catTm.listLag refTm.listLag
-  grace := max (max catTm.grace refTm.delay)
-    (max (max catTm.writerTtl catTm.readerTtl) (refTm.window + refTm.skew) +
-      2 * max catTm.listLag refTm.listLag + 1)
-
-theorem CatalogTiming.unified_valid (refTm : Collect.Timing) (catTm : CatalogTiming) :
-    (CatalogTiming.unified refTm catTm).Valid := by
-  constructor <;> dsimp [CatalogTiming.unified] <;> omega
-
-theorem CatalogTiming.unified_dominates (refTm : Collect.Timing) (catTm : CatalogTiming) :
-    refTm.delay ≤ (CatalogTiming.unified refTm catTm).grace ∧
-      catTm.grace ≤ (CatalogTiming.unified refTm catTm).grace ∧
-      refTm.listLag ≤ (CatalogTiming.unified refTm catTm).listLag ∧
-      catTm.listLag ≤ (CatalogTiming.unified refTm catTm).listLag ∧
-      refTm.window + refTm.skew ≤ (CatalogTiming.unified refTm catTm).writerTtl := by
-  dsimp [CatalogTiming.unified]
   omega
 
 /-! ## Domain-Scoped Pack Visibility (`Domains.mayReference`) -/
@@ -187,58 +162,6 @@ theorem walDeltaPackTombstoneKey_disjoint_main_trash
 
 /-! ## Multi-Domain Immutable Stored Objects, Observable Accepted Manifests & Events -/
 
-/-- A ref-store root on the shared `<domain>/packs/` store (unifying Ref-GC
-`Terrane.Collect` with Catalog-GC!), retaining previously replaced object sets
-in `retired` for `tm.grace` so concurrent readers and ref-writers never lose
-objects across ref updates or deletions. -/
-structure CatalogRef (α : Type) where
-  domain : Domains.Domain
-  name : Path
-  createdAt : Nat
-  objects : List α
-  /-- Previously held root object lists `(objs, retiredAt)` retained for `tm.grace`. -/
-  retired : List (List α × Nat) := []
-  deriving DecidableEq, Repr
-
-/-- Active root objects of ref `r` at time `now`: its current `objects` plus
-every retired object list replaced less than `tm.grace` ago. -/
-def CatalogRef.activeObjects (tm : CatalogTiming) (now : Nat) (r : CatalogRef α) : List α :=
-  r.objects ++ (r.retired.filter fun p => decide (now < p.2 + tm.grace)).flatMap Prod.fst
-
-/-- Replaces `r.objects` with `newObjs` at time `now`, preserving `r.createdAt`
-and recording `(r.objects, now)` in `r.retired` for `tm.grace` retention. -/
-def CatalogRef.replace (r : CatalogRef α) (newObjs : List α) (now : Nat) : CatalogRef α :=
-  { r with objects := newObjs, retired := (r.objects, now) :: r.retired }
-
-/-- Membership characterization for `CatalogRef.activeObjects`. -/
-theorem CatalogRef.mem_activeObjects {tm : CatalogTiming} {now : Nat} {r : CatalogRef α} {x : α} :
-    x ∈ r.activeObjects tm now ↔
-      x ∈ r.objects ∨ ∃ objs t, (objs, t) ∈ r.retired ∧ now < t + tm.grace ∧ x ∈ objs := by
-  simp only [CatalogRef.activeObjects, List.mem_append, List.mem_flatMap, List.mem_filter,
-    decide_eq_true_eq]
-  constructor
-  · rintro (h | ⟨⟨objs, t⟩, ⟨hMem, hLt⟩, hx⟩)
-    · exact .inl h
-    · exact .inr ⟨objs, t, hMem, hLt, hx⟩
-  · rintro (h | ⟨objs, t, hMem, hLt, hx⟩)
-    · exact .inl h
-    · exact .inr ⟨(objs, t), ⟨hMem, hLt⟩, hx⟩
-
-/-- An in-flight Git/ref writer session operating in `domain` since server time
-`first`, recording objects confirmed via `has` or uploaded (`known`) and ref
-targets read from `s.refs` (`seen`). -/
-structure RefWriter (α : Type) where
-  id : Nat
-  domain : Domains.Domain
-  first : Nat
-  seen : List α := []
-  known : List α := []
-  deriving DecidableEq, Repr
-
-/-- Combined objects referenced by a `RefWriter` (`seen ++ known`). -/
-def RefWriter.objects (rw : RefWriter α) : List α :=
-  rw.seen ++ rw.known
-
 /-- An immutable stored L1 manifest tracked by catalog GC (NO mutable
 `supersededAt` field and NO ghost `isAccepted` flag!). -/
 structure StoredManifest (ι α : Type) where
@@ -285,8 +208,7 @@ structure ActiveReader where
   deriving DecidableEq, Repr
 
 /-- A unified collector mark snapshot taken at `taken`, observing ONLY listed
-objects across `refs`, `acceptedManifests`, and `wals` (never inspecting
-`s.writers`). -/
+objects across `acceptedManifests` and `wals` (never inspecting `s.writers`). -/
 structure CatalogMark (ι α : Type) where
   taken : Nat
   live : List α
@@ -297,16 +219,13 @@ structure CatalogMark (ι α : Type) where
   liveWalBaseSeqs : List (Domains.Domain × Nat) := []
   deriving DecidableEq, Repr
 
-/-- Full multi-domain unified Ref + Catalog state shared by ref writers,
-catalog writers, readers, live compactors, stale-epoch zombies, and GC. -/
+/-- Full multi-domain unified Catalog state shared by catalog writers, readers,
+live compactors, stale-epoch zombies, and GC. -/
 structure CatalogState (ι α : Type) where
   packs : List (Pack ι α)
-  refs : List (CatalogRef α)
   manifests : List (StoredManifest ι α)
   wals : List (StoredWal ι α)
   writers : List (ActiveWriter α)
-  /-- Active ref-writer sessions (`refWriterHas`/`refWriterRead`/`refWriterUpload`/`refCommit`). -/
-  refWriters : List (RefWriter α) := []
   readers : List ActiveReader
   /-- Global recall/quarantine set applying across all disclosure domains. -/
   globalRecalls : Provenance.RecallSet := ⟨[]⟩
@@ -367,11 +286,9 @@ theorem evictableWith_ttlOnly_iff (tm : CatalogTiming) (s : CatalogState ι α)
 /-- Empty initial multi-domain unified state (`latestSeq d = 0`, `compactorEpoch d = 0`). -/
 def CatalogState.empty : CatalogState ι α where
   packs := []
-  refs := []
   manifests := []
   wals := []
   writers := []
-  refWriters := []
   readers := []
   globalRecalls := ⟨[]⟩
   domainRecalls := fun _ => ⟨[]⟩
@@ -447,22 +364,8 @@ private theorem le_maxCompactorEpoch_of_mem {ms : List Manifest} {m : Manifest}
     (hm : m ∈ ms) : m.compactorEpoch ≤ Multimap.maxCompactorEpoch ms :=
   le_foldl_max_mem ms 0 hm
 
-/-- One transition of a unified multi-domain Ref + Catalog participant. -/
+/-- One transition of a unified multi-domain Catalog participant. -/
 inductive CatalogEvent (ι α : Type) where
-  /-- Publish or update a ref-store root on shared `<domain>/packs/`. -/
-  | putRef (ref : CatalogRef α)
-  /-- Delete a ref-store root, retaining its previous objects in `retired` for `tm.grace`. -/
-  | deleteRef (domain : Domains.Domain) (name : Path)
-  /-- Ref-writer confirms an object `c` is currently resolvable in `domain`. -/
-  | refWriterHas (id : Nat) (domain : Domains.Domain) (c : α)
-  /-- Ref-writer reads target `c` from an existing ref visible to `domain`. -/
-  | refWriterRead (id : Nat) (domain : Domains.Domain) (refName : Path) (c : α)
-  /-- Ref-writer uploads a fresh pack into `domain` and records its members as `known`. -/
-  | refWriterUpload (id : Nat) (domain : Domains.Domain) (pack : Pack ι α)
-  /-- Ref-writer commits `objs` to `(domain, refName)` within `tm.writerTtl`. -/
-  | refCommit (id : Nat) (domain : Domains.Domain) (refName : Path) (objs : List α)
-  /-- Ref-writer abandons its in-flight session without committing. -/
-  | refWriterAbandon (id : Nat)
   | writerStart (domain : Domains.Domain) (writerId : Bytes) (tokenId : Digest) (baseL1Epoch : Nat)
   | writerDedup (domain : Domains.Domain) (writerId : Bytes) (obj : α)
   | writerAppendWal (domain : Domains.Domain) (writerId : Bytes) (seg : Wal.Segment)
@@ -513,38 +416,30 @@ def ManifestLive (tm : CatalogTiming) (s : CatalogState ι α) (m : StoredManife
      (∃ w ∈ s.wals, w.domain = m.manifest.domain ∧ w.baseL1Epoch = m.manifest.seq))
 
 /-- An object `o` is rooted in `ownerDomain` if reachable from:
-1. any ref `r ∈ s.refs` in `ownerDomain` (including objects retired within `tm.grace`),
-2. any live accepted manifest `m ∈ acceptedManifestsIn s ownerDomain`,
-3. any stored WAL `w ∈ s.wals` in `ownerDomain` (preserved at `.inr (.inr (.inl ...))`), OR
-4. an in-TTL active catalog writer `w ∈ s.writers` OR active ref-writer `rw ∈ s.refWriters`
-   in `ownerDomain`. -/
+1. any live accepted manifest `m ∈ acceptedManifestsIn s ownerDomain`,
+2. any stored WAL `w ∈ s.wals` in `ownerDomain`, OR
+3. an in-TTL active catalog writer `w ∈ s.writers` in `ownerDomain`. -/
 def CatalogRootedIn (tm : CatalogTiming) (g : Graph α) (s : CatalogState ι α)
     (ownerDomain : Domains.Domain) (o : α) : Prop :=
-  (∃ r ∈ s.refs, r.domain = ownerDomain ∧ Reachable g (r.activeObjects tm s.storeNow) o) ∨
-    (∃ m ∈ acceptedManifestsIn s ownerDomain, ManifestLive tm s m ∧ Reachable g m.objects o) ∨
+  (∃ m ∈ acceptedManifestsIn s ownerDomain, ManifestLive tm s m ∧ Reachable g m.objects o) ∨
     (∃ w ∈ s.wals, w.domain = ownerDomain ∧ Reachable g w.contentIds o) ∨
-    ((∃ w ∈ s.writers, w.domain = ownerDomain ∧ s.storeNow ≤ w.startedAt + tm.writerTtl ∧ o ∈ w.deduped) ∨
-     (∃ rw ∈ s.refWriters, rw.domain = ownerDomain ∧ s.storeNow ≤ rw.first + tm.writerTtl ∧
-       (o ∈ rw.known ∨ ∃ c ∈ rw.seen, Reachable g [c] o)))
+    (∃ w ∈ s.writers, w.domain = ownerDomain ∧ s.storeNow ≤ w.startedAt + tm.writerTtl ∧ o ∈ w.deduped)
 
-/-- An object `o` is rooted anywhere across the unified Ref + Catalog store. -/
+/-- An object `o` is rooted anywhere across the unified Catalog store. -/
 def CatalogRooted (tm : CatalogTiming) (g : Graph α) (s : CatalogState ι α) (o : α) : Prop :=
   ∃ d : Domains.Domain, CatalogRootedIn tm g s d o
 
 /-- A unified mark stamped with `taken` is complete at state `s` if it records
 every object, nonce-qualified WAL delta pack, and `(domain, baseL1Epoch)`
 reachable from ALL listed:
-1. refs (`r ∈ s.refs`, including `r.activeObjects tm s.storeNow`),
-2. live accepted manifests (`m ∈ acceptedManifests s`), AND
-3. stored WAL segments (`w ∈ s.wals`)
+1. live accepted manifests (`m ∈ acceptedManifests s`), AND
+2. stored WAL segments (`w ∈ s.wals`)
 across ALL domains (`createdAt + tm.listLag < s.storeNow`).
-Crucially, marking NEVER inspects `s.writers`, `s.refWriters`, unlisted objects,
-or zombie manifests! -/
+Crucially, marking NEVER inspects `s.writers`, unlisted objects, or zombie
+manifests! -/
 def CatalogCompleteAt (tm : CatalogTiming) (g : Graph α) (s : CatalogState ι α)
     (taken : Nat) (mk : CatalogMark ι α) : Prop :=
   mk.taken = taken ∧
-    (∀ r ∈ s.refs, r.createdAt + tm.listLag < s.storeNow →
-      ∀ o, Reachable g (r.activeObjects tm s.storeNow) o → o ∈ mk.live) ∧
     (∀ m ∈ acceptedManifests s, m.createdAt + tm.listLag < s.storeNow →
       ManifestLive tm s m →
       (∀ o, Reachable g m.objects o → o ∈ mk.live) ∧
@@ -622,26 +517,6 @@ def CatalogAllowedWith (evictable : Domains.Domain → Provenance.Variant → Pr
     (packDomain : ι → Domains.Domain) (g : Graph α)
     (variantObjects : Provenance.Variant → List α) (s : CatalogState ι α) :
     CatalogEvent ι α → Prop
-  | .putRef ref =>
-    ref.createdAt = s.storeNow ∧
-      ∀ o, Reachable g ref.objects o → ResolvableIn packDomain ref.domain s.packs o
-  | .deleteRef _ _ => True
-  | .refWriterHas id domain c =>
-    ResolvableIn packDomain domain s.packs c ∧
-      ∀ rw ∈ s.refWriters, rw.id = id → rw.domain = domain
-  | .refWriterRead id domain refName c =>
-    (∃ r ∈ s.refs, Domains.mayReference domain r.domain = true ∧ r.name = refName ∧ c ∈ r.objects) ∧
-      ∀ rw ∈ s.refWriters, rw.id = id → rw.domain = domain
-  | .refWriterUpload id domain pack =>
-    pack.tombstone = none ∧ pack.born = s.storeNow ∧
-      packDomain pack.id = domain ∧
-      (∀ old ∈ s.packs, old.id ≠ pack.id) ∧
-      ∀ rw ∈ s.refWriters, rw.id = id → rw.domain = domain
-  | .refCommit id domain _ objs =>
-    ∃ rw ∈ s.refWriters, rw.id = id ∧ rw.domain = domain ∧
-      s.storeNow ≤ rw.first + tm.writerTtl ∧
-      ∀ o, Reachable g objs o → (o ∈ rw.known ∨ ∃ c ∈ rw.seen, Reachable g [c] o)
-  | .refWriterAbandon _ => True
   | .writerStart domain _ _ baseL1Epoch =>
     ((baseL1Epoch = 0 ∧ ∀ m ∈ s.manifests, m.manifest.domain ≠ domain) ∨
       (∃ m ∈ acceptedManifestsIn s domain, m.manifest.seq = baseL1Epoch)) ∧
@@ -789,63 +664,9 @@ abbrev CatalogAllowed (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTim
     CatalogEvent ι α → Prop :=
   CatalogAllowedWith (Evictable tm s) hash authScheme tm packDomain g variantObjects s
 
-/-- Updates `(domain, name)` in `refs` by retiring its previous `objects` at `now`
-(preserving `createdAt`) if it already exists, or prepending a fresh `CatalogRef`
-created at `now` with `retired := []` otherwise. -/
-def replaceRef (refs : List (CatalogRef α)) (domain : Domains.Domain) (name : Path)
-    (newObjs : List α) (now : Nat) : List (CatalogRef α) :=
-  if refs.any fun r => r.domain == domain && r.name == name then
-    refs.map fun r => if r.domain == domain && r.name == name then r.replace newObjs now else r
-  else
-    ⟨domain, name, now, newObjs, []⟩ :: refs
-
-/-- Records additional `known` objects on ref-writer `id` (creating the session at
-`now` if absent, or appending only while within `tm.writerTtl`). -/
-def upsertRefWriterKnown (tm : CatalogTiming) (rws : List (RefWriter α)) (id : Nat)
-    (domain : Domains.Domain) (objs : List α) (now : Nat) : List (RefWriter α) :=
-  if rws.any fun rw => rw.id == id then
-    rws.map fun rw =>
-      if rw.id == id && decide (now ≤ rw.first + tm.writerTtl) then
-        { rw with known := objs ++ rw.known }
-      else rw
-  else
-    ⟨id, domain, now, [], objs⟩ :: rws
-
-/-- Records a `seen` ref target `c` on ref-writer `id` (creating the session at
-`now` if absent, or prepending only while within `tm.writerTtl`). -/
-def upsertRefWriterSeen (tm : CatalogTiming) (rws : List (RefWriter α)) (id : Nat)
-    (domain : Domains.Domain) (c : α) (now : Nat) : List (RefWriter α) :=
-  if rws.any fun rw => rw.id == id then
-    rws.map fun rw =>
-      if rw.id == id && decide (now ≤ rw.first + tm.writerTtl) then
-        { rw with seen := c :: rw.seen }
-      else rw
-  else
-    ⟨id, domain, now, [c], []⟩ :: rws
-
 /-- Deterministic state update for `CatalogEvent`. -/
 def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) :
     CatalogEvent ι α → CatalogState ι α
-  | .putRef ref =>
-    { s with refs := replaceRef s.refs ref.domain ref.name ref.objects s.storeNow }
-  | .deleteRef domain name =>
-    { s with
-      refs := s.refs.map fun r =>
-        if r.domain == domain && r.name == name then r.replace [] s.storeNow else r }
-  | .refWriterHas id domain c =>
-    { s with refWriters := upsertRefWriterKnown tm s.refWriters id domain [c] s.storeNow }
-  | .refWriterRead id domain _ c =>
-    { s with refWriters := upsertRefWriterSeen tm s.refWriters id domain c s.storeNow }
-  | .refWriterUpload id domain pack =>
-    { s with
-      packs := s.packs ++ [pack]
-      refWriters := upsertRefWriterKnown tm s.refWriters id domain pack.members s.storeNow }
-  | .refCommit id domain refName objs =>
-    { s with
-      refs := replaceRef s.refs domain refName objs s.storeNow
-      refWriters := s.refWriters.filter fun rw => rw.id != id }
-  | .refWriterAbandon id =>
-    { s with refWriters := s.refWriters.filter fun rw => rw.id != id }
   | .writerStart domain writerId tokenId baseL1Epoch =>
     { s with writers := ⟨domain, writerId, tokenId, baseL1Epoch, s.storeNow, []⟩ :: s.writers }
   | .writerDedup domain writerId obj =>
@@ -938,240 +759,18 @@ def CatalogStep [DecidableEq ι] (hash : Hash) (authScheme : Authz.Scheme) (tm :
     (variantObjects : Provenance.Variant → List α) (s s' : CatalogState ι α) : Prop :=
   ∃ e, CatalogAllowed hash authScheme tm packDomain g variantObjects s e ∧ s' = catalogApply tm s e
 
-/-! ## Domain-Aware Ref-GC Coverage & Ref-Writer Safety Predicates -/
-
-/-- At time `time`, a ref visible to domain `d` (`Domains.mayReference d y.domain`)
-old enough for LIST (`y.createdAt + tm.listLag < time`) has an active (current
-or grace-retained) root reaching `o`. -/
-def RefProt (tm : CatalogTiming) (g : Graph α) (refs : List (CatalogRef α))
-    (d : Domains.Domain) (o : α) (time : Nat) : Prop :=
-  ∃ y ∈ refs, Domains.mayReference d y.domain = true ∧
-    y.createdAt + tm.listLag < time ∧ Reachable g (y.activeObjects tm time) o
-
-/-- A ref created at `created` in domain `d` safely covers `o` at server time
-`now`: some domain-visible pack holds `o`, and if that pack has a tombstone at
-`time`, then (1) at every moment in `[now, created + tm.listLag]` either the
-tombstone is younger than `tm.grace` or an older listed ref protects `o`, and
-(2) any mark taken `tm.grace` after `time` holds `o` in `mk.live`. -/
-def RefCovered (tm : CatalogTiming) (packDomain : ι → Domains.Domain) (g : Graph α)
-    (packs : List (Pack ι α)) (refs : List (CatalogRef α)) (mark : Option (CatalogMark ι α))
-    (d : Domains.Domain) (now created : Nat) (o : α) : Prop :=
-  ∃ p ∈ packs, Domains.mayReference d (packDomain p.id) = true ∧ o ∈ p.members ∧
-    ∀ time, p.tombstone = some time →
-      (∀ at_, now ≤ at_ → at_ ≤ created + tm.listLag →
-        at_ < time + tm.grace ∨ RefProt tm g refs d o at_) ∧
-      ∀ mk, mark = some mk → time + tm.grace ≤ mk.taken → o ∈ mk.live
-
-/-- A ref-writer session begun at `first` in domain `d` has a promise on `o`:
-some domain-visible pack holds `o`, and any tombstone on it is not older than `first`. -/
-def RefPromised (packDomain : ι → Domains.Domain) (packs : List (Pack ι α))
-    (d : Domains.Domain) (first : Nat) (o : α) : Prop :=
-  ∃ p ∈ packs, Domains.mayReference d (packDomain p.id) = true ∧ o ∈ p.members ∧
-    ∀ time, p.tombstone = some time → first ≤ time
-
-/-- A ref-writer session begun at `first` in domain `d` has commit `c` anchored:
-some domain-visible ref holds `c` currently or retired it at or after `first`. -/
-def RefAnchored (g : Graph α) (refs : List (CatalogRef α)) (d : Domains.Domain)
-    (first : Nat) (c : α) : Prop :=
-  ∃ y ∈ refs, Domains.mayReference d y.domain = true ∧
-    ∃ v, Reachable g [v] c ∧
-      (v ∈ y.objects ∨ ∃ objs time, (objs, time) ∈ y.retired ∧ first ≤ time ∧ v ∈ objs)
-
-/-- `packs'` holds every pack of `packs` with the same `id` and `members` and no
-new tombstone that `packs` lacked. -/
-def RefEases (packs packs' : List (Pack ι α)) : Prop :=
-  ∀ p ∈ packs, ∃ p' ∈ packs', p'.id = p.id ∧ p'.members = p.members ∧
-    ∀ time, p'.tombstone = some time → p.tombstone = some time
-
-/-- Ref evolution at `now`: every existing ref remains present with identical
-`domain` and `createdAt`, its previous `objects` stay in `objects` or are
-recorded in `retired` at `now`, and every prior `retired` entry is preserved. -/
-def RefEvolves (now : Nat) (refs refs' : List (CatalogRef α)) : Prop :=
-  ∀ y ∈ refs, ∃ y' ∈ refs', y'.domain = y.domain ∧ y'.createdAt = y.createdAt ∧
-    (∀ x ∈ y.objects, x ∈ y'.objects ∨ ∃ objs, (objs, now) ∈ y'.retired ∧ x ∈ objs) ∧
-    (∀ e ∈ y.retired, e ∈ y'.retired)
-
-theorem RefEases.refl (packs : List (Pack ι α)) : RefEases packs packs :=
-  fun p hp => ⟨p, hp, rfl, rfl, fun _ h => h⟩
-
-theorem RefEases.append (packs extra : List (Pack ι α)) : RefEases packs (packs ++ extra) :=
-  fun p hp => ⟨p, List.mem_append_left _ hp, rfl, rfl, fun _ h => h⟩
-
-theorem RefEvolves.refl (now : Nat) (refs : List (CatalogRef α)) : RefEvolves now refs refs :=
-  fun y hy => ⟨y, hy, rfl, rfl, fun _ hx => .inl hx, fun _ he => he⟩
-
-theorem RefEvolves_replaceRef (refs : List (CatalogRef α)) (domain : Domains.Domain)
-    (name : Path) (newObjs : List α) (now : Nat) :
-    RefEvolves now refs (replaceRef refs domain name newObjs now) := by
-  intro y hy
-  unfold replaceRef
-  split
-  · refine ⟨if y.domain == domain && y.name == name then y.replace newObjs now else y,
-      List.mem_map.mpr ⟨y, hy, rfl⟩, ?_⟩
-    split
-    · exact ⟨rfl, rfl, fun x hx => .inr ⟨y.objects, List.mem_cons_self, hx⟩,
-        fun e he => List.mem_cons_of_mem _ he⟩
-    · exact ⟨rfl, rfl, fun _ hx => .inl hx, fun _ he => he⟩
-  · exact ⟨y, List.mem_cons_of_mem _ hy, rfl, rfl, fun _ hx => .inl hx, fun _ he => he⟩
-
-theorem RefEvolves_deleteRef (refs : List (CatalogRef α)) (domain : Domains.Domain)
-    (name : Path) (now : Nat) :
-    RefEvolves now refs
-      (refs.map fun r => if r.domain == domain && r.name == name then r.replace [] now else r) := by
-  intro y hy
-  refine ⟨if y.domain == domain && y.name == name then y.replace [] now else y,
-    List.mem_map.mpr ⟨y, hy, rfl⟩, ?_⟩
-  split
-  · exact ⟨rfl, rfl, fun x hx => .inr ⟨y.objects, List.mem_cons_self, hx⟩,
-      fun e he => List.mem_cons_of_mem _ he⟩
-  · exact ⟨rfl, rfl, fun _ hx => .inl hx, fun _ he => he⟩
-
-theorem RefProt.weaken {tm : CatalogTiming} {g : Graph α} {refs : List (CatalogRef α)}
-    {d₁ d₂ : Domains.Domain} {o : α} {time : Nat}
-    (hMay : Domains.mayReference d₁ d₂ = true) (h : RefProt tm g refs d₂ o time) :
-    RefProt tm g refs d₁ o time := by
-  obtain ⟨y, hy, hY, hList, hReach⟩ := h
-  exact ⟨y, hy, mayReference_trans hMay hY, hList, hReach⟩
-
-theorem RefProt.evolve {tm : CatalogTiming} {g : Graph α} {now time : Nat}
-    {refs refs' : List (CatalogRef α)} {d : Domains.Domain} {o : α}
-    (ev : RefEvolves now refs refs') (soon : time < now + tm.grace)
-    (h : RefProt tm g refs d o time) : RefProt tm g refs' d o time := by
-  obtain ⟨y, hy, hDom, hList, hReach⟩ := h
-  obtain ⟨y', hy', hDomEq, hCrEq, hObjs, hRet⟩ := ev y hy
-  refine ⟨y', hy', hDomEq.symm ▸ hDom, hCrEq.symm ▸ hList, ?_⟩
-  refine hReach.mono fun x hx => ?_
-  rw [CatalogRef.mem_activeObjects] at hx ⊢
-  rcases hx with hCur | ⟨objs, t, hMem, hLt, hxIn⟩
-  · rcases hObjs x hCur with hCur' | ⟨objs, hMem', hxIn'⟩
-    · exact .inl hCur'
-    · exact .inr ⟨objs, now, hMem', soon, hxIn'⟩
-  · exact .inr ⟨objs, t, hRet _ hMem, hLt, hxIn⟩
-
-theorem RefAnchored.evolve {g : Graph α} {now first : Nat}
-    {refs refs' : List (CatalogRef α)} {d : Domains.Domain} {c : α}
-    (ev : RefEvolves now refs refs') (past : first ≤ now)
-    (h : RefAnchored g refs d first c) : RefAnchored g refs' d first c := by
-  obtain ⟨y, hy, hDom, v, hReach, hLoc⟩ := h
-  obtain ⟨y', hy', hDomEq, _, hObjs, hRet⟩ := ev y hy
-  refine ⟨y', hy', hDomEq.symm ▸ hDom, v, hReach, ?_⟩
-  rcases hLoc with hCur | ⟨objs, t, hMem, hAfter, hvIn⟩
-  · rcases hObjs v hCur with hCur' | ⟨objs, hMem', hvIn'⟩
-    · exact .inl hCur'
-    · exact .inr ⟨objs, now, hMem', past, hvIn'⟩
-  · exact .inr ⟨objs, t, hRet _ hMem, hAfter, hvIn⟩
-
-theorem RefPromised.ease {packDomain : ι → Domains.Domain} {packs packs' : List (Pack ι α)}
-    {d : Domains.Domain} {first : Nat} {o : α}
-    (ease : RefEases packs packs') (h : RefPromised packDomain packs d first o) :
-    RefPromised packDomain packs' d first o := by
-  obtain ⟨p, hp, hMay, ho, hTomb⟩ := h
-  obtain ⟨p', hp', hId, hMem, hOld⟩ := ease p hp
-  exact ⟨p', hp', hId ▸ hMay, hMem ▸ ho, fun t ht => hTomb t (hOld t ht)⟩
-
-theorem RefCovered.transfer {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
-    {packs packs' : List (Pack ι α)} {refs refs' : List (CatalogRef α)}
-    {mark mark' : Option (CatalogMark ι α)} {d : Domains.Domain} {now now' created : Nat} {o : α}
-    (h : RefCovered tm packDomain g packs refs mark d now created o)
-    (ease : RefEases packs packs') (later : now ≤ now') (past : created ≤ now')
-    (prot : ∀ at_, now' ≤ at_ → at_ ≤ now' + tm.listLag →
-      RefProt tm g refs d o at_ → RefProt tm g refs' d o at_)
-    (marks : ∀ mk, mark' = some mk → mark = some mk) :
-    RefCovered tm packDomain g packs' refs' mark' d now' created o := by
-  obtain ⟨p, hp, hMay, ho, hCov⟩ := h
-  obtain ⟨p', hp', hId, hMem, hOld⟩ := ease p hp
-  refine ⟨p', hp', hId ▸ hMay, hMem ▸ ho, fun time ht => ?_⟩
-  obtain ⟨hBridge, hMark⟩ := hCov time (hOld time ht)
-  refine ⟨fun at_ hLo hHi => ?_, fun mk hmk => hMark mk (marks mk hmk)⟩
-  rcases hBridge at_ (Nat.le_trans later hLo) hHi with hEarly | hProt
-  · exact .inl hEarly
-  · exact .inr (prot at_ hLo (by omega) hProt)
-
-theorem RefCovered_of_resolvable {tm : CatalogTiming} {packDomain : ι → Domains.Domain}
-    {g : Graph α} {packs : List (Pack ι α)} {refs : List (CatalogRef α)}
-    {mark : Option (CatalogMark ι α)} {d : Domains.Domain} {now created : Nat} {o : α}
-    (h : ResolvableIn packDomain d packs o) :
-    RefCovered tm packDomain g packs refs mark d now created o := by
-  obtain ⟨p, hp, hMay, hNone, ho⟩ := h
-  exact ⟨p, hp, hMay, ho, fun _ ht => by rw [hNone] at ht; cases ht⟩
-
-theorem RefPromised.covered {tm : CatalogTiming} (valid : tm.Valid)
-    {packDomain : ι → Domains.Domain} {g : Graph α} {packs : List (Pack ι α)}
-    {refs : List (CatalogRef α)} {mark : Option (CatalogMark ι α)}
-    {d : Domains.Domain} {first created now : Nat} {o : α}
-    (h : RefPromised packDomain packs d first o)
-    (markPast : ∀ mk, mark = some mk → mk.taken ≤ now)
-    (past : created ≤ now) (window : now ≤ first + tm.writerTtl) :
-    RefCovered tm packDomain g packs refs mark d now created o := by
-  have hGraceW := valid.grace_exceeds_writer
-  obtain ⟨p, hp, hMay, ho, hTomb⟩ := h
-  refine ⟨p, hp, hMay, ho, fun time ht => ⟨fun at_ _ hHi => .inl ?_, fun mk hmk hLate => ?_⟩⟩
-  · have := hTomb time ht; omega
-  · have := hTomb time ht; have := markPast mk hmk; omega
-
-theorem RefAnchored.covered {tm : CatalogTiming} (valid : tm.Valid)
-    {packDomain : ι → Domains.Domain} {g : Graph α} {packs : List (Pack ι α)}
-    {refs : List (CatalogRef α)} {mark : Option (CatalogMark ι α)}
-    {d : Domains.Domain} {first created now : Nat} {c o : α}
-    (rooted : ∀ y ∈ refs, ∀ o', Reachable g (y.activeObjects tm now) o' →
-      RefCovered tm packDomain g packs refs mark y.domain now y.createdAt o')
-    (h : RefAnchored g refs d first c) (reach : Reachable g [c] o)
-    (past : created ≤ now) (window : now ≤ first + tm.writerTtl) :
-    RefCovered tm packDomain g packs refs mark d now created o := by
-  have hGraceW := valid.grace_exceeds_writer
-  obtain ⟨y, hy, hDom, v, hDesc, hLoc⟩ := h
-  have hUnder : Reachable g [v] o := hDesc.trans reach
-  have hHolds : ∀ at_, at_ ≤ now + tm.listLag → v ∈ y.activeObjects tm at_ := by
-    intro at_ hSoon
-    rw [CatalogRef.mem_activeObjects]
-    rcases hLoc with hCur | ⟨objs, t, hMem, hAfter, hvIn⟩
-    · exact .inl hCur
-    · exact .inr ⟨objs, t, hMem, by omega, hvIn⟩
-  have hReachNow : Reachable g (y.activeObjects tm now) o :=
-    hUnder.mono fun x hx => by
-      have hxEq : x = v := List.mem_singleton.mp hx
-      subst hxEq
-      exact hHolds now (by omega)
-  obtain ⟨p, hp, hMayY, ho, hCovY⟩ := rooted y hy o hReachNow
-  refine ⟨p, hp, mayReference_trans hDom hMayY, ho, fun time ht => ?_⟩
-  obtain ⟨hBridgeY, hMarkY⟩ := hCovY time ht
-  refine ⟨fun at_ hLo hHi => ?_, hMarkY⟩
-  by_cases hListed : y.createdAt + tm.listLag < at_
-  · refine .inr ⟨y, hy, hDom, hListed, hUnder.mono fun x hx => ?_⟩
-    have hxEq : x = v := List.mem_singleton.mp hx
-    subst hxEq
-    exact hHolds at_ (by omega)
-  · rcases hBridgeY at_ hLo (by omega) with hEarly | hProtY
-    · exact .inl hEarly
-    · exact .inr (hProtY.weaken hDom)
-
 /-! ## Inductive Safety Invariant -/
 
-/-- Core inductive invariant of unified multi-domain Ref + Catalog GC across all
-26 events (including `putRef`/`deleteRef` grace retention, full ref-writer
-sessions, variant-object coverage, root-token expiry binding, multi-domain
-`compact`, real S3 `zombieCompact`, and stale-epoch zombie reclamation!). -/
+/-- Core inductive invariant of unified multi-domain Catalog GC across all
+catalog events (variant-object coverage, root-token expiry binding,
+multi-domain `compact`, real S3 `zombieCompact`, and stale-epoch zombie
+reclamation!). -/
 structure CatalogInv (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
     (packDomain : ι → Domains.Domain) (g : Graph α)
     (variantObjects : Provenance.Variant → List α) (s : CatalogState ι α) : Prop where
   /-- Every pack was born in the past, and any tombstone lies in `[born, storeNow]`. -/
   packs_time : ∀ p ∈ s.packs,
     p.born ≤ s.storeNow ∧ ∀ t, p.tombstone = some t → p.born ≤ t ∧ t ≤ s.storeNow
-  /-- Every ref was created in the past, all retired entries are timestamped in
-  the past, and every object reachable from `r.activeObjects tm s.storeNow`
-  satisfies domain-aware `RefCovered`. -/
-  refs_wf : ∀ r ∈ s.refs,
-    r.createdAt ≤ s.storeNow ∧
-      (∀ e ∈ r.retired, e.2 ≤ s.storeNow) ∧
-      ∀ o, Reachable g (r.activeObjects tm s.storeNow) o →
-        RefCovered tm packDomain g s.packs s.refs s.mark r.domain s.storeNow r.createdAt o
-  /-- Every active ref-writer began in the past and, while within `tm.writerTtl`,
-  has all `known` objects `RefPromised` and all `seen` targets `RefAnchored`. -/
-  refWriters_wf : ∀ rw ∈ s.refWriters,
-    rw.first ≤ s.storeNow ∧
-      (s.storeNow ≤ rw.first + tm.writerTtl →
-        (∀ o ∈ rw.known, RefPromised packDomain s.packs rw.domain rw.first o) ∧
-        (∀ c ∈ rw.seen, RefAnchored g s.refs rw.domain rw.first c))
   /-- Per domain `d`: before any compaction (`latestSeq d = 0`), no manifests
   for `d` exist; once compacted (`0 < latestSeq d`), the latest accepted
   manifest at `(d, latestSeq d, compactorEpoch d)` is ALWAYS present. -/
@@ -1374,8 +973,6 @@ theorem CatalogInv_init (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogT
     CatalogInv hash authScheme tm packDomain g variantObjects
       (CatalogState.empty : CatalogState ι α) where
   packs_time := fun _ h => nomatch h
-  refs_wf := fun _ h => nomatch h
-  refWriters_wf := fun _ h => nomatch h
   latest_present := fun _ => .inl ⟨rfl, fun _ h => nomatch h⟩
   manifests_unique_key := fun _ h => nomatch h
   manifests_wf := fun _ h => nomatch h
@@ -1395,19 +992,14 @@ theorem CatalogInv_init (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogT
   markStarted_le := fun _ h => nomatch h
 
 /-- **Every object rooted in `d` is `ReadableIn packDomain d`** under `CatalogInv`
-(refs including grace-retained retired objects, live accepted manifests, stored
-WAL segments, in-TTL active catalog writers, and in-TTL active ref-writers). -/
+(live accepted manifests, stored WAL segments, and in-TTL active catalog writers). -/
 theorem CatalogInv.rootedIn_readableIn {hash : Hash} {authScheme : Authz.Scheme}
-    {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domains.Domain} {g : Graph α}
+    {tm : CatalogTiming} (_valid : tm.Valid) {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
     {d : Domains.Domain} {o : α} (hRoot : CatalogRootedIn tm g s d o) :
     ReadableIn packDomain d s.packs o := by
-  have hGraceW := valid.grace_exceeds_writer
-  rcases hRoot with ⟨r, hr, rfl, hReach⟩ | ⟨m, hm, hLive, hReach⟩ |
-      ⟨w, hw, rfl, hReach⟩ | (⟨w, hw, rfl, hTtl, hMem⟩ | ⟨rw, hrw, rfl, hTtl, hObj⟩)
-  · obtain ⟨p, hp, hMay, ho, _⟩ := (inv.refs_wf r hr).2.2 o hReach
-    exact ⟨p, hp, hMay, ho⟩
+  rcases hRoot with ⟨m, hm, hLive, hReach⟩ | ⟨w, hw, rfl, hReach⟩ | ⟨w, hw, rfl, hTtl, hMem⟩
   · obtain ⟨hmAcc, hDom⟩ := mem_acceptedIn_iff_mem_accepted.mp hm
     obtain ⟨p, hp, hMay, ho, _⟩ := inv.manifest_protected m hmAcc hLive o hReach
     rw [hDom] at hMay
@@ -1416,20 +1008,6 @@ theorem CatalogInv.rootedIn_readableIn {hash : Hash} {authScheme : Authz.Scheme}
     exact ⟨p, hp, hMay, ho⟩
   · obtain ⟨p, hp, hMay, ho, _⟩ := ((inv.writers_wf w hw).2.2.2 hTtl).2 o hMem
     exact ⟨p, hp, hMay, ho⟩
-  · rcases hObj with hKnown | ⟨c, hcSeen, hReachC⟩
-    · obtain ⟨p, hp, hMay, ho, _⟩ := ((inv.refWriters_wf rw hrw).2 hTtl).1 o hKnown
-      exact ⟨p, hp, hMay, ho⟩
-    · obtain ⟨y, hy, hMayY, v, hDesc, hLoc⟩ := ((inv.refWriters_wf rw hrw).2 hTtl).2 c hcSeen
-      have hReachNow : Reachable g (y.activeObjects tm s.storeNow) o :=
-        (hDesc.trans hReachC).mono fun x hx => by
-          have hxEq : x = v := List.mem_singleton.mp hx
-          subst hxEq
-          rw [CatalogRef.mem_activeObjects]
-          rcases hLoc with hCur | ⟨objs, t, hMem, hAfter, hvIn⟩
-          · exact .inl hCur
-          · exact .inr ⟨objs, t, hMem, by omega, hvIn⟩
-      obtain ⟨p, hp, hMayP, ho, _⟩ := (inv.refs_wf y hy).2.2 o hReachNow
-      exact ⟨p, hp, mayReference_trans hMayY hMayP, ho⟩
 
 /-- **Every rooted object is readable** under `CatalogInv`. -/
 theorem CatalogInv.rooted_readable {hash : Hash} {authScheme : Authz.Scheme}
@@ -1676,121 +1254,6 @@ theorem deleteManifest_preserves_wal_pin {hash : Hash} {authScheme : Authz.Schem
     · simp [beq_false_of_ne hSeqEq]
   · simp [beq_false_of_ne hEpEq]
 
-private theorem refs_wf_ease {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTiming}
-    {packDomain : ι → Domains.Domain} {g : Graph α} {variantObjects : Provenance.Variant → List α}
-    {s : CatalogState ι α} (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {packs' : List (Pack ι α)} (hEase : RefEases s.packs packs') :
-    ∀ r ∈ s.refs, r.createdAt ≤ s.storeNow ∧ (∀ e ∈ r.retired, e.2 ≤ s.storeNow) ∧
-      ∀ o, Reachable g (r.activeObjects tm s.storeNow) o →
-        RefCovered tm packDomain g packs' s.refs s.mark r.domain s.storeNow r.createdAt o := by
-  intro r hr
-  have hRf := inv.refs_wf r hr
-  exact ⟨hRf.1, hRf.2.1, fun o hReach =>
-    (hRf.2.2 o hReach).transfer hEase (Nat.le_refl _) hRf.1 (fun _ _ _ h => h) (fun _ h => h)⟩
-
-private theorem refWriters_wf_ease {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTiming}
-    {packDomain : ι → Domains.Domain} {g : Graph α} {variantObjects : Provenance.Variant → List α}
-    {s : CatalogState ι α} (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {packs' : List (Pack ι α)} (hEase : RefEases s.packs packs') :
-    ∀ rw ∈ s.refWriters, rw.first ≤ s.storeNow ∧
-      (s.storeNow ≤ rw.first + tm.writerTtl →
-        (∀ o ∈ rw.known, RefPromised packDomain packs' rw.domain rw.first o) ∧
-        (∀ c ∈ rw.seen, RefAnchored g s.refs rw.domain rw.first c)) := by
-  intro rw hrw
-  have hWf := inv.refWriters_wf rw hrw
-  exact ⟨hWf.1, fun hT => ⟨fun o ho => ((hWf.2 hT).1 o ho).ease hEase, (hWf.2 hT).2⟩⟩
-
-private theorem refs_wf_replace {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTiming}
-    (valid : tm.Valid) {packDomain : ι → Domains.Domain} {g : Graph α}
-    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
-    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {domain : Domains.Domain} {name : Path} {newObjs : List α}
-    (hCovNew : ∀ created, created ≤ s.storeNow → ∀ o, Reachable g newObjs o →
-      RefCovered tm packDomain g s.packs s.refs s.mark domain s.storeNow created o) :
-    let refs' := replaceRef s.refs domain name newObjs s.storeNow
-    (∀ r ∈ refs', r.createdAt ≤ s.storeNow ∧ (∀ e ∈ r.retired, e.2 ≤ s.storeNow) ∧
-      ∀ o, Reachable g (r.activeObjects tm s.storeNow) o →
-        RefCovered tm packDomain g s.packs refs' s.mark r.domain s.storeNow r.createdAt o) ∧
-    (∀ rw ∈ s.refWriters, rw.first ≤ s.storeNow ∧
-      (s.storeNow ≤ rw.first + tm.writerTtl →
-        (∀ o ∈ rw.known, RefPromised packDomain s.packs rw.domain rw.first o) ∧
-        (∀ c ∈ rw.seen, RefAnchored g refs' rw.domain rw.first c))) := by
-  have hGraceW := valid.grace_exceeds_writer
-  intro refs'
-  have hEv : RefEvolves s.storeNow s.refs refs' :=
-    RefEvolves_replaceRef s.refs domain name newObjs s.storeNow
-  have hTransfer : ∀ d created o, created ≤ s.storeNow →
-      RefCovered tm packDomain g s.packs s.refs s.mark d s.storeNow created o →
-      RefCovered tm packDomain g s.packs refs' s.mark d s.storeNow created o :=
-    fun d created o hCr hCov =>
-      hCov.transfer (RefEases.refl _) (Nat.le_refl _) hCr
-        (fun at_ _ hHi hProt => hProt.evolve hEv (by omega)) (fun _ h => h)
-  constructor
-  · intro r hr
-    unfold refs' replaceRef at hr
-    split at hr
-    · obtain ⟨r₀, hr₀, rfl⟩ := List.mem_map.mp hr
-      have hRf := inv.refs_wf r₀ hr₀
-      split
-      · rename_i hMatch
-        simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
-        refine ⟨hRf.1, fun e he => ?_, fun o hReach => ?_⟩
-        · rcases List.mem_cons.mp he with rfl | heOld
-          · exact Nat.le_refl _
-          · exact hRf.2.1 e heOld
-        · obtain ⟨x, hxAct, hxO⟩ := hReach.exists_root
-          rw [CatalogRef.mem_activeObjects] at hxAct
-          rcases hxAct with hxNew | ⟨objs, t, hMemRet, hLt, hxIn⟩
-          · exact hTransfer r₀.domain r₀.createdAt o hRf.1
-              (hMatch.1.symm ▸ hCovNew r₀.createdAt hRf.1 o (hxO.mono fun y hy => by
-                have hyEq : y = x := List.mem_singleton.mp hy
-                subst hyEq; exact hxNew))
-          · rcases List.mem_cons.mp hMemRet with hEq | hOldRet
-            · cases hEq
-              have hReachOld : Reachable g (r₀.activeObjects tm s.storeNow) o :=
-                hxO.mono fun y hy => by
-                  have hyEq : y = x := List.mem_singleton.mp hy
-                  subst hyEq; exact CatalogRef.mem_activeObjects.mpr (.inl hxIn)
-              exact hTransfer r₀.domain r₀.createdAt o hRf.1 (hRf.2.2 o hReachOld)
-            · have hReachOld : Reachable g (r₀.activeObjects tm s.storeNow) o :=
-                hxO.mono fun y hy => by
-                  have hyEq : y = x := List.mem_singleton.mp hy
-                  subst hyEq; exact CatalogRef.mem_activeObjects.mpr (.inr ⟨objs, t, hOldRet, hLt, hxIn⟩)
-              exact hTransfer r₀.domain r₀.createdAt o hRf.1 (hRf.2.2 o hReachOld)
-      · exact ⟨hRf.1, hRf.2.1, fun o hReach => hTransfer r₀.domain r₀.createdAt o hRf.1 (hRf.2.2 o hReach)⟩
-    · rcases List.mem_cons.mp hr with rfl | hrOld
-      · refine ⟨Nat.le_refl _, (fun _ h => by cases h), fun o hReach => ?_⟩
-        have hReachNew : Reachable g newObjs o := hReach.mono fun x hx => by
-          simpa [CatalogRef.activeObjects] using hx
-        exact hTransfer domain s.storeNow o (Nat.le_refl _) (hCovNew s.storeNow (Nat.le_refl _) o hReachNew)
-      · have hRf := inv.refs_wf r hrOld
-        exact ⟨hRf.1, hRf.2.1, fun o hReach => hTransfer r.domain r.createdAt o hRf.1 (hRf.2.2 o hReach)⟩
-  · intro rw hrw
-    have hWf := inv.refWriters_wf rw hrw
-    exact ⟨hWf.1, fun hT => ⟨(hWf.2 hT).1, fun c hc => ((hWf.2 hT).2 c hc).evolve hEv hWf.1⟩⟩
-
-private theorem refs_wf_mark {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTiming}
-    {packDomain : ι → Domains.Domain} {g : Graph α} {variantObjects : Provenance.Variant → List α}
-    {s : CatalogState ι α} (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {taken : Nat} {mk : CatalogMark ι α} (hTakenLe : taken ≤ s.storeNow)
-    (hComp : CatalogCompleteAt tm g s taken mk) :
-    ∀ r ∈ s.refs, r.createdAt ≤ s.storeNow ∧ (∀ e ∈ r.retired, e.2 ≤ s.storeNow) ∧
-      ∀ o, Reachable g (r.activeObjects tm s.storeNow) o →
-        RefCovered tm packDomain g s.packs s.refs (some mk) r.domain s.storeNow r.createdAt o := by
-  obtain ⟨hMkTaken, hMarkR, _, _⟩ := hComp
-  intro r hr
-  have hRf := inv.refs_wf r hr
-  refine ⟨hRf.1, hRf.2.1, fun o hReach => ?_⟩
-  obtain ⟨p, hp, hMay, ho, hCov⟩ := hRf.2.2 o hReach
-  refine ⟨p, hp, hMay, ho, fun time ht => ⟨(hCov time ht).1, fun mk' hmk' hLate => ?_⟩⟩
-  cases hmk'
-  by_cases hListed : r.createdAt + tm.listLag < s.storeNow
-  · exact hMarkR r hr hListed o hReach
-  · rcases (hCov time ht).1 s.storeNow (Nat.le_refl _) (by omega) with hEarly | hProt
-    · omega
-    · obtain ⟨y, hy, _, hyList, hyReach⟩ := hProt
-      exact hMarkR y hy hyList o hyReach
-
 private theorem not_and3_beq_true {α β γ : Type} [BEq α] [LawfulBEq α] [BEq β] [LawfulBEq β]
     [BEq γ] [LawfulBEq γ] {a₁ a₂ : α} {b₁ b₂ : β} {c₁ c₂ : γ}
     (h : a₁ ≠ a₂ ∨ b₁ ≠ b₂ ∨ c₁ ≠ c₂) :
@@ -1829,309 +1292,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   have hGraceW := valid.grace_exceeds_writer
   have hGraceR := valid.grace_exceeds_reader
   cases e with
-  | putRef ref =>
-    obtain ⟨_, hRes⟩ := hAllow
-    have hBoth := refs_wf_replace valid inv (domain := ref.domain) (name := ref.name)
-      (newObjs := ref.objects) fun _ _ o hReach => RefCovered_of_resolvable (hRes o hReach)
-    exact {
-      packs_time := inv.packs_time
-      refs_wf := hBoth.1
-      refWriters_wf := hBoth.2
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := inv.manifest_protected
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := inv.wal_protected
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := inv.wal_packs_wf
-      writers_wf := inv.writers_wf
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
-  | deleteRef domain name =>
-    let refs' := s.refs.map fun r =>
-      if r.domain == domain && r.name == name then r.replace [] s.storeNow else r
-    have hEv : RefEvolves s.storeNow s.refs refs' :=
-      RefEvolves_deleteRef s.refs domain name s.storeNow
-    have hTransfer : ∀ d created o, created ≤ s.storeNow →
-        RefCovered tm packDomain g s.packs s.refs s.mark d s.storeNow created o →
-        RefCovered tm packDomain g s.packs refs' s.mark d s.storeNow created o :=
-      fun d created o hCr hCov =>
-        hCov.transfer (RefEases.refl _) (Nat.le_refl _) hCr
-          (fun at_ _ hHi hProt => hProt.evolve hEv (by omega)) (fun _ h => h)
-    refine {
-      packs_time := inv.packs_time
-      refs_wf := ?_
-      refWriters_wf := ?_
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := inv.manifest_protected
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := inv.wal_protected
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := inv.wal_packs_wf
-      writers_wf := inv.writers_wf
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
-    · intro r hr
-      obtain ⟨r₀, hr₀, rfl⟩ := List.mem_map.mp hr
-      have hRf := inv.refs_wf r₀ hr₀
-      split
-      · refine ⟨hRf.1, fun e he => ?_, fun o hReach => ?_⟩
-        · rcases List.mem_cons.mp he with rfl | heOld
-          · exact Nat.le_refl _
-          · exact hRf.2.1 e heOld
-        · obtain ⟨x, hxAct, hxO⟩ := hReach.exists_root
-          rw [CatalogRef.mem_activeObjects] at hxAct
-          rcases hxAct with hNil | ⟨objs, t, hMemRet, hLt, hxIn⟩
-          · cases hNil
-          · rcases List.mem_cons.mp hMemRet with hEq | hOldRet
-            · cases hEq
-              have hReachOld : Reachable g (r₀.activeObjects tm s.storeNow) o :=
-                hxO.mono fun y hy => by
-                  have hyEq : y = x := List.mem_singleton.mp hy
-                  subst hyEq; exact CatalogRef.mem_activeObjects.mpr (.inl hxIn)
-              exact hTransfer r₀.domain r₀.createdAt o hRf.1 (hRf.2.2 o hReachOld)
-            · have hReachOld : Reachable g (r₀.activeObjects tm s.storeNow) o :=
-                hxO.mono fun y hy => by
-                  have hyEq : y = x := List.mem_singleton.mp hy
-                  subst hyEq; exact CatalogRef.mem_activeObjects.mpr (.inr ⟨objs, t, hOldRet, hLt, hxIn⟩)
-              exact hTransfer r₀.domain r₀.createdAt o hRf.1 (hRf.2.2 o hReachOld)
-      · exact ⟨hRf.1, hRf.2.1, fun o hReach => hTransfer r₀.domain r₀.createdAt o hRf.1 (hRf.2.2 o hReach)⟩
-    · intro rw hrw
-      have hWf := inv.refWriters_wf rw hrw
-      exact ⟨hWf.1, fun hT => ⟨(hWf.2 hT).1, fun c hc => ((hWf.2 hT).2 c hc).evolve hEv hWf.1⟩⟩
-  | refWriterHas id domain c =>
-    obtain ⟨⟨p₀, hp₀, hMay₀, hNone₀, hc₀⟩, hDomMatch⟩ := hAllow
-    refine {
-      packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := ?_
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := inv.manifest_protected
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := inv.wal_protected
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := inv.wal_packs_wf
-      writers_wf := inv.writers_wf
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
-    intro rw hrw
-    dsimp only [catalogApply, upsertRefWriterKnown] at hrw
-    split at hrw
-    · obtain ⟨rw₀, hrw₀, rfl⟩ := List.mem_map.mp hrw
-      have hWf := inv.refWriters_wf rw₀ hrw₀
-      by_cases hCond : (rw₀.id == id && decide (s.storeNow ≤ rw₀.first + tm.writerTtl)) = true
-      · simp only [hCond, ite_true]
-        simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-        have hD := hDomMatch rw₀ hrw₀ hCond.1
-        refine ⟨hWf.1, fun hT => ⟨fun o ho => ?_, (hWf.2 hT).2⟩⟩
-        rcases List.mem_cons.mp ho with rfl | hoOld
-        · exact ⟨p₀, hp₀, hD ▸ hMay₀, hc₀, fun t ht => by rw [hNone₀] at ht; cases ht⟩
-        · exact (hWf.2 hT).1 o hoOld
-      · simp only [Bool.not_eq_true] at hCond
-        simp only [hCond]; exact hWf
-    · rcases List.mem_cons.mp hrw with rfl | hrwOld
-      · refine ⟨Nat.le_refl _, fun _ => ⟨fun o ho => ?_, fun _ hc => nomatch hc⟩⟩
-        have hEq : o = c := List.mem_singleton.mp ho
-        subst hEq
-        exact ⟨p₀, hp₀, hMay₀, hc₀, fun t ht => by rw [hNone₀] at ht; cases ht⟩
-      · exact inv.refWriters_wf rw hrwOld
-  | refWriterRead id domain refName c =>
-    obtain ⟨⟨r₀, hr₀, hMay₀, _, hc₀⟩, hDomMatch⟩ := hAllow
-    have hAnc : ∀ first, RefAnchored g s.refs domain first c :=
-      fun _ => ⟨r₀, hr₀, hMay₀, c, .root List.mem_cons_self, .inl hc₀⟩
-    refine {
-      packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := ?_
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := inv.manifest_protected
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := inv.wal_protected
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := inv.wal_packs_wf
-      writers_wf := inv.writers_wf
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
-    intro rw hrw
-    dsimp only [catalogApply, upsertRefWriterSeen] at hrw
-    split at hrw
-    · obtain ⟨rw₀, hrw₀, rfl⟩ := List.mem_map.mp hrw
-      have hWf := inv.refWriters_wf rw₀ hrw₀
-      by_cases hCond : (rw₀.id == id && decide (s.storeNow ≤ rw₀.first + tm.writerTtl)) = true
-      · simp only [hCond, ite_true]
-        simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-        have hD := hDomMatch rw₀ hrw₀ hCond.1
-        refine ⟨hWf.1, fun hT => ⟨(hWf.2 hT).1, fun x hx => ?_⟩⟩
-        rcases List.mem_cons.mp hx with rfl | hxOld
-        · exact hD ▸ hAnc rw₀.first
-        · exact (hWf.2 hT).2 x hxOld
-      · simp only [Bool.not_eq_true] at hCond
-        simp only [hCond]; exact hWf
-    · rcases List.mem_cons.mp hrw with rfl | hrwOld
-      · refine ⟨Nat.le_refl _, fun _ => ⟨(fun _ ho => by cases ho), fun x hx => ?_⟩⟩
-        have hEq : x = c := List.mem_singleton.mp hx
-        subst hEq
-        exact hAnc s.storeNow
-      · exact inv.refWriters_wf rw hrwOld
-  | refWriterUpload id domain pack =>
-    obtain ⟨hNone, hBorn, hPackDom, hFresh, hDomMatch⟩ := hAllow
-    have hEase : RefEases s.packs (s.packs ++ [pack]) := RefEases.append s.packs [pack]
-    have hPackProm : ∀ first o, o ∈ pack.members →
-        RefPromised packDomain (s.packs ++ [pack]) domain first o := by
-      intro _ o ho
-      refine ⟨pack, List.mem_append_right _ List.mem_cons_self, ?_, ho,
-        fun t ht => by rw [hNone] at ht; cases ht⟩
-      rw [hPackDom]; unfold Domains.mayReference; simp
-    refine {
-      packs_time := ?_
-      refs_wf := refs_wf_ease inv hEase
-      refWriters_wf := ?_
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := fun m hm hLive o hReach => by
-        obtain ⟨p, hp, hMay, ho, hProt⟩ := inv.manifest_protected m hm hLive o hReach
-        exact ⟨p, List.mem_append_left _ hp, hMay, ho, hProt⟩
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := fun w hw o hReach => by
-        obtain ⟨p, hp, hMay, ho, hProt⟩ := inv.wal_protected w hw o hReach
-        exact ⟨p, List.mem_append_left _ hp, hMay, ho, hProt⟩
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := ?_
-      writers_wf := fun wr hwr => by
-        have hWf := inv.writers_wf wr hwr
-        refine ⟨hWf.1, hWf.2.1, hWf.2.2.1, fun hT => ⟨(hWf.2.2.2 hT).1, fun o ho => ?_⟩⟩
-        obtain ⟨p, hp, hMay, hMem, hProt⟩ := (hWf.2.2.2 hT).2 o ho
-        exact ⟨p, List.mem_append_left _ hp, hMay, hMem, hProt⟩
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
-    · intro p hp
-      rcases List.mem_append.mp hp with hpOld | hpNew
-      · exact inv.packs_time p hpOld
-      · have hEq : p = pack := List.mem_singleton.mp hpNew
-        subst hEq
-        exact ⟨Nat.le_of_eq hBorn, fun t ht => by rw [hNone] at ht; cases ht⟩
-    · intro rw hrw
-      dsimp only [catalogApply, upsertRefWriterKnown] at hrw
-      split at hrw
-      · obtain ⟨rw₀, hrw₀, rfl⟩ := List.mem_map.mp hrw
-        have hWf := inv.refWriters_wf rw₀ hrw₀
-        by_cases hCond : (rw₀.id == id && decide (s.storeNow ≤ rw₀.first + tm.writerTtl)) = true
-        · simp only [hCond, ite_true]
-          simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-          have hD := hDomMatch rw₀ hrw₀ hCond.1
-          refine ⟨hWf.1, fun hT => ⟨fun o ho => ?_, (hWf.2 hT).2⟩⟩
-          rcases List.mem_append.mp ho with hoNew | hoOld
-          · exact hD ▸ hPackProm rw₀.first o hoNew
-          · exact ((hWf.2 hT).1 o hoOld).ease hEase
-        · simp only [Bool.not_eq_true] at hCond
-          simp only [hCond]
-          exact ⟨hWf.1, fun hT => ⟨fun o ho => ((hWf.2 hT).1 o ho).ease hEase, (hWf.2 hT).2⟩⟩
-      · rcases List.mem_cons.mp hrw with rfl | hrwOld
-        · exact ⟨Nat.le_refl _, fun _ => ⟨fun o ho => hPackProm s.storeNow o ho, fun _ hc => nomatch hc⟩⟩
-        · have hWf := inv.refWriters_wf rw hrwOld
-          exact ⟨hWf.1, fun hT => ⟨fun o ho => ((hWf.2 hT).1 o ho).ease hEase, (hWf.2 hT).2⟩⟩
-    · intro wal hwal dn hdn
-      obtain ⟨⟨pOld, hpOld, hEqOld⟩, hBornOld⟩ := inv.wal_packs_wf wal hwal dn hdn
-      refine ⟨⟨pOld, List.mem_append_left _ hpOld, hEqOld⟩, fun p hp hEq => ?_⟩
-      rcases List.mem_append.mp hp with hpInOld | hpNew
-      · exact hBornOld p hpInOld hEq
-      · have hEqP : p = pack := List.mem_singleton.mp hpNew
-        subst hEqP
-        have hNe := hFresh pOld hpOld
-        rw [hEqOld, ← hEq] at hNe
-        exact absurd rfl hNe
-  | refCommit id domain refName objs =>
-    obtain ⟨rw, hrw, _, hRwDom, hTtl, hCover⟩ := hAllow
-    have hRwWf := inv.refWriters_wf rw hrw
-    have hMarkPast : ∀ mk, s.mark = some mk → mk.taken ≤ s.storeNow :=
-      fun mk hmk => (inv.mark_wf mk hmk).1
-    have hBoth := refs_wf_replace valid inv (domain := domain) (name := refName) (newObjs := objs)
-      fun created hCr o hReach => by
-        rcases hCover o hReach with hKnown | ⟨c, hcSeen, hReachC⟩
-        · exact (hRwDom ▸ (hRwWf.2 hTtl).1 o hKnown).covered valid hMarkPast hCr hTtl
-        · exact (hRwDom ▸ (hRwWf.2 hTtl).2 c hcSeen).covered valid
-            (fun y hy => (inv.refs_wf y hy).2.2) hReachC hCr hTtl
-    exact {
-      packs_time := inv.packs_time
-      refs_wf := hBoth.1
-      refWriters_wf := fun rw' hrw' => hBoth.2 rw' (List.mem_filter.mp hrw').1
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := inv.manifest_protected
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := inv.wal_protected
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := inv.wal_packs_wf
-      writers_wf := inv.writers_wf
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
-  | refWriterAbandon id =>
-    exact {
-      packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := fun rw hrw => inv.refWriters_wf rw (List.mem_filter.mp hrw).1
-      latest_present := inv.latest_present
-      manifests_unique_key := inv.manifests_unique_key
-      manifests_wf := inv.manifests_wf
-      manifests_order := inv.manifests_order
-      manifest_protected := inv.manifest_protected
-      manifest_variants_covered := inv.manifest_variants_covered
-      wals_wf := inv.wals_wf
-      wal_protected := inv.wal_protected
-      wal_variants_covered := inv.wal_variants_covered
-      wal_tokens_wf := inv.wal_tokens_wf
-      wal_packs_wf := inv.wal_packs_wf
-      writers_wf := inv.writers_wf
-      readers_wf := inv.readers_wf
-      recalls_wf := inv.recalls_wf
-      mark_wf := inv.mark_wf
-      probes_wf := inv.probes_wf
-      markStarted_le := inv.markStarted_le }
   | writerStart domain writerId tokenId baseL1Epoch =>
     obtain ⟨hBase, hFresh⟩ := hAllow
     have hBaseLe : baseL1Epoch ≤ s.latestSeq domain := by
@@ -2154,8 +1314,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
         omega
     refine {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2181,8 +1339,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
     obtain ⟨p₀, hp₀, hMay₀, hTomb₀, ho₀⟩ := hAllow
     refine {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2228,8 +1384,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       simp only [Bool.and_eq_true, beq_iff_eq] at hwPred
       have hwDom : w.domain = domain := hwPred.1
       have hwWf := inv.writers_wf w hwMem
-      have hEase : RefEases s.packs (s.packs ++ newDeltaPacks.map Prod.fst) :=
-        RefEases.append s.packs (newDeltaPacks.map Prod.fst)
       have hOldLiveOfNewLive : ∀ m ∈ acceptedManifests s,
           ManifestLive tm (catalogApply tm s
             (.writerAppendWal domain writerId seg newDeltaPacks contentIds variants)) m →
@@ -2250,8 +1404,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       simp only [catalogApply, hEqFind]
       refine {
         packs_time := ?_
-        refs_wf := refs_wf_ease inv hEase
-        refWriters_wf := refWriters_wf_ease inv hEase
         latest_present := inv.latest_present
         manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
@@ -2338,8 +1490,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | writerFinish domain writerId =>
     exact {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2366,8 +1516,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       exact hWf.2
     refine {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2401,7 +1549,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
     · exact inv.readers_wf r hrOld
   | compact newPacks newM =>
     obtain ⟨hSeqGt, hSeqFresh, hEpMono, hCreated, _hRecRoot, hVarObj, hAcceptPrev, _hWalCov, hNewPacks, hNewRes⟩ := hAllow
-    have hEase : RefEases s.packs (s.packs ++ newPacks) := RefEases.append s.packs newPacks
     have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.compact newPacks newM)) newM.manifest.domain =
         newM.manifest.compactorEpoch := by
       have hLe : maxEpochIn (catalogApply tm s (.compact newPacks newM)) newM.manifest.domain ≤
@@ -2534,8 +1681,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · exact .inr hWal
     refine {
       packs_time := ?_
-      refs_wf := refs_wf_ease inv hEase
-      refWriters_wf := refWriters_wf_ease inv hEase
       latest_present := ?_
       manifests_unique_key := ?_
       manifests_wf := ?_
@@ -2792,7 +1937,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · exact hMarkM m (hOldAccSub m hm hNew) hOld (hOldLiveOfNewLive m hm hNew hLive)
   | zombieCompact newPacks zombieM =>
     obtain ⟨hPos, _, hZombieEp, _, hCreated, hSeqFresh, hNewPacks⟩ := hAllow
-    have hEase : RefEases s.packs (s.packs ++ newPacks) := RefEases.append s.packs newPacks
     have hAccInEq : ∀ x, acceptedManifestsIn (catalogApply tm s (.zombieCompact newPacks zombieM)) x =
         acceptedManifestsIn s x :=
       acceptedManifestsIn_zombie inv hPos hZombieEp
@@ -2807,8 +1951,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       simp [catalogApply]
     refine {
       packs_time := ?_
-      refs_wf := refs_wf_ease inv hEase
-      refWriters_wf := refWriters_wf_ease inv hEase
       latest_present := ?_
       manifests_unique_key := ?_
       manifests_wf := ?_
@@ -2909,11 +2051,9 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       exact hMarkM m hm hOld hLive
   | mark epoch mk =>
     obtain ⟨_, hComp⟩ := hAllow
-    have ⟨hTaken, _, hMarkM, hMarkW⟩ := hComp
+    have ⟨hTaken, hMarkM, hMarkW⟩ := hComp
     refine {
       packs_time := inv.packs_time
-      refs_wf := refs_wf_mark inv (Nat.le_refl _) hComp
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2940,8 +2080,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | markStart epoch =>
     exact {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2962,11 +2100,9 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | markEnd epoch mk =>
     obtain ⟨_, startedAt, hStarted, _, hComp⟩ := hAllow
     have hStartLe : startedAt ≤ s.storeNow := inv.markStarted_le startedAt hStarted
-    have ⟨hTaken, _, hMarkM, hMarkW⟩ := hComp
+    have ⟨hTaken, hMarkM, hMarkW⟩ := hComp
     refine {
       packs_time := inv.packs_time
-      refs_wf := refs_wf_mark inv hStartLe hComp
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -2993,8 +2129,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | tombstonePack epoch pid =>
     refine {
       packs_time := ?_
-      refs_wf := ?_
-      refWriters_wf := ?_
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3019,31 +2153,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · simp only [hEq, ite_true]
         exact ⟨hT.1, fun t ht => by cases ht; exact ⟨hT.1, Nat.le_refl _⟩⟩
       · simp only [hEq, ite_false]; exact hT
-    · intro r hr
-      have hRf := inv.refs_wf r hr
-      refine ⟨hRf.1, hRf.2.1, fun o hReach => ?_⟩
-      obtain ⟨p₀, hp₀, hMay, ho, hCov⟩ := hRf.2.2 o hReach
-      refine ⟨if p₀.id = pid then { p₀ with tombstone := some s.storeNow } else p₀,
-        List.mem_map.mpr ⟨p₀, hp₀, rfl⟩, by split <;> exact hMay, by split <;> exact ho, ?_⟩
-      by_cases hEq : p₀.id = pid
-      · simp only [hEq, ite_true]
-        intro time ht
-        cases ht
-        refine ⟨fun at_ _ hHi => .inl (by omega), fun mk hmk hLate => ?_⟩
-        have hMkLe := (inv.mark_wf mk hmk).1
-        omega
-      · simp only [hEq, ite_false]
-        exact hCov
-    · intro rw hrw
-      have hWf := inv.refWriters_wf rw hrw
-      refine ⟨hWf.1, fun hT => ⟨fun o ho => ?_, (hWf.2 hT).2⟩⟩
-      obtain ⟨p₀, hp₀, hMay, hMem, hTomb⟩ := (hWf.2 hT).1 o ho
-      refine ⟨if p₀.id = pid then { p₀ with tombstone := some s.storeNow } else p₀,
-        List.mem_map.mpr ⟨p₀, hp₀, rfl⟩, by split <;> exact hMay, by split <;> exact hMem, ?_⟩
-      by_cases hEq : p₀.id = pid
-      · simp only [hEq, ite_true]
-        intro time ht; cases ht; exact hWf.1
-      · simp only [hEq, ite_false]; exact hTomb
     · intro m hm hLive o hReach
       obtain ⟨p₀, hp₀, hMay, ho, hProt⟩ := inv.manifest_protected m hm hLive o hReach
       have hCr := (inv.manifests_wf m (inv.mem_accepted_iff.mp hm).1).2.1
@@ -3078,18 +2187,8 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · simp only [hEq, ite_true]; exact .inr ⟨s.storeNow, rfl, hWf.1⟩
       · simp only [hEq, ite_false]; exact hProt
   | restorePack epoch pid =>
-    have hEase : RefEases s.packs
-        (s.packs.map fun p => if p.id = pid then { p with tombstone := none } else p) := by
-      intro p hp
-      refine ⟨if p.id = pid then { p with tombstone := none } else p,
-        List.mem_map.mpr ⟨p, hp, rfl⟩, by split <;> rfl, by split <;> rfl, ?_⟩
-      by_cases hEq : p.id = pid
-      · simp [hEq]
-      · simp only [hEq, ite_false]; exact fun _ h => h
     refine {
       packs_time := ?_
-      refs_wf := refs_wf_ease inv hEase
-      refWriters_wf := refWriters_wf_ease inv hEase
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3155,8 +2254,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · exact .inr ⟨w, (List.mem_filter.mp hw).1, hDomW, hEp⟩
     exact {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3194,8 +2291,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       rw [hNone] at ht; cases ht
     refine {
       packs_time := fun p hp => inv.packs_time p (List.mem_filter.mp hp).1
-      refs_wf := ?_
-      refWriters_wf := ?_
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3213,28 +2308,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       mark_wf := inv.mark_wf
       probes_wf := inv.probes_wf
       markStarted_le := inv.markStarted_le }
-    · intro r hr
-      have hRf := inv.refs_wf r hr
-      refine ⟨hRf.1, hRf.2.1, fun o hReach => ?_⟩
-      obtain ⟨p, hp, hMay, ho, hCov⟩ := hRf.2.2 o hReach
-      by_cases hEq : p.id = pid
-      · obtain ⟨⟨t, ht, hOld⟩, hLiveRes⟩ := hPidCond p hp hEq
-        have hInLive : o ∈ mk.live := (hCov t ht).2 mk hmk hOld
-        obtain ⟨q, hq, hMayQ, hqNone, hqo⟩ := hLiveRes o ho hInLive
-        exact ⟨q, hSurvive q hq hqNone, mayReference_trans hMay hMayQ, hqo,
-          fun _ hBad => by rw [hqNone] at hBad; cases hBad⟩
-      · exact ⟨p, List.mem_filter.mpr ⟨hp, by simp [hEq]⟩, hMay, ho, hCov⟩
-    · intro rw hrw
-      have hWf := inv.refWriters_wf rw hrw
-      refine ⟨hWf.1, fun hT => ⟨fun o ho => ?_, (hWf.2 hT).2⟩⟩
-      obtain ⟨p, hp, hMay, hMem, hTomb⟩ := (hWf.2 hT).1 o ho
-      have hNe : p.id ≠ pid := by
-        intro hEq
-        obtain ⟨⟨t, ht, hOld⟩, _⟩ := hPidCond p hp hEq
-        have hFirstLe : rw.first ≤ t := hTomb t ht
-        dsimp only [catalogApply] at hT
-        omega
-      exact ⟨p, List.mem_filter.mpr ⟨hp, by simp [hNe]⟩, hMay, hMem, hTomb⟩
     · intro m hm hLive o hReach
       obtain ⟨p, hp, hMay, ho, hProt⟩ := inv.manifest_protected m hm hLive o hReach
       by_cases hEq : p.id = pid
@@ -3415,8 +2488,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · exact .inr hWal
     refine {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := ?_
       manifests_unique_key := fun m₁ hm₁ m₂ hm₂ =>
         inv.manifests_unique_key m₁ (List.mem_filter.mp hm₁).1 m₂ (List.mem_filter.mp hm₂).1
@@ -3525,8 +2596,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
     | none =>
       exact {
         packs_time := inv.packs_time
-        refs_wf := inv.refs_wf
-        refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
         manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
@@ -3552,8 +2621,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
     | some d =>
       exact {
         packs_time := inv.packs_time
-        refs_wf := inv.refs_wf
-        refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
         manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
@@ -3588,8 +2655,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
     | none =>
       exact {
         packs_time := inv.packs_time
-        refs_wf := inv.refs_wf
-        refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
         manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
@@ -3613,8 +2678,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
     | some d =>
       exact {
         packs_time := inv.packs_time
-        refs_wf := inv.refs_wf
-        refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
         manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
@@ -3645,8 +2708,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | createProbe key =>
     exact {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3670,8 +2731,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | deleteProbe _ key =>
     exact {
       packs_time := inv.packs_time
-      refs_wf := inv.refs_wf
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3692,12 +2751,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
   | takeover =>
     exact {
       packs_time := inv.packs_time
-      refs_wf := fun r hr => by
-        have hRf := inv.refs_wf r hr
-        exact ⟨hRf.1, hRf.2.1, fun o hReach =>
-          (hRf.2.2 o hReach).transfer (RefEases.refl _) (Nat.le_refl _) hRf.1
-            (fun _ _ _ h => h) (fun _ h => by cases h)⟩
-      refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
@@ -3727,8 +2780,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       · exact .inr hWal
     refine {
       packs_time := ?_
-      refs_wf := ?_
-      refWriters_wf := ?_
       latest_present := inv.latest_present
       manifests_unique_key := inv.manifests_unique_key
       manifests_wf := ?_
@@ -3752,24 +2803,6 @@ theorem CatalogInv.step_with [DecidableEq ι] {hash : Hash} {authScheme : Authz.
       have hT := inv.packs_time p hp
       exact ⟨by simp [catalogApply]; omega,
         fun t ht => ⟨(hT.2 t ht).1, by simp [catalogApply]; have := (hT.2 t ht).2; omega⟩⟩
-    · intro r hr
-      have hRf := inv.refs_wf r hr
-      refine ⟨by simp [catalogApply]; omega, fun e he => by
-          have := hRf.2.1 e he; simp [catalogApply]; omega,
-        fun o hReach => ?_⟩
-      have hReachOld : Reachable g (r.activeObjects tm s.storeNow) o :=
-        hReach.mono fun x hx => by
-          rw [CatalogRef.mem_activeObjects] at hx ⊢
-          rcases hx with hCur | ⟨objs, t, hMem, hLt, hxIn⟩
-          · exact .inl hCur
-          · simp only [catalogApply] at hLt
-            exact .inr ⟨objs, t, hMem, by omega, hxIn⟩
-      exact (hRf.2.2 o hReachOld).transfer (RefEases.refl _) (by simp [catalogApply])
-        (by simp [catalogApply]; omega) (fun _ _ _ h => h) (fun _ h => h)
-    · intro rw hrw
-      have hWf := inv.refWriters_wf rw hrw
-      exact ⟨by simp [catalogApply]; omega,
-        fun hT => hWf.2 (by simp [catalogApply] at hT; omega)⟩
     · intro m hm
       have hWf := inv.manifests_wf m hm
       exact ⟨hWf.1, by simp [catalogApply]; omega, hWf.2.2⟩
@@ -3826,28 +2859,23 @@ theorem CatalogInv.reach [DecidableEq ι] {hash : Hash} {authScheme : Authz.Sche
   | refl => exact inv₀
   | tail _ hStep ih => exact ih.step valid hStep
 
-/-! ## Unified Ref + Catalog GC & Multi-Domain Isolation Corollaries -/
+/-! ## Unified Catalog GC & Multi-Domain Isolation Corollaries -/
 
-/-- **Unified Ref + Catalog GC Safety (`unified_ref_catalog_gc_safe`):**
-Under combined timing `CatalogTiming.unified refTm catTm` and unified root
-marking (`s.refs ∪ acceptedManifests s ∪ s.wals`), ANY state reachable via
+/-- **Unified Catalog GC Safety (`unified_catalog_gc_safe`):**
+Under any valid `CatalogTiming` and unified root marking
+(`acceptedManifests s ∪ s.wals`), ANY state reachable via
 `Star (CatalogStep hash authScheme tm packDomain g variantObjects)` preserves
 `ReadableIn packDomain d s.packs o` for EVERY object `o` reachable from:
-1. any ref `r ∈ s.refs` in domain `d` (including grace-retained retired objects),
-2. any live accepted manifest `m ∈ acceptedManifestsIn s d`,
-3. any stored WAL `w ∈ s.wals` in domain `d`, AND
-4. any in-TTL active catalog writer or ref-writer in domain `d`!
-Ref-GC and Catalog-GC can NEVER delete each other's live packs on shared
-`<domain>/packs/`. -/
-theorem unified_ref_catalog_gc_safe [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
-    (refTm : Collect.Timing) (catTm : CatalogTiming)
+1. any live accepted manifest `m ∈ acceptedManifestsIn s d`,
+2. any stored WAL `w ∈ s.wals` in domain `d`, AND
+3. any in-TTL active catalog writer in domain `d`! -/
+theorem unified_catalog_gc_safe [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
+    {tm : CatalogTiming} (valid : tm.Valid)
     {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s₀ s : CatalogState ι α}
-    (inv₀ : CatalogInv hash authScheme (CatalogTiming.unified refTm catTm) packDomain g variantObjects s₀)
-    (hStar : Star (CatalogStep hash authScheme (CatalogTiming.unified refTm catTm) packDomain g variantObjects) s₀ s) :
-    ∀ d o, CatalogRootedIn (CatalogTiming.unified refTm catTm) g s d o →
-      ReadableIn packDomain d s.packs o := by
-  have valid := CatalogTiming.unified_valid refTm catTm
+    (inv₀ : CatalogInv hash authScheme tm packDomain g variantObjects s₀)
+    (hStar : Star (CatalogStep hash authScheme tm packDomain g variantObjects) s₀ s) :
+    ∀ d o, CatalogRootedIn tm g s d o → ReadableIn packDomain d s.packs o := by
   have inv := inv₀.reach valid hStar
   exact fun d o hRoot => inv.rootedIn_readableIn valid hRoot
 
@@ -3900,8 +2928,6 @@ theorem cross_domain_catalog_preserves_public {hash : Hash} {authScheme : Authz.
     {e : Domains.Domain} (_hMay : Domains.mayReference e .public = true)
     {o : α}
     (hListedRoot :
-      (∃ r ∈ s.refs, r.domain = e ∧ r.createdAt + tm.listLag < s.storeNow ∧
-        Reachable g (r.activeObjects tm s.storeNow) o) ∨
       (∃ m ∈ acceptedManifestsIn s e, m.createdAt + tm.listLag < s.storeNow ∧
         ManifestLive tm s m ∧ Reachable g m.objects o) ∨
       (∃ w ∈ s.wals, w.domain = e ∧ w.createdAt + tm.listLag < s.storeNow ∧ Reachable g w.contentIds o))
@@ -3911,11 +2937,9 @@ theorem cross_domain_catalog_preserves_public {hash : Hash} {authScheme : Authz.
       q.tombstone = none → o ∉ q.members) :
     o ∈ mk.live ∧ ¬ CatalogAllowed hash authScheme tm packDomain g variantObjects s (.tombstonePack s.lease pid) := by
   have hoLive : o ∈ mk.live := by
-    rcases hListedRoot with ⟨r, hr, _, hList, hReach⟩ | ⟨m, hm, hList, hLive, hReach⟩ |
-        ⟨w, hw, _, hList, hReach⟩
-    · exact hComp.2.1 r hr hList o hReach
-    · exact (hComp.2.2.1 m (mem_acceptedIn_iff_mem_accepted.mp hm).1 hList hLive).1 o hReach
-    · exact (hComp.2.2.2 w hw hList).1 o hReach
+    rcases hListedRoot with ⟨m, hm, hList, hLive, hReach⟩ | ⟨w, hw, _, hList, hReach⟩
+    · exact (hComp.2.1 m (mem_acceptedIn_iff_mem_accepted.mp hm).1 hList hLive).1 o hReach
+    · exact (hComp.2.2 w hw hList).1 o hReach
   refine ⟨hoLive, fun hAllow => ?_⟩
   obtain ⟨_, mk', hmk', _, hCond⟩ := hAllow
   rw [hMarkEq] at hmk'; cases hmk'
@@ -4177,16 +3201,13 @@ theorem catalog_gc_no_dedup_toctou [DecidableEq ι] {hash : Hash} {authScheme : 
       (∀ w ∈ s'.writers, s'.storeNow ≤ w.startedAt + tm.writerTtl →
         ∀ o ∈ w.deduped, ReadableIn packDomain w.domain s'.packs o) ∧
       (∀ w ∈ s'.wals,
-        ∀ o, Reachable g w.contentIds o → ReadableIn packDomain w.domain s'.packs o) ∧
-      (∀ r ∈ s'.refs,
-        ∀ o, Reachable g (r.activeObjects tm s'.storeNow) o → ReadableIn packDomain r.domain s'.packs o) := by
+        ∀ o, Reachable g w.contentIds o → ReadableIn packDomain w.domain s'.packs o) := by
   intro s'
   have hInv' : CatalogInv hash authScheme tm packDomain g variantObjects s' :=
     inv.step valid ⟨.deletePack epoch pid, hAllow, rfl⟩
   refine ⟨hInv',
-    fun w hw hTtl o ho => hInv'.rootedIn_readableIn valid (.inr (.inr (.inr (.inl ⟨w, hw, rfl, hTtl, ho⟩)))),
-    fun w hw o hReach => hInv'.rootedIn_readableIn valid (.inr (.inr (.inl ⟨w, hw, rfl, hReach⟩))),
-    fun r hr o hReach => hInv'.rootedIn_readableIn valid (.inl ⟨r, hr, rfl, hReach⟩)⟩
+    fun w hw hTtl o ho => hInv'.rootedIn_readableIn valid (.inr (.inr ⟨w, hw, rfl, hTtl, ho⟩)),
+    fun w hw o hReach => hInv'.rootedIn_readableIn valid (.inr (.inl ⟨w, hw, rfl, hReach⟩))⟩
 
 /-- **Silent WAL-Gap Freedom under Decoupled GC (Using `CatalogInv`!):** -/
 theorem catalog_gc_no_silent_wal_gap [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
@@ -4361,8 +3382,6 @@ theorem catalog_anti_resurrection_step [DecidableEq ι] {hash : Hash} {authSchem
     Provenance.isRecalled (effectiveRecalls s' d) v = true := by
   obtain ⟨e, _, rfl⟩ := hStep
   cases e with
-  | putRef _ | deleteRef _ _ | refWriterHas _ _ _ | refWriterRead _ _ _ _
-  | refWriterUpload _ _ _ | refCommit _ _ _ _ | refWriterAbandon _
   | writerStart _ _ _ _ | writerDedup _ _ _
   | writerFinish _ _ | readerLoad _ _ | compact _ _ | zombieCompact _ _
   | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _
@@ -4582,8 +3601,6 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
     have hRecTrue : Provenance.isRecalled (effectiveRecalls s d) v = true :=
       List.any_eq_true.mpr ⟨r, hrMem, hrMatch⟩
     cases e with
-    | putRef _ | deleteRef _ _ | refWriterHas _ _ _ | refWriterRead _ _ _ _
-    | refWriterUpload _ _ _ | refCommit _ _ _ _ | refWriterAbandon _
     | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _
     | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
     | deleteWal _ _ _ _ | deletePack _ _ | createProbe _ | deleteProbe _ _ | takeover =>
@@ -5024,8 +4041,6 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
   · -- Phase 2: token cryptographically expired (`root.expiry ≤ s.storeNow`) AND
     -- `v` completely absent from accepted manifests, active readers, and WALs in `d`!
     cases e with
-    | putRef _ | deleteRef _ _ | refWriterHas _ _ _ | refWriterRead _ _ _ _
-    | refWriterUpload _ _ _ | refCommit _ _ _ _ | refWriterAbandon _
     | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _
     | mark _ _ | markStart _ | markEnd _ _ | tombstonePack _ _ | restorePack _ _
     | deletePack _ _ | createProbe _ | deleteProbe _ _ | takeover =>
@@ -5257,13 +4272,10 @@ theorem l1_eviction_enables_gc_and_recall_drain [DecidableEq ι] [DecidableEq α
     (hpNoTomb : p.tombstone = none)
     (hpOld : p.born + tm.grace ≤ mk.taken)
     (hpOnly : ∀ x ∈ p.members, x = o)
-    (hNoRef : ∀ ref ∈ s.refs, ¬ Reachable g (ref.activeObjects tm s.storeNow) o)
     (hNoMan : ∀ m ∈ acceptedManifests s, ManifestLive tm s m → ¬ Reachable g m.objects o)
     (hNoWalObj : ∀ w ∈ s.wals, ¬ Reachable g w.contentIds o)
     (hNoWalDelta : ∀ w ∈ s.wals, ∀ nonce, (p.id, nonce) ∉ w.deltaPacks)
     (hNoWriter : ∀ w ∈ s.writers, s.storeNow ≤ w.startedAt + tm.writerTtl → o ∉ w.deduped)
-    (hNoRefWriter : ∀ rw ∈ s.refWriters, s.storeNow ≤ rw.first + tm.writerTtl →
-      o ∉ rw.known ∧ ∀ c ∈ rw.seen, ¬ Reachable g [c] o)
     (hTarget : r.target = .tokenId id exp)
     (hRecOld : r.recalledAt + tm.listLag + tm.grace ≤ s.storeNow)
     (hExpPassed : exp + max tm.listLag tm.grace ≤ s.storeNow)
@@ -5279,26 +4291,18 @@ theorem l1_eviction_enables_gc_and_recall_drain [DecidableEq ι] [DecidableEq α
     Provenance.mayPruneTombstone r (catalogDrainStateFor tm s d) = true := by
   refine ⟨?_, ?_, ?_⟩
   · rintro ⟨dom, hIn⟩
-    rcases hIn with ⟨ref, href, _, hR⟩ | ⟨m, hm, hLive, hR⟩ | ⟨w, hw, _, hR⟩ |
-        (⟨w, hw, _, hTtl, hMem⟩ | ⟨rw, hrw, _, hTtl, hObj⟩)
-    · exact hNoRef ref href hR
+    rcases hIn with ⟨m, hm, hLive, hR⟩ | ⟨w, hw, _, hR⟩ | ⟨w, hw, _, hTtl, hMem⟩
     · exact hNoMan m (mem_acceptedIn_iff_mem_accepted.mp hm).1 hLive hR
     · exact hNoWalObj w hw hR
     · exact hNoWriter w hw hTtl hMem
-    · rcases hObj with hK | ⟨c, hc, hR⟩
-      · exact (hNoRefWriter rw hrw hTtl).1 hK
-      · exact (hNoRefWriter rw hrw hTtl).2 c hc hR
   · let mk' : CatalogMark ι α :=
       { taken := mk.taken
         live := mk.live.filter fun x => decide (x ≠ o)
         liveDeltaPacks := mk.liveDeltaPacks.filter fun dn => decide (dn.1 ≠ p.id)
         liveEpochs := mk.liveEpochs
         liveWalBaseSeqs := mk.liveWalBaseSeqs }
-    obtain ⟨hTaken, hRefM, hManM, hWalM⟩ := hMk
-    refine ⟨mk', ⟨rfl, hTaken, ?_, ?_, ?_⟩, rfl, mk', rfl, ⟨p, hpMem, rfl⟩, ?_⟩
-    · intro ref href hOld x hReach
-      have hNeO : x ≠ o := fun hEq => hNoRef ref href (hEq ▸ hReach)
-      exact List.mem_filter.mpr ⟨hRefM ref href hOld x hReach, by simp [hNeO]⟩
+    obtain ⟨hTaken, hManM, hWalM⟩ := hMk
+    refine ⟨mk', ⟨rfl, hTaken, ?_, ?_⟩, rfl, mk', rfl, ⟨p, hpMem, rfl⟩, ?_⟩
     · intro m hm hOld hLive
       refine ⟨fun x hReach => ?_, (hManM m hm hOld hLive).2⟩
       have hNeO : x ≠ o := fun hEq => hNoMan m hm hLive (hEq ▸ hReach)
@@ -5334,112 +4338,6 @@ theorem l1_eviction_enables_gc_and_recall_drain [DecidableEq ι] [DecidableEq α
       simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
       exact hDrainedWal w hw hCond.1 hCond.2 u hvu
 
-/-! ## Core Fidelity P1-1: Ref-GC Grace Retention & Concurrent Ref-Writer Theorems -/
-
-/-- **`deleteRef` Retains Previous Objects for `tm.grace`:**
-Deleting `(domain, name)` at `s.storeNow` does NOT immediately drop its
-previously referenced objects from `activeObjects`: every object `x ∈ r.objects`
-remains active in `r'.activeObjects tm t` for every `t < s.storeNow + tm.grace`,
-and `CatalogInv` is preserved! -/
-theorem deleteRef_retains_grace [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
-    {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domains.Domain} {g : Graph α}
-    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
-    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {r : CatalogRef α} (hr : r ∈ s.refs) :
-    let s' := catalogApply tm s (.deleteRef r.domain r.name)
-    CatalogInv hash authScheme tm packDomain g variantObjects s' ∧
-      ∃ r' ∈ s'.refs, r'.domain = r.domain ∧ r'.name = r.name ∧ r'.objects = [] ∧
-        ∀ t, t < s.storeNow + tm.grace → ∀ x ∈ r.objects, x ∈ r'.activeObjects tm t := by
-  intro s'
-  have hInv' := inv.step valid ⟨.deleteRef r.domain r.name, trivial, rfl⟩
-  refine ⟨hInv', r.replace [] s.storeNow, ?_, rfl, rfl, rfl, fun t ht x hx => ?_⟩
-  · refine List.mem_map.mpr ⟨r, hr, ?_⟩
-    simp
-  · exact CatalogRef.mem_activeObjects.mpr (.inr ⟨r.objects, s.storeNow, List.mem_cons_self, ht, hx⟩)
-
-/-- **`putRef` Retires Previous Objects on Existing Ref:**
-Updating an existing ref `(ref.domain, ref.name)` via `putRef` preserves its
-`createdAt`, switches `objects` to `ref.objects`, and retains the previous
-`r.objects` in `r'.activeObjects tm t` for every `t < s.storeNow + tm.grace`! -/
-theorem putRef_retires_previous [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
-    {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domains.Domain} {g : Graph α}
-    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
-    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {r ref : CatalogRef α} (hr : r ∈ s.refs)
-    (hDom : r.domain = ref.domain) (hName : r.name = ref.name)
-    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s (.putRef ref)) :
-    let s' := catalogApply tm s (.putRef ref)
-    CatalogInv hash authScheme tm packDomain g variantObjects s' ∧
-      ∃ r' ∈ s'.refs, r'.domain = r.domain ∧ r'.name = r.name ∧
-        r'.createdAt = r.createdAt ∧ r'.objects = ref.objects ∧
-        ∀ t, t < s.storeNow + tm.grace → ∀ x ∈ r.objects, x ∈ r'.activeObjects tm t := by
-  intro s'
-  have hInv' := inv.step valid ⟨.putRef ref, hAllow, rfl⟩
-  have hAny : (s.refs.any fun x => x.domain == ref.domain && x.name == ref.name) = true :=
-    List.any_eq_true.mpr ⟨r, hr, by simp [hDom, hName]⟩
-  refine ⟨hInv', r.replace ref.objects s.storeNow, ?_, rfl, rfl, rfl, rfl, fun t ht x hx => ?_⟩
-  · dsimp only [s', catalogApply, replaceRef]
-    simp only [hAny, ↓reduceIte]
-    refine List.mem_map.mpr ⟨r, hr, ?_⟩
-    simp [hDom, hName]
-  · exact CatalogRef.mem_activeObjects.mpr (.inr ⟨r.objects, s.storeNow, List.mem_cons_self, ht, hx⟩)
-
-/-- **`refCommit` Preserves `CatalogInv` & Committed Object Readability:**
-Any allowed `refCommit id domain refName objs` preserves `CatalogInv` and
-guarantees every object `o` reachable from `objs` is `ReadableIn packDomain
-domain s'.packs o` (even across concurrent tombstoning during the writer's
-`writerTtl` window!). -/
-theorem refCommit_preserves_inv_and_resolvable [DecidableEq ι] {hash : Hash}
-    {authScheme : Authz.Scheme} {tm : CatalogTiming} (valid : tm.Valid)
-    {packDomain : ι → Domains.Domain} {g : Graph α}
-    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
-    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {id : Nat} {domain : Domains.Domain} {refName : Path} {objs : List α}
-    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
-      (.refCommit id domain refName objs)) :
-    let s' := catalogApply tm s (.refCommit id domain refName objs)
-    CatalogInv hash authScheme tm packDomain g variantObjects s' ∧
-      ∀ o, Reachable g objs o → ReadableIn packDomain domain s'.packs o := by
-  intro s'
-  have hInv' := inv.step valid ⟨.refCommit id domain refName objs, hAllow, rfl⟩
-  refine ⟨hInv', fun o hReach => ?_⟩
-  have hInRef : ∃ r' ∈ s'.refs, r'.domain = domain ∧ Reachable g (r'.activeObjects tm s'.storeNow) o := by
-    dsimp only [s', catalogApply, replaceRef]
-    by_cases hAny : (s.refs.any fun r => r.domain == domain && r.name == refName) = true
-    · simp only [hAny, ↓reduceIte]
-      obtain ⟨r₀, hr₀, hCond⟩ := List.any_eq_true.mp hAny
-      simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-      refine ⟨r₀.replace objs s.storeNow, List.mem_map.mpr ⟨r₀, hr₀, by simp [hCond.1, hCond.2]⟩,
-        hCond.1, hReach.mono fun x hx => CatalogRef.mem_activeObjects.mpr (.inl hx)⟩
-    · simp only [hAny]
-      exact ⟨⟨domain, refName, s.storeNow, objs, []⟩, List.mem_cons_self, rfl,
-        hReach.mono fun x hx => CatalogRef.mem_activeObjects.mpr (.inl hx)⟩
-  obtain ⟨r', hr', hDom', hReach'⟩ := hInRef
-  exact hInv'.rootedIn_readableIn valid (.inl ⟨r', hr', hDom', hReach'⟩)
-
-/-- **Unified Ref-GC Safety Under Concurrent Ref-Writers (`ref_gc_safe_under_concurrent_refWriter`):**
-Across ANY arbitrary multi-step trace `Star (CatalogStep ...)` interleaving
-ref-writers (`refWriterHas`/`refWriterRead`/`refWriterUpload`/`refCommit`),
-`putRef`/`deleteRef`, catalog writers/compactors, and GC (`mark`/`tombstonePack`/`deletePack`),
-EVERY object known to or reachable from a `seen` ref of ANY in-TTL ref-writer
-AND EVERY active/grace-retained ref object remains `ReadableIn` its domain! -/
-theorem ref_gc_safe_under_concurrent_refWriter [DecidableEq ι] {hash : Hash}
-    {authScheme : Authz.Scheme} {tm : CatalogTiming} (valid : tm.Valid)
-    {packDomain : ι → Domains.Domain} {g : Graph α}
-    {variantObjects : Provenance.Variant → List α} {s₀ s : CatalogState ι α}
-    (inv₀ : CatalogInv hash authScheme tm packDomain g variantObjects s₀)
-    (hStar : Star (CatalogStep hash authScheme tm packDomain g variantObjects) s₀ s) :
-    (∀ rw ∈ s.refWriters, s.storeNow ≤ rw.first + tm.writerTtl →
-      (∀ o ∈ rw.known, ReadableIn packDomain rw.domain s.packs o) ∧
-      (∀ c ∈ rw.seen, ∀ o, Reachable g [c] o → ReadableIn packDomain rw.domain s.packs o)) ∧
-    (∀ r ∈ s.refs, ∀ o, Reachable g (r.activeObjects tm s.storeNow) o →
-      ReadableIn packDomain r.domain s.packs o) := by
-  have inv := inv₀.reach valid hStar
-  exact ⟨fun rw hrw hTtl =>
-      ⟨fun o ho => inv.rootedIn_readableIn valid (.inr (.inr (.inr (.inr ⟨rw, hrw, rfl, hTtl, .inl ho⟩)))),
-       fun c hc o hR => inv.rootedIn_readableIn valid (.inr (.inr (.inr (.inr ⟨rw, hrw, rfl, hTtl, .inr ⟨c, hc, hR⟩⟩))))⟩,
-    fun r hr o hR => inv.rootedIn_readableIn valid (.inl ⟨r, hr, rfl, hR⟩)⟩
-
 /-! ## P1-4: Bounded Global Recall Propagation Contract -/
 
 /-- **Global Recall Propagates to Every Domain's Next Compaction:**
@@ -5466,8 +4364,6 @@ theorem global_recall_propagates_to_next_compact [DecidableEq ι] {hash : Hash}
     | tail _ hStep ih =>
       obtain ⟨e, _, rfl⟩ := hStep
       cases e with
-      | putRef _ | deleteRef _ _ | refWriterHas _ _ _ | refWriterRead _ _ _ _
-      | refWriterUpload _ _ _ | refCommit _ _ _ _ | refWriterAbandon _
       | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _ | readerLoad _ _
       | compact _ _ | zombieCompact _ _ | mark _ _ | markStart _ | markEnd _ _
       | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _ | deletePack _ _
@@ -5944,5 +4840,33 @@ theorem retention_evictable_preserves_catalogInv [DecidableEq ι] {hash : Hash}
         List.mem_flatMap.mpr ⟨w, List.mem_filter.mpr ⟨hw, by simp [d, hDomW, hWmSeq]⟩, hvW⟩
       exact hEvictCov v (List.mem_append_right _ hvWal)
   exact ⟨hEvictCov, hNotRecNew, inv.step_with valid hAllowPol⟩
+
+/-! ## Lease Takeover & Tombstone Time Bridge (`Terrane.Format.Records`) -/
+
+/-- A store-level `gc/lease` takeover (`Format.Records.takeover`) is the
+collector protocol's `.takeover` step: when `state.lease = lease.epoch`,
+the new state's lease epoch equals the new stored lease's epoch. -/
+theorem takeover_is_catalogStep [DecidableEq ι] (tm : CatalogTiming)
+    (state : CatalogState ι α) (store : Format.Records.StoreRecord)
+    (holder : Bytes) (now term : Nat) (lease : Format.Records.Lease)
+    (agrees : state.lease = lease.epoch) :
+    (catalogApply tm state .takeover).lease =
+      (Format.Records.takeover store holder now term (some lease)).epoch := by
+  simp [catalogApply, Format.Records.takeover, agrees]
+
+/-- The tombstone timestamp computed by `Format.Records.packView`
+(`max tombstone.written modified`) NEVER shortens the `tm.grace` wait:
+once `t + tm.grace ≤ mark.taken`, BOTH the store's modification time and
+the recorded `tombstone.written` time precede `mark.taken` by at least
+`tm.grace`! -/
+theorem since_waited_catalog {tm : CatalogTiming} {mark : CatalogMark ι α}
+    {id : ι} {members : List α} {born modified t : Nat}
+    {tombstone : Format.Records.Tombstone}
+    (hTomb : (Format.Records.packView id members born (some (tombstone, modified))).tombstone = some t)
+    (hWaited : t + tm.grace ≤ mark.taken) :
+    modified + tm.grace ≤ mark.taken ∧ tombstone.written + tm.grace ≤ mark.taken := by
+  simp only [Format.Records.packView, Option.map_some, Option.some.injEq,
+    Format.Records.Tombstone.since] at hTomb
+  omega
 
 end Terrane.Collect.Catalog

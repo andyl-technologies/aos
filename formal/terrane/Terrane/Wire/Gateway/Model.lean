@@ -5,6 +5,7 @@ import Terrane.Format.Token
 import Terrane.Format.RefRecord
 import Terrane.Format.PackIndex
 import Terrane.Format.Records
+import Terrane.Collect.Catalog
 
 /-!
 # The gateway: what it does
@@ -219,10 +220,9 @@ structure Config extends Reader where
   maxPack : Nat
   /-- The bytes left under the store's quota. -/
   room : Nat
-  /-- The collector's constants. `delay` is how long a ref record keeps a
-  commit it stopped reaching (`Refs.retiredAfter`) and, less `skew`, how old
-  a tombstone an upload may remove. -/
-  timing : Collect.Timing
+  /-- The unified collector's timing constants. `grace` is how long a ref record
+  keeps a commit it stopped reaching (`Refs.retiredAfter`). -/
+  timing : Collect.Catalog.CatalogTiming
   /-- Whether the second commit is the first or has the first as an ancestor
   (`History.descends h old new` over the stored commits). -/
   descends : Digest → Digest → Bool
@@ -565,12 +565,6 @@ def verified (config : Config) (pack : Digest) (bytes : Bytes) : Option Pack.Ind
     | .ok _ => true
     | .error _ => false
 
-/-- Whether an upload may remove a tombstone: it will stay younger than
-`delay` for at least `skew`. The tombstone's time is `Tombstone.since`, the
-later of the time written in it and the key's modification time. -/
-def recent (timing : Collect.Timing) (now : Nat) (mark : Records.Tombstone × Nat) : Bool :=
-  decide (now + timing.skew < mark.1.since mark.2 + timing.delay)
-
 /-- Handles a pack upload. If a live (un-tombstoned) upload of `pack` already
 exists in `domain`, the request is an idempotent `ok`. Otherwise—including when
 previous uploads of `pack` are tombstoned—the gateway never deletes tombstones
@@ -656,7 +650,7 @@ check, and answers by `Refs.check`. An accepted write is one swap and one
 log entry; a write that lost is answered `lost`. -/
 def writeRef (config : Config) (current : Option Refs.Record) (domain : Domain)
     (write : Refs.Write) (lost : Response) : Response × List Effect :=
-  match Refs.check config.timing.delay current write with
+  match Refs.check config.timing.grace current write with
   | .written =>
     (⟨if current.isSome then .ok else .created, .record write.new⟩,
       [.swapRef domain write.name write.expected write.new,

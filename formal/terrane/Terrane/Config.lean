@@ -1,5 +1,4 @@
 import Terrane.Cli
-import Terrane.Collect
 import Terrane.Collect.Catalog
 import Terrane.Surface
 
@@ -19,13 +18,13 @@ Ed25519 public keys); `[cache]` with `directory`, `limit`, `grace`; optional
 `[[caches]]` with per-domain `domain`, `directory`, `projectId`, `limit`,
 `grace`; `[[exposures]]` with `view`, optional `domain` (default `public`),
 `surface`, `endpoint`, `reader`, `writer`, `tokenFile`, `retention`;
-`stagingAge`; `[timing]` with `window`, `grace`, `delay`, `skew`, `listLag`;
-optional `[gateway]` with `address`, `tlsCert`, `tlsKey`, `maxPack`; and
-optional `ipcDir`. `[timing]`, `stagingAge`, `caches`, `gateway`, and `ipcDir`
-may be left out and then have their defaults: `Collect.Timing.standard` (a 6
-hour commit window, 24 hours of grace, an 8 hour delay, 300 seconds of skew,
-a 1 hour listing lag), one hour, no per-domain cache list, no gateway listen
-block, and no IPC directory override. An enumeration is written as the name
+`stagingAge`; `[timing]` with `writerTtl`, `readerTtl`, `listLag`, `grace`,
+and optional `variantTtl`; optional `[gateway]` with `address`, `tlsCert`,
+`tlsKey`, `maxPack`; and optional `ipcDir`. `[timing]`, `stagingAge`, `caches`,
+`gateway`, and `ipcDir` may be left out and then have their defaults:
+`Collect.Catalog.CatalogTiming.standard` (a 1 hour writer TTL, 1 hour reader
+TTL, 1 hour listing lag, 24 hours of grace, 30 days variant TTL), one hour, no
+per-domain cache list, no gateway listen block, and no IPC directory override. An enumeration is written as the name
 of its case. An unknown key is an error. The reference executable reads the
 same structure from JSON and rejects unknown keys at every object level.
 
@@ -63,9 +62,9 @@ same structure from JSON and rejects unknown keys at every object level.
   completed (an OCI upload session, a reserved Actions save, a Nix archive
   whose narinfo has not arrived) before dropping it. Staged bytes are in no
   tree, so dropping them loses nothing a reader could see.
-* **Collector timing.** The constants of `Collect.Timing`. A configuration
-  whose constants break the collector's inequalities is refused, so the
-  collector's safety theorem holds for every configuration a daemon runs
+* **Collector timing.** The constants of `Collect.Catalog.CatalogTiming`. A
+  configuration whose constants break the collector's inequalities is refused,
+  so the collector's safety theorem holds for every configuration a daemon runs
   with (`valid_collector_safe`).
 
 Theorems:
@@ -258,8 +257,8 @@ structure _root_.Terrane.Config where
   exposures : List Exposure
   /-- Seconds the gateway keeps an unfinished upload. -/
   stagingAge : Nat := 3600
-  /-- The collector's time constants. -/
-  timing : Collect.Timing := Collect.Timing.standard
+  /-- Unified collector timing constants (`Collect.Catalog.CatalogTiming`). -/
+  timing : Collect.Catalog.CatalogTiming := Collect.Catalog.CatalogTiming.standard
   /-- Per-domain host caches with project quota IDs. -/
   caches : List DomainCache := []
   /-- Optional HTTP gateway listener configuration for `terraned`. -/
@@ -267,8 +266,6 @@ structure _root_.Terrane.Config where
   /-- Optional clean non-root absolute directory for host daemon Unix sockets
   (`terrane-cached`, `terrane-seal`, `terrane-fuse`). -/
   ipcDir : Option Text := none
-  /-- Optional unified catalog GC timing constants (`Collect.Catalog.CatalogTiming`). -/
-  catalogTiming : Option Collect.Catalog.CatalogTiming := none
   /-- Optional catalog authority, lease, quorum, and route configuration. -/
   catalog : Option CatalogConfig := none
 
@@ -342,9 +339,11 @@ inductive Problem where
   | zeroRetention (endpoint : Text)
   /-- The staging age is zero. -/
   | zeroStagingAge
-  /-- `window + skew + listLag < delay` does not hold. -/
-  | delayTooShort
-  /-- `window + skew ≤ grace` does not hold. -/
+  /-- Collector timing has `writerTtl = 0`. -/
+  | zeroWriterTtl
+  /-- Collector timing has `readerTtl = 0`. -/
+  | zeroReaderTtl
+  /-- Collector timing fails `max(writerTtl, readerTtl) + 2 * listLag < grace`. -/
   | graceTooShort
   /-- The gateway listening address is empty. -/
   | badGatewayAddress
@@ -356,12 +355,6 @@ inductive Problem where
   | zeroMaxPack
   /-- The IPC socket directory is not a clean non-root absolute path. -/
   | badIpcDir (directory : Text)
-  /-- Optional catalog GC timing has `writerTtl = 0`. -/
-  | zeroCatalogWriterTtl
-  /-- Optional catalog GC timing has `readerTtl = 0`. -/
-  | zeroCatalogReaderTtl
-  /-- Optional catalog GC timing fails `max(writerTtl, readerTtl) + 2 * listLag < grace`. -/
-  | catalogGraceTooShort
   /-- `[catalog].catalogId` is not 16 bytes. -/
   | badCatalogId
   /-- `[catalog].snapshotKeys` is empty. -/
@@ -425,16 +418,14 @@ def Problem.code : Problem → Text × List Text
   | .retentionNotCache endpoint => (t!"retentionNotCache", [endpoint])
   | .zeroRetention endpoint => (t!"zeroRetention", [endpoint])
   | .zeroStagingAge => (t!"zeroStagingAge", [])
-  | .delayTooShort => (t!"delayTooShort", [])
+  | .zeroWriterTtl => (t!"zeroWriterTtl", [])
+  | .zeroReaderTtl => (t!"zeroReaderTtl", [])
   | .graceTooShort => (t!"graceTooShort", [])
   | .badGatewayAddress => (t!"badGatewayAddress", [])
   | .unpairedTls => (t!"unpairedTls", [])
   | .badTlsPath path => (t!"badTlsPath", [path])
   | .zeroMaxPack => (t!"zeroMaxPack", [])
   | .badIpcDir directory => (t!"badIpcDir", [directory])
-  | .zeroCatalogWriterTtl => (t!"zeroCatalogWriterTtl", [])
-  | .zeroCatalogReaderTtl => (t!"zeroCatalogReaderTtl", [])
-  | .catalogGraceTooShort => (t!"catalogGraceTooShort", [])
   | .badCatalogId => (t!"badCatalogId", [])
   | .noSnapshotKeys => (t!"noSnapshotKeys", [])
   | .badSnapshotKeyLength => (t!"badSnapshotKeyLength", [])
@@ -630,10 +621,13 @@ def retentionProblems (exposures : List Exposure) : List Problem :=
     (fun e => .retentionNotCache e.endpoint) ++
   each exposures (fun e => e.retention = some 0) (fun e => .zeroRetention e.endpoint)
 
-/-- What is wrong with the collector's constants. -/
-def timingProblems (timing : Collect.Timing) : List Problem :=
-  (if timing.window + timing.skew + timing.listLag < timing.delay then [] else [.delayTooShort]) ++
-  (if timing.window + timing.skew ≤ timing.grace then [] else [.graceTooShort])
+/-- What is wrong with the unified collector's timing constants. -/
+def timingProblems (timing : Collect.Catalog.CatalogTiming) : List Problem :=
+  (if timing.writerTtl = 0 then [.zeroWriterTtl] else []) ++
+  (if timing.readerTtl = 0 then [.zeroReaderTtl] else []) ++
+  (if timing.writerTtl + 2 * timing.listLag < timing.grace &&
+      timing.readerTtl + 2 * timing.listLag < timing.grace then []
+   else [.graceTooShort])
 
 /-- What is wrong with the optional gateway listening configuration. -/
 def gatewayProblems : Option GatewayListen → List Problem
@@ -653,15 +647,6 @@ def gatewayProblems : Option GatewayListen → List Problem
 def ipcDirProblems : Option Text → List Problem
   | none => []
   | some dir => if nonRootAbsolute dir then [] else [.badIpcDir dir]
-
-/-- What is wrong with the optional catalog GC timing configuration. -/
-def catalogTimingProblems : Option Collect.Catalog.CatalogTiming → List Problem
-  | none => []
-  | some ct =>
-    (if ct.writerTtl = 0 then [.zeroCatalogWriterTtl] else []) ++
-    (if ct.readerTtl = 0 then [.zeroCatalogReaderTtl] else []) ++
-    (if ct.writerTtl + 2 * ct.listLag < ct.grace && ct.readerTtl + 2 * ct.listLag < ct.grace then []
-     else [.catalogGraceTooShort])
 
 /-- Whether one endorsement quorum rule is valid: non-empty valid UTF-8
 protocol name `labelKey`, `0x00`-free valid UTF-8 `labelValue` (matching
@@ -706,7 +691,6 @@ def problems (config : Config) : List Problem :=
     legacyCacheProblems config.cache config.caches config.exposures ++
     gatewayProblems config.gateway ++
     ipcDirProblems config.ipcDir ++
-    catalogTimingProblems config.catalogTiming ++
     catalogProblems config.catalog
 
 /-- A configuration a daemon will run with: one with no problem. -/
@@ -724,43 +708,37 @@ variable {config : Config}
 /-- A valid configuration has no tier problem. -/
 theorem Valid.tiers (valid : Valid config) : tierProblems config.tiers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.1.1.1
+  exact valid.1.1.1.1.1.1.1.1.1.1.1
 
 /-- A valid configuration has no issuer problem. -/
 theorem Valid.issuers (valid : Valid config) : issuerProblems config.issuers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
     exposureProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no per-domain cache problem. -/
 theorem Valid.domainCaches (valid : Valid config) : domainCachesProblems config.caches = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.2
+  exact valid.1.1.1.1.2
 
 /-- A valid configuration has no legacy/mixed cache isolation problem. -/
 theorem Valid.legacyCache (valid : Valid config) :
     legacyCacheProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.2
+  exact valid.1.1.1.2
 
 /-- A valid configuration has no gateway listener problem. -/
 theorem Valid.gateway (valid : Valid config) : gatewayProblems config.gateway = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.2
+  exact valid.1.1.2
 
 /-- A valid configuration has no IPC directory problem. -/
 theorem Valid.ipcDir (valid : Valid config) : ipcDirProblems config.ipcDir = [] := by
-  simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.2
-
-/-- A valid configuration has no catalog GC timing problem. -/
-theorem Valid.catalogTiming (valid : Valid config) :
-    catalogTimingProblems config.catalogTiming = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   exact valid.1.2
 
@@ -1040,23 +1018,6 @@ theorem valid_ipcDir (valid : Valid config) :
   · exact h
   · simp [h] at clean
 
-/-- When configured, `catalogTiming` has positive writer and reader TTLs and
-satisfies `Collect.Catalog.CatalogTiming.Valid`. -/
-theorem valid_catalogTiming (valid : Valid config) :
-    ∀ ct, config.catalogTiming = some ct → 0 < ct.writerTtl ∧ 0 < ct.readerTtl ∧ ct.Valid := by
-  have clean := valid.catalogTiming
-  intro ct eq
-  rw [eq] at clean
-  simp only [catalogTimingProblems, List.append_eq_nil_iff] at clean
-  obtain ⟨⟨hW, hR⟩, hG⟩ := clean
-  have hWPos : 0 < ct.writerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hW
-  have hRPos : 0 < ct.readerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hR
-  split at hG
-  · rename_i hOk
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
-    exact ⟨hWPos, hRPos, hOk.1, hOk.2⟩
-  · cases hG
-
 /-- When configured, `[catalog]` carries a 16-byte `catalogId`, non-empty
 distinct 32-byte Snapshot and Timestamp keys, `0 < compactLeaseMargin <
 compactLeaseTerm`, positive `minFreshness` (when set), valid distinct quorum
@@ -1153,7 +1114,7 @@ theorem valid_retention (valid : Valid config) :
     ∀ exposure ∈ config.exposures, ∀ age, exposure.retention = some age →
       exposure.surface.expires = true ∧ 0 < age := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.2
   simp only [retentionProblems, List.append_eq_nil_iff] at clean
   intro exposure mem age set
   have isCache := each_nil clean.1 exposure mem
@@ -1162,28 +1123,35 @@ theorem valid_retention (valid : Valid config) :
   refine ⟨isCache, Nat.pos_of_ne_zero fun zero => ?_⟩
   simp [set, zero] at positive
 
-/-- Valid timing satisfies the collector's inequalities. -/
-theorem valid_timing (valid : Valid config) : config.timing.Valid := by
+/-- Valid timing has positive writer and reader TTLs and satisfies
+`Collect.Catalog.CatalogTiming.Valid`. -/
+theorem valid_timing (valid : Valid config) :
+    0 < config.timing.writerTtl ∧ 0 < config.timing.readerTtl ∧ config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
-  constructor
-  · apply Decidable.byContradiction
-    intro short
-    simp [short] at clean
-  · apply Decidable.byContradiction
-    intro short
-    simp [short] at clean
+  obtain ⟨⟨hW, hR⟩, hG⟩ := clean
+  have hWPos : 0 < config.timing.writerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hW
+  have hRPos : 0 < config.timing.readerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hR
+  split at hG
+  · rename_i hOk
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+    exact ⟨hWPos, hRPos, hOk.1, hOk.2⟩
+  · cases hG
 
-/-- The collector's safety theorem applies to every valid configuration:
-with its constants, in every state reachable by any interleaving of writers,
-collectors, takeovers, and time, every object reachable from every ref is in
-a pack that exists. -/
-theorem valid_collector_safe {ι α ρ ω : Type} [DecidableEq ι] [DecidableEq α] [DecidableEq ρ]
-    [DecidableEq ω] (valid : Valid config) {g : Store.Graph α} {s₀ s : Collect.State ι α ρ ω}
-    (run : Star (Collect.Step config.timing g) s₀ s) (init : Collect.Inv config.timing g s₀) :
-    ∀ o, Collect.Rooted g s.refs o → Store.Readable s.packs o :=
-  Collect.reachable_readable (valid_timing valid) run init
+/-- The unified catalog collector's safety theorem applies to every valid
+configuration: with `config.timing`, in every state reachable by any
+interleaving of writers, compactors, collectors, takeovers, and time, every
+rooted object in every disclosure domain `d` stays `ReadableIn` `d`. -/
+theorem valid_collector_safe {ι α : Type} [DecidableEq ι]
+    {hash : Hash} {authScheme : Authz.Scheme} {packDomain : ι → Domains.Domain}
+    {g : Store.Graph α} {variantObjects : Provenance.Variant → List α}
+    (valid : Valid config) {s₀ s : Collect.Catalog.CatalogState ι α}
+    (init : Collect.Catalog.CatalogInv hash authScheme config.timing packDomain g variantObjects s₀)
+    (run : Star (Collect.Catalog.CatalogStep hash authScheme config.timing packDomain g variantObjects) s₀ s) :
+    ∀ d o, Collect.Catalog.CatalogRootedIn config.timing g s d o →
+      Collect.Catalog.ReadableIn packDomain d s.packs o :=
+  Collect.Catalog.unified_catalog_gc_safe (valid_timing valid).2.2 init run
 
 /-! ## An example -/
 

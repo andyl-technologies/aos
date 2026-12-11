@@ -1,0 +1,12 @@
+{"walCount": 0,
+ "steps":
+ [{"accepted": true},
+  {"reason": "probeTooYoung", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "resolvable": [],
+ "readable": [],
+ "packs": [],
+ "now": 400,
+ "manifests": [],
+ "lease": 1}

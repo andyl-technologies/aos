@@ -61,9 +61,6 @@ def ociNamespace : Bytes := ascii "oci"
 /-- `ociNamespace` is a valid catalog namespace (`validCatalogNamespace`). -/
 theorem ociNamespace_valid : Wal.validCatalogNamespace ociNamespace = true := by decide
 
-/-- Domain separation tag for OCI blob catalog entries. -/
-def ociBlobDomain : Bytes := ascii "terrane-oci-blob-v1"
-
 /-- Domain separation tag for OCI manifest/index `contentId` digests. -/
 def ociManifestDomain : Bytes := ascii "terrane-oci-manifest-v1"
 
@@ -819,6 +816,11 @@ def mkOciWalEntry (key : Bytes) (cid : Digest) (mmeta : Bytes) (now : Nat) : Wal
   metadata := mmeta
   attestedAt := now
 
+/-- Non-CBOR sentinel metadata byte (`0xFF`, CBOR break) for WAL deletion
+tombstones of `m/<repo>:<digest>` and `b/<hash>`, disjoint from every valid
+`manifestMetaLayout` and `blobMetaLayout` encoding. -/
+def ociDeleteTombstoneMeta : Bytes := [0xFF]
+
 /-- Projects a `CatalogState` to its canonical L1+L0 `Multimap.Multimap` in `ns = "oci"`. -/
 def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
   let blobRecs := st.blobs.map fun (h, bs) =>
@@ -1449,7 +1451,9 @@ def manifestRefusal (st : CatalogState) (repo : Bytes) (reference : Reference)
     match named with
     | some err => some err
     | none =>
-      if !(subject.all fun s => (parseDigest s).isSome && decide (s ≠ digestOf bytes)) then
+      if !(bytes.length < Format.Keys.seqLimit) then
+        some .digestInvalid
+      else if !(subject.all fun s => (parseDigest s).isSome && decide (s ≠ digestOf bytes)) then
         some .digestInvalid
       else if !(refs.all fun hash => validHash hash && (st.blobs.lookup hash).isSome) then
         some .manifestBlobUnknown
@@ -1468,7 +1472,7 @@ def manifestRefusal (st : CatalogState) (repo : Bytes) (reference : Reference)
 
 /-- Stores a blob under `b/<hash>` and stages its `ns = "oci"` `WalEntry`. -/
 def putBlob (hash bytes : Bytes) (st : CatalogState) : Except Error CatalogState :=
-  if hash = sha256Hex bytes then
+  if hash = sha256Hex bytes ∧ bytes.length < Cbor.limit then
     let entry := mkOciWalEntry (blobKey hash) (ociBlobContentId bytes)
       (blobMetaLayout.encode bytes.length) st.now
     .ok { st with
@@ -1528,9 +1532,9 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
         now := st.now + 1 }
 
 /-- Deletes a manifest by digest. Refused with `.denied` while any image index
-in `repo` references it; otherwise removes the manifest, tombstones all tags of
-`repo` pointing at it (`[1]`), and tombstones its `r/` referrer entry if it had
-a `subject`. -/
+in `repo` references it; otherwise removes the manifest, stages a WAL tombstone
+for `m/<repo>:<digest>`, tombstones all tags of `repo` pointing at it (`[1]`),
+and tombstones its `r/` referrer entry if it had a `subject`. -/
 def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error CatalogState :=
   if validRepo repo then
     if (parseDigest digest).isSome then
@@ -1539,6 +1543,9 @@ def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error Cata
       | some (_, mmeta) =>
         if manifestReferenced st repo digest then .error .denied
         else
+          let manTomb := mkOciWalEntry (manifestKey repo digest)
+            Wal.genesisHash ociDeleteTombstoneMeta st.now
+          let batch0 := st.batch.stageEntry manTomb
           let tombTag := encodeTagValue .tombstone
           let tags' := st.tags.map fun entry =>
             if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry
@@ -1546,7 +1553,7 @@ def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error Cata
             if entry.1.1 == repo && entry.2 == .live digest then
               some (mkOciWalEntry (tagKey repo entry.1.2) (ociTagContentId tombTag) tombTag st.now)
             else none
-          let batch1 := tagTombs.foldl (fun b e => b.stageEntry e) st.batch
+          let batch1 := tagTombs.foldl (fun b e => b.stageEntry e) batch0
           let (refs', batch2) :=
             match mmeta.subject with
             | some subj =>
@@ -1582,14 +1589,19 @@ def deleteTag (repo name : Bytes) (st : CatalogState) : Except Error CatalogStat
     else .error .tagInvalid
   else .error .nameInvalid
 
-/-- Deletes a blob. Refused with `.denied` while any manifest in any repository
-references it. -/
+/-- Deletes a blob and stages a WAL tombstone for `b/<hash>`. Refused with
+`.denied` while any manifest in any repository references it. -/
 def deleteBlob (hash : Bytes) (st : CatalogState) : Except Error CatalogState :=
   match st.blobs.lookup hash with
   | none => .error .blobUnknown
   | some _ =>
     if blobReferenced st hash then .error .denied
-    else .ok { st with blobs := eraseAssoc hash st.blobs, now := st.now + 1 }
+    else
+      let blobTomb := mkOciWalEntry (blobKey hash) Wal.genesisHash ociDeleteTombstoneMeta st.now
+      .ok { st with
+        blobs := eraseAssoc hash st.blobs
+        batch := st.batch.stageEntry blobTomb
+        now := st.now + 1 }
 
 /-! ## Core Operational Theorems -/
 
@@ -1607,7 +1619,9 @@ theorem self_subject_rejected (repo : Bytes) (reference : Reference)
     · simp only [hRepo, ↓reduceIte]
       split
       · next err _ => exact ⟨err, rfl⟩
-      · exact ⟨.digestInvalid, by simp [Option.all]⟩
+      · by_cases hLen : bytes.length < Format.Keys.seqLimit
+        · exact ⟨.digestInvalid, by simp [hLen, Option.all]⟩
+        · exact ⟨.digestInvalid, by simp [hLen]⟩
     · exact ⟨.nameInvalid, by simp [hRepo]⟩
   obtain ⟨err, hErr⟩ := hRef
   exact ⟨err, by simp [putManifest, hErr]⟩
@@ -1672,7 +1686,7 @@ theorem putBlob_preserves_sound {hash bytes : Bytes} {st st' : CatalogState}
         dsimp only at hLk
         rw [lookup_upsertAssoc] at hLk
         split at hLk
-        · rename_i hH; cases hLk; exact hH.trans hEq
+        · rename_i hH; cases hLk; exact hH.trans hEq.1
         · exact hs.blobs h bs hLk
       manifests := fun repo d bs mmeta hLk => by
         have hM := hs.manifests repo d bs mmeta hLk
@@ -1686,6 +1700,480 @@ theorem putBlob_preserves_sound {hash bytes : Bytes} {st st' : CatalogState}
       referrers := hs.referrers
     }
   · cases hPut
+
+/-- `putManifest` preserves `Sound`. -/
+theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
+    {bytes mediaType : Bytes} {refs manifestRefs : List Bytes} {subject : Option Bytes}
+    {st st' : CatalogState} (hs : Sound st)
+    (hPut : putManifest repo reference bytes mediaType refs manifestRefs subject st = .ok st') :
+    Sound st' := by
+  unfold putManifest at hPut
+  cases hRef : manifestRefusal st repo reference bytes refs manifestRefs subject with
+  | some err => rw [hRef] at hPut; cases hPut
+  | none =>
+    rw [hRef] at hPut
+    dsimp only at hPut
+    unfold manifestRefusal at hRef
+    split at hRef
+    · rename_i hRepo
+      cases hNamed :
+          (match reference with
+            | .tag name => if validTag name then none else some Error.tagInvalid
+            | .digest digest => if digest = digestOf bytes then none else some Error.digestInvalid) with
+      | some err => rw [hNamed] at hRef; cases hRef
+      | none =>
+        rw [hNamed] at hRef
+        dsimp only at hRef
+        have hRefValid : ∀ name, reference = .tag name → validTag name = true := by
+          intro name hEq
+          subst hEq
+          dsimp only at hNamed
+          split at hNamed
+          · assumption
+          · cases hNamed
+        split at hRef
+        · cases hRef
+        · rename_i hLenNot
+          have hLen : bytes.length < Format.Keys.seqLimit := by
+            cases hL : decide (bytes.length < Format.Keys.seqLimit) with
+            | true => exact of_decide_eq_true hL
+            | false =>
+              exfalso
+              exact hLenNot (by simp [of_decide_eq_false hL])
+          split at hRef
+          · cases hRef
+          · rename_i hSubjNot
+            have hSubjOk : ∀ s, subject = some s →
+                (parseDigest s).isSome = true ∧ s ≠ digestOf bytes := by
+              intro s hsEq
+              subst hsEq
+              have hAll : ((some s).all fun x => (parseDigest x).isSome && decide (x ≠ digestOf bytes)) = true := by
+                cases h : ((some s).all fun x => (parseDigest x).isSome && decide (x ≠ digestOf bytes)) with
+                | true => rfl
+                | false =>
+                  exfalso
+                  rw [h] at hSubjNot
+                  exact hSubjNot rfl
+              simp only [Option.all, Bool.and_eq_true, decide_eq_true_eq] at hAll
+              exact hAll
+            split at hRef
+            · cases hRef
+            · rename_i hBlobsNot
+              have hBlobsOk : ∀ h ∈ refs, (st.blobs.lookup h).isSome = true := by
+                intro h hh
+                have hAll : (refs.all fun x => validHash x && (st.blobs.lookup x).isSome) = true := by
+                  cases ha : (refs.all fun x => validHash x && (st.blobs.lookup x).isSome) with
+                  | true => rfl
+                  | false =>
+                    exfalso
+                    rw [ha] at hBlobsNot
+                    exact hBlobsNot rfl
+                exact (Bool.and_eq_true _ _ |>.mp (List.all_eq_true.mp hAll h hh)).2
+              split at hRef
+              · cases hRef
+              · split at hRef
+                · cases hRef
+                · rename_i hChildrenNot
+                  have hChildrenOk : ∀ c ∈ manifestRefs, c ≠ digestOf bytes ∧
+                      ∃ cb cmeta, st.manifests.lookup (repo, c) = some (cb, cmeta) ∧
+                        cmeta.manifestRefs = [] := by
+                    intro c hc
+                    have hAll : (manifestRefs.all fun child =>
+                        decide (child ≠ digestOf bytes) &&
+                          match st.manifests.lookup (repo, child) with
+                          | some (_, cmeta) => cmeta.manifestRefs.isEmpty
+                          | none => false) = true := by
+                      cases ha : (manifestRefs.all fun child =>
+                          decide (child ≠ digestOf bytes) &&
+                            match st.manifests.lookup (repo, child) with
+                            | some (_, cmeta) => cmeta.manifestRefs.isEmpty
+                            | none => false) with
+                      | true => rfl
+                      | false =>
+                        exfalso
+                        rw [ha] at hChildrenNot
+                        exact hChildrenNot rfl
+                    have hC := Bool.and_eq_true _ _ |>.mp (List.all_eq_true.mp hAll c hc)
+                    refine ⟨of_decide_eq_true hC.1, ?_⟩
+                    cases hLk : st.manifests.lookup (repo, c) with
+                    | none => rw [hLk] at hC; cases hC.2
+                    | some pair =>
+                      rw [hLk] at hC
+                      exact ⟨pair.1, pair.2, rfl, List.isEmpty_iff.mp hC.2⟩
+                  split at hRef
+                  · cases hRef
+                  · cases hEx : st.manifests.lookup (repo, digestOf bytes) with
+                    | some existing =>
+                      rw [hEx] at hPut
+                      cases reference with
+                      | digest _ =>
+                        cases hPut
+                        exact { hs with }
+                      | tag name =>
+                        cases hPut
+                        have hTagOk := hRefValid name rfl
+                        refine {
+                          blobsNodup := hs.blobsNodup
+                          manifestsNodup := hs.manifestsNodup
+                          tagsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.tagsNodup
+                          referrersNodup := hs.referrersNodup
+                          blobs := hs.blobs
+                          manifests := hs.manifests
+                          tags := fun r t tv hLk => by
+                            dsimp only at hLk
+                            rw [lookup_upsertAssoc] at hLk
+                            split at hLk
+                            · rename_i hEq
+                              cases hEq; cases hLk
+                              exact ⟨hRepo, hTagOk, fun _ hd => by cases hd; simp [hEx]⟩
+                            · exact hs.tags r t tv hLk
+                          referrers := hs.referrers
+                        }
+                    | none =>
+                      rw [hEx] at hPut
+                      cases hPut
+                      refine {
+                        blobsNodup := hs.blobsNodup
+                        manifestsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.manifestsNodup
+                        tagsNodup := by
+                          dsimp only
+                          cases reference with
+                          | digest _ => exact hs.tagsNodup
+                          | tag _ => exact nodup_keys_upsertAssoc hs.tagsNodup
+                        referrersNodup := by
+                          dsimp only
+                          cases subject with
+                          | none => exact hs.referrersNodup
+                          | some _ => exact nodup_keys_upsertAssoc hs.referrersNodup
+                        blobs := hs.blobs
+                        manifests := fun r d bs cm hLk => by
+                          dsimp only at hLk
+                          rw [lookup_upsertAssoc] at hLk
+                          split at hLk
+                          · rename_i hEq
+                            cases hEq; cases hLk
+                            refine ⟨hRepo, rfl, hBlobsOk, fun c hc => ?_, fun s hsEq => ?_⟩
+                            · obtain ⟨hNeC, cb, cmeta, hCLk, hCEmpty⟩ := hChildrenOk c hc
+                              refine ⟨cb, cmeta, ?_, hCEmpty⟩
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              have hPairNe : (repo, c) ≠ (repo, digestOf bytes) :=
+                                fun h => hNeC (Prod.mk.inj h).2
+                              simp [hPairNe, hCLk]
+                            · obtain ⟨hSValid, hSNe⟩ := hSubjOk s hsEq
+                              refine ⟨hSValid, hSNe, ?_⟩
+                              dsimp only at hsEq ⊢
+                              rw [hsEq]
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              simp
+                          · rename_i hNePair
+                            have hM := hs.manifests r d bs cm hLk
+                            refine ⟨hM.1, hM.2.1, hM.2.2.1, fun c hc => ?_, fun s hsEq => ?_⟩
+                            · obtain ⟨cb, cmeta, hCLk, hCEmpty⟩ := hM.2.2.2.1 c hc
+                              have hPairNe : (r, c) ≠ (repo, digestOf bytes) := by
+                                intro hEq
+                                cases hEq
+                                rw [hEx] at hCLk
+                                cases hCLk
+                              refine ⟨cb, cmeta, ?_, hCEmpty⟩
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              simp [hPairNe, hCLk]
+                            · obtain ⟨hSValid, hSNe, hRefLk⟩ := hM.2.2.2.2 s hsEq
+                              refine ⟨hSValid, hSNe, ?_⟩
+                              dsimp only
+                              cases subject with
+                              | none => exact hRefLk
+                              | some subj =>
+                                dsimp only
+                                rw [lookup_upsertAssoc]
+                                have hTripNe : (r, s, d) ≠ (repo, subj, digestOf bytes) := by
+                                  intro hEq
+                                  obtain ⟨h1, h23⟩ := Prod.mk.inj hEq
+                                  obtain ⟨_, h3⟩ := Prod.mk.inj h23
+                                  exact hNePair (Prod.ext h1 h3)
+                                simp [hTripNe, hRefLk]
+                        tags := fun r t tv hLk => by
+                          dsimp only at hLk
+                          cases reference with
+                          | digest _ =>
+                            have hT := hs.tags r t tv hLk
+                            refine ⟨hT.1, hT.2.1, fun d hd => ?_⟩
+                            dsimp only
+                            rw [lookup_upsertAssoc]
+                            split
+                            · rfl
+                            · exact hT.2.2 d hd
+                          | tag name =>
+                            have hTagOk := hRefValid name rfl
+                            dsimp only at hLk
+                            rw [lookup_upsertAssoc] at hLk
+                            split at hLk
+                            · rename_i hEq
+                              cases hEq; cases hLk
+                              refine ⟨hRepo, hTagOk, fun d hd => ?_⟩
+                              cases hd
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              simp
+                            · have hT := hs.tags r t tv hLk
+                              refine ⟨hT.1, hT.2.1, fun d hd => ?_⟩
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              split
+                              · rfl
+                              · exact hT.2.2 d hd
+                        referrers := fun r subj ref rv hLk => by
+                          dsimp only at hLk
+                          cases subject with
+                          | none =>
+                            have hR := hs.referrers r subj ref rv hLk
+                            refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
+                            obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                            have hPairNe : (r, ref) ≠ (repo, digestOf bytes) := by
+                              intro hEq; cases hEq; rw [hEx] at hMLk; cases hMLk
+                            refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                            dsimp only
+                            rw [lookup_upsertAssoc]
+                            simp [hPairNe, hMLk]
+                          | some s0 =>
+                            dsimp only at hLk
+                            rw [lookup_upsertAssoc] at hLk
+                            split at hLk
+                            · rename_i hEq
+                              cases hEq; cases hLk
+                              obtain ⟨hSValid, _⟩ := hSubjOk subj rfl
+                              have hDigValid : (parseDigest (digestOf bytes)).isSome = true := by
+                                rw [parseDigest_digestOf]; rfl
+                              refine ⟨hRepo, hSValid, hDigValid, fun sz mt hLive => ?_⟩
+                              cases hLive
+                              refine ⟨hLen, bytes, ⟨mediaType, refs, manifestRefs, some subj⟩, ?_, rfl, rfl, rfl⟩
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              simp
+                            · have hR := hs.referrers r subj ref rv hLk
+                              refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
+                              obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                              have hPairNe : (r, ref) ≠ (repo, digestOf bytes) := by
+                                intro hEq; cases hEq; rw [hEx] at hMLk; cases hMLk
+                              refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                              dsimp only
+                              rw [lookup_upsertAssoc]
+                              simp [hPairNe, hMLk]
+                      }
+    · cases hRef
+
+private theorem map_tags_fst_eq (repo digest : Bytes) (xs : List ((Bytes × Bytes) × TagValue)) :
+    (xs.map fun entry =>
+      if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry).map
+        Prod.fst = xs.map Prod.fst := by
+  induction xs with
+  | nil => rfl
+  | cons p rest ih =>
+    simp only [List.map_cons]
+    split <;> exact congrArg (p.1 :: ·) ih
+
+private theorem lookup_map_tags (repo digest : Bytes) (k : Bytes × Bytes)
+    (xs : List ((Bytes × Bytes) × TagValue)) :
+    (xs.map fun entry =>
+      if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry).lookup k =
+    match xs.lookup k with
+    | none => none
+    | some tv => some (if k.1 == repo && tv == .live digest then .tombstone else tv) := by
+  induction xs with
+  | nil => rfl
+  | cons p rest ih =>
+    obtain ⟨k', tv'⟩ := p
+    simp only [List.map_cons]
+    by_cases hCond : (k'.1 == repo && tv' == .live digest) = true
+    · simp only [hCond, ↓reduceIte, List.lookup]
+      by_cases hEq : k = k'
+      · subst hEq; simp [hCond]
+      · have hB : (k == k') = false := beq_false_of_ne hEq
+        simp only [hB]
+        exact ih
+    · simp only [hCond, Bool.false_eq_true, ↓reduceIte, List.lookup]
+      by_cases hEq : k = k'
+      · subst hEq; simp [hCond]
+      · have hB : (k == k') = false := beq_false_of_ne hEq
+        simp only [hB]
+        exact ih
+
+/-- `deleteManifest` preserves `Sound`. -/
+theorem deleteManifest_preserves_sound {repo digest : Bytes} {st st' : CatalogState}
+    (hs : Sound st) (hDel : deleteManifest repo digest st = .ok st') : Sound st' := by
+  unfold deleteManifest at hDel
+  split at hDel
+  · rename_i hRepo
+    split at hDel
+    · rename_i hDig
+      cases hLk : st.manifests.lookup (repo, digest) with
+      | none => rw [hLk] at hDel; cases hDel
+      | some pair =>
+        obtain ⟨bytes, mmeta⟩ := pair
+        rw [hLk] at hDel
+        dsimp only at hDel
+        split at hDel
+        · cases hDel
+        · rename_i hNotRef
+          cases hDel
+          have hNotChild : ∀ r d bs cm, st.manifests.lookup (r, d) = some (bs, cm) →
+              r = repo → digest ∉ cm.manifestRefs := by
+            intro r d bs cm hMLk hrEq hIn
+            subst hrEq
+            have hMem := (lookup_mem_iff_nodup hs.manifestsNodup (r, d) (bs, cm)).mp hMLk
+            exact hNotRef (List.any_eq_true.mpr ⟨((r, d), (bs, cm)), hMem,
+              by simp [List.contains_eq_mem, hIn]⟩)
+          refine {
+            blobsNodup := hs.blobsNodup
+            manifestsNodup := by dsimp only; exact nodup_keys_eraseAssoc _ hs.manifestsNodup
+            tagsNodup := by dsimp only; rw [map_tags_fst_eq]; exact hs.tagsNodup
+            referrersNodup := by
+              dsimp only
+              cases mmeta.subject with
+              | none => exact hs.referrersNodup
+              | some _ => exact nodup_keys_upsertAssoc hs.referrersNodup
+            blobs := hs.blobs
+            manifests := fun r d bs cm hMLk => by
+              dsimp only at hMLk
+              rw [lookup_eraseAssoc] at hMLk
+              split at hMLk
+              · cases hMLk
+              · rename_i hNePair
+                have hM := hs.manifests r d bs cm hMLk
+                refine ⟨hM.1, hM.2.1, hM.2.2.1, fun c hc => ?_, fun s hsEq => ?_⟩
+                · obtain ⟨cb, cmeta, hCLk, hCEmpty⟩ := hM.2.2.2.1 c hc
+                  have hPairNe : (r, c) ≠ (repo, digest) := by
+                    intro hEq
+                    obtain ⟨hrEq, hcEq⟩ := Prod.mk.inj hEq
+                    subst hcEq
+                    exact hNotChild r d bs cm hMLk hrEq hc
+                  refine ⟨cb, cmeta, ?_, hCEmpty⟩
+                  dsimp only
+                  rw [lookup_eraseAssoc]
+                  simp [hPairNe, hCLk]
+                · obtain ⟨hSValid, hSNe, hRefLk⟩ := hM.2.2.2.2 s hsEq
+                  refine ⟨hSValid, hSNe, ?_⟩
+                  dsimp only
+                  cases mmeta.subject with
+                  | none => exact hRefLk
+                  | some subj =>
+                    rw [lookup_upsertAssoc]
+                    have hTripNe : (r, s, d) ≠ (repo, subj, digest) := by
+                      intro hEq
+                      obtain ⟨h1, h23⟩ := Prod.mk.inj hEq
+                      obtain ⟨_, h3⟩ := Prod.mk.inj h23
+                      exact hNePair (Prod.ext h1 h3)
+                    simp [hTripNe, hRefLk]
+            tags := fun r t tv hTLk => by
+              dsimp only at hTLk
+              rw [lookup_map_tags] at hTLk
+              cases hOrig : st.tags.lookup (r, t) with
+              | none => rw [hOrig] at hTLk; cases hTLk
+              | some origTv =>
+                rw [hOrig] at hTLk
+                simp only [Option.some.injEq] at hTLk
+                have hT := hs.tags r t origTv hOrig
+                refine ⟨hT.1, hT.2.1, fun d hd => ?_⟩
+                by_cases hCond : (r == repo && origTv == .live digest) = true
+                · simp only [hCond, ↓reduceIte] at hTLk
+                  rw [← hTLk] at hd
+                  cases hd
+                · simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hTLk
+                  subst hTLk
+                  have hPairNe : (r, d) ≠ (repo, digest) := by
+                    intro hEq
+                    obtain ⟨hrEq, hdEq⟩ := Prod.mk.inj hEq
+                    subst hrEq; subst hdEq; subst hd
+                    exact hCond (by simp)
+                  dsimp only
+                  rw [lookup_eraseAssoc]
+                  simp [hPairNe, hT.2.2 d hd]
+            referrers := fun r subj ref rv hRLk => by
+              dsimp only at hRLk
+              cases hSubjM : mmeta.subject with
+              | none =>
+                rw [hSubjM] at hRLk
+                have hR := hs.referrers r subj ref rv hRLk
+                refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
+                obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                have hPairNe : (r, ref) ≠ (repo, digest) := by
+                  intro hEq
+                  cases hEq
+                  rw [hLk] at hMLk; cases hMLk
+                  rw [hSubjM] at hSubjEq; cases hSubjEq
+                refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                dsimp only
+                rw [lookup_eraseAssoc]
+                simp [hPairNe, hMLk]
+              | some s0 =>
+                rw [hSubjM] at hRLk
+                rw [lookup_upsertAssoc] at hRLk
+                split at hRLk
+                · rename_i hEq
+                  cases hEq; cases hRLk
+                  have hS0Valid := ((hs.manifests repo digest bytes mmeta hLk).2.2.2.2 subj hSubjM).1
+                  exact ⟨hRepo, hS0Valid, hDig, fun _ _ h => by cases h⟩
+                · rename_i hTripNe
+                  have hR := hs.referrers r subj ref rv hRLk
+                  refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
+                  obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                  have hPairNe : (r, ref) ≠ (repo, digest) := by
+                    intro hEq
+                    obtain ⟨hrEq, hrefEq⟩ := Prod.mk.inj hEq
+                    subst hrEq; subst hrefEq
+                    rw [hLk] at hMLk; cases hMLk
+                    rw [hSubjM] at hSubjEq
+                    cases hSubjEq
+                    exact hTripNe rfl
+                  refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                  dsimp only
+                  rw [lookup_eraseAssoc]
+                  simp [hPairNe, hMLk]
+          }
+    · cases hDel
+  · cases hDel
+
+/-- `deleteBlob` preserves `Sound`. -/
+theorem deleteBlob_preserves_sound {hash : Bytes} {st st' : CatalogState}
+    (hs : Sound st) (hDel : deleteBlob hash st = .ok st') : Sound st' := by
+  unfold deleteBlob at hDel
+  cases hLk : st.blobs.lookup hash with
+  | none => rw [hLk] at hDel; cases hDel
+  | some _ =>
+    rw [hLk] at hDel
+    dsimp only at hDel
+    split at hDel
+    · cases hDel
+    · rename_i hNotRef
+      cases hDel
+      refine {
+        blobsNodup := by dsimp only; exact nodup_keys_eraseAssoc _ hs.blobsNodup
+        manifestsNodup := hs.manifestsNodup
+        tagsNodup := hs.tagsNodup
+        referrersNodup := hs.referrersNodup
+        blobs := fun h bs hBLk => by
+          dsimp only at hBLk
+          rw [lookup_eraseAssoc] at hBLk
+          split at hBLk
+          · cases hBLk
+          · exact hs.blobs h bs hBLk
+        manifests := fun r d bs cm hMLk => by
+          have hM := hs.manifests r d bs cm hMLk
+          refine ⟨hM.1, hM.2.1, fun h hh => ?_, hM.2.2.2.1, hM.2.2.2.2⟩
+          have hNe : h ≠ hash := by
+            intro hEq
+            subst hEq
+            have hMem := (lookup_mem_iff_nodup hs.manifestsNodup (r, d) (bs, cm)).mp hMLk
+            exact hNotRef (List.any_eq_true.mpr ⟨((r, d), (bs, cm)), hMem,
+              by simp [List.contains_eq_mem, hh]⟩)
+          dsimp only
+          rw [lookup_eraseAssoc]
+          simp [hNe, hM.2.2.1 h hh]
+        tags := hs.tags
+        referrers := hs.referrers
+      }
 
 /-- `deleteTag` preserves `Sound`. -/
 theorem deleteTag_preserves_sound {repo name : Bytes} {st st' : CatalogState}
@@ -1888,7 +2376,8 @@ def ociProtectedByLive (live : List Variant) (v : Variant) : Bool :=
               r == repo &&
                 (pMeta.manifestRefs.contains digest || (mmeta.subject == some d))
             | _ => false
-      | some (.referrer repo subj ref _) =>
+      | some (.referrer _ _ _ .tombstone) => false
+      | some (.referrer repo subj ref (.live _ _)) =>
         live.any fun u =>
           u.ns == ociNamespace &&
             match parseOciVariant u with
@@ -1940,9 +2429,12 @@ theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
         | manifest _ _ _ =>
           obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
           exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
-        | referrer _ _ _ _ =>
-          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
-          exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
+        | referrer _ _ _ rv =>
+          cases rv with
+          | tombstone => cases hProt
+          | live _ _ =>
+            obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
+            exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
         | blob _ _ =>
           obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
           exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
@@ -2038,8 +2530,8 @@ theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.Ns
       (∃ refDigest refMeta,
         parseOciVariant refVar = some (.manifest repo refDigest refMeta) ∧
         refMeta.subject = some subjDigest) ∨
-      (∃ refDigest rv,
-        parseOciVariant refVar = some (.referrer repo subjDigest refDigest rv))) :
+      (∃ refDigest sz mt,
+        parseOciVariant refVar = some (.referrer repo subjDigest refDigest (.live sz mt)))) :
     (subjVar ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
         recalls touches now variants).survivingVariants →
       refVar ∈ (Multimap.Retention.planCompactionRetention (ociRetentionPolicy ociRet sizeOf)
@@ -2054,7 +2546,7 @@ theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.Ns
     simp only [hRefNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
     split
     · rfl
-    · rcases hRefKind with ⟨refD, refM, hP, hS⟩ | ⟨refD, rv, hP⟩
+    · rcases hRefKind with ⟨refD, refM, hP, hS⟩ | ⟨refD, sz, mt, hP⟩
       · rw [hP]
         refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
         simp [hSubjNs, hSubjParse, hS]

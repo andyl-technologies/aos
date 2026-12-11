@@ -18,10 +18,6 @@ import Terrane.Chunker
 import Terrane.Cli
 import Terrane.Collect.Catalog
 import Terrane.Collect.Check
-import Terrane.Collect.Invariant
-import Terrane.Collect
-import Terrane.Collect.Protocol
-import Terrane.Collect.Writer
 import Terrane.Composefs
 import Terrane.Config
 import Terrane.Content
@@ -73,7 +69,6 @@ import Terrane.Prolly
 import Terrane.Provenance.Labels
 import Terrane.Provenance.Recall
 import Terrane.Provenance.Router
-import Terrane.Publish
 import Terrane.Realize
 import Terrane.Refs
 import Terrane.Relation
@@ -144,10 +139,8 @@ reproduce, the user it runs as, and what it must never hold.
    are, and diff and three-way merge.
 3. `History`, `Refs`: commits, merge bases, blame, and the compare-and-swap
    rule every ref change obeys.
-4. `Store`, `Publish`, `Collect`, `Tiers`: the object-store primitives
-   assumed, the order a commit is published in, and the collector. `Collect`
-   holds the central safety theorem and the two counterexamples that show
-   its rules are needed.
+4. `Store`, `Collect.Catalog`, `Collect.Check`, `Tiers`: the object-store
+   primitives assumed and the single unified multi-domain catalog collector.
 5. `Authz`, `Trust`, `Domains`: tokens, who may do what, whose content a view
    shows, and what a caller can learn about content it may not read.
 6. `Format.*`: the bytes of every stored object and every key.
@@ -370,7 +363,6 @@ def allDomainTags : List Bytes :=
   , Nix.Serve.nixTombstoneDomain
   , Cache.Reapi.casBlobContentDomain
   , Cache.Reapi.actionResultContentDomain
-  , Cache.Oci.ociBlobDomain
   , Cache.Oci.ociManifestDomain
   , Cache.Oci.ociTagDomain
   , Cache.Oci.ociReferrerDomain
@@ -378,7 +370,7 @@ def allDomainTags : List Bytes :=
   , Domains.CatalogPromote.closureDigestDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 36 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 35 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

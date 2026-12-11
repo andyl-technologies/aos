@@ -1,14 +1,21 @@
-{"steps":
+{"walCount": 0,
+ "steps":
  [{"accepted": true},
+  {"reason": "memberNeeded", "accepted": false},
   {"accepted": true},
   {"reason": "waitNotOver", "accepted": false},
   {"accepted": true},
   {"accepted": true},
   {"accepted": true}],
  "resolvable": ["c1", "t1"],
- "refs": [{"retired": [], "name": "heads/main", "head": "c1", "created": 0}],
  "readable": ["c1", "t1"],
  "packs":
- [{"tombstone": null, "members": ["c1", "t1"], "id": "p-live", "born": 0}],
- "now": 220,
- "lease": 0}
+ [{"tombstone": null, "members": ["c1", "t1"], "id": "live-pack", "born": 0}],
+ "now": 800,
+ "manifests":
+ [{"seq": 1,
+   "objects": ["c1"],
+   "domain": "public",
+   "createdAt": 0,
+   "compactorEpoch": 1}],
+ "lease": 1}

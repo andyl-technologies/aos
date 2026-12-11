@@ -25,7 +25,7 @@
   }
  ],
  "ipcDir": "/",
- "catalogTiming": {
+ "timing": {
   "writerTtl": 3600,
   "readerTtl": 3600,
   "listLag": 3600,

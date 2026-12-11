@@ -550,13 +550,10 @@ private def manifestLiveBool (tm : Collect.Catalog.CatalogTiming)
 
 private def computeCompleteMark (tm : Collect.Catalog.CatalogTiming)
     (s : Collect.Catalog.CatalogState String String) : Collect.Catalog.CatalogMark String String :=
-  let listedRefs := s.refs.filter fun r => decide (r.createdAt + tm.listLag < s.storeNow)
   let listedMans := (Collect.Catalog.acceptedManifests s).filter fun m =>
     decide (m.createdAt + tm.listLag < s.storeNow) && manifestLiveBool tm s m
   let listedWals := s.wals.filter fun w => decide (w.createdAt + tm.listLag < s.storeNow)
-  let liveObjs :=
-    listedRefs.flatMap (fun r => r.activeObjects tm s.storeNow) ++
-      listedMans.flatMap (·.objects) ++ listedWals.flatMap (·.contentIds)
+  let liveObjs := listedMans.flatMap (·.objects) ++ listedWals.flatMap (·.contentIds)
   let liveDelta := listedWals.flatMap (·.deltaPacks)
   let liveEpochs :=
     listedMans.map (fun m => (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq))
@@ -574,26 +571,6 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
     (s : Collect.Catalog.CatalogState String String)
     (e : Collect.Catalog.CatalogEvent String String) : Bool :=
   match e with
-  | .putRef ref =>
-    (ref.createdAt == s.storeNow) &&
-      ref.objects.all fun o => resolvableInBool packDomain ref.domain s.packs o
-  | .deleteRef _ _ => true
-  | .refWriterHas id domain c =>
-    resolvableInBool packDomain domain s.packs c &&
-      s.refWriters.all fun rw => if rw.id == id then rw.domain == domain else true
-  | .refWriterRead id domain refName c =>
-    (s.refs.any fun r =>
-      Domains.mayReference domain r.domain && r.name == refName && r.objects.contains c) &&
-      s.refWriters.all fun rw => if rw.id == id then rw.domain == domain else true
-  | .refWriterUpload id domain pack =>
-    pack.tombstone.isNone && (pack.born == s.storeNow) && (packDomain pack.id == domain) &&
-      (s.packs.all fun old => old.id != pack.id) &&
-      s.refWriters.all fun rw => if rw.id == id then rw.domain == domain else true
-  | .refCommit id domain _ objs =>
-    s.refWriters.any fun rw =>
-      rw.id == id && rw.domain == domain && decide (s.storeNow ≤ rw.first + tm.writerTtl) &&
-        objs.all fun o => rw.known.contains o || rw.seen.contains o
-  | .refWriterAbandon _ => true
   | .writerStart domain _ _ baseL1Epoch =>
     let acc := Collect.Catalog.acceptedManifestsIn s domain
     ((baseL1Epoch == 0 && s.manifests.all fun m => m.manifest.domain != domain) ||
@@ -1315,35 +1292,6 @@ private def runMultimap (j : Json) : Except String Json := do
       let evDom ← parseDomainStr (← optFieldAs? (α := String) ej "domain" "public")
       let ev : Collect.Catalog.CatalogEvent String String ←
         match evKind with
-        | "putRef" =>
-          let name := [utf8 (← ej.getObjValAs? String "name")]
-          let objs ← optFieldAs? (α := (List String)) ej "objects" []
-          pure (.putRef ⟨evDom, name, st.storeNow, objs, []⟩)
-        | "deleteRef" =>
-          let name := [utf8 (← ej.getObjValAs? String "name")]
-          pure (.deleteRef evDom name)
-        | "refWriterHas" =>
-          let rid ← ej.getObjValAs? Nat "id"
-          let obj ← ej.getObjValAs? String "obj"
-          pure (.refWriterHas rid evDom obj)
-        | "refWriterRead" =>
-          let rid ← ej.getObjValAs? Nat "id"
-          let name := [utf8 (← ej.getObjValAs? String "name")]
-          let obj ← ej.getObjValAs? String "obj"
-          pure (.refWriterRead rid evDom name obj)
-        | "refWriterUpload" =>
-          let rid ← ej.getObjValAs? Nat "id"
-          let pid ← ej.getObjValAs? String "pid"
-          let members ← ej.getObjValAs? (List String) "members"
-          pure (.refWriterUpload rid evDom ⟨pid, members, st.storeNow, none⟩)
-        | "refCommit" =>
-          let rid ← ej.getObjValAs? Nat "id"
-          let name := [utf8 (← ej.getObjValAs? String "name")]
-          let objs ← optFieldAs? (α := (List String)) ej "objects" []
-          pure (.refCommit rid evDom name objs)
-        | "refWriterAbandon" =>
-          let rid ← ej.getObjValAs? Nat "id"
-          pure (.refWriterAbandon rid)
         | "writerStart" =>
           let wid := utf8 (← ej.getObjValAs? String "writer")
           let tok := mkDigest (← optFieldAs? (α := String) ej "tokenId" "tok-w")
@@ -1592,7 +1540,7 @@ private def runMultimap (j : Json) : Except String Json := do
       { manifest := m, packs := [], objects := [], variants := [], createdAt := createdAt }
     let gcAllow := catalogAllowedBool gcTiming (fun _ => domain) (fun _ => [])
     let gcVacInit : Collect.Catalog.CatalogState String String := {
-      packs := [], refs := [], refWriters := [], writers := [], wals := [], readers := []
+      packs := [], writers := [], wals := [], readers := []
       manifests := [mkStored mPostHandoffLive 400, mkStored mValidHandoff 200, mkStored mVacatedSeqZombie 300]
       compactorEpoch := fun d => if d == domain then 2 else 0
       latestSeq := fun d => if d == domain then 4 else 0
@@ -1609,7 +1557,7 @@ private def runMultimap (j : Json) : Except String Json := do
     -- 3-epoch handoff + stale zombie: [mEp3Live(3,4), z(1,3), mValidHandoff(2,2)]
     let mEp3Live := mkM 4 3 15 "wal-h15" 2 (Multimap.manifestHash mValidHandoff)
     let gc3EpInit : Collect.Catalog.CatalogState String String := {
-      packs := [], refs := [], refWriters := [], writers := [], wals := [], readers := []
+      packs := [], writers := [], wals := [], readers := []
       manifests := [mkStored mEp3Live 400, mkStored mPostHandoffZombie 300, mkStored mValidHandoff 200]
       compactorEpoch := fun d => if d == domain then 3 else 0
       latestSeq := fun d => if d == domain then 4 else 0
