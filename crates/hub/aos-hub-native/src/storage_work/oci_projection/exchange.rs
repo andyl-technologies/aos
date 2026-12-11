@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::storage_work::{telemetry::ExchangeTelemetry, RemoteStorageWorkClient};
 
 impl RemoteStorageWorkClient {
+    #[cfg(test)]
     pub(in crate::storage_work) async fn exchange_oci_projection(
         &self,
         origin: &str,

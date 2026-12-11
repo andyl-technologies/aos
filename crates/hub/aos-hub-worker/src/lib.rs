@@ -96,7 +96,7 @@
 //! - `requestshard` — deterministic public-request affinity and staged
 //!   `off`/`read`/`on` cutover classification.
 //! - `bridge` — the hand-rolled `worker`⇄`axum` bridge that runs the shared
-//!   Connect-JSON router for the RPC surface (no `axum-cloudflare-adapter`).
+//!   Connect-JSON router for the RPC surface directly over `workers-rs` + `tower`.
 //! - `surface` — the R2-backed [`aos_hub_service::fetch::SurfaceProvider`]
 //!   the shared git/facade read logic uses.
 //! - `workerkv` — the Workers KV [`aos_hub_service::kv::KvStore`] for hot
@@ -124,59 +124,72 @@
 pub mod keymap;
 
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod worker_jobs;
 
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod cache_rescan;
 
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod control_receipt;
 
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod delivery_ingress;
 
 // The method-agnostic nested-console bridge seam is compiled for the Worker
 // and for native unit tests. Keeping the Workers request conversion outside
 // this module makes the routing boundary testable without a JS runtime.
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod bridge_dispatch;
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod maintenance;
 
 #[cfg(target_arch = "wasm32")]
 mod authority_issuer_storage;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod binding_custody;
 #[cfg(target_arch = "wasm32")]
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]
 pub mod consoleports;
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod coordinator_protocol;
 #[cfg(target_arch = "wasm32")]
 pub mod coordinatorobj;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod direct_digest;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_guard;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_upload;
 #[cfg(target_arch = "wasm32")]
 mod oci_cleanup;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[path = "oci_cleanup/permission.rs"]
 mod oci_cleanup_permission_tests;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod oci_cleanup_state;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod oci_document_effect;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod oci_manifest_ingress;
 #[cfg(any(test, all(target_arch = "wasm32", feature = "do-e2e")))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod oci_profile_load_observer;
 #[cfg(target_arch = "wasm32")]
 mod oci_projection;
 #[cfg(test)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[path = "oci_projection/lifetime.rs"]
 mod oci_projection_lifetime;
 #[cfg(target_arch = "wasm32")]
@@ -188,30 +201,36 @@ mod e2e_surface;
 #[cfg(target_arch = "wasm32")]
 pub mod edgeratelimit;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod external_object;
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod frozen_surface_access;
 #[cfg(target_arch = "wasm32")]
 pub mod handlers;
 #[cfg(target_arch = "wasm32")]
 mod hybrid;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[path = "external_object/request_capacity/progress.rs"]
 mod provider_response_progress_tests;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod runtime_gate;
 
 #[cfg(target_arch = "wasm32")]
 mod mirror_live;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[path = "mirror_live/batch.rs"]
 mod mirror_live_batch_tests;
 
 #[cfg(target_arch = "wasm32")]
 mod digest;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod documentation_projection;
 
 #[cfg(target_arch = "wasm32")]
@@ -219,46 +238,62 @@ pub mod hybrid_authority;
 #[cfg(target_arch = "wasm32")]
 pub mod hybrid_authority_issuer;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_authority_issuer_clock;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_authority_issuer_deadline;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_authority_not_before;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_authority_state;
 #[cfg(target_arch = "wasm32")]
 pub mod hybrid_binding;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_frozen_cleanup;
 #[cfg(target_arch = "wasm32")]
 pub mod hybrid_object;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_object_state;
 #[cfg(target_arch = "wasm32")]
 pub mod indexer;
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod tree_projection;
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod validated_cache;
 // Pure (no `worker`/wasm dependency) DO-SQLite placeholder translation, so it
 // is unit-tested on the native target too — see [`placeholder`].
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_front;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod mirror_import;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod pitr;
 pub mod placeholder;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod private_namespace;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod r2_adapter;
 
 #[cfg(any(test, all(target_arch = "wasm32", feature = "do-e2e")))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod managed_gc_sdk_observer;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod oci_inventory_plan;
 #[cfg(target_arch = "wasm32")]
 mod oci_inventory_surface;
 #[cfg(target_arch = "wasm32")]
 mod remotebackend;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod remoteprotocol;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod requestshard;
 #[cfg(target_arch = "wasm32")]
 pub mod secretversions;
@@ -284,6 +319,7 @@ pub mod workerqueue;
 /// after an earlier source returned an unchanged or stale surface.
 /// The format domain also changes when an upgrade adds derived projections;
 /// otherwise a finished build would bypass the indexer's completeness checks.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn registry_index_build_id(
     registry_id: i64,
     registry_resource_version: i64,

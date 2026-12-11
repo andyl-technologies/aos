@@ -155,11 +155,6 @@ const REVERSE_DEP_CAP: usize = 100;
 /// Maximum distinct values embedded per field for the filter autocomplete.
 const VALUE_CAP: usize = 500;
 
-/// Current Unix time in seconds.
-fn now_secs() -> i64 {
-    aos_hub_model::clock::now_unix_secs()
-}
-
 /// Map any read error to a browse miss, and `None` to a miss.
 fn or_not_found<T>(result: Result<T, crate::service::RpcError>) -> Option<T> {
     result.ok()
@@ -217,7 +212,11 @@ pub(super) async fn browse_rate_limited(svc: &RpcService, headers: &HeaderMap) -
     let ip = resolved_client_ip(headers);
     match svc
         .ratelimit
-        .check(RateClass::BrowseSearch, &ip, now_secs())
+        .check(
+            RateClass::BrowseSearch,
+            &ip,
+            aos_hub_model::clock::now_unix_secs(),
+        )
         .await
     {
         RateDecision::Limited { retry_after } => Some(Rendered::TooManyRequests(retry_after)),

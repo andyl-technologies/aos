@@ -70,7 +70,7 @@ impl NativeDirectUploadAuthority {
             version: 2,
             deployment_id: self.deployment.clone(),
             executor_public_origin: self.origin.clone(),
-            request_nonce: nonce(),
+            request_nonce: nonce()?,
             issued_at: WireInteger::new(u64::try_from(now)?),
             expires_at: context.expires_at,
             managed: accepted
@@ -172,7 +172,7 @@ impl NativeDirectUploadAuthority {
     ) -> Result<()> {
         let request = DirectAuthorityLookup {
             deployment_id: self.deployment.clone(),
-            request_nonce: nonce(),
+            request_nonce: nonce()?,
             issued_at: WireInteger::new(u64::try_from(now)?),
             expires_at: context.expires_at,
             operation,
@@ -211,7 +211,7 @@ impl NativeDirectUploadAuthority {
                 .clone()
                 .context("direct Complete original absent")?,
             expected: expected.clone(),
-            request_nonce: nonce(),
+            request_nonce: nonce()?,
             issued_at: WireInteger::new(u64::try_from(now)?),
             expires_at: context.expires_at,
         };
@@ -348,10 +348,6 @@ async fn post_exchange(
     Ok((signature, body))
 }
 
-fn nonce() -> String {
-    use rand::RngCore as _;
-
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
+fn nonce() -> Result<String> {
+    aos_crypto::nonce::try_random_hex_fixed::<32>().map_err(Into::into)
 }

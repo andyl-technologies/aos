@@ -107,10 +107,7 @@ fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// Lowercase hex of SHA-256(`data`).
-fn sha256_hex(data: &[u8]) -> String {
-    aos_core::digest::sha256_hex(data)
-}
+use aos_core::digest::sha256_hex;
 
 /// RFC-3986 percent-encoding per the SigV4 rules.
 ///

@@ -255,10 +255,6 @@ async fn ensure_root(db: &Database, email: &str, plaintext: &str) -> Result<(Str
     Ok((email, user_id))
 }
 
-fn now_secs() -> i64 {
-    aos_hub_model::clock::now_unix_secs()
-}
-
 /// Generates a unique per-instance `(collector_id, idempotency_prefix)` pair
 
 fn resolve_root(root: Option<PathBuf>, dev: bool) -> Result<PathBuf> {

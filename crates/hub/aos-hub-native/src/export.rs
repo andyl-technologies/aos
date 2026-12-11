@@ -368,7 +368,7 @@ pub async fn export_org(db: &Database, org_slug: &str) -> Result<ExportManifest>
 
     Ok(ExportManifest {
         version: 1,
-        exported_at: now_secs(),
+        exported_at: aos_hub_model::clock::now_unix_secs(),
         org_slug: org.slug,
         org_name: org.name,
         org_created_at: org.created_at,
@@ -453,8 +453,3 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<usize> {
 ///
 /// Returns an error on a database failure while listing purgeable orgs.
 pub use aos_hub_service::maintenance::purge_expired_orgs;
-
-/// Current Unix time in seconds.
-fn now_secs() -> i64 {
-    aos_hub_model::clock::now_unix_secs()
-}

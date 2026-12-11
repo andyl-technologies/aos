@@ -18,6 +18,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aos_hub_model::clock::now_unix_secs;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -318,13 +319,10 @@ impl TaskSupervisor {
 
 fn record_heartbeat(statuses: &Arc<Mutex<BTreeMap<String, TaskStatus>>>, name: &str) {
     if let Ok(mut guard) = statuses.lock()
-        && let Some(entry) = guard.get_mut(name) {
-            entry.last_heartbeat_unix = now_unix_secs();
-        }
-}
-
-fn now_unix_secs() -> i64 {
-    aos_hub_model::clock::now_unix_secs()
+        && let Some(entry) = guard.get_mut(name)
+    {
+        entry.last_heartbeat_unix = aos_hub_model::clock::now_unix_secs();
+    }
 }
 
 /// Resolves when the process receives `SIGINT` (`Ctrl-C`) or `SIGTERM`.
@@ -332,35 +330,13 @@ fn now_unix_secs() -> i64 {
 /// Used by both `aos-hub serve` and `aos-hub-authority serve` to trigger
 /// orderly HTTP draining and background task cancellation.
 pub async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::warn!(error = %error, "failed installing SIGINT handler");
+    match aos_proc::signal::wait_for_shutdown_signal().await {
+        Ok(signal) => {
+            tracing::info!("received {signal}; beginning graceful shutdown");
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "failed installing shutdown signal handler");
             std::future::pending::<()>().await;
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "failed installing SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {
-            tracing::info!("received SIGINT; beginning graceful shutdown");
-        }
-        () = terminate => {
-            tracing::info!("received SIGTERM; beginning graceful shutdown");
         }
     }
 }

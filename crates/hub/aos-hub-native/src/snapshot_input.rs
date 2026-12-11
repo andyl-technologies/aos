@@ -253,11 +253,10 @@ pub(crate) async fn run(arguments: &SnapshotArgs) -> Result<()> {
     };
     let budget = custody.budget()?;
     let signal_budget = budget.clone();
-    // Signal registration failures abort before source/output admission.
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let watcher = tokio::spawn(async move {
-        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+        if let Err(error) = aos_proc::signal::wait_for_shutdown_signal().await {
+            tracing::warn!(error = %error, "failed installing shutdown signal handler");
+        }
         signal_budget.cancel();
     });
     let watcher = AbortOnDrop(watcher);

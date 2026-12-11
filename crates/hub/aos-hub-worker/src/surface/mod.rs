@@ -19,38 +19,6 @@ mod r2;
 mod s3;
 mod storage_work;
 
-#[allow(unused_imports)]
-use std::sync::Arc;
-#[allow(unused_imports)]
-use anyhow::{Context as _, Result};
-#[allow(unused_imports)]
-use worker::Env;
-#[allow(unused_imports)]
-use aos_hub_db::storage_work::{
-    StorageBindingPublication, StorageCredentialSelector, StorageWorkOperation, StorageWorkOutcome,
-    StorageWorkPlan, StorageWorkResult, MAX_METADATA_BYTES,
-};
-#[allow(unused_imports)]
-use aos_hub_service::fetch::SurfaceFetch;
-#[allow(unused_imports)]
-use aos_hub_service::s3surface::S3Surface;
-#[allow(unused_imports)]
-use aos_hub_service::surface_write::SurfaceWrite;
-#[allow(unused_imports)]
-use crate::consoleports::WorkerEgressClient;
-#[allow(unused_imports)]
-use crate::r2_adapter::R2Contract;
-#[allow(unused_imports)]
-use r2::{R2SurfaceFetch, WorkerR2BucketAdapter};
-#[allow(unused_imports)]
-use sha2::{Digest as _, Sha256};
-#[allow(unused_imports)]
-use aos_hub_model::storage::PartTag;
-#[allow(unused_imports)]
-use aos_registry_format::object_bundle;
-#[allow(unused_imports)]
-use s3::{S3SurfaceFetch, S3Write};
-
 #[cfg(feature = "do-e2e")]
 pub(crate) use e2e::e2e_assert_r2_js_shape;
 pub(crate) use inspect::{

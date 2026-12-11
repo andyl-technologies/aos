@@ -10,14 +10,10 @@
 //! this one.
 
 use anyhow::{bail, Result};
-use base64::Engine as _;
-use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
 
 /// Exact protocol identifier accepted by both the Worker and gateway.
 pub const CONTRACT: &str = "aos-hardened-egress-v3";
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Fields authenticated before the gateway makes an upstream request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,9 +323,8 @@ fn encode_request(evidence: &SignedRequestParts<'_>) -> Vec<u8> {
 }
 
 fn sign_encoded(key: &[u8], message: &[u8]) -> Result<String> {
-    let mut mac = HmacSha256::new_from_slice(key)?;
-    mac.update(message);
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+    let tag = aos_crypto::envelope::hmac_sha256(key, message)?;
+    Ok(aos_core::encoding::encode_base64url(&tag))
 }
 
 fn sign(key: &[u8], domain: &[u8], append: impl FnOnce(&mut Vec<u8>)) -> Result<String> {
@@ -339,8 +334,8 @@ fn sign(key: &[u8], domain: &[u8], append: impl FnOnce(&mut Vec<u8>)) -> Result<
 }
 
 fn verify_encoded(expected: &str, supplied: &str) -> Result<()> {
-    let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(expected)?;
-    let supplied = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(supplied)?;
+    let expected = aos_core::encoding::decode_base64url_canonical(expected)?;
+    let supplied = aos_core::encoding::decode_base64url_canonical(supplied)?;
     if !aos_core::crypto::constant_time_eq(&expected, &supplied) {
         bail!("hardened-egress evidence signature mismatch");
     }

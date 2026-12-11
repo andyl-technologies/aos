@@ -28,7 +28,7 @@ use std::fmt;
 use anyhow::{ensure, Result};
 use aos_release_format::digest::Sha256Digest;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::{Signature, Signer as _, VerifyingKey};
+use ed25519_dalek::{Signer as _, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -143,7 +143,7 @@ impl ArchiveSignerTrust {
                 "snapshot signer trust exceeds limits"
             );
             identifier(&id)?;
-            let key = VerifyingKey::from_bytes(&public)
+            let key = aos_crypto::ed25519::parse_verifying_key_bytes(&public)
                 .map_err(|_| anyhow::anyhow!("snapshot trusted signer key is invalid"))?;
             ensure!(!key.is_weak(), "snapshot trusted signer key is weak");
             ensure!(
@@ -403,22 +403,11 @@ pub fn verify_declared_root(
         .0
         .get(&envelope.payload.signer_key_id)
         .ok_or_else(|| anyhow::anyhow!("snapshot root signer is not trusted"))?;
-    ensure!(
-        envelope.signature_base64url.len() == 86,
-        "snapshot root signature encoding is invalid"
-    );
-    let signature_bytes = URL_SAFE_NO_PAD
-        .decode(&envelope.signature_base64url)
-        .map_err(|_| anyhow::anyhow!("snapshot root signature encoding is invalid"))?;
-    ensure!(
-        URL_SAFE_NO_PAD.encode(&signature_bytes) == envelope.signature_base64url,
-        "snapshot root signature encoding is invalid"
-    );
-    let signature = Signature::from_slice(&signature_bytes)
+    let signature = aos_crypto::ed25519::parse_signature_base64url(&envelope.signature_base64url)
         .map_err(|_| anyhow::anyhow!("snapshot root signature encoding is invalid"))?;
     let payload = canonical_bytes(&envelope.payload)?;
     let digest = Sha256Digest::separated(SIGNATURE_DOMAIN, &payload);
-    key.verify_strict(digest.as_bytes(), &signature)
+    aos_crypto::ed25519::verify_strict(key, digest.as_bytes(), &signature)
         .map_err(|_| anyhow::anyhow!("snapshot root signature is invalid"))?;
     Ok(VerifiedDeclaredRoot {
         archive_id,
