@@ -25,6 +25,10 @@ pub struct NestingSpec {
     pub parent: Option<u64>,
     /// XFS disk quota pool (bytes) available to deduct child sandbox disk limits from.
     pub disk_pool: u64,
+    /// When `true`, mounts `/nix/store` strictly read-only and exposes the host
+    /// `aos-build-broker` socket at `/run/host/build.sock` (zero guest `nix-daemon`).
+    #[serde(default)]
+    pub build_broker: bool,
 }
 
 impl NestingSpec {
@@ -35,6 +39,7 @@ impl NestingSpec {
             && self.max_children == 0
             && self.parent.is_none()
             && self.disk_pool == 0
+            && !self.build_broker
     }
 
     /// Parses an optional `nesting` JSON object.
@@ -82,11 +87,19 @@ impl NestingSpec {
                 message: "expected u64".to_string(),
             })?,
         };
+        let build_broker = match obj.get("buildBroker") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| SchemaError::Field {
+                field: "nesting.buildBroker".to_string(),
+                message: "expected bool".to_string(),
+            })?,
+        };
         Ok(Self {
             max_depth,
             max_children,
             parent,
             disk_pool,
+            build_broker,
         })
     }
 
@@ -100,6 +113,9 @@ impl NestingSpec {
             obj.insert("parent".to_string(), Value::from(parent));
         }
         obj.insert("diskPool".to_string(), Value::from(self.disk_pool));
+        if self.build_broker {
+            obj.insert("buildBroker".to_string(), Value::from(true));
+        }
         Value::Object(obj)
     }
 }
@@ -415,6 +431,7 @@ mod tests {
                 max_children,
                 parent: None,
                 disk_pool,
+                build_broker: false,
             },
         }
     }

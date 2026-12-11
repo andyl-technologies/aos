@@ -290,7 +290,6 @@ in {
         handler = {
           program = abilityProgram;
           phase = "startup";
-          timeoutMs = 300000;
         };
       };
     }
@@ -304,6 +303,10 @@ in {
           forwardPolicy = lib.mkDefault "accept";
           trustedInterfaces = ["lo" "sbx*"];
         };
+      })
+
+      (lib.optionalAttrs (options ? nix-daemon && cfg.buildBroker.enable && cfg.buildBroker.retireHostNixDaemon) {
+        nix-daemon.enable = lib.mkForce false;
       })
 
       {
@@ -578,11 +581,67 @@ in {
             isolation = hostIsolation;
             policy.hardening = permissiveHardening;
           };
+
+          aos-build-broker = lib.mkIf cfg.buildBroker.enable {
+            enable = true;
+            autoStart = true;
+            activationAfter = [
+              serviceEffects.aos-sandboxd.outputs.resource
+            ];
+            lifecycle = {
+              description = "AOS unified Nix and REAPI v2 sandbox build broker";
+              execution_model = "foreground";
+              environment_files = [];
+              condition = [];
+              pre_start = [];
+              start = [
+                (command "${package}/bin/aos-build-broker" (
+                  [
+                    "--socket"
+                    cfg.buildBroker.socketPath
+                    "--mode"
+                    "both"
+                    "--domain"
+                    cfg.buildBroker.domain
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.reapiSocketPath != null) [
+                    "--reapi-socket"
+                    cfg.buildBroker.reapiSocketPath
+                  ]
+                ))
+              ];
+              post_start = [];
+              stop = [];
+              post_stop = [];
+              restart = "on-failure";
+              restart_delay_millis = 1000;
+              remain_after_exit = false;
+              start_timeout_millis = 30000;
+              stop_timeout_millis = 30000;
+            };
+            dependencies = {
+              after =
+                ["aos-sandboxd.service"]
+                ++ lib.optionals cfg.terrane.enable ["terraned.service"];
+              wants = ["aos-sandboxd.service"];
+              wanted_by = ["multi-user.target"];
+            };
+            environment = {
+              variables = {
+                AOS_SANDBOX_SOCKET = "/run/aos-sandbox/daemon.sock";
+                PATH = helperPath;
+              };
+              search_path = [];
+            };
+            isolation = hostIsolation;
+            policy.hardening = permissiveHardening;
+          };
         };
 
         # One native sandbox ability effect per enabled declarative sandbox.
         aos.abilities.sandbox.operations.ensure.effects =
           lib.mapAttrs (name: sbx: {
+            timeoutMs = 300000;
             after = [
               serviceEffects.aos-sandboxd.outputs.resource
               fileEffects.aos-sandbox-policy.outputs.resource

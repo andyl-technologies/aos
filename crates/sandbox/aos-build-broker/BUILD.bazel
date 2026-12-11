@@ -1,0 +1,69 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-build-broker",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Per-sandbox attenuated Nix worker and REAPI v2 execution build broker for AOS sandboxes and Terrane",
+)
+
+DEPS = [
+    "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
+    "//crates/terrane/terrane-catalog:terrane_catalog",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-index:terrane_index",
+    "//crates/terrane/terrane-nar:terrane_nar",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
+    "@aos_crates//:base64",
+    "@aos_crates//:blake3",
+    "@aos_crates//:bytes",
+    "@aos_crates//:clap",
+    "@aos_crates//:hex",
+    "@aos_crates//:http",
+    "@aos_crates//:libc",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:tracing",
+    "@aos_crates//:tracing-subscriber",
+]
+
+rust_library(
+    name = "aos_build_broker",
+    crate_name = "aos_build_broker",
+    srcs = [
+        "src/bench.rs",
+        "src/drv.rs",
+        "src/fod.rs",
+        "src/lib.rs",
+        "src/nix_wire.rs",
+        "src/promote.rs",
+        "src/reapi_exec.rs",
+        "src/scope.rs",
+    ],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = DEPS,
+)
+
+rust_binary(
+    name = "aos-build-broker",
+    srcs = ["src/main.rs"],
+    crate_name = "aos_build_broker_bin",
+    package = PACKAGE,
+    deps = [":aos_build_broker"] + DEPS,
+)
+
+rust_test(
+    name = "aos_build_broker_test",
+    crate = ":aos_build_broker",
+    deps = ["@aos_crates//:tempfile"],
+)

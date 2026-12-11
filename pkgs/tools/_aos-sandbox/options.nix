@@ -363,6 +363,38 @@ in {
       };
     };
 
+    buildBroker = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable the host `aos-build-broker` daemon (Nix worker protocol + REAPI v2 execution over ephemeral direct-PID-1 sandboxes).";
+      };
+
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/aos-sandbox/host-build.sock";
+        description = "Unix domain socket path where `aos-build-broker` serves the Nix worker protocol for host clients.";
+      };
+
+      reapiSocketPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "/run/aos-reapi.sock";
+        description = "Optional Unix domain socket path for the local Terrane REAPI v2 sidecar.";
+      };
+
+      domain = lib.mkOption {
+        type = lib.types.str;
+        default = "public";
+        description = "Default disclosure domain for host-level `aos-build-broker` realizations.";
+      };
+
+      retireHostNixDaemon = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Disable the host `nix-daemon` service when `aos.sandbox.buildBroker.enable` is true.";
+      };
+    };
+
     sandboxes = lib.mkOption {
       type = lib.types.attrsOf sandboxSubmodule;
       default = {};

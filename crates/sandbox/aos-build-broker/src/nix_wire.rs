@@ -1,0 +1,2248 @@
+//! Nix worker wire protocol (v1.35) binary codec, async Unix socket server,
+//! scoped store operations, and async [`NixWireClient`].
+//!
+//! # Wire framing (v1.35 / `0x0123`)
+//!
+//! ```text
+//! Handshake:
+//!   C -> S: WORKER_MAGIC_1 (0x6e697863)
+//!   S -> C: WORKER_MAGIC_2 (0x6478696f), PROTOCOL_VERSION (0x0123)
+//!   C -> S: client_version (u64), cpu_affinity (u64), reserve_space (u64)
+//!   S -> C: daemon_version (str), trust_status (u64 = 2: untrusted), STDERR_LAST
+//!
+//! Opcode loop:
+//!   C -> S: opcode (u64) + opcode payload
+//!   S -> C: STDERR_NEXT* + (STDERR_LAST + reply payload | STDERR_ERROR + error)
+//! ```
+//!
+//! Every store query (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`,
+//! `QueryMissing`) is strictly scoped to `BuildScope` (`closure_paths ∪
+//! session_built`) and returns uniform negative answers for out-of-scope paths
+//! (zero existence oracle). Client `SetOptions` calls are drained cleanly and
+//! ignored so guests can never weaken sandbox policy.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use aos_sandbox_core::spec::{Spec, valid_store_path};
+use sha2::{Digest as _, Sha256};
+use terrane_nar::{Lit, base32};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::UnixListener;
+use tokio::sync::{RwLock, Semaphore, watch};
+
+use crate::drv::{Derivation, DrvOutput, plan_ephemeral_build_spec};
+use crate::scope::{BuildScope, ScopeError, ScopedPathInfo, SessionStoreEntry};
+
+/// Client-to-daemon handshake magic (`"nixc"` in little-endian).
+pub const WORKER_MAGIC_1: u64 = 0x6e69_7863;
+
+/// Daemon-to-client handshake magic (`"dxio"` in little-endian).
+pub const WORKER_MAGIC_2: u64 = 0x6478_696f;
+
+/// Supported Nix worker protocol version (`1.35` = `(1 << 8) | 35`).
+pub const PROTOCOL_VERSION: u64 = 0x0123;
+
+/// Minimum protocol version accepted from clients (`1.23`).
+pub const MIN_PROTOCOL_VERSION: u64 = 0x0117;
+
+/// Stderr framing tag: next log line follows.
+pub const STDERR_NEXT: u64 = 0x6f6c_6d67;
+
+/// Stderr framing tag: operation completed normally, response payload follows.
+pub const STDERR_LAST: u64 = 0x616c_7473;
+
+/// Stderr framing tag: operation failed, structured error follows.
+pub const STDERR_ERROR: u64 = 0x6378_7470;
+
+/// Trust status returned in v1.35 handshake (`2` = not trusted / attenuated).
+pub const TRUST_STATUS_NOT_TRUSTED: u64 = 2;
+
+/// Maximum wire string length for control fields (`1 MiB`).
+const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of items in a single wire string list.
+const MAX_LIST_ITEMS: usize = 16_384;
+
+/// Maximum chunk size for a single framed stream chunk (`16 MiB`).
+const MAX_FRAME_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Supported Nix worker wire protocol opcodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u64)]
+pub enum WorkerOp {
+    /// Query whether a single store path is valid in scope.
+    IsValidPath = 1,
+    /// Upload a framed NAR source into the session store.
+    AddToStore = 7,
+    /// Upload a text file (or `.drv`) into the session store.
+    AddTextToStore = 8,
+    /// Realize one or more derived paths.
+    BuildPaths = 9,
+    /// Receive client options (drained and ignored for policy isolation).
+    SetOptions = 19,
+    /// Query metadata for one store path in scope.
+    QueryPathInfo = 26,
+    /// Filter a set of candidate store paths to those valid in scope.
+    QueryValidPaths = 31,
+    /// Build a single basic derivation sent inline over the wire.
+    BuildDerivation = 36,
+    /// Stream a NAR and register its store path in `SessionBuilt(S)`.
+    AddToStoreNar = 39,
+    /// Partition requested targets into `will_build`, `will_substitute`, and `unknown`.
+    QueryMissing = 40,
+    /// Realize derived paths and return per-path build result structs.
+    BuildPathsWithResults = 46,
+}
+
+impl WorkerOp {
+    /// Converts a raw `u64` opcode wire value into a [`WorkerOp`].
+    #[must_use]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            1 => Some(Self::IsValidPath),
+            7 => Some(Self::AddToStore),
+            8 => Some(Self::AddTextToStore),
+            9 => Some(Self::BuildPaths),
+            19 => Some(Self::SetOptions),
+            26 => Some(Self::QueryPathInfo),
+            31 => Some(Self::QueryValidPaths),
+            36 => Some(Self::BuildDerivation),
+            39 => Some(Self::AddToStoreNar),
+            40 => Some(Self::QueryMissing),
+            46 => Some(Self::BuildPathsWithResults),
+            _ => None,
+        }
+    }
+}
+
+/// Build status code used by `BuildDerivation` and `BuildPathsWithResults`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u64)]
+pub enum BuildStatus {
+    /// Derivation was freshly built.
+    Built = 0,
+    /// Output was satisfied from the scoped Terrane catalog cache.
+    Substituted = 1,
+    /// Output was already valid in `Scope(S)`.
+    AlreadyValid = 2,
+    /// Build failed permanently.
+    PermanentFailure = 3,
+    /// Required input was rejected by scope or disclosure policy.
+    InputRejected = 4,
+    /// Output failed host-side promotion or FOD verification.
+    OutputRejected = 5,
+}
+
+impl BuildStatus {
+    /// Converts a raw `u64` wire status into a [`BuildStatus`].
+    #[must_use]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Built),
+            1 => Some(Self::Substituted),
+            2 => Some(Self::AlreadyValid),
+            3 => Some(Self::PermanentFailure),
+            4 => Some(Self::InputRejected),
+            5 => Some(Self::OutputRejected),
+            _ => None,
+        }
+    }
+}
+
+/// Errors returned by the Nix worker wire protocol codec, server, or client.
+#[derive(Debug, Error)]
+pub enum NixWireError {
+    /// Handshake magic or protocol version mismatch.
+    #[error("invalid Nix worker handshake: {0}")]
+    Handshake(String),
+
+    /// Wire framing violation (non-zero padding, oversized field, bad UTF-8).
+    #[error("protocol framing error: {0}")]
+    Protocol(String),
+
+    /// Client attempted to upload more bytes than `max_add_to_store_bytes`.
+    #[error("upload exceeded max_add_to_store_bytes limit ({limit} bytes)")]
+    PayloadTooLarge {
+        /// Configured byte ceiling.
+        limit: u64,
+    },
+
+    /// Unsupported opcode received from client.
+    #[error("unsupported Nix worker opcode {0}")]
+    UnsupportedOpcode(u64),
+
+    /// Daemon returned a `STDERR_ERROR` frame to the client.
+    #[error("remote Nix worker error: {0}")]
+    RemoteError(String),
+
+    /// Scope validation or disclosure lattice refusal.
+    #[error("scope error: {0}")]
+    Scope(#[from] ScopeError),
+
+    /// Derivation parse or execution error.
+    #[error("build error: {0}")]
+    Build(String),
+
+    /// Underlying socket I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Nix store path computation
+// ---------------------------------------------------------------------------
+
+/// Compresses a 32-byte digest into Nix's 20-byte store hash via XOR folding.
+#[must_use]
+pub fn compress_nix_hash(digest: &[u8; 32]) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    for (idx, &byte) in digest.iter().enumerate() {
+        out[idx % 20] ^= byte;
+    }
+    out
+}
+
+/// Computes a deterministic `/nix/store/<32-nixbase32>-<name>` store path from
+/// a Nix type prefix (`"source"`, `"text:..."`, etc.), content SHA-256 hex, and
+/// path `name`.
+#[must_use]
+pub fn make_nix_store_path(kind_prefix: &str, sha256_hex: &str, name: &str) -> String {
+    let fingerprint = format!("{kind_prefix}:sha256:{sha256_hex}:/nix/store:{name}");
+    let digest: [u8; 32] = Sha256::digest(fingerprint.as_bytes()).into();
+    let compressed = compress_nix_hash(&digest);
+    let hash_part = base32::encode_string(&compressed);
+    format!("/nix/store/{hash_part}-{name}")
+}
+
+/// Computes the deterministic `AddTextToStore` store path for `name`, `text`,
+/// and `refs`.
+#[must_use]
+pub fn make_text_store_path(name: &str, text: &[u8], refs: &[String]) -> String {
+    let text_sha = hex::encode(Sha256::digest(text));
+    let mut sorted_refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+    sorted_refs.sort_unstable();
+    sorted_refs.dedup();
+    let prefix = if sorted_refs.is_empty() {
+        "text".to_string()
+    } else {
+        format!("text:{}", sorted_refs.join(":"))
+    };
+    make_nix_store_path(&prefix, &text_sha, name)
+}
+
+/// Computes the deterministic `AddToStore` source store path for `name` and
+/// uncompressed `nar_bytes`.
+#[must_use]
+pub fn make_source_store_path(name: &str, nar_bytes: &[u8]) -> String {
+    let nar_sha = hex::encode(Sha256::digest(nar_bytes));
+    make_nix_store_path("source", &nar_sha, name)
+}
+
+// ---------------------------------------------------------------------------
+// Async wire binary codec primitives
+// ---------------------------------------------------------------------------
+
+/// Reads a little-endian `u64` from `r`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on EOF or read failure.
+pub async fn read_u64<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64, NixWireError> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf).await?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// Writes a little-endian `u64` to `w`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_u64<W: AsyncWrite + Unpin>(w: &mut W, value: u64) -> Result<(), NixWireError> {
+    w.write_all(&value.to_le_bytes()).await?;
+    Ok(())
+}
+
+/// Reads a Nix wire boolean (`u64` `0` or non-zero).
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on read failure.
+pub async fn read_bool<R: AsyncRead + Unpin>(r: &mut R) -> Result<bool, NixWireError> {
+    Ok(read_u64(r).await? != 0)
+}
+
+/// Writes a Nix wire boolean (`0u64` or `1u64`).
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_bool<W: AsyncWrite + Unpin>(w: &mut W, value: bool) -> Result<(), NixWireError> {
+    write_u64(w, u64::from(value)).await
+}
+
+/// Reads an 8-byte-padded byte vector bounded by `max_len`, validating that
+/// all padding bytes are zero.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::PayloadTooLarge`] if the wire length exceeds
+/// `max_len`, [`NixWireError::Protocol`] on non-zero padding, or
+/// [`NixWireError::Io`] on I/O failure.
+pub async fn read_bytes<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, NixWireError> {
+    let raw_len = read_u64(r).await?;
+    let len = usize::try_from(raw_len).map_err(|_| NixWireError::PayloadTooLarge {
+        limit: u64::try_from(max_len).unwrap_or(u64::MAX),
+    })?;
+    if len > max_len {
+        return Err(NixWireError::PayloadTooLarge {
+            limit: u64::try_from(max_len).unwrap_or(u64::MAX),
+        });
+    }
+    let mut data = vec![0u8; len];
+    if len > 0 {
+        r.read_exact(&mut data).await?;
+    }
+    let pad_len = (8 - (len % 8)) % 8;
+    if pad_len > 0 {
+        let mut pad = [0u8; 8];
+        r.read_exact(&mut pad[..pad_len]).await?;
+        if pad[..pad_len].iter().any(|&b| b != 0) {
+            return Err(NixWireError::Protocol(
+                "non-zero padding byte in wire string".to_string(),
+            ));
+        }
+    }
+    Ok(data)
+}
+
+/// Writes an 8-byte-padded byte slice to `w`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_bytes<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+) -> Result<(), NixWireError> {
+    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    write_u64(w, len).await?;
+    if !data.is_empty() {
+        w.write_all(data).await?;
+    }
+    let pad_len = (8 - (data.len() % 8)) % 8;
+    if pad_len > 0 {
+        let zeros = [0u8; 8];
+        w.write_all(&zeros[..pad_len]).await?;
+    }
+    Ok(())
+}
+
+/// Reads an 8-byte-padded UTF-8 string bounded by `max_len`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError`] on framing, size limit, UTF-8, or I/O failure.
+pub async fn read_string<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_len: usize,
+) -> Result<String, NixWireError> {
+    let bytes = read_bytes(r, max_len).await?;
+    String::from_utf8(bytes)
+        .map_err(|_| NixWireError::Protocol("invalid UTF-8 in wire string".to_string()))
+}
+
+/// Writes an 8-byte-padded UTF-8 string to `w`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_string<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    text: &str,
+) -> Result<(), NixWireError> {
+    write_bytes(w, text.as_bytes()).await
+}
+
+/// Reads a bounded list of UTF-8 strings (`count: u64`, then `count` strings).
+///
+/// # Errors
+///
+/// Returns [`NixWireError`] if the list count exceeds `max_items`, an item
+/// exceeds `max_item_len`, or I/O fails.
+pub async fn read_string_list<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_items: usize,
+    max_item_len: usize,
+) -> Result<Vec<String>, NixWireError> {
+    let raw_count = read_u64(r).await?;
+    let count = usize::try_from(raw_count)
+        .map_err(|_| NixWireError::Protocol("string list count overflow".to_string()))?;
+    if count > max_items {
+        return Err(NixWireError::Protocol(format!(
+            "string list count {count} exceeds limit {max_items}"
+        )));
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(read_string(r, max_item_len).await?);
+    }
+    Ok(items)
+}
+
+/// Writes a list of UTF-8 strings to `w`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_string_list<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    items: &[String],
+) -> Result<(), NixWireError> {
+    write_u64(w, u64::try_from(items.len()).unwrap_or(u64::MAX)).await?;
+    for item in items {
+        write_string(w, item).await?;
+    }
+    Ok(())
+}
+
+/// Reads a Nix framed byte stream `(chunk_len: u64, raw_chunk)*` terminated by
+/// `0u64`, enforcing a strict cumulative byte ceiling of `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::PayloadTooLarge`] if cumulative bytes exceed
+/// `max_bytes`, [`NixWireError::Protocol`] if a single chunk exceeds
+/// `MAX_FRAME_CHUNK_BYTES`, or [`NixWireError::Io`] on I/O failure.
+pub async fn read_framed_stream<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_bytes: u64,
+) -> Result<Vec<u8>, NixWireError> {
+    let mut out = Vec::new();
+    let mut total: u64 = 0;
+    loop {
+        let chunk_len = read_u64(r).await?;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        let chunk_usize = usize::try_from(chunk_len)
+            .map_err(|_| NixWireError::PayloadTooLarge { limit: max_bytes })?;
+        if chunk_usize > MAX_FRAME_CHUNK_BYTES {
+            return Err(NixWireError::Protocol(format!(
+                "framed chunk length {chunk_usize} exceeds limit {MAX_FRAME_CHUNK_BYTES}"
+            )));
+        }
+        total = total.saturating_add(chunk_len);
+        if total > max_bytes {
+            return Err(NixWireError::PayloadTooLarge { limit: max_bytes });
+        }
+        let start = out.len();
+        out.resize(start + chunk_usize, 0);
+        r.read_exact(&mut out[start..]).await?;
+    }
+}
+
+/// Writes `data` as a Nix framed stream terminated by a `0u64` sentinel.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_framed_stream<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+) -> Result<(), NixWireError> {
+    const CHUNK: usize = 65_536;
+    for chunk in data.chunks(CHUNK) {
+        write_u64(w, u64::try_from(chunk.len()).unwrap_or(u64::MAX)).await?;
+        w.write_all(chunk).await?;
+    }
+    write_u64(w, 0).await
+}
+
+/// Writes a `STDERR_LAST` completion marker.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_stderr_last<W: AsyncWrite + Unpin>(w: &mut W) -> Result<(), NixWireError> {
+    write_u64(w, STDERR_LAST).await
+}
+
+/// Writes a v1.35 structured `STDERR_ERROR` frame describing `message`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] on write failure.
+pub async fn write_stderr_error<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    message: &str,
+) -> Result<(), NixWireError> {
+    write_u64(w, STDERR_ERROR).await?;
+    write_string(w, "Error").await?;
+    write_u64(w, 0).await?; // verbosity level = Error
+    write_string(w, "Error").await?;
+    write_string(w, message).await?;
+    write_u64(w, 0).await?; // have_pos = false
+    write_u64(w, 0).await?; // traces = []
+    Ok(())
+}
+
+async fn read_stderr_until_last<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<Vec<String>, NixWireError> {
+    let mut logs = Vec::new();
+    loop {
+        let tag = read_u64(r).await?;
+        match tag {
+            STDERR_NEXT => {
+                let line = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                logs.push(line);
+            }
+            STDERR_LAST => return Ok(logs),
+            STDERR_ERROR => {
+                let _type = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                let _level = read_u64(r).await?;
+                let _name = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                let msg = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                let have_pos = read_u64(r).await?;
+                if have_pos != 0 {
+                    let _ = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                }
+                let trace_count = read_u64(r).await?;
+                for _ in 0..trace_count {
+                    let trace_pos = read_u64(r).await?;
+                    if trace_pos != 0 {
+                        let _ = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                    }
+                    let _ = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+                }
+                return Err(NixWireError::RemoteError(msg));
+            }
+            other => {
+                return Err(NixWireError::Protocol(format!(
+                    "unexpected stderr frame tag 0x{other:x}"
+                )));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pluggable build execution trait & worker state
+// ---------------------------------------------------------------------------
+
+/// Input handed to a [`BuildExecutor`] after scope validation, taint
+/// calculation, and flat ephemeral child [`Spec`] planning.
+#[derive(Debug, Clone)]
+pub struct BuildExecutionRequest {
+    /// Store path of the `.drv` being realized.
+    pub drv_path: String,
+    /// Parsed derivation definition.
+    pub drv: Derivation,
+    /// Pre-planned flat ephemeral direct-PID-1 child sandbox [`Spec`].
+    pub planned_spec: Spec,
+    /// Output disclosure taint domain `D_drv`.
+    pub output_domain: String,
+}
+
+/// Output returned by [`BuildExecutor::execute`].
+#[derive(Debug, Clone)]
+pub struct BuildExecutionOutcome {
+    /// Resulting status code (typically [`BuildStatus::Built`]).
+    pub status: BuildStatus,
+    /// Optional human-readable error message on failure.
+    pub error_msg: String,
+    /// Promoted outputs keyed by derivation output name (`"out"`, etc.).
+    pub built_outputs: BTreeMap<String, SessionStoreEntry>,
+}
+
+/// Boxed future returned by [`BuildExecutor::execute`].
+pub type BuildExecuteFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<BuildExecutionOutcome, NixWireError>> + Send + 'a>>;
+
+/// Pluggable host-side executor realizing a validated derivation inside an
+/// ephemeral direct-PID-1 child sandbox.
+pub trait BuildExecutor: Send + Sync {
+    /// Runs the build described by `req` and returns host-promoted output
+    /// entries to record in `SessionBuilt(S)`.
+    fn execute<'a>(&'a self, req: BuildExecutionRequest) -> BuildExecuteFuture<'a>;
+}
+
+/// Default fail-closed [`BuildExecutor`] that refuses builds when no sandbox
+/// runner backend is wired (e.g., query-only or dry-run broker mode).
+#[derive(Debug, Default)]
+pub struct RejectingBuildExecutor;
+
+impl BuildExecutor for RejectingBuildExecutor {
+    fn execute<'a>(&'a self, req: BuildExecutionRequest) -> BuildExecuteFuture<'a> {
+        Box::pin(async move {
+            Ok(BuildExecutionOutcome {
+                status: BuildStatus::PermanentFailure,
+                error_msg: format!(
+                    "no ephemeral sandbox runner configured for derivation `{}`",
+                    req.drv_path
+                ),
+                built_outputs: BTreeMap::new(),
+            })
+        })
+    }
+}
+
+/// Result returned by `QueryMissing` (opcode `40`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryMissingResult {
+    /// Derived paths that must be built.
+    pub will_build: Vec<String>,
+    /// Store paths available via scoped substitution.
+    pub will_substitute: Vec<String>,
+    /// Paths unknown or outside scope.
+    pub unknown: Vec<String>,
+    /// Estimated download bytes for `will_substitute`.
+    pub download_size: u64,
+    /// Estimated unpacked NAR bytes for `will_substitute`.
+    pub nar_size: u64,
+}
+
+/// Result returned by `BuildDerivation` (opcode `36`) and each element of
+/// `BuildPathsWithResults` (opcode `46`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireBuildResult {
+    /// Resulting status code.
+    pub status: BuildStatus,
+    /// Optional error message.
+    pub error_msg: String,
+    /// Number of build rounds performed.
+    pub times_built: u64,
+    /// Whether non-determinism was observed.
+    pub is_non_deterministic: bool,
+    /// Start timestamp (Unix seconds).
+    pub start_time: u64,
+    /// Stop timestamp (Unix seconds).
+    pub stop_time: u64,
+    /// Output name -> store path map (populated for `BuildPathsWithResults`).
+    pub built_outputs: BTreeMap<String, String>,
+}
+
+/// Shared state bound immutably to one listening Nix worker Unix socket.
+pub struct NixWorkerState {
+    /// Mutable session view wrapped around the immutable scope envelope.
+    pub scope: RwLock<BuildScope>,
+    /// Base root tree used when planning ephemeral build children.
+    pub base_image: String,
+    /// Optional derivation ATerm store populated via `AddTextToStore` for `.drv`
+    /// paths or pre-seeded by tests/host.
+    pub drv_store: RwLock<BTreeMap<String, String>>,
+    /// Scoped Terrane catalog cache keyed by `(domain, store_path)`.
+    pub catalog_cache: RwLock<BTreeMap<(String, String), SessionStoreEntry>>,
+    /// Concurrency limiter bounded by `scope.max_active_builds`.
+    pub build_semaphore: Semaphore,
+    /// Pluggable host-side build executor.
+    pub executor: Arc<dyn BuildExecutor>,
+}
+
+impl NixWorkerState {
+    /// Creates a new [`NixWorkerState`] for `scope`, `base_image`, and
+    /// `executor`.
+    #[must_use]
+    pub fn new(scope: BuildScope, base_image: String, executor: Arc<dyn BuildExecutor>) -> Self {
+        let permits = usize::try_from(scope.max_active_builds.max(1)).unwrap_or(1);
+        Self {
+            scope: RwLock::new(scope),
+            base_image,
+            drv_store: RwLock::new(BTreeMap::new()),
+            catalog_cache: RwLock::new(BTreeMap::new()),
+            build_semaphore: Semaphore::new(permits),
+            executor,
+        }
+    }
+
+    /// Inserts a pre-existing scoped catalog entry under `(entry.domain,
+    /// entry.store_path)`.
+    pub async fn insert_catalog_entry(&self, entry: SessionStoreEntry) {
+        self.catalog_cache
+            .write()
+            .await
+            .insert((entry.domain.clone(), entry.store_path.clone()), entry);
+    }
+
+    /// Registers raw ATerm text for `drv_path` so `BuildPaths` /
+    /// `BuildPathsWithResults` can resolve it without reading the host store.
+    pub async fn insert_drv_text(&self, drv_path: impl Into<String>, aterm: impl Into<String>) {
+        self.drv_store
+            .write()
+            .await
+            .insert(drv_path.into(), aterm.into());
+    }
+}
+
+/// Serves Nix worker wire protocol connections on `listener` until `shutdown`
+/// signals `true`.
+///
+/// # Errors
+///
+/// Returns [`NixWireError::Io`] if accepting from `listener` fails fatally.
+pub async fn serve_nix_worker_socket(
+    listener: UnixListener,
+    state: Arc<NixWorkerState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), NixWireError> {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _addr) = accepted?;
+                let conn_state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    if let Err(err) = handle_nix_worker_connection(stream, conn_state).await {
+                        tracing::debug!(error = %err, "nix worker connection ended");
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Handles a single Nix worker wire protocol v1.35 connection from handshake
+/// through clean EOF.
+///
+/// # Errors
+///
+/// Returns [`NixWireError`] on handshake violation, protocol error, or I/O
+/// failure.
+pub async fn handle_nix_worker_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    state: Arc<NixWorkerState>,
+) -> Result<(), NixWireError> {
+    // 1. Handshake
+    let magic = read_u64(&mut stream).await?;
+    if magic != WORKER_MAGIC_1 {
+        return Err(NixWireError::Handshake(format!(
+            "unexpected client magic 0x{magic:x}"
+        )));
+    }
+    write_u64(&mut stream, WORKER_MAGIC_2).await?;
+    write_u64(&mut stream, PROTOCOL_VERSION).await?;
+    stream.flush().await?;
+
+    let client_version = read_u64(&mut stream).await?;
+    if client_version < MIN_PROTOCOL_VERSION {
+        return Err(NixWireError::Handshake(format!(
+            "client protocol version 0x{client_version:x} below minimum 0x{MIN_PROTOCOL_VERSION:x}"
+        )));
+    }
+    let negotiated = client_version.min(PROTOCOL_VERSION);
+
+    let cpu_affinity = read_u64(&mut stream).await?;
+    if cpu_affinity != 0 {
+        let _affinity_mask = read_u64(&mut stream).await?;
+    }
+    let _reserve_space = read_u64(&mut stream).await?;
+
+    if negotiated >= 0x0121 {
+        write_string(&mut stream, "2.24.0-aos-broker").await?;
+    }
+    if negotiated >= 0x0123 {
+        write_u64(&mut stream, TRUST_STATUS_NOT_TRUSTED).await?;
+    }
+    write_stderr_last(&mut stream).await?;
+    stream.flush().await?;
+
+    // 2. Opcode loop
+    loop {
+        let raw_op = match read_u64(&mut stream).await {
+            Ok(op) => op,
+            Err(NixWireError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+
+        let Some(op) = WorkerOp::from_u64(raw_op) else {
+            write_stderr_error(&mut stream, &format!("unsupported opcode {raw_op}")).await?;
+            stream.flush().await?;
+            return Err(NixWireError::UnsupportedOpcode(raw_op));
+        };
+
+        match op {
+            WorkerOp::IsValidPath => handle_is_valid_path(&mut stream, &state).await?,
+            WorkerOp::AddToStore => handle_add_to_store(&mut stream, &state).await?,
+            WorkerOp::AddTextToStore => handle_add_text_to_store(&mut stream, &state).await?,
+            WorkerOp::BuildPaths => handle_build_paths(&mut stream, &state).await?,
+            WorkerOp::SetOptions => handle_set_options(&mut stream).await?,
+            WorkerOp::QueryPathInfo => handle_query_path_info(&mut stream, &state).await?,
+            WorkerOp::QueryValidPaths => handle_query_valid_paths(&mut stream, &state).await?,
+            WorkerOp::BuildDerivation => handle_build_derivation(&mut stream, &state).await?,
+            WorkerOp::AddToStoreNar => handle_add_to_store_nar(&mut stream, &state).await?,
+            WorkerOp::QueryMissing => handle_query_missing(&mut stream, &state).await?,
+            WorkerOp::BuildPathsWithResults => {
+                handle_build_paths_with_results(&mut stream, &state).await?;
+            }
+        }
+        stream.flush().await?;
+    }
+}
+
+async fn handle_is_valid_path<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let valid = {
+        let scope = state.scope.read().await;
+        scope.contains_path(&path)
+    };
+    write_stderr_last(stream).await?;
+    write_bool(stream, valid).await
+}
+
+async fn handle_set_options<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    // Drain all v1.35 SetOptions fields cleanly and ignore every client override
+    // so sandbox policy remains immutable.
+    let _keep_failed = read_u64(stream).await?;
+    let _keep_going = read_u64(stream).await?;
+    let _try_fallback = read_u64(stream).await?;
+    let _verbosity = read_u64(stream).await?;
+    let _max_build_jobs = read_u64(stream).await?;
+    let _max_silent_time = read_u64(stream).await?;
+    let _use_build_hook = read_u64(stream).await?;
+    let _verbose_build = read_u64(stream).await?;
+    let _log_type = read_u64(stream).await?;
+    let _print_build_trace = read_u64(stream).await?;
+    let _build_cores = read_u64(stream).await?;
+    let _use_substitutes = read_u64(stream).await?;
+
+    let override_count = read_u64(stream).await?;
+    let count = usize::try_from(override_count)
+        .map_err(|_| NixWireError::Protocol("SetOptions override count overflow".to_string()))?;
+    if count > MAX_LIST_ITEMS {
+        return Err(NixWireError::Protocol(
+            "too many SetOptions overrides".to_string(),
+        ));
+    }
+    for _ in 0..count {
+        let _k = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        let _v = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    }
+    write_stderr_last(stream).await
+}
+
+async fn handle_add_text_to_store<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let max_bytes = state.scope.read().await.max_add_to_store_bytes;
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+
+    let suffix = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let text = match read_bytes(stream, max_usize).await {
+        Ok(b) => b,
+        Err(err) => {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+    let refs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+
+    let scope_domain = {
+        let scope = state.scope.read().await;
+        if let Err(err) = scope.validate_input_closure(&refs) {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+        scope.domain.clone()
+    };
+
+    let store_path = make_text_store_path(&suffix, &text, &refs);
+    if !valid_store_path(&store_path) {
+        write_stderr_error(stream, "invalid store path suffix").await?;
+        return Ok(());
+    }
+
+    let nar_bytes = terrane_nar::encode(&Lit::File {
+        executable: false,
+        contents: text.clone(),
+    });
+    let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
+    let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
+    let nar_size = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
+    let ca = Some(format!(
+        "text:sha256:{}",
+        base32::encode_string(&Sha256::digest(&text))
+    ));
+
+    if suffix.ends_with(".drv")
+        && let Ok(aterm) = String::from_utf8(text)
+    {
+        state
+            .drv_store
+            .write()
+            .await
+            .insert(store_path.clone(), aterm);
+    }
+
+    let entry = SessionStoreEntry {
+        store_path: store_path.clone(),
+        nar_hash_sha256,
+        nar_size,
+        references: refs,
+        deriver: None,
+        domain: scope_domain,
+        content_digest,
+        ca,
+    };
+
+    if let Err(err) = state.scope.write().await.record_session_entry(entry) {
+        write_stderr_error(stream, &err.to_string()).await?;
+        return Ok(());
+    }
+
+    write_stderr_last(stream).await?;
+    write_string(stream, &store_path).await
+}
+
+async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let max_bytes = state.scope.read().await.max_add_to_store_bytes;
+
+    let name = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let _cam_str = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let refs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let _repair = read_bool(stream).await?;
+
+    let nar_bytes = match read_framed_stream(stream, max_bytes).await {
+        Ok(b) => b,
+        Err(err) => {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+
+    if terrane_nar::parse(&nar_bytes).is_none() {
+        write_stderr_error(stream, "AddToStore payload is not a valid canonical NAR").await?;
+        return Ok(());
+    }
+
+    let scope_domain = {
+        let scope = state.scope.read().await;
+        if let Err(err) = scope.validate_input_closure(&refs) {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+        scope.domain.clone()
+    };
+
+    let store_path = make_source_store_path(&name, &nar_bytes);
+    if !valid_store_path(&store_path) {
+        write_stderr_error(stream, "invalid store path name").await?;
+        return Ok(());
+    }
+
+    let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
+    let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
+    let nar_size = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
+    let ca = Some(format!(
+        "fixed:r:sha256:{}",
+        base32::encode_string(&nar_hash_sha256)
+    ));
+
+    let entry = SessionStoreEntry {
+        store_path: store_path.clone(),
+        nar_hash_sha256,
+        nar_size,
+        references: refs,
+        deriver: None,
+        domain: scope_domain,
+        content_digest,
+        ca,
+    };
+
+    let info = ScopedPathInfo::from(&entry);
+    if let Err(err) = state.scope.write().await.record_session_entry(entry) {
+        write_stderr_error(stream, &err.to_string()).await?;
+        return Ok(());
+    }
+
+    write_stderr_last(stream).await?;
+    write_string(stream, &store_path).await?;
+    write_valid_path_info_fields(stream, &info).await
+}
+
+async fn handle_add_to_store_nar<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let max_bytes = state.scope.read().await.max_add_to_store_bytes;
+
+    let store_path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let deriver = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let nar_hash_hex = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let refs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let _registration_time = read_u64(stream).await?;
+    let claimed_nar_size = read_u64(stream).await?;
+    let _ultimate = read_bool(stream).await?;
+    let _sigs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let ca = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let _repair = read_bool(stream).await?;
+    let _dont_check_sigs = read_bool(stream).await?;
+
+    let nar_bytes = match read_framed_stream(stream, max_bytes).await {
+        Ok(b) => b,
+        Err(err) => {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+
+    if !valid_store_path(&store_path) {
+        write_stderr_error(stream, "invalid store path").await?;
+        return Ok(());
+    }
+    if u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX) != claimed_nar_size {
+        write_stderr_error(stream, "NAR byte length mismatch").await?;
+        return Ok(());
+    }
+
+    let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
+    let actual_hex = hex::encode(nar_hash_sha256);
+    if actual_hex != nar_hash_hex {
+        write_stderr_error(stream, "NAR SHA-256 hash mismatch").await?;
+        return Ok(());
+    }
+
+    let external_refs: Vec<String> = refs
+        .iter()
+        .filter(|r| r.as_str() != store_path.as_str())
+        .cloned()
+        .collect();
+    let scope_domain = {
+        let scope = state.scope.read().await;
+        if let Err(err) = scope.validate_input_closure(&external_refs) {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+        scope.domain.clone()
+    };
+
+    let entry = SessionStoreEntry {
+        store_path,
+        nar_hash_sha256,
+        nar_size: claimed_nar_size,
+        references: refs,
+        deriver: if deriver.is_empty() {
+            None
+        } else {
+            Some(deriver)
+        },
+        domain: scope_domain,
+        content_digest: *blake3::hash(&nar_bytes).as_bytes(),
+        ca: if ca.is_empty() { None } else { Some(ca) },
+    };
+
+    if let Err(err) = state.scope.write().await.record_session_entry(entry) {
+        write_stderr_error(stream, &err.to_string()).await?;
+        return Ok(());
+    }
+
+    write_stderr_last(stream).await
+}
+
+async fn write_valid_path_info_fields<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    info: &ScopedPathInfo,
+) -> Result<(), NixWireError> {
+    write_string(w, info.deriver.as_deref().unwrap_or("")).await?;
+    write_string(w, &hex::encode(info.nar_hash_sha256)).await?;
+    write_string_list(w, &info.references).await?;
+    write_u64(w, 0).await?; // registration_time
+    write_u64(w, info.nar_size).await?;
+    write_bool(w, false).await?; // ultimate = false (never elevated)
+    write_string_list(w, &[]).await?; // sigs
+    write_string(w, info.ca.as_deref().unwrap_or("")).await
+}
+
+async fn read_valid_path_info_fields<R: AsyncRead + Unpin>(
+    r: &mut R,
+    store_path: String,
+    domain: String,
+) -> Result<ScopedPathInfo, NixWireError> {
+    let deriver = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+    let nar_hash_hex = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+    let references = read_string_list(r, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let _registration_time = read_u64(r).await?;
+    let nar_size = read_u64(r).await?;
+    let _ultimate = read_bool(r).await?;
+    let _sigs = read_string_list(r, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let ca = read_string(r, MAX_CONTROL_STRING_BYTES).await?;
+
+    let nar_hash_bytes = hex::decode(&nar_hash_hex)
+        .map_err(|_| NixWireError::Protocol("invalid nar_hash hex in ValidPathInfo".to_string()))?;
+    let nar_hash_sha256: [u8; 32] = nar_hash_bytes
+        .try_into()
+        .map_err(|_| NixWireError::Protocol("nar_hash must be 32 bytes".to_string()))?;
+
+    Ok(ScopedPathInfo {
+        store_path,
+        nar_hash_sha256,
+        nar_size,
+        references,
+        deriver: if deriver.is_empty() {
+            None
+        } else {
+            Some(deriver)
+        },
+        domain,
+        content_digest: [0u8; 32],
+        ca: if ca.is_empty() { None } else { Some(ca) },
+    })
+}
+
+async fn handle_query_path_info<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let info = state.scope.read().await.query_path_info(&path);
+
+    write_stderr_last(stream).await?;
+    match info {
+        Some(info) => {
+            write_bool(stream, true).await?;
+            write_valid_path_info_fields(stream, &info).await
+        }
+        None => write_bool(stream, false).await,
+    }
+}
+
+async fn handle_query_valid_paths<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let paths = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let _builders_use_substitutes = read_bool(stream).await?;
+
+    let valid: Vec<String> = {
+        let scope = state.scope.read().await;
+        paths
+            .into_iter()
+            .filter(|p| scope.contains_path(p))
+            .collect()
+    };
+
+    write_stderr_last(stream).await?;
+    write_string_list(stream, &valid).await
+}
+
+async fn handle_query_missing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let targets = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+
+    let mut will_build = Vec::new();
+    let mut will_substitute = Vec::new();
+    let mut unknown = Vec::new();
+    let mut download_size = 0u64;
+    let mut nar_size = 0u64;
+
+    let scope = state.scope.read().await;
+    let catalog = state.catalog_cache.read().await;
+    let drvs = state.drv_store.read().await;
+
+    for target in targets {
+        let base_path = target.split('!').next().unwrap_or(&target);
+        if scope.contains_path(base_path) && !base_path.ends_with(".drv") {
+            continue;
+        }
+        if base_path.ends_with(".drv") {
+            if drvs.contains_key(base_path) && scope.contains_path(base_path) {
+                will_build.push(target);
+            } else {
+                unknown.push(target);
+            }
+            continue;
+        }
+        if scope.allow_on_demand_substitute
+            && let Some(entry) = catalog
+                .get(&(scope.domain.clone(), base_path.to_string()))
+                .or_else(|| catalog.get(&("public".to_string(), base_path.to_string())))
+        {
+            will_substitute.push(target);
+            download_size = download_size.saturating_add(entry.nar_size);
+            nar_size = nar_size.saturating_add(entry.nar_size);
+        } else {
+            unknown.push(target);
+        }
+    }
+    drop(drvs);
+    drop(catalog);
+    drop(scope);
+
+    write_stderr_last(stream).await?;
+    write_string_list(stream, &will_build).await?;
+    write_string_list(stream, &will_substitute).await?;
+    write_string_list(stream, &unknown).await?;
+    write_u64(stream, download_size).await?;
+    write_u64(stream, nar_size).await
+}
+
+async fn execute_scoped_derivation(
+    state: &NixWorkerState,
+    drv_path: &str,
+    drv: Derivation,
+) -> Result<WireBuildResult, NixWireError> {
+    let mut inputs = drv.direct_input_paths();
+    if state.scope.read().await.contains_path(drv_path) {
+        inputs.push(drv_path.to_string());
+    }
+
+    let (output_domain, parent_id, allow_fod_net, closure_roots) = {
+        let scope = state.scope.read().await;
+        scope.validate_input_closure(&inputs)?;
+        let taint = scope.compute_output_taint(&inputs)?;
+        let mut roots: BTreeSet<String> = inputs.iter().cloned().collect();
+        for out in drv.outputs.values() {
+            if !out.path.is_empty() && scope.contains_path(&out.path) {
+                roots.insert(out.path.clone());
+            }
+        }
+        (
+            taint,
+            scope.parent_sandbox_id,
+            scope.allow_fod_network,
+            roots.into_iter().collect::<Vec<String>>(),
+        )
+    };
+
+    // 1. Check if every declared output is already valid in `Scope(S)`.
+    if !drv.outputs.is_empty() {
+        let scope = state.scope.read().await;
+        let all_valid = drv
+            .outputs
+            .values()
+            .all(|o| !o.path.is_empty() && scope.contains_path(&o.path));
+        if all_valid {
+            let built_outputs = drv
+                .outputs
+                .iter()
+                .map(|(k, o)| (k.clone(), o.path.clone()))
+                .collect();
+            return Ok(WireBuildResult {
+                status: BuildStatus::AlreadyValid,
+                error_msg: String::new(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs,
+            });
+        }
+    }
+
+    // 2. Check scoped Terrane catalog cache under `output_domain` first.
+    if !drv.outputs.is_empty() {
+        let cached_entries: Option<Vec<(String, SessionStoreEntry)>> = {
+            let catalog = state.catalog_cache.read().await;
+            let mut found = Vec::with_capacity(drv.outputs.len());
+            let mut all_hit = true;
+            for (name, out) in &drv.outputs {
+                if let Some(entry) = catalog.get(&(output_domain.clone(), out.path.clone())) {
+                    found.push((name.clone(), entry.clone()));
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit { Some(found) } else { None }
+        };
+
+        if let Some(entries) = cached_entries {
+            let mut built_outputs = BTreeMap::new();
+            let mut scope = state.scope.write().await;
+            for (name, entry) in entries {
+                built_outputs.insert(name, entry.store_path.clone());
+                scope.record_session_entry(entry)?;
+            }
+            return Ok(WireBuildResult {
+                status: BuildStatus::Substituted,
+                error_msg: String::new(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs,
+            });
+        }
+    }
+
+    // 3. Cache miss: plan flat ephemeral direct-PID-1 child Spec and invoke executor.
+    let planned_spec = plan_ephemeral_build_spec(
+        parent_id,
+        &drv,
+        closure_roots,
+        &state.base_image,
+        &output_domain,
+        allow_fod_net,
+    );
+
+    let _permit = state
+        .build_semaphore
+        .acquire()
+        .await
+        .map_err(|_| NixWireError::Build("build semaphore closed".to_string()))?;
+
+    let outcome = state
+        .executor
+        .execute(BuildExecutionRequest {
+            drv_path: drv_path.to_string(),
+            drv,
+            planned_spec,
+            output_domain: output_domain.clone(),
+        })
+        .await?;
+
+    let mut built_outputs = BTreeMap::new();
+    if matches!(
+        outcome.status,
+        BuildStatus::Built | BuildStatus::Substituted | BuildStatus::AlreadyValid
+    ) {
+        let mut scope = state.scope.write().await;
+        let mut catalog = state.catalog_cache.write().await;
+        for (out_name, mut entry) in outcome.built_outputs {
+            // Enforce computed taint domain regardless of what the executor claimed.
+            entry.domain = output_domain.clone();
+            built_outputs.insert(out_name, entry.store_path.clone());
+            catalog.insert(
+                (output_domain.clone(), entry.store_path.clone()),
+                entry.clone(),
+            );
+            scope.record_session_entry(entry)?;
+        }
+    }
+
+    Ok(WireBuildResult {
+        status: outcome.status,
+        error_msg: outcome.error_msg,
+        times_built: u64::from(outcome.status == BuildStatus::Built),
+        is_non_deterministic: false,
+        start_time: 0,
+        stop_time: 0,
+        built_outputs,
+    })
+}
+
+async fn resolve_derived_path(
+    state: &NixWorkerState,
+    derived_path: &str,
+) -> Result<(String, Derivation), NixWireError> {
+    let drv_path = derived_path.split('!').next().unwrap_or(derived_path);
+    if !state.scope.read().await.contains_path(drv_path) {
+        return Err(NixWireError::Scope(ScopeError::PathNotInScope {
+            path: drv_path.to_string(),
+        }));
+    }
+    let aterm = state
+        .drv_store
+        .read()
+        .await
+        .get(drv_path)
+        .cloned()
+        .ok_or_else(|| {
+            NixWireError::Build(format!("derivation `{drv_path}` not registered in session"))
+        })?;
+    let drv = Derivation::parse(&aterm).map_err(|e| NixWireError::Build(e.to_string()))?;
+    Ok((drv_path.to_string(), drv))
+}
+
+async fn handle_build_paths<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let paths = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let _build_mode = read_u64(stream).await?;
+
+    for derived in &paths {
+        let (drv_path, drv) = match resolve_derived_path(state, derived).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                write_stderr_error(stream, &err.to_string()).await?;
+                return Ok(());
+            }
+        };
+        match execute_scoped_derivation(state, &drv_path, drv).await {
+            Ok(res)
+                if matches!(
+                    res.status,
+                    BuildStatus::Built | BuildStatus::Substituted | BuildStatus::AlreadyValid
+                ) => {}
+            Ok(res) => {
+                write_stderr_error(stream, &res.error_msg).await?;
+                return Ok(());
+            }
+            Err(err) => {
+                write_stderr_error(stream, &err.to_string()).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    write_stderr_last(stream).await?;
+    write_u64(stream, 1).await
+}
+
+async fn handle_build_derivation<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let drv_path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+
+    let out_count = usize::try_from(read_u64(stream).await?)
+        .map_err(|_| NixWireError::Protocol("output count overflow".to_string()))?;
+    if out_count > MAX_LIST_ITEMS {
+        return Err(NixWireError::Protocol("too many outputs".to_string()));
+    }
+    let mut outputs = BTreeMap::new();
+    for _ in 0..out_count {
+        let name = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        let hash_algo = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        let hash = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        outputs.insert(
+            name,
+            DrvOutput {
+                path,
+                hash_algo,
+                hash,
+            },
+        );
+    }
+
+    let input_srcs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let platform = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let builder = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let args = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+
+    let env_count = usize::try_from(read_u64(stream).await?)
+        .map_err(|_| NixWireError::Protocol("env count overflow".to_string()))?;
+    if env_count > MAX_LIST_ITEMS {
+        return Err(NixWireError::Protocol("too many env vars".to_string()));
+    }
+    let mut env = BTreeMap::new();
+    for _ in 0..env_count {
+        let k = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        let v = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        env.insert(k, v);
+    }
+    let _build_mode = read_u64(stream).await?;
+
+    let drv = Derivation {
+        outputs,
+        input_drvs: BTreeMap::new(),
+        input_srcs,
+        platform,
+        builder,
+        args,
+        env,
+    };
+
+    let res = match execute_scoped_derivation(state, &drv_path, drv).await {
+        Ok(res) => res,
+        Err(NixWireError::Scope(err)) => WireBuildResult {
+            status: BuildStatus::InputRejected,
+            error_msg: err.to_string(),
+            times_built: 0,
+            is_non_deterministic: false,
+            start_time: 0,
+            stop_time: 0,
+            built_outputs: BTreeMap::new(),
+        },
+        Err(err) => WireBuildResult {
+            status: BuildStatus::PermanentFailure,
+            error_msg: err.to_string(),
+            times_built: 0,
+            is_non_deterministic: false,
+            start_time: 0,
+            stop_time: 0,
+            built_outputs: BTreeMap::new(),
+        },
+    };
+
+    write_stderr_last(stream).await?;
+    write_u64(stream, res.status as u64).await?;
+    write_string(stream, &res.error_msg).await?;
+    write_u64(stream, res.times_built).await?;
+    write_bool(stream, res.is_non_deterministic).await?;
+    write_u64(stream, res.start_time).await?;
+    write_u64(stream, res.stop_time).await
+}
+
+async fn handle_build_paths_with_results<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let paths = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    let _build_mode = read_u64(stream).await?;
+
+    let mut results: Vec<(String, WireBuildResult)> = Vec::with_capacity(paths.len());
+    for derived in paths {
+        let res = match resolve_derived_path(state, &derived).await {
+            Ok((drv_path, drv)) => match execute_scoped_derivation(state, &drv_path, drv).await {
+                Ok(r) => r,
+                Err(NixWireError::Scope(err)) => WireBuildResult {
+                    status: BuildStatus::InputRejected,
+                    error_msg: err.to_string(),
+                    times_built: 0,
+                    is_non_deterministic: false,
+                    start_time: 0,
+                    stop_time: 0,
+                    built_outputs: BTreeMap::new(),
+                },
+                Err(err) => WireBuildResult {
+                    status: BuildStatus::PermanentFailure,
+                    error_msg: err.to_string(),
+                    times_built: 0,
+                    is_non_deterministic: false,
+                    start_time: 0,
+                    stop_time: 0,
+                    built_outputs: BTreeMap::new(),
+                },
+            },
+            Err(NixWireError::Scope(err)) => WireBuildResult {
+                status: BuildStatus::InputRejected,
+                error_msg: err.to_string(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs: BTreeMap::new(),
+            },
+            Err(err) => WireBuildResult {
+                status: BuildStatus::PermanentFailure,
+                error_msg: err.to_string(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs: BTreeMap::new(),
+            },
+        };
+        results.push((derived, res));
+    }
+
+    write_stderr_last(stream).await?;
+    write_u64(stream, u64::try_from(results.len()).unwrap_or(u64::MAX)).await?;
+    for (derived, res) in results {
+        write_string(stream, &derived).await?;
+        write_u64(stream, res.status as u64).await?;
+        write_string(stream, &res.error_msg).await?;
+        write_u64(stream, res.times_built).await?;
+        write_bool(stream, res.is_non_deterministic).await?;
+        write_u64(stream, res.start_time).await?;
+        write_u64(stream, res.stop_time).await?;
+        write_u64(
+            stream,
+            u64::try_from(res.built_outputs.len()).unwrap_or(u64::MAX),
+        )
+        .await?;
+        for (out_name, out_path) in res.built_outputs {
+            write_string(stream, &out_name).await?;
+            write_string(stream, &out_path).await?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Async NixWireClient
+// ---------------------------------------------------------------------------
+
+/// Async Nix worker wire protocol (v1.35) client for tests, benchmarks, and
+/// host diagnostics.
+pub struct NixWireClient<S> {
+    stream: S,
+    /// Negotiated wire protocol version.
+    pub protocol_version: u64,
+    /// Daemon version banner reported during handshake.
+    pub daemon_version: String,
+    /// Trust status reported by the broker (`2` = not trusted).
+    pub trust_status: u64,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> NixWireClient<S> {
+    /// Performs the Nix worker v1.35 handshake over `stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on magic mismatch, version mismatch, or I/O error.
+    pub async fn handshake(mut stream: S) -> Result<Self, NixWireError> {
+        write_u64(&mut stream, WORKER_MAGIC_1).await?;
+        stream.flush().await?;
+
+        let magic2 = read_u64(&mut stream).await?;
+        if magic2 != WORKER_MAGIC_2 {
+            return Err(NixWireError::Handshake(format!(
+                "unexpected server magic 0x{magic2:x}"
+            )));
+        }
+        let server_version = read_u64(&mut stream).await?;
+        let negotiated = server_version.min(PROTOCOL_VERSION);
+
+        write_u64(&mut stream, PROTOCOL_VERSION).await?;
+        write_u64(&mut stream, 0).await?; // no cpu affinity
+        write_u64(&mut stream, 0).await?; // reserve_space = false
+        stream.flush().await?;
+
+        let daemon_version = if negotiated >= 0x0121 {
+            read_string(&mut stream, MAX_CONTROL_STRING_BYTES).await?
+        } else {
+            String::new()
+        };
+        let trust_status = if negotiated >= 0x0123 {
+            read_u64(&mut stream).await?
+        } else {
+            0
+        };
+        let _logs = read_stderr_until_last(&mut stream).await?;
+
+        Ok(Self {
+            stream,
+            protocol_version: negotiated,
+            daemon_version,
+            trust_status,
+        })
+    }
+
+    /// Sends `SetOptions` (opcode `19`) with arbitrary client overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn set_options(
+        &mut self,
+        overrides: &[(String, String)],
+    ) -> Result<(), NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::SetOptions as u64).await?;
+        for _ in 0..12 {
+            write_u64(&mut self.stream, 0).await?;
+        }
+        write_u64(
+            &mut self.stream,
+            u64::try_from(overrides.len()).unwrap_or(u64::MAX),
+        )
+        .await?;
+        for (k, v) in overrides {
+            write_string(&mut self.stream, k).await?;
+            write_string(&mut self.stream, v).await?;
+        }
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        Ok(())
+    }
+
+    /// Sends `IsValidPath` (opcode `1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn is_valid_path(&mut self, path: &str) -> Result<bool, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::IsValidPath as u64).await?;
+        write_string(&mut self.stream, path).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        read_bool(&mut self.stream).await
+    }
+
+    /// Sends `AddTextToStore` (opcode `8`) and returns the resulting store path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn add_text_to_store(
+        &mut self,
+        suffix: &str,
+        text: &[u8],
+        refs: &[String],
+    ) -> Result<String, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::AddTextToStore as u64).await?;
+        write_string(&mut self.stream, suffix).await?;
+        write_bytes(&mut self.stream, text).await?;
+        write_string_list(&mut self.stream, refs).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await
+    }
+
+    /// Sends `AddToStore` (opcode `7`) with framed NAR bytes and returns
+    /// `(store_path, info)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn add_to_store(
+        &mut self,
+        name: &str,
+        nar_bytes: &[u8],
+        refs: &[String],
+    ) -> Result<(String, ScopedPathInfo), NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::AddToStore as u64).await?;
+        write_string(&mut self.stream, name).await?;
+        write_string(&mut self.stream, "fixed:r:sha256").await?;
+        write_string_list(&mut self.stream, refs).await?;
+        write_bool(&mut self.stream, false).await?;
+        write_framed_stream(&mut self.stream, nar_bytes).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let store_path = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+        let info =
+            read_valid_path_info_fields(&mut self.stream, store_path.clone(), "public".to_string())
+                .await?;
+        Ok((store_path, info))
+    }
+
+    /// Sends `AddToStoreNar` (opcode `39`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn add_to_store_nar(
+        &mut self,
+        store_path: &str,
+        nar_bytes: &[u8],
+        refs: &[String],
+    ) -> Result<(), NixWireError> {
+        let sha_hex = hex::encode(Sha256::digest(nar_bytes));
+        write_u64(&mut self.stream, WorkerOp::AddToStoreNar as u64).await?;
+        write_string(&mut self.stream, store_path).await?;
+        write_string(&mut self.stream, "").await?;
+        write_string(&mut self.stream, &sha_hex).await?;
+        write_string_list(&mut self.stream, refs).await?;
+        write_u64(&mut self.stream, 0).await?;
+        write_u64(
+            &mut self.stream,
+            u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX),
+        )
+        .await?;
+        write_bool(&mut self.stream, false).await?;
+        write_string_list(&mut self.stream, &[]).await?;
+        write_string(&mut self.stream, "").await?;
+        write_bool(&mut self.stream, false).await?;
+        write_bool(&mut self.stream, false).await?;
+        write_framed_stream(&mut self.stream, nar_bytes).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        Ok(())
+    }
+
+    /// Sends `QueryPathInfo` (opcode `26`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn query_path_info(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<ScopedPathInfo>, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::QueryPathInfo as u64).await?;
+        write_string(&mut self.stream, path).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let valid = read_bool(&mut self.stream).await?;
+        if !valid {
+            return Ok(None);
+        }
+        let info =
+            read_valid_path_info_fields(&mut self.stream, path.to_string(), "public".to_string())
+                .await?;
+        Ok(Some(info))
+    }
+
+    /// Sends `QueryValidPaths` (opcode `31`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn query_valid_paths(
+        &mut self,
+        paths: &[String],
+    ) -> Result<Vec<String>, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::QueryValidPaths as u64).await?;
+        write_string_list(&mut self.stream, paths).await?;
+        write_bool(&mut self.stream, false).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        read_string_list(&mut self.stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await
+    }
+
+    /// Sends `QueryMissing` (opcode `40`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn query_missing(
+        &mut self,
+        targets: &[String],
+    ) -> Result<QueryMissingResult, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::QueryMissing as u64).await?;
+        write_string_list(&mut self.stream, targets).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let will_build =
+            read_string_list(&mut self.stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+        let will_substitute =
+            read_string_list(&mut self.stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+        let unknown =
+            read_string_list(&mut self.stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+        let download_size = read_u64(&mut self.stream).await?;
+        let nar_size = read_u64(&mut self.stream).await?;
+        Ok(QueryMissingResult {
+            will_build,
+            will_substitute,
+            unknown,
+            download_size,
+            nar_size,
+        })
+    }
+
+    /// Sends `BuildPaths` (opcode `9`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn build_paths(&mut self, paths: &[String]) -> Result<(), NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::BuildPaths as u64).await?;
+        write_string_list(&mut self.stream, paths).await?;
+        write_u64(&mut self.stream, 0).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let _ok = read_u64(&mut self.stream).await?;
+        Ok(())
+    }
+
+    /// Sends `BuildDerivation` (opcode `36`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn build_derivation(
+        &mut self,
+        drv_path: &str,
+        drv: &Derivation,
+    ) -> Result<WireBuildResult, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::BuildDerivation as u64).await?;
+        write_string(&mut self.stream, drv_path).await?;
+        write_u64(
+            &mut self.stream,
+            u64::try_from(drv.outputs.len()).unwrap_or(u64::MAX),
+        )
+        .await?;
+        for (name, out) in &drv.outputs {
+            write_string(&mut self.stream, name).await?;
+            write_string(&mut self.stream, &out.path).await?;
+            write_string(&mut self.stream, &out.hash_algo).await?;
+            write_string(&mut self.stream, &out.hash).await?;
+        }
+        write_string_list(&mut self.stream, &drv.input_srcs).await?;
+        write_string(&mut self.stream, &drv.platform).await?;
+        write_string(&mut self.stream, &drv.builder).await?;
+        write_string_list(&mut self.stream, &drv.args).await?;
+        write_u64(
+            &mut self.stream,
+            u64::try_from(drv.env.len()).unwrap_or(u64::MAX),
+        )
+        .await?;
+        for (k, v) in &drv.env {
+            write_string(&mut self.stream, k).await?;
+            write_string(&mut self.stream, v).await?;
+        }
+        write_u64(&mut self.stream, 0).await?; // build_mode = Normal
+        self.stream.flush().await?;
+
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let raw_status = read_u64(&mut self.stream).await?;
+        let status = BuildStatus::from_u64(raw_status).ok_or_else(|| {
+            NixWireError::Protocol(format!("unknown BuildStatus code {raw_status}"))
+        })?;
+        let error_msg = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+        let times_built = read_u64(&mut self.stream).await?;
+        let is_non_deterministic = read_bool(&mut self.stream).await?;
+        let start_time = read_u64(&mut self.stream).await?;
+        let stop_time = read_u64(&mut self.stream).await?;
+        Ok(WireBuildResult {
+            status,
+            error_msg,
+            times_built,
+            is_non_deterministic,
+            start_time,
+            stop_time,
+            built_outputs: BTreeMap::new(),
+        })
+    }
+
+    /// Sends `BuildPathsWithResults` (opcode `46`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn build_paths_with_results(
+        &mut self,
+        paths: &[String],
+    ) -> Result<Vec<(String, WireBuildResult)>, NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::BuildPathsWithResults as u64).await?;
+        write_string_list(&mut self.stream, paths).await?;
+        write_u64(&mut self.stream, 0).await?;
+        self.stream.flush().await?;
+
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let count = usize::try_from(read_u64(&mut self.stream).await?)
+            .map_err(|_| NixWireError::Protocol("results count overflow".to_string()))?;
+        let mut results = Vec::with_capacity(count);
+        for _ in 0..count {
+            let derived = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+            let raw_status = read_u64(&mut self.stream).await?;
+            let status = BuildStatus::from_u64(raw_status).ok_or_else(|| {
+                NixWireError::Protocol(format!("unknown BuildStatus code {raw_status}"))
+            })?;
+            let error_msg = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+            let times_built = read_u64(&mut self.stream).await?;
+            let is_non_deterministic = read_bool(&mut self.stream).await?;
+            let start_time = read_u64(&mut self.stream).await?;
+            let stop_time = read_u64(&mut self.stream).await?;
+            let out_count = usize::try_from(read_u64(&mut self.stream).await?)
+                .map_err(|_| NixWireError::Protocol("built_outputs count overflow".to_string()))?;
+            let mut built_outputs = BTreeMap::new();
+            for _ in 0..out_count {
+                let name = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+                let path = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+                built_outputs.insert(name, path);
+            }
+            results.push((
+                derived,
+                WireBuildResult {
+                    status,
+                    error_msg,
+                    times_built,
+                    is_non_deterministic,
+                    start_time,
+                    stop_time,
+                    built_outputs,
+                },
+            ));
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aos_sandbox_core::spec::InitMode;
+    use tempfile::TempDir;
+    use tokio::net::UnixStream;
+
+    use super::*;
+
+    struct RecordingExecutor {
+        calls: AtomicUsize,
+        last_spec: RwLock<Option<Spec>>,
+    }
+
+    impl RecordingExecutor {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                last_spec: RwLock::new(None),
+            }
+        }
+    }
+
+    impl BuildExecutor for RecordingExecutor {
+        fn execute<'a>(&'a self, req: BuildExecutionRequest) -> BuildExecuteFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.last_spec.write().await = Some(req.planned_spec.clone());
+
+                let mut built_outputs = BTreeMap::new();
+                for (name, out) in &req.drv.outputs {
+                    let nar = terrane_nar::encode(&Lit::File {
+                        executable: false,
+                        contents: format!("built-{}", out.path).into_bytes(),
+                    });
+                    built_outputs.insert(
+                        name.clone(),
+                        SessionStoreEntry {
+                            store_path: out.path.clone(),
+                            nar_hash_sha256: Sha256::digest(&nar).into(),
+                            nar_size: nar.len() as u64,
+                            references: Vec::new(),
+                            deriver: Some(req.drv_path.clone()),
+                            domain: req.output_domain.clone(),
+                            content_digest: *blake3::hash(&nar).as_bytes(),
+                            ca: None,
+                        },
+                    );
+                }
+                Ok(BuildExecutionOutcome {
+                    status: BuildStatus::Built,
+                    error_msg: String::new(),
+                    built_outputs,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_unix_socket_nix_wire_roundtrip_and_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.path().join("nix-worker.sock");
+
+        let dep_path = "/nix/store/11111111111111111111111111111111-glibc-2.40";
+        let secret_outside = "/nix/store/99999999999999999999999999999999-host-secret";
+        let out_path = "/nix/store/22222222222222222222222222222222-built-app-1.0";
+
+        let mut scope = BuildScope::new(Some(12), "private/team-a", "ci-main").unwrap();
+        scope.insert_closure_path(dep_path, "public").unwrap();
+        scope.max_add_to_store_bytes = 4096;
+
+        let exec = Arc::new(RecordingExecutor::new());
+        let state = Arc::new(NixWorkerState::new(
+            scope,
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            exec.clone(),
+        ));
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_state = Arc::clone(&state);
+        let server_task =
+            tokio::spawn(async move { serve_nix_worker_socket(listener, server_state, rx).await });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+        assert_eq!(client.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(client.trust_status, TRUST_STATUS_NOT_TRUSTED);
+
+        // SetOptions attempting to disable sandbox is drained cleanly and ignored.
+        client
+            .set_options(&[("sandbox".to_string(), "false".to_string())])
+            .await
+            .unwrap();
+
+        // IsValidPath: in-scope true, out-of-scope false (zero existence oracle).
+        assert!(client.is_valid_path(dep_path).await.unwrap());
+        assert!(!client.is_valid_path(secret_outside).await.unwrap());
+
+        // QueryValidPaths filters strictly to Scope(S).
+        let valid = client
+            .query_valid_paths(&[dep_path.to_string(), secret_outside.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(valid, vec![dep_path.to_string()]);
+
+        // AddTextToStore: adds a .drv referencing dep_path and taints with private/team-a.
+        let mut outputs = BTreeMap::new();
+        outputs.insert(
+            "out".to_string(),
+            DrvOutput {
+                path: out_path.to_string(),
+                hash_algo: String::new(),
+                hash: String::new(),
+            },
+        );
+        let drv = Derivation {
+            outputs,
+            input_drvs: BTreeMap::new(),
+            input_srcs: vec![dep_path.to_string()],
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::from([("name".to_string(), "built-app-1.0".to_string())]),
+        };
+        let drv_path = client
+            .add_text_to_store(
+                "built-app-1.0.drv",
+                drv.to_aterm().as_bytes(),
+                &[dep_path.to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(client.is_valid_path(&drv_path).await.unwrap());
+        let drv_info = client.query_path_info(&drv_path).await.unwrap().unwrap();
+        assert_eq!(drv_info.references, vec![dep_path.to_string()]);
+
+        // QueryMissing classifies our .drv as will_build and outside path as unknown.
+        let missing = client
+            .query_missing(&[format!("{drv_path}!out"), secret_outside.to_string()])
+            .await
+            .unwrap();
+        assert_eq!(missing.will_build, vec![format!("{drv_path}!out")]);
+        assert_eq!(missing.unknown, vec![secret_outside.to_string()]);
+
+        // BuildPathsWithResults plans an ephemeral offline child Spec and records output.
+        let build_res = client
+            .build_paths_with_results(&[format!("{drv_path}!out")])
+            .await
+            .unwrap();
+        assert_eq!(build_res.len(), 1);
+        assert_eq!(build_res[0].1.status, BuildStatus::Built);
+        assert_eq!(
+            build_res[0].1.built_outputs.get("out").map(String::as_str),
+            Some(out_path)
+        );
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+        let planned = exec.last_spec.read().await.clone().unwrap();
+        assert_eq!(planned.init_mode, InitMode::Ephemeral);
+        assert_eq!(planned.nesting.parent, Some(12));
+        assert_eq!(planned.nesting.max_depth, 0);
+        assert!(planned.network.is_offline());
+
+        // Built output is now valid in scope and tainted with `private/team-a` (from drv_path).
+        assert!(client.is_valid_path(out_path).await.unwrap());
+        assert_eq!(
+            state
+                .scope
+                .read()
+                .await
+                .query_path_info(out_path)
+                .unwrap()
+                .domain,
+            "private/team-a"
+        );
+
+        // AddToStoreNar + AddToStore bounded checks.
+        let nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: b"small-source".to_vec(),
+        });
+        let (src_path, src_info) = client.add_to_store("small-src", &nar, &[]).await.unwrap();
+        assert!(client.is_valid_path(&src_path).await.unwrap());
+        assert_eq!(src_info.nar_size, nar.len() as u64);
+
+        let nar2_path = "/nix/store/33333333333333333333333333333333-uploaded-nar";
+        client.add_to_store_nar(nar2_path, &nar, &[]).await.unwrap();
+        assert!(client.is_valid_path(nar2_path).await.unwrap());
+
+        // Out-of-scope BuildDerivation input must be rejected (InputRejected).
+        let mut bad_drv = drv.clone();
+        bad_drv.input_srcs = vec![secret_outside.to_string()];
+        let bad_res = client
+            .build_derivation(
+                "/nix/store/44444444444444444444444444444444-bad.drv",
+                &bad_drv,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status, BuildStatus::InputRejected);
+
+        // Out-of-scope QueryPathInfo returns None (zero existence oracle).
+        assert!(
+            client
+                .query_path_info(secret_outside)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Oversized AddTextToStore exceeds max_add_to_store_bytes (4096) and fails cleanly.
+        let oversized = vec![b'x'; 5000];
+        let err = client
+            .add_text_to_store("too-big.txt", &oversized, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NixWireError::RemoteError(_)));
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_paths_serves_scoped_catalog_hit_without_spawning_executor() {
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.path().join("nix-cache-hit.sock");
+        let out_path = "/nix/store/55555555555555555555555555555555-cached-pkg-1.0";
+
+        let scope = BuildScope::new(Some(5), "public", "ci-main").unwrap();
+        let exec = Arc::new(RecordingExecutor::new());
+        let state = Arc::new(NixWorkerState::new(
+            scope,
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            exec.clone(),
+        ));
+
+        let cached_nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: b"pre-built-bytes".to_vec(),
+        });
+        state
+            .insert_catalog_entry(SessionStoreEntry {
+                store_path: out_path.to_string(),
+                nar_hash_sha256: Sha256::digest(&cached_nar).into(),
+                nar_size: cached_nar.len() as u64,
+                references: Vec::new(),
+                deriver: None,
+                domain: "public".to_string(),
+                content_digest: *blake3::hash(&cached_nar).as_bytes(),
+                ca: None,
+            })
+            .await;
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_state = Arc::clone(&state);
+        let server_task =
+            tokio::spawn(async move { serve_nix_worker_socket(listener, server_state, rx).await });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+
+        let drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: out_path.to_string(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::from([("name".to_string(), "cached-pkg-1.0".to_string())]),
+        };
+        let drv_path = client
+            .add_text_to_store("cached-pkg-1.0.drv", drv.to_aterm().as_bytes(), &[])
+            .await
+            .unwrap();
+
+        let results = client
+            .build_paths_with_results(&[format!("{drv_path}!out")])
+            .await
+            .unwrap();
+        assert_eq!(results[0].1.status, BuildStatus::Substituted);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+        assert!(client.is_valid_path(out_path).await.unwrap());
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+}
