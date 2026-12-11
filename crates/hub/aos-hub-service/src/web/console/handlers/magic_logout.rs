@@ -1,20 +1,22 @@
 //! Magic-link sign-in consumption and CSRF-protected logout handlers.
 
 use aos_hub_db::db::SessionAuthentication;
-use aos_hub_model::auth::session::{set_cookie_header, COOKIE_NAME};
+use aos_hub_model::auth::session::{COOKIE_NAME, set_cookie_header};
 use axum::extract::{Form, Query};
-use axum::http::{header, HeaderMap};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
 
 use crate::web::console::ports::ConsoleDeps;
 use crate::web::console_render as console;
+use crate::web::session::resolve_session_from_headers;
 
 use super::login_password::{
     authentication_policy_response, current_authentication_policy, safe_return_path,
 };
+use super::passkeys::passkey_html_response;
 use super::session::{
-    check_csrf, effective_session_lifetime, internal, password_login_enabled, require_session,
-    RequestStart,
+    RequestStart, auth_html_response, check_csrf, effective_session_lifetime, internal,
+    password_login_enabled, require_session,
 };
 
 /// A form carrying only the CSRF synchronizer token.
@@ -35,33 +37,41 @@ pub(crate) struct MagicQuery {
 /// `GET /auth/magic?token=<secret>` — consume the link, sign the user in.
 pub(crate) async fn magic_consume(
     deps: ConsoleDeps,
+    headers: HeaderMap,
     RequestStart(started): RequestStart,
     Query(query): Query<MagicQuery>,
 ) -> Response {
-    magic_consume_inner(deps, started, query)
+    magic_consume_inner(deps, headers, started, query)
         .await
         .unwrap_or_else(internal)
 }
 
 async fn magic_consume_inner(
     deps: ConsoleDeps,
+    headers: HeaderMap,
     started: aos_hub_model::clock::Instant,
     query: MagicQuery,
 ) -> anyhow::Result<Response> {
     let Some(email) = deps.db.consume_magic_link(&query.token).await? else {
         let pw_enabled = password_login_enabled(&deps).await;
-        return Ok(Html(console::login_page(
+        let nonce = crate::auth::webauthn::new_challenge();
+        let session = match resolve_session_from_headers(&deps.db, &headers).await {
+            Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
+            _ => console::SessionIndicator::anonymous(),
+        };
+        let html = console::login_page(
             &console::LoginPageOptions {
                 error: Some("That sign-in link is invalid or expired. Request a new one."),
-                passkey_nonce: None,
+                passkey_nonce: Some(&nonce),
                 next: safe_return_path(query.next.as_deref()),
                 password_login_enabled: pw_enabled,
                 magic_mode: false,
                 email_prefill: None,
+                session,
             },
             started,
-        ))
-        .into_response());
+        );
+        return Ok(passkey_html_response(html, &nonce));
     };
     let user_id = deps.db.find_or_create_user(&email).await?;
     let policy = current_authentication_policy(&deps, &email, Some(user_id)).await?;
@@ -91,12 +101,10 @@ pub(crate) async fn logout_form(
         Ok(session) => session,
         Err(response) => return *response,
     };
-    Html(console::logout_page(
-        &session.email,
-        &session.csrf(),
-        started,
-    ))
-    .into_response()
+    auth_html_response(
+        StatusCode::OK,
+        console::logout_page(&session.email, &session.csrf(), started),
+    )
 }
 
 #[derive(serde::Deserialize)]

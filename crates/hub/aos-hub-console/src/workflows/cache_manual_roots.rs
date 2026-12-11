@@ -7,14 +7,18 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
+use crate::cache_models::{
+    describe_manual_root, optional_lease_timestamp, required_lease_timestamp,
+};
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::formatting::{format_utc_timestamp, parse_datetime_local_to_unix_secs};
+use crate::formatting::format_utc_timestamp;
 use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 /// Renders manual retention roots and their reviewed creation editor.
 #[component]
 pub(super) fn ManualRetentionRoots(client: ApiClient, cache_id: String) -> impl IntoView {
+    let can_manage = client.allows("cache.retention.manage");
     let read_client = client.clone();
     let read_cache = cache_id.clone();
     let roots = LocalResource::new(move || {
@@ -50,25 +54,36 @@ pub(super) fn ManualRetentionRoots(client: ApiClient, cache_id: String) -> impl 
                     let client = view_client.clone();
                     let cache_id = view_cache.clone();
                     Suspend::new(async move {
-                    match roots.await.as_ref() {
-                        Ok(roots) if roots.is_empty() => view! {
-                            <div class="empty-state"><h3>"No manual retention roots"</h3><p>"Registry subscriptions still protect their selected releases. Add a manual root only for a local recovery or incident exception."</p></div>
+                        match roots.await.as_ref() {
+                            Ok(roots) if roots.is_empty() => view! {
+                                <div class="empty-state"><h3>"No manual retention roots"</h3><p>"Registry subscriptions still protect their selected releases. Add a manual root only for a local recovery or incident exception."</p></div>
+                            }
+                            .into_any(),
+                            Ok(roots) => view! {
+                                <div class="binding-list">
+                                    {roots.iter().cloned().map(|root| view! {
+                                        <ManualRootSummary
+                                            client=client.clone()
+                                            cache_id=cache_id.clone()
+                                            root=root
+                                            can_manage=can_manage
+                                        />
+                                    }).collect_view()}
+                                </div>
+                            }
+                            .into_any(),
+                            Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
                         }
-                        .into_any(),
-                        Ok(roots) => view! {
-                            <div class="binding-list">
-                                {roots.iter().cloned().map(|root| view! {
-                                    <ManualRootSummary client=client.clone() cache_id=cache_id.clone() root=root/>
-                                }).collect_view()}
-                            </div>
-                        }
-                        .into_any(),
-                        Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
-                    }
                     })
                 }}
             </Suspense>
-            <ManualRootCreate client=client cache_id=cache_id/>
+            {if can_manage {
+                view! { <ManualRootCreate client=client cache_id=cache_id/> }.into_any()
+            } else {
+                view! {
+                    <p class="muted">"Read only: cache retention management permission (cache.retention.manage) is required to create, renew, revoke, or delete manual roots."</p>
+                }.into_any()
+            }}
         </section>
     }
 }
@@ -78,57 +93,73 @@ fn ManualRootSummary(
     client: ApiClient,
     cache_id: String,
     root: aos_hub_api::ManualRetentionRoot,
+    can_manage: bool,
 ) -> impl IntoView {
+    let presentation = describe_manual_root(&root);
     let lease = root.current_lease.clone();
     let root_id = root.root_id.clone();
     let version = root.resource_version.clone();
+    let show_renew = can_manage && presentation.can_renew;
+    let show_revoke = can_manage && presentation.can_revoke;
+    let show_delete = can_manage && presentation.can_delete;
+    let lease_id_for_revoke = lease.as_ref().map(|item| item.lease_id.clone());
+
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
                 <div><HashValue value=root.store_hash/><code>{root.root_id}</code></div>
                 <StatusBadge
-                    state=lease.as_ref().map(|lease| lease.state.clone()).unwrap_or_else(|| "permanent".to_string())
-                    positive=lease.as_ref().is_none_or(|lease| lease.state == "active")
+                    state=presentation.badge_state
+                    positive=presentation.badge_positive
                 />
             </div>
             <p>{root.reason}</p>
             <div class="resource-identity">
-                <div><span>"Created by"</span><strong>{root.created_by}</strong></div>
+                <div><span>"Created by"</span><strong>{presentation.created_by_display}</strong></div>
                 <div><span>"Created"</span><strong>{format_utc_timestamp(root.created_at, "unknown")}</strong></div>
+                {root.deleted_at.map(|deleted_at| view! {
+                    <div><span>"Deleted"</span><strong>{format_utc_timestamp(deleted_at, "unknown")}</strong></div>
+                })}
                 <div><span>"Resource version"</span><code>{root.resource_version}</code></div>
-                {lease.clone().map(|lease| view! {
+                {lease.map(|lease| view! {
                     <div><span>"Lease expires"</span><strong>{format_utc_timestamp(lease.expires_at, "no expiry")}</strong></div>
                     <div><span>"Lease ID"</span><code>{lease.lease_id}</code></div>
                 })}
             </div>
-            <div class="form-actions">
-                <RootAction
-                    client=client.clone()
-                    cache_id=cache_id.clone()
-                    root_id=root_id.clone()
-                    lease_id=String::new()
-                    version=version.clone()
-                    action=RootActionKind::Renew
-                />
-                {lease.map(|lease| view! {
-                    <RootAction
-                        client=client.clone()
-                        cache_id=cache_id.clone()
-                        root_id=root_id.clone()
-                        lease_id=lease.lease_id
-                        version=version.clone()
-                        action=RootActionKind::Revoke
-                    />
-                })}
-                <RootAction
-                    client=client
-                    cache_id=cache_id
-                    root_id=root_id
-                    lease_id=String::new()
-                    version=version
-                    action=RootActionKind::Delete
-                />
-            </div>
+            {(show_renew || show_revoke || show_delete).then(|| view! {
+                <div class="form-actions">
+                    {show_renew.then(|| view! {
+                        <RootAction
+                            client=client.clone()
+                            cache_id=cache_id.clone()
+                            root_id=root_id.clone()
+                            lease_id=String::new()
+                            version=version.clone()
+                            action=RootActionKind::Renew
+                        />
+                    })}
+                    {show_revoke.then(|| lease_id_for_revoke.map(|lease_id| view! {
+                        <RootAction
+                            client=client.clone()
+                            cache_id=cache_id.clone()
+                            root_id=root_id.clone()
+                            lease_id=lease_id
+                            version=version.clone()
+                            action=RootActionKind::Revoke
+                        />
+                    }))}
+                    {show_delete.then(|| view! {
+                        <RootAction
+                            client=client
+                            cache_id=cache_id
+                            root_id=root_id
+                            lease_id=String::new()
+                            version=version
+                            action=RootActionKind::Delete
+                        />
+                    })}
+                </div>
+            })}
         </article>
     }
 }
@@ -181,7 +212,7 @@ fn RootAction(
     let on_plan =
         move |_| {
             let expires = if matches!(action, RootActionKind::Renew) {
-                match required_timestamp(&expires_at.get_untracked()) {
+                match required_lease_timestamp(&expires_at.get_untracked()) {
                     Ok(value) => Some(value),
                     Err(detail) => {
                         error.set(Some(detail));
@@ -342,7 +373,7 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
             ));
             return;
         }
-        let lease = match optional_timestamp(&lease_until.get_untracked()) {
+        let lease = match optional_lease_timestamp(&lease_until.get_untracked()) {
             Ok(lease) => lease,
             Err(detail) => {
                 error.set(Some(detail));
@@ -427,38 +458,5 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
                 <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
             })}
         </section>
-    }
-}
-
-fn optional_timestamp(value: &str) -> Result<Option<i64>, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    if let Ok(timestamp) = value.parse::<i64>() {
-        return (timestamp > 0)
-            .then_some(Some(timestamp))
-            .ok_or_else(|| "Lease expiry must be after the Unix epoch".to_string());
-    }
-    parse_datetime_local_to_unix_secs(value)
-        .ok()
-        .filter(|timestamp| *timestamp > 0)
-        .map(Some)
-        .ok_or_else(|| "Choose a valid UTC date and time for lease expiry".to_string())
-}
-
-fn required_timestamp(value: &str) -> Result<i64, String> {
-    optional_timestamp(value)?.ok_or_else(|| "Lease expiry is required".to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn optional_lease_timestamp_is_positive() {
-        assert_eq!(optional_timestamp(""), Ok(None));
-        assert_eq!(optional_timestamp("100"), Ok(Some(100)));
-        assert!(optional_timestamp("0").is_err());
     }
 }

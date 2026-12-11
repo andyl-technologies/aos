@@ -18,6 +18,7 @@ use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::GatewayWorkflow;
+use super::network_policies::PinImpactsList;
 use super::organization_scope::organization_authorization_scope;
 
 /// Renders endpoint workflows and delegates unrelated pages onward.
@@ -92,11 +93,13 @@ fn Endpoints(
             |slug| format!("/-/org/{slug}/endpoints/new"),
         )
     });
+    let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_scope = owner_scope_key.clone();
     let inventory = LocalResource::new(move || {
         let client = list_client.clone();
         let owner_scope_key = list_scope.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .collect_pages::<_, aos_hub_api::ListEndpointsResponse, _, _, _>(
@@ -118,16 +121,47 @@ fn Endpoints(
         || "/-/instance/endpoints".to_string(),
         |slug| format!("/-/org/{slug}/endpoints"),
     );
-    view! { <div class="workflow-stack">{(!creation_only).then(|| view! { <section class="panel resource-panel"><div class="section-heading"><div><p class="section-kicker">"Client ingress"</p><div class="section-title"><h2>"Endpoints"</h2><HelpTooltip term="Endpoints" summary="Endpoints bind one stable host identity to exact network-boundary and listener or TLS generations."/></div></div>{create_href.map(|href| view! { <a class="button" href=href>"Create endpoint"</a> })}</div><Suspense fallback=move || view! { <p class="loading-row">"Loading endpoints…"</p> }>{move || { let client = view_client.clone(); let consumer_scope_key = card_scope.clone(); Suspend::new(async move { match inventory.await.as_ref() { Ok(endpoints) if endpoints.is_empty() => view! { <p class="muted">"No endpoints in this scope."</p> }.into_any(), Ok(endpoints) => view! { <div class="binding-list">{endpoints.iter().cloned().map(|endpoint| view! { <EndpointCard client=client.clone() endpoint=endpoint consumer_scope_key=consumer_scope_key.clone()/> }).collect_view()}</div> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense></section> })}{creation_only.then(|| view! { <EndpointCreate client=client owner_scope_key=owner_scope_key return_path=inventory_path/> })}</div> }
-}
-
-#[derive(Clone, Debug)]
-struct EndpointRevisionDraft {
-    boundary_revision: i64,
-    ingress_kind: i32,
-    listener_ref: String,
-    tls: aos_hub_api::TlsConfiguration,
-    probe_ref: String,
+    view! {
+        <div class="workflow-stack">
+            {(!creation_only).then(|| view! {
+                <section class="panel resource-panel">
+                    <div class="section-heading">
+                        <div>
+                            <p class="section-kicker">"Client ingress"</p>
+                            <div class="section-title">
+                                <h2>"Endpoints"</h2>
+                                <HelpTooltip term="Endpoints" summary="Endpoints bind one stable host identity to exact network-boundary and listener or TLS generations."/>
+                            </div>
+                        </div>
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                            >
+                                "Refresh"
+                            </button>
+                            {create_href.map(|href| view! { <a class="button" href=href>"Create endpoint"</a> })}
+                        </div>
+                    </div>
+                    <Suspense fallback=move || view! { <p class="loading-row">"Loading endpoints…"</p> }>
+                        {move || {
+                            let client = view_client.clone();
+                            let consumer_scope_key = card_scope.clone();
+                            Suspend::new(async move {
+                                match inventory.await.as_ref() {
+                                    Ok(endpoints) if endpoints.is_empty() => view! { <p class="muted">"No endpoints in this scope."</p> }.into_any(),
+                                    Ok(endpoints) => view! { <div class="binding-list">{endpoints.iter().cloned().map(|endpoint| view! { <EndpointCard client=client.clone() endpoint=endpoint consumer_scope_key=consumer_scope_key.clone()/> }).collect_view()}</div> }.into_any(),
+                                    Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
+                                }
+                            })
+                        }}
+                    </Suspense>
+                </section>
+            })}
+            {creation_only.then(|| view! { <EndpointCreate client=client owner_scope_key=owner_scope_key return_path=inventory_path/> })}
+        </div>
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -178,32 +212,40 @@ async fn load_endpoint_create_choices(
     client: &ApiClient,
     owner_scope_key: String,
 ) -> Result<EndpointCreateChoices, String> {
-    let domain_scope = owner_scope_key.clone();
-    let domains = client
-        .collect_pages::<_, aos_hub_api::ListDomainsResponse, _, _, _>(
-            aos_hub_api::DOMAIN_SERVICE_LIST_DOMAINS_PATH,
-            move |page_token| aos_hub_api::ListDomainsRequest {
-                owner_scope_key: domain_scope.clone(),
-                page_size: 100,
-                page_token,
-            },
-            |response| (response.domains, response.next_page_token),
-        )
-        .await
-        .map_err(|failure| failure.to_string())?;
-    let boundaries = client
-        .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
-            aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
-            move |page_token| aos_hub_api::ListTopologyResourcesRequest {
-                owner_scope_key: owner_scope_key.clone(),
-                page_size: 100,
-                page_token,
-                include_granted: true,
-            },
-            |response| (response.network_policies, response.next_page_token),
-        )
-        .await
-        .map_err(|failure| failure.to_string())?;
+    let domains = if client.allows("domain.read") {
+        let domain_scope = owner_scope_key.clone();
+        client
+            .collect_pages::<_, aos_hub_api::ListDomainsResponse, _, _, _>(
+                aos_hub_api::DOMAIN_SERVICE_LIST_DOMAINS_PATH,
+                move |page_token| aos_hub_api::ListDomainsRequest {
+                    owner_scope_key: domain_scope.clone(),
+                    page_size: 100,
+                    page_token,
+                },
+                |response| (response.domains, response.next_page_token),
+            )
+            .await
+            .map_err(|failure| failure.to_string())?
+    } else {
+        Vec::new()
+    };
+    let boundaries = if client.allows("network_policy.read") {
+        client
+            .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
+                aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
+                move |page_token| aos_hub_api::ListTopologyResourcesRequest {
+                    owner_scope_key: owner_scope_key.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.network_policies, response.next_page_token),
+            )
+            .await
+            .map_err(|failure| failure.to_string())?
+    } else {
+        Vec::new()
+    };
 
     Ok(EndpointCreateChoices {
         domains,
@@ -343,8 +385,9 @@ fn EndpointCreateForm(
                 return;
             }
         };
-        let revision = match endpoint_revision(
-            &scheme.get_untracked(),
+        let selected_scheme = scheme.get_untracked();
+        let revision = match crate::topology_models::build_endpoint_revision(
+            &selected_scheme,
             &boundary_revision.get_untracked(),
             &ingress.get_untracked(),
             &listener_ref.get_untracked(),
@@ -361,19 +404,16 @@ fn EndpointCreateForm(
         };
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("endpoint-create");
-        let request = aos_hub_api::PlanEndpointMutationRequest {
-            stable_id: stable_id.get_untracked().trim().to_string(),
-            owner_scope_key: owner_scope_key.clone(),
-            scheme: scheme.get_untracked(),
-            host: Some(endpoint_host),
+        let request = crate::topology_models::plan_create_endpoint_request(
+            &stable_id.get_untracked(),
+            &owner_scope_key,
+            &selected_scheme,
+            endpoint_host,
             effective_port,
-            network_policy_id: boundary_id.get_untracked().trim().to_string(),
-            revision: Some(revision_message(revision)),
-            carry_forward_consumer_scopes: Vec::new(),
-            expected_resource_version: String::new(),
-            idempotency_key: idempotency_key.clone(),
-            update_mask: vec!["identity".into(), "revision".into()],
-        };
+            &boundary_id.get_untracked(),
+            revision,
+            idempotency_key.clone(),
+        );
         let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
@@ -456,23 +496,7 @@ fn EndpointCreateForm(
 }
 
 fn domain_tls_defaults(domain: &aos_hub_api::Domain) -> (String, String) {
-    use aos_hub_api::certificate_configuration::Configuration;
-
-    match domain
-        .desired
-        .as_ref()
-        .and_then(|desired| desired.certificate_configuration.as_ref())
-        .and_then(|certificate| certificate.configuration.as_ref())
-    {
-        Some(Configuration::HubManaged(configuration)) => {
-            (configuration.issuer.clone(), domain.stable_id.clone())
-        }
-        Some(Configuration::External(configuration)) => (
-            "external".to_string(),
-            configuration.certificate_secret_ref.clone(),
-        ),
-        None => ("external".to_string(), domain.stable_id.clone()),
-    }
+    crate::topology_models::domain_tls_defaults(domain)
 }
 
 #[component]
@@ -499,12 +523,13 @@ fn EndpointCard(
 ) -> impl IntoView {
     let observed = endpoint.observed.clone().unwrap_or_default();
     let identity = endpoint_identity(&endpoint);
-    let positive = observed.state == "ready" && observed.listener_observed && observed.tls_observed;
+    let (badge_state, positive) =
+        crate::topology_models::endpoint_observed_badge(endpoint.observed.as_ref());
     let owned = endpoint.owner_scope_key == consumer_scope_key;
     let can_manage = owned && client.allows("endpoint.manage");
     let can_grant = owned && client.allows("endpoint.grant");
     let controls_requested = RwSignal::new(false);
-    view! { <details class="binding-card" on:toggle=move |_| controls_requested.set(true)><summary><div><span class="resource-kind">{if owned { endpoint.scheme.clone() } else { "granted".to_string() }}</span><h3>{identity}</h3><code>{endpoint.stable_id.clone()}</code></div><div class="binding-summary-state"><StatusBadge state=if observed.state.is_empty() { "unknown".to_string() } else { observed.state.clone() } positive=positive/></div></summary><div class="binding-details"><div class="resource-identity"><div><span>"Owner"</span><code>{endpoint.owner_scope_key.clone()}</code></div><div><span>"Boundary"</span><code>{format!("{}@{}", endpoint.network_policy_id, endpoint.desired.as_ref().map(|value| value.boundary_revision).unwrap_or_default())}</code></div><div><span>"Desired generation"</span><strong>{endpoint.desired_generation}</strong></div><div><span>"Observed generation"</span><strong>{observed.observed_generation}</strong></div><div><span>"Version"</span><code>{endpoint.resource_version.clone()}</code></div></div>{(!observed.error.is_empty()).then(|| view! { <InlineError detail=observed.error/> })}{move || controls_requested.get().then(|| view! { <EndpointGenerations client=client.clone() endpoint=endpoint.clone() can_manage=can_manage/>{can_manage.then(|| view! { <EndpointStage client=client.clone() endpoint=endpoint.clone()/> })}{owned.then(|| view! { <EndpointGrants client=client.clone() endpoint=endpoint.clone() can_grant=can_grant/> })}{can_manage.then(|| view! { <EndpointDelete client=client.clone() endpoint=endpoint.clone()/> })}{(owned && !can_manage && !can_grant).then(|| view! { <p class="muted">"You have read-only access to this endpoint."</p> })} })}</div></details> }
+    view! { <details class="binding-card" on:toggle=move |_| controls_requested.set(true)><summary><div><span class="resource-kind">{if owned { endpoint.scheme.clone() } else { "granted".to_string() }}</span><h3>{identity}</h3><code>{endpoint.stable_id.clone()}</code></div><div class="binding-summary-state"><StatusBadge state=badge_state positive=positive/></div></summary><div class="binding-details"><div class="resource-identity"><div><span>"Owner"</span><code>{endpoint.owner_scope_key.clone()}</code></div><div><span>"Boundary"</span><code>{format!("{}@{}", endpoint.network_policy_id, endpoint.desired.as_ref().map(|value| value.boundary_revision).unwrap_or_default())}</code></div><div><span>"Desired generation"</span><strong>{endpoint.desired_generation}</strong></div><div><span>"Observed generation"</span><strong>{observed.observed_generation}</strong></div><div><span>"Version"</span><code>{endpoint.resource_version.clone()}</code></div></div>{(!observed.error.is_empty()).then(|| view! { <InlineError detail=observed.error/> })}{move || controls_requested.get().then(|| view! { <EndpointGenerations client=client.clone() endpoint=endpoint.clone() can_manage=can_manage/>{can_manage.then(|| view! { <EndpointStage client=client.clone() endpoint=endpoint.clone()/> })}{owned.then(|| view! { <EndpointGrants client=client.clone() endpoint=endpoint.clone() can_grant=can_grant/> })}{can_manage.then(|| view! { <EndpointDelete client=client.clone() endpoint=endpoint.clone()/> })}{(owned && !can_manage && !can_grant).then(|| view! { <p class="muted">"You have read-only access to this endpoint."</p> })} })}</div></details> }
 }
 
 #[component]
@@ -584,7 +609,7 @@ fn EndpointGenerationRow(
         busy.set(true);
         spawn_local(async move {
             match client
-                .call::<_, aos_hub_api::EndpointGenerationResponse>(
+                .call::<_, aos_hub_api::EndpointResponse>(
                     aos_hub_api::DELIVERY_SERVICE_ACTIVATE_ENDPOINT_GENERATION_PATH,
                     &reviewed.endpoint_generation_apply(),
                 )
@@ -635,6 +660,9 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
     let certificate_ref = RwSignal::new(tls.certificate_ref);
     let require_client_certificate = RwSignal::new(tls.require_client_certificate);
     let probe_ref = RwSignal::new(desired.probe_configuration_ref);
+    let explicit_grant_scopes =
+        crate::topology_models::active_explicit_grant_scopes(&endpoint.grants);
+    let carry_forward_scopes = RwSignal::new(explicit_grant_scopes.clone());
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -647,6 +675,7 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
             let _ = certificate_ref.get();
             let _ = require_client_certificate.get();
             let _ = probe_ref.get();
+            let _ = carry_forward_scopes.get();
         },
         pending,
         error,
@@ -656,7 +685,7 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let revision = match endpoint_revision(
+        let revision = match crate::topology_models::build_endpoint_revision(
             &scheme,
             &boundary_revision.get_untracked(),
             &ingress.get_untracked(),
@@ -674,14 +703,14 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
         };
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("endpoint-stage");
-        let request = aos_hub_api::PlanStageEndpointGenerationRequest {
-            endpoint_id: endpoint_id.clone(),
-            revision: Some(revision_message(revision)),
-            carry_forward_consumer_scopes: Vec::new(),
-            expected_resource_version: version.clone(),
-            idempotency_key: idempotency_key.clone(),
-            update_mask: vec!["revision".into()],
-        };
+        let request = crate::topology_models::plan_stage_endpoint_generation_request(
+            &endpoint_id,
+            &scheme,
+            revision,
+            carry_forward_scopes.get_untracked(),
+            &version,
+            idempotency_key.clone(),
+        );
         let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
@@ -723,7 +752,61 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
             busy.set(false);
         });
     });
-    view! { <section class="subworkflow"><h4>"Stage generation"</h4><form class="stacked-form" on:submit=on_plan><label><span>"Network policy revision"</span><select required prop:value=move || boundary_revision.get() on:change=move |event| boundary_revision.set(event_target_value(&event))><Suspense fallback=move || view! { <option value=boundary_revision.get_untracked()>"Loading boundary revisions…"</option> }>{move || Suspend::new(async move { match boundary_revisions.await.as_ref() { Ok(revisions) => revisions.iter().map(|revision| { let lifecycle = revision.lifecycle.as_ref().map(|value| value.state.as_str()).unwrap_or("unknown"); view! { <option value=revision.revision.to_string()>{format!("Revision {} · {}", revision.revision, lifecycle)}</option> } }).collect_view().into_any(), Err(_) => view! { <option value=boundary_revision.get_untracked()>"Current pinned revision"</option> }.into_any() } })}</Suspense></select></label><EndpointRevisionFields is_https=is_https managed_domain=managed_domain boundary_revision=boundary_revision ingress=ingress listener_ref=listener_ref tls_provider=tls_provider certificate_ref=certificate_ref require_client_certificate=require_client_certificate probe_ref=probe_ref show_boundary=false/><button class="secondary-button" type="submit" disabled=move || busy.get()>"Stage generation"</button></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    view! {
+        <section class="subworkflow">
+            <h4>"Stage generation"</h4>
+            <form class="stacked-form" on:submit=on_plan>
+                <label>
+                    <span>"Network policy revision"</span>
+                    <select required prop:value=move || boundary_revision.get() on:change=move |event| boundary_revision.set(event_target_value(&event))>
+                        <Suspense fallback=move || view! { <option value=boundary_revision.get_untracked()>"Loading boundary revisions…"</option> }>
+                            {move || Suspend::new(async move {
+                                match boundary_revisions.await.as_ref() {
+                                    Ok(revisions) => revisions.iter().map(|revision| {
+                                        let lifecycle = revision.lifecycle.as_ref().map(|value| value.state.as_str()).unwrap_or("unknown");
+                                        view! { <option value=revision.revision.to_string()>{format!("Revision {} · {}", revision.revision, lifecycle)}</option> }
+                                    }).collect_view().into_any(),
+                                    Err(_) => view! { <option value=boundary_revision.get_untracked()>"Current pinned revision"</option> }.into_any(),
+                                }
+                            })}
+                        </Suspense>
+                    </select>
+                </label>
+                <EndpointRevisionFields is_https=is_https managed_domain=managed_domain boundary_revision=boundary_revision ingress=ingress listener_ref=listener_ref tls_provider=tls_provider certificate_ref=certificate_ref require_client_certificate=require_client_certificate probe_ref=probe_ref show_boundary=false/>
+                {(!explicit_grant_scopes.is_empty()).then(|| view! {
+                    <fieldset class="choice-field full-field">
+                        <legend>"Carry forward consumer scopes"</legend>
+                        <small>"Selected explicit consumer grants are preserved on the staged generation."</small>
+                        {explicit_grant_scopes.iter().map(|scope| {
+                            let scope_check = scope.clone();
+                            let scope_toggle = scope.clone();
+                            view! {
+                                <label class="checkbox-field">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || carry_forward_scopes.get().iter().any(|item| item == &scope_check)
+                                        on:change=move |event| {
+                                            let checked = event_target_checked(&event);
+                                            carry_forward_scopes.update(|scopes| {
+                                                scopes.retain(|item| item != &scope_toggle);
+                                                if checked {
+                                                    scopes.push(scope_toggle.clone());
+                                                }
+                                            });
+                                        }
+                                    />
+                                    <span><code>{scope.clone()}</code></span>
+                                </label>
+                            }
+                        }).collect_view()}
+                    </fieldset>
+                })}
+                <button class="secondary-button" type="submit" disabled=move || busy.get()>"Stage generation"</button>
+            </form>
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+        </section>
+    }
 }
 
 #[component]
@@ -745,18 +828,17 @@ fn EndpointGrants(
     );
     let endpoint_id = endpoint.stable_id.clone();
     let generation = endpoint.desired_generation;
-    let version = endpoint.resource_version;
     let plan_client = client.clone();
     let row_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("endpoint-grant");
-        let request = grant_request(
+        let request = crate::topology_models::plan_new_consumer_grant_request(
+            "endpoint",
             &endpoint_id,
             generation,
             &scope.get_untracked(),
-            &version,
             idempotency_key.clone(),
         );
         let planned_epoch = draft_epoch.get_untracked();
@@ -800,7 +882,32 @@ fn EndpointGrants(
             busy.set(false);
         });
     });
-    view! { <section class="subworkflow"><h4>"Consumer scopes"</h4><div class="compact-list">{endpoint.grants.into_iter().filter(|grant| grant.state == "active").map(|grant| view! { <EndpointGrantRow client=row_client.clone() grant=grant can_grant=can_grant/> }).collect_view()}</div>{can_grant.then(|| view! { <form class="stacked-form" on:submit=on_plan><label><span>"Consumer scope key"</span><input required prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review grant"</button></form> })}{can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })}</section> }
+    view! {
+        <section class="subworkflow">
+            <h4>"Consumer scopes"</h4>
+            <div class="compact-list">
+                {endpoint.grants.into_iter().filter(|grant| grant.state == "active").map(|grant| view! {
+                    <EndpointGrantRow client=row_client.clone() grant=grant can_grant=can_grant/>
+                }).collect_view()}
+            </div>
+            {can_grant.then(|| view! {
+                <form class="stacked-form" on:submit=on_plan>
+                    <label><span>"Consumer scope key"</span><input required prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label>
+                    <button class="secondary-button" type="submit" disabled=move || busy.get()>"Review grant"</button>
+                </form>
+            })}
+            {can_grant.then(|| view! {
+                {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+                {move || pending.get().map(|reviewed| {
+                    let pin_impacts = reviewed.plan.pin_impacts.clone();
+                    view! {
+                        {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                        <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                    }
+                })}
+            })}
+        </section>
+    }
 }
 
 #[component]
@@ -817,11 +924,8 @@ fn EndpointGrantRow(
     let on_plan = move |_| {
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("endpoint-revoke");
-        let request = grant_request(
-            &request_grant.resource_stable_id,
-            request_grant.resource_generation,
-            &request_grant.consumer_scope_key,
-            &request_grant.resource_version,
+        let request = crate::topology_models::plan_revoke_consumer_grant_request(
+            &request_grant,
             idempotency_key.clone(),
         );
         busy.set(true);
@@ -862,7 +966,29 @@ fn EndpointGrantRow(
             busy.set(false);
         });
     });
-    view! { <div class="compact-list-row"><div><code>{grant.consumer_scope_key}</code><span>{format!("generation {} · {} live pins", grant.resource_generation, grant.live_pin_count)}</span></div>{can_grant.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button> })}</div>{can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })} }
+    let live_pin_impacts = grant.live_pin_impacts;
+    view! {
+        <div class="compact-list-row">
+            <div>
+                <code>{grant.consumer_scope_key}</code>
+                <span>{format!("generation {} · {} live pins", grant.resource_generation, grant.live_pin_count)}</span>
+                {(!live_pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
+            </div>
+            {can_grant.then(|| view! {
+                <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button>
+            })}
+        </div>
+        {can_grant.then(|| view! {
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| {
+                let pin_impacts = reviewed.plan.pin_impacts.clone();
+                view! {
+                    {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                    <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                }
+            })}
+        })}
+    }
 }
 
 #[component]
@@ -943,61 +1069,6 @@ fn endpoint_host(kind: &str, value: &str) -> Result<aos_hub_api::EndpointHost, S
     };
     Ok(aos_hub_api::EndpointHost { host: Some(host) })
 }
-fn endpoint_revision(
-    scheme: &str,
-    boundary_revision: &str,
-    ingress: &str,
-    listener_ref: &str,
-    tls_provider: &str,
-    certificate_ref: &str,
-    require_client_certificate: bool,
-    probe_ref: &str,
-) -> Result<EndpointRevisionDraft, String> {
-    let boundary_revision = boundary_revision
-        .parse::<i64>()
-        .map_err(|_| "Boundary revision must be an integer".to_string())?;
-    if boundary_revision <= 0 || listener_ref.trim().is_empty() {
-        return Err("Boundary revision and listener reference are required".to_string());
-    }
-    let is_https = match scheme {
-        "https" => true,
-        "http" => false,
-        _ => return Err("Unsupported endpoint scheme".to_string()),
-    };
-    if is_https && (tls_provider.trim().is_empty() || certificate_ref.trim().is_empty()) {
-        return Err("HTTPS endpoints require a TLS provider and certificate reference".to_string());
-    }
-    let ingress_kind = match ingress {
-        "hub" => aos_hub_api::EndpointIngressKind::Hub as i32,
-        "external" => aos_hub_api::EndpointIngressKind::External as i32,
-        "layer7" => aos_hub_api::EndpointIngressKind::Layer7 as i32,
-        _ => return Err("Unsupported endpoint ingress kind".to_string()),
-    };
-    Ok(EndpointRevisionDraft {
-        boundary_revision,
-        ingress_kind,
-        listener_ref: listener_ref.trim().to_string(),
-        tls: aos_hub_api::TlsConfiguration {
-            provider: is_https
-                .then(|| tls_provider.trim().to_string())
-                .unwrap_or_default(),
-            certificate_ref: is_https
-                .then(|| certificate_ref.trim().to_string())
-                .unwrap_or_default(),
-            require_client_certificate: is_https && require_client_certificate,
-        },
-        probe_ref: probe_ref.trim().to_string(),
-    })
-}
-fn revision_message(draft: EndpointRevisionDraft) -> aos_hub_api::EndpointRevisionSpec {
-    aos_hub_api::EndpointRevisionSpec {
-        boundary_revision: draft.boundary_revision,
-        ingress_kind: draft.ingress_kind,
-        listener_configuration_ref: draft.listener_ref,
-        tls: Some(draft.tls),
-        probe_configuration_ref: draft.probe_ref,
-    }
-}
 fn ingress_name(value: i32) -> &'static str {
     match aos_hub_api::EndpointIngressKind::try_from(value)
         .unwrap_or(aos_hub_api::EndpointIngressKind::Unspecified)
@@ -1010,120 +1081,5 @@ fn ingress_name(value: i32) -> &'static str {
 }
 /// Formats the actual IP origin or a managed-domain reference without inventing a hostname.
 pub(super) fn endpoint_identity(endpoint: &aos_hub_api::Endpoint) -> String {
-    let Some(host) = endpoint.host.as_ref().and_then(|value| value.host.as_ref()) else {
-        return "Unknown endpoint host".to_string();
-    };
-
-    match host {
-        aos_hub_api::endpoint_host::Host::DomainId(value) => {
-            format!("Managed domain {value}")
-        }
-        aos_hub_api::endpoint_host::Host::Ipv4(bytes) => {
-            let host = bytes
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(".");
-            format!("{}://{}:{}", endpoint.scheme, host, endpoint.effective_port)
-        }
-        aos_hub_api::endpoint_host::Host::Ipv6(bytes) => {
-            match <[u8; 16]>::try_from(bytes.as_slice()) {
-                Ok(bytes) => format!(
-                    "{}://[{}]:{}",
-                    endpoint.scheme,
-                    std::net::Ipv6Addr::from(bytes),
-                    endpoint.effective_port
-                ),
-                Err(_) => "Invalid IPv6 endpoint".to_string(),
-            }
-        }
-    }
-}
-fn grant_request(
-    endpoint_id: &str,
-    generation: i64,
-    scope: &str,
-    version: &str,
-    idempotency_key: String,
-) -> aos_hub_api::PlanConsumerScopeGrantRequest {
-    aos_hub_api::PlanConsumerScopeGrantRequest {
-        resource_kind: "endpoint".to_string(),
-        resource_stable_id: endpoint_id.to_string(),
-        resource_generation: generation,
-        consumer_scope_key: scope.trim().to_string(),
-        expected_resource_version: version.to_string(),
-        idempotency_key,
-        pin_resolutions: Vec::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_endpoint_revision_clears_tls_fields() {
-        let revision = endpoint_revision(
-            "http",
-            "3",
-            "external",
-            "listener:cdn",
-            "ignored",
-            "ignored",
-            true,
-            "",
-        )
-        .expect("HTTP endpoint revision");
-        assert_eq!(revision.boundary_revision, 3);
-        assert!(revision.tls.provider.is_empty());
-        assert!(revision.tls.certificate_ref.is_empty());
-        assert!(!revision.tls.require_client_certificate);
-    }
-
-    #[test]
-    fn https_endpoint_revision_requires_tls_identity() {
-        let error = endpoint_revision("https", "1", "external", "listener:cdn", "", "", false, "")
-            .expect_err("missing HTTPS TLS identity must fail");
-        assert!(error.contains("TLS provider"));
-    }
-
-    #[test]
-    fn external_domain_supplies_endpoint_tls_defaults() {
-        let domain = aos_hub_api::Domain {
-            stable_id: "domain:cdn".to_string(),
-            desired: Some(aos_hub_api::DomainDesiredState {
-                certificate_configuration: Some(aos_hub_api::CertificateConfiguration {
-                    configuration: Some(
-                        aos_hub_api::certificate_configuration::Configuration::External(
-                            aos_hub_api::ExternalCertificateConfiguration {
-                                certificate_secret_ref: "secret:cdn-cert".to_string(),
-                            },
-                        ),
-                    ),
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            domain_tls_defaults(&domain),
-            ("external".to_string(), "secret:cdn-cert".to_string())
-        );
-    }
-
-    #[test]
-    fn managed_domain_identity_is_not_rendered_as_a_hostname() {
-        let endpoint = aos_hub_api::Endpoint {
-            scheme: "https".to_string(),
-            effective_port: 443,
-            host: Some(aos_hub_api::EndpointHost {
-                host: Some(aos_hub_api::endpoint_host::Host::DomainId(
-                    "domain:cdn".to_string(),
-                )),
-            }),
-            ..Default::default()
-        };
-
-        assert_eq!(endpoint_identity(&endpoint), "Managed domain domain:cdn");
-    }
+    crate::topology_models::endpoint_identity(endpoint)
 }

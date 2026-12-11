@@ -9,9 +9,13 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge, format_timestamp,
+    CopyButton, HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge, format_timestamp,
 };
 use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
+use crate::registry_models::{
+    MIRROR_SIGNATURE_POLICIES, effective_mirror_interval, mirror_supports_manual_sync,
+    normalize_mirror_signature_policy, validate_mirror_signature_policy,
+};
 use crate::transport::{ApiClient, TransportError};
 
 /// Renders one registry's upstream mirror state and reviewed controls.
@@ -80,16 +84,22 @@ fn MirrorEditor(
     let refspec = RwSignal::new(existing.refspec);
     let auth_secret_ref = RwSignal::new(existing.auth_secret_ref);
     let interval_seconds = RwSignal::new(existing.interval_seconds.to_string());
-    let signature_policy = RwSignal::new(default_string(existing.signature_policy, "required"));
+    let signature_policy = RwSignal::new(normalize_mirror_signature_policy(
+        &existing.signature_policy,
+    ));
     let mode = RwSignal::new(mode_name(existing.mode).to_string());
     let expected_version = current
         .as_ref()
         .map(|mirror| mirror.resource_version.clone());
     let has_current = expected_version.is_some();
+    let supports_manual_sync = current
+        .as_ref()
+        .is_some_and(|mirror| mirror_supports_manual_sync(mirror.mode));
 
     let set_pending = RwSignal::new(None::<PendingPlan>);
     let remove_pending = RwSignal::new(None::<PendingPlan>);
     let sync_pending = RwSignal::new(None::<PendingPlan>);
+    let sync_operation = RwSignal::new(None::<aos_hub_api::OperationRef>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let draft_epoch = watch_draft(
@@ -118,8 +128,17 @@ fn MirrorEditor(
                 return;
             }
         };
-        let interval = match parse_interval(&interval_seconds.get_untracked()) {
-            Ok(interval) => interval,
+        let selected_mode = mode.get_untracked();
+        let interval =
+            match effective_mirror_interval(&selected_mode, &interval_seconds.get_untracked()) {
+                Ok(interval) => interval,
+                Err(detail) => {
+                    error.set(Some(detail));
+                    return;
+                }
+            };
+        let policy = match validate_mirror_signature_policy(&signature_policy.get_untracked()) {
+            Ok(policy) => policy.to_string(),
             Err(detail) => {
                 error.set(Some(detail));
                 return;
@@ -134,8 +153,8 @@ fn MirrorEditor(
                 refspec: refspec.get_untracked().trim().to_string(),
                 auth_secret_ref: auth_secret_ref.get_untracked().trim().to_string(),
                 interval_seconds: interval,
-                signature_policy: signature_policy.get_untracked(),
-                mode: mode_value(&mode.get_untracked()),
+                signature_policy: policy,
+                mode: mode_value(&selected_mode),
             }),
             expected_resource_version: plan_version.clone(),
             update_mask: vec!["desired".to_string()],
@@ -212,9 +231,14 @@ fn MirrorEditor(
         PendingPlan::delete_apply,
     );
     let apply_sync = PlanState::from_signals(sync_pending, error, busy)
-        .apply_topology::<aos_hub_api::OperationResponse>(
+        .apply_with_outcome::<_, aos_hub_api::OperationResponse>(
         client,
         aos_hub_api::REGISTRY_MIRROR_SERVICE_SYNC_REGISTRY_MIRROR_PATH,
+        PendingPlan::topology_apply,
+        move |response| {
+            sync_pending.set(None);
+            sync_operation.set(response.operation);
+        },
     );
 
     view! {
@@ -248,34 +272,45 @@ fn MirrorEditor(
                 <small>"Optional immutable secret version reference for a private upstream. Do not enter a password or token here."</small>
             </label>
             <label>
-                <span>"Synchronization interval (seconds)"</span>
-                <input
-                    required
-                    type="number"
-                    min="0"
-                    prop:value=move || interval_seconds.get()
-                    on:input=move |event| interval_seconds.set(event_target_value(&event))
-                />
+                <span>"Mirror mode"</span>
+                <select
+                    prop:value=move || mode.get()
+                    on:change=move |event| {
+                        let next_mode = event_target_value(&event);
+                        if next_mode == "pull-through" {
+                            interval_seconds.set("0".to_string());
+                        }
+                        mode.set(next_mode);
+                    }
+                >
+                    <option value="full">"Full synchronization"</option>
+                    <option value="pull-through">"Pull through"</option>
+                </select>
             </label>
+            {move || (mode.get() != "pull-through").then(|| view! {
+                <label>
+                    <span>"Synchronization interval (seconds)"</span>
+                    <input
+                        required
+                        type="number"
+                        min="0"
+                        prop:value=move || interval_seconds.get()
+                        on:input=move |event| interval_seconds.set(event_target_value(&event))
+                    />
+                </label>
+            })}
+            {move || (mode.get() == "pull-through").then(|| view! {
+                <p class="field-note full-field">"Pull-through mirrors fetch verified objects on demand; scheduled synchronization interval is fixed at 0."</p>
+            })}
             <label>
                 <span>"Signature policy"</span>
                 <select
                     prop:value=move || signature_policy.get()
                     on:change=move |event| signature_policy.set(event_target_value(&event))
                 >
-                    <option value="required">"Required"</option>
-                    <option value="optional">"Optional"</option>
-                    <option value="disabled">"Disabled"</option>
-                </select>
-            </label>
-            <label>
-                <span>"Mirror mode"</span>
-                <select
-                    prop:value=move || mode.get()
-                    on:change=move |event| mode.set(event_target_value(&event))
-                >
-                    <option value="full">"Full synchronization"</option>
-                    <option value="pull-through">"Pull through"</option>
+                    {MIRROR_SIGNATURE_POLICIES.iter().map(|(value, label)| view! {
+                        <option value=*value>{*label}</option>
+                    }).collect_view()}
                 </select>
             </label>
             <button class="secondary-button" type="submit" disabled=move || busy.get()>
@@ -285,16 +320,31 @@ fn MirrorEditor(
         <PlanReview pending=set_pending busy=busy on_apply=apply_set/>
         </details>
         {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+        {move || sync_operation.get().map(|operation| view! {
+            <div class="notice" role="status">
+                <div class="compact-list-row">
+                    <strong>"Mirror synchronization queued"</strong>
+                    <StatusBadge state=operation.state.clone() positive=operation.state == "succeeded"/>
+                </div>
+                <div class="copy-row">
+                    <span>"Operation ID"</span>
+                    <code>{operation.operation_id.clone()}</code>
+                    <CopyButton value=operation.operation_id label="Copy ID" aria_label="Copy sync operation ID"/>
+                </div>
+            </div>
+        })}
         {has_current.then(|| view! {
         <div class="form-actions">
-            <button
-                class="secondary-button"
-                type="button"
-                disabled=move || busy.get() || !has_current
-                on:click=on_plan_sync
-            >
-                "Review synchronization"
-            </button>
+            {supports_manual_sync.then(|| view! {
+                <button
+                    class="secondary-button"
+                    type="button"
+                    disabled=move || busy.get() || !has_current
+                    on:click=on_plan_sync
+                >
+                    "Review synchronization"
+                </button>
+            })}
             <button
                 class="danger-button"
                 type="button"
@@ -304,6 +354,9 @@ fn MirrorEditor(
                 "Review mirror removal"
             </button>
         </div>
+        {(!supports_manual_sync).then(|| view! {
+            <p class="muted">"Pull-through mirrors fetch verified objects on demand and do not use manual synchronization."</p>
+        })}
         <PlanReview pending=sync_pending busy=busy on_apply=apply_sync/>
         <PlanReview pending=remove_pending busy=busy on_apply=apply_remove/>
         })}
@@ -355,15 +408,6 @@ fn validate_source_url(value: &str) -> Result<String, String> {
     Ok(parsed.href())
 }
 
-fn parse_interval(value: &str) -> Result<i64, String> {
-    value
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|seconds| *seconds >= 0)
-        .ok_or_else(|| "Synchronization interval must be a non-negative number".to_string())
-}
-
 fn mode_value(value: &str) -> i32 {
     match value {
         "pull-through" => aos_hub_api::RegistryMirrorMode::PullThrough as i32,
@@ -376,26 +420,5 @@ fn mode_name(value: i32) -> &'static str {
         "pull-through"
     } else {
         "full"
-    }
-}
-
-fn default_string(value: String, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_string()
-    } else {
-        value
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn intervals_reject_negative_and_non_numeric_values() {
-        assert_eq!(parse_interval("0"), Ok(0));
-        assert_eq!(parse_interval("3600"), Ok(3600));
-        assert!(parse_interval("-1").is_err());
-        assert!(parse_interval("hourly").is_err());
     }
 }

@@ -17,6 +17,7 @@ use super::access_policy::{
     AccessPolicyFields, AccessPolicySignals, access_policy_name, canonical_path, required,
 };
 use super::instance_settings::InstanceSettingsWorkflow;
+use super::network_policies::PinImpactsList;
 use super::organization_scope::organization_authorization_scope;
 
 /// Renders storage-gateway workflows and delegates unrelated pages onward.
@@ -125,11 +126,13 @@ fn OrganizationGateways(
 
 #[component]
 fn Gateways(client: ApiClient, scope: GatewayScope, creation_only: bool) -> impl IntoView {
+    let refresh_tick = RwSignal::new(0_u64);
     let inventory_client = client.clone();
     let inventory_scope = scope.clone();
     let inventory = LocalResource::new(move || {
         let client = inventory_client.clone();
         let scope = inventory_scope.clone();
+        let _tick = refresh_tick.get();
         async move { load_gateway_inventory(&client, &scope).await }
     });
     let view_client = client.clone();
@@ -154,7 +157,16 @@ fn Gateways(client: ApiClient, scope: GatewayScope, creation_only: bool) -> impl
                             <HelpTooltip term="Gateways" summary="Each gateway exposes one binding through an exact endpoint generation and access policy."/>
                         </div>
                     </div>
-                    {create_href.map(|href| view! { <a class="button" href=href>"Create gateway"</a> })}
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                        >
+                            "Refresh"
+                        </button>
+                        {create_href.map(|href| view! { <a class="button" href=href>"Create gateway"</a> })}
+                    </div>
                 </div>
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading gateways…"</p> }>
                     {move || {
@@ -280,38 +292,62 @@ async fn load_gateway_create_choices(
     scope: &GatewayScope,
 ) -> Result<GatewayCreateChoices, String> {
     let owner_scope_key = scope.owner_scope_key();
+    let can_read_bindings = client.allows("binding.read");
+    let can_read_endpoints = client.allows("endpoint.read");
+    let can_read_boundaries = client.allows("network_policy.read");
     let binding_scope = owner_scope_key.clone();
-    let bindings = client.collect_pages::<_, aos_hub_api::ListBindingsResponse, _, _, _>(
-        aos_hub_api::BINDING_SERVICE_LIST_BINDINGS_PATH,
-        move |page_token| aos_hub_api::ListBindingsRequest {
-            owner_scope_key: binding_scope.clone(),
-            page_size: 100,
-            page_token,
-            include_granted: true,
-        },
-        |response| (response.bindings, response.next_page_token),
-    );
+    let bindings = async {
+        if !can_read_bindings {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListBindingsResponse, _, _, _>(
+                aos_hub_api::BINDING_SERVICE_LIST_BINDINGS_PATH,
+                move |page_token| aos_hub_api::ListBindingsRequest {
+                    owner_scope_key: binding_scope.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.bindings, response.next_page_token),
+            )
+            .await
+    };
     let endpoint_scope = owner_scope_key.clone();
-    let endpoints = client.collect_pages::<_, aos_hub_api::ListEndpointsResponse, _, _, _>(
-        aos_hub_api::DELIVERY_SERVICE_LIST_ENDPOINTS_PATH,
-        move |page_token| aos_hub_api::ListTopologyResourcesRequest {
-            owner_scope_key: endpoint_scope.clone(),
-            page_size: 100,
-            page_token,
-            include_granted: true,
-        },
-        |response| (response.endpoints, response.next_page_token),
-    );
-    let boundaries = client.collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
-        aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
-        move |page_token| aos_hub_api::ListTopologyResourcesRequest {
-            owner_scope_key: owner_scope_key.clone(),
-            page_size: 100,
-            page_token,
-            include_granted: true,
-        },
-        |response| (response.network_policies, response.next_page_token),
-    );
+    let endpoints = async {
+        if !can_read_endpoints {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListEndpointsResponse, _, _, _>(
+                aos_hub_api::DELIVERY_SERVICE_LIST_ENDPOINTS_PATH,
+                move |page_token| aos_hub_api::ListTopologyResourcesRequest {
+                    owner_scope_key: endpoint_scope.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.endpoints, response.next_page_token),
+            )
+            .await
+    };
+    let boundaries = async {
+        if !can_read_boundaries {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
+                aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
+                move |page_token| aos_hub_api::ListTopologyResourcesRequest {
+                    owner_scope_key: owner_scope_key.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.network_policies, response.next_page_token),
+            )
+            .await
+    };
     let (bindings, endpoints, boundaries) = futures::join!(bindings, endpoints, boundaries);
     let bindings = bindings.map_err(|failure| failure.to_string())?;
     let endpoints = endpoints.map_err(|failure| failure.to_string())?;
@@ -643,7 +679,7 @@ fn GatewayPreview(client: ApiClient, gateway_id: String) -> impl IntoView {
 
 #[component]
 fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoView {
-    let desired = gateway.desired.unwrap_or_default();
+    let desired = gateway.desired.clone().unwrap_or_default();
     let generations_client = client.clone();
     let generations_endpoint = desired.endpoint_id.clone();
     let endpoint_generations = LocalResource::new(move || {
@@ -663,10 +699,36 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
                 .await
         }
     });
+    let boundaries_client = client.clone();
+    let boundaries_scope = gateway.owner_scope_key.clone();
+    let network_policies = LocalResource::new(move || {
+        let client = boundaries_client.clone();
+        let owner_scope_key = boundaries_scope.clone();
+        async move {
+            if !client.allows("network_policy.read") {
+                return Ok(Vec::new());
+            }
+            client
+                .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
+                    aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
+                    move |page_token| aos_hub_api::ListTopologyResourcesRequest {
+                        owner_scope_key: owner_scope_key.clone(),
+                        page_size: 100,
+                        page_token,
+                        include_granted: true,
+                    },
+                    |response| (response.network_policies, response.next_page_token),
+                )
+                .await
+        }
+    });
     let endpoint_generation = RwSignal::new(desired.endpoint_generation.to_string());
     let client_base_path = RwSignal::new(desired.client_base_path);
     let origin_prefix = RwSignal::new(desired.origin_prefix);
     let access = AccessPolicySignals::from_policy(desired.access_policy);
+    let explicit_grant_scopes =
+        crate::topology_models::active_explicit_grant_scopes(&gateway.grants);
+    let carry_forward_scopes = RwSignal::new(explicit_grant_scopes.clone());
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -676,6 +738,7 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
             let _ = client_base_path.get();
             let _ = origin_prefix.get();
             let _ = access.draft_key();
+            let _ = carry_forward_scopes.get();
         },
         pending,
         error,
@@ -707,7 +770,7 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
             stable_id: stable_id.clone(),
             owner_scope_key: String::new(),
             revision: Some(revision),
-            carry_forward_consumer_scopes: Vec::new(),
+            carry_forward_consumer_scopes: carry_forward_scopes.get_untracked(),
             expected_resource_version: version.clone(),
             idempotency_key: idempotency_key.clone(),
             update_mask: vec![
@@ -766,7 +829,45 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
                 <label><span>"Endpoint generation"</span><select required prop:value=move || endpoint_generation.get() on:change=move |event| endpoint_generation.set(event_target_value(&event))><Suspense fallback=move || view! { <option value=endpoint_generation.get_untracked()>"Loading endpoint generations…"</option> }>{move || Suspend::new(async move { match endpoint_generations.await.as_ref() { Ok(generations) => generations.iter().map(|generation| view! { <option value=generation.generation.to_string()>{format!("Generation {}{}", generation.generation, if generation.selected { " · selected" } else { "" })}</option> }).collect_view().into_any(), Err(_) => view! { <option value=endpoint_generation.get_untracked()>"Current pinned generation"</option> }.into_any() } })}</Suspense></select></label>
                 <label><span>"Client base path"</span><input required prop:value=move || client_base_path.get() on:input=move |event| client_base_path.set(event_target_value(&event))/></label>
                 <label><span>"Origin prefix"</span><input required prop:value=move || origin_prefix.get() on:input=move |event| origin_prefix.set(event_target_value(&event))/></label>
-                <AccessPolicyFields signals=access/>
+                <Suspense fallback=move || view! { <AccessPolicyFields signals=access/> }>
+                    {move || Suspend::new(async move {
+                        let boundaries = network_policies
+                            .await
+                            .as_ref()
+                            .ok()
+                            .cloned()
+                            .unwrap_or_default();
+                        view! { <AccessPolicyFields signals=access boundaries=boundaries/> }
+                    })}
+                </Suspense>
+                {(!explicit_grant_scopes.is_empty()).then(|| view! {
+                    <fieldset class="choice-field full-field">
+                        <legend>"Carry forward consumer scopes"</legend>
+                        <small>"Selected explicit consumer grants are preserved on the new gateway generation."</small>
+                        {explicit_grant_scopes.iter().map(|scope| {
+                            let scope_check = scope.clone();
+                            let scope_toggle = scope.clone();
+                            view! {
+                                <label class="checkbox-field">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || carry_forward_scopes.get().iter().any(|item| item == &scope_check)
+                                        on:change=move |event| {
+                                            let checked = event_target_checked(&event);
+                                            carry_forward_scopes.update(|scopes| {
+                                                scopes.retain(|item| item != &scope_toggle);
+                                                if checked {
+                                                    scopes.push(scope_toggle.clone());
+                                                }
+                                            });
+                                        }
+                                    />
+                                    <span><code>{scope.clone()}</code></span>
+                                </label>
+                            }
+                        }).collect_view()}
+                    </fieldset>
+                })}
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Stage generation"</button>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
@@ -794,18 +895,17 @@ fn GatewayGrants(
     );
     let gateway_id = gateway.stable_id.clone();
     let generation = gateway.desired_generation;
-    let version = gateway.resource_version;
     let plan_client = client.clone();
     let row_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("gateway-grant");
-        let request = gateway_grant_request(
+        let request = crate::topology_models::plan_new_consumer_grant_request(
+            "gateway",
             &gateway_id,
             generation,
             &consumer_scope.get_untracked(),
-            &version,
             idempotency_key.clone(),
         );
         let planned_epoch = draft_epoch.get_untracked();
@@ -862,7 +962,16 @@ fn GatewayGrants(
                 <label><span>"Consumer scope key"</span><input required prop:value=move || consumer_scope.get() on:input=move |event| consumer_scope.set(event_target_value(&event))/></label>
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Grant"</button>
             </form> })}
-            {can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })}
+            {can_grant.then(|| view! {
+                {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+                {move || pending.get().map(|reviewed| {
+                    let pin_impacts = reviewed.plan.pin_impacts.clone();
+                    view! {
+                        {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                        <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                    }
+                })}
+            })}
         </section>
     }
 }
@@ -881,11 +990,8 @@ fn GatewayGrantRow(
     let on_plan = move |_| {
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("gateway-revoke");
-        let request = gateway_grant_request(
-            &request_grant.resource_stable_id,
-            request_grant.resource_generation,
-            &request_grant.consumer_scope_key,
-            &request_grant.resource_version,
+        let request = crate::topology_models::plan_revoke_consumer_grant_request(
+            &request_grant,
             idempotency_key.clone(),
         );
         busy.set(true);
@@ -927,12 +1033,26 @@ fn GatewayGrantRow(
         });
     });
 
+    let live_pin_impacts = grant.live_pin_impacts;
     view! {
         <div class="compact-list-row">
-            <div><code>{grant.consumer_scope_key}</code><span>{format!("generation {} · {} live pins", grant.resource_generation, grant.live_pin_count)}</span></div>
+            <div>
+                <code>{grant.consumer_scope_key}</code>
+                <span>{format!("generation {} · {} live pins", grant.resource_generation, grant.live_pin_count)}</span>
+                {(!live_pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
+            </div>
             {can_grant.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Revoke"</button> })}
         </div>
-        {can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })}
+        {can_grant.then(|| view! {
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| {
+                let pin_impacts = reviewed.plan.pin_impacts.clone();
+                view! {
+                    {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                    <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                }
+            })}
+        })}
     }
 }
 
@@ -1016,6 +1136,7 @@ fn GatewayDelete(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let enabled = gateway.enabled;
     let stable_id = gateway.stable_id;
     let version = gateway.resource_version;
     let plan_client = client.clone();
@@ -1069,8 +1190,19 @@ fn GatewayDelete(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
     view! {
         <section class="subworkflow danger-subworkflow">
             <h4>"Delete gateway"</h4>
-            <p>"Deletion remains blocked while the gateway is enabled, granted, pinned, or referenced by routes."</p>
-            <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>
+            <p>{if enabled {
+                "Disable this gateway before deleting it."
+            } else {
+                "Deletion remains blocked while the gateway is granted, pinned, or referenced by routes."
+            }}</p>
+            <button
+                class="danger-button"
+                type="button"
+                disabled=move || crate::topology_models::lifecycle_delete_disabled(busy.get(), enabled)
+                on:click=on_plan
+            >
+                "Review deletion"
+            </button>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
         </section>
@@ -1099,22 +1231,4 @@ fn gateway_revision(
         origin_prefix: canonical_path(origin_prefix, "Origin prefix")?,
         access_policy: Some(access.build()?),
     })
-}
-
-fn gateway_grant_request(
-    gateway_id: &str,
-    generation: i64,
-    consumer_scope: &str,
-    version: &str,
-    idempotency_key: String,
-) -> aos_hub_api::PlanConsumerScopeGrantRequest {
-    aos_hub_api::PlanConsumerScopeGrantRequest {
-        resource_kind: "gateway".to_string(),
-        resource_stable_id: gateway_id.to_string(),
-        resource_generation: generation,
-        consumer_scope_key: consumer_scope.trim().to_string(),
-        expected_resource_version: version.to_string(),
-        idempotency_key,
-        pin_resolutions: Vec::new(),
-    }
 }

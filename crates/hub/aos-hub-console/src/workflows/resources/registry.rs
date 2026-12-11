@@ -4,7 +4,7 @@ use aos_hub_ui::ConsoleRoute;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::app::navigate;
+use crate::app::{navigate, refresh};
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
@@ -328,18 +328,18 @@ fn RegistryEditor(
     let llms_url = format!("/{slug}/llms.txt");
     let containers_href = format!("/{slug}/-/settings/containers");
     let can_publish = client.allows("publish");
+    let can_read_delivery = client.allows("route.read");
+    let can_read_placements = client.allows("placement.read");
     let can_view_containers = ConsoleRoute::resolve(&containers_href)
         .is_some_and(|route| client.allows(route.page.navigation_permission()));
     let metadata_client = client.clone();
     let metadata_slug = slug.clone();
     let apply_client = client;
-    let destination = format!("/{slug}/-/settings");
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = apply_client.clone();
-        let destination = destination.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -349,13 +349,13 @@ fn RegistryEditor(
                 )
                 .await
             {
-                Ok(_) => navigate(&destination),
+                Ok(_) => refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
         });
     });
-    view! { <div class="workflow-stack"><section class="panel effective-overview"><div class="section-heading"><div><p class="section-kicker">"Effective registry"</p><h2>{if registry.name.is_empty() { registry.slug.clone() } else { registry.name.clone() }}</h2><p>{if registry.description.is_empty() { "Registry publication and delivery status".to_string() } else { registry.description.clone() }}</p></div><StatusBadge state=registry.index_state.clone() positive=registry.index_state == "fresh"/></div><div class="resource-identity"><div><span>"Registry"</span><code>{slug.clone()}</code></div><div><span>"Visibility"</span><strong>{registry.visibility.clone()}</strong></div><div><span>"Infrastructure owner"</span><code>{registry.owner_scope_key.clone()}</code></div><div><span>"Consumer caches"</span><strong>{registry.consumer_cache_stack.len()}</strong></div><div><span>"Trust keys"</span><strong>{registry.trust_keys.len()}</strong></div><div><span>"Version"</span><code>{registry.resource_version.clone()}</code></div></div><EffectiveDelivery routes=topology.routes advertisements=topology.route_advertisements/>{(!registry.index_error.is_empty()).then(|| view! { <InlineError detail=registry.index_error.clone()/> })}<div class="overview-actions"><a class="secondary-button" href=format!("/{slug}/-/packages")>"Browse packages"</a><a class="secondary-button" href=format!("/{slug}/-/docs")>"Browse documentation"</a><a class="secondary-button" href=format!("/{slug}/-/images")>"Browse images"</a><a class="secondary-button" href=format!("/{slug}/-/channels")>"Browse channels"</a></div><div class="overview-actions">{can_publish.then(|| view! { <a class="button" href=format!("/{slug}/-/settings/staged-releases")>"Staged releases"</a> })}<a class="button" href=format!("/{slug}/-/settings/delivery")>"View delivery"</a><a class="secondary-button" href=format!("/{slug}/-/settings/placements")>"View storage & replicas"</a><a class="secondary-button" href=format!("/{slug}/-/settings/caches")>"View binary caches"</a>{can_view_containers.then(|| view! { <a class="secondary-button" href=containers_href>"View containers"</a> })}</div></section><RegistryMetadata client=metadata_client slug=metadata_slug has_indexed_publication=has_indexed_publication/><details class="panel advanced-controls"><summary>"Edit registry policy"</summary>{if can_manage { view! { <form class="editor-form" on:submit=on_plan><label><span>"Visibility"</span><select prop:value=move || visibility.get() on:change=move |event| visibility.set(event_target_value(&event))><VisibilityOptions value=visibility/></select></label><label><span>"Crawler policy"</span><select prop:value=move || crawl_policy.get() on:change=move |event| crawl_policy.set(event_target_value(&event))><option value="allow_all">"Allow all"</option><option value="allow_no_ai">"Allow search; deny AI crawlers"</option><option value="deny_all">"Deny all"</option></select></label><fieldset class="full-field choice-field"><legend>"llms.txt"</legend><label class="choice-row"><input type="radio" name="llms-mode" value="automatic" prop:checked=move || llms_mode.get() == LlmsMode::Automatic on:change=move |_| llms_mode.set(LlmsMode::Automatic)/><span><strong>"Automatic"</strong>" — generated from the signed package and channel index."</span></label><label class="choice-row"><input type="radio" name="llms-mode" value="custom" prop:checked=move || llms_mode.get() == LlmsMode::Custom on:change=move |_| llms_mode.set(LlmsMode::Custom)/><span><strong>"Custom override"</strong>" — serve operator-authored Markdown verbatim."</span></label>{move || (llms_mode.get() == LlmsMode::Custom).then(|| view! { <label class="llms-custom"><span>"Custom Markdown"</span><textarea rows="8" required prop:value=move || llms.get() on:input=move |event| llms.set(event_target_value(&event))></textarea></label> })}{move || (visibility.get() == "public").then(|| view! { <p class="field-note">"Public document: "<a href=llms_url.clone() target="_blank">{llms_url.clone()}</a></p> })}</fieldset><label class="full-field"><span>"Pinned trust anchors"</span>
+    view! { <div class="workflow-stack"><section class="panel effective-overview"><div class="section-heading"><div><p class="section-kicker">"Effective registry"</p><h2>{if registry.name.is_empty() { registry.slug.clone() } else { registry.name.clone() }}</h2><p>{if registry.description.is_empty() { "Registry publication and delivery status".to_string() } else { registry.description.clone() }}</p></div><StatusBadge state=registry.index_state.clone() positive=registry.index_state == "fresh"/></div><div class="resource-identity"><div><span>"Registry"</span><code>{slug.clone()}</code></div><div><span>"Visibility"</span><strong>{registry.visibility.clone()}</strong></div><div><span>"Infrastructure owner"</span><code>{registry.owner_scope_key.clone()}</code></div><div><span>"Consumer caches"</span><strong>{registry.consumer_cache_stack.len()}</strong></div><div><span>"Trust keys"</span><strong>{registry.trust_keys.len()}</strong></div><div><span>"Version"</span><code>{registry.resource_version.clone()}</code></div></div><EffectiveDelivery routes=topology.routes advertisements=topology.route_advertisements/>{(!registry.index_error.is_empty()).then(|| view! { <InlineError detail=registry.index_error.clone()/> })}<div class="overview-actions"><a class="secondary-button" href=format!("/{slug}/-/packages")>"Browse packages"</a><a class="secondary-button" href=format!("/{slug}/-/docs")>"Browse documentation"</a><a class="secondary-button" href=format!("/{slug}/-/images")>"Browse images"</a><a class="secondary-button" href=format!("/{slug}/-/channels")>"Browse channels"</a></div><div class="overview-actions">{can_publish.then(|| view! { <a class="button" href=format!("/{slug}/-/settings/staged-releases")>"Staged releases"</a> })}{can_read_delivery.then(|| view! { <a class="button" href=format!("/{slug}/-/settings/delivery")>"View delivery"</a> })}{can_read_placements.then(|| view! { <a class="secondary-button" href=format!("/{slug}/-/settings/placements")>"View storage & replicas"</a> })}<a class="secondary-button" href=format!("/{slug}/-/settings/caches")>"View binary caches"</a>{can_view_containers.then(|| view! { <a class="secondary-button" href=containers_href>"View containers"</a> })}</div></section><RegistryMetadata client=metadata_client slug=metadata_slug has_indexed_publication=has_indexed_publication/><details class="panel advanced-controls"><summary>"Edit registry policy"</summary>{if can_manage { view! { <form class="editor-form" on:submit=on_plan><label><span>"Visibility"</span><select prop:value=move || visibility.get() on:change=move |event| visibility.set(event_target_value(&event))><VisibilityOptions value=visibility/></select></label><label><span>"Crawler policy"</span><select prop:value=move || crawl_policy.get() on:change=move |event| crawl_policy.set(event_target_value(&event))><option value="allow_all">"Allow all"</option><option value="allow_no_ai">"Allow search; deny AI crawlers"</option><option value="deny_all">"Deny all"</option></select></label><fieldset class="full-field choice-field"><legend>"llms.txt"</legend><label class="choice-row"><input type="radio" name="llms-mode" value="automatic" prop:checked=move || llms_mode.get() == LlmsMode::Automatic on:change=move |_| llms_mode.set(LlmsMode::Automatic)/><span><strong>"Automatic"</strong>" — generated from the signed package and channel index."</span></label><label class="choice-row"><input type="radio" name="llms-mode" value="custom" prop:checked=move || llms_mode.get() == LlmsMode::Custom on:change=move |_| llms_mode.set(LlmsMode::Custom)/><span><strong>"Custom override"</strong>" — serve operator-authored Markdown verbatim."</span></label>{move || (llms_mode.get() == LlmsMode::Custom).then(|| view! { <label class="llms-custom"><span>"Custom Markdown"</span><textarea rows="8" required prop:value=move || llms.get() on:input=move |event| llms.set(event_target_value(&event))></textarea></label> })}{move || (visibility.get() == "public").then(|| view! { <p class="field-note">"Public document: "<a href=llms_url.clone() target="_blank">{llms_url.clone()}</a></p> })}</fieldset><label class="full-field"><span>"Pinned trust anchors"</span>
         <textarea rows="4" spellcheck="false" placeholder="key-name:Ed25519:base64-public-key"
             prop:value=move || trust_keys.get()
             on:input=move |event| trust_keys.set(event_target_value(&event))/>
@@ -363,21 +363,7 @@ fn RegistryEditor(
     </label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review update"</button></div></form> }.into_any() } else { view! { <p class="muted">"You have read-only access to this registry."</p> }.into_any() }}{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</details></div> }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum LlmsMode {
-    Automatic,
-    Custom,
-}
-
-pub(super) fn llms_override(mode: LlmsMode, body: &str) -> Result<String, String> {
-    match mode {
-        LlmsMode::Automatic => Ok(String::new()),
-        LlmsMode::Custom if body.trim().is_empty() => {
-            Err("Enter a custom llms.txt body or select automatic generation".to_string())
-        }
-        LlmsMode::Custom => Ok(body.to_string()),
-    }
-}
+use crate::console_models::{LlmsMode, llms_override};
 
 #[component]
 pub(super) fn RegistryDanger(client: ApiClient, slug: String) -> impl IntoView {
@@ -395,5 +381,5 @@ pub(super) fn RegistryDanger(client: ApiClient, slug: String) -> impl IntoView {
                 .await
         }
     });
-    view! { <Suspense fallback=move || view! { <p class="loading-row">"Loading deletion preconditions…"</p> }>{move || { let client = client.clone(); Suspend::new(async move { match resource.await.as_ref() { Ok(response) => match response.registry.clone() { Some(registry) => view! { <RegistryDelete client=client stable_id=registry.stable_id slug=registry.slug.clone() resource_version=registry.resource_version return_path=format!("/-/org/{}/registries", registry.slug.split('/').next().unwrap_or_default())/> }.into_any(), None => view! { <InlineError detail="The Hub omitted the registry.".to_string()/> }.into_any() }, Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense> }
+    view! { <Suspense fallback=move || view! { <p class="loading-row">"Loading deletion preconditions…"</p> }>{move || { let client = client.clone(); Suspend::new(async move { match resource.await.as_ref() { Ok(response) => match response.registry.clone() { Some(registry) => { let return_path = match registry.slug.split_once('/') { Some((org, _)) => format!("/-/org/{org}/registries"), None => "/".to_string() }; view! { <RegistryDelete client=client stable_id=registry.stable_id slug=registry.slug.clone() resource_version=registry.resource_version return_path=return_path/> }.into_any() }, None => view! { <InlineError detail="The Hub omitted the registry.".to_string()/> }.into_any() }, Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense> }
 }

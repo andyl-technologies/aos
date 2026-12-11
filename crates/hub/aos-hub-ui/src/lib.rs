@@ -47,7 +47,9 @@ pub fn navigation_icon_path(href: &str) -> &'static str {
         "/" => "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
         "/-/caches" => "M4 5c0-4 16-4 16 0s-16 4-16 0v14c0 4 16 4 16 0V5 M4 12c0 4 16 4 16 0",
         "/-/orgs" => "M3 21V7h10v14 M13 11h8v10 M7 11h2 M7 15h2 M17 15h1 M17 18h1 M1 21h22",
-        "/-/instance" => "M3 7h3 M12 7h9 M3 17h9 M18 17h3 M12 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M18 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+        "/-/instance" => {
+            "M3 7h3 M12 7h9 M3 17h9 M18 17h3 M12 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M18 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0"
+        }
         "/-/account" => "M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-2a8 8 0 0 1 16 0v2",
         "/login" => "M14 3h6v18h-6 M3 12h12 M11 8l4 4-4 4",
         "/logout" => "M10 3H4v18h6 M10 12h11 M17 8l4 4-4 4",
@@ -102,7 +104,8 @@ pub struct ContainerPullCommand {
 /// the Distribution endpoint selected by the server.
 #[must_use]
 pub fn container_pull_commands(distribution_reference: &str) -> Vec<ContainerPullCommand> {
-    if distribution_reference.is_empty() {
+    let reference = distribution_reference.trim();
+    if reference.is_empty() {
         return Vec::new();
     }
 
@@ -114,9 +117,66 @@ pub fn container_pull_commands(distribution_reference: &str) -> Vec<ContainerPul
     .into_iter()
     .map(|(client, invocation)| ContainerPullCommand {
         client,
-        command: format!("{invocation} {distribution_reference}"),
+        command: format!("{invocation} {reference}"),
     })
     .collect()
+}
+
+/// Formats an OCI pull reference with an optional tag or digest selector.
+///
+/// Returns `None` when `distribution_reference` is empty. If the reference
+/// already includes an explicit `@digest` or `:tag` selector (ignoring any
+/// registry `host:port` separator), it is returned verbatim without appending
+/// a duplicate selector. Otherwise a non-empty `tag` takes precedence over
+/// `digest`, falling back to the bare reference when neither is supplied.
+#[must_use]
+pub fn format_container_pull_reference(
+    distribution_reference: &str,
+    tag: Option<&str>,
+    digest: Option<&str>,
+) -> Option<String> {
+    let base = distribution_reference.trim();
+    if base.is_empty() {
+        return None;
+    }
+
+    if has_oci_selector(base) {
+        return Some(base.to_string());
+    }
+
+    if let Some(tag) = tag.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(format!("{base}:{tag}"));
+    }
+
+    if let Some(digest) = digest.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(format!("{base}@{digest}"));
+    }
+
+    Some(base.to_string())
+}
+
+/// Builds pull commands for an OCI distribution reference with an optional
+/// tag or digest selector.
+#[must_use]
+pub fn container_pull_commands_for(
+    distribution_reference: &str,
+    tag: Option<&str>,
+    digest: Option<&str>,
+) -> Vec<ContainerPullCommand> {
+    match format_container_pull_reference(distribution_reference, tag, digest) {
+        Some(reference) => container_pull_commands(&reference),
+        None => Vec::new(),
+    }
+}
+
+fn has_oci_selector(reference: &str) -> bool {
+    if reference.contains('@') {
+        return true;
+    }
+    let tail = reference
+        .rsplit_once('/')
+        .map_or(reference, |(_, segment)| segment);
+    tail.contains(':')
 }
 
 /// Selects the effective enabled route for one delivery audience.
@@ -316,14 +376,17 @@ impl PageSpec {
         if self.workflow == "instance-settings" {
             return "iam.admin";
         }
+        if self.workflow == "registry-danger" {
+            return "registry.configure";
+        }
         match self.key {
             "defaults" => "binding.manage",
-            "audit" | "operations" => "audit.read",
+            "audit" | "operations" | "changes" => "audit.read",
             "signing" => "keys.manage",
             "mirror" => "registry.configure",
             "publish-history" | "staged-releases" => "publish",
             "assessments" => "assessment.read",
-            "webhooks" => "members.manage",
+            "identity" | "members" | "webhooks" => "members.manage",
             "storage" => "binding.read",
             "domains" => "domain.read",
             "boundaries" => "network_policy.read",
@@ -405,6 +468,11 @@ impl ConsoleRoute {
         }
         if segments.starts_with(&["-", "caches"]) {
             if segments.len() >= 3 {
+                // Reserve `/-/caches/new` so creation bookmarks cannot resolve
+                // as a standalone cache named `new`.
+                if segments[2] == "new" {
+                    return None;
+                }
                 let cache = segments[2].to_string();
                 return resolve_page(
                     ConsoleScope::Cache {
@@ -443,6 +511,9 @@ impl ConsoleRoute {
                 );
             }
             if segments.len() >= 5 && segments[3] == "caches" {
+                if segments[4] == "new" {
+                    return None;
+                }
                 let cache = segments[4].to_string();
                 return resolve_page(
                     ConsoleScope::Cache {
@@ -1284,17 +1355,14 @@ mod tests {
         for (permissions, expected) in [
             (
                 &["read"][..],
-                &[
-                    "overview",
-                    "projects",
-                    "registries",
-                    "caches",
-                    "identity",
-                    "members",
-                ][..],
+                &["overview", "projects", "registries", "caches"][..],
             ),
             (
                 &["read", "tokens.self"][..],
+                &["overview", "projects", "registries", "caches", "tokens"][..],
+            ),
+            (
+                &["read", "members.manage"][..],
                 &[
                     "overview",
                     "projects",
@@ -1302,7 +1370,7 @@ mod tests {
                     "caches",
                     "identity",
                     "members",
-                    "tokens",
+                    "webhooks",
                 ][..],
             ),
             (
@@ -1312,8 +1380,6 @@ mod tests {
                     "projects",
                     "registries",
                     "caches",
-                    "identity",
-                    "members",
                     "sso",
                     "operations",
                     "audit",
@@ -1338,25 +1404,38 @@ mod tests {
     fn administrative_settings_match_their_read_api_permissions() {
         for (path, permission) in [
             ("/acme/main/-/settings/mirror", "registry.configure"),
+            ("/acme/main/-/settings/danger", "registry.configure"),
+            ("/acme/main/-/settings/change-requests", "audit.read"),
             ("/acme/main/-/settings/publish-history", "publish"),
             ("/acme/main/-/settings/signing-keys", "keys.manage"),
             ("/acme/main/-/settings/operations", "audit.read"),
+            ("/-/org/acme/identity-and-access", "members.manage"),
+            ("/-/org/acme/members", "members.manage"),
+            ("/-/org/acme/danger", "iam.admin"),
             ("/-/org/acme/signing-keys", "keys.manage"),
+            ("/-/org/acme/caches/main/danger", "iam.admin"),
+            ("/-/instance/identity-and-signup", "iam.admin"),
             ("/-/instance/operations", "audit.read"),
         ] {
             let route = ConsoleRoute::resolve(path).expect("settings route");
             assert_eq!(route.page.navigation_permission(), permission, "{path}");
-            assert!(!route
-                .visible_navigation(&["read".into()])
-                .contains(&route.page));
-            assert!(route
-                .visible_navigation(&["read".into(), permission.into()])
-                .contains(&route.page));
+            assert!(
+                !route
+                    .visible_navigation(&["read".into()])
+                    .contains(&route.page)
+            );
+            assert!(
+                route
+                    .visible_navigation(&["read".into(), permission.into()])
+                    .contains(&route.page)
+            );
         }
         let tokens = ConsoleRoute::resolve("/acme/main/-/settings/tokens").expect("tokens");
-        assert!(tokens
-            .visible_navigation(&["read".into(), "tokens.self".into()])
-            .contains(&tokens.page));
+        assert!(
+            tokens
+                .visible_navigation(&["read".into(), "tokens.self".into()])
+                .contains(&tokens.page)
+        );
     }
 
     #[test]
@@ -1448,14 +1527,18 @@ mod tests {
             let route = ConsoleRoute::resolve(path).expect("staging route must resolve");
             assert_eq!(route.page.workflow, "registry-staging");
             assert_eq!(route.page.navigation_permission(), "publish");
-            assert!(!route
-                .visible_navigation(&["read".into(), "registry.configure".into()])
-                .iter()
-                .any(|page| page.key == "staged-releases"));
-            assert!(route
-                .visible_navigation(&["publish".into()])
-                .iter()
-                .any(|page| page.key == "staged-releases"));
+            assert!(
+                !route
+                    .visible_navigation(&["read".into(), "registry.configure".into()])
+                    .iter()
+                    .any(|page| page.key == "staged-releases")
+            );
+            assert!(
+                route
+                    .visible_navigation(&["publish".into()])
+                    .iter()
+                    .any(|page| page.key == "staged-releases")
+            );
         }
 
         assert!(ConsoleRoute::resolve("/main/-/staged-releases").is_none());
@@ -1720,5 +1803,57 @@ mod tests {
         assert_eq!(route.page.key, "assessments");
         assert_eq!(route.page.workflow, "registry-assessments");
         assert_eq!(route.page.navigation_permission(), "assessment.read");
+    }
+
+    #[test]
+    fn reserved_cache_new_segment_does_not_resolve_as_a_cache() {
+        for path in [
+            "/-/caches/new",
+            "/-/caches/new/objects",
+            "/-/org/acme/caches/new/objects",
+        ] {
+            assert!(ConsoleRoute::resolve(path).is_none(), "accepted {path}");
+        }
+        let org_new =
+            ConsoleRoute::resolve("/-/org/acme/caches/new").expect("org cache creation route");
+        assert_eq!(org_new.page.key, "caches-new");
+    }
+
+    #[test]
+    fn container_pull_commands_for_handles_tags_digests_and_ports() {
+        assert!(container_pull_commands("   ").is_empty());
+        assert!(container_pull_commands_for("", Some("v1"), None).is_empty());
+
+        let tagged =
+            container_pull_commands_for("oci.example.test:5443/acme/base", Some("v1.2"), None);
+        assert_eq!(
+            tagged[0].command,
+            "docker pull oci.example.test:5443/acme/base:v1.2"
+        );
+        assert_eq!(
+            tagged[2].command,
+            "aos container pull oci.example.test:5443/acme/base:v1.2"
+        );
+
+        let digested = container_pull_commands_for(
+            "oci.example.test:5443/acme/base",
+            None,
+            Some("sha256:0123"),
+        );
+        assert_eq!(
+            digested[0].command,
+            "docker pull oci.example.test:5443/acme/base@sha256:0123"
+        );
+
+        // Already-qualified references are preserved verbatim.
+        let already_tagged = container_pull_commands_for(
+            "oci.example.test:5443/acme/base:v1",
+            Some("v2"),
+            Some("sha256:9999"),
+        );
+        assert_eq!(
+            already_tagged[0].command,
+            "docker pull oci.example.test:5443/acme/base:v1"
+        );
     }
 }

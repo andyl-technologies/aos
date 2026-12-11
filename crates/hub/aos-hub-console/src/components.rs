@@ -6,6 +6,7 @@
 //! [`ReviewedPlanCard`] before invoking apply.
 
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 use aos_hub_ui::HashPresentation;
 
@@ -114,12 +115,14 @@ pub fn ProviderProbeEditor(
             .unwrap_or_default(),
     );
     let advanced_json = RwSignal::new(has_unparsed_raw);
+    let probe_error = RwSignal::new(None::<String>);
 
     let sync_from_structured = move || {
         let secret = signer_secret_ref.get_untracked();
         let pubkey = public_key.get_untracked();
         if secret.trim().is_empty() && pubkey.trim().is_empty() {
             probe_ref.set(String::new());
+            probe_error.set(None);
             return;
         }
         let draft = crate::formatting::ProviderProbeDraft {
@@ -127,8 +130,17 @@ pub fn ProviderProbeEditor(
             signer_secret_ref: secret,
             public_key: pubkey,
         };
-        if let Ok(encoded) = crate::formatting::encode_provider_probe(&draft) {
-            probe_ref.set(encoded);
+        match crate::formatting::encode_provider_probe(&draft) {
+            Ok(encoded) => {
+                probe_ref.set(encoded);
+                probe_error.set(None);
+            }
+            Err(detail) => {
+                // Never retain stale valid JSON when structured fields are
+                // partially cleared or incomplete.
+                probe_ref.set(String::new());
+                probe_error.set(Some(detail));
+            }
         }
     };
 
@@ -142,17 +154,42 @@ pub fn ProviderProbeEditor(
                     on:change=move |event| {
                         let checked = event_target_checked(&event);
                         if !checked {
-                            if let Some(parsed) = crate::formatting::decode_provider_probe(&probe_ref.get_untracked()) {
+                            let raw = probe_ref.get_untracked();
+                            if raw.trim().is_empty() {
+                                signer_secret_ref.set(String::new());
+                                public_key.set(String::new());
+                                probe_error.set(None);
+                                advanced_json.set(false);
+                            } else if let Some(parsed) = crate::formatting::decode_provider_probe(&raw) {
                                 provider.set(parsed.provider);
                                 signer_secret_ref.set(parsed.signer_secret_ref);
                                 public_key.set(parsed.public_key);
+                                probe_error.set(None);
+                                advanced_json.set(false);
+                            } else {
+                                probe_error.set(Some(
+                                    "Fix or clear the raw probe JSON before switching back to structured fields."
+                                        .to_string(),
+                                ));
+                                advanced_json.set(true);
+                                if let Some(input) = event
+                                    .target()
+                                    .and_then(|target| target.dyn_into::<leptos::web_sys::HtmlInputElement>().ok())
+                                {
+                                    input.set_checked(true);
+                                }
                             }
+                        } else {
+                            probe_error.set(None);
+                            advanced_json.set(true);
                         }
-                        advanced_json.set(checked);
                     }
                 />
                 <span>"Edit raw probe JSON (advanced)"</span>
             </label>
+            {move || probe_error.get().map(|detail| view! {
+                <p class="field-note" role="alert">{detail}</p>
+            })}
             {move || if advanced_json.get() {
                 view! {
                     <label class="full-field">
@@ -162,7 +199,10 @@ pub fn ProviderProbeEditor(
                             required=required
                             placeholder=r#"{"provider":"native_file","signerSecretRef":"probe-key","publicKey":"..."}"#
                             prop:value=move || probe_ref.get()
-                            on:input=move |event| probe_ref.set(event_target_value(&event))
+                            on:input=move |event| {
+                                probe_error.set(None);
+                                probe_ref.set(event_target_value(&event));
+                            }
                         ></textarea>
                     </label>
                 }.into_any()

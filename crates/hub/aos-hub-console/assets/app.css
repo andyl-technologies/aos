@@ -778,6 +778,13 @@
   gap: 0.2rem;
 }
 
+.resource-identity > div.copy-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .resource-identity code,
 .workflow-card-heading h3,
 .workflow-card-heading code {
@@ -904,6 +911,85 @@
 
 .copy-row code {
   overflow-wrap: anywhere;
+}
+
+/* Text-labeled copy buttons share `.hash-copy` progressive enhancement so they
+ * remain hidden when `navigator.clipboard` is absent, while overriding the
+ * compact circular icon dimensions when clipboard support is available. */
+.hash-copy.copy-btn {
+  width: auto;
+  height: auto;
+  margin-left: 0;
+  padding: 0.22rem 0.55rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: 3px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 0.8rem;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hash-controls-ready .hash-copy.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hash-copy.copy-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.hash-copy.copy-btn.copied {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.record-list {
+  display: grid;
+  gap: 0;
+  margin: 0.6rem 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--rule-faint);
+}
+
+.record-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  padding: 0.55rem 0;
+  border-bottom: 1px solid var(--rule-faint);
+}
+
+.record-row > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.notice {
+  margin: 0.8rem 0;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--rule-strong);
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.notice p {
+  margin: 0.25rem 0 0;
+}
+
+.notice p:first-child {
+  margin-top: 0;
 }
 
 .upload-progress {

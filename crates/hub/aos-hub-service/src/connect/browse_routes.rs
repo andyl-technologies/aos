@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -12,9 +12,9 @@ use crate::service::RpcService;
 use crate::web::browse::{self, Rendered};
 use crate::web::host_delivery::HostRoutes;
 
-use super::routing::{private_control_response, registry_document_path, RegistryDocument};
+use super::routing::{RegistryDocument, private_control_response, registry_document_path};
 use super::transport::{
-    auth_header, error_response, from_state, send_bridge, text_plain_response, SharedState,
+    SharedState, auth_header, error_response, from_state, send_bridge, text_plain_response,
 };
 
 /// The reserved human-namespace marker segment (`/{slug}/-/…`).
@@ -22,6 +22,46 @@ use super::transport::{
 /// Browse pages and the JSON read API live under this segment so they can never
 /// be shadowed by the machine surface that owns the registry root.
 pub(super) const BROWSE_MARKER: &str = "-";
+
+/// Validates and percent-encodes one canonical slug segment for redirect URLs.
+///
+/// Rejects empty, dot, slash, backslash, and ASCII control-byte segments so
+/// constructing a `Location` header can never panic or inject header bytes.
+pub(super) fn encode_redirect_segment(segment: &str) -> Option<String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
+        return None;
+    }
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    Some(encoded)
+}
+
+fn redirect_response(status: StatusCode, location: String, no_store: bool) -> Response {
+    let Ok(location) = HeaderValue::try_from(location) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut response = status.into_response();
+    response.headers_mut().insert(header::LOCATION, location);
+    if no_store {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
 
 pub(super) fn browse_response(rendered: Rendered) -> Response {
     match rendered {
@@ -32,6 +72,8 @@ pub(super) fn browse_response(rendered: Rendered) -> Response {
                     header::CONTENT_SECURITY_POLICY,
                     "default-src 'self'; frame-ancestors 'none'",
                 ),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             body,
         )
@@ -43,8 +85,28 @@ pub(super) fn browse_response(rendered: Rendered) -> Response {
                     header::CONTENT_SECURITY_POLICY,
                     "default-src 'self'; frame-ancestors 'none'",
                 ),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 (header::CACHE_CONTROL, "private, no-store"),
                 (header::VARY, "Cookie, Authorization"),
+            ],
+            body,
+        )
+            .into_response(),
+        Rendered::ProducerHtml(body) => (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CONTENT_SECURITY_POLICY, "sandbox"),
+                (header::X_FRAME_OPTIONS, "DENY"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            body,
+        )
+            .into_response(),
+        Rendered::Text(body) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             body,
         )
@@ -80,14 +142,10 @@ pub(super) fn browse_response(rendered: Rendered) -> Response {
         )
             .into_response(),
         Rendered::Redirect(location) => {
-            axum::response::Redirect::permanent(&location).into_response()
+            redirect_response(StatusCode::PERMANENT_REDIRECT, location, false)
         }
         Rendered::TemporaryRedirect(location) => {
-            let mut response = axum::response::Redirect::temporary(&location).into_response();
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            response
+            redirect_response(StatusCode::TEMPORARY_REDIRECT, location, true)
         }
         Rendered::TooManyRequests(retry_after) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -362,7 +420,10 @@ pub(super) async fn browse_dispatch(
     apply_browse_cache_policy(&headers, response)
 }
 
-pub(super) fn documentation_selection<'a>(path: &'a str, prefix: &str) -> Option<(&'a str, &'a str, &'a str)> {
+pub(super) fn documentation_selection<'a>(
+    path: &'a str,
+    prefix: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
     let mut segments = path.strip_prefix(prefix)?.split('/');
     let package = segments.next().filter(|segment| !segment.is_empty())?;
     let version = segments.next().filter(|segment| !segment.is_empty())?;
@@ -375,298 +436,320 @@ pub(super) fn documentation_selection<'a>(path: &'a str, prefix: &str) -> Option
 
 /// Mounts static assets, crawler documents, and no-JS browse pages onto `r`.
 pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedState> {
-        // First-party static assets (`/_assets/*`) the browse pages + console
-        // link. Served from the shared router so the Worker exposes them too
-        // (otherwise its CSS/JS/fonts 404).
-        use crate::web::assets;
-        use crate::web::runtime_documentation;
-        r = r
-            .route(
-                "/-/runtime-abilities",
-                get(runtime_documentation::viewer).post(runtime_documentation::preview),
-            )
-            .route(
-                "/-/api/runtime-documentation",
-                post(runtime_documentation::inspect),
-            )
-            .route(
-                "/_assets/runtime-documentation.js",
-                get(runtime_documentation::script),
-            )
-            .route("/_assets/style.css", get(assets::stylesheet))
-            .route("/_assets/app.js", get(assets::app_js))
-            .route("/_assets/theme.js", get(assets::theme_js))
-            .route("/_assets/{asset}", get(assets::console_asset))
-            .route("/_assets/geist-sans-variable.woff2", get(assets::font_sans))
-            .route("/_assets/geist-mono-variable.woff2", get(assets::font_mono))
-            .route("/_assets/OFL.txt", get(assets::font_license));
-        // Crawler-control and LLM-summary documents, served from the shared
-        // router so both shells expose identical output. The per-registry forms gate on
-        // public visibility inside the service (a non-public registry's document
-        // is a `404`). Each is `text/plain` with a one-hour cache.
-        r = r
-            .route(
-                "/robots.txt",
-                get(|State(state): State<SharedState>| {
-                    let svc = from_state(state);
-                    send_bridge(async move {
-                        match svc.serve_root_robots().await {
-                            Ok(body) => text_plain_response(body),
-                            Err(err) => error_response(&err),
-                        }
-                    })
-                }),
-            )
-            .route(
-                "/llms.txt",
-                get(|State(state): State<SharedState>| {
-                    let svc = from_state(state);
-                    send_bridge(async move {
-                        match svc.serve_root_llms().await {
-                            Ok(body) => text_plain_response(body),
-                            Err(err) => error_response(&err),
-                        }
-                    })
-                }),
-            )
-            .route(
-                "/{slug}/robots.txt",
-                get(
-                    |State(state): State<SharedState>, Path(slug): Path<String>| {
-                        let svc = from_state(state);
-                        send_bridge(async move {
-                            match svc.serve_registry_robots(&slug).await {
-                                Ok(Some(body)) => text_plain_response(body),
-                                Ok(None) => StatusCode::NOT_FOUND.into_response(),
-                                Err(err) => error_response(&err),
-                            }
-                        })
-                    },
-                ),
-            )
-            .route(
-                "/{slug}/llms.txt",
-                get(
-                    |State(state): State<SharedState>, Path(slug): Path<String>| {
-                        let svc = from_state(state);
-                        send_bridge(async move {
-                            match svc.serve_registry_llms(&slug).await {
-                                Ok(Some(body)) => text_plain_response(body),
-                                Ok(None) => StatusCode::NOT_FOUND.into_response(),
-                                Err(err) => error_response(&err),
-                            }
-                        })
-                    },
-                ),
-            );
-        // The no-JS browse surface: the hub home, the `/{slug}/-/…` pages, and
-        // the `/{slug}/-/api/…` JSON read API. The reserved `/-/` namespace is
-        // control-plane-only and cannot be shadowed by a route. The
-        // bare `/{slug}/-/` registry-home route is registered
-        // alongside the `/{slug}/-/{*rest}` wildcard because axum does not match
-        // an empty `{*rest}` capture.
-        r = r.route(
-            "/",
-            get(
-                |State(state): State<SharedState>,
-                 headers: HeaderMap,
-                 host_routes: Option<Extension<HostRoutes>>,
-                 uri: axum::http::Uri| {
-                    let svc = from_state(state);
-                    send_bridge(async move {
-                        let q = browse::BrowseQuery::parse(uri.query());
-                        let host_routes = host_routes.map(|Extension(routes)| routes);
-                        let response = browse_page_response(
-                            browse::home(&svc, &headers, &q, host_routes.as_ref()).await,
-                        );
-                        apply_browse_cache_policy(&headers, response)
-                    })
-                },
-            ),
-        );
-        // `/{slug}` (no trailing slash) permanently redirects to `/{slug}/` so
-        // the registry root has one canonical, slash-terminated URL.
-        r = r.route(
-            "/{slug}",
-            get(|headers: HeaderMap, Path(slug): Path<String>| {
+    // First-party static assets (`/_assets/*`) the browse pages + console
+    // link. Served from the shared router so the Worker exposes them too
+    // (otherwise its CSS/JS/fonts 404).
+    use crate::web::assets;
+    use crate::web::runtime_documentation;
+    r = r
+        .route(
+            "/-/runtime-abilities",
+            get(runtime_documentation::viewer).post(runtime_documentation::preview),
+        )
+        .route(
+            "/-/api/runtime-documentation",
+            post(runtime_documentation::inspect),
+        )
+        .route(
+            "/_assets/runtime-documentation.js",
+            get(runtime_documentation::script),
+        )
+        .route("/_assets/style.css", get(assets::stylesheet))
+        .route("/_assets/app.js", get(assets::app_js))
+        .route("/_assets/theme.js", get(assets::theme_js))
+        .route("/_assets/{asset}", get(assets::console_asset))
+        .route("/_assets/geist-sans-variable.woff2", get(assets::font_sans))
+        .route("/_assets/geist-mono-variable.woff2", get(assets::font_mono))
+        .route("/_assets/OFL.txt", get(assets::font_license));
+    // Crawler-control and LLM-summary documents, served from the shared
+    // router so both shells expose identical output. The per-registry forms gate on
+    // public visibility inside the service (a non-public registry's document
+    // is a `404`). Each is `text/plain` with a one-hour cache.
+    r = r
+        .route(
+            "/robots.txt",
+            get(|State(state): State<SharedState>| {
+                let svc = from_state(state);
                 send_bridge(async move {
-                    let response = browse_response(Rendered::Redirect(format!("/{slug}/")));
-                    apply_browse_cache_policy(&headers, response)
+                    match svc.serve_root_robots().await {
+                        Ok(body) => text_plain_response(body),
+                        Err(err) => error_response(&err),
+                    }
                 })
             }),
-        );
-        r = r.route(
-            "/{org}/{registry}",
+        )
+        .route(
+            "/llms.txt",
+            get(|State(state): State<SharedState>| {
+                let svc = from_state(state);
+                send_bridge(async move {
+                    match svc.serve_root_llms().await {
+                        Ok(body) => text_plain_response(body),
+                        Err(err) => error_response(&err),
+                    }
+                })
+            }),
+        )
+        .route(
+            "/{slug}/robots.txt",
             get(
-                |State(state): State<SharedState>,
-                 headers: HeaderMap,
-                 Path((org, registry)): Path<(String, String)>| {
+                |State(state): State<SharedState>, Path(slug): Path<String>| {
                     let svc = from_state(state);
                     send_bridge(async move {
-                        let slug = format!("{org}/{registry}");
-                        let (response, restricted) = match svc.db.registry_by_slug(&slug).await {
-                            Ok(Some(registry)) => {
-                                let response =
-                                    browse_response(Rendered::Redirect(format!("/{slug}/")));
-                                (
-                                    response,
-                                    registry.visibility != "public" && registry.org_id.is_some(),
-                                )
-                            }
-                            Ok(None) => (StatusCode::NOT_FOUND.into_response(), false),
-                            Err(_) => (StatusCode::SERVICE_UNAVAILABLE.into_response(), false),
-                        };
-                        apply_browse_resource_cache_policy(&headers, response, restricted)
+                        match svc.serve_registry_robots(&slug).await {
+                            Ok(Some(body)) => text_plain_response(body),
+                            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                            Err(err) => error_response(&err),
+                        }
+                    })
+                },
+            ),
+        )
+        .route(
+            "/{slug}/llms.txt",
+            get(
+                |State(state): State<SharedState>, Path(slug): Path<String>| {
+                    let svc = from_state(state);
+                    send_bridge(async move {
+                        match svc.serve_registry_llms(&slug).await {
+                            Ok(Some(body)) => text_plain_response(body),
+                            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                            Err(err) => error_response(&err),
+                        }
                     })
                 },
             ),
         );
-        // The registry home is served both at `/{slug}/` (the canonical,
-        // slash-terminated root the rich pages link to) and at the marker form
-        // `/{slug}/-/`; both dispatch to the registry-home browse read, which
-        // content-negotiates HTML vs the machine `index.html` pointer.
-        let registry_home = |State(state): State<SharedState>,
-                             headers: HeaderMap,
-                             host_routes: Option<Extension<HostRoutes>>,
-                             Path(slug): Path<String>,
-                             uri: axum::http::Uri| {
-            let svc = from_state(state);
-            send_bridge(browse_dispatch(
-                svc,
-                headers,
-                slug,
-                String::new(),
-                uri.query().map(str::to_owned),
-                host_routes.map(|Extension(routes)| routes),
-            ))
-        };
-        r = r.route("/{slug}/", get(registry_home));
-        r = r.route(&format!("/{{slug}}/{BROWSE_MARKER}/"), get(registry_home));
-        r = r.route(
-            &format!("/{{slug}}/{BROWSE_MARKER}/{{*rest}}"),
-            get(
-                |State(state): State<SharedState>,
-                 headers: HeaderMap,
-                 host_routes: Option<Extension<HostRoutes>>,
-                 Path((slug, rest)): Path<(String, String)>,
-                 uri: axum::http::Uri| {
-                    let svc = from_state(state);
-                    send_bridge(browse_dispatch(
-                        svc,
-                        headers,
-                        slug,
-                        rest,
-                        uri.query().map(str::to_owned),
-                        host_routes.map(|Extension(routes)| routes),
-                    ))
-                },
-            ),
-        );
-        let organization_registry_home =
+    // The no-JS browse surface: the hub home, the `/{slug}/-/…` pages, and
+    // the `/{slug}/-/api/…` JSON read API. The reserved `/-/` namespace is
+    // control-plane-only and cannot be shadowed by a route. The
+    // bare `/{slug}/-/` registry-home route is registered
+    // alongside the `/{slug}/-/{*rest}` wildcard because axum does not match
+    // an empty `{*rest}` capture.
+    r = r.route(
+        "/",
+        get(
             |State(state): State<SharedState>,
              headers: HeaderMap,
              host_routes: Option<Extension<HostRoutes>>,
-             Path((org, registry)): Path<(String, String)>,
+             uri: axum::http::Uri| {
+                let svc = from_state(state);
+                send_bridge(async move {
+                    let q = browse::BrowseQuery::parse(uri.query());
+                    let host_routes = host_routes.map(|Extension(routes)| routes);
+                    let response = browse_page_response(
+                        browse::home(&svc, &headers, &q, host_routes.as_ref()).await,
+                    );
+                    apply_browse_cache_policy(&headers, response)
+                })
+            },
+        ),
+    );
+    // `/{slug}` (no trailing slash) permanently redirects to `/{slug}/` so
+    // the registry root has one canonical, slash-terminated URL.
+    r = r.route(
+        "/{slug}",
+        get(|headers: HeaderMap, Path(slug): Path<String>| {
+            send_bridge(async move {
+                let Some(encoded) = encode_redirect_segment(&slug) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                let response = browse_response(Rendered::Redirect(format!("/{encoded}/")));
+                apply_browse_cache_policy(&headers, response)
+            })
+        }),
+    );
+    r = r.route(
+        "/{org}/{registry}",
+        get(
+            |State(state): State<SharedState>,
+             headers: HeaderMap,
+             Path((org, registry)): Path<(String, String)>| {
+                let svc = from_state(state);
+                send_bridge(async move {
+                    let (Some(encoded_org), Some(encoded_registry)) = (
+                        encode_redirect_segment(&org),
+                        encode_redirect_segment(&registry),
+                    ) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    let slug = format!("{org}/{registry}");
+                    let redirect_location = format!("/{encoded_org}/{encoded_registry}/");
+                    let (response, restricted) = match svc.db.registry_by_slug(&slug).await {
+                        Ok(Some(registry)) => {
+                            if browse::can_read_registry(&svc, &registry, &headers).await {
+                                (
+                                    browse_response(Rendered::Redirect(redirect_location)),
+                                    registry.visibility != "public",
+                                )
+                            } else {
+                                (StatusCode::NOT_FOUND.into_response(), false)
+                            }
+                        }
+                        Ok(None) => match svc.db.binary_cache_by_slug(&slug).await {
+                            Ok(Some(cache)) => {
+                                if browse::can_read_cache(&svc, &cache, &headers).await {
+                                    (
+                                        browse_response(Rendered::Redirect(redirect_location)),
+                                        cache.visibility != "public",
+                                    )
+                                } else {
+                                    (StatusCode::NOT_FOUND.into_response(), false)
+                                }
+                            }
+                            Ok(None) => (StatusCode::NOT_FOUND.into_response(), false),
+                            Err(_) => (StatusCode::SERVICE_UNAVAILABLE.into_response(), false),
+                        },
+                        Err(_) => (StatusCode::SERVICE_UNAVAILABLE.into_response(), false),
+                    };
+                    apply_browse_resource_cache_policy(&headers, response, restricted)
+                })
+            },
+        ),
+    );
+    // The registry home is served both at `/{slug}/` (the canonical,
+    // slash-terminated root the rich pages link to) and at the marker form
+    // `/{slug}/-/`; both dispatch to the registry-home browse read, which
+    // content-negotiates HTML vs the machine `index.html` pointer.
+    let registry_home = |State(state): State<SharedState>,
+                         headers: HeaderMap,
+                         host_routes: Option<Extension<HostRoutes>>,
+                         Path(slug): Path<String>,
+                         uri: axum::http::Uri| {
+        let svc = from_state(state);
+        send_bridge(browse_dispatch(
+            svc,
+            headers,
+            slug,
+            String::new(),
+            uri.query().map(str::to_owned),
+            host_routes.map(|Extension(routes)| routes),
+        ))
+    };
+    r = r.route("/{slug}/", get(registry_home));
+    r = r.route(&format!("/{{slug}}/{BROWSE_MARKER}/"), get(registry_home));
+    r = r.route(
+        &format!("/{{slug}}/{BROWSE_MARKER}/{{*rest}}"),
+        get(
+            |State(state): State<SharedState>,
+             headers: HeaderMap,
+             host_routes: Option<Extension<HostRoutes>>,
+             Path((slug, rest)): Path<(String, String)>,
+             uri: axum::http::Uri| {
+                let svc = from_state(state);
+                send_bridge(browse_dispatch(
+                    svc,
+                    headers,
+                    slug,
+                    rest,
+                    uri.query().map(str::to_owned),
+                    host_routes.map(|Extension(routes)| routes),
+                ))
+            },
+        ),
+    );
+    let organization_registry_home = |State(state): State<SharedState>,
+                                      headers: HeaderMap,
+                                      host_routes: Option<Extension<HostRoutes>>,
+                                      Path((org, registry)): Path<(String, String)>,
+                                      uri: axum::http::Uri| {
+        let svc = from_state(state);
+        send_bridge(browse_dispatch(
+            svc,
+            headers,
+            format!("{org}/{registry}"),
+            String::new(),
+            uri.query().map(str::to_owned),
+            host_routes.map(|Extension(routes)| routes),
+        ))
+    };
+    r = r.route("/{org}/{registry}/", get(organization_registry_home));
+    r = r.route(
+        &format!("/{{org}}/{{registry}}/{BROWSE_MARKER}/"),
+        get(organization_registry_home),
+    );
+    r = r.route(
+        &format!("/{{org}}/{{registry}}/{BROWSE_MARKER}/{{*rest}}"),
+        get(
+            |State(state): State<SharedState>,
+             headers: HeaderMap,
+             host_routes: Option<Extension<HostRoutes>>,
+             Path((org, registry, rest)): Path<(String, String, String)>,
              uri: axum::http::Uri| {
                 let svc = from_state(state);
                 send_bridge(browse_dispatch(
                     svc,
                     headers,
                     format!("{org}/{registry}"),
-                    String::new(),
+                    rest,
                     uri.query().map(str::to_owned),
                     host_routes.map(|Extension(routes)| routes),
                 ))
-            };
-        r = r.route("/{org}/{registry}/", get(organization_registry_home));
-        r = r.route(
-            &format!("/{{org}}/{{registry}}/{BROWSE_MARKER}/"),
-            get(organization_registry_home),
-        );
-        r = r.route(
-            &format!("/{{org}}/{{registry}}/{BROWSE_MARKER}/{{*rest}}"),
-            get(
-                |State(state): State<SharedState>,
-                 headers: HeaderMap,
-                 host_routes: Option<Extension<HostRoutes>>,
-                 Path((org, registry, rest)): Path<(String, String, String)>,
-                 uri: axum::http::Uri| {
-                    let svc = from_state(state);
-                    send_bridge(browse_dispatch(
-                        svc,
-                        headers,
-                        format!("{org}/{registry}"),
-                        rest,
-                        uri.query().map(str::to_owned),
-                        host_routes.map(|Extension(routes)| routes),
-                    ))
-                },
-            ),
-        );
-        // Project-nested registry slugs have arbitrary depth. Axum wildcard
-        // routes overlap the explicit one- and two-segment browse routes, so
-        // unmatched GETs are decoded here after those more-specific routes
-        // have had first refusal. Delivery middleware still handles machine
-        // paths before routing; this fallback owns only nested registry homes
-        // and the reserved `/-/` browse namespace.
-        r = r.fallback(
-            |State(state): State<SharedState>,
-             method: Method,
-             headers: HeaderMap,
-             host_routes: Option<Extension<HostRoutes>>,
-             uri: axum::http::Uri| {
-                let svc = from_state(state);
-                let host_routes = host_routes.map(|Extension(routes)| routes);
-                send_bridge(async move {
-                    if method != Method::GET {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-                    let nested = uri.path().trim_start_matches('/');
-                    if let Some((slug, document)) = registry_document_path(nested) {
-                        return match document {
-                            RegistryDocument::Robots => match svc.serve_registry_robots(slug).await
-                            {
-                                Ok(Some(body)) => text_plain_response(body),
-                                Ok(None) => StatusCode::NOT_FOUND.into_response(),
-                                Err(err) => error_response(&err),
-                            },
-                            RegistryDocument::Llms => match svc.serve_registry_llms(slug).await {
-                                Ok(Some(body)) => text_plain_response(body),
-                                Ok(None) => StatusCode::NOT_FOUND.into_response(),
-                                Err(err) => error_response(&err),
-                            },
-                        };
-                    }
-                    let marker = format!("/{BROWSE_MARKER}/");
-                    if let Some((slug, rest)) = nested.split_once(&marker) {
-                        if slug.is_empty() || !slug.contains('/') {
-                            return StatusCode::NOT_FOUND.into_response();
-                        }
-                        return browse_dispatch(
-                            svc,
-                            headers,
-                            slug.to_string(),
-                            rest.to_string(),
-                            uri.query().map(str::to_owned),
-                            host_routes,
-                        )
-                        .await;
-                    }
-                    let Some(slug) = nested.strip_suffix('/').filter(|slug| slug.contains('/'))
-                    else {
-                        return StatusCode::NOT_FOUND.into_response();
+            },
+        ),
+    );
+    // Project-nested registry slugs have arbitrary depth. Axum wildcard
+    // routes overlap the explicit one- and two-segment browse routes, so
+    // unmatched GETs are decoded here after those more-specific routes
+    // have had first refusal. Delivery middleware still handles machine
+    // paths before routing; this fallback owns only nested registry homes
+    // and the reserved `/-/` browse namespace.
+    r = r.fallback(
+        |State(state): State<SharedState>,
+         method: Method,
+         headers: HeaderMap,
+         host_routes: Option<Extension<HostRoutes>>,
+         uri: axum::http::Uri| {
+            let svc = from_state(state);
+            let host_routes = host_routes.map(|Extension(routes)| routes);
+            send_bridge(async move {
+                if method != Method::GET {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let nested = uri.path().trim_start_matches('/');
+                if let Some((slug, document)) = registry_document_path(nested) {
+                    return match document {
+                        RegistryDocument::Robots => match svc.serve_registry_robots(slug).await {
+                            Ok(Some(body)) => text_plain_response(body),
+                            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                            Err(err) => error_response(&err),
+                        },
+                        RegistryDocument::Llms => match svc.serve_registry_llms(slug).await {
+                            Ok(Some(body)) => text_plain_response(body),
+                            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                            Err(err) => error_response(&err),
+                        },
                     };
-                    browse_dispatch(
+                }
+                let marker = format!("/{BROWSE_MARKER}/");
+                if let Some((slug, rest)) = nested.split_once(&marker) {
+                    if slug.is_empty() || !slug.contains('/') {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    return browse_dispatch(
                         svc,
                         headers,
                         slug.to_string(),
-                        String::new(),
+                        rest.to_string(),
                         uri.query().map(str::to_owned),
                         host_routes,
                     )
-                    .await
-                })
-            },
-        );
+                    .await;
+                }
+                let Some(slug) = nested.strip_suffix('/').filter(|slug| slug.contains('/')) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                browse_dispatch(
+                    svc,
+                    headers,
+                    slug.to_string(),
+                    String::new(),
+                    uri.query().map(str::to_owned),
+                    host_routes,
+                )
+                .await
+            })
+        },
+    );
     r
 }

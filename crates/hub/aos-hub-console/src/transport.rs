@@ -10,11 +10,10 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gloo_net::http::Request;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 const SESSION_TOKEN_PATH: &str = "/-/auth/session-token";
-const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 
 /// One authenticated, memory-only browser API client.
 #[derive(Clone)]
@@ -66,17 +65,19 @@ impl ApiClient {
         target: &aos_hub_api::direct_upload::DirectCapabilitiesTarget,
     ) -> Result<Option<aos_hub_api::direct_upload::DirectUploadCapabilities>, TransportError> {
         use aos_hub_api::direct_upload::{
-            decode_direct_control, encode_direct_control, DirectGetCapabilities,
+            DirectGetCapabilities, decode_direct_control, encode_direct_control,
         };
         let mut bearer = self.session_guard().access_token.clone();
         let mut policy = self.upload_policy_for(&bearer).await?;
         if policy.is_none() {
-            let refreshed = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let refreshed = self.refresh_browser_session().await?;
             bearer = refreshed.access_token.clone();
             *self.session_guard() = refreshed;
             policy = self.upload_policy_for(&bearer).await?;
         }
-        let policy = policy.ok_or(TransportError::SessionExpired)?;
+        let Some(policy) = policy else {
+            return Err(expire_session_and_redirect());
+        };
         if policy.is_legacy() {
             return Ok(None);
         }
@@ -99,7 +100,7 @@ impl ApiClient {
                 },
             )
             .map_err(|_| TransportError::SessionExpired)?;
-        let (status, response) = send.await?;
+        let (status, response, _retry_after) = send.await?;
         if status != 200 {
             return Err(TransportError::DirectUpload(
                 "Required upload discovery is unavailable; no file bytes were sent",
@@ -128,12 +129,14 @@ impl ApiClient {
         let mut bearer = self.session_guard().access_token.clone();
         let mut policy = self.upload_policy_for(&bearer).await?;
         if policy.is_none() {
-            let session = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let session = self.refresh_browser_session().await?;
             bearer = session.access_token.clone();
             *self.session_guard() = session;
             policy = self.upload_policy_for(&bearer).await?;
         }
-        let policy = policy.ok_or(TransportError::SessionExpired)?;
+        let Some(policy) = policy else {
+            return Err(expire_session_and_redirect());
+        };
         Ok(policy
             .actor()
             .map(|(deployment, principal)| (deployment.into(), principal.into())))
@@ -195,16 +198,19 @@ impl ApiClient {
                         |proven| send_bounded_connect(path, proven, &body, limit),
                     )
                     .map_err(|_| TransportError::SessionExpired)?;
-                let (status, reply) = send.await?;
+                let (status, reply, retry_after) = send.await?;
                 if status == 200 {
                     return serde_json::from_slice(&reply).map_err(|_| {
                         TransportError::DirectUpload("The publication reply is invalid")
                     });
                 }
                 if status != 401 {
-                    return Err(TransportError::DirectUpload(
+                    let detail = parsed_bytes_error_detail(
+                        &reply,
+                        retry_after.as_deref(),
                         "Publication admission was refused; original progress was preserved",
-                    ));
+                    );
+                    return Err(TransportError::Http { status, detail });
                 }
                 *self
                     .upload_policy
@@ -212,12 +218,12 @@ impl ApiClient {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             }
             if attempt == 1 {
-                return Err(TransportError::SessionExpired);
+                return Err(expire_session_and_redirect());
             }
-            let session = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let session = self.refresh_browser_session().await?;
             *self.session_guard() = session;
         }
-        Err(TransportError::SessionExpired)
+        Err(expire_session_and_redirect())
     }
 
     /// Marks only this clone's old upload path for exact-bearer policy checks.
@@ -241,7 +247,7 @@ impl ApiClient {
         if let Some(policy) = cached.filter(|policy| policy.matches(bearer, &origin, now)) {
             return Ok(Some(policy));
         }
-        let (status, response) =
+        let (status, response, _retry_after) =
             send_direct_connect(aos_hub_api::IDENTITY_SERVICE_WHO_AM_I_PATH, bearer, b"{}").await?;
         if status == 401 {
             return Ok(None);
@@ -288,16 +294,18 @@ impl ApiClient {
         let refreshed = policy.is_none();
         if refreshed {
             if !allow_refresh {
-                return Err(TransportError::SessionExpired);
+                return Err(expire_session_and_redirect());
             }
-            // The bounded policy readback itself observed an actual401. Refresh
+            // The bounded policy readback itself observed an actual 401. Refresh
             // before sending any body, sharing the existing one-refresh budget.
-            let session = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let session = self.refresh_browser_session().await?;
             bearer = session.access_token.clone();
             *self.session_guard() = session;
             policy = self.upload_policy_for(&bearer).await?;
         }
-        let policy = policy.ok_or(TransportError::SessionExpired)?;
+        let Some(policy) = policy else {
+            return Err(expire_session_and_redirect());
+        };
         if !policy.is_legacy() {
             return Err(TransportError::DirectUpload(
                 "Current actor requires direct upload; legacy bytes were not sent",
@@ -381,13 +389,11 @@ impl ApiClient {
         let mut result = self
             .send_direct_as_actor(path, &bearer, &body, actor)
             .await?;
-        if result.is_none() || result.as_ref().is_some_and(|(status, _)| *status == 401) {
-            let refreshed = exchange_browser_session(&self.csrf, &current_browser_route())
-                .await
-                .map_err(|_| TransportError::SessionExpired)?;
+        if result.is_none() || result.as_ref().is_some_and(|(status, _, _)| *status == 401) {
+            let refreshed = self.refresh_browser_session().await?;
             bearer = refreshed.access_token.clone();
             *self.session_guard() = refreshed;
-            // Even an unchanged JWT must reprove the policy after an actual401.
+            // Even an unchanged JWT must reprove the policy after an actual 401.
             *self
                 .direct_actor_proof
                 .lock()
@@ -396,15 +402,19 @@ impl ApiClient {
                 .send_direct_as_actor(path, &bearer, &body, actor)
                 .await?;
         }
-        let (status, response) = result.ok_or(TransportError::SessionExpired)?;
+        let Some((status, response, retry_after)) = result else {
+            return Err(expire_session_and_redirect());
+        };
         if status == 401 {
-            return Err(TransportError::SessionExpired);
+            return Err(expire_session_and_redirect());
         }
         if !(200..300).contains(&status) {
-            return Err(TransportError::Http {
-                status,
-                detail: "Direct upload control was refused; original progress was preserved".into(),
-            });
+            let detail = parsed_bytes_error_detail(
+                &response,
+                retry_after.as_deref(),
+                "Direct upload control was refused; original progress was preserved",
+            );
+            return Err(TransportError::Http { status, detail });
         }
         decode_direct_control(&response).map_err(|_| {
             TransportError::DirectUpload("The Hub returned invalid direct upload metadata")
@@ -421,7 +431,7 @@ impl ApiClient {
             &str,
             &aos_hub_api::direct_upload::DirectCapabilitiesTarget,
         )>,
-    ) -> Result<Option<(u16, Vec<u8>)>, TransportError> {
+    ) -> Result<Option<(u16, Vec<u8>, Option<String>)>, TransportError> {
         let Some((deployment, principal, target)) = actor else {
             // Unscoped calls are discovery only, never a mutation escape hatch.
             if path != aos_hub_api::DIRECT_UPLOAD_SERVICE_GET_CAPABILITIES_PATH {
@@ -433,7 +443,7 @@ impl ApiClient {
             .actor_proof_for(bearer, deployment, principal, target)
             .await?
         else {
-            // Only an actual401 may invoke the single legitimate refresh budget.
+            // Only an actual 401 may invoke the single legitimate refresh budget.
             return Ok(None);
         };
         if let Some(original) = &self.direct_capabilities {
@@ -464,8 +474,8 @@ impl ApiClient {
         target: &aos_hub_api::direct_upload::DirectCapabilitiesTarget,
     ) -> Result<Option<crate::direct_upload_model::DirectActorProof>, TransportError> {
         use aos_hub_api::direct_upload::{
-            decode_direct_control, encode_direct_control, DirectGetCapabilities,
-            DirectUploadCapabilities,
+            DirectGetCapabilities, DirectUploadCapabilities, decode_direct_control,
+            encode_direct_control,
         };
         let now = direct_browser_now().map_err(|_| TransportError::SessionExpired)?;
         let cached = self
@@ -482,7 +492,7 @@ impl ApiClient {
             target: target.clone(),
         })
         .map_err(|_| TransportError::InvalidPath)?;
-        let (code, bytes) = send_direct_connect(
+        let (code, bytes, _retry_after) = send_direct_connect(
             aos_hub_api::DIRECT_UPLOAD_SERVICE_GET_CAPABILITIES_PATH,
             bearer,
             &discovery,
@@ -571,7 +581,7 @@ impl ApiClient {
                 _ => {
                     return Err(TransportError::DirectUpload(
                         "The provider grant contains unsupported browser headers",
-                    ))
+                    ));
                 }
             }
         }
@@ -614,19 +624,6 @@ impl ApiClient {
             ));
         }
         Ok(etag)
-    }
-
-    /// Constructs a client around one synthetic session for pure UI tests.
-    #[cfg(test)]
-    pub(crate) fn for_test(session: aos_hub_api::BrowserSessionTokenResponse) -> Self {
-        Self {
-            csrf: "test-csrf".to_string(),
-            session: Arc::new(Mutex::new(session)),
-            direct_actor_proof: Arc::new(Mutex::new(None)),
-            direct_capabilities: None,
-            upload_policy: Arc::new(Mutex::new(None)),
-            require_legacy_upload_policy: false,
-        }
     }
 
     /// Exchanges the ambient browser session for one short-lived API bearer.
@@ -692,24 +689,26 @@ impl ApiClient {
         let send = self.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
             send_connect(path, proven, &request_body)
         })?;
-        let (mut status, mut response_body) = send.await?;
+        let (mut status, mut response_body, mut retry_after) = send.await?;
         if status == 401 && !refreshed {
-            let refreshed = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let refreshed = self.refresh_browser_session().await?;
             *self.session_guard() = refreshed;
             let (bearer, policy, _) = self.legacy_upload_snapshot(false).await?;
             let send = self.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
                 send_connect(path, proven, &request_body)
             })?;
-            (status, response_body) = send.await?;
+            (status, response_body, retry_after) = send.await?;
         }
         if status == 401 {
-            redirect_to_login()?;
-            return Err(TransportError::SessionExpired);
+            return Err(expire_session_and_redirect());
         }
         if !(200..300).contains(&status) {
             return Err(TransportError::Http {
                 status,
-                detail: bounded_detail(&response_body),
+                detail: crate::formatting::parse_connect_error_detail(
+                    &response_body,
+                    retry_after.as_deref(),
+                ),
             });
         }
         serde_json::from_str(&response_body)
@@ -774,25 +773,29 @@ impl ApiClient {
         let send = client.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
             send_publication_upload(upload_url, proven, file)
         })?;
-        let mut status = send.await?;
+        let (mut status, mut response_body, mut retry_after) = send.await?;
         if status == 401 && !refreshed {
-            let session = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let session = self.refresh_browser_session().await?;
             *client.session_guard() = session;
             let (bearer, policy, _) = client.legacy_upload_snapshot(false).await?;
             let send = client.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
                 send_publication_upload(upload_url, proven, file)
             })?;
-            status = send.await?;
+            (status, response_body, retry_after) = send.await?;
         }
         if status == 401 {
-            redirect_to_login()?;
-            return Err(TransportError::SessionExpired);
+            return Err(expire_session_and_redirect());
         }
         if !(200..300).contains(&status) {
-            return Err(TransportError::Http {
-                status,
-                detail: "publication upload was rejected".to_string(),
-            });
+            let detail = if response_body.trim().is_empty() {
+                "publication upload was rejected".to_string()
+            } else {
+                crate::formatting::parse_connect_error_detail(
+                    &response_body,
+                    retry_after.as_deref(),
+                )
+            };
+            return Err(TransportError::Http { status, detail });
         }
         Ok(())
     }
@@ -817,24 +820,26 @@ impl ApiClient {
         let send = self.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
             send_cache_upload(upload_url, same_origin.then_some(proven), body)
         })?;
-        let (mut status, mut response) = send.await?;
+        let (mut status, mut response, mut retry_after) = send.await?;
         if same_origin && status == 401 && !refreshed {
-            let refreshed = exchange_browser_session(&self.csrf, &current_browser_route()).await?;
+            let refreshed = self.refresh_browser_session().await?;
             *self.session_guard() = refreshed;
             let (bearer, policy, _) = self.legacy_upload_snapshot(false).await?;
             let send = self.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
                 send_cache_upload(upload_url, Some(proven), body)
             })?;
-            (status, response) = send.await?;
+            (status, response, retry_after) = send.await?;
         }
         if same_origin && status == 401 {
-            redirect_to_login()?;
-            return Err(TransportError::SessionExpired);
+            return Err(expire_session_and_redirect());
         }
         if !(200..300).contains(&status) {
             return Err(TransportError::Http {
                 status,
-                detail: bounded_detail(&response),
+                detail: crate::formatting::parse_connect_error_detail(
+                    &response,
+                    retry_after.as_deref(),
+                ),
             });
         }
         if !expects_part {
@@ -848,6 +853,18 @@ impl ApiClient {
         serde_json::from_str(&response)
             .map(Some)
             .map_err(|error| TransportError::Json(error.to_string()))
+    }
+
+    async fn refresh_browser_session(
+        &self,
+    ) -> Result<aos_hub_api::BrowserSessionTokenResponse, TransportError> {
+        match exchange_browser_session(&self.csrf, &current_browser_route()).await {
+            Ok(session) => Ok(session),
+            Err(TransportError::SessionExpired | TransportError::Http { status: 401, .. }) => {
+                Err(expire_session_and_redirect())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn session_guard(&self) -> MutexGuard<'_, aos_hub_api::BrowserSessionTokenResponse> {
@@ -885,6 +902,7 @@ async fn exchange_browser_session(
         .await
         .map_err(|error| TransportError::Request(error.to_string()))?;
     let status = response.status();
+    let retry_after = response.headers().get("retry-after");
     let body = response
         .text()
         .await
@@ -892,7 +910,7 @@ async fn exchange_browser_session(
     if !(200..300).contains(&status) {
         return Err(TransportError::Http {
             status,
-            detail: bounded_detail(&body),
+            detail: crate::formatting::parse_connect_error_detail(&body, retry_after.as_deref()),
         });
     }
     let session: aos_hub_api::BrowserSessionTokenResponse =
@@ -911,7 +929,7 @@ async fn send_connect(
     path: &str,
     bearer: &str,
     body: &str,
-) -> Result<(u16, String), TransportError> {
+) -> Result<(u16, String, Option<String>), TransportError> {
     let response = Request::post(path)
         .header("authorization", &format!("Bearer {bearer}"))
         .header(
@@ -926,18 +944,19 @@ async fn send_connect(
         .await
         .map_err(|error| TransportError::Request(error.to_string()))?;
     let status = response.status();
+    let retry_after = response.headers().get("retry-after");
     let body = response
         .text()
         .await
         .map_err(|error| TransportError::Response(error.to_string()))?;
-    Ok((status, body))
+    Ok((status, body, retry_after))
 }
 
 async fn send_direct_connect(
     path: &str,
     bearer: &str,
     body: &[u8],
-) -> Result<(u16, Vec<u8>), TransportError> {
+) -> Result<(u16, Vec<u8>, Option<String>), TransportError> {
     send_bounded_connect(
         path,
         bearer,
@@ -952,7 +971,7 @@ async fn send_bounded_connect(
     bearer: &str,
     body: &[u8],
     maximum_response_bytes: usize,
-) -> Result<(u16, Vec<u8>), TransportError> {
+) -> Result<(u16, Vec<u8>, Option<String>), TransportError> {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen_futures::JsFuture;
     let init = web_sys::RequestInit::new();
@@ -994,6 +1013,7 @@ async fn send_bounded_connect(
     .dyn_into::<web_sys::Response>()
     .map_err(|_| TransportError::DirectUpload("The upload control response was invalid"))?;
     let status = response.status();
+    let retry_after = response.headers().get("retry-after").ok().flatten();
     let stream = response.body().ok_or(TransportError::DirectUpload(
         "The upload control response omitted its bounded body",
     ))?;
@@ -1043,7 +1063,7 @@ async fn send_bounded_connect(
         output.extend(chunk.to_vec());
     }
     reader.complete = true;
-    Ok((status, output))
+    Ok((status, output, retry_after))
 }
 
 // Cancel the browser-owned Fetch before its enclosing transfer releases the
@@ -1082,7 +1102,7 @@ async fn send_publication_upload(
     upload_url: &str,
     bearer: &str,
     file: &web_sys::File,
-) -> Result<u16, TransportError> {
+) -> Result<(u16, String, Option<String>), TransportError> {
     let response = Request::put(upload_url)
         .header("authorization", &format!("Bearer {bearer}"))
         .header("content-type", "application/octet-stream")
@@ -1091,14 +1111,21 @@ async fn send_publication_upload(
         .send()
         .await
         .map_err(|error| TransportError::Request(error.to_string()))?;
-    Ok(response.status())
+    let status = response.status();
+    let retry_after = response.headers().get("retry-after");
+    let body = if (200..300).contains(&status) {
+        String::new()
+    } else {
+        response.text().await.unwrap_or_default()
+    };
+    Ok((status, body, retry_after))
 }
 
 async fn send_cache_upload(
     upload_url: &str,
     bearer: Option<&str>,
     body: &web_sys::Blob,
-) -> Result<(u16, String), TransportError> {
+) -> Result<(u16, String, Option<String>), TransportError> {
     let mut request = Request::put(upload_url).header("content-type", "application/octet-stream");
     if let Some(bearer) = bearer {
         request = request.header("authorization", &format!("Bearer {bearer}"));
@@ -1110,45 +1137,20 @@ async fn send_cache_upload(
         .await
         .map_err(|error| TransportError::Request(error.to_string()))?;
     let status = response.status();
+    let retry_after = response.headers().get("retry-after");
     let body = response
         .text()
         .await
         .map_err(|error| TransportError::Response(error.to_string()))?;
-    Ok((status, body))
+    Ok((status, body, retry_after))
 }
 
 fn validate_cache_upload_url(upload_url: &str) -> Result<(bool, bool), TransportError> {
-    let parsed =
-        leptos::web_sys::Url::new(upload_url).map_err(|_| TransportError::InvalidUploadUrl)?;
-    if !matches!(parsed.protocol().as_str(), "http:" | "https:")
-        || !parsed.username().is_empty()
-        || !parsed.password().is_empty()
-        || !parsed.hash().is_empty()
-    {
-        return Err(TransportError::InvalidUploadUrl);
-    }
     let origin = leptos::web_sys::window()
         .and_then(|window| window.location().origin().ok())
         .ok_or(TransportError::InvalidUploadUrl)?;
-    if parsed.origin() != origin {
-        return Ok((false, false));
-    }
-    let path = parsed.pathname();
-    let object_prefix = "/aos.hub.v1.BinaryCacheService/UploadObject/";
-    let part_prefix = "/aos.hub.v1.BinaryCacheService/UploadPart/";
-    let is_object = path
-        .strip_prefix(object_prefix)
-        .is_some_and(|suffix| !suffix.is_empty());
-    let is_part = path
-        .strip_prefix(part_prefix)
-        .is_some_and(|suffix| !suffix.is_empty());
-    if is_object || is_part {
-        if !parsed.search().is_empty() {
-            return Err(TransportError::InvalidUploadUrl);
-        }
-        return Ok((true, is_part));
-    }
-    Ok((false, false))
+    crate::formatting::validate_cache_upload_url_against_origin(upload_url, &origin)
+        .map_err(|_| TransportError::InvalidUploadUrl)
 }
 
 fn validate_publication_upload_url(upload_url: &str) -> Result<(), TransportError> {
@@ -1182,26 +1184,49 @@ fn validate_publication_upload_url(upload_url: &str) -> Result<(), TransportErro
     Ok(())
 }
 
+/// Builds `/login?next=<encoded_current_path>` for the active browser route.
+pub(crate) fn login_redirect_href() -> String {
+    let Some(window) = leptos::web_sys::window() else {
+        return "/login".to_string();
+    };
+    let location = window.location();
+    let Ok(mut next) = location.pathname() else {
+        return "/login".to_string();
+    };
+    if let Ok(search) = location.search() {
+        next.push_str(&search);
+    }
+    if let Ok(hash) = location.hash() {
+        next.push_str(&hash);
+    }
+    let encoded = js_sys::encode_uri_component(&next);
+    format!("/login?next={encoded}")
+}
+
 fn redirect_to_login() -> Result<(), TransportError> {
     let window = leptos::web_sys::window().ok_or(TransportError::SessionExpired)?;
-    let location = window.location();
-    let mut next = location
-        .pathname()
-        .map_err(|_| TransportError::SessionExpired)?;
-    next.push_str(
-        &location
-            .search()
-            .map_err(|_| TransportError::SessionExpired)?,
-    );
-    next.push_str(
-        &location
-            .hash()
-            .map_err(|_| TransportError::SessionExpired)?,
-    );
-    let encoded = js_sys::encode_uri_component(&next);
-    location
-        .set_href(&format!("/login?next={encoded}"))
+    window
+        .location()
+        .set_href(&login_redirect_href())
         .map_err(|_| TransportError::SessionExpired)
+}
+
+fn expire_session_and_redirect() -> TransportError {
+    let _ = redirect_to_login();
+    TransportError::SessionExpired
+}
+
+fn parsed_bytes_error_detail(
+    bytes: &[u8],
+    retry_after: Option<&str>,
+    fallback: &'static str,
+) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    if raw.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        crate::formatting::parse_connect_error_detail(&raw, retry_after)
+    }
 }
 
 /// Failure returned by the browser transport boundary.
@@ -1251,45 +1276,7 @@ pub enum TransportError {
 }
 
 fn is_generated_connect_path(path: &str) -> bool {
-    aos_hub_api::EXPECTED_CONNECT_PATHS.contains(&path)
-}
-
-fn bounded_detail(body: &str) -> String {
-    let mut detail = body
-        .chars()
-        .filter(|character| !character.is_control() || *character == ' ')
-        .take(MAX_ERROR_BODY_BYTES)
-        .collect::<String>();
-    if detail.is_empty() {
-        detail = "request rejected".to_string();
-    }
-    detail
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_connect_requests_use_the_required_protocol_version() {
-        assert_eq!(
-            aos_hub_api::CONNECT_PROTOCOL_VERSION_HEADER,
-            "connect-protocol-version"
-        );
-        assert_eq!(aos_hub_api::CONNECT_PROTOCOL_VERSION, "1");
-    }
-
-    #[test]
-    fn connect_paths_are_closed_and_error_details_are_bounded() {
-        assert!(is_generated_connect_path(
-            "/aos.hub.v1.IdentityService/WhoAmI"
-        ));
-        assert!(!is_generated_connect_path("https://example.test/steal"));
-        assert!(!is_generated_connect_path("/aos.hub.v1.X/Method?token=x"));
-        assert_eq!(bounded_detail("bad\nrequest"), "badrequest");
-        assert_eq!(bounded_detail("\n\r"), "request rejected");
-        assert_eq!(bounded_detail(&"x".repeat(20_000)).len(), 16_384);
-    }
+    crate::console_models::is_generated_connect_path(path)
 }
 
 /// Returns a local capability preflight time without asserting server qualification.

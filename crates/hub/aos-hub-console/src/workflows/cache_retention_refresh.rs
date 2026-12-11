@@ -6,6 +6,7 @@
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::prelude::*;
 
+use crate::cache_models::operation_failure_message;
 use crate::components::{InlineError, ReviewedPlanCard};
 use crate::mutation::{PendingPlan, idempotency_key};
 use crate::transport::ApiClient;
@@ -94,6 +95,7 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
             return;
         };
         let client = client.clone();
+        error.set(None);
         busy.set(true);
         spawn_local(async move {
             match client
@@ -103,7 +105,16 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
                 )
                 .await
             {
-                Ok(_) => crate::app::refresh(),
+                Ok(response) => {
+                    if let Some(detail) =
+                        operation_failure_message(&response, "Refresh all retention")
+                    {
+                        pending.set(None);
+                        error.set(Some(detail));
+                    } else {
+                        crate::app::refresh();
+                    }
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -114,7 +125,7 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
         <section class="panel resource-panel">
             <div class="section-heading">
                 <div><p class="section-kicker">"Re-resolve signed catalogs"</p><h2>"Refresh every subscription"</h2></div>
-                <span>"Root generation "<code>{version}</code></span>
+                <span>"GC state version "<code>{version}</code></span>
             </div>
             <p>"Creates one operation that resolves every subscription and atomically advances the cache root generation."</p>
             <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_plan>"Review refresh all"</button>

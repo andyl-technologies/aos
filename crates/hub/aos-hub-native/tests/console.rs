@@ -7,19 +7,19 @@
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::{mint_csrf_token, AuthState};
+use aos_hub_native::auth::extract::{AuthState, mint_csrf_token};
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::auth::session::COOKIE_NAME;
 use aos_hub_native::db::Database;
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use aos_hub_service::web::assets::console_bootstrap_name;
 use aos_hub_service::web::assets::console_css_name;
 use aos_hub_service::web::assets::console_js_name;
 use aos_hub_service::web::assets::console_wasm_name;
-use aos_hub_service::web::console::route_manifest;
 use aos_hub_service::web::console::ConsoleRouteMatched;
+use aos_hub_service::web::console::route_manifest;
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt as _;
 
 const TEST_JWT_SECRET: &[u8] = b"console-test-secret-32-byte-key!!";
@@ -246,7 +246,10 @@ async fn canonical_management_links_serve_one_authenticated_shell() {
 
     let anonymous = send(&app, "GET", "/-/instance", None, None).await;
     assert_eq!(anonymous.status, StatusCode::SEE_OTHER);
-    assert_eq!(anonymous.location.as_deref(), Some("/login"));
+    assert_eq!(
+        anonymous.location.as_deref(),
+        Some("/login?next=%2F-%2Finstance")
+    );
 
     let cookie = login(&app, &db, "console@example.com").await;
     for path in [
@@ -452,9 +455,11 @@ async fn login_session_exchange_and_logout_preserve_identity_boundary() {
         .as_array()
         .expect("route permissions are an array");
     assert!(permissions.iter().any(|permission| permission == "read"));
-    assert!(permissions
-        .iter()
-        .any(|permission| permission == "iam.admin"));
+    assert!(
+        permissions
+            .iter()
+            .any(|permission| permission == "iam.admin")
+    );
 
     let logout = send(&app, "POST", "/logout", Some(&cookie), Some("")).await;
     assert_eq!(logout.status, StatusCode::FORBIDDEN);

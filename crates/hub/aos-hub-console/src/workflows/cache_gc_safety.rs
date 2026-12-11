@@ -8,8 +8,9 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
+use crate::cache_models::{GC_PLAN_PREVIEW_LIMIT, format_plan_candidates_summary};
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::formatting::format_utc_timestamp;
+use crate::formatting::{format_bytes, format_utc_timestamp};
 use crate::mutation::{PendingPlan, idempotency_key};
 use crate::transport::ApiClient;
 
@@ -46,7 +47,7 @@ fn GcPlanInspector(
     selected: RwSignal<Option<aos_hub_api::CacheGcPlan>>,
 ) -> impl IntoView {
     let plan_id = RwSignal::new(String::new());
-    let plan = RwSignal::new(None::<aos_hub_api::CacheGcPlan>);
+    let loaded_id = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let on_submit = move |event: SubmitEvent| {
@@ -58,7 +59,7 @@ fn GcPlanInspector(
         }
         let client = client.clone();
         let cache_id = cache_id.clone();
-        plan.set(None);
+        loaded_id.set(None);
         selected.set(None);
         error.set(None);
         busy.set(true);
@@ -72,8 +73,8 @@ fn GcPlanInspector(
             {
                 Ok(response) => match response.plan {
                     Some(value) => {
-                        selected.set(Some(value.clone()));
-                        plan.set(Some(value));
+                        loaded_id.set(Some(value.plan_id.clone()));
+                        selected.set(Some(value));
                     }
                     None => error.set(Some("The Hub omitted the GC plan".to_string())),
                 },
@@ -99,13 +100,25 @@ fn GcPlanInspector(
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Load exact plan"</button></div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || plan.get().map(|plan| view! { <GcPlanDetail plan=plan/> })}
+            {move || loaded_id.get().map(|id| view! {
+                <p class="muted" role="status">
+                    "Loaded candidate plan "<code>{id}</code>". The exact manifest is displayed above in Plan a sweep."
+                </p>
+            })}
         </section>
     }
 }
 
 #[component]
 pub(super) fn GcPlanDetail(plan: aos_hub_api::CacheGcPlan) -> impl IntoView {
+    let candidate_summary = format_plan_candidates_summary(&plan.candidates);
+    let total_candidates = plan.candidates.len();
+    let total_actions = plan.placement_actions.len();
+    let visible_candidates = RwSignal::new(GC_PLAN_PREVIEW_LIMIT);
+    let visible_actions = RwSignal::new(GC_PLAN_PREVIEW_LIMIT);
+    let candidates = StoredValue::new(plan.candidates);
+    let placement_actions = StoredValue::new(plan.placement_actions);
+
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
@@ -119,26 +132,70 @@ pub(super) fn GcPlanDetail(plan: aos_hub_api::CacheGcPlan) -> impl IntoView {
                 <div><span>"Topology"</span><code>{plan.topology_version}</code></div>
                 <div><span>"Expires"</span><strong>{format_utc_timestamp(plan.expires_at, "no expiry")}</strong></div>
             </div>
-            <h4>{format!("{} object candidates", plan.candidates.len())}</h4>
-            <div class="compact-list">
-                {plan.candidates.into_iter().map(|candidate| view! {
-                    <div class="compact-list-row">
-                        <HashValue value=candidate.store_hash/>
-                        <span>{format!("{} logical bytes", candidate.logical_bytes)}</span>
-                        {(!candidate.blocking_reasons.is_empty()).then(|| view! {
-                            <span>{format!("blocked: {}", candidate.blocking_reasons.join(", "))}</span>
-                        })}
+            <h4>{candidate_summary}</h4>
+            {move || {
+                let limit = visible_candidates.get();
+                let slice = candidates.with_value(|all| {
+                    all.iter().take(limit).cloned().collect::<Vec<_>>()
+                });
+                let shown = slice.len();
+                let remaining = total_candidates.saturating_sub(shown);
+                view! {
+                    <div class="compact-list">
+                        {slice.into_iter().map(|candidate| view! {
+                            <div class="compact-list-row">
+                                <HashValue value=candidate.store_hash/>
+                                <span>{format_bytes(candidate.logical_bytes)}</span>
+                                {(!candidate.blocking_reasons.is_empty()).then(|| view! {
+                                    <span>{format!("blocked: {}", candidate.blocking_reasons.join(", "))}</span>
+                                })}
+                            </div>
+                        }).collect_view()}
                     </div>
-                }).collect_view()}
-            </div>
-            <h4>{format!("{} placement actions", plan.placement_actions.len())}</h4>
-            <div class="compact-list">
-                {plan.placement_actions.into_iter().map(|action| view! {
-                    <div class="compact-list-row">
-                        <code>{action.placement_id}</code><span>{action.action}</span><HashValue value=action.store_hash/>
+                    {(remaining > 0).then(|| view! {
+                        <div class="form-actions">
+                            <span class="muted">{format!("Showing {shown} of {total_candidates} candidates ({remaining} more).")}</span>
+                            <button
+                                class="table-action"
+                                type="button"
+                                on:click=move |_| visible_candidates.update(|n| *n = n.saturating_add(GC_PLAN_PREVIEW_LIMIT))
+                            >
+                                {format!("Show next {}", remaining.min(GC_PLAN_PREVIEW_LIMIT))}
+                            </button>
+                        </div>
+                    })}
+                }
+            }}
+            <h4>{format!("{total_actions} placement action{}", if total_actions == 1 { "" } else { "s" })}</h4>
+            {move || {
+                let limit = visible_actions.get();
+                let slice = placement_actions.with_value(|all| {
+                    all.iter().take(limit).cloned().collect::<Vec<_>>()
+                });
+                let shown = slice.len();
+                let remaining = total_actions.saturating_sub(shown);
+                view! {
+                    <div class="compact-list">
+                        {slice.into_iter().map(|action| view! {
+                            <div class="compact-list-row">
+                                <code>{action.placement_id}</code><span>{action.action}</span><HashValue value=action.store_hash/>
+                            </div>
+                        }).collect_view()}
                     </div>
-                }).collect_view()}
-            </div>
+                    {(remaining > 0).then(|| view! {
+                        <div class="form-actions">
+                            <span class="muted">{format!("Showing {shown} of {total_actions} placement actions ({remaining} more).")}</span>
+                            <button
+                                class="table-action"
+                                type="button"
+                                on:click=move |_| visible_actions.update(|n| *n = n.saturating_add(GC_PLAN_PREVIEW_LIMIT))
+                            >
+                                {format!("Show next {}", remaining.min(GC_PLAN_PREVIEW_LIMIT))}
+                            </button>
+                        </div>
+                    })}
+                }
+            }}
             {(!plan.coverage_failures.is_empty()).then(|| view! {
                 <div class="warning-list">
                     <h4>"Coverage failures"</h4>

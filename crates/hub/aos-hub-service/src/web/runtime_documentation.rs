@@ -5,10 +5,10 @@
 
 use aos_module_docs::runtime::RuntimeDocument;
 use axum::body::Bytes;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 
-use super::console_render::{page_with_session, SessionIndicator, StateLine};
+use super::console_render::{SessionIndicator, StateLine, page_with_session};
 
 /// Limits documents so URL-encoded forms, including `document=`, fit the request ceiling.
 pub const VIEWER_DOCUMENT_BYTES: usize = (crate::connect::CONNECT_REQUEST_BODY_LIMIT_BYTES - 9) / 3;
@@ -55,13 +55,29 @@ fn page(content: &str) -> String {
 
 /// Serves the native document import page.
 pub async fn viewer() -> Response {
-    Html(page("")).into_response()
+    (
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; frame-ancestors 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        Html(page("")),
+    )
+        .into_response()
 }
 
 /// Serves the progressive file-picker enhancement.
 pub async fn script() -> Response {
     (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
         SCRIPT,
     )
         .into_response()
@@ -94,7 +110,15 @@ pub async fn preview(body: Bytes) -> Response {
     };
     (
         status,
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; frame-ancestors 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         Html(page(&content)),
     )
         .into_response()

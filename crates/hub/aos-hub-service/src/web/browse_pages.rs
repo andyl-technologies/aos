@@ -30,14 +30,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::stack::StackNode;
+use crate::web::console_render::Pager;
+use crate::web::console_render::SessionIndicator;
+use crate::web::console_render::StateLine;
 use crate::web::console_render::ago;
 use crate::web::console_render::live_table;
 use crate::web::console_render::page_with_session;
 use crate::web::console_render::table_raw_headers;
 use crate::web::console_render::urlencode;
-use crate::web::console_render::Pager;
-use crate::web::console_render::SessionIndicator;
-use crate::web::console_render::StateLine;
 use crate::web::host_delivery::HostDelivery;
 use crate::web::host_delivery::HostRoutes;
 use crate::web::release_browse::ReleaseContext;
@@ -124,7 +124,11 @@ pub(crate) fn registry_nav_at_release(slug: &str, active: &str, release: Option<
         let href = release
             .map(|value| format!("{href}?release={}", urlencode(value)))
             .unwrap_or(href);
-        let current = if key == active { " aria-current=\"page\"" } else { "" };
+        let current = if key == active {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
         let _ = write!(
             nav,
             "<a href=\"{}\"{}{}>{}</a>",
@@ -192,8 +196,9 @@ impl RegistrySetup {
             // stable URL.
             vec![url.trim_end_matches('/').to_string()]
         } else {
+            // In Nix, lower priority numbers take precedence (default 40).
             let mut ordered: Vec<&(String, u32)> = caches.iter().collect();
-            ordered.sort_by_key(|(_, priority)| std::cmp::Reverse(*priority));
+            ordered.sort_by_key(|(_, priority)| *priority);
             ordered
                 .into_iter()
                 .map(|(url, _)| url.trim_end_matches('/').to_string())
@@ -401,12 +406,12 @@ pub fn instance_home(
         })
         .collect();
 
-    // No page-title <h1>: the masthead/title already say "registries".
     let mut body = String::new();
+    body.push_str("<h1 class=\"sr-only\">Registries</h1>\n");
     let _ = writeln!(
         body,
         "<form method=\"get\" data-live><input type=\"search\" name=\"q\" value=\"{}\" \
-         placeholder=\"search registries\"> <button>search</button></form>",
+         placeholder=\"search registries\" aria-label=\"Search registries\"> <button>search</button></form>",
         escape(query.unwrap_or("")),
     );
     // The count is always rendered (JS updates it live as you type); with JS
@@ -423,8 +428,8 @@ pub fn instance_home(
     let _ = writeln!(body, "<p class=\"dim\" data-live-count>{count}</p>");
     if rows.is_empty() {
         body.push_str(
-            "<p class=\"dim\">No registries registered. Add one with \
-             <code>aos-hub registry add &lt;slug&gt; &lt;url&gt;</code>.</p>",
+            "<p class=\"dim\">No registries registered yet. Sign in to create a registry \
+             in the Hub console or configure one with <code>aos hub</code>.</p>",
         );
     } else if body_rows.is_empty() {
         body.push_str("<p class=\"dim\">No registries match.</p>");
@@ -928,7 +933,11 @@ pub fn package_index(
                             "<a class=\"platform-pill\" title=\"Filter by platform: {}\" href=\"/{}/-/packages?{}filter={}\">{}</a>",
                             escape(platform),
                             escape(slug),
-                            if snapshot_query.is_empty() { "".to_string() } else { format!("{}&", snapshot_query) },
+                            if snapshot_query.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{snapshot_query}&amp;")
+                            },
                             urlencode(&format!("platform == \"{platform}\"")),
                             escape(platform),
                         )
@@ -945,7 +954,11 @@ pub fn package_index(
                     "<a class=\"license-pill\" title=\"Filter by license: {}\" href=\"/{}/-/packages?{}filter={}\">{}</a>",
                     escape(&p.license),
                     escape(slug),
-                    if snapshot_query.is_empty() { "".to_string() } else { format!("{}&", snapshot_query) },
+                    if snapshot_query.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{snapshot_query}&amp;")
+                    },
                     urlencode(&format!("license == \"{}\"", p.license)),
                     escape(license_pill_label(&p.license)),
                 )
@@ -954,7 +967,7 @@ pub fn package_index(
                 format!(
                     "<a href=\"/{}/-/packages/{}{}\">{}</a>",
                     escape(slug),
-                    escape(&p.name),
+                    urlencode(&p.name),
                     snapshot.map(|value| format!("?release={}", urlencode(value))).unwrap_or_default(),
                     escape(&p.name),
                 ),
@@ -1043,12 +1056,16 @@ pub fn package_index(
                     parameters.push(snapshot_query.clone());
                 }
                 if let Some((column, direction)) = sort {
-                    parameters.push(format!("sort={}&dir={}", column.token(), direction.token()));
+                    parameters.push(format!(
+                        "sort={}&amp;dir={}",
+                        column.token(),
+                        direction.token()
+                    ));
                 }
                 if parameters.is_empty() {
                     String::new()
                 } else {
-                    format!("?{}", parameters.join("&"))
+                    format!("?{}", parameters.join("&amp;"))
                 }
             },
         );
@@ -1417,16 +1434,20 @@ pub fn package_page(
         if closure.dependencies.is_empty() {
             body.push_str("<p class=\"dim\">No runtime dependencies recorded.</p>\n");
         } else {
+            let release_suffix = snapshot
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("?release={}", urlencode(value)))
+                .unwrap_or_default();
             body.push_str("<ul class=\"deps\">\n");
             for dep in &closure.dependencies {
                 match (&dep.name, &dep.version) {
                     (Some(name), version) => {
                         let _ = write!(
                             body,
-                            "<li><a href=\"/{}/-/packages/{}?release={}\">{}</a>",
+                            "<li><a href=\"/{}/-/packages/{}{}\">{}</a>",
                             escape(slug),
                             urlencode(name),
-                            urlencode(snapshot.unwrap_or_default()),
+                            release_suffix,
                             escape(name),
                         );
                         if let Some(version) = version {
@@ -1447,14 +1468,18 @@ pub fn package_page(
         if closure.reverse.is_empty() {
             body.push_str("<p class=\"dim\">No packages in this registry require it.</p>\n");
         } else {
+            let release_suffix = snapshot
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("?release={}", urlencode(value)))
+                .unwrap_or_default();
             body.push_str("<ul class=\"deps\">\n");
             for (name, version) in &closure.reverse {
                 let _ = writeln!(
                     body,
-                    "<li><a href=\"/{}/-/packages/{}?release={}\">{}</a> <span class=\"dim\">{}</span></li>",
+                    "<li><a href=\"/{}/-/packages/{}{}\">{}</a> <span class=\"dim\">{}</span></li>",
                     escape(slug),
                     urlencode(name),
-                    urlencode(snapshot.unwrap_or_default()),
+                    release_suffix,
                     escape(name),
                     escape(version),
                 );
@@ -1504,8 +1529,10 @@ pub fn package_page(
     }
 
     // Raw metadata: a no-JS native disclosure showing the underlying index
-    // record, so the page never hides the data it renders.
-    body.push_str("<details class=\"raw-metadata\">\n<summary>Raw metadata</summary>\n<pre>");
+    // record and integrity hashes, targeted by the `#integrity` section link.
+    body.push_str(
+        "<section id=\"integrity\"><details class=\"raw-metadata\">\n<summary>Raw metadata</summary>\n<pre>",
+    );
     let _ = writeln!(body, "name         {}", escape(&detail.name));
     let _ = writeln!(body, "description  {}", escape(&detail.description));
     let _ = writeln!(body, "license      {}", escape(&detail.license));
@@ -1534,7 +1561,7 @@ pub fn package_page(
             }
         }
     }
-    body.push_str("</pre>\n</details>\n");
+    body.push_str("</pre>\n</details></section>\n");
 
     page_with_session(
         &detail.name,
@@ -1580,7 +1607,7 @@ pub fn cache_home(
     policy: Option<&aos_hub_db::db::CacheGcPolicyRecord>,
     subscription_count: usize,
     root_count: usize,
-    external_url: &str,
+    cache_url: &str,
     pubkey: Option<&str>,
     started: Instant,
     session: &SessionIndicator,
@@ -1631,7 +1658,7 @@ pub fn cache_home(
     );
 
     body.push_str("<h2>Use this cache</h2>\n");
-    let base = external_url.trim_end_matches('/');
+    let substituter_url = cache_url.trim_end_matches('/');
     // A signed cache also needs its public key pinned as a trusted key.
     let trusted_line = match pubkey {
         Some(key) => format!("  extra-trusted-public-keys = {}\n", escape(key)),
@@ -1639,9 +1666,8 @@ pub fn cache_home(
     };
     let _ = write!(
         body,
-        "<pre>nix.conf:\n  extra-substituters = {}/{}\n{}</pre>\n",
-        escape(base),
-        escape(slug),
+        "<pre>nix.conf:\n  extra-substituters = {}\n{}</pre>\n",
+        escape(substituter_url),
         trusted_line,
     );
 
@@ -1772,18 +1798,8 @@ pub fn cache_object(
         body,
         "<p><a href=\"/{}/-/closure/{}\">full transitive closure →</a></p>",
         escape(slug),
-        escape(&object.store_hash),
+        urlencode(&object.store_hash),
     );
-    // The NAR explorer is a native-hub feature (it decompresses + parses the
-    // archive); on a worker deployment this link downloads the NAR instead.
-    if !object.nar_url.is_empty() {
-        let _ = writeln!(
-            body,
-            "<p><a href=\"/{}/{}?explore=1\">explore NAR files →</a></p>",
-            escape(slug),
-            escape(&object.nar_url),
-        );
-    }
     page_with_session(
         &format!("{} · {slug}", object.store_name),
         &[
@@ -1861,7 +1877,7 @@ pub fn channel_grid_pre(channel: &ChannelSummary) -> String {
     for row in 0..16 {
         for col in 0..16 {
             let bucket = row * 16 + col;
-            let cell = match channel.partitions[bucket].as_deref() {
+            let cell = match channel.partitions.get(bucket).and_then(|p| p.as_deref()) {
                 Some(release) => {
                     let i = class_for
                         .get(release)
@@ -1911,9 +1927,9 @@ pub fn channel_page(
     started: Instant,
     session: &SessionIndicator,
 ) -> String {
+    use crate::web::release_pages::ROLLOUT_PALETTE;
     use crate::web::release_pages::rollout_distribution;
     use crate::web::release_pages::rollout_shares;
-    use crate::web::release_pages::ROLLOUT_PALETTE;
     let slug = &registry.slug;
     let release_link = |release: &str| {
         format!(
@@ -1994,7 +2010,11 @@ pub fn channel_page(
     if let Some(raw) = bucket_query {
         match parse_bucket(raw) {
             Some(bucket) => {
-                let target = match channel.partitions[bucket as usize].as_deref() {
+                let target = match channel
+                    .partitions
+                    .get(bucket as usize)
+                    .and_then(|p| p.as_deref())
+                {
                     Some(release) => format!(
                         "release <strong>{}</strong> · <a href=\"/{}/-/images?release={}\">images</a>",
                         release_link(release),
@@ -2023,7 +2043,7 @@ pub fn channel_page(
     // title carries the exact mapping for hover and assistive readers.
     body.push_str("<section class=\"bucket-map\"><h2>Bucket map</h2><div class=\"partition-grid\" role=\"img\" aria-label=\"256 rollout buckets coloured by release\">");
     for bucket in 0..256usize {
-        let (class, title) = match channel.partitions[bucket].as_deref() {
+        let (class, title) = match channel.partitions.get(bucket).and_then(|p| p.as_deref()) {
             Some(release) => (
                 format!(
                     "r{}",
@@ -2087,7 +2107,7 @@ pub fn channels_index(
                 format!(
                     "<a href=\"/{}/-/channels/{}\">{}</a>",
                     escape(slug),
-                    escape(&channel.name),
+                    urlencode(&channel.name),
                     escape(&channel.name),
                 ),
                 channel.frontier.as_deref().map_or_else(
@@ -2291,7 +2311,7 @@ pub fn images_page(
     }
     let query = normalize(browse.query);
     let needle = query.map(str::to_lowercase);
-    let release = context.selected();
+    let release = context.selected().or_else(|| normalize(browse.release));
     let channel = normalize(browse.channel);
     let architecture = normalize(browse.architecture);
     let format = normalize(browse.format);
@@ -2319,7 +2339,7 @@ pub fn images_page(
     });
     let mut rows = Vec::new();
     for image in sorted {
-        if context.selected().is_none() && !context.is_all() {
+        if release.is_none() && !context.is_all() {
             continue;
         }
         let channel_names = channels
@@ -2519,18 +2539,31 @@ pub fn images_page(
         ("vmware".to_string(), "VMware".to_string()),
         ("hyper-v".to_string(), "Hyper-V".to_string()),
     ];
+    let release_hidden = context
+        .query_value()
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            format!(
+                "<input type=\"hidden\" name=\"release\" value=\"{}\">",
+                escape(value)
+            )
+        })
+        .unwrap_or_default();
+    let clear_href = match context.query_value().filter(|value| !value.is_empty()) {
+        Some(value) => format!("/{}/-/images?release={}", escape(slug), urlencode(value)),
+        None => format!("/{}/-/images", escape(slug)),
+    };
     let _ = write!(
         body,
         "<form method=\"get\" data-live class=\"catalog-filters\" role=\"search\" aria-label=\"Search images\">\
-         <input type=\"hidden\" name=\"release\" value=\"{}\">\
+         {}\
          <div class=\"catalog-search\"><label>Search<input type=\"search\" name=\"q\" value=\"{}\" \
          placeholder=\"Package, checksum, or filename\"></label><button type=\"submit\">Search</button>\
-         <a href=\"/{}/-/images?release={}\">Clear filters</a></div>\
+         <a href=\"{}\">Clear filters</a></div>\
          <div class=\"catalog-filter-fields\">{}{}{}{}</div></form>",
-        escape(context.query_value().unwrap_or("")),
+        release_hidden,
         escape(browse.query.unwrap_or("")),
-        escape(slug),
-        urlencode(context.query_value().unwrap_or("")),
+        clear_href,
         catalog_select(
             "channel",
             "Channel",
@@ -2647,10 +2680,18 @@ pub fn releases_page(
                 ),
                 hash_value(&release.commit_oid),
                 match &release.signer {
-                    Some(signer) => format!(
-                        "<span class=\"ok\">✓ signed</span> <span class=\"dim\">{}…</span>",
-                        escape(&signer[..signer.len().min(20)]),
-                    ),
+                    Some(signer) => {
+                        let prefix: String = signer.chars().take(20).collect();
+                        let ellipsis = if signer.chars().nth(20).is_some() {
+                            "…"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "<span class=\"ok\">✓ signed</span> <span class=\"dim\">{}{ellipsis}</span>",
+                            escape(&prefix),
+                        )
+                    }
                     None => "<span class=\"dim\">unverified</span>".to_string(),
                 },
                 if release.pack_present {
@@ -2904,9 +2945,9 @@ mod tests {
 
     fn indexed_image(format: &str, release: &str) -> IndexedSystemImage {
         use aos_registry_format::manifest::{
-            immutable_image_contract_object_key, immutable_image_object_key,
             ImageArtifactContractDocumentReference, ImageArtifactContractReference,
-            ImageCompression, ImageDelivery,
+            ImageCompression, ImageDelivery, immutable_image_contract_object_key,
+            immutable_image_object_key,
         };
 
         let (sha256, extension, media_type, targets) = match format {
@@ -3150,7 +3191,9 @@ mod tests {
             &anon(),
         );
         assert!(html.contains("Download with APM"));
-        assert!(html.contains("apm image download aos-system --registry demo-2026.08 --format raw"));
+        assert!(
+            html.contains("apm image download aos-system --registry demo-2026.08 --format raw")
+        );
         assert!(html.contains("--tag 2026.08"));
         assert!(html.contains("Pins this release."));
         assert!(html.contains("aos image download --hub=https://hub.example --registry=demo --package=aos-system --release=2026.08 --architecture=x86_64 --format=raw"));
@@ -3887,7 +3930,9 @@ mod tests {
         assert!(html.contains("page 2 of 3"));
         // Pagination preserves the filter + sort across the prev/next links
         // (HTML-escaped in the href, with `page` appended last).
-        assert!(html.contains("filter=license+%3D%3D+MIT&amp;sort=closure&amp;dir=desc&amp;page=1"));
+        assert!(
+            html.contains("filter=license+%3D%3D+MIT&amp;sort=closure&amp;dir=desc&amp;page=1")
+        );
         assert!(html.contains("&amp;page=3"));
 
         // A single page in default order renders no pager and a clean count.
@@ -4048,5 +4093,143 @@ mod tests {
         assert!(html.contains("https://a"));
         assert!(html.contains("https://b"));
         assert!(html.contains("https://c"));
+    }
+
+    #[test]
+    fn registry_setup_orders_nix_substituters_by_ascending_priority() {
+        let setup = RegistrySetup::new(
+            &registry(),
+            None,
+            None,
+            &[
+                ("https://slow.example/".to_string(), 60),
+                ("https://fast.example/".to_string(), 10),
+                ("https://mid.example/".to_string(), 40),
+            ],
+        );
+        assert_eq!(
+            setup.substituters,
+            vec![
+                "https://fast.example".to_string(),
+                "https://mid.example".to_string(),
+                "https://slow.example".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn channel_renderers_tolerate_short_partitions_without_panicking() {
+        let short = ChannelSummary {
+            name: "edge".into(),
+            frontier: Some("2026.9.0".into()),
+            partitions: vec![Some("2026.9.0".into()), None],
+        };
+        let grid = channel_grid_pre(&short);
+        assert!(grid.contains("class=\"partition-grid\""));
+
+        let page = channel_page(
+            &registry(),
+            None,
+            &short,
+            None,
+            Some("255"),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(page.contains("unassigned"), "{page}");
+    }
+
+    #[test]
+    fn releases_page_handles_multibyte_utf8_signer_without_panicking() {
+        let rel = ReleaseRow {
+            semver: "2026.9.0".into(),
+            commit_oid: "1".repeat(64),
+            tag_oid: "2".repeat(64),
+            signer: Some("🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑extra".into()),
+            tagged_at: Some(1_700_000_000),
+            pack_present: true,
+        };
+        let html = releases_page(
+            &registry(),
+            None,
+            &[rel],
+            &[],
+            &[],
+            1,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(html.contains("✓ signed"));
+    }
+
+    #[test]
+    fn cache_object_omits_dead_nar_explorer_link() {
+        let cache = aos_hub_db::db::BinaryCache {
+            id: 1,
+            stable_id: "cache:01900000-0000-7000-8000-000000000001".into(),
+            scope_key: "cache:01900000-0000-7000-8000-000000000001".into(),
+            owner_scope_key: "instance".into(),
+            org_id: None,
+            slug: "acme-cache".into(),
+            name: "Acme Cache".into(),
+            visibility: "public".into(),
+            priority: 40,
+            compression: "zstd".into(),
+            want_mass_query: true,
+            resource_version: 1,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            deleted_at: None,
+            purge_after: None,
+        };
+        let object = aos_hub_db::db::CacheObjectRecord {
+            id: 1,
+            cache_id: 1,
+            store_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            store_name: "pkg-1.0".into(),
+            narinfo_surface_object_id: 10,
+            nar_surface_object_id: 11,
+            nar_url: "nar/abc.nar.zst".into(),
+            compression: "zstd".into(),
+            nar_hash: "sha256:0000".into(),
+            nar_size: 100,
+            file_hash: "sha256:1111".into(),
+            file_size: 80,
+            deriver: None,
+            signature: None,
+            content_address: None,
+            references: Vec::new(),
+            published_at: 1_700_000_000,
+            last_access_observed_at: None,
+            resource_version: 1,
+        };
+        let html = cache_object(&cache, &object, Instant::now(), &anon());
+        assert!(!html.contains("explore=1"), "{html}");
+    }
+
+    #[test]
+    fn images_page_respects_browse_release_filter_when_all_releases_context() {
+        let context = all_release_context();
+        let images = vec![
+            indexed_image("raw", "2026.08"),
+            indexed_image("qcow2", "2026.09"),
+        ];
+        let html = images_page(
+            &registry(),
+            None,
+            &images,
+            &[],
+            Some("https://hub.example/demo"),
+            "https://hub.example",
+            &ImageBrowse {
+                release: Some("2026.08"),
+                ..ImageBrowse::default()
+            },
+            &context,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(html.contains("aos-2026.08.img.zst"), "{html}");
+        assert!(!html.contains("aos-2026.09.qcow2"), "{html}");
     }
 }

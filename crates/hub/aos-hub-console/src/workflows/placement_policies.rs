@@ -40,7 +40,7 @@ pub(super) fn PlacementPolicyPanel(
                 .await
         }
     });
-    let can_manage = client.allows("placement.manage");
+    let can_manage = client.allows("placement_policy.manage");
     let view_client = client.clone();
     let view_surface = surface.clone();
 
@@ -69,7 +69,7 @@ fn PolicyCard(
     surface: aos_hub_api::SurfaceRef,
     policy: aos_hub_api::PlacementPolicy,
 ) -> impl IntoView {
-    let can_manage = client.allows("placement.manage");
+    let can_manage = client.allows("placement_policy.manage");
     let revisions_client = client.clone();
     let revisions_surface = surface.clone();
     let policy_id = policy.stable_id.clone();
@@ -369,31 +369,40 @@ async fn load_policy_choices(
     client: &ApiClient,
     surface: &aos_hub_api::SurfaceRef,
 ) -> Result<PolicyChoices, String> {
-    let topology = client
-        .call::<_, aos_hub_api::GetSurfaceTopologyResponse>(
-            aos_hub_api::TOPOLOGY_SERVICE_GET_SURFACE_TOPOLOGY_PATH,
-            &aos_hub_api::GetSurfaceTopologyRequest {
-                surface: Some(surface.clone()),
-            },
-        )
-        .await
-        .map_err(|failure| failure.to_string())?;
-    let (owner_scope_key, _) = surface_authorization_scope(client, surface).await?;
-    let boundaries = client
-        .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
-            aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
-            move |page_token| aos_hub_api::ListTopologyResourcesRequest {
-                owner_scope_key: owner_scope_key.clone(),
-                page_size: 100,
-                page_token,
-                include_granted: true,
-            },
-            |response| (response.network_policies, response.next_page_token),
-        )
-        .await
-        .map_err(|failure| failure.to_string())?;
+    let placements = if client.allows("placement.read") {
+        client
+            .call::<_, aos_hub_api::GetSurfaceTopologyResponse>(
+                aos_hub_api::TOPOLOGY_SERVICE_GET_SURFACE_TOPOLOGY_PATH,
+                &aos_hub_api::GetSurfaceTopologyRequest {
+                    surface: Some(surface.clone()),
+                },
+            )
+            .await
+            .map_err(|failure| failure.to_string())?
+            .placements
+    } else {
+        Vec::new()
+    };
+    let boundaries = if client.allows("network_policy.read") {
+        let (owner_scope_key, _) = surface_authorization_scope(client, surface).await?;
+        client
+            .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
+                aos_hub_api::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
+                move |page_token| aos_hub_api::ListTopologyResourcesRequest {
+                    owner_scope_key: owner_scope_key.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.network_policies, response.next_page_token),
+            )
+            .await
+            .map_err(|failure| failure.to_string())?
+    } else {
+        Vec::new()
+    };
     Ok(PolicyChoices {
-        placements: topology.placements,
+        placements,
         boundaries,
     })
 }
@@ -425,11 +434,10 @@ fn PolicyMutationFormEditor(
             .unwrap_or_default(),
         current_spec.as_ref(),
     );
-    let expected_version = policy
-        .as_ref()
-        .map(|value| value.resource_version.clone())
-        .unwrap_or_else(|| "absent".to_string());
+    let expected_version =
+        crate::topology_models::placement_policy_expected_resource_version(policy.as_ref());
     let revising = policy.is_some();
+    let has_placements = !choices.placements.is_empty();
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -482,16 +490,45 @@ fn PolicyMutationFormEditor(
             Some(draft_epoch),
         );
     };
-    let apply_path = if revising {
-        aos_hub_api::TOPOLOGY_SERVICE_REVISE_PLACEMENT_POLICY_PATH
+    let on_apply = if revising {
+        PlanState::from_signals(pending, error, busy)
+            .apply_topology::<aos_hub_api::PlacementPolicyRevisionResponse>(
+                client,
+                aos_hub_api::TOPOLOGY_SERVICE_REVISE_PLACEMENT_POLICY_PATH,
+            )
     } else {
-        aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_POLICY_PATH
+        PlanState::from_signals(pending, error, busy)
+            .apply_topology::<aos_hub_api::PlacementPolicyResponse>(
+                client,
+                aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_POLICY_PATH,
+            )
     };
-    let on_apply = PlanState::from_signals(pending, error, busy)
-        .apply_topology::<serde_json::Value>(client, apply_path);
 
     view! {
-        <section class=if revising { "subworkflow" } else { "subworkflow policy-create" }><h4>{if revising { "Create policy revision" } else { "Create placement policy" }}</h4><form class="editor-form" on:submit=on_plan>{(!revising).then(|| view! { <label><span>"Short name"</span><input required prop:value=move || policy_id.get() on:input=move |event| policy_id.set(event_target_value(&event))/></label><label><span>"Display name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label> })}<PolicyFields signals=signals choices=choices/><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>{if revising { "Review revision" } else { "Review policy" }}</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section>
+        <section class=if revising { "subworkflow" } else { "subworkflow policy-create" }>
+            <h4>{if revising { "Create policy revision" } else { "Create placement policy" }}</h4>
+            {if !has_placements {
+                view! {
+                    <p class="muted">"No placements exist for this surface yet. Add a storage location before creating or revising a placement policy."</p>
+                }.into_any()
+            } else {
+                view! {
+                    <form class="editor-form" on:submit=on_plan>
+                        {(!revising).then(|| view! {
+                            <label><span>"Short name"</span><input required prop:value=move || policy_id.get() on:input=move |event| policy_id.set(event_target_value(&event))/></label>
+                            <label><span>"Display name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label>
+                        })}
+                        <PolicyFields signals=signals choices=choices/>
+                        <div class="form-actions">
+                            <button class="secondary-button" type="submit" disabled=move || busy.get()>
+                                {if revising { "Review revision" } else { "Review policy" }}
+                            </button>
+                        </div>
+                    </form>
+                    <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+                }.into_any()
+            }}
+        </section>
     }
 }
 
@@ -785,12 +822,11 @@ fn EquivalenceCreate(
     surface: aos_hub_api::SurfaceRef,
     placements: Vec<aos_hub_api::Placement>,
 ) -> impl IntoView {
-    let initial = placements
-        .first()
-        .map(|value| value.name.clone())
-        .unwrap_or_default();
-    let placement_a = RwSignal::new(initial.clone());
-    let placement_b = RwSignal::new(initial);
+    let (initial_a, initial_b) =
+        crate::topology_models::distinct_placement_pair_defaults(&placements);
+    let placement_a = RwSignal::new(initial_a);
+    let placement_b = RwSignal::new(initial_b);
+    let needs_more_placements = placements.len() < 2;
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -843,11 +879,24 @@ fn EquivalenceCreate(
         );
     };
     let on_apply = PlanState::from_signals(pending, error, busy)
-        .apply_topology::<serde_json::Value>(
-            client,
-            aos_hub_api::TOPOLOGY_SERVICE_CONFIRM_PLACEMENT_EQUIVALENCE_PATH,
-        );
-    view! { <section class="subworkflow"><h4>"Confirm equivalence"</h4><form class="editor-form" on:submit=on_plan><label><span>"Placement A"</span><select prop:value=move || placement_a.get() on:change=move |event| placement_a.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><label><span>"Placement B"</span><select prop:value=move || placement_b.get() on:change=move |event| placement_b.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get() || placements.len() < 2>"Review confirmation"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
+        .apply_topology::<aos_hub_api::PlacementEquivalenceResponse>(
+        client,
+        aos_hub_api::TOPOLOGY_SERVICE_CONFIRM_PLACEMENT_EQUIVALENCE_PATH,
+    );
+    view! {
+        <section class="subworkflow">
+            <h4>"Confirm equivalence"</h4>
+            {needs_more_placements.then(|| view! {
+                <p class="muted">"At least two ready, complete placements are required before confirming physical equivalence."</p>
+            })}
+            <form class="editor-form" on:submit=on_plan>
+                <label><span>"Placement A"</span><select prop:value=move || placement_a.get() on:change=move |event| placement_a.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label>
+                <label><span>"Placement B"</span><select prop:value=move || placement_b.get() on:change=move |event| placement_b.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label>
+                <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get() || needs_more_placements>"Review confirmation"</button></div>
+            </form>
+            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        </section>
+    }
 }
 
 #[component]
@@ -876,15 +925,16 @@ fn EquivalenceRow(
         )
     };
     let on_apply = PlanState::from_signals(pending, error, busy)
-        .apply_topology::<serde_json::Value>(
-            client,
-            aos_hub_api::TOPOLOGY_SERVICE_DELETE_PLACEMENT_EQUIVALENCE_PATH,
-        );
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+        client,
+        aos_hub_api::TOPOLOGY_SERVICE_DELETE_PLACEMENT_EQUIVALENCE_PATH,
+        PendingPlan::delete_apply,
+    );
     view! {
         <div class="revision-card">
             <div class="compact-list-row">
                 <div><strong>{format!("{} ↔ {}", equivalence.placement_a, equivalence.placement_b)}</strong><HashValue value=equivalence.evidence_digest/></div>
-                <StatusBadge state=equivalence.state positive=true/>
+                <StatusBadge state=crate::topology_models::display_state(&equivalence.state) positive=equivalence.state == "confirmed"/>
                 {can_manage.then(|| view! {
                     <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review removal"</button>
                 })}

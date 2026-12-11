@@ -10,14 +10,14 @@ mod common;
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::{mint_csrf_token, AuthState};
+use aos_hub_native::auth::extract::{AuthState, mint_csrf_token};
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::auth::password::{hash_password, verify_password};
 use aos_hub_native::auth::session::COOKIE_NAME;
 use aos_hub_native::db::{Database, IdpConfigRecord, SessionAuthentication};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
 
 const TEST_JWT_SECRET: &[u8] = b"password-test-secret-32-byte-key";
@@ -219,11 +219,12 @@ async fn user_without_password_cannot_log_in_by_password() {
     // A user exists but never set a password.
     let user = db.create_user("nopass@acme.com", None).await.unwrap();
     assert!(!db.user_has_password(user).await.unwrap());
-    assert!(db
-        .user_for_password("nopass@acme.com")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.user_for_password("nopass@acme.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let resp = send(
         &app,
@@ -313,7 +314,10 @@ async fn account_set_password_flow() {
     )
     .await;
     assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
-    assert_eq!(resp.location.as_deref(), Some("/-/account"));
+    assert_eq!(
+        resp.location.as_deref(),
+        Some("/-/account?status=password_updated")
+    );
     assert!(
         db.user_has_password(user).await.unwrap(),
         "password now set"
@@ -831,7 +835,7 @@ async fn policy_change_revokes_existing_local_session() {
     assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", response.body);
     assert_eq!(
         response.location.as_deref(),
-        Some("/auth/oidc/start?org=acme")
+        Some("/auth/oidc/start?org=acme&next=%2F-%2Faccount")
     );
     assert!(db.validate_session(&secret).await.unwrap().is_none());
 }
@@ -955,4 +959,234 @@ async fn policy_lookup_failure_does_not_issue_magic_link() {
         response.body
     );
     assert!(response.set_cookie.is_none());
+}
+
+#[tokio::test]
+async fn reauth_rate_limits_and_rejects_unsafe_return_to() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let user = db.create_user("reauth@acme.com", None).await.unwrap();
+    db.set_user_password(user, &hash_password("correct-reauth-pass").unwrap())
+        .await
+        .unwrap();
+    let secret = db.create_session(user, 3_600, 1).await.unwrap();
+    let cookie = format!("{COOKIE_NAME}={secret}");
+    let csrf = mint_csrf_token(&secret);
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    // Unsafe return_to with backslash or scheme-relative prefix falls back to /-/account.
+    let ok = send(
+        &app,
+        "POST",
+        "/-/reauth",
+        Some(&cookie),
+        Some(&format!(
+            "csrf={csrf}&password=correct-reauth-pass&return_to=%2F%5Cevil.example"
+        )),
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::SEE_OTHER, "{}", ok.body);
+    assert_eq!(ok.location.as_deref(), Some("/"));
+
+    // Repeated failed reauth attempts hit the rate limiter (429).
+    let mut saw_429 = false;
+    for _ in 0..25 {
+        let resp = send(
+            &app,
+            "POST",
+            "/-/reauth",
+            Some(&cookie),
+            Some(&format!("csrf={csrf}&password=wrong-reauth-pass")),
+        )
+        .await;
+        if resp.status == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(saw_429, "expected POST /-/reauth to enforce rate limiting");
+}
+
+#[tokio::test]
+async fn account_password_enforces_min_length_disabled_policy_and_notice() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let user = db.create_user("pwpolicy@acme.com", None).await.unwrap();
+    let secret = db.create_session(user, 3_600, 1).await.unwrap();
+    let cookie = format!("{COOKIE_NAME}={secret}");
+    let csrf = mint_csrf_token(&secret);
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    // Short password (< 12 chars) returns 400 Bad Request.
+    let short = send(
+        &app,
+        "POST",
+        "/-/account/password",
+        Some(&cookie),
+        Some(&format!("csrf={csrf}&password=short")),
+    )
+    .await;
+    assert_eq!(short.status, StatusCode::BAD_REQUEST, "{}", short.body);
+    assert!(short.body.contains("at least 12 characters"));
+
+    // Confirmation notice appears on /-/account?status=password_updated.
+    let confirmed = send(
+        &app,
+        "GET",
+        "/-/account?status=password_updated",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(confirmed.status, StatusCode::OK);
+    assert!(confirmed.body.contains("Your password has been updated"));
+
+    // Disabling password login hides the password form and refuses POST with 403.
+    db.instance_config_set("password_login", "false")
+        .await
+        .unwrap();
+    let page = send(&app, "GET", "/-/account", Some(&cookie), None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("action=\"/-/account/password\""));
+
+    let refused = send(
+        &app,
+        "POST",
+        "/-/account/password",
+        Some(&cookie),
+        Some(&format!("csrf={csrf}&password=valid-long-password-123")),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+}
+
+#[tokio::test]
+async fn session_token_clamps_ttl_to_remaining_session_lifetime() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let user = db.create_user("short-sess@acme.com", None).await.unwrap();
+    let secret = db.create_session(user, 45, 1).await.unwrap();
+    let cookie = format!("{COOKIE_NAME}={secret}");
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/-/auth/session-token")
+        .header(header::HOST, "127.0.0.1:8420")
+        .header(header::ORIGIN, "http://127.0.0.1:8420")
+        .header("x-aos-csrf", mint_csrf_token(&secret))
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let payload: aos_hub_api::BrowserSessionTokenResponse = serde_json::from_slice(&body).unwrap();
+    let expires_in = payload.expires_in;
+    assert!(
+        (1..=45).contains(&expires_in),
+        "expected expires_in clamped to <= 45, got {expires_in}"
+    );
+    let claims = JwtKeys::from_secret(TEST_JWT_SECRET)
+        .verify(&payload.access_token)
+        .unwrap();
+    assert!(
+        claims.exp - claims.iat <= 45,
+        "expected JWT exp - iat <= 45, got {}",
+        claims.exp - claims.iat
+    );
+}
+
+#[tokio::test]
+async fn activate_preserves_user_code_and_rejects_reflected_message_and_bad_decision() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let user = db.create_user("device@acme.com", None).await.unwrap();
+    let secret = db.create_session(user, 3_600, 1).await.unwrap();
+    let cookie = format!("{COOKIE_NAME}={secret}");
+    let csrf = mint_csrf_token(&secret);
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    // Anonymous visit preserves user_code across /login redirect.
+    let anon = send(&app, "GET", "/activate?user_code=ABCD-EFGH", None, None).await;
+    assert_eq!(anon.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        anon.location.as_deref(),
+        Some("/login?next=%2Factivate%3Fuser_code%3DABCD-EFGH")
+    );
+
+    // Arbitrary ?message= query string is NOT reflected in HTML.
+    let injected = send(
+        &app,
+        "GET",
+        "/activate?message=Call+attacker+555-0199",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(injected.status, StatusCode::OK);
+    assert!(!injected.body.contains("Call attacker 555-0199"));
+
+    // Unknown user_code surfaces a clear error.
+    let unknown = send(
+        &app,
+        "GET",
+        "/activate?user_code=ZZZZ-ZZZZ",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::OK);
+    assert!(
+        unknown
+            .body
+            .contains("That code is unknown, already resolved, or expired.")
+    );
+
+    // Invalid decision returns 400 Bad Request.
+    let bad_decision = send(
+        &app,
+        "POST",
+        "/activate",
+        Some(&cookie),
+        Some(&format!("csrf={csrf}&user_code=ZZZZ-ZZZZ&decision=maybe")),
+    )
+    .await;
+    assert_eq!(bad_decision.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn oauth_revoke_allows_omitted_token_type_hint_and_oidc_callback_is_rate_limited() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    // RFC 7009: token_type_hint is optional.
+    let revoke = send(
+        &app,
+        "POST",
+        "/oauth2/revoke",
+        None,
+        Some("client_id=aos-cli&token=nonexistent"),
+    )
+    .await;
+    assert_eq!(revoke.status, StatusCode::OK, "{}", revoke.body);
+
+    // Repeated /auth/oidc/callback probes hit the rate limiter (429).
+    let mut saw_429 = false;
+    for _ in 0..45 {
+        let resp = send(
+            &app,
+            "GET",
+            "/auth/oidc/callback?code=bogus&state=bogus",
+            None,
+            None,
+        )
+        .await;
+        if resp.status == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_429,
+        "expected GET /auth/oidc/callback to enforce rate limiting"
+    );
 }

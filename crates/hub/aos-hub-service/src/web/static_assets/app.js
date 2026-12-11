@@ -31,6 +31,11 @@
     // server `?q=` submit (the count and button stay) and don't enhance.
     if (document.querySelector(".pager")) return;
 
+    // A non-empty initial value means the server already pre-filtered the DOM
+    // rows to `?q=`: intercepting submits would trap the user in that subset
+    // when they clear or broaden the query.
+    if (input.value.trim() !== "") return;
+
     var rows = Array.prototype.slice.call(list.querySelectorAll("tbody tr"));
     var count = document.querySelector("[data-live-count]");
     var noun = list.getAttribute("data-live-noun") || "rows";
@@ -495,15 +500,21 @@
   function initCopyButton(btn) {
     var target = document.getElementById(btn.getAttribute("data-copy-target"));
     if (!target || !navigator.clipboard) return;
+    var originalText = btn.textContent;
+    var timer = null;
     btn.hidden = false;
     btn.addEventListener("click", function () {
-      navigator.clipboard.writeText(target.textContent.trim()).then(function () {
-        var prev = btn.textContent;
-        btn.textContent = "copied";
-        setTimeout(function () {
-          btn.textContent = prev;
-        }, 1200);
-      });
+      navigator.clipboard
+        .writeText(target.textContent.trim())
+        .then(function () {
+          if (timer) clearTimeout(timer);
+          btn.textContent = "copied";
+          timer = setTimeout(function () {
+            btn.textContent = originalText;
+            timer = null;
+          }, 1200);
+        })
+        .catch(function () {});
     });
   }
 
@@ -568,19 +579,33 @@
       if (!button) return;
       var value = button.getAttribute("data-copy-value");
       if (value == null) return;
-      var prevAria = button.getAttribute("aria-label") || "Copy value";
       var hasTextLabel = button.classList.contains("copy-btn") && !button.querySelector("svg");
-      var prevText = hasTextLabel ? button.textContent : null;
-      navigator.clipboard.writeText(value).then(function () {
-        button.classList.add("copied");
-        button.setAttribute("aria-label", "Copied");
-        if (hasTextLabel) button.textContent = "Copied";
-        setTimeout(function () {
-          button.classList.remove("copied");
-          button.setAttribute("aria-label", prevAria);
-          if (hasTextLabel && prevText != null) button.textContent = prevText;
-        }, 1200);
-      });
+      if (!button.hasAttribute("data-orig-aria")) {
+        button.setAttribute(
+          "data-orig-aria",
+          button.getAttribute("aria-label") || "Copy value"
+        );
+      }
+      if (hasTextLabel && !button.hasAttribute("data-orig-text")) {
+        button.setAttribute("data-orig-text", button.textContent);
+      }
+      var origAria = button.getAttribute("data-orig-aria");
+      var origText = hasTextLabel ? button.getAttribute("data-orig-text") : null;
+      navigator.clipboard
+        .writeText(value)
+        .then(function () {
+          if (button._copyTimer) clearTimeout(button._copyTimer);
+          button.classList.add("copied");
+          button.setAttribute("aria-label", "Copied");
+          if (hasTextLabel) button.textContent = "Copied";
+          button._copyTimer = setTimeout(function () {
+            button.classList.remove("copied");
+            button.setAttribute("aria-label", origAria);
+            if (hasTextLabel && origText != null) button.textContent = origText;
+            button._copyTimer = null;
+          }, 1200);
+        })
+        .catch(function () {});
     });
   }
 

@@ -14,7 +14,7 @@
 //! itself runtime-selected) and `axum` *types*, so the module compiles to
 //! `wasm32-unknown-unknown`.
 
-use axum::http::{header, HeaderMap};
+use axum::http::{HeaderMap, header};
 
 use aos_hub_db::db::Database;
 use aos_hub_db::db::SessionAuth;
@@ -63,13 +63,17 @@ pub fn session_secret_from_cookie_header(cookie_header: &str) -> Option<String> 
 
 /// Extracts the `__Host-aos_session` value from a request's headers.
 ///
-/// Reads the `Cookie` header and delegates to
-/// [`session_secret_from_cookie_header`]; returns `None` when the header is
-/// absent, not valid UTF-8, or carries no session cookie.
+/// Inspects every `Cookie` header (HTTP/2 peers may split cookies across
+/// multiple header fields) and delegates to
+/// [`session_secret_from_cookie_header`]; returns `None` when no `Cookie`
+/// header carries a valid UTF-8 session cookie.
 #[must_use]
 pub fn session_secret_from_headers(headers: &HeaderMap) -> Option<String> {
-    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
-    session_secret_from_cookie_header(cookies)
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(session_secret_from_cookie_header)
 }
 
 /// Validates a session cookie secret and resolves the signed-in identity.
@@ -143,6 +147,20 @@ mod tests {
     fn missing_cookie_is_none() {
         assert!(session_secret_from_cookie_header("foo=bar; baz=qux").is_none());
         assert!(session_secret_from_headers(&HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn extracts_session_across_multiple_http2_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "theme=dark".parse().unwrap());
+        headers.append(
+            header::COOKIE,
+            format!("{COOKIE_NAME}=h2-secret").parse().unwrap(),
+        );
+        assert_eq!(
+            session_secret_from_headers(&headers).as_deref(),
+            Some("h2-secret")
+        );
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ pub(super) fn GlobalCacheInventory(client: ApiClient) -> impl IntoView {
     let inventory = LocalResource::new(move || {
         let client = client.clone();
         async move {
-            let caches = client
+            let caches_fut = client
                 .collect_pages::<_, aos_hub_api::ListBinaryCachesResponse, _, _, _>(
                     aos_hub_api::BINARY_CACHE_SERVICE_LIST_BINARY_CACHES_PATH,
                     |page_token| aos_hub_api::ListBinaryCachesRequest {
@@ -21,9 +21,8 @@ pub(super) fn GlobalCacheInventory(client: ApiClient) -> impl IntoView {
                         page_token,
                     },
                     |response| (response.caches, response.next_page_token),
-                )
-                .await?;
-            let registries = client
+                );
+            let registries_fut = client
                 .collect_pages::<_, aos_hub_api::ListRegistriesResponse, _, _, _>(
                     aos_hub_api::REGISTRY_SERVICE_LIST_REGISTRIES_PATH,
                     |page_token| aos_hub_api::ListRegistriesRequest {
@@ -31,9 +30,10 @@ pub(super) fn GlobalCacheInventory(client: ApiClient) -> impl IntoView {
                         page_token,
                     },
                     |response| (response.registries, response.next_page_token),
-                )
-                .await?;
-            let registry_stacks = registries
+                );
+            let (caches, registries) = futures::join!(caches_fut, registries_fut);
+            let caches = caches?;
+            let registry_stacks = registries?
                 .into_iter()
                 .filter(|registry| !registry.consumer_cache_stack.is_empty())
                 .collect::<Vec<_>>();
@@ -67,13 +67,18 @@ pub(super) fn GlobalCacheInventory(client: ApiClient) -> impl IntoView {
                                     <div><h3>"Binary caches"</h3><div class="resource-grid">
                                 {caches.iter().cloned().map(|cache| {
                                     let href = cache_path(&cache.slug);
+                                    let metric = if cache.object_count > 0 {
+                                        format!("{} objects · {} placements", cache.object_count, cache.placement_count)
+                                    } else {
+                                        format!("{} placements", cache.placement_count)
+                                    };
                                     view! {
                                         <a class="resource-card" href=href>
                                             <div>
                                                 <span class="resource-kind">{cache.visibility}</span>
                                                 <h3>{cache.name}</h3>
                                                 <code>{cache.slug}</code>
-                                                <p class="resource-metric">{format!("{} objects · {} placements", cache.object_count, cache.placement_count)}</p>
+                                                <p class="resource-metric">{metric}</p>
                                             </div>
                                             <span class="card-arrow">"→"</span>
                                         </a>

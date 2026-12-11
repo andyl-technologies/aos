@@ -72,7 +72,7 @@
 //! authenticator signs `authenticatorData || SHA-256(clientDataJSON)` (W3C
 //! §7.2 step 19). [`verify_signature`] takes exactly that concatenation.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use ed25519_dalek::Verifier as _;
 use serde::Deserialize;
@@ -459,8 +459,8 @@ pub fn decode_cose_key(cbor: &[u8]) -> Result<VerifyingPublicKey> {
             if alg != -257 {
                 bail!("COSE alg={alg} is inconsistent with RSA key type (RS256 / -257 required)");
             }
-            use rsa::traits::PublicKeyParts as _;
             use rsa::BigUint;
+            use rsa::traits::PublicKeyParts as _;
             let n = bytes(-1).ok_or_else(|| anyhow!("RSA key has no modulus n"))?;
             let e = bytes(-2).ok_or_else(|| anyhow!("RSA key has no exponent e"))?;
             let modulus = BigUint::from_bytes_be(n);
@@ -793,6 +793,10 @@ pub struct AssertionChallenge {
     pub challenge: String,
     /// The relying-party id (the hub's registrable domain).
     pub rp_id: String,
+    /// Optional base64url credential ids allowed during re-authentication so the
+    /// browser only offers passkeys belonging to the signed-in user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_credentials: Vec<String>,
 }
 
 /// The browser's response to an assertion ceremony, base64url-decoded by the
@@ -819,12 +823,26 @@ pub struct AssertionResponse {
 ///
 /// Returns an error on database failure while staging the challenge.
 pub async fn begin_assertion(db: &Database, rp_id: &str) -> Result<AssertionChallenge> {
+    begin_assertion_with_credentials(db, rp_id, Vec::new()).await
+}
+
+/// Begin an assertion ceremony restricted to `allow_credentials` when non-empty.
+///
+/// # Errors
+///
+/// Returns an error on database failure while staging the challenge.
+pub async fn begin_assertion_with_credentials(
+    db: &Database,
+    rp_id: &str,
+    allow_credentials: Vec<String>,
+) -> Result<AssertionChallenge> {
     let challenge = new_challenge();
     db.create_webauthn_challenge(&challenge, None, KIND_ASSERTION, CHALLENGE_TTL_SECS, None)
         .await?;
     Ok(AssertionChallenge {
         challenge,
         rp_id: rp_id.to_string(),
+        allow_credentials,
     })
 }
 
@@ -1268,17 +1286,19 @@ mod tests {
         db.create_webauthn_challenge("abc", None, KIND_ASSERTION, CHALLENGE_TTL_SECS, None)
             .await
             .unwrap();
-        assert!(db
-            .take_webauthn_challenge("abc", KIND_ASSERTION)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            db.take_webauthn_challenge("abc", KIND_ASSERTION)
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Replay finds nothing.
-        assert!(db
-            .take_webauthn_challenge("abc", KIND_ASSERTION)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.take_webauthn_challenge("abc", KIND_ASSERTION)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

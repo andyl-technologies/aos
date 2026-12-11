@@ -256,39 +256,9 @@ pub(super) fn TopologyDelete(
 }
 
 pub(super) fn cache_path(slug: &str) -> String {
-    match slug.split_once('/') {
-        Some((organization, cache)) => format!("/-/org/{organization}/caches/{cache}"),
-        None => format!("/-/caches/{slug}"),
-    }
+    crate::console_models::cache_path(slug)
 }
 
 pub(super) fn cache_inventory_path(slug: &str) -> String {
-    match slug.split_once('/') {
-        Some((organization, _)) => format!("/-/org/{organization}/caches"),
-        None => "/-/caches".to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::registry::{LlmsMode, llms_override};
-    use super::{cache_inventory_path, cache_path};
-
-    #[test]
-    fn cache_routes_preserve_ownership_scope() {
-        assert_eq!(cache_path("acme/main"), "/-/org/acme/caches/main");
-        assert_eq!(cache_inventory_path("acme/main"), "/-/org/acme/caches");
-        assert_eq!(cache_path("nix"), "/-/caches/nix");
-        assert_eq!(cache_inventory_path("nix"), "/-/caches");
-    }
-
-    #[test]
-    fn llms_mode_projects_automatic_and_custom_updates() {
-        assert_eq!(llms_override(LlmsMode::Automatic, "ignored").unwrap(), "");
-        assert_eq!(
-            llms_override(LlmsMode::Custom, "# Registry\n").unwrap(),
-            "# Registry\n"
-        );
-        assert!(llms_override(LlmsMode::Custom, "  \n").is_err());
-    }
+    crate::console_models::cache_inventory_path(slug)
 }

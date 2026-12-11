@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::formatting::display_or;
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
@@ -372,38 +373,90 @@ fn validate_webhook_url(value: &str) -> Result<String, String> {
 
 #[component]
 fn OrganizationAudit(client: ApiClient, organization: String) -> impl IntoView {
-    let audit = LocalResource::new(move || {
+    let resolved_scope = RwSignal::new(None::<String>);
+    let entries = RwSignal::new(Vec::<aos_hub_api::AuditEntry>::new());
+    let next_page_token = RwSignal::new(String::new());
+    let loading = RwSignal::new(true);
+    let error = RwSignal::new(None::<String>);
+
+    let load_page = {
         let client = client.clone();
         let organization = organization.clone();
-        async move {
-            let response = client
-                .call::<_, aos_hub_api::OrganizationResponse>(
-                    aos_hub_api::ORGANIZATION_SERVICE_GET_ORGANIZATION_PATH,
-                    &aos_hub_api::GetOrganizationRequest { slug: organization },
-                )
-                .await
-                .map_err(|failure| failure.to_string())?;
-            let scope = response
-                .organization
-                .map(|organization| organization.authorization_scope_key)
-                .filter(|scope| !scope.is_empty())
-                .ok_or_else(|| {
-                    "the Hub omitted the organization authorization scope".to_string()
-                })?;
-            client
-                .collect_pages::<_, aos_hub_api::ListAuditResponse, _, _, _>(
-                    aos_hub_api::AUDIT_SERVICE_LIST_AUDIT_PATH,
-                    move |page_token| aos_hub_api::ListAuditRequest {
-                        scope: scope.clone(),
-                        page_size: 100,
-                        page_token,
-                    },
-                    |response| (response.entries, response.next_page_token),
-                )
-                .await
-                .map_err(|failure| failure.to_string())
+        move |page_token: String, append: bool| {
+            let client = client.clone();
+            let organization = organization.clone();
+            loading.set(true);
+            error.set(None);
+            spawn_local(async move {
+                let scope = match resolved_scope.get_untracked() {
+                    Some(scope) => scope,
+                    None => {
+                        match client
+                            .call::<_, aos_hub_api::OrganizationResponse>(
+                                aos_hub_api::ORGANIZATION_SERVICE_GET_ORGANIZATION_PATH,
+                                &aos_hub_api::GetOrganizationRequest { slug: organization },
+                            )
+                            .await
+                        {
+                            Ok(response) => match response
+                                .organization
+                                .map(|org| org.authorization_scope_key)
+                                .filter(|scope| !scope.is_empty())
+                            {
+                                Some(scope) => {
+                                    resolved_scope.set(Some(scope.clone()));
+                                    scope
+                                }
+                                None => {
+                                    error.set(Some(
+                                        "the Hub omitted the organization authorization scope"
+                                            .to_string(),
+                                    ));
+                                    loading.set(false);
+                                    return;
+                                }
+                            },
+                            Err(failure) => {
+                                error.set(Some(failure.to_string()));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                };
+                match client
+                    .call::<_, aos_hub_api::ListAuditResponse>(
+                        aos_hub_api::AUDIT_SERVICE_LIST_AUDIT_PATH,
+                        &aos_hub_api::ListAuditRequest {
+                            scope,
+                            page_size: 50,
+                            page_token,
+                        },
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        if append {
+                            entries.update(|list| list.extend(response.entries));
+                        } else {
+                            entries.set(response.entries);
+                        }
+                        next_page_token.set(response.next_page_token);
+                    }
+                    Err(failure) => error.set(Some(failure.to_string())),
+                }
+                loading.set(false);
+            });
         }
+    };
+
+    let initial_load = load_page.clone();
+    Effect::new(move |_| {
+        initial_load(String::new(), false);
     });
+
+    let refresh_audit = load_page.clone();
+    let load_more = load_page;
 
     view! {
         <section class="panel resource-panel">
@@ -412,32 +465,60 @@ fn OrganizationAudit(client: ApiClient, organization: String) -> impl IntoView {
                     <p class="section-kicker">"Append-only history"</p>
                     <h2>"Audit log"<HelpTooltip term="Audit log" summary="Entries link semantic changesets to signed Git history where applicable."/></h2>
                 </div>
+                <button
+                    class="secondary-button"
+                    type="button"
+                    disabled=move || loading.get()
+                    on:click=move |_| refresh_audit(String::new(), false)
+                >
+                    "Refresh"
+                </button>
             </div>
-            <Suspense fallback=move || view! { <p class="loading-row">"Loading audit history…"</p> }>
-                {move || Suspend::new(async move {
-                    match audit.await.as_ref() {
-                        Ok(entries) if entries.is_empty() => view! {
-                            <EmptyState
-                                title="No audit entries".to_string()
-                                detail="No retained control-plane activity has been recorded at this scope."
-                                    .to_string()
-                                action_label=None
-                                action=None
-                            />
-                        }
-                        .into_any(),
-                        Ok(entries) => view! {
-                            <div class="binding-list">
-                                {entries.iter().cloned().map(|entry| view! {
-                                    <AuditCard entry=entry/>
-                                }).collect_view()}
-                            </div>
-                        }
-                        .into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || {
+                let rows = entries.get();
+                if loading.get() && rows.is_empty() {
+                    view! { <p class="loading-row">"Loading audit history…"</p> }.into_any()
+                } else if rows.is_empty() {
+                    view! {
+                        <EmptyState
+                            title="No audit entries".to_string()
+                            detail="No retained control-plane activity has been recorded at this scope."
+                                .to_string()
+                            action_label=None
+                            action=None
+                        />
                     }
-                })}
-            </Suspense>
+                    .into_any()
+                } else {
+                    view! {
+                        <div class="binding-list">
+                            {rows.into_iter().map(|entry| view! {
+                                <AuditCard entry=entry/>
+                            }).collect_view()}
+                        </div>
+                    }
+                    .into_any()
+                }
+            }}
+            {move || {
+                let token = next_page_token.get();
+                (!token.is_empty()).then(|| {
+                    let load_more = load_more.clone();
+                    view! {
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                disabled=move || loading.get()
+                                on:click=move |_| load_more(token.clone(), true)
+                            >
+                                "Load more entries"
+                            </button>
+                        </div>
+                    }
+                })
+            }}
         </section>
     }
 }
