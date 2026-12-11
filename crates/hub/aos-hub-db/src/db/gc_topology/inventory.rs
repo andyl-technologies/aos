@@ -499,13 +499,14 @@ impl Database {
                AND EXISTS (SELECT 1 FROM surface_placements placement
                  WHERE placement.cache_id = ?1
                    AND placement.desired_state <> 'offline')
-               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                 WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1)
                AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
                  WHERE job.cache_id = ?1 AND job.active_slot = 1)
                AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
                  WHERE receipt.cache_id = ?1
-                   AND receipt.state IN ('requested', 'responded'))",
+                   AND (receipt.state IN ('requested', 'responded')
+                     OR (receipt.settled_at IS NULL
+                       AND receipt.settlement_expires_at IS NOT NULL
+                       AND receipt.settlement_expires_at > ?6)))",
                 vals![
                     cache_id,
                     generation,
@@ -1163,14 +1164,137 @@ impl Database {
             )
             .await?;
 
-        let mut statements = vec![Statement::new(
-            "UPDATE cache_inventory_generations
+        let mut statements = Vec::new();
+        if has_changes {
+            // Discharge quota for open leak records whose placement locations
+            // were observed empty by this complete scan (and had no active or
+            // post-scan write ticket on the key). Ordered first per `hubRank`.
+            statements.push(
+                Statement::new(
+                    "UPDATE org_usage
+                     SET used_bytes = CASE
+                           WHEN used_bytes > COALESCE((
+                             SELECT SUM(COALESCE(charge.charged_bytes, leak.leaked_bytes))
+                             FROM cache_gc_leaks leak
+                             LEFT JOIN cache_location_quota_charges charge
+                               ON charge.cache_id = leak.cache_id
+                              AND charge.placement_id = leak.placement_id
+                              AND charge.object_key = leak.object_key
+                             WHERE leak.cache_id = ?1
+                               AND leak.placement_id IN (
+                                 SELECT scan.placement_id
+                                 FROM cache_inventory_placement_scans scan
+                                 WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                               )
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM cache_write_tickets ticket
+                                 WHERE ticket.cache_id = ?1
+                                   AND ticket.object_key = leak.object_key
+                                   AND (ticket.active_cache_slot = 1
+                                     OR (ticket.state = 'completed'
+                                       AND ticket.covered_inventory_generation IS NULL
+                                       AND ticket.finished_at > (
+                                         SELECT created_at FROM cache_inventory_generations
+                                         WHERE cache_id = ?1 AND generation = ?2
+                                       )))
+                               )
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM cache_inventory_object_observations obs
+                                 WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                                   AND obs.placement_id = leak.placement_id
+                                   AND obs.object_key = leak.object_key
+                                   AND obs.state = 'present'
+                               )
+                           ), 0)
+                           THEN used_bytes - COALESCE((
+                             SELECT SUM(COALESCE(charge.charged_bytes, leak.leaked_bytes))
+                             FROM cache_gc_leaks leak
+                             LEFT JOIN cache_location_quota_charges charge
+                               ON charge.cache_id = leak.cache_id
+                              AND charge.placement_id = leak.placement_id
+                              AND charge.object_key = leak.object_key
+                             WHERE leak.cache_id = ?1
+                               AND leak.placement_id IN (
+                                 SELECT scan.placement_id
+                                 FROM cache_inventory_placement_scans scan
+                                 WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                               )
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM cache_write_tickets ticket
+                                 WHERE ticket.cache_id = ?1
+                                   AND ticket.object_key = leak.object_key
+                                   AND (ticket.active_cache_slot = 1
+                                     OR (ticket.state = 'completed'
+                                       AND ticket.covered_inventory_generation IS NULL
+                                       AND ticket.finished_at > (
+                                         SELECT created_at FROM cache_inventory_generations
+                                         WHERE cache_id = ?1 AND generation = ?2
+                                       )))
+                               )
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM cache_inventory_object_observations obs
+                                 WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                                   AND obs.placement_id = leak.placement_id
+                                   AND obs.object_key = leak.object_key
+                                   AND obs.state = 'present'
+                               )
+                           ), 0)
+                           ELSE 0
+                         END,
+                         updated_at = ?4
+                     WHERE org_id = (SELECT org_id FROM binary_caches WHERE id = ?1)
+                       AND EXISTS (
+                         SELECT 1 FROM cache_inventory_generations inv
+                         WHERE inv.cache_id = ?1 AND inv.generation = ?2
+                           AND inv.state = 'building' AND inv.owner_token = ?5
+                           AND inv.lease_expires_at > ?4
+                       )
+                       AND EXISTS (
+                         SELECT 1 FROM cache_gc_leaks leak
+                         WHERE leak.cache_id = ?1
+                           AND leak.placement_id IN (
+                             SELECT scan.placement_id
+                             FROM cache_inventory_placement_scans scan
+                             WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                           )
+                           AND NOT EXISTS (
+                             SELECT 1 FROM cache_write_tickets ticket
+                             WHERE ticket.cache_id = ?1
+                               AND ticket.object_key = leak.object_key
+                               AND (ticket.active_cache_slot = 1
+                                 OR (ticket.state = 'completed'
+                                   AND ticket.covered_inventory_generation IS NULL
+                                   AND ticket.finished_at > (
+                                     SELECT created_at FROM cache_inventory_generations
+                                     WHERE cache_id = ?1 AND generation = ?2
+                                   )))
+                           )
+                           AND NOT EXISTS (
+                             SELECT 1 FROM cache_inventory_object_observations obs
+                             WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                               AND obs.placement_id = leak.placement_id
+                               AND obs.object_key = leak.object_key
+                               AND obs.state = 'present'
+                           )
+                       )",
+                    vals![
+                        cache_id,
+                        generation,
+                        content_digest,
+                        published_at,
+                        owner_token
+                    ],
+                )
+                .unchecked(),
+            );
+        }
+        statements.push(
+            Statement::new(
+                "UPDATE cache_inventory_generations
                  SET state = 'published', content_digest = ?3, published_at = ?4
                  WHERE cache_id = ?1 AND generation = ?2 AND state = 'building'
                    AND owner_token = ?5
                    AND lease_expires_at > ?4
-                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                     WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1)
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
                      WHERE job.cache_id = ?1
                        AND (job.active_slot = 1
@@ -1180,6 +1304,9 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
                      WHERE receipt.cache_id = ?1
                        AND (receipt.state IN ('requested', 'responded')
+                         OR (receipt.settled_at IS NULL
+                           AND receipt.settlement_expires_at IS NOT NULL
+                           AND receipt.settlement_expires_at > cache_inventory_generations.created_at)
                          OR receipt.requested_at >= cache_inventory_generations.created_at
                          OR (receipt.finalized_at IS NOT NULL
                            AND receipt.finalized_at >= cache_inventory_generations.created_at)))
@@ -1316,7 +1443,8 @@ impl Database {
                            AND scan.placement_id = placement.id))",
             vals![cache_id, generation, content_digest, published_at, owner_token],
         )
-        .expecting(1)];
+        .expecting(1),
+        );
 
         if has_changes {
             statements.extend([
@@ -1565,6 +1693,65 @@ impl Database {
                     vals![cache_id, generation],
                 )
                 .unchecked(),
+                Statement::new(
+                    "DELETE FROM cache_location_quota_charges
+                     WHERE cache_id = ?1
+                       AND placement_id IN (
+                         SELECT scan.placement_id
+                         FROM cache_inventory_placement_scans scan
+                         WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                       )
+                       AND EXISTS (
+                         SELECT 1 FROM cache_gc_leaks leak
+                         WHERE leak.cache_id = cache_location_quota_charges.cache_id
+                           AND leak.placement_id = cache_location_quota_charges.placement_id
+                           AND leak.object_key = cache_location_quota_charges.object_key
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_tickets ticket
+                         WHERE ticket.cache_id = ?1
+                           AND ticket.object_key = cache_location_quota_charges.object_key
+                           AND (ticket.active_cache_slot = 1
+                             OR (ticket.state = 'completed'
+                               AND ticket.covered_inventory_generation IS NULL
+                               AND ticket.finished_at > (
+                                 SELECT created_at FROM cache_inventory_generations
+                                 WHERE cache_id = ?1 AND generation = ?2
+                               )))
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_inventory_object_observations obs
+                         WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                           AND obs.placement_id = cache_location_quota_charges.placement_id
+                           AND obs.object_key = cache_location_quota_charges.object_key
+                           AND obs.state = 'present'
+                       )",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
+                Statement::new(
+                    "DELETE FROM cache_gc_leaks
+                     WHERE cache_id = ?1
+                       AND placement_id IN (
+                         SELECT scan.placement_id
+                         FROM cache_inventory_placement_scans scan
+                         WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_tickets ticket
+                         WHERE ticket.cache_id = ?1
+                           AND ticket.object_key = cache_gc_leaks.object_key
+                           AND (ticket.active_cache_slot = 1
+                             OR (ticket.state = 'completed'
+                               AND ticket.covered_inventory_generation IS NULL
+                               AND ticket.finished_at > (
+                                 SELECT created_at FROM cache_inventory_generations
+                                 WHERE cache_id = ?1 AND generation = ?2
+                               )))
+                       )",
+                    vals![cache_id, generation],
+                )
+                .unchecked(),
                 epoch_update_statement(
                     cache_id,
                     expected_epoch,
@@ -1781,6 +1968,24 @@ impl Database {
                              OR (prev.content_digest IS NULL AND curr.content_digest IS NULL))
                            AND (prev.object_count = curr.object_count
                              OR (prev.object_count IS NULL AND curr.object_count IS NULL))
+                       )
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM cache_gc_leaks leak
+                     WHERE leak.cache_id = ?1
+                       AND leak.placement_id IN (
+                         SELECT scan.placement_id
+                         FROM cache_inventory_placement_scans scan
+                         WHERE scan.cache_id = ?1 AND scan.generation = ?2
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_tickets ticket
+                         WHERE ticket.cache_id = ?1
+                           AND ticket.object_key = leak.object_key
+                           AND (ticket.active_cache_slot = 1
+                             OR (ticket.state = 'completed'
+                               AND ticket.covered_inventory_generation IS NULL
+                               AND ticket.finished_at > inventory.created_at))
                        )
                    )
                    OR EXISTS (

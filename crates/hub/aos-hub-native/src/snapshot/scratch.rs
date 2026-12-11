@@ -14,16 +14,16 @@
 
 use std::fmt;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aos_hub_db::backend::sqlite_snapshot::CompiledSqliteSnapshotCatalogue;
+use aos_hub_db::snapshot::archive::StreamLimits;
 use aos_hub_db::snapshot::archive::records::VerifiedDatabaseCaptureRecords;
 use aos_hub_db::snapshot::archive::root::ArchiveSignerTrust;
 use aos_hub_db::snapshot::archive::root::ArchiveWrappingKeys;
 use aos_hub_db::snapshot::archive::root::ExcludedArchiveKey;
-use aos_hub_db::snapshot::archive::StreamLimits;
 
 mod budget;
 mod replay;
@@ -358,6 +358,16 @@ where
         .map_err(|_| budget.error_or(ScratchVerificationError::Schema))?;
     budget.check()?;
 
+    let generation30 = CompiledSqliteSnapshotCatalogue::load_generation(30)
+        .await
+        .map_err(|_| budget.error_or(ScratchVerificationError::Schema))?;
+    budget.check()?;
+
+    let generation31 = CompiledSqliteSnapshotCatalogue::load_generation(31)
+        .await
+        .map_err(|_| budget.error_or(ScratchVerificationError::Schema))?;
+    budget.check()?;
+
     tokio::task::spawn_blocking(move || {
         replay::verify(
             inputs,
@@ -375,6 +385,8 @@ where
                 generation27,
                 generation28,
                 generation29,
+                generation30,
+                generation31,
             ],
             limits,
             budget,

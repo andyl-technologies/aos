@@ -233,22 +233,24 @@ impl Database {
         if expires_at <= now {
             bail!("publication multipart expiry must be in the future");
         }
-        let mut statements = vec![Statement::new(
-            "INSERT INTO registry_publication_multipart_uploads
+        let mut statements = vec![
+            Statement::new(
+                "INSERT INTO registry_publication_multipart_uploads
                  (upload_id, publication_id, registry_id, surface_object_id,
                   state, active_object_slot, expires_at,
                   created_at, finished_at)
                  VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?6, NULL)",
-            vals![
-                upload_id,
-                publication_id,
-                registry_id,
-                surface_object_id,
-                expires_at,
-                now
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    upload_id,
+                    publication_id,
+                    registry_id,
+                    surface_object_id,
+                    expires_at,
+                    now
+                ],
+            )
+            .expecting(1),
+        ];
         for (placement_id, placement_resource_version) in placements {
             statements.push(
                 Statement::new(
@@ -308,6 +310,37 @@ impl Database {
                 "SELECT 1 FROM registry_publication_multipart_backends
                  WHERE upload_id = ?1 AND state = 'creating' LIMIT 1",
                 &vals![upload_id],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Returns whether a durable multipart transaction still has a `creating`
+    /// backend within its signed-create expiry plus clock-skew window
+    /// (`CACHE-39`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed upload id or database failure.
+    pub async fn registry_publication_multipart_creating_in_flight(
+        &self,
+        upload_id: &str,
+        now: i64,
+        create_window_secs: i64,
+    ) -> Result<bool> {
+        validate_key_bytes(upload_id, "publication multipart upload id", 64)?;
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1
+                 FROM registry_publication_multipart_backends b
+                 JOIN registry_publication_multipart_uploads u
+                   ON u.upload_id = b.upload_id
+                 WHERE b.upload_id = ?1
+                   AND b.state = 'creating'
+                   AND u.created_at + ?3 > ?2
+                 LIMIT 1",
+                &vals![upload_id, now, create_window_secs],
             )
             .await?
             .is_some())

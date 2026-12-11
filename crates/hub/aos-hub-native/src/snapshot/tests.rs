@@ -2,12 +2,12 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use aos_hub_db::backend::sqlite_snapshot::SqliteSnapshotReader;
 use aos_hub_db::backend::SqlxBackend;
+use aos_hub_db::backend::sqlite_snapshot::SqliteSnapshotReader;
 use aos_hub_db::db::Database;
 use aos_hub_db::snapshot::archive::root::ArchiveSigningKey;
 use serde_json::json;
@@ -150,13 +150,15 @@ async fn actual_capture_publishes_private_files_and_verifies_without_source_muta
         captured.schema_version,
         "aos.hub.offline-database-capture-report/v2"
     );
-    assert_eq!(captured.checked_retained_tables, 292);
+    assert_eq!(captured.checked_retained_tables, 295);
     assert_eq!(captured.synthetic_lineage_rows, 2);
-    assert_eq!(verified.checked_retained_tables, 292);
+    assert_eq!(verified.checked_retained_tables, 295);
     assert_eq!(captured.signed_root_profile, "framing_only");
-    assert!(!captured
-        .pending_recovery_requirements
-        .contains(&"unique_keys_and_global_sql_constraints"));
+    assert!(
+        !captured
+            .pending_recovery_requirements
+            .contains(&"unique_keys_and_global_sql_constraints")
+    );
     assert_eq!(captured.pending_recovery_requirements.len(), 5);
     assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
     assert!(!f.directory.path().join("sealing.key").exists());
@@ -176,9 +178,11 @@ async fn actual_capture_publishes_private_files_and_verifies_without_source_muta
             0o600
         );
         let bytes = fs::read(path).unwrap();
-        assert!(!bytes
-            .windows(b"private-credential-NEVER-PRINT".len())
-            .any(|window| window == b"private-credential-NEVER-PRINT"));
+        assert!(
+            !bytes
+                .windows(b"private-credential-NEVER-PRINT".len())
+                .any(|window| window == b"private-credential-NEVER-PRINT")
+        );
     }
     let printed = serde_json::to_string(&captured).unwrap();
     assert!(!printed.contains("NEVER-PRINT"));
@@ -227,11 +231,13 @@ async fn missing_and_unknown_schema_sources_create_neither_source_nor_output() {
     ));
     assert_eq!(fs::read(source).unwrap(), before);
     assert!(!destination.exists());
-    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".aos-snapshot-")));
+    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aos-snapshot-")
+    }));
 }
 
 #[test]
@@ -372,11 +378,13 @@ fn no_replace_race_preserves_foreign_destination_and_cleans_only_staging() {
         fs::read(destination.join("foreign")).unwrap(),
         b"preserve-foreign"
     );
-    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".aos-snapshot-")));
+    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aos-snapshot-")
+    }));
 }
 
 #[test]
@@ -463,11 +471,13 @@ async fn explicit_limits_and_cancellation_remove_incomplete_staging() {
         Err(SnapshotError::Capture)
     ));
     assert!(!destination.exists());
-    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".aos-snapshot-")));
+    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aos-snapshot-")
+    }));
     let cancelled = budget();
     cancelled.cancel();
     assert!(matches!(
@@ -505,14 +515,18 @@ async fn actual_verification_requires_trusted_root_complete_eofs_and_exact_entri
     assert!(!format!("{error:?} {error}").contains("NEVER-PRINT"));
     assert!(destination.exists());
     fs::write(&private, &original[..original.len() - 1]).unwrap();
-    assert!(workflow::verify(&destination, &reader, budget())
-        .await
-        .is_err());
+    assert!(
+        workflow::verify(&destination, &reader, budget())
+            .await
+            .is_err()
+    );
     fs::write(&private, original).unwrap();
     private_file(&destination, "unexpected", b"NEVER-PRINT");
-    assert!(workflow::verify(&destination, &reader, budget())
-        .await
-        .is_err());
+    assert!(
+        workflow::verify(&destination, &reader, budget())
+            .await
+            .is_err()
+    );
     fs::remove_file(destination.join("unexpected")).unwrap();
     let signer = ArchiveSigningKey::from_seed("offline-export", [95; 32]).unwrap();
     fs::write(
@@ -593,11 +607,10 @@ async fn literal_file_uri_filename_is_anchored_before_sqlite_open() {
         other_page.rows[0].get::<String>(email_column).unwrap(),
         "fixture@example.invalid"
     );
-    assert!(SourceAdmission::open_with_working_directory(
-        Path::new("../other.db"),
-        f.directory.path()
-    )
-    .is_err());
+    assert!(
+        SourceAdmission::open_with_working_directory(Path::new("../other.db"), f.directory.path())
+            .is_err()
+    );
 }
 
 #[test]
@@ -663,11 +676,13 @@ async fn observed_cancellation_during_capture_cleans_unpublished_stage() {
     assert!(watcher.await.unwrap());
     assert!(matches!(result, Err(SnapshotError::Cancelled)));
     assert!(!destination.exists());
-    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".aos-snapshot-")));
+    assert!(!fs::read_dir(f.directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aos-snapshot-")
+    }));
 }
 
 #[test]
@@ -683,11 +698,10 @@ fn archive_and_runtime_keys_refuse_group_readable_files() {
     assert!(
         crate::auth::seal::read_secret_file_zeroizing(&f.credentials.signing_seed_file).is_err()
     );
-    assert!(crate::auth::seal::read_secret_file_zeroizing_capped(
-        &f.credentials.signing_seed_file,
-        32,
-    )
-    .is_err());
+    assert!(
+        crate::auth::seal::read_secret_file_zeroizing_capped(&f.credentials.signing_seed_file, 32,)
+            .is_err()
+    );
 }
 
 #[path = "tests/constraints.rs"]
@@ -740,8 +754,8 @@ fn absolute_source_keeps_full_ancestor_custody_when_root_is_foreign() {
 #[ignore = "requires the dedicated disposable PostgreSQL 18 test source"]
 async fn actual_postgres_capture_and_private_sqlite_readback_preserve_originals() {
     use aos_hub_db::backend::Backend;
-    use aos_hub_db::snapshot::archive::records::verify_database_capture;
     use aos_hub_db::snapshot::archive::StreamLimits;
+    use aos_hub_db::snapshot::archive::records::verify_database_capture;
     use aos_hub_db::value::Value;
 
     let url_path =
