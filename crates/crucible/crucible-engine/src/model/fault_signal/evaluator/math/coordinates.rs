@@ -106,19 +106,30 @@ pub(in crate::model::fault_signal::evaluator) fn initial_states(
     Ok(states)
 }
 
-// crucible-lint: allow rust-allow -- cadence integration requires the complete prior, pending, time, and overflow policy state.
-#[allow(clippy::too_many_arguments)]
+pub(in crate::model::fault_signal) struct CadenceIntegration<'a> {
+    pub(in crate::model::fault_signal) previous_input: &'a SignalValue,
+    pub(in crate::model::fault_signal) last_ticks: u64,
+    pub(in crate::model::fault_signal) now_ticks: u64,
+    pub(in crate::model::fault_signal) cadence_ticks: u64,
+    pub(in crate::model::fault_signal) time_unit_ticks: u64,
+    pub(in crate::model::fault_signal) rounding: SignalRounding,
+    pub(in crate::model::fault_signal) overflow: SignalOverflow,
+}
+
 pub(in crate::model::fault_signal) fn integrate_to_cadence(
     accumulator: &mut SignalValue,
     pending: &mut SignalValue,
-    previous_input: &SignalValue,
-    last_ticks: u64,
-    now_ticks: u64,
-    cadence_ticks: u64,
-    time_unit_ticks: u64,
-    rounding: SignalRounding,
-    overflow: SignalOverflow,
+    step: CadenceIntegration<'_>,
 ) -> Result<(), SignalEvaluationError> {
+    let CadenceIntegration {
+        previous_input,
+        last_ticks,
+        now_ticks,
+        cadence_ticks,
+        time_unit_ticks,
+        rounding,
+        overflow,
+    } = step;
     let last_bucket = last_ticks / cadence_ticks;
     let now_bucket = now_ticks / cadence_ticks;
     if last_bucket == now_bucket {

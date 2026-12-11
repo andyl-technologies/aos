@@ -233,51 +233,39 @@ impl<'a> FaultBindingRuntime<'a> {
                 .mapped_parameters
                 .ok_or_else(|| BindingRuntimeError::MissingMappedValues(binding.clone()))?;
             let phases = binding_phases(&admitted);
+            let cause = BindingActionCause::DynamicMembership {
+                path: transition.path.clone(),
+                sequence: transition.sequence,
+                evidence: transition.evidence,
+            };
+            let remove_template = MembershipActionTemplate {
+                binding: &admitted,
+                phases: &phases,
+                kind: BindingActionKind::RemovePersistent,
+                effect: &shared_effect,
+                mapping_output: &shared_mapping_output,
+                mapped_digest,
+                transition_sequence: state.transition_sequence,
+                coordinate,
+                cause: &cause,
+            };
             for target in previous
                 .targets()
                 .iter()
                 .filter(|target| !targets.targets().contains(target))
             {
-                append_membership_actions(
-                    &admitted,
-                    target,
-                    &phases,
-                    BindingActionKind::RemovePersistent,
-                    &shared_effect,
-                    &shared_mapping_output,
-                    mapped_digest,
-                    state.transition_sequence,
-                    coordinate,
-                    &BindingActionCause::DynamicMembership {
-                        path: transition.path.clone(),
-                        sequence: transition.sequence,
-                        evidence: transition.evidence,
-                    },
-                    &mut evaluation,
-                );
+                append_membership_actions(&remove_template, target, &mut evaluation);
             }
+            let upsert_template = MembershipActionTemplate {
+                kind: BindingActionKind::UpsertPersistent,
+                ..remove_template
+            };
             for target in targets
                 .targets()
                 .iter()
                 .filter(|target| !previous.targets().contains(target))
             {
-                append_membership_actions(
-                    &admitted,
-                    target,
-                    &phases,
-                    BindingActionKind::UpsertPersistent,
-                    &shared_effect,
-                    &shared_mapping_output,
-                    mapped_digest,
-                    state.transition_sequence,
-                    coordinate,
-                    &BindingActionCause::DynamicMembership {
-                        path: transition.path.clone(),
-                        sequence: transition.sequence,
-                        evidence: transition.evidence,
-                    },
-                    &mut evaluation,
-                );
+                append_membership_actions(&upsert_template, target, &mut evaluation);
             }
         }
         evaluation.actions.sort_by(|left, right| {

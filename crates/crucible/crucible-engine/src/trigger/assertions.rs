@@ -488,14 +488,16 @@ where
     if event_logs_differ || expected != reproduced {
         return Err(AssertionViolationReplayError::Divergence {
             divergence: Box::new(assertion_violation_replay_divergence(
-                artifact_id,
-                artifact.schedule(),
-                properties,
-                world,
-                recorded_log,
-                reproduced_log,
-                &expected,
-                &reproduced,
+                ReplayDivergenceInput {
+                    artifact: artifact_id,
+                    schedule: artifact.schedule(),
+                    properties,
+                    world,
+                    expected_log: recorded_log,
+                    reproduced_log,
+                    expected_report: &expected,
+                    reproduced_report: &reproduced,
+                },
             )),
         });
     }
@@ -594,18 +596,30 @@ pub(super) fn host_assertion_report_with_reproduction_artifact(
     report
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ReplayDivergenceInput<'a> {
+    pub(super) artifact: ContentHash,
+    pub(super) schedule: &'a Schedule,
+    pub(super) properties: &'a Properties,
+    pub(super) world: &'a World,
+    pub(super) expected_log: &'a RecordedAssertionLog,
+    pub(super) reproduced_log: &'a RecordedAssertionLog,
+    pub(super) expected_report: &'a HostAssertionReport,
+    pub(super) reproduced_report: &'a HostAssertionReport,
+}
+
 pub(super) fn assertion_violation_replay_divergence(
-    artifact: ContentHash,
-    schedule: &Schedule,
-    properties: &Properties,
-    world: &World,
-    expected_log: &RecordedAssertionLog,
-    reproduced_log: &RecordedAssertionLog,
-    expected_report: &HostAssertionReport,
-    reproduced_report: &HostAssertionReport,
+    input: ReplayDivergenceInput<'_>,
 ) -> AssertionViolationDivergence {
+    let ReplayDivergenceInput {
+        artifact,
+        schedule,
+        properties,
+        world,
+        expected_log,
+        reproduced_log,
+        expected_report,
+        reproduced_report,
+    } = input;
     let event_log_comparison =
         compare_event_log_determinism(expected_log.entries(), reproduced_log.entries());
     let event_logs_differ = !event_log_comparison.passes();

@@ -1,23 +1,33 @@
 //! Focused binding runtime implementation responsibilities.
 
+use super::application::ApplyDecisionInput;
+use super::replay::ReplayResolutionContext;
 use super::*;
 
+pub(super) struct EvaluateMatchingRequest<'a> {
+    pub(super) coordinate: FaultCoordinate,
+    pub(super) same_coordinate_sequence: u64,
+    pub(super) opportunity: Option<&'a FaultOpportunity>,
+    pub(super) sink: &'a mut dyn FaultActionSink,
+    pub(super) replay: Option<&'a mut ResolvedEffectTrace>,
+    pub(super) recorded: Option<&'a mut Vec<ResolvedReplayWorkItem>>,
+    pub(super) verify_replay_outcomes: bool,
+}
+
 impl<'a> FaultBindingRuntime<'a> {
-    // crucible-lint: allow rust-allow -- one atomic evaluation carries coordinate, opportunity, sink, replay, recording, and verification state.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one atomic binding evaluation carries coordinate, opportunity, sink, replay, recording, and verification state"
-    )]
     pub(super) fn evaluate_matching(
         &mut self,
-        coordinate: FaultCoordinate,
-        same_coordinate_sequence: u64,
-        opportunity: Option<&FaultOpportunity>,
-        sink: &mut dyn FaultActionSink,
-        mut replay: Option<&mut ResolvedEffectTrace>,
-        mut recorded: Option<&mut Vec<ResolvedReplayWorkItem>>,
-        verify_replay_outcomes: bool,
+        request: EvaluateMatchingRequest<'_>,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
+        let EvaluateMatchingRequest {
+            coordinate,
+            same_coordinate_sequence,
+            opportunity,
+            sink,
+            mut replay,
+            mut recorded,
+            verify_replay_outcomes,
+        } = request;
         self.ensure_usable()?;
         let cursor = FaultSchedulerCursor {
             virtual_ticks: coordinate.virtual_ticks,
@@ -85,16 +95,16 @@ impl<'a> FaultBindingRuntime<'a> {
             Ok(mut evaluation) => (|| {
                 let derivation_fingerprint = self.derivation_fingerprint(&evaluation)?;
                 if let Some(trace) = replay.as_deref() {
-                    evaluation.actions = self.resolve_replay_actions(
-                        &evaluation.actions,
-                        &states,
-                        &active,
+                    evaluation.actions = self.resolve_replay_actions(ReplayResolutionContext {
+                        generated: &evaluation.actions,
+                        states_before: &states,
+                        active_before: &active,
                         coordinate,
                         same_coordinate_sequence,
                         opportunity,
                         derivation_fingerprint,
                         trace,
-                    )?;
+                    })?;
                 }
                 let recording_derivation_fingerprint = match replay.as_deref() {
                     Some(trace) if authoritative_replay => trace
@@ -351,16 +361,18 @@ impl<'a> FaultBindingRuntime<'a> {
             let prior_digest = state.mapped_parameters;
             state.last_sample_ticks = Some(coordinate.virtual_ticks);
             let sample_observed = record_sample(
-                &binding,
-                state,
-                &raw_values,
-                value_digest,
+                SampleObservationContext {
+                    binding: &binding,
+                    values: &raw_values,
+                    evidence: value_digest,
+                    coordinate,
+                    opportunity,
+                    resource_limits: self.resource_limits,
+                },
                 sample_identity,
-                coordinate,
-                opportunity,
                 false,
+                state,
                 &mut evaluation,
-                self.resource_limits,
             )?;
             if matches!(binding.sampling(), BindingSampling::AtChange)
                 && state.last_sample_identity == Some(sample_identity)
@@ -385,24 +397,28 @@ impl<'a> FaultBindingRuntime<'a> {
                 _ => state.active,
             };
             let search_resolution = apply_search_policy(
-                self.program.id(),
-                &binding,
-                opportunity,
-                search_decision_identity(
-                    &binding,
-                    value_digest,
+                SearchPolicyContext {
+                    program: self.program.id(),
+                    binding: &binding,
+                    opportunity,
+                    sample_identity: search_decision_identity(
+                        &binding,
+                        value_digest,
+                        coordinate,
+                        same_coordinate_sequence,
+                        state.transition_sequence,
+                    ),
+                    overrides: &self.search_overrides,
                     coordinate,
-                    same_coordinate_sequence,
-                    state.transition_sequence,
-                ),
-                &mut values,
-                &mut decision,
-                state,
-                &self.search_overrides,
-                &mut self.consumed_search_overrides,
-                coordinate,
-                &mut evaluation,
-                self.resource_limits,
+                    resource_limits: self.resource_limits,
+                },
+                SearchPolicyState {
+                    values: &mut values,
+                    decision: &mut decision,
+                    state,
+                    consumed_overrides: &mut self.consumed_search_overrides,
+                    evaluation: &mut evaluation,
+                },
             )?;
             let mut mapping_output = resolved_mapping_output(&binding, &values, activation_value)?;
             if let ResolvedMappingOutput::StateTransition {
@@ -422,14 +438,16 @@ impl<'a> FaultBindingRuntime<'a> {
             let digest = resolved_mapping_output_digest(&mapping_output, self.resource_limits)?;
             let action_count = evaluation.actions.len();
             self.apply_decision(
-                &binding,
-                targets.targets(),
-                digest,
-                coordinate,
-                opportunity,
-                decision,
-                prior_digest,
-                mapping_output.clone(),
+                ApplyDecisionInput {
+                    binding: &binding,
+                    targets: targets.targets(),
+                    mapped_digest: digest,
+                    coordinate,
+                    opportunity,
+                    decision,
+                    prior_digest,
+                    mapping_output: mapping_output.clone(),
+                },
                 &mut evaluation,
             )?;
             if !sample_observed && evaluation.actions.len() != action_count {
@@ -438,14 +456,16 @@ impl<'a> FaultBindingRuntime<'a> {
                     .get(binding.id())
                     .ok_or_else(|| BindingRuntimeError::MissingState(binding.id().clone()))?;
                 push_sample_observation(
-                    &binding,
-                    &raw_values,
-                    value_digest,
+                    SampleObservationContext {
+                        binding: &binding,
+                        values: &raw_values,
+                        evidence: value_digest,
+                        coordinate,
+                        opportunity,
+                        resource_limits: self.resource_limits,
+                    },
                     state.last_sample_identity != Some(sample_identity),
-                    coordinate,
-                    opportunity,
                     &mut evaluation,
-                    self.resource_limits,
                 )?;
             }
             if matches!(binding.mapping(), BindingMapping::Hazard)

@@ -257,6 +257,12 @@ where
         return None;
     }
 
+    let context = HostConditionContext {
+        white_box_policies,
+        code_points,
+        mem_places,
+        scheduler_quiescence: None,
+    };
     let at = prefix.point().at();
     let property = state.assertion.property.clone();
     match property {
@@ -266,16 +272,7 @@ where
             }
             state.evaluated = true;
             state.lifecycle = PropertyLifecycleState::Passing;
-            if host_condition_is_true(
-                prefix,
-                &predicate,
-                oracle,
-                once_latches,
-                white_box_policies,
-                code_points,
-                mem_places,
-                None,
-            ) {
+            if host_condition_is_true(prefix, &predicate, oracle, once_latches, context) {
                 None
             } else {
                 state.terminal_with_evidence(
@@ -301,10 +298,7 @@ where
                 oracle,
                 once_latches,
                 &mut leaf_cache,
-                white_box_policies,
-                code_points,
-                mem_places,
-                None,
+                context,
             );
             let distance = host_condition_distance_to_satisfaction(
                 prefix,
@@ -312,10 +306,7 @@ where
                 oracle,
                 once_latches,
                 &mut leaf_cache,
-                white_box_policies,
-                code_points,
-                mem_places,
-                None,
+                context,
             );
             state.observe_proximity(prefix, distance);
             if satisfied {
@@ -338,14 +329,14 @@ where
                 state,
                 prefix,
                 oracle,
-                &trigger,
-                &property,
-                deadline,
+                EventuallyAssertionSpec {
+                    trigger: &trigger,
+                    property: &property,
+                    deadline,
+                },
                 once_latches,
                 &mut leaf_cache,
-                white_box_policies,
-                code_points,
-                mem_places,
+                context,
             )
         }
         Property::AfterQuiescence { .. } => None,
@@ -357,33 +348,36 @@ where
             prefix,
             oracle,
             once_latches,
-            white_box_policies,
-            code_points,
-            mem_places,
+            context,
             &predicate,
             expectation,
         ),
     }
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
+pub(in crate::trigger) struct EventuallyAssertionSpec<'a> {
+    pub(in crate::trigger) trigger: &'a Condition,
+    pub(in crate::trigger) property: &'a Condition,
+    pub(in crate::trigger) deadline: VirtualTime,
+}
+
 pub(in crate::trigger) fn observe_eventually_assertion<O>(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
     oracle: &mut O,
-    trigger: &Condition,
-    property: &Condition,
-    deadline: VirtualTime,
+    spec: EventuallyAssertionSpec<'_>,
     once_latches: &mut Vec<Condition>,
     leaf_cache: &mut HostConditionEvaluationCache,
-    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
-    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
-    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
+    context: HostConditionContext<'_>,
 ) -> Option<HostAssertionOutcome>
 where
     O: HostAssertionOracle + ?Sized,
 {
+    let EventuallyAssertionSpec {
+        trigger,
+        property,
+        deadline,
+    } = spec;
     let at = prefix.point().at();
     state.evaluated = true;
     if state.lifecycle == PropertyLifecycleState::Declared {
@@ -407,7 +401,7 @@ where
                 EventEvaluationPoint::assertion_deadline(expired.deadline),
                 property,
                 false,
-                white_box_policies,
+                context.white_box_policies,
             )),
         );
     }
@@ -419,10 +413,7 @@ where
             oracle,
             once_latches,
             leaf_cache,
-            white_box_policies,
-            code_points,
-            mem_places,
-            None,
+            context,
         )
     {
         state.eventually_triggered = true;
@@ -440,10 +431,7 @@ where
             oracle,
             once_latches,
             leaf_cache,
-            white_box_policies,
-            code_points,
-            mem_places,
-            None,
+            context,
         );
     if !state.pending_eventually.is_empty() {
         let distance = host_condition_distance_to_satisfaction(
@@ -452,10 +440,7 @@ where
             oracle,
             once_latches,
             leaf_cache,
-            white_box_policies,
-            code_points,
-            mem_places,
-            None,
+            context,
         );
         state.observe_proximity(prefix, distance);
     }
@@ -485,7 +470,7 @@ where
                 EventEvaluationPoint::assertion_deadline(expired.deadline),
                 property,
                 false,
-                white_box_policies,
+                context.white_box_policies,
             )),
         );
     }
@@ -512,6 +497,12 @@ where
     let Property::Eventually { property, .. } = state.assertion.property.clone() else {
         return None;
     };
+    let context = HostConditionContext {
+        white_box_policies,
+        code_points,
+        mem_places,
+        scheduler_quiescence: None,
+    };
     let at = prefix.point().at();
     state.lifecycle = PropertyLifecycleState::Failing;
     let mut leaf_cache = HostConditionEvaluationCache::new();
@@ -521,10 +512,7 @@ where
         oracle,
         once_latches,
         &mut leaf_cache,
-        white_box_policies,
-        code_points,
-        mem_places,
-        None,
+        context,
     ) {
         state.pending_eventually.clear();
         state.eventually_satisfied_at = Some(at);
@@ -540,10 +528,7 @@ where
         oracle,
         once_latches,
         &mut leaf_cache,
-        white_box_policies,
-        code_points,
-        mem_places,
-        None,
+        context,
     );
     state.observe_proximity(prefix, distance);
 
@@ -568,16 +553,12 @@ where
     )
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::trigger) fn observe_reachability_assertion<O>(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
     oracle: &mut O,
     once_latches: &mut Vec<Condition>,
-    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
-    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
-    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
+    context: HostConditionContext<'_>,
     predicate: &Condition,
     expectation: ReachabilityExpectation,
 ) -> Option<HostAssertionOutcome>
@@ -593,10 +574,7 @@ where
         oracle,
         once_latches,
         &mut leaf_cache,
-        white_box_policies,
-        code_points,
-        mem_places,
-        None,
+        context,
     );
     if matches!(expectation, ReachabilityExpectation::Reachable { .. }) {
         let distance = host_condition_distance_to_satisfaction(
@@ -605,10 +583,7 @@ where
             oracle,
             once_latches,
             &mut leaf_cache,
-            white_box_policies,
-            code_points,
-            mem_places,
-            None,
+            context,
         );
         state.observe_proximity(prefix, distance);
     }
@@ -626,7 +601,7 @@ where
                 prefix,
                 predicate,
                 true,
-                white_box_policies,
+                context.white_box_policies,
             )),
         ),
         (
@@ -636,17 +611,12 @@ where
     }
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::trigger) fn finalize_host_assertion_state<O>(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
     oracle: &mut O,
     once_latches: &mut Vec<Condition>,
-    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
-    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
-    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
-    terminal_quiescence: Option<&SchedulerQuiescence>,
+    context: HostConditionContext<'_>,
 ) where
     O: HostAssertionOracle + ?Sized,
 {
@@ -681,26 +651,23 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                     prefix,
                     &predicate,
                     false,
-                    white_box_policies,
+                    context.white_box_policies,
                 )),
             );
         }
         Property::Eventually {
             trigger, property, ..
         } => {
-            finalize_eventually_assertion(state, prefix, &trigger, &property, white_box_policies);
+            finalize_eventually_assertion(
+                state,
+                prefix,
+                &trigger,
+                &property,
+                context.white_box_policies,
+            );
         }
         Property::AfterQuiescence { predicate } => {
-            if host_condition_is_true(
-                prefix,
-                &predicate,
-                oracle,
-                once_latches,
-                white_box_policies,
-                code_points,
-                mem_places,
-                terminal_quiescence,
-            ) {
+            if host_condition_is_true(prefix, &predicate, oracle, once_latches, context) {
                 state.terminal(
                     HostAssertionOutcomeKind::Passed,
                     at,
@@ -715,7 +682,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                         prefix,
                         &predicate,
                         false,
-                        white_box_policies,
+                        context.white_box_policies,
                     )),
                 );
             }
@@ -741,7 +708,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                             prefix,
                             &predicate,
                             false,
-                            white_box_policies,
+                            context.white_box_policies,
                         )),
                     );
                 }

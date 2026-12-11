@@ -2,6 +2,17 @@
 
 use super::*;
 
+pub(super) struct ApplyDecisionInput<'a> {
+    pub(super) binding: &'a FaultBinding,
+    pub(super) targets: &'a [ResolvedFaultTarget],
+    pub(super) mapped_digest: ContentHash,
+    pub(super) coordinate: FaultCoordinate,
+    pub(super) opportunity: Option<&'a FaultOpportunity>,
+    pub(super) decision: MappingDecision,
+    pub(super) prior_digest: Option<ContentHash>,
+    pub(super) mapping_output: ResolvedMappingOutput,
+}
+
 impl<'a> FaultBindingRuntime<'a> {
     pub(super) fn referenced_event_signals(
         &self,
@@ -250,20 +261,20 @@ impl<'a> FaultBindingRuntime<'a> {
         let first_action = evaluation.actions.len();
         let shared_effect = Arc::new(binding.effect().clone());
         let shared_mapping_output = Arc::new(mapping_output);
+        let phases = binding_phases(binding);
+        let template = MembershipActionTemplate {
+            binding,
+            phases: &phases,
+            kind: BindingActionKind::RemovePersistent,
+            effect: &shared_effect,
+            mapping_output: &shared_mapping_output,
+            mapped_digest,
+            transition_sequence,
+            coordinate,
+            cause: &BindingActionCause::Signal,
+        };
         for target in selected_targets {
-            append_membership_actions(
-                binding,
-                target,
-                &binding_phases(binding),
-                BindingActionKind::RemovePersistent,
-                &shared_effect,
-                &shared_mapping_output,
-                mapped_digest,
-                transition_sequence,
-                coordinate,
-                &BindingActionCause::Signal,
-                evaluation,
-            );
+            append_membership_actions(&template, target, evaluation);
         }
         for action in &evaluation.actions[first_action..] {
             self.update_active(action)?;
@@ -271,20 +282,21 @@ impl<'a> FaultBindingRuntime<'a> {
         Ok(())
     }
 
-    // crucible-lint: allow rust-allow -- action application carries the full authenticated binding decision and runtime coordinate.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_decision(
         &mut self,
-        binding: &FaultBinding,
-        targets: &[ResolvedFaultTarget],
-        mapped_digest: ContentHash,
-        coordinate: FaultCoordinate,
-        opportunity: Option<&FaultOpportunity>,
-        decision: MappingDecision,
-        prior_digest: Option<ContentHash>,
-        mapping_output: ResolvedMappingOutput,
+        input: ApplyDecisionInput<'_>,
         evaluation: &mut BindingEvaluation,
     ) -> Result<(), BindingRuntimeError> {
+        let ApplyDecisionInput {
+            binding,
+            targets,
+            mapped_digest,
+            coordinate,
+            opportunity,
+            decision,
+            prior_digest,
+            mapping_output,
+        } = input;
         let state = self
             .states
             .get_mut(binding.id())

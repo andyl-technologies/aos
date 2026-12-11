@@ -1,0 +1,241 @@
+//! Shared-memory advance-completion polling and host publication waits.
+
+use std::thread;
+use std::time::Duration;
+
+use crucible_qemu_shmem::{HostPublicationWaitOutcome, STATUS_DONE};
+
+use super::*;
+
+impl QemuLiveHostIoRuntime {
+    /// Parks on the slot's host-publication futex word until a new publication
+    /// arrives after `observed_signal` or the bounded liveness backstop elapses.
+    ///
+    /// Returns `true` when the wait ended because the backstop elapsed (or
+    /// fell back to sleep), and `false` when woken by a publication or signal.
+    pub(super) fn wait_for_node_publication(
+        &mut self,
+        observed_signal: u32,
+        remaining: Duration,
+    ) -> bool {
+        self.performance.pending_sleep();
+        let backstop = self.poll_interval.min(remaining);
+        if backstop.is_zero() {
+            return false;
+        }
+        let Ok(slot) = self.region.node_slot(self.vm_slot) else {
+            thread::sleep(backstop);
+            return true;
+        };
+        match slot.wait_host_publication(observed_signal, backstop) {
+            Ok(HostPublicationWaitOutcome::TimedOut) => true,
+            Ok(_) => false,
+            Err(_) => {
+                thread::sleep(backstop);
+                true
+            }
+        }
+    }
+
+    pub(super) fn sample_host_publication_signal(
+        &self,
+    ) -> Result<u32, QemuAsyncDriverRuntimeError> {
+        Ok(self
+            .region
+            .node_slot(self.vm_slot)
+            .map_err(map_slot_error)?
+            .host_publication_signal())
+    }
+
+    /// Polls the node slot for a quantum boundary within a bounded attempt count.
+    ///
+    /// Signals the plugin wake eventfd once before polling.
+    ///
+    /// Publishing the scheduler ceiling already wakes and orders the plugin's
+    /// idle futex. A node parked at a later deterministic deadline therefore
+    /// needs no additional main-loop acknowledgement: the published idle state
+    /// remains a valid boundary for every smaller ceiling. Only device work
+    /// serviced while polling can invalidate the observed state, so that path
+    /// records the plugin generation and requires a later publication.
+    pub(super) fn poll_advance_completion(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<QemuAsyncWaitOutcome, QemuAsyncDriverRuntimeError> {
+        if !self.advance_wait_deadline.start(timeout) {
+            return Err(QemuAsyncDriverRuntimeError::new(
+                "start advance completion deadline",
+                "timeout deadline overflow",
+            ));
+        }
+        let initial = self
+            .region
+            .node_slot(self.vm_slot)
+            .map_err(map_slot_error)?
+            .snapshot();
+        self.wait_observation.begin(timeout);
+        self.device_wake_publish_generation = None;
+        self.completed_settlement_snapshot = None;
+        self.checkpoint_idle_coordinate = checkpoint_idle_coordinate(&initial);
+        if self.checkpoint_idle_coordinate.is_some() {
+            // A QMP-resumed checkpoint retains the plugin's completed
+            // all-halted edge. An acknowledged control boundary republishes
+            // the coordinate and re-arms that edge before the fresh ceiling
+            // may be classified; a bare doorbell cannot make that transition.
+            let _request = self.signal_wake(None)?;
+        } else {
+            self.write_wake_doorbell()?;
+        }
+        self.repoll_advance_completion(timeout)
+    }
+
+    /// Polls for a quantum boundary after the initial plugin wake was sent.
+    ///
+    /// A host-serviced device transition rings the eventfd and records the
+    /// preceding plugin generation. A later generation proves QEMU consumed
+    /// that transition before the runtime accepts a boundary. The
+    /// completed-quantum clamp performs a separate post-device control-token
+    /// handshake before this runtime returns.
+    pub(super) fn repoll_advance_completion(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<QemuAsyncWaitOutcome, QemuAsyncDriverRuntimeError> {
+        let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
+            QemuAsyncDriverRuntimeError::new(
+                "repoll advance completion",
+                "initial await did not establish a deadline",
+            )
+        })?;
+        self.wait_observation.observe_remaining(remaining);
+        if remaining.is_zero() {
+            return Ok(QemuAsyncWaitOutcome::TimedOut);
+        }
+        let mut backstop_timeouts: u64 = 0;
+        loop {
+            let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
+                QemuAsyncDriverRuntimeError::new(
+                    "repoll advance completion",
+                    "initial await did not establish a deadline",
+                )
+            })?;
+            self.wait_observation.observe_remaining(remaining);
+            if remaining.is_zero() {
+                return Ok(QemuAsyncWaitOutcome::TimedOut);
+            }
+
+            self.service_console_output()?;
+            let publication_signal = self.sample_host_publication_signal()?;
+            let snapshot = self
+                .region
+                .node_slot(self.vm_slot)
+                .map_err(map_slot_error)?
+                .snapshot();
+            if self
+                .scheduler_input_publish_generation
+                .is_some_and(|generation| snapshot.publish_gen != generation)
+            {
+                self.scheduler_input_publish_generation = None;
+            }
+            if self
+                .device_wake_publish_generation
+                .is_some_and(|generation| snapshot.publish_gen != generation)
+            {
+                self.device_wake_publish_generation = None;
+            }
+            let output_stop = self.network_output_stop_write_index(&snapshot)?;
+            let checkpoint_idle_unreleased = output_stop.is_none()
+                && !snapshot.settles_current_advance()
+                && checkpoint_idle_publication_is_unreleased(
+                    self.checkpoint_idle_coordinate,
+                    &snapshot,
+                );
+            if !checkpoint_idle_unreleased {
+                self.checkpoint_idle_coordinate = None;
+            }
+            // Service block I/O before classifying the boundary: a guest blocked
+            // on a probe read cannot reach the ceiling until its response is
+            // delivered, so draining and delivering at the observed icount is what
+            // lets the advance make progress.
+            let block_progress = self.service_block_io(&snapshot)?;
+            let ninep_progress = self.service_ninep_io(&snapshot)?;
+            let accelerator_progress = self.service_accelerator_io(&snapshot)?;
+            if (block_progress || ninep_progress || accelerator_progress)
+                && self.device_wake_publish_generation.is_none()
+            {
+                self.device_wake_publish_generation = Some(snapshot.publish_gen);
+            }
+            self.publish_device_completion_deadline()?;
+            let idle = idle_state_from_snapshot(snapshot);
+            let wake_unacknowledged = device_wake_publication_is_unobserved(
+                self.device_wake_publish_generation,
+                &snapshot,
+            );
+            let scheduler_input_unobserved = device_wake_publication_is_unobserved(
+                self.scheduler_input_publish_generation,
+                &snapshot,
+            );
+            let device_io_freeze_pending =
+                output_stop.is_none() && device_io_freeze_is_pending(&snapshot);
+            let boundary = if checkpoint_idle_unreleased || device_io_freeze_pending {
+                QuantumBoundary::Pending
+            } else {
+                classify_after_scheduler_and_host_wake(
+                    &idle,
+                    snapshot.max_advance_icount,
+                    self.advance_stop_condition,
+                    snapshot.settles_current_advance(),
+                    scheduler_input_unobserved,
+                    wake_unacknowledged,
+                )
+            };
+            match boundary {
+                QuantumBoundary::Reached { .. } | QuantumBoundary::Paused { .. } => {
+                    self.scheduler_input_publish_generation = None;
+                    self.checkpoint_idle_coordinate = None;
+                    self.completed_settlement_snapshot = Some(snapshot);
+                    self.clamp_completed_quantum_or_fast_skip(
+                        &snapshot,
+                        block_progress || ninep_progress || accelerator_progress,
+                        output_stop.is_some(),
+                        timeout.max(self.clamp_timeout),
+                    )?;
+                    self.completed_outbound_write_index = self.outbound_write_index()?;
+                    self.service_console_output()?;
+                    return Ok(QemuAsyncWaitOutcome::Completed);
+                }
+                QuantumBoundary::Pending => {
+                    if snapshot.status == STATUS_DONE {
+                        self.device_wake_publish_generation = None;
+                        self.checkpoint_idle_coordinate = None;
+                        return Ok(QemuAsyncWaitOutcome::Completed);
+                    }
+                    if backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16) {
+                        if self.device_wake_publish_generation.is_none()
+                            && checkpoint_idle_unreleased
+                            && (snapshot.control_boundary_ack & 1) != 0
+                        {
+                            let _request = self.signal_wake(None)?;
+                        } else {
+                            self.write_wake_doorbell()?;
+                        }
+                    }
+                }
+            }
+            let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
+                QemuAsyncDriverRuntimeError::new(
+                    "repoll advance completion",
+                    "initial await did not establish a deadline",
+                )
+            })?;
+            self.wait_observation.observe_remaining(remaining);
+            if remaining.is_zero() {
+                return Ok(QemuAsyncWaitOutcome::TimedOut);
+            }
+            self.observe_pending_wait("advance-pending", &snapshot, None, remaining);
+            if self.wait_for_node_publication(publication_signal, remaining) {
+                backstop_timeouts = backstop_timeouts.wrapping_add(1);
+            } else {
+                backstop_timeouts = 0;
+            }
+        }
+    }
+}

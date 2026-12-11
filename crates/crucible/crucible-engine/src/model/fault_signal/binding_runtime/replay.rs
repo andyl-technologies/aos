@@ -2,23 +2,32 @@
 
 use super::*;
 
+pub(super) struct ReplayResolutionContext<'a> {
+    pub(super) generated: &'a [ResolvedBindingAction],
+    pub(super) states_before: &'a BTreeMap<FaultObjectId, BindingRuntimeState>,
+    pub(super) active_before: &'a ActiveContributionTable,
+    pub(super) coordinate: FaultCoordinate,
+    pub(super) same_coordinate_sequence: u64,
+    pub(super) opportunity: Option<&'a FaultOpportunity>,
+    pub(super) derivation_fingerprint: ContentHash,
+    pub(super) trace: &'a ResolvedEffectTrace,
+}
+
 impl FaultBindingRuntime<'_> {
-    // crucible-lint: allow rust-allow -- locked replay authenticates model, state, coordinate, opportunity, derivation, and trace inputs.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "locked replay authenticates independent model, state, coordinate, opportunity, derivation, and trace inputs"
-    )]
     pub(super) fn resolve_replay_actions(
         &mut self,
-        generated: &[ResolvedBindingAction],
-        states_before: &BTreeMap<FaultObjectId, BindingRuntimeState>,
-        active_before: &ActiveContributionTable,
-        coordinate: FaultCoordinate,
-        same_coordinate_sequence: u64,
-        opportunity: Option<&FaultOpportunity>,
-        derivation_fingerprint: ContentHash,
-        trace: &ResolvedEffectTrace,
+        context: ReplayResolutionContext<'_>,
     ) -> Result<Vec<ResolvedBindingAction>, BindingRuntimeError> {
+        let ReplayResolutionContext {
+            generated,
+            states_before,
+            active_before,
+            coordinate,
+            same_coordinate_sequence,
+            opportunity,
+            derivation_fingerprint,
+            trace,
+        } = context;
         let item = trace
             .work_item_for_context(coordinate, same_coordinate_sequence, opportunity)
             .map_err(BindingRuntimeError::Runtime)?;

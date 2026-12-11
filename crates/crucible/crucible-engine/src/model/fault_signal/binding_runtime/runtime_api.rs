@@ -1,5 +1,6 @@
 //! Focused binding runtime implementation responsibilities.
 
+use super::evaluation::EvaluateMatchingRequest;
 use super::*;
 
 impl<'a> FaultBindingRuntime<'a> {
@@ -108,15 +109,15 @@ impl<'a> FaultBindingRuntime<'a> {
         same_coordinate_sequence: u64,
         sink: &mut dyn FaultActionSink,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
-        self.evaluate_matching(
+        self.evaluate_matching(EvaluateMatchingRequest {
             coordinate,
             same_coordinate_sequence,
-            None,
+            opportunity: None,
             sink,
-            None,
-            None,
-            true,
-        )
+            replay: None,
+            recorded: None,
+            verify_replay_outcomes: true,
+        })
     }
 
     pub(crate) fn evaluate_boundary_traced(
@@ -127,15 +128,15 @@ impl<'a> FaultBindingRuntime<'a> {
         replay: Option<&mut ResolvedEffectTrace>,
         recorded: &mut Vec<ResolvedReplayWorkItem>,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
-        self.evaluate_matching(
+        self.evaluate_matching(EvaluateMatchingRequest {
             coordinate,
             same_coordinate_sequence,
-            None,
+            opportunity: None,
             sink,
             replay,
-            Some(recorded),
-            true,
-        )
+            recorded: Some(recorded),
+            verify_replay_outcomes: true,
+        })
     }
 
     /// Samples every matching opportunity binding at one exact adapter phase.
@@ -150,15 +151,15 @@ impl<'a> FaultBindingRuntime<'a> {
         same_coordinate_sequence: u64,
         sink: &mut dyn FaultActionSink,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
-        self.evaluate_matching(
-            opportunity.coordinate(),
+        self.evaluate_matching(EvaluateMatchingRequest {
+            coordinate: opportunity.coordinate(),
             same_coordinate_sequence,
-            Some(opportunity),
+            opportunity: Some(opportunity),
             sink,
-            None,
-            None,
-            true,
-        )
+            replay: None,
+            recorded: None,
+            verify_replay_outcomes: true,
+        })
     }
 
     pub(crate) fn evaluate_opportunity_traced(
@@ -169,15 +170,15 @@ impl<'a> FaultBindingRuntime<'a> {
         replay: Option<&mut ResolvedEffectTrace>,
         recorded: &mut Vec<ResolvedReplayWorkItem>,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
-        self.evaluate_matching(
-            opportunity.coordinate(),
+        self.evaluate_matching(EvaluateMatchingRequest {
+            coordinate: opportunity.coordinate(),
             same_coordinate_sequence,
-            Some(opportunity),
+            opportunity: Some(opportunity),
             sink,
             replay,
-            Some(recorded),
-            true,
-        )
+            recorded: Some(recorded),
+            verify_replay_outcomes: true,
+        })
     }
 
     pub(crate) fn preview_boundary_traced(
@@ -187,15 +188,15 @@ impl<'a> FaultBindingRuntime<'a> {
         sink: &mut dyn FaultActionSink,
         replay: Option<&mut ResolvedEffectTrace>,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
-        self.evaluate_matching(
+        self.evaluate_matching(EvaluateMatchingRequest {
             coordinate,
             same_coordinate_sequence,
-            None,
+            opportunity: None,
             sink,
             replay,
-            None,
-            false,
-        )
+            recorded: None,
+            verify_replay_outcomes: false,
+        })
     }
 
     pub(crate) fn preview_opportunity_traced(
@@ -205,15 +206,15 @@ impl<'a> FaultBindingRuntime<'a> {
         sink: &mut dyn FaultActionSink,
         replay: Option<&mut ResolvedEffectTrace>,
     ) -> Result<BindingEvaluation, BindingRuntimeError> {
-        self.evaluate_matching(
-            opportunity.coordinate(),
+        self.evaluate_matching(EvaluateMatchingRequest {
+            coordinate: opportunity.coordinate(),
             same_coordinate_sequence,
-            Some(opportunity),
+            opportunity: Some(opportunity),
             sink,
             replay,
-            None,
-            false,
-        )
+            recorded: None,
+            verify_replay_outcomes: false,
+        })
     }
 
     /// Returns the canonical active contribution table.
