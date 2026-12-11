@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aos-core.workspace = true
+aos-fs = { workspace = true }
 anyhow = { workspace = true }
 aos-activation = { workspace = true }
 crucible-guest = { path = "../../crucible/crucible-guest" }

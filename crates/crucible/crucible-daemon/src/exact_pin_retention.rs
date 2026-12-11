@@ -16,17 +16,15 @@
 //! a second cooperating daemon, while [`ExactPinRetentionFence`] excludes
 //! mutation in the owning process during GC plan/apply inventory.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use aos_fs::{AtomicWriteOptions, FileLock, FsError, write_atomic};
 use crucible_campaign::{
     CampaignCodecError, CampaignFactId, CampaignHash, CampaignName, CampaignRepository,
     CampaignRepositoryError, CampaignSnapshotId, ConfigurationId, ExactCheckpointId, PinRetention,
 };
 use crucible_control_api::lifecycle::LifecycleApiError;
-use rustix::fs::{FlockOperation, flock};
 use thiserror::Error;
 
 use crate::crucible_artifact::decode_crucible_configuration_artifact_from_repository;
@@ -47,8 +45,6 @@ const SELECTION_CHECKSUM_DOMAIN: &str = "crucible.executor.exact-pin-materializa
 const MAX_SELECTION_RECORD_BYTES: u64 = 4 * 1024;
 const RECORDS_DIRECTORY: &str = "records";
 const WRITER_LOCK: &str = "writer.lock";
-
-static STAGING_ORDINAL: AtomicU64 = AtomicU64::new(1);
 
 /// One authenticated operational materialization selected for a semantic pin.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,16 +369,7 @@ pub trait ExactPinRetentionAdmin {
 pub struct DirectoryExactPinMaterializationStore {
     root: PathBuf,
     selection_records: u64,
-    writer_lock: File,
-}
-
-impl Drop for DirectoryExactPinMaterializationStore {
-    fn drop(&mut self) {
-        // A fork can retain this open-file description until exec closes it.
-        // Release ownership with the journal owner so an inherited or
-        // duplicated descriptor cannot extend the writer lease.
-        let _ = flock(&self.writer_lock, FlockOperation::Unlock);
-    }
+    _writer_lock: FileLock,
 }
 
 impl DirectoryExactPinMaterializationStore {
@@ -401,26 +388,22 @@ impl DirectoryExactPinMaterializationStore {
         create_directory_durable(&root, "create-selection-root")?;
         create_directory_durable(&root.join(RECORDS_DIRECTORY), "create-selection-records")?;
         let lock_path = root.join(WRITER_LOCK);
-        let writer_lock = OpenOptions::new()
+        let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
             .map_err(|source| io_error("open-selection-writer-lock", &lock_path, source))?;
-        flock(&writer_lock, FlockOperation::NonBlockingLockExclusive).map_err(|source| {
-            io_error(
-                "lock-selection-writer",
-                &lock_path,
-                std::io::Error::from_raw_os_error(source.raw_os_error()),
-            )
+        let writer_lock = FileLock::try_lock_exclusive(lock_file).map_err(|error| {
+            io_error("lock-selection-writer", &lock_path, fs_error_to_io(error))
         })?;
         sync_directory(&root, "sync-selection-root-on-open")?;
         let selection_records = count_selection_records(&root.join(RECORDS_DIRECTORY))?;
         Ok(Self {
             root,
             selection_records,
-            writer_lock,
+            _writer_lock: writer_lock,
         })
     }
 
@@ -804,22 +787,15 @@ fn replace_record(path: &Path, bytes: &[u8]) -> Result<(), ExactPinRetentionErro
         .parent()
         .ok_or_else(|| corrupt("selection-record-parent"))?;
     create_directory_durable(parent, "create-selection-record-shard")?;
-    let ordinal = STAGING_ORDINAL.fetch_add(1, Ordering::Relaxed);
-    let staging = parent.join(format!(".staging-{}-{ordinal}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staging)
-        .map_err(|source| io_error("create-selection-staging", &staging, source))?;
-    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&staging);
-        return Err(io_error("write-selection-staging", &staging, source));
+    write_atomic(path, bytes, AtomicWriteOptions::new().mode(0o644))
+        .map_err(|error| io_error("publish-selection-record", path, fs_error_to_io(error)))
+}
+
+fn fs_error_to_io(error: FsError) -> std::io::Error {
+    match error {
+        FsError::Io { source, .. } => source,
+        other => std::io::Error::other(other),
     }
-    fs::rename(&staging, path).map_err(|source| {
-        let _ = fs::remove_file(&staging);
-        io_error("publish-selection-record", path, source)
-    })?;
-    sync_directory(parent, "sync-selection-record-parent")
 }
 
 fn count_selection_records(root: &Path) -> Result<u64, ExactPinRetentionError> {

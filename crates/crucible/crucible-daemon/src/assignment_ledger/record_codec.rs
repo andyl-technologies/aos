@@ -1,7 +1,5 @@
 //! Canonical encoding and decoding for assignment-ledger records.
 
-use std::io::Read;
-
 use super::*;
 
 pub(super) fn encode_assignment_record(record: &AssignmentRecord) -> Vec<u8> {
@@ -537,11 +535,13 @@ pub(super) fn load_or_create_retention_state(
         return decode_retention_state(&bytes);
     }
 
-    let mut instance = [0_u8; 32];
-    let random_path = Path::new("/dev/urandom");
-    File::open(random_path)
-        .and_then(|mut source| source.read_exact(&mut instance))
-        .map_err(|source| io_error("read-retention-instance", random_path, source))?;
+    let instance = aos_crypto::nonce::try_random_bytes::<32>().map_err(|error| {
+        io_error(
+            "read-retention-instance",
+            &path,
+            std::io::Error::other(error),
+        )
+    })?;
     let state = AssignmentRetentionState {
         instance,
         generation: 1,

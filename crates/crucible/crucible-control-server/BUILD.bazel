@@ -15,17 +15,17 @@ PACKAGE = aos_rust_package(
 SERVER_SRCS = glob(["src/**/*.rs"])
 
 COMMON_DEPS = [
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
     "@aos_crates//:axum",
     "@aos_crates//:bytes",
     "@aos_crates//:futures-util",
     "@aos_crates//:http-body-util",
     "@aos_crates//:hyper-util",
-    "@aos_crates//:rustix",
     "@aos_crates//:rustls",
     "@aos_crates//:rustls-pemfile",
     "@aos_crates//:rustls-pki-types",
-    "@aos_crates//:sha2",
     "@aos_crates//:tempfile",
     "@aos_crates//:thiserror",
     "@aos_crates//:tokio",

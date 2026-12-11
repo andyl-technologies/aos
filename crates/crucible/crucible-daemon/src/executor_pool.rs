@@ -100,9 +100,7 @@ const POOL_DRAINING: u8 = 3;
 pub(super) struct RetryBackoff {
     attempts: u32,
     max_attempts: u32,
-    initial_delay: Duration,
-    next_delay: Duration,
-    max_delay: Duration,
+    schedule: aos_core::retry::ExponentialBackoff,
 }
 
 impl RetryBackoff {
@@ -122,9 +120,7 @@ impl RetryBackoff {
         Self {
             attempts: 0,
             max_attempts,
-            initial_delay,
-            next_delay: initial_delay,
-            max_delay,
+            schedule: aos_core::retry::ExponentialBackoff::new(initial_delay, max_delay),
         }
     }
 
@@ -132,9 +128,8 @@ impl RetryBackoff {
         if self.attempts >= self.max_attempts {
             return None;
         }
-        let delay = self.next_delay;
+        let delay = self.schedule.delay_for_attempt(self.attempts);
         self.attempts += 1;
-        self.next_delay = self.next_delay.saturating_mul(2).min(self.max_delay);
         Some(delay)
     }
 
@@ -172,7 +167,6 @@ impl RetryBackoff {
 
     pub(super) const fn reset(&mut self) {
         self.attempts = 0;
-        self.next_delay = self.initial_delay;
     }
 }
 

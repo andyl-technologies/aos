@@ -7,15 +7,16 @@
 //! the child's administrative capability into this wrapper, so GC cannot
 //! bypass quota reclamation accounting.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use aos_fs::{AtomicWriteOptions, FileLock, write_atomic};
+use rustix::fs::{Mode, OFlags, open};
 
 use super::admin::PhysicalRepairAuthority;
-use super::directory::{create_dir_all_durable, sync_directory};
+use super::directory::{create_dir_all_durable, fs_error_to_io, sync_directory};
 use super::{
     BackendCapabilities, BlobHandle, BlobInventoryFence, BlobInventoryRecord, BlobInventorySummary,
     BlobStoreAdmin, ByteRange, ContentId, ImmutableBlobBackend, PlannedDeleteDisposition,
@@ -28,7 +29,6 @@ const QUOTA_STATE_CHECKSUM_DOMAIN: &[u8] = b"crucible.content-store.logical-quot
 const QUOTA_BINDING_DOMAIN: &[u8] = b"crucible.content-store.logical-quota-binding.v1";
 const QUOTA_LOCK_FILE: &str = "quota.lock";
 const QUOTA_STATE_FILE: &str = "quota.state";
-const QUOTA_STATE_STAGING_FILE: &str = "quota.state.staging";
 
 /// Maximum physical inventory entries one quota recovery may inspect.
 pub(super) const MAXIMUM_LOGICAL_QUOTA_OBJECTS: u64 = 64 * 1024 * 1024;
@@ -87,7 +87,7 @@ impl LogicalQuotaStore {
         Ok(store)
     }
 
-    fn acquire_state_lock(&self) -> Result<File, StoreError> {
+    fn acquire_state_lock(&self) -> Result<FileLock, StoreError> {
         create_dir_all_durable(&self.state_root)?;
         let path = self.state_root.join(QUOTA_LOCK_FILE);
         let file = OpenOptions::new()
@@ -101,12 +101,11 @@ impl LogicalQuotaStore {
                 path: path.clone(),
                 source,
             })?;
-        flock(&file, FlockOperation::LockExclusive).map_err(|source| StoreError::Io {
+        FileLock::lock_exclusive(file).map_err(|error| StoreError::Io {
             operation: "lock-logical-quota",
             path,
-            source: std::io::Error::from_raw_os_error(source.raw_os_error()),
-        })?;
-        Ok(file)
+            source: fs_error_to_io(error),
+        })
     }
 
     fn load_or_recover_state(&self, reconcile_clean: bool) -> Result<QuotaState, StoreError> {
@@ -181,42 +180,16 @@ impl LogicalQuotaStore {
 
     fn persist_state(&self, state: QuotaState) -> Result<(), StoreError> {
         let path = self.state_root.join(QUOTA_STATE_FILE);
-        let staging_path = self.state_root.join(QUOTA_STATE_STAGING_FILE);
-        let result = (|| {
-            let descriptor = open(
-                &staging_path,
-                OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::TRUNC
-                    | OFlags::CLOEXEC
-                    | OFlags::NOFOLLOW,
-                Mode::RUSR | Mode::WUSR,
-            )
-            .map_err(|source| StoreError::Io {
-                operation: "create-logical-quota-state-staging",
-                path: staging_path.clone(),
-                source: std::io::Error::from_raw_os_error(source.raw_os_error()),
-            })?;
-            let mut staging = File::from(descriptor);
-            staging
-                .write_all(&quota_state_bytes(state))
-                .and_then(|()| staging.sync_all())
-                .map_err(|source| StoreError::Io {
-                    operation: "write-logical-quota-state-staging",
-                    path: staging_path.clone(),
-                    source,
-                })?;
-            fs::rename(&staging_path, &path).map_err(|source| StoreError::Io {
-                operation: "publish-logical-quota-state",
-                path: path.clone(),
-                source,
-            })?;
-            sync_directory(&self.state_root)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&staging_path);
-        }
-        result
+        write_atomic(
+            &path,
+            &quota_state_bytes(state),
+            AtomicWriteOptions::new().mode(0o600),
+        )
+        .map_err(|error| StoreError::Io {
+            operation: "publish-logical-quota-state",
+            path,
+            source: fs_error_to_io(error),
+        })
     }
 
     fn dirty_state(&self, state: QuotaState) -> Result<(), StoreError> {
@@ -318,7 +291,7 @@ impl BlobStoreAdmin for LogicalQuotaStore {
 
 struct LogicalQuotaInventoryFence<'a> {
     store: &'a LogicalQuotaStore,
-    _lock: File,
+    _lock: FileLock,
     state: QuotaState,
     child: Box<dyn BlobInventoryFence + 'a>,
 }
@@ -533,6 +506,7 @@ pub(super) fn mark_quota_state_dirty(root: &Path) -> Result<(), StoreError> {
             path: path.clone(),
             source,
         })?;
+    use std::io::Write as _;
     file.write_all(&quota_state_bytes(state))
         .and_then(|()| file.sync_all())
         .map_err(|source| StoreError::Io {

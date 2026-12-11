@@ -8,15 +8,15 @@
 use super::*;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use aos_fs::{AtomicWriteOptions, FileLock, sync_directory, write_atomic};
 use crucible_daemon::campaign_store_composition::{
     PackedRepackPlan, PackedStorageAccounting, StoreGraphAdmin, StoreGraphConfigurationId,
     StoreGraphPackedRepackAdmin, StoreNodeId,
 };
-use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
 use crate::cli_campaign_store::load_campaign_store_graph_with_admin;
@@ -292,7 +292,7 @@ fn select_packed_admin<'a>(
 
 struct PackedRepackJournal {
     root: std::path::PathBuf,
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl PackedRepackJournal {
@@ -304,18 +304,18 @@ impl PackedRepackJournal {
                 Err(error)
             }
         })?;
-        let lock = OpenOptions::new()
+        let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .open(root.join(JOURNAL_LOCK))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+        let lock = FileLock::try_lock_exclusive(lock_file).map_err(|error| {
             transform_error(format!("packed repack journal is already owned: {error}"))
         })?;
         discard_stale_staging(root)?;
-        File::open(root)?.sync_all()?;
+        sync_directory(root).map_err(fs_error_to_io)?;
         Ok(Self {
             root: root.to_path_buf(),
             _lock: lock,
@@ -352,25 +352,12 @@ impl PackedRepackJournal {
                 "packed repack journal record exceeds its bound",
             ));
         }
-        let staging_path = self.root.join(JOURNAL_STAGING);
-        let mut staging = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staging_path)
-            .map_err(|error| {
-                transform_error(format!(
-                    "packed repack journal has an incomplete staged record: {error}"
-                ))
-            })?;
-        if let Err(error) = staging.write_all(&bytes).and_then(|()| staging.sync_all()) {
-            return Err(transform_error(format!(
-                "persist packed repack journal staging record: {error}"
-            )));
-        }
-        fs::rename(&staging_path, self.record_path())?;
-        File::open(&self.root)?.sync_all()?;
-        Ok(())
+        write_atomic(
+            &self.record_path(),
+            &bytes,
+            AtomicWriteOptions::new().mode(0o600),
+        )
+        .map_err(|error| transform_error(format!("persist packed repack journal record: {error}")))
     }
 }
 
@@ -379,7 +366,7 @@ fn discard_stale_staging(root: &Path) -> Result<(), CliError> {
     match fs::symlink_metadata(&staging) {
         Ok(metadata) if metadata.file_type().is_file() => {
             fs::remove_file(&staging)?;
-            File::open(root)?.sync_all()?;
+            sync_directory(root).map_err(fs_error_to_io)?;
             Ok(())
         }
         Ok(_) => Err(transform_error(

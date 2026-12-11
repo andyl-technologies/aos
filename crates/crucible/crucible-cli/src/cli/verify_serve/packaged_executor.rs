@@ -14,7 +14,6 @@ use super::*;
 const PACKAGED_EXECUTOR_SCHEMA: &str = "crucible.campaign-packaged-executor";
 const PACKAGED_EXECUTOR_VERSION: u32 = 2;
 const MAX_PACKAGED_EXECUTOR_CONFIG_BYTES: usize = 64 * 1024;
-const OS_ENTROPY_DEVICE: &str = "/dev/urandom";
 const DEFAULT_PACKAGED_RUN_INTERVAL_ICOUNT: u64 = 1_000_000;
 const GUARDED_RUN_QEMU_PROFILE: &str = "deterministic-tcg-v1";
 const CAMPAIGN_DEPLOYMENT_ENV: &str = "CRUCIBLE_CAMPAIGN_DEPLOYMENT";
@@ -648,9 +647,7 @@ fn load_deployment(path: &Path) -> Result<PackagedExecutorDeployment, CliError> 
 }
 
 fn fresh_daemon_epoch() -> Result<crucible_campaign::DaemonEpoch, CliError> {
-    let mut bytes = [0_u8; 16];
-    File::open(OS_ENTROPY_DEVICE)
-        .and_then(|mut source| source.read_exact(&mut bytes))
+    let bytes = aos_crypto::nonce::try_random_bytes::<16>()
         .map_err(|error| serve_error(format!("campaign executor entropy error: {error}")))?;
     crucible_campaign::DaemonEpoch::from_bytes(bytes)
         .map_err(|error| serve_error(format!("campaign executor epoch error: {error}")))

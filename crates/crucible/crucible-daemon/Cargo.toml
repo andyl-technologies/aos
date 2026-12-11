@@ -14,8 +14,10 @@ test-support = ["crucible-control-server/test-support", "crucible-engine/test-su
 workspace = true
 
 [dependencies]
+aos-core = { workspace = true }
+aos-crypto = { workspace = true }
+aos-fs = { workspace = true }
 crucible-device = { path = "../crucible-device" }
-crucible-control-client = { path = "../crucible-control-client" }
 crucible-control-server = { path = "../crucible-control-server" }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
@@ -31,8 +33,6 @@ crucible-qemu-host = { path = "../crucible-qemu-host" }
 crucible-qemu-shmem = { path = "../crucible-qemu-shmem" }
 crucible-store-s3 = { workspace = true }
 crucible-session = { path = "../crucible-session" }
-ed25519-dalek = { workspace = true }
-rand = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -43,7 +43,6 @@ toml = { workspace = true }
 
 [dev-dependencies]
 crucible-engine = { path = "../crucible-engine", features = ["test-double", "test-support"] }
-crucible-control-api = { path = "../crucible-control-api" }
 crucible-guest = { path = "../crucible-guest" }
 crucible-qemu-host = { path = "../crucible-qemu-host", features = ["test-support"] }
 crucible-test-support = { path = "../crucible-test-support" }

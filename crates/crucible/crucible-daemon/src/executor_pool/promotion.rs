@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
-use std::thread;
 
 use crate::{
     AssignmentLedger, AttemptAdmissionValidator, AttemptExecutionKey, AttemptWorkerFailure,
@@ -32,7 +31,7 @@ use crucible_qemu_host::QemuVmRealizationError;
 use crucible_store::content_store::StoreError;
 
 use super::{
-    LocalExecutorPromotionPhase, POOL_RUNNING, SharedExecutor, WORKER_RETRY_INTERVAL, increment,
+    LocalExecutorPromotionPhase, POOL_RUNNING, RetryBackoff, SharedExecutor, increment,
     retain_forever, supervisor_error_is_retryable,
 };
 
@@ -476,6 +475,7 @@ pub(super) fn process_promotion_work<L, V, W>(
     W: LocalCheckpointPromotionWorker,
 {
     let key = work_key(work);
+    let mut prepare_backoff = RetryBackoff::new();
     loop {
         if cancellation.is_canceled()
             || shared.state.load(std::sync::atomic::Ordering::Acquire) != POOL_RUNNING
@@ -489,9 +489,17 @@ pub(super) fn process_promotion_work<L, V, W>(
         shared.record_promotion_phase(key, LocalExecutorPromotionPhase::Preparation);
         let prepared = match worker.prepare(work, cancellation.clone()) {
             Ok(prepared) => prepared,
-            Err(AttemptWorkerFailure::Retryable(_)) => {
+            Err(AttemptWorkerFailure::Retryable(error)) => {
                 increment(&shared.counters.promotion_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !prepare_backoff.sleep_or_exhaust_cancellable(&cancellation) {
+                    shared.record_promotion_failure(
+                        key,
+                        LocalExecutorPromotionPhase::Preparation,
+                        &error,
+                    );
+                    increment(&shared.counters.promotion_failures);
+                    return;
+                }
                 continue;
             }
             Err(AttemptWorkerFailure::Canceled(_)) => return,
@@ -503,9 +511,10 @@ pub(super) fn process_promotion_work<L, V, W>(
                     &error,
                 );
                 if let CheckpointPromotionRestartWork::Staged(recovery) = work
-                    && let Some(raw) = revert_recovered(shared, *recovery)
+                    && let Some(raw) = revert_recovered(shared, *recovery, &cancellation)
                 {
                     *work = CheckpointPromotionRestartWork::Paused(raw);
+                    prepare_backoff.reset();
                     continue;
                 }
                 increment(&shared.counters.promotion_failures);
@@ -518,7 +527,7 @@ pub(super) fn process_promotion_work<L, V, W>(
                 return;
             }
             PreparedPausedCheckpointPromotionRestart::Reconcile(published) => {
-                reconcile_published(shared, key, *published);
+                reconcile_published(shared, key, *published, &cancellation);
                 return;
             }
         }
@@ -534,6 +543,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         if cancellation.is_canceled()
             || shared.state.load(std::sync::atomic::Ordering::Acquire) != POOL_RUNNING
@@ -560,7 +570,15 @@ where
             Err(error) if supervisor_error_is_retryable(&error) => {
                 increment(&shared.counters.promotion_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(cancellation) {
+                    shared.record_promotion_failure(
+                        work_key(work),
+                        LocalExecutorPromotionPhase::Preflight,
+                        &error.to_string(),
+                    );
+                    increment(&shared.counters.promotion_failures);
+                    return false;
+                }
             }
             Err(error) => {
                 shared.record_promotion_failure(
@@ -584,6 +602,7 @@ fn process_prepared<L, V>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     let staged = loop {
         if cancellation.is_canceled() {
             retire_prepared_native_source(shared, prepared);
@@ -612,7 +631,16 @@ fn process_prepared<L, V>(
                 prepared = *error.prepared;
                 increment(&shared.counters.promotion_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(cancellation) {
+                    shared.record_promotion_failure(
+                        key,
+                        LocalExecutorPromotionPhase::Stage,
+                        &error.source.to_string(),
+                    );
+                    retire_prepared_native_source(shared, prepared);
+                    increment(&shared.counters.promotion_failures);
+                    return;
+                }
             }
             Err(error) => {
                 shared.record_promotion_failure(
@@ -640,6 +668,7 @@ fn publish_staged<L, V>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         if cancellation.is_canceled()
             || shared.state.load(std::sync::atomic::Ordering::Acquire) != POOL_RUNNING
@@ -650,13 +679,22 @@ fn publish_staged<L, V>(
         shared.record_promotion_phase(key, LocalExecutorPromotionPhase::Publication);
         match publish_staged_paused_checkpoint_promotion(&shared.checkpoints, staged) {
             Ok(published) => {
-                reconcile_published(shared, key, published);
+                reconcile_published(shared, key, published, cancellation);
                 return;
             }
             Err(error) if error.source.is_retryable() => {
                 staged = *error.staged;
                 increment(&shared.counters.promotion_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(cancellation) {
+                    shared.record_promotion_failure(
+                        key,
+                        LocalExecutorPromotionPhase::Publication,
+                        &error.source,
+                    );
+                    revert_staged(shared, staged);
+                    increment(&shared.counters.promotion_failures);
+                    return;
+                }
             }
             Err(error) => {
                 shared.record_promotion_failure(
@@ -678,10 +716,12 @@ fn reconcile_published<L, V>(
     shared: &SharedExecutor<L, V>,
     key: AttemptExecutionKey,
     mut published: PublishedPausedCheckpointPromotion,
+    cancellation: &ExecutionCancellation,
 ) where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         // The staged source/replacement pair and complete replacement are
         // already durable. Shutdown may leave the final CAS to the bounded
@@ -723,7 +763,15 @@ fn reconcile_published<L, V>(
                 published = *error.published;
                 increment(&shared.counters.promotion_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(cancellation) {
+                    shared.record_promotion_failure(
+                        key,
+                        LocalExecutorPromotionPhase::Reconcile,
+                        &error.source.to_string(),
+                    );
+                    increment(&shared.counters.promotion_failures);
+                    return;
+                }
             }
             Err(error) => {
                 shared.record_promotion_failure(
@@ -743,6 +791,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = match shared.executor.lock() {
             Ok(executor) => executor,
@@ -762,7 +811,9 @@ where
             Err(error) if supervisor_error_is_retryable(&error) => {
                 increment(&shared.counters.promotion_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, staged);
+                }
             }
             Err(_) => {
                 drop(executor);
@@ -779,12 +830,15 @@ fn retire_prepared_native_source<L, V>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         match prepared.retire_native_source() {
             Ok(()) => return,
             Err(error) if error.is_retryable() => {
                 increment(&shared.counters.promotion_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, prepared);
+                }
             }
             Err(_) => retain_forever(shared, prepared),
         }
@@ -798,12 +852,15 @@ fn retire_staged_native_source<L, V>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         match staged.retire_native_source() {
             Ok(()) => return,
             Err(error) if error.is_retryable() => {
                 increment(&shared.counters.promotion_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, staged);
+                }
             }
             Err(_) => retain_forever(shared, staged),
         }
@@ -813,13 +870,20 @@ fn retire_staged_native_source<L, V>(
 fn revert_recovered<L, V>(
     shared: &SharedExecutor<L, V>,
     recovery: crate::CheckpointPromotionRecovery,
+    cancellation: &ExecutionCancellation,
 ) -> Option<PausedCheckpointPromotionRecovery>
 where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
     shared.record_promotion_phase(recovery.key(), LocalExecutorPromotionPhase::Revert);
+    let mut backoff = RetryBackoff::new();
     loop {
+        if cancellation.is_canceled()
+            || shared.state.load(std::sync::atomic::Ordering::Acquire) != POOL_RUNNING
+        {
+            return None;
+        }
         let mut executor = match shared.executor.lock() {
             Ok(executor) => executor,
             Err(poisoned) => {
@@ -853,7 +917,15 @@ where
             Err(error) if supervisor_error_is_retryable(&error) => {
                 increment(&shared.counters.promotion_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust_cancellable(cancellation) {
+                    shared.record_promotion_failure(
+                        recovery.key(),
+                        LocalExecutorPromotionPhase::Revert,
+                        &error.to_string(),
+                    );
+                    increment(&shared.counters.promotion_failures);
+                    return None;
+                }
             }
             Err(_) => return None,
         }

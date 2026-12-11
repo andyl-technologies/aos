@@ -22,7 +22,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::future::Future;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -105,8 +105,30 @@ const CRUCIBLE_PLUGIN_ENV: &str = "CRUCIBLE_PLUGIN";
 const CRUCIBLE_AOS_QEMU_ENV: &str = "CRUCIBLE_AOS_QEMU";
 const CRUCIBLE_AOS_PLUGIN_ENV: &str = "CRUCIBLE_AOS_PLUGIN";
 const CRUCIBLE_QEMU_PLUGIN_ABI_PREFIX: &str = "crucible-shmem-abi-v";
-const OS_ENTROPY_DEVICE: &str = "/dev/urandom";
+const CLI_TLS_PEM_MAX_BYTES: usize = 1024 * 1024;
+#[cfg(any(test, feature = "test-double"))]
+const CLI_MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
+const CLI_SCENARIO_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CLI_ARTIFACT_MAX_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_SELFTEST_RUNS: usize = 5;
+
+fn fs_error_to_io(error: aos_fs::FsError) -> io::Error {
+    match error {
+        aos_fs::FsError::Io { source, .. } => source,
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
+    }
+}
+
+fn read_cli_regular_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, io::Error> {
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::follow(max_bytes))
+        .map_err(fs_error_to_io)
+}
+
+#[cfg(any(test, feature = "test-double"))]
+fn read_cli_regular_string(path: &Path, max_bytes: usize) -> Result<String, io::Error> {
+    aos_fs::read_regular_to_string(path, aos_fs::RegularReadOptions::follow(max_bytes))
+        .map_err(fs_error_to_io)
+}
 #[cfg(any(test, feature = "test-double"))]
 const BACKEND_VALUE_NAME: &str = "auto|qemu|double";
 #[cfg(not(any(test, feature = "test-double")))]

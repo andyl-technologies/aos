@@ -1,5 +1,9 @@
 //! Durable filesystem-backed mutable references and shared directory durability helpers.
 
+use aos_fs::{
+    AtomicWriteOptions, FileLock, LockMode, sync_directory as fs_sync_directory, write_atomic,
+};
+
 use super::*;
 
 /// Durable authoritative ref backend using flock and atomic replacement.
@@ -30,7 +34,7 @@ impl DirectoryRefBackend {
         self.root.join("locks").join(digest.as_str())
     }
 
-    fn acquire_lock(&self, name: &RefName, operation: FlockOperation) -> Result<File, StoreError> {
+    fn acquire_lock(&self, name: &RefName, mode: LockMode) -> Result<FileLock, StoreError> {
         let path = self.lock_path(name);
         let directory = path.parent().ok_or(StoreError::InvalidComposition {
             reason: "ref lock has no containing directory",
@@ -47,12 +51,7 @@ impl DirectoryRefBackend {
                 path: path.clone(),
                 source,
             })?;
-        flock(&file, operation).map_err(|source| StoreError::Io {
-            operation: "lock-ref",
-            path,
-            source: io::Error::from_raw_os_error(source.raw_os_error()),
-        })?;
-        Ok(file)
+        ref_admin::lock_file_with_mode(file, mode, "lock-ref", path)
     }
 
     pub(super) fn read_unlocked(&self, name: &RefName) -> Result<Option<ContentId>, StoreError> {
@@ -93,41 +92,17 @@ impl DirectoryRefBackend {
             reason: "ref path has no containing directory",
         })?;
         create_dir_all_durable(directory)?;
-        let (staging_path, mut staging) = loop {
-            let ordinal = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let staging_path =
-                directory.join(format!(".ref-staging-{}-{ordinal}", std::process::id()));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staging_path)
-            {
-                Ok(staging) => break (staging_path, staging),
-                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(source) => {
-                    return Err(StoreError::Io {
-                        operation: "create-ref-staging",
-                        path: staging_path,
-                        source,
-                    });
-                }
-            }
-        };
         let record = format!("{}\n", next.encode());
-        staging
-            .write_all(record.as_bytes())
-            .and_then(|()| staging.sync_all())
-            .map_err(|source| StoreError::Io {
-                operation: "write-ref-staging",
-                path: staging_path.clone(),
-                source,
-            })?;
-        fs::rename(&staging_path, &path).map_err(|source| StoreError::Io {
+        write_atomic(
+            &path,
+            record.as_bytes(),
+            AtomicWriteOptions::new().mode(0o644),
+        )
+        .map_err(|error| StoreError::Io {
             operation: "publish-ref",
-            path: path.clone(),
-            source,
-        })?;
-        sync_directory(directory)
+            path,
+            source: fs_error_to_io(error),
+        })
     }
 }
 
@@ -137,13 +112,13 @@ impl MutableRefBackend for DirectoryRefBackend {
     }
 
     fn acquire_publication_guard(&self) -> Result<Box<dyn RefPublicationGuard + '_>, StoreError> {
-        let lock = self.acquire_ref_publication_lock(FlockOperation::LockShared)?;
+        let lock = self.acquire_ref_publication_lock(LockMode::Shared)?;
         Ok(Box::new(DirectoryRefPublicationGuard { _lock: lock }))
     }
 
     fn read_ref(&self, name: &RefName) -> Result<Option<ContentId>, StoreError> {
-        let _inventory_lock = self.acquire_ref_inventory_lock(FlockOperation::LockShared)?;
-        let _lock = self.acquire_lock(name, FlockOperation::LockShared)?;
+        let _inventory_lock = self.acquire_ref_inventory_lock(LockMode::Shared)?;
+        let _lock = self.acquire_lock(name, LockMode::Shared)?;
         self.read_unlocked(name)
     }
 
@@ -153,7 +128,7 @@ impl MutableRefBackend for DirectoryRefBackend {
         after: Option<&RefName>,
         limit: usize,
     ) -> Result<RefScanPage, StoreError> {
-        let _inventory_lock = self.acquire_ref_inventory_lock(FlockOperation::LockShared)?;
+        let _inventory_lock = self.acquire_ref_inventory_lock(LockMode::Shared)?;
         ref_admin::scan_ref_namespace(self, namespace, after, limit)
     }
 
@@ -163,9 +138,9 @@ impl MutableRefBackend for DirectoryRefBackend {
         expected: Option<ContentId>,
         next: ContentId,
     ) -> Result<RefCasOutcome, StoreError> {
-        let _inventory_lock = self.acquire_ref_inventory_lock(FlockOperation::LockExclusive)?;
+        let _inventory_lock = self.acquire_ref_inventory_lock(LockMode::Exclusive)?;
         let mut inventory_state = self.load_or_create_ref_inventory_state()?;
-        let _lock = self.acquire_lock(name, FlockOperation::LockExclusive)?;
+        let _lock = self.acquire_lock(name, LockMode::Exclusive)?;
         let current = self.read_unlocked(name)?;
         if current != expected {
             return Ok(RefCasOutcome::Conflict { expected, current });
@@ -177,7 +152,7 @@ impl MutableRefBackend for DirectoryRefBackend {
 }
 
 struct DirectoryRefPublicationGuard {
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl RefPublicationGuard for DirectoryRefPublicationGuard {}
@@ -226,15 +201,10 @@ pub(super) fn open_pinned_object(
 }
 
 pub(in crate::content_store) fn sync_directory(path: &Path) -> Result<(), StoreError> {
-    let directory = File::open(path).map_err(|source| StoreError::Io {
-        operation: "open-directory-for-sync",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    directory.sync_all().map_err(|source| StoreError::Io {
+    fs_sync_directory(path).map_err(|error| StoreError::Io {
         operation: "sync-directory",
         path: path.to_path_buf(),
-        source,
+        source: fs_error_to_io(error),
     })
 }
 

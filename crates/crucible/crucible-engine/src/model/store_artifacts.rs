@@ -412,12 +412,6 @@ pub(super) fn cow_delta_kind_label(kind: CowDeltaKind) -> &'static str {
     }
 }
 
-pub(super) fn local_store_temp_path(path: &Path, key: &ContentHash) -> PathBuf {
-    let index = LOCAL_DAG_STORE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = format!("{}.tmp.{}.{}", key.to_hex(), std::process::id(), index);
-    path.with_file_name(file_name)
-}
-
 pub(super) fn search_replay_oracle_sampling_score(
     seed_tag: &str,
     sequence: u64,

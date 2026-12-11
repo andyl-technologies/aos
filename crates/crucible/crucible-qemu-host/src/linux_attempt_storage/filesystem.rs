@@ -395,15 +395,24 @@ pub(super) fn lock_namespace(
     root: &OwnedFd,
     path: &Path,
 ) -> Result<(), LinuxQemuAttemptStorageError> {
-    flock(root, FlockOperation::NonBlockingLockExclusive).map_err(|source| {
-        if source == rustix::io::Errno::WOULDBLOCK {
-            LinuxQemuAttemptStorageError::NamespaceLocked {
-                path: path.to_owned(),
+    // Child attempt owners duplicate `root` so the kernel retains the advisory
+    // lock on the shared open-file description until the last child drops.
+    // `aos_fs::FileLock` explicitly calls `LOCK_UN` on drop, which would unlock
+    // the namespace while duplicated child handles remain live.
+    loop {
+        match flock(root, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(LinuxQemuAttemptStorageError::NamespaceLocked {
+                    path: path.to_owned(),
+                });
             }
-        } else {
-            io_error("lock QEMU attempt-storage root", path, source)
+            Err(source) => {
+                return Err(io_error("lock QEMU attempt-storage root", path, source));
+            }
         }
-    })
+    }
 }
 
 pub(super) fn open_directory_at(

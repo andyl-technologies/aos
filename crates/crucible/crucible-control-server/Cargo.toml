@@ -20,6 +20,8 @@ required-features = ["test-double"]
 workspace = true
 
 [dependencies]
+aos-core = { workspace = true }
+aos-fs = { workspace = true }
 crucible-engine = { path = "../crucible-engine" }
 crucible-qemu-protocol = { path = "../crucible-qemu-protocol" }
 crucible-session = { path = "../crucible-session" }
@@ -31,11 +33,9 @@ bytes = { workspace = true }
 futures-util = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
-rustix = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
-sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }

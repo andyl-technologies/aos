@@ -16,7 +16,6 @@ CAMPAIGN_DEPS = [
     "//crates/crucible/crucible-sqlite-heap:crucible_sqlite_heap",
     "//crates/crucible/crucible-store:crucible_store",
     "@aos_crates//:blake3",
-    "@aos_crates//:ed25519-dalek",
     "@aos_crates//:num-bigint",
     "@aos_crates//:num-integer",
     "@aos_crates//:num-traits",

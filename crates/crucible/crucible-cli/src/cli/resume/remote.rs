@@ -138,7 +138,11 @@ pub(in super::super) fn remote_rpc_client(
     let Some(paths) = backend_plan.daemon_security.as_ref() else {
         return RpcControlClient::new(endpoint).map_err(control_client_error);
     };
-    let server_ca = fs::read(&paths.server_ca).map_err(|error| {
+    let server_ca = aos_fs::read_regular(
+        &paths.server_ca,
+        aos_fs::RegularReadOptions::nofollow(CLI_TLS_PEM_MAX_BYTES),
+    )
+    .map_err(|error| {
         control_client_error(
             crucible_control_client::ControlClientError::HttpClientBuild {
                 message: format!(
@@ -148,7 +152,11 @@ pub(in super::super) fn remote_rpc_client(
             },
         )
     })?;
-    let mut client_identity = fs::read(&paths.client_certificate).map_err(|error| {
+    let mut client_identity = aos_fs::read_regular(
+        &paths.client_certificate,
+        aos_fs::RegularReadOptions::nofollow(CLI_TLS_PEM_MAX_BYTES),
+    )
+    .map_err(|error| {
         control_client_error(
             crucible_control_client::ControlClientError::HttpClientBuild {
                 message: format!(
@@ -161,7 +169,11 @@ pub(in super::super) fn remote_rpc_client(
     if !client_identity.ends_with(b"\n") {
         client_identity.push(b'\n');
     }
-    let private_key = fs::read(&paths.client_private_key).map_err(|error| {
+    let private_key = aos_fs::read_regular(
+        &paths.client_private_key,
+        aos_fs::RegularReadOptions::nofollow(CLI_TLS_PEM_MAX_BYTES),
+    )
+    .map_err(|error| {
         control_client_error(
             crucible_control_client::ControlClientError::HttpClientBuild {
                 message: format!(

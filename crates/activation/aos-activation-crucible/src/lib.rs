@@ -16,16 +16,17 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Boundary as BoundaryName, BoundaryEvent};
 use aos_core::Sha256Digest;
+use aos_fs::{RegularReadOptions, read_regular};
 use crucible_guest::{
     DoorbellTransport, GuestCommand, InstructionDoorbellTransport,
     WHITEBOX_DOORBELL_INSTRUCTION_ABI_VERSION, WhiteboxMarkerDetail, emit_command,
@@ -37,9 +38,10 @@ const EVENT_SCHEMA: &str = "aos.activation.boundary";
 const ACK_SCHEMA: &str = "aos.activation.boundary-ack";
 const EVENT_DIGEST_DOMAIN: &str = "aos.activation.boundary";
 const FRAME_MAX_BYTES: usize = 16 * 1024;
-const CONFIG_MAX_BYTES: u64 = 4 * 1024;
+const CONFIG_MAX_BYTES: usize = 4 * 1024;
 const MAX_ACTIVE_MONITORS: usize = 1024;
 const READY_WAIT_INTERVAL: Duration = Duration::from_millis(10);
+const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUIRED_MARKER_KINDS: [&str; 4] = ["assertion", "coverage", "event", "lifecycle"];
 
 /// Runs the baseline adapter with command-line arguments after the binary name.
@@ -86,11 +88,37 @@ where
 }
 
 fn wait_until_ready(socket: &Path) -> Result<()> {
+    wait_until_ready_with_timeout(socket, READY_WAIT_TIMEOUT)
+}
+
+#[allow(clippy::disallowed_methods)] // Host-side socket readiness deadline, never enters Crucible state.
+fn wait_until_ready_with_timeout(socket: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("readiness wait timeout overflow")?;
+
     loop {
         match UnixStream::connect(socket) {
             Ok(_) => return Ok(()),
-            Err(_) => {
-                thread::sleep(READY_WAIT_INTERVAL);
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::Interrupted
+                ) =>
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    bail!(
+                        "timed out waiting for adapter socket {}: {error}",
+                        socket.display()
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(READY_WAIT_INTERVAL.min(remaining));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("connecting to adapter socket {}", socket.display()));
             }
         }
     }
@@ -107,18 +135,8 @@ struct AdapterConfig {
 
 impl AdapterConfig {
     fn load(path: &Path) -> Result<Self> {
-        let metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("inspecting adapter configuration {}", path.display()))?;
-        ensure!(
-            metadata.file_type().is_file() || metadata.file_type().is_symlink(),
-            "adapter configuration is not a regular file or immutable store link"
-        );
-        let bytes = fs::read(path)
+        let bytes = read_regular(path, RegularReadOptions::follow(CONFIG_MAX_BYTES))
             .with_context(|| format!("reading adapter configuration {}", path.display()))?;
-        ensure!(
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= CONFIG_MAX_BYTES,
-            "adapter configuration exceeds its byte limit"
-        );
         let config: Self =
             aos_core::json::from_slice(&bytes, "ability Crucible adapter configuration")
                 .context("decoding adapter configuration")?;
@@ -385,12 +403,12 @@ impl EventDetails for BoundaryEvent {
 }
 
 trait BoundaryDetails {
-    fn as_str(self) -> &'static str;
+    fn as_str(&self) -> &'static str;
     fn transition(self) -> MonitorTransition;
 }
 
 impl BoundaryDetails for BoundaryName {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::IntentDurable => "intent-durable",
             Self::DispatchStarted => "dispatch-started",
@@ -464,14 +482,22 @@ struct BoundaryAcknowledgement {
 }
 
 fn read_frame(stream: &mut UnixStream) -> Result<Option<Vec<u8>>> {
+    read_frame_from(stream)
+}
+
+fn read_frame_from<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
     let mut encoded_length = [0_u8; 4];
-    let first = stream
-        .read(&mut encoded_length[..1])
-        .context("reading executor frame length")?;
+    let first = loop {
+        match reader.read(&mut encoded_length[..1]) {
+            Ok(count) => break count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("reading executor frame length"),
+        }
+    };
     if first == 0 {
         return Ok(None);
     }
-    stream
+    reader
         .read_exact(&mut encoded_length[1..])
         .context("reading complete executor frame length")?;
     let length = usize::try_from(u32::from_be_bytes(encoded_length))
@@ -481,7 +507,7 @@ fn read_frame(stream: &mut UnixStream) -> Result<Option<Vec<u8>>> {
         "executor frame exceeds its byte limit"
     );
     let mut bytes = vec![0_u8; length];
-    stream
+    reader
         .read_exact(&mut bytes)
         .context("reading executor frame payload")?;
     Ok(Some(bytes))
@@ -783,5 +809,99 @@ mod tests {
         );
 
         assert!(adapter.announce_ready().is_err());
+    }
+
+    #[test]
+    fn config_load_allows_symlinks_and_rejects_fifos_and_oversized_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let canonical = aos_core::json::to_vec(&config(PathBuf::from(
+            "/run/aos-instrumentation/controller.sock",
+        )))?;
+
+        let real_path = dir.path().join("adapter.json");
+        let link_path = dir.path().join("adapter-link.json");
+        fs::write(&real_path, &canonical)?;
+        std::os::unix::fs::symlink(&real_path, &link_path)?;
+        let loaded = AdapterConfig::load(&link_path)?;
+        assert_eq!(
+            loaded.socket,
+            PathBuf::from("/run/aos-instrumentation/controller.sock")
+        );
+
+        let oversized_path = dir.path().join("oversized.json");
+        fs::write(&oversized_path, vec![b' '; CONFIG_MAX_BYTES + 1])?;
+        assert!(AdapterConfig::load(&oversized_path).is_err());
+
+        let fifo_path = dir.path().join("config.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo_path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )?;
+        assert!(AdapterConfig::load(&fifo_path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn readiness_wait_bounds_missing_socket_and_fails_fast_on_permanent_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("never-created.sock");
+        let err = wait_until_ready_with_timeout(&missing, Duration::from_millis(30)).unwrap_err();
+        assert!(err.to_string().contains("timed out waiting"));
+
+        // Connecting through a non-directory path component fails immediately
+        // with ENOTDIR (a permanent error), without waiting for the timeout.
+        let regular = dir.path().join("not-a-dir");
+        fs::write(&regular, b"x")?;
+        let invalid_socket = regular.join("controller.sock");
+        let start = Instant::now();
+        let perm_err =
+            wait_until_ready_with_timeout(&invalid_socket, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "expected immediate failure on permanent error, got {perm_err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_frame_retries_interrupted_initial_probe() -> Result<()> {
+        struct InterruptedOnceReader {
+            interrupted: bool,
+            payload: Vec<u8>,
+            offset: usize,
+        }
+
+        impl Read for InterruptedOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(
+                        ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                let remaining = &self.payload[self.offset..];
+                let count = buf.len().min(remaining.len());
+                buf[..count].copy_from_slice(&remaining[..count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+
+        let body = b"hello";
+        let mut framed = (body.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(body);
+        let mut reader = InterruptedOnceReader {
+            interrupted: false,
+            payload: framed,
+            offset: 0,
+        };
+        let frame = read_frame_from(&mut reader)?.context("expected frame after EINTR")?;
+        assert_eq!(frame, body);
+        assert!(reader.interrupted);
+        Ok(())
     }
 }

@@ -144,8 +144,8 @@ pub(super) fn verify_compare_artifacts(
             "verify run mode must use the live control-client workflow",
         ));
     };
-    let left_bytes = fs::read(left)?;
-    let right_bytes = fs::read(right)?;
+    let left_bytes = read_cli_regular_bytes(left, CLI_ARTIFACT_MAX_BYTES)?;
+    let right_bytes = read_cli_regular_bytes(right, CLI_ARTIFACT_MAX_BYTES)?;
     let left_artifact = decode_reproduction_artifact(&left_bytes)?;
     let right_artifact = decode_reproduction_artifact(&right_bytes)?;
     verify_replay_identity(&right_artifact.identity, &left_artifact.identity)?;

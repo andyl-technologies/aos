@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use aos_crypto::nonce::try_random_bytes;
+use aos_fs::{FileLock, FsError, LockMode};
+use rustix::fs::{Mode, OFlags, open};
 
 use crate::decode_budget::DecodeBudget;
 
@@ -179,7 +181,7 @@ impl PackedBlobBackend {
     /// Returns an error when the index or a referenced pack cannot be
     /// authenticated and measured completely.
     pub fn accounting(&self) -> Result<PackedStorageAccounting, StoreError> {
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Shared)?;
         let _state = self.lock_state()?;
         let root = self.load_root()?;
         self.validate_root_packs(&root)?;
@@ -197,7 +199,7 @@ impl PackedBlobBackend {
     /// Returns an error when the current index or one of its packs cannot be
     /// authenticated and measured completely.
     pub fn plan_repack(&self) -> Result<PackedRepackPlan, StoreError> {
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Shared)?;
         let _state = self.lock_state()?;
         let root = self.load_root()?;
         self.validate_root_packs(&root)?;
@@ -226,7 +228,7 @@ impl PackedBlobBackend {
     /// stale index generation, or for corrupt logical bytes, pack or index
     /// publication failure, generation overflow, or a resource bound.
     pub fn apply_repack(&self, plan: &PackedRepackPlan) -> Result<PackedRepackReport, StoreError> {
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Exclusive)?;
         let _state = self.lock_state()?;
         let root = self.load_root()?;
         self.validate_root_packs(&root)?;
@@ -335,7 +337,7 @@ impl PackedBlobBackend {
     /// authentication, an unexpected pack-directory entry is present, or a
     /// removal cannot be made durable.
     pub fn cleanup_incomplete_packs(&self) -> Result<PackedIncompleteCleanupReport, StoreError> {
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Exclusive)?;
         let _state = self.lock_state()?;
         let root = self.load_root()?;
         self.validate_root_packs(&root)?;
@@ -351,7 +353,7 @@ impl PackedBlobBackend {
     }
 
     fn initialize(&self) -> Result<(), StoreError> {
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Exclusive)?;
         let _state = self.lock_state()?;
         let path = self.index_path();
         match fs::symlink_metadata(&path) {
@@ -387,15 +389,15 @@ impl PackedBlobBackend {
         self.admin.join(INDEX_FILE)
     }
 
-    fn lock_lifecycle(&self, operation: FlockOperation) -> Result<File, StoreError> {
-        self.lock_file(LIFECYCLE_LOCK_FILE, operation)
+    fn lock_lifecycle(&self, mode: LockMode) -> Result<FileLock, StoreError> {
+        self.lock_file(LIFECYCLE_LOCK_FILE, mode)
     }
 
-    fn lock_state(&self) -> Result<File, StoreError> {
-        self.lock_file(STATE_LOCK_FILE, FlockOperation::LockExclusive)
+    fn lock_state(&self) -> Result<FileLock, StoreError> {
+        self.lock_file(STATE_LOCK_FILE, LockMode::Exclusive)
     }
 
-    fn lock_file(&self, name: &str, operation: FlockOperation) -> Result<File, StoreError> {
+    fn lock_file(&self, name: &str, mode: LockMode) -> Result<FileLock, StoreError> {
         let path = self.admin.join(name);
         let file = OpenOptions::new()
             .read(true)
@@ -405,9 +407,12 @@ impl PackedBlobBackend {
             .mode(0o600)
             .open(&path)
             .map_err(|source| io_error("open packed lock", &path, source))?;
-        flock(&file, operation)
-            .map_err(|source| io_error("lock packed backend", &path, source.into()))?;
-        Ok(file)
+        let lock = match mode {
+            LockMode::Exclusive => FileLock::lock_exclusive(file),
+            LockMode::Shared => FileLock::lock_shared(file),
+            _ => unreachable!("packed backend only uses blocking exclusive or shared locks"),
+        };
+        lock.map_err(|error| fs_io_error("lock packed backend", &path, error))
     }
 
     fn load_root(&self) -> Result<BTreeRootState, StoreError> {
@@ -435,8 +440,7 @@ impl PackedBlobBackend {
     }
 
     fn publish_root(&self, root: &BTreeRootState) -> Result<(), StoreError> {
-        let (temporary, output) = self.create_temporary(&self.admin, "index")?;
-        publish_root_superblock(&self.admin, self.configuration, root, &temporary, output)
+        publish_root_superblock(&self.admin, self.configuration, root)
     }
 
     fn publish_root_reconciled(&self, root: &BTreeRootState) -> Result<(), StoreError> {
@@ -858,7 +862,7 @@ impl ImmutableBlobBackend for PackedBlobBackend {
     }
 
     fn read(&self, id: ContentId, range: Option<ByteRange>) -> Result<BlobHandle, StoreError> {
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Shared)?;
         let _state = self.lock_state()?;
         let root = self.load_root()?;
         let mut budget = DecodeBudget::for_packed_index();
@@ -869,7 +873,7 @@ impl ImmutableBlobBackend for PackedBlobBackend {
 
     fn put_if_absent(&self, id: ContentId, source: &BlobHandle) -> Result<PutReceipt, StoreError> {
         // Keep staging protected so exclusive cleanup cannot unlink an in-flight put.
-        let _lifecycle = self.lock_lifecycle(FlockOperation::LockShared)?;
+        let _lifecycle = self.lock_lifecycle(LockMode::Shared)?;
         {
             let _state = self.lock_state()?;
             let root = self.load_root()?;
@@ -916,7 +920,7 @@ impl ImmutableBlobBackend for PackedBlobBackend {
 
 impl BlobStoreAdmin for PackedBlobBackend {
     fn acquire_inventory_fence(&self) -> Result<Box<dyn BlobInventoryFence + '_>, StoreError> {
-        let lifecycle = self.lock_lifecycle(FlockOperation::LockExclusive)?;
+        let lifecycle = self.lock_lifecycle(LockMode::Exclusive)?;
         let state_lock = self.lock_state()?;
         let root = self.load_root()?;
         self.validate_root_packs(&root)?;
@@ -932,8 +936,8 @@ impl BlobStoreAdmin for PackedBlobBackend {
 
 struct PackedInventoryFence<'a> {
     backend: &'a PackedBlobBackend,
-    _lifecycle: File,
-    _state_lock: File,
+    _lifecycle: FileLock,
+    _state_lock: FileLock,
     root: BTreeRootState,
 }
 
@@ -1163,11 +1167,10 @@ fn configuration_binding(name: &str, root: &Path, target_pack_bytes: u64) -> [u8
 }
 
 fn new_instance(root: &Path) -> Result<[u8; 32], StoreError> {
-    let random_path = Path::new("/dev/urandom");
-    let mut random = [0_u8; 32];
-    File::open(random_path)
-        .and_then(|mut source| source.read_exact(&mut random))
-        .map_err(|source| io_error("read packed instance randomness", random_path, source))?;
+    let random = try_random_bytes::<32>().map_err(|error| StoreError::StreamIo {
+        operation: "read packed instance randomness",
+        source: io::Error::other(error),
+    })?;
     let ordinal = INSTANCE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut hasher = blake3::Hasher::new();
     hasher.update(INSTANCE_DOMAIN);
@@ -1176,6 +1179,14 @@ fn new_instance(root: &Path) -> Result<[u8; 32], StoreError> {
     hasher.update(&ordinal.to_be_bytes());
     hasher.update(&random);
     Ok(*hasher.finalize().as_bytes())
+}
+
+fn fs_io_error(operation: &'static str, path: &Path, error: FsError) -> StoreError {
+    let source = match error {
+        FsError::Io { source, .. } => source,
+        other => io::Error::other(other),
+    };
+    io_error(operation, path, source)
 }
 
 fn packed_receipt(name: &str, id: ContentId, logical_length: u64) -> PutReceipt {
@@ -1295,9 +1306,7 @@ fn is_canonical_decimal(value: &str) -> bool {
 }
 
 fn sync_directory(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| io_error("sync packed directory", path, source))
+    aos_fs::sync_directory(path).map_err(|error| fs_io_error("sync packed directory", path, error))
 }
 
 fn read_at_retry(file: &File, output: &mut [u8], offset: u64) -> io::Result<usize> {

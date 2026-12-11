@@ -27,7 +27,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{FlockOperation, flock};
+use aos_crypto::nonce::try_random_bytes;
+use aos_fs::{AtomicWriteOptions, FileLock, FsError, write_atomic};
 
 use super::admin::{
     InventoryCounter, PhysicalRepairAuthority, persistent_inventory_generation,
@@ -147,7 +148,7 @@ impl DirectoryBlobBackend {
         self.root.join(INVENTORY_ADMIN_DIRECTORY)
     }
 
-    pub(super) fn acquire_inventory_lock(&self) -> Result<File, StoreError> {
+    pub(super) fn acquire_inventory_lock(&self) -> Result<FileLock, StoreError> {
         let directory = self.inventory_admin_directory();
         create_dir_all_durable(&directory)?;
         let path = directory.join(INVENTORY_LOCK_FILE);
@@ -162,12 +163,11 @@ impl DirectoryBlobBackend {
                 path: path.clone(),
                 source,
             })?;
-        flock(&file, FlockOperation::LockExclusive).map_err(|source| StoreError::Io {
+        FileLock::lock_exclusive(file).map_err(|error| StoreError::Io {
             operation: "lock-inventory",
             path,
-            source: io::Error::from_raw_os_error(source.raw_os_error()),
-        })?;
-        Ok(file)
+            source: fs_error_to_io(error),
+        })
     }
 
     pub(super) fn load_or_create_inventory_state(
@@ -506,7 +506,7 @@ pub(super) struct DirectoryInventoryState {
 
 struct DirectoryBlobInventoryFence<'a> {
     backend: &'a DirectoryBlobBackend,
-    _lock: File,
+    _lock: FileLock,
     state: DirectoryInventoryState,
 }
 
@@ -751,15 +751,10 @@ pub(super) fn is_lower_hex(byte: u8) -> bool {
 
 fn new_inventory_instance(root: &Path) -> Result<[u8; 32], StoreError> {
     let ordinal = INVENTORY_INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let random_path = Path::new("/dev/urandom");
-    let mut random = [0_u8; 32];
-    File::open(random_path)
-        .and_then(|mut source| source.read_exact(&mut random))
-        .map_err(|source| StoreError::Io {
-            operation: "read-inventory-instance-randomness",
-            path: random_path.to_path_buf(),
-            source,
-        })?;
+    let random = try_random_bytes::<32>().map_err(|error| StoreError::StreamIo {
+        operation: "read-inventory-instance-randomness",
+        source: io::Error::other(error),
+    })?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"crucible.content-store.directory-inventory-instance.v1");
     hasher.update(root.as_os_str().as_bytes());
@@ -767,6 +762,13 @@ fn new_inventory_instance(root: &Path) -> Result<[u8; 32], StoreError> {
     hasher.update(&ordinal.to_le_bytes());
     hasher.update(&random);
     Ok(*hasher.finalize().as_bytes())
+}
+
+pub(super) fn fs_error_to_io(error: FsError) -> io::Error {
+    match error {
+        FsError::Io { source, .. } => source,
+        other => io::Error::other(other),
+    }
 }
 
 fn inventory_state_material(state: DirectoryInventoryState) -> String {
@@ -864,53 +866,18 @@ fn parse_inventory_state(bytes: &[u8]) -> Result<DirectoryInventoryState, StoreE
 }
 
 fn persist_inventory_state(
-    directory: &Path,
+    _directory: &Path,
     path: &Path,
     state: DirectoryInventoryState,
 ) -> Result<(), StoreError> {
     let bytes = inventory_state_bytes(state);
-    let (staging_path, mut staging) = loop {
-        let ordinal = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let staging_path = directory.join(format!(
-            ".inventory-state-staging-{}-{ordinal}",
-            std::process::id()
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging_path)
-        {
-            Ok(staging) => break (staging_path, staging),
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(source) => {
-                return Err(StoreError::Io {
-                    operation: "create-inventory-state-staging",
-                    path: staging_path,
-                    source,
-                });
-            }
-        }
-    };
-    let result = (|| {
-        staging
-            .write_all(&bytes)
-            .and_then(|()| staging.sync_all())
-            .map_err(|source| StoreError::Io {
-                operation: "write-inventory-state-staging",
-                path: staging_path.clone(),
-                source,
-            })?;
-        fs::rename(&staging_path, path).map_err(|source| StoreError::Io {
+    write_atomic(path, &bytes, AtomicWriteOptions::new().mode(0o644)).map_err(|error| {
+        StoreError::Io {
             operation: "publish-inventory-state",
             path: path.to_path_buf(),
-            source,
-        })?;
-        sync_directory(directory)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staging_path);
-    }
-    result
+            source: fs_error_to_io(error),
+        }
+    })
 }
 
 struct DirectoryBlobSource {

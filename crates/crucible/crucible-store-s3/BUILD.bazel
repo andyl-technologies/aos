@@ -14,7 +14,6 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "@aos_crates//:aws-sdk-s3",
-    "@aos_crates//:thiserror",
     "@aos_crates//:tokio",
 ]
 

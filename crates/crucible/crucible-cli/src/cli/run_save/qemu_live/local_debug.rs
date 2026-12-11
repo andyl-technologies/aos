@@ -35,7 +35,7 @@ pub(super) fn load_local_debug_target(
             "local debug requires a reproduction artifact or savepoint handle path",
         ));
     };
-    let bytes = std::fs::read(path).map_err(|error| {
+    let bytes = read_cli_regular_bytes(path, CLI_ARTIFACT_MAX_BYTES).map_err(|error| {
         artifact_error(format!(
             "debug artifact `{}` could not be read: {error}",
             path.display()

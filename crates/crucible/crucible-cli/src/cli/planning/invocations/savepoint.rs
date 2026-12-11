@@ -33,7 +33,7 @@ pub(crate) fn resolve_savepoint_ref(
     }
 
     let path = Path::new(value);
-    let bytes = fs::read(path).map_err(|error| {
+    let bytes = read_cli_regular_bytes(path, CLI_ARTIFACT_MAX_BYTES).map_err(|error| {
         artifact_error(format!(
             "savepoint handle `{}` could not be read: {error}",
             path.display()

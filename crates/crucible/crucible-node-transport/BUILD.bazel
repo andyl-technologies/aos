@@ -23,7 +23,6 @@ rust_library(
         "@aos_crates//:blake3",
         "@aos_crates//:libc",
         "@aos_crates//:rustix",
-        "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:thiserror",
         "@aos_crates//:tokio",

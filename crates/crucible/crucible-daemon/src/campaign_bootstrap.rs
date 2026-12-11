@@ -1787,13 +1787,13 @@ fn load_or_create_state_identity(
         Ok(file) => File::from(file),
         Err(rustix::io::Errno::NOENT) => {
             cleanup_state_identity_staging(root, user_id, group_id)?;
-            let mut instance = [0_u8; 32];
-            let random_path = Path::new("/dev/urandom");
-            File::open(random_path)
-                .and_then(|mut source| source.read_exact(&mut instance))
-                .map_err(|source| {
-                    io_error("read-state-identity-randomness", random_path, source)
-                })?;
+            let instance = aos_crypto::nonce::try_random_bytes::<32>().map_err(|error| {
+                io_error(
+                    "read-state-identity-randomness",
+                    &path,
+                    io::Error::other(error),
+                )
+            })?;
 
             let mut bytes = Vec::with_capacity(STATE_IDENTITY_BYTES);
             bytes.extend_from_slice(STATE_IDENTITY_MAGIC);

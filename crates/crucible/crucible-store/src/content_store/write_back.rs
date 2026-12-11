@@ -12,14 +12,16 @@
 //! records fail closed.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rustix::fs::{FlockOperation, flock};
+use aos_fs::{
+    AtomicWriteOptions, Durability, FileLock, FsError, LockMode, OverwritePolicy, StagedFile,
+    sync_directory as fs_sync_directory,
+};
 
 use super::directory::create_dir_all_durable;
 use super::{
@@ -39,7 +41,6 @@ const MAX_JOURNAL_RECORD_BYTES: usize = 256;
 const COMPACT_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PENDING_OBJECTS: u64 = 65_536;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Exact generation digest of one fenced write-back root inventory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -238,19 +239,19 @@ impl WriteBackJournal {
         Ok(())
     }
 
-    pub(crate) fn acquire_shared_lifecycle(&self) -> Result<File, StoreError> {
-        self.lock_file(LIFECYCLE_LOCK_FILE, FlockOperation::LockShared)
+    pub(crate) fn acquire_shared_lifecycle(&self) -> Result<FileLock, StoreError> {
+        self.lock_file(LIFECYCLE_LOCK_FILE, LockMode::Shared)
     }
 
-    pub(crate) fn acquire_exclusive_lifecycle(&self) -> Result<File, StoreError> {
-        self.lock_file(LIFECYCLE_LOCK_FILE, FlockOperation::LockExclusive)
+    pub(crate) fn acquire_exclusive_lifecycle(&self) -> Result<FileLock, StoreError> {
+        self.lock_file(LIFECYCLE_LOCK_FILE, LockMode::Exclusive)
     }
 
-    fn lock_state(&self) -> Result<File, StoreError> {
-        self.lock_file(STATE_LOCK_FILE, FlockOperation::LockExclusive)
+    fn lock_state(&self) -> Result<FileLock, StoreError> {
+        self.lock_file(STATE_LOCK_FILE, LockMode::Exclusive)
     }
 
-    fn lock_file(&self, name: &str, operation: FlockOperation) -> Result<File, StoreError> {
+    fn lock_file(&self, name: &str, mode: LockMode) -> Result<FileLock, StoreError> {
         let path = self.root.join(name);
         let file = OpenOptions::new()
             .read(true)
@@ -259,9 +260,12 @@ impl WriteBackJournal {
             .truncate(false)
             .open(&path)
             .map_err(|source| io_error("open write-back journal lock", &path, source))?;
-        flock(&file, operation)
-            .map_err(|source| io_error("lock write-back journal", &path, source.into()))?;
-        Ok(file)
+        let lock = match mode {
+            LockMode::Exclusive => FileLock::lock_exclusive(file),
+            LockMode::Shared => FileLock::lock_shared(file),
+            _ => unreachable!("write-back journal only uses blocking exclusive or shared locks"),
+        };
+        lock.map_err(|error| fs_io_error("lock write-back journal", &path, error))
     }
 
     pub(crate) fn stage_pending<T, F>(
@@ -506,38 +510,23 @@ impl WriteBackJournal {
     }
 
     fn compact(&self, cache: &mut JournalCache) -> Result<(), StoreError> {
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = self.root.join(format!(
-            ".{JOURNAL_FILE}.tmp-{}-{sequence}",
-            std::process::id()
-        ));
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|source| {
-                io_error("create compacted write-back journal", &temporary, source)
-            })?;
-        write_journal_header(&mut output, self.binding)
-            .map_err(|source| io_error("write compacted write-back journal", &temporary, source))?;
+        let path = self.log_path();
+        let mut staged = StagedFile::new(&path, AtomicWriteOptions::new().mode(0o644))
+            .map_err(|error| fs_io_error("create compacted write-back journal", &path, error))?;
+        write_journal_header(staged.as_file_mut(), self.binding)
+            .map_err(|source| io_error("write compacted write-back journal", &path, source))?;
         for (id, logical_length) in &cache.active {
-            output
+            staged
                 .write_all(&encode_record(&JournalRecord {
                     operation: JournalOperation::Pending,
                     id: *id,
                     logical_length: *logical_length,
                 })?)
-                .map_err(|source| {
-                    io_error("write compacted write-back journal", &temporary, source)
-                })?;
+                .map_err(|error| fs_io_error("write compacted write-back journal", &path, error))?;
         }
-        output
-            .sync_all()
-            .map_err(|source| io_error("sync compacted write-back journal", &temporary, source))?;
-        let path = self.log_path();
-        fs::rename(&temporary, &path)
-            .map_err(|source| io_error("publish compacted write-back journal", &path, source))?;
-        sync_directory(&self.root)?;
+        staged
+            .persist(OverwritePolicy::Replace, Durability::Full)
+            .map_err(|error| fs_io_error("publish compacted write-back journal", &path, error))?;
         *cache = JournalCache::default();
         self.synchronize_cache(cache)
     }
@@ -683,7 +672,7 @@ impl ImmutableBlobBackend for WriteBackStore {
 }
 
 pub(crate) struct StoreGraphWriteBackFence {
-    journals: Vec<(String, Arc<WriteBackJournal>, File)>,
+    journals: Vec<(String, Arc<WriteBackJournal>, FileLock)>,
     namespace_authorizer: Option<Arc<dyn StoreNamespaceAuthorizer>>,
     profile_validation_root: Option<Arc<dyn ImmutableBlobBackend>>,
 }
@@ -895,9 +884,16 @@ fn truncate_torn_tail(log: &mut File, path: &Path, offset: u64) -> Result<(), St
 }
 
 fn sync_directory(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| io_error("sync write-back journal directory", path, source))
+    fs_sync_directory(path)
+        .map_err(|error| fs_io_error("sync write-back journal directory", path, error))
+}
+
+fn fs_io_error(operation: &'static str, path: &Path, error: FsError) -> StoreError {
+    let source = match error {
+        FsError::Io { source, .. } => source,
+        other => io::Error::other(other),
+    };
+    io_error(operation, path, source)
 }
 
 fn io_error(operation: &'static str, path: &Path, source: io::Error) -> StoreError {

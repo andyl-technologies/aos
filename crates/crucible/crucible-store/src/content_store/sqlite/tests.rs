@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::sync::{Arc, Barrier};
 
+use rusqlite::OpenFlags;
+
 use super::*;
 
 fn sqlite_file_census(root: &Path) -> (u64, u64) {

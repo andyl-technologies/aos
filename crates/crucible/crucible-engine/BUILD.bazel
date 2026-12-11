@@ -20,6 +20,7 @@ filegroup(
 ENGINE_SRCS = glob(["src/**/*.rs"])
 
 ENGINE_DEPS = [
+    "//crates/core/aos-fs:aos_fs",
     "//crates/crucible/crucible-campaign:crucible_campaign",
     "//crates/crucible/crucible-determinism:crucible_determinism",
     "//crates/crucible/crucible-device:crucible_device",

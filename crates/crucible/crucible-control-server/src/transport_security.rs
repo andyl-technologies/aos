@@ -5,17 +5,20 @@
 //! SHA-256 certificate fingerprint to higher layers; certificate parsing and
 //! policy remain transport concerns.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aos_core::Sha256Digest;
+use aos_fs::{FsError, RegularReadOptions, read_regular};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio_rustls::TlsAcceptor;
+
+/// Maximum accepted PEM file size for mutual-TLS certificates and private keys.
+const TLS_PEM_MAX_BYTES: usize = 1024 * 1024;
 
 /// Identity proven by one authenticated daemon transport connection.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,13 +30,9 @@ impl DebugTransportIdentity {
     /// Derives an identity from the authenticated leaf certificate bytes.
     #[must_use]
     pub fn from_leaf_certificate(certificate: &[u8]) -> Self {
-        let digest = Sha256::digest(certificate);
-        let mut certificate_sha256 = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(certificate_sha256, "{byte:02x}");
+        Self {
+            certificate_sha256: Sha256Digest::digest_hex(certificate),
         }
-        Self { certificate_sha256 }
     }
 
     /// Returns the lowercase SHA-256 fingerprint of the leaf certificate.
@@ -128,16 +127,29 @@ pub fn mutual_tls_acceptor_from_pem(
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+fn read_tls_pem_bytes(
+    path: &Path,
+    kind: &'static str,
+) -> Result<Vec<u8>, MutualTlsServerConfigError> {
+    read_regular(path, RegularReadOptions::nofollow(TLS_PEM_MAX_BYTES)).map_err(|error| {
+        let source = match error {
+            FsError::Io { source, .. } => source,
+            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other),
+        };
+        MutualTlsServerConfigError::Open {
+            kind,
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
 fn load_certificates(
     path: &Path,
     kind: &'static str,
 ) -> Result<Vec<CertificateDer<'static>>, MutualTlsServerConfigError> {
-    let file = File::open(path).map_err(|source| MutualTlsServerConfigError::Open {
-        kind,
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::new(file);
+    let bytes = read_tls_pem_bytes(path, kind)?;
+    let mut reader = Cursor::new(bytes);
     let certificates = rustls_pemfile::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| MutualTlsServerConfigError::Parse {
@@ -155,12 +167,8 @@ fn load_certificates(
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, MutualTlsServerConfigError> {
-    let file = File::open(path).map_err(|source| MutualTlsServerConfigError::Open {
-        kind: "server private key",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::new(file);
+    let bytes = read_tls_pem_bytes(path, "server private key")?;
+    let mut reader = Cursor::new(bytes);
     rustls_pemfile::private_key(&mut reader)
         .map_err(|error| MutualTlsServerConfigError::Parse {
             kind: "server private key",
@@ -195,5 +203,26 @@ mod tests {
             identity,
             DebugTransportIdentity::from_leaf_certificate(b"other-certificate")
         );
+    }
+
+    #[test]
+    fn pem_loader_rejects_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("cert.pem");
+        let link = dir.path().join("link.pem");
+        std::fs::write(&real, b"not-a-cert").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(matches!(
+            load_certificates(&link, "server certificate"),
+            Err(MutualTlsServerConfigError::Open { .. })
+        ));
+
+        let oversized = dir.path().join("oversized.pem");
+        std::fs::write(&oversized, vec![b'A'; TLS_PEM_MAX_BYTES + 1]).unwrap();
+        assert!(matches!(
+            load_private_key(&oversized),
+            Err(MutualTlsServerConfigError::Open { .. })
+        ));
     }
 }

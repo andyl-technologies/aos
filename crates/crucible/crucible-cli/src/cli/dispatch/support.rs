@@ -109,7 +109,7 @@ pub(crate) fn verify_selftest_corpus_manifest(
             path.display()
         )));
     }
-    let text = fs::read_to_string(path).map_err(|error| {
+    let text = read_cli_regular_string(path, CLI_MANIFEST_MAX_BYTES).map_err(|error| {
         usage_error(format!(
             "selftest --corpus `{}` could not be read: {error}",
             path.display()

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aos_http::url::{UrlError, normalize_origin};
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::{ProvideCredentials, error::CredentialsError, future};
 use crucible_daemon::campaign_store_composition::{
@@ -17,7 +18,6 @@ use crucible_daemon::campaign_store_composition::{
     StoreGraphS3Clients, StoreNodeId, StoreNodeSpec, StoreS3EndpointId, StoreS3RefCapability,
 };
 use serde::Deserialize;
-use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{CliError, campaign_store_error, read_secure_file, validate_absolute_normal_path};
@@ -295,21 +295,19 @@ impl AuthoredS3Endpoint {
         {
             return Err(campaign_store_error("invalid S3 region"));
         }
-        let endpoint = Url::parse(&self.endpoint_url)
-            .map_err(|error| campaign_store_error(format!("invalid S3 endpoint URL: {error}")))?;
-        if self.endpoint_url.len() > MAX_S3_ENDPOINT_URL_BYTES
-            || endpoint.scheme() != "https"
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || !matches!(endpoint.path(), "" | "/")
-        {
+        if self.endpoint_url.len() > MAX_S3_ENDPOINT_URL_BYTES {
             return Err(campaign_store_error(
                 "S3 endpoint URL must be one bounded HTTPS origin without credentials, query, fragment, or path",
             ));
         }
+        normalize_origin(&self.endpoint_url, true).map_err(|error| match error {
+            UrlError::Parse(parse_error) => {
+                campaign_store_error(format!("invalid S3 endpoint URL: {parse_error}"))
+            }
+            _ => campaign_store_error(
+                "S3 endpoint URL must be one bounded HTTPS origin without credentials, query, fragment, or path",
+            ),
+        })?;
         validate_absolute_normal_path(&self.credential_path, "S3 credential")?;
         AwsSdkS3ClientConfig::new(
             self.maximum_queued_commands,

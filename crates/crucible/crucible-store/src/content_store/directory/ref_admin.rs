@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{FlockOperation, flock};
+use aos_crypto::nonce::try_random_bytes;
+use aos_fs::{AtomicWriteOptions, FileLock, LockMode, write_atomic};
 
 use super::*;
 use crate::content_store::admin::persistent_ref_inventory_generation;
@@ -35,8 +36,8 @@ impl DirectoryRefBackend {
 
     pub(super) fn acquire_ref_inventory_lock(
         &self,
-        operation: FlockOperation,
-    ) -> Result<File, StoreError> {
+        mode: LockMode,
+    ) -> Result<FileLock, StoreError> {
         let directory = self.ref_inventory_admin_directory();
         create_dir_all_durable(&directory)?;
         let path = directory.join(REF_INVENTORY_LOCK_FILE);
@@ -51,18 +52,13 @@ impl DirectoryRefBackend {
                 path: path.clone(),
                 source,
             })?;
-        flock(&file, operation).map_err(|source| StoreError::Io {
-            operation: "lock-ref-inventory",
-            path,
-            source: std::io::Error::from_raw_os_error(source.raw_os_error()),
-        })?;
-        Ok(file)
+        lock_file_with_mode(file, mode, "lock-ref-inventory", path)
     }
 
     pub(super) fn acquire_ref_publication_lock(
         &self,
-        operation: FlockOperation,
-    ) -> Result<File, StoreError> {
+        mode: LockMode,
+    ) -> Result<FileLock, StoreError> {
         let directory = self.ref_inventory_admin_directory();
         create_dir_all_durable(&directory)?;
         let path = directory.join(REF_PUBLICATION_LOCK_FILE);
@@ -77,12 +73,7 @@ impl DirectoryRefBackend {
                 path: path.clone(),
                 source,
             })?;
-        flock(&file, operation).map_err(|source| StoreError::Io {
-            operation: "lock-ref-publication",
-            path,
-            source: std::io::Error::from_raw_os_error(source.raw_os_error()),
-        })?;
-        Ok(file)
+        lock_file_with_mode(file, mode, "lock-ref-publication", path)
     }
 
     pub(super) fn load_or_create_ref_inventory_state(
@@ -121,8 +112,8 @@ impl DirectoryRefBackend {
 
 impl RefStoreAdmin for DirectoryRefBackend {
     fn acquire_ref_inventory_fence(&self) -> Result<Box<dyn RefInventoryFence + '_>, StoreError> {
-        let publication = self.acquire_ref_publication_lock(FlockOperation::LockExclusive)?;
-        let lock = self.acquire_ref_inventory_lock(FlockOperation::LockExclusive)?;
+        let publication = self.acquire_ref_publication_lock(LockMode::Exclusive)?;
+        let lock = self.acquire_ref_inventory_lock(LockMode::Exclusive)?;
         let state = self.load_or_create_ref_inventory_state()?;
         Ok(Box::new(DirectoryRefInventoryFence {
             backend: self,
@@ -206,8 +197,8 @@ pub(super) fn scan_ref_namespace(
 
 struct DirectoryRefInventoryFence<'a> {
     backend: &'a DirectoryRefBackend,
-    _publication: File,
-    _lock: File,
+    _publication: FileLock,
+    _lock: FileLock,
     state: DirectoryRefInventoryState,
 }
 
@@ -317,15 +308,10 @@ fn validate_relative_ref_name(root: &Path, path: &Path) -> Result<RefName, Store
 
 fn new_ref_inventory_instance(root: &Path) -> Result<[u8; 32], StoreError> {
     let ordinal = REF_INVENTORY_INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let random_path = Path::new("/dev/urandom");
-    let mut random = [0_u8; 32];
-    File::open(random_path)
-        .and_then(|mut source| source.read_exact(&mut random))
-        .map_err(|source| StoreError::Io {
-            operation: "read-ref-inventory-instance-randomness",
-            path: random_path.to_path_buf(),
-            source,
-        })?;
+    let random = try_random_bytes::<32>().map_err(|error| StoreError::StreamIo {
+        operation: "read-ref-inventory-instance-randomness",
+        source: std::io::Error::other(error),
+    })?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"crucible.content-store.directory-ref-inventory-instance.v1");
     hasher.update(root.as_os_str().as_bytes());
@@ -333,6 +319,24 @@ fn new_ref_inventory_instance(root: &Path) -> Result<[u8; 32], StoreError> {
     hasher.update(&ordinal.to_le_bytes());
     hasher.update(&random);
     Ok(*hasher.finalize().as_bytes())
+}
+
+pub(super) fn lock_file_with_mode(
+    file: File,
+    mode: LockMode,
+    operation: &'static str,
+    path: PathBuf,
+) -> Result<FileLock, StoreError> {
+    let lock = match mode {
+        LockMode::Exclusive => FileLock::lock_exclusive(file),
+        LockMode::Shared => FileLock::lock_shared(file),
+        _ => unreachable!("directory ref backend only uses blocking exclusive or shared locks"),
+    };
+    lock.map_err(|error| StoreError::Io {
+        operation,
+        path,
+        source: fs_error_to_io(error),
+    })
 }
 
 fn ref_inventory_state_material(state: DirectoryRefInventoryState) -> String {
@@ -433,51 +437,16 @@ fn parse_ref_inventory_state(bytes: &[u8]) -> Result<DirectoryRefInventoryState,
 }
 
 fn persist_ref_inventory_state(
-    directory: &Path,
+    _directory: &Path,
     path: &Path,
     state: DirectoryRefInventoryState,
 ) -> Result<(), StoreError> {
     let bytes = ref_inventory_state_bytes(state);
-    let (staging_path, mut staging) = loop {
-        let ordinal = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let staging_path = directory.join(format!(
-            ".ref-inventory-state-staging-{}-{ordinal}",
-            std::process::id()
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging_path)
-        {
-            Ok(staging) => break (staging_path, staging),
-            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(source) => {
-                return Err(StoreError::Io {
-                    operation: "create-ref-inventory-state-staging",
-                    path: staging_path,
-                    source,
-                });
-            }
-        }
-    };
-    let result = (|| {
-        staging
-            .write_all(&bytes)
-            .and_then(|()| staging.sync_all())
-            .map_err(|source| StoreError::Io {
-                operation: "write-ref-inventory-state-staging",
-                path: staging_path.clone(),
-                source,
-            })?;
-        fs::rename(&staging_path, path).map_err(|source| StoreError::Io {
+    write_atomic(path, &bytes, AtomicWriteOptions::new().mode(0o644)).map_err(|error| {
+        StoreError::Io {
             operation: "publish-ref-inventory-state",
             path: path.to_path_buf(),
-            source,
-        })?;
-        sync_directory(directory)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staging_path);
-    }
-    result
+            source: fs_error_to_io(error),
+        }
+    })
 }

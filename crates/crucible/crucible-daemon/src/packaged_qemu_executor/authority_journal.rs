@@ -12,12 +12,12 @@
 //! startup retires ephemeral native namespaces.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use aos_fs::{AtomicWriteOptions, FsError, write_atomic};
 use crucible_campaign::{DaemonEpoch, ExecutionId};
 use crucible_qemu_host::{QemuProcessIdentity, quarantine_orphaned_qemu_process};
 use rustix::fs::{Mode, OFlags};
@@ -36,8 +36,6 @@ const AUTHORITY_STAGING_SUFFIX: &str = ".authority.next";
 const MAX_AUTHORITY_RECORD_BYTES: u64 = 256 * 1024;
 const MAX_AUTHORITY_RECORDS: usize = 65_536;
 const ORPHAN_PROCESS_QUARANTINE_TIMEOUT: Duration = Duration::from_millis(500);
-
-static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Lifecycle state of one durable run-authority ownership record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,41 +208,16 @@ impl RunAuthorityJournal {
         validate_run_id(&record.run_id)?;
         let encoded = encode_authority_record(record)?;
         let final_path = self.record_path(&record.run_id);
-        let pid = std::process::id();
-        let seq = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self.root.join(format!(
-            ".{}.{pid}.{seq}{AUTHORITY_STAGING_SUFFIX}",
-            record.run_id
-        ));
-
-        let staging_fd = rustix::fs::open(
-            &staging_path,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
+        write_atomic(&final_path, &encoded, AtomicWriteOptions::new().mode(0o600)).map_err(
+            |error| RunAuthorityJournalError::Io {
+                operation: "commit",
+                path: final_path,
+                source: match error {
+                    FsError::Io { source, .. } => source,
+                    other => std::io::Error::other(other),
+                },
+            },
         )
-        .map_err(|source| RunAuthorityJournalError::Io {
-            operation: "create staging",
-            path: staging_path.clone(),
-            source: source.into(),
-        })?;
-        let mut staging_guard = StagingFileGuard::new(staging_path.clone());
-        let mut file = File::from(staging_fd);
-
-        file.write_all(&encoded)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| RunAuthorityJournalError::Io {
-                operation: "write staging",
-                path: staging_path.clone(),
-                source,
-            })?;
-        drop(file);
-        fs::rename(&staging_path, &final_path).map_err(|source| RunAuthorityJournalError::Io {
-            operation: "commit",
-            path: final_path,
-            source,
-        })?;
-        staging_guard.disarm();
-        sync_directory(&self.root)
     }
 
     /// Removes a fully reaped ownership record from the durable journal.
@@ -353,7 +326,9 @@ impl RunAuthorityJournal {
             let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') && name.ends_with(AUTHORITY_STAGING_SUFFIX) {
+            if name.starts_with('.')
+                && (name.ends_with(AUTHORITY_STAGING_SUFFIX) || name.ends_with(".tmp"))
+            {
                 let _ = fs::remove_file(&path);
                 removed_any = true;
             }
@@ -367,28 +342,6 @@ impl RunAuthorityJournal {
     fn record_path(&self, run_id: &str) -> PathBuf {
         self.root
             .join(format!("{run_id}.{AUTHORITY_RECORD_EXTENSION}"))
-    }
-}
-
-struct StagingFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl StagingFileGuard {
-    const fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for StagingFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
     }
 }
 
