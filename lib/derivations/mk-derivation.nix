@@ -1,4 +1,4 @@
-##! lib/derivations/mk-derivation.nix — Core mkDerivation builder and derivation output helpers.
+##! lib/derivations/mk-derivation.nix — Core mkDerivation builder.
 {
   defaultSystem,
   builderPath,
@@ -14,10 +14,10 @@
   artifactLib,
   packagePlatform,
   unique,
-  makePath,
-  makeLibPath,
-  makeIncPath,
-  makeRpathFlags,
+  makePath ? null,
+  makeLibPath ? null,
+  makeIncPath ? null,
+  makeRpathFlags ? null,
   phaseLib,
 }: let
   inherit
@@ -31,77 +31,44 @@
     addPhaseAfter
     phasesToScript
     ;
-  # ---------------------------------------------------------------------------
-  # Derivation path helpers
-  # ---------------------------------------------------------------------------
 
-  ## Return a named output of a derivation. Falls back to the derivation
-  ## itself (its default output) when the named output doesn't exist —
-  ## lets call sites express intent without forcing every package to
-  ## split outputs.
-  ## # Type
-  ## `string -> (derivation | artifact) -> (derivation | artifact)`
-  getOutput = name: drv:
-    if (drv._type or null) == "aos-package-artifact"
-    then
-      artifactLib.value (builtins.removeAttrs (drv
-        // {
-          path = drv.outputs.${name} or drv.path;
-        }) ["_type" "outPath" "__toString" "meta"])
-    else assert isDerivation drv; drv.${name} or drv;
+  outputsLib = import ./_outputs.nix {
+    inherit isDerivation artifactLib unique;
+  };
+  inherit
+    (outputsLib)
+    getOutput
+    getBin
+    getDev
+    getExe'
+    getExe
+    collectPropagated
+    resolveOutputChecks
+    annotateOutputs
+    ;
 
-  ## Return the "bin" output of a derivation, or the default output if
-  ## no `bin` output is declared.
-  ## # Type
-  ## `derivation -> derivation`
-  getBin = drv: getOutput "bin" drv;
-
-  ## Return the "dev" output of a derivation, or the default output if
-  ## no `dev` output is declared.
-  ## # Type
-  ## `derivation -> derivation`
-  getDev = drv: getOutput "dev" drv;
-
-  ## Return the absolute path of a named binary inside a derivation. Use
-  ## when you want a specific tool rather than the "main" one.
-  ## # Type
-  ## `(derivation | artifact) -> string -> string`
-  getExe' = drv: binName:
-    assert isDerivation drv || (drv._type or null) == "aos-package-artifact";
-    assert builtins.isString binName; "${getBin drv}/bin/${binName}";
-
-  ## Return the absolute path of a derivation's main binary. Reads
-  ## `meta.mainProgram` first, then falls back to `pname`. Throws with a
-  ## clear message if neither is set, suggesting how to fix the call site.
-  ## # Type
-  ## `derivation -> string`
-  getExe = drv:
-    getExe' drv (
-      drv.meta.mainProgram
-      or drv.pname
-      or (
-        throw "lib.getExe: ${drv.name or "unnamed derivation"} has no meta.mainProgram or pname; set meta.mainProgram on the derivation, or use lib.getExe' with an explicit binary name"
-      )
-    );
-
-  # ---------------------------------------------------------------------------
-  # Internal: collect transitive propagated deps
-  # ---------------------------------------------------------------------------
-  # Given a list of direct deps, recursively collects their propagatedDeps
-  # so that PKG_CONFIG_PATH, C_INCLUDE_PATH, etc. include transitive deps.
-  collectPropagated = deps: seen: let
-    newPropagated = builtins.concatLists (builtins.map (d: d.propagatedDeps or []) deps);
-    unseen = builtins.filter (d: !(builtins.elem d seen)) newPropagated;
-  in
-    if unseen == []
-    then seen
-    else collectPropagated unseen (seen ++ unseen);
+  effectiveMakePath =
+    if makePath != null
+    then makePath
+    else outputsLib.makePath;
+  effectiveMakeLibPath =
+    if makeLibPath != null
+    then makeLibPath
+    else outputsLib.makeLibPath;
+  effectiveMakeIncPath =
+    if makeIncPath != null
+    then makeIncPath
+    else outputsLib.makeIncPath;
+  effectiveMakeRpathFlags =
+    if makeRpathFlags != null
+    then makeRpathFlags
+    else outputsLib.makeRpathFlags;
 
   # ---------------------------------------------------------------------------
   # Internal: extract constraints from any dep shape
   # ---------------------------------------------------------------------------
   # Handles mkDerivation results (.constraints), tier packages (.meta), and
-  # bare derivations (no data → null, skip validation).
+  # bare derivations (no data -> null, skip validation).
   getDepConstraints = dep:
     if dep ? constraints
     then {
@@ -226,46 +193,17 @@
       then null
       else packagePlatform.normalize "package '${effectivePname}' platformSupport" platformSupport;
     useStructuredAttrs = outputChecks != null;
-    mergeAllowed = inherited: perOutput:
-      if inherited == null
-      then perOutput
-      else if perOutput == null
-      then inherited
-      else builtins.filter (value: builtins.elem value perOutput) inherited;
-    mergeOutputCheck = output: let
-      packageCheck = outputChecks.${output} or {};
-      mergedAllowedRequisites = mergeAllowed allowedRequisites (packageCheck.allowedRequisites or null);
-      mergedAllowedReferences = mergeAllowed allowedReferences (packageCheck.allowedReferences or null);
-    in
-      packageCheck
-      // {
-        disallowedRequisites = unique (
-          disallowedRequisites ++ (packageCheck.disallowedRequisites or [])
-        );
-        disallowedReferences = unique (
-          disallowedReferences ++ (packageCheck.disallowedReferences or [])
-        );
-      }
-      // (
-        if mergedAllowedRequisites == null
-        then {}
-        else {allowedRequisites = mergedAllowedRequisites;}
-      )
-      // (
-        if mergedAllowedReferences == null
-        then {}
-        else {allowedReferences = mergedAllowedReferences;}
-      );
-    effectiveOutputChecks =
-      if !useStructuredAttrs
-      then null
-      else
-        builtins.listToAttrs (
-          builtins.map (output: {
-            name = output;
-            value = mergeOutputCheck output;
-          }) (unique (outputs ++ builtins.attrNames outputChecks))
-        );
+    effectiveOutputChecks = resolveOutputChecks {
+      inherit
+        outputs
+        outputChecks
+        allowedRequisites
+        allowedReferences
+        disallowedRequisites
+        disallowedReferences
+        ;
+    };
+
     # Accept either `name` (direct) or `pname` (computed as pname-version).
     name =
       args.name
@@ -550,7 +488,7 @@
             # Only native build dependencies contribute executables. Each tool
             # resolves its own runtime libraries through its recorded loader and
             # RPATH; a global loader path would mix incompatible library tiers.
-            PATH = makePath nativeBuildClosure;
+            PATH = effectiveMakePath nativeBuildClosure;
 
             # Configuration flags
             inherit
@@ -564,15 +502,15 @@
             # The primary search paths belong to the compiler producing host
             # outputs. Cross stdenvs provide separate build-machine paths for
             # native generators compiled through CC_FOR_BUILD.
-            C_INCLUDE_PATH = makeIncPath dependencySearchClosure;
-            CPLUS_INCLUDE_PATH = makeIncPath dependencySearchClosure;
-            LIBRARY_PATH = makeLibPath dependencySearchClosure;
+            C_INCLUDE_PATH = effectiveMakeIncPath dependencySearchClosure;
+            CPLUS_INCLUDE_PATH = effectiveMakeIncPath dependencySearchClosure;
+            LIBRARY_PATH = effectiveMakeLibPath dependencySearchClosure;
 
             # Inject -Wl,-rpath for runtime dep lib dirs so binaries can find
             # shared libraries at runtime without LD_LIBRARY_PATH.
             # Includes transitive propagated deps but NOT buildDeps to avoid
             # dragging the compiler toolchain into the runtime closure.
-            NIX_LDFLAGS = makeRpathFlags (
+            NIX_LDFLAGS = effectiveMakeRpathFlags (
               collectPropagated (runtimeDeps ++ propagatedDeps) (runtimeDeps ++ propagatedDeps)
             );
             PKG_CONFIG_PATH = builtins.concatStringsSep ":" (
@@ -598,9 +536,9 @@
           // (
             if buildDependencySearchDeps != null
             then {
-              AOS_BUILD_C_INCLUDE_PATH = makeIncPath buildDependencySearchClosure;
-              AOS_BUILD_CPLUS_INCLUDE_PATH = makeIncPath buildDependencySearchClosure;
-              AOS_BUILD_LIBRARY_PATH = makeLibPath buildDependencySearchClosure;
+              AOS_BUILD_C_INCLUDE_PATH = effectiveMakeIncPath buildDependencySearchClosure;
+              AOS_BUILD_CPLUS_INCLUDE_PATH = effectiveMakeIncPath buildDependencySearchClosure;
+              AOS_BUILD_LIBRARY_PATH = effectiveMakeLibPath buildDependencySearchClosure;
               PKG_CONFIG_PATH_FOR_BUILD = builtins.concatStringsSep ":" (
                 builtins.map (d: "${builtins.toString d}/lib/pkgconfig") buildDependencySearchClosure
               );
@@ -652,8 +590,6 @@
       )
     );
 
-    # Named outputs are fresh derivation attrsets. Preserve the package-level
-    # dependency and execution contract when consumers select one directly.
     outputMetadata =
       {
         inherit meta;
@@ -674,13 +610,7 @@
         then {}
         else {platformSupport = normalizedPlatformSupport;}
       );
-    annotatedOutputs = builtins.listToAttrs (
-      builtins.map (output: {
-        name = output;
-        value = drv.${output} // outputMetadata;
-      })
-      outputs
-    );
+    annotatedOutputs = annotateOutputs drv outputs outputMetadata;
 
     # Attach metadata and override mechanism
     result =
