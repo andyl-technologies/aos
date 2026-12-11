@@ -265,6 +265,19 @@ impl super::Backend for SqlxBackend {
         schema_migration::migrate(self).await
     }
 
+    async fn migrate_schema_window(
+        &self,
+        window: super::schema_lineage::ServingVersionWindow,
+    ) -> Result<()> {
+        schema_migration::migrate_with_window(self, window).await
+    }
+
+    async fn acquire_backfill_lock(
+        &self,
+    ) -> Result<Option<Box<dyn super::MigrationBackfillGuard>>> {
+        schema_migration::acquire_backfill_lock(self).await
+    }
+
     fn pool_stats(&self) -> Option<PoolStats> {
         let (open, idle, maximum) = match self {
             Self::Sqlite(pool) => (

@@ -347,6 +347,14 @@ fn documentation_responses_distinguish_mutable_selectors_from_content_addresses(
         selected.headers().get(header::ETAG),
         Some(&HeaderValue::from_static("\"selected\""))
     );
+    assert_eq!(
+        selected.headers().get("x-aos-publication-revision"),
+        Some(&HeaderValue::from_static("selected"))
+    );
+    assert_eq!(
+        selected.headers().get("x-aos-visibility-revision"),
+        Some(&HeaderValue::from_static("public"))
+    );
 
     let content_addressed = browse_response(Rendered::ImmutableJson {
         body: "{}".into(),
@@ -361,6 +369,16 @@ fn documentation_responses_distinguish_mutable_selectors_from_content_addresses(
     assert_eq!(
         content_addressed.headers().get(header::ETAG),
         Some(&HeaderValue::from_static("\"digest\""))
+    );
+    assert_eq!(
+        content_addressed
+            .headers()
+            .get("x-aos-publication-revision"),
+        Some(&HeaderValue::from_static("digest"))
+    );
+    assert_eq!(
+        content_addressed.headers().get("x-aos-visibility-revision"),
+        Some(&HeaderValue::from_static("public"))
     );
 }
 

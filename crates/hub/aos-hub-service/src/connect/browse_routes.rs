@@ -63,18 +63,28 @@ pub(super) fn browse_response(rendered: Rendered) -> Response {
             .into_response(),
         Rendered::RevalidatedJson { body, etag } => (
             [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "public, max-age=60, must-revalidate"),
-                (header::ETAG, &format!("\"{etag}\"")),
+                (header::CONTENT_TYPE.as_str(), "application/json".to_owned()),
+                (
+                    header::CACHE_CONTROL.as_str(),
+                    "public, max-age=60, must-revalidate".to_owned(),
+                ),
+                (header::ETAG.as_str(), format!("\"{etag}\"")),
+                ("x-aos-publication-revision", etag),
+                ("x-aos-visibility-revision", "public".to_owned()),
             ],
             body,
         )
             .into_response(),
         Rendered::ImmutableJson { body, etag } => (
             [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                (header::ETAG, &format!("\"{etag}\"")),
+                (header::CONTENT_TYPE.as_str(), "application/json".to_owned()),
+                (
+                    header::CACHE_CONTROL.as_str(),
+                    "public, max-age=31536000, immutable".to_owned(),
+                ),
+                (header::ETAG.as_str(), format!("\"{etag}\"")),
+                ("x-aos-publication-revision", etag),
+                ("x-aos-visibility-revision", "public".to_owned()),
             ],
             body,
         )

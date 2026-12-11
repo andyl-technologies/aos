@@ -516,6 +516,100 @@ pub(crate) async fn reconcile_already_written_issuer_revision<J: AuthorityJourna
     Ok(true)
 }
 
+/// Reconciles an initial generation-1 `Install` reservation when generation 1
+/// was already written to the ledger via `/control` before the live issuer
+/// installed itself.
+///
+/// Refuses any ledger that has already advanced past generation 1, whose
+/// generation-1 head or receipt differs from `publication`, or that already
+/// recorded a conflicting installation, domain, activation, or operation
+/// receipt. When the existing ledger head and `receipt/1` match `publication`
+/// exactly, atomically pins `installation_key`, `domain_key`, and
+/// `operation_key` and returns `Ok(true)`.
+///
+/// Returns `Ok(false)` when the ledger does not yet have a generation-1
+/// receipt so the caller proceeds with normal [`handle`].
+///
+/// # Errors
+/// Returns an error for non-generation-1 publications, advanced ledger heads,
+/// tampered receipts, or conflicting installation/domain/activation pins.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_already_written_initial_install<J: AuthorityJournal>(
+    journal: &mut J,
+    publication: &StorageAuthorityPublication,
+    namespace: &str,
+    executor: &str,
+    installation_key: &str,
+    installation: &Value,
+    domain_key: &str,
+    domain: &Value,
+    operation_key: &str,
+    operation_receipt: &Value,
+) -> Result<bool> {
+    publication.validate(namespace, executor)?;
+    ensure!(
+        publication.generation == 1 && publication.admission.expected_generation == 0,
+        "initial issuer reconciliation requires generation 1"
+    );
+    let authority_id = &publication.authority.authority_id;
+    let receipt_key = authority_key(authority_id, "receipt/1");
+    let Some(stored) = journal.get(&receipt_key).await? else {
+        return Ok(false);
+    };
+    let stored: StorageAuthorityControlReceipt = serde_json::from_value(stored)?;
+    let expected_receipt = StorageAuthorityControlReceipt {
+        generation: 1,
+        digest: publication.digest.clone(),
+        publication_digest: digest(publication)?,
+    };
+    ensure!(
+        stored == expected_receipt,
+        "control replay changed immutable facts"
+    );
+    let head_key = authority_key(authority_id, "head");
+    let current: StorageAuthorityPublication = journal
+        .get(&head_key)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?
+        .context("receipt exists without a durable authority head")?;
+    current.validate(namespace, executor)?;
+    ensure!(
+        current.generation == 1 && current == *publication,
+        "used registry requires retained issuer attachment"
+    );
+    let activated_key = authority_key(authority_id, "issuer-activated-v1");
+    ensure!(
+        journal.get(&activated_key).await?.is_none(),
+        "activated issuer cannot retroactively bind installation"
+    );
+
+    let mut writes = BTreeMap::new();
+    for (key, value, message) in [
+        (
+            installation_key,
+            installation,
+            "issuer resource attachment changed",
+        ),
+        (domain_key, domain, "permanent issuer resource changed"),
+        (
+            operation_key,
+            operation_receipt,
+            "issuer control replay changed semantic input",
+        ),
+    ] {
+        if let Some(existing) = journal.get(key).await? {
+            ensure!(existing == *value, "{message}");
+        } else {
+            writes.insert(key.to_owned(), value.clone());
+        }
+    }
+    if !writes.is_empty() {
+        journal.put_atomic(writes).await?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 #[path = "hybrid_authority_state/tests.rs"]
 mod tests;

@@ -306,26 +306,35 @@ impl HybridAuthorityState {
             chunked: true,
         };
         let retained = durable.get(&installation_key).await?;
+        let head_key = format!(
+            "authority/{}/head",
+            issuer.installation.authority.authority_id.as_str()
+        );
+        let existing_head: Option<
+            aos_hub_db::storage_authority::control::StorageAuthorityPublication,
+        > = durable
+            .get(&head_key)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?;
         if let Some(retained) = &retained {
             anyhow::ensure!(
                 *retained == serde_json::to_value(&issuer.installation)?,
                 "issuer resource attachment changed"
             );
         } else {
-            anyhow::ensure!(
-                matches!(issuer.operation, IssuerOperation::Install(_)),
-                "fresh issuer installation required"
-            );
-            anyhow::ensure!(
-                durable
-                    .get(&format!(
-                        "authority/{}/head",
-                        issuer.installation.authority.authority_id.as_str()
-                    ))
-                    .await?
-                    .is_none(),
-                "used registry requires retained issuer attachment"
-            );
+            let IssuerOperation::Install(initial) = &issuer.operation else {
+                anyhow::bail!("fresh issuer installation required");
+            };
+            // A generation-1 publication written directly to the ledger before
+            // the live issuer runs `Install` may be reconciled exactly once,
+            // provided the ledger has not advanced past that gen-1 head.
+            if let Some(head) = &existing_head {
+                anyhow::ensure!(
+                    initial.generation == 1 && head.generation == 1 && head == initial,
+                    "used registry requires retained issuer attachment"
+                );
+            }
         }
         if let Some(existing) = durable.get(&domain_key).await? {
             anyhow::ensure!(existing == domain, "permanent issuer resource changed");
@@ -386,6 +395,7 @@ impl HybridAuthorityState {
             IssuerOperation::Deny(transition) => Some(transition),
             _ => None,
         };
+        let installation_value = serde_json::to_value(&issuer.installation)?;
         let already_written = if retained.is_some() {
             ledger::reconcile_already_written_issuer_revision(
                 &mut durable,
@@ -393,6 +403,21 @@ impl HybridAuthorityState {
                 denial_transition,
                 &issuer.installation.authority.guard_namespace_id,
                 &issuer.installation.executor_identity,
+                &operation_key,
+                &operation_receipt_value,
+            )
+            .await?
+        } else if matches!(issuer.operation, IssuerOperation::Install(_)) && existing_head.is_some()
+        {
+            ledger::reconcile_already_written_initial_install(
+                &mut durable,
+                publication,
+                &issuer.installation.authority.guard_namespace_id,
+                &issuer.installation.executor_identity,
+                &installation_key,
+                &installation_value,
+                &domain_key,
+                &domain,
                 &operation_key,
                 &operation_receipt_value,
             )
@@ -412,7 +437,7 @@ impl HybridAuthorityState {
         let mut reserved = IssuerReservationJournal {
             durable,
             installation_key,
-            installation: serde_json::to_value(&issuer.installation)?,
+            installation: installation_value,
             domain_key,
             domain,
             operation_key,

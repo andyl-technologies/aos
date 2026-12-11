@@ -70,6 +70,12 @@ async fn main() -> Result<()> {
             worker_url,
             deployment_id,
             storage_work_key_file,
+            issuer_url,
+            issuer_installation_file,
+            issuer_publisher_key_file,
+            issuer_key_id,
+            issuer_public_key_file,
+            issuer_clock_uncertainty_secs,
         } => {
             let authority =
                 aos_hub_db::storage_authority::PhysicalStorageAuthorityId::parse(&authority_id)?;
@@ -80,14 +86,43 @@ async fn main() -> Result<()> {
                 deployment_id,
                 &key,
             )?;
-            let result = client
-                .synchronize_storage_authority(
-                    &db,
-                    &authority,
-                    &guard_namespace_id,
-                    &executor_identity,
-                )
-                .await?;
+            let result = if let Some(endpoint) = issuer_url {
+                let installation_file = issuer_installation_file
+                    .context("issuer installation file is required when --issuer-url is set")?;
+                let publisher_key_file = issuer_publisher_key_file
+                    .context("issuer publisher key file is required when --issuer-url is set")?;
+                let key_id =
+                    issuer_key_id.context("issuer key ID is required when --issuer-url is set")?;
+                let public_key_file = issuer_public_key_file
+                    .context("issuer public key file is required when --issuer-url is set")?;
+                let issuer =
+                    aos_hub_native::storage_work::StorageAuthorityIssuerTarget::from_files(
+                        endpoint,
+                        &installation_file,
+                        &publisher_key_file,
+                        key_id,
+                        &public_key_file,
+                        issuer_clock_uncertainty_secs,
+                    )?;
+                client
+                    .synchronize_storage_authority_with_issuer(
+                        &db,
+                        &authority,
+                        &guard_namespace_id,
+                        &executor_identity,
+                        &issuer,
+                    )
+                    .await?
+            } else {
+                client
+                    .synchronize_storage_authority(
+                        &db,
+                        &authority,
+                        &guard_namespace_id,
+                        &executor_identity,
+                    )
+                    .await?
+            };
             println!("{}", serde_json::to_string(&result)?);
         }
         Command::Serve(args) => {

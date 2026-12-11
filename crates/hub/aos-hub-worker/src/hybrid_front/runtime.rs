@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use aos_hub_service::kv::KvStore as _;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use sha2::{Digest as _, Sha256};
 use worker::{Cache, Env, Request, Response, ResponseBody, Result};
@@ -21,12 +22,23 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let headers = header_map(request.headers())?;
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-    let request_revision = super::BrowseCacheRevision::from_headers(&headers);
+    // Never read revision headers from untrusted client requests; always
+    // derive browse cache revisions exclusively from trusted server-side KV
+    // state (if bound).
+    let (trusted_pub, trusted_vis) = if phase.is_none() && request.inner().body().is_none() {
+        read_trusted_browse_revision(env, &method, &url, &headers).await
+    } else {
+        (None, None)
+    };
+    let trusted_revision = super::BrowseCacheRevision {
+        publication: trusted_pub.as_deref(),
+        visibility: trusted_vis.as_deref(),
+    };
     let key = if phase.is_none() && request.inner().body().is_none() {
         super::request_key(
             &deployment,
             aos_hub_service::web::assets::asset_version(),
-            request_revision,
+            trusted_revision,
             &method,
             &url,
             &headers,
@@ -34,6 +46,8 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
     } else {
         None
     };
+    let invalidates_browse =
+        crate::requestshard::invalidates_browse_directory(method.as_str(), url.path());
     let class = super::origin_class(&method, &url, &headers);
     // The platform supplies this header. Local emulators without it share one
     // conservative bucket; caller-supplied forwarding headers are never used.
@@ -48,7 +62,7 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
         env,
         phase,
     };
-    super::dispatch(
+    let mut response = super::dispatch(
         &mut transport,
         &shield,
         class,
@@ -56,7 +70,57 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
         key.as_deref(),
         aos_hub_model::clock::now_unix_secs(),
     )
-    .await
+    .await?;
+    // Strip internal origin revision headers from the public client response.
+    let cleaned_headers = response.headers().clone();
+    cleaned_headers.delete(super::PUBLICATION_REVISION_HEADER)?;
+    cleaned_headers.delete(super::VISIBILITY_REVISION_HEADER)?;
+    response = response.with_headers(cleaned_headers);
+    if invalidates_browse
+        && (200..300).contains(&response.status_code())
+        && let Ok(kv_binding) = env.kv(crate::handlers::bindings::KV_SESSIONS)
+    {
+        let kv = crate::workerkv::WorkerKv::new(kv_binding);
+        let next_rev = uuid::Uuid::new_v4().simple().to_string();
+        if let Err(error) = kv
+            .put(
+                crate::entry::BROWSE_INSTANCE_REVISION_KEY,
+                next_rev.as_bytes(),
+                None,
+            )
+            .await
+        {
+            worker::console_error!("hybrid_front_browse_revision_bump_failed: {error:#}");
+        }
+    }
+    Ok(response)
+}
+
+async fn read_trusted_browse_revision(
+    env: &Env,
+    method: &Method,
+    url: &url::Url,
+    headers: &HeaderMap,
+) -> (Option<String>, Option<String>) {
+    let Some(route) = crate::requestshard::anonymous_browse_route(
+        method.as_str(),
+        url.path(),
+        headers.get("accept").and_then(|value| value.to_str().ok()),
+        false,
+        false,
+    ) else {
+        return (None, None);
+    };
+    let visibility =
+        crate::entry::read_kv_revision(env, crate::entry::BROWSE_INSTANCE_REVISION_KEY).await;
+    let publication = match route {
+        crate::requestshard::AnonymousBrowseRoute::Instance => None,
+        crate::requestshard::AnonymousBrowseRoute::Registry(slug) => {
+            crate::entry::read_kv_revision(env, &crate::entry::browse_registry_revision_key(slug))
+                .await
+        }
+    };
+    (publication, visibility)
 }
 
 struct WorkerFront<'a> {
@@ -164,36 +228,15 @@ async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
     else {
         return Ok(());
     };
-    let response_revision = super::BrowseCacheRevision::from_headers(&response_headers);
-    // If the origin explicitly attaches a publication or visibility revision
-    // header, refuse to store under an unversioned key without re-keying so
-    // stale revisions are never served across visibility/publication changes.
-    if response_revision.publication.is_some() || response_revision.visibility.is_some() {
-        let mut scoped_key = key.to_owned();
-        if let Some(publication) = response_revision.publication {
-            scoped_key.push_str("/pub/");
-            scoped_key.push_str(&hex::encode(Sha256::digest(publication.as_bytes())));
-        }
-        if let Some(visibility) = response_revision.visibility {
-            scoped_key.push_str("/vis/");
-            scoped_key.push_str(&hex::encode(Sha256::digest(visibility.as_bytes())));
-        }
-        let cached = response.cloned()?;
-        let headers = cached.headers().clone();
-        headers.set(
-            CACHE_EXPIRY_HEADER,
-            &aos_hub_model::clock::now_unix_secs()
-                .saturating_add(age)
-                .to_string(),
-        )?;
-        let cached = cached.with_headers(headers);
-        if let Err(error) = Cache::default().put(&scoped_key, cached).await {
-            worker::console_error!("hybrid_public_cache_write_failed: {error}");
-        }
+    // Validate origin-emitted revision headers and store under the exact same
+    // lookup key used by `read_cache` so cache hits work across revisions.
+    let Some(store_key) = super::cache_store_key(key, &response_headers) else {
         return Ok(());
-    }
+    };
     let cached = response.cloned()?;
     let headers = cached.headers().clone();
+    headers.delete(super::PUBLICATION_REVISION_HEADER)?;
+    headers.delete(super::VISIBILITY_REVISION_HEADER)?;
     headers.set(
         CACHE_EXPIRY_HEADER,
         &aos_hub_model::clock::now_unix_secs()
@@ -201,7 +244,7 @@ async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
             .to_string(),
     )?;
     let cached = cached.with_headers(headers);
-    if let Err(error) = Cache::default().put(key, cached).await {
+    if let Err(error) = Cache::default().put(store_key, cached).await {
         worker::console_error!("hybrid_public_cache_write_failed: {error}");
     }
     Ok(())

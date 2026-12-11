@@ -103,6 +103,12 @@ pub const DEFAULT_DNS_JSON_ENDPOINT: &str = "https://dns.google/resolve";
 pub const DEFAULT_REQUEST_SHARDING: &str = "on";
 /// Maximum delivery retries before a `JOBS` queue message moves to its DLQ.
 pub const WORKER_QUEUE_MAX_RETRIES: u32 = 5;
+/// Message retention period in seconds for the `JOBS` queue (4 days = 345,600s).
+///
+/// Strictly below the 14-day `worker_job_executions` DB deduplication window
+/// (`DEFAULT_OPERATIONAL_RETENTION_SECS = 1_209_600`) so pruned completion rows
+/// can never be re-executed by a late queue redelivery.
+pub const WORKER_QUEUE_MESSAGE_RETENTION_SECS: u64 = 345_600;
 
 /// Derives the deterministic dead-letter queue name for a Cloudflare Queue.
 #[must_use]
@@ -1010,6 +1016,7 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
          max_batch_timeout = 5\n\
          max_concurrency = 4\n\
          max_retries = {max_retries}\n\
+         message_retention_period = {message_retention_period}\n\
          dead_letter_queue = {dlq}\n\
          {observability}",
         name = toml_string(&cfg.name),
@@ -1026,6 +1033,7 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
         kvid = toml_string(&cfg.kv_id),
         queue = toml_string(&cfg.queue),
         max_retries = WORKER_QUEUE_MAX_RETRIES,
+        message_retention_period = WORKER_QUEUE_MESSAGE_RETENTION_SECS,
         dlq = toml_string(&dlq),
         cron = INDEXER_CRON,
         observability = observability,
@@ -2774,6 +2782,10 @@ mod tests {
         assert_eq!(
             parsed["queues"]["consumers"][0]["max_retries"].as_integer(),
             Some(i64::from(WORKER_QUEUE_MAX_RETRIES))
+        );
+        assert_eq!(
+            parsed["queues"]["consumers"][0]["message_retention_period"].as_integer(),
+            Some(i64::try_from(WORKER_QUEUE_MESSAGE_RETENTION_SECS).unwrap())
         );
         assert_eq!(
             parsed["queues"]["consumers"][0]["dead_letter_queue"].as_str(),

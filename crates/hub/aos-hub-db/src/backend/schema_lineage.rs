@@ -28,6 +28,10 @@ pub const MAX_SCHEMA_IDENTITY_BYTES: usize = 128;
 /// Explains the required explicit reset without claiming a catalogue attestation.
 pub const RESET_REQUIRED: &str = "This nonempty Hub schema cannot serve under the current schema identity. Preserve the source database and recovery evidence, then explicitly initialize a new canonical database or use a separately reviewed manual import. Initialization refused before schema bookkeeping writes.";
 
+/// Environment variable optionally raising `max_compatible_version` above
+/// `MIGRATIONS.len()` during rolling upgrades against an ahead-migrated DB.
+pub const MAX_COMPATIBLE_SCHEMA_VERSION_ENV: &str = "HUB_MAX_COMPATIBLE_SCHEMA_VERSION";
+
 /// Bounds the schema versions admitted within [`SCHEMA_LINEAGE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServingVersionWindow {
@@ -51,6 +55,66 @@ impl ServingVersionWindow {
             target_version: MIGRATIONS.len(),
             max_compatible_version: MIGRATIONS.len(),
         }
+    }
+
+    /// Constructs a rolling-upgrade window targeting `target_version` while
+    /// tolerating databases already migrated up to `max_compatible_version`.
+    ///
+    /// # Errors
+    /// Returns an error if `target_version < MIN_SERVING_SCHEMA_VERSION` or
+    /// `max_compatible_version < target_version`.
+    pub fn with_forward_compat(
+        target_version: usize,
+        max_compatible_version: usize,
+    ) -> Result<Self> {
+        Self::new(
+            MIN_SERVING_SCHEMA_VERSION,
+            target_version,
+            max_compatible_version,
+        )
+    }
+
+    /// Parses an optional `max_compatible_version` string into a serving window
+    /// targeting `MIGRATIONS.len()`.
+    ///
+    /// When `raw` is `None` or empty, returns [`Self::current`].
+    ///
+    /// # Errors
+    /// Returns an error if `raw` is not a valid positive integer or is less
+    /// than `MIGRATIONS.len()`.
+    pub fn from_max_compatible_str(raw: Option<&str>) -> Result<Self> {
+        let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::current());
+        };
+        let max_compatible = trimmed.parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "{MAX_COMPATIBLE_SCHEMA_VERSION_ENV} must be a positive integer, got '{trimmed}'"
+            )
+        })?;
+        Self::with_forward_compat(MIGRATIONS.len(), max_compatible)
+    }
+
+    /// Resolves the runtime serving window from
+    /// [`MAX_COMPATIBLE_SCHEMA_VERSION_ENV`], defaulting to [`Self::current`].
+    ///
+    /// # Errors
+    /// Returns an error if [`MAX_COMPATIBLE_SCHEMA_VERSION_ENV`] is set to an
+    /// invalid value or a version below `MIGRATIONS.len()`.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var(MAX_COMPATIBLE_SCHEMA_VERSION_ENV) {
+            Ok(value) => Self::from_max_compatible_str(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Ok(Self::current()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("{MAX_COMPATIBLE_SCHEMA_VERSION_ENV} must be valid UTF-8")
+            }
+        }
+    }
+
+    /// Returns whether an applied schema version is settled for serving under
+    /// this window (`target_version <= applied <= max_compatible_version`).
+    #[must_use]
+    pub const fn admits_settled(&self, applied: usize) -> bool {
+        applied >= self.target_version && applied <= self.max_compatible_version
     }
 
     /// Constructs an explicit serving version window for rolling upgrades or
@@ -208,7 +272,8 @@ pub fn admit_serving_window(
     Ok(SchemaAdmission { applied: current })
 }
 
-/// Applies the reset-only admission rule to bounded SQLite metadata.
+/// Applies the reset-only admission rule to bounded SQLite metadata using
+/// [`ServingVersionWindow::current`].
 ///
 /// # Errors
 /// Returns reset/import guidance for metadata overflow or invalid singletons.
@@ -218,6 +283,30 @@ pub fn admit_sqlite(
     version: &[i64],
     singleton_id: &[i64],
     identity: &[String],
+) -> Result<SchemaAdmission> {
+    admit_sqlite_window(
+        objects,
+        ledger,
+        version,
+        singleton_id,
+        identity,
+        ServingVersionWindow::current(),
+    )
+}
+
+/// Applies the reset-only admission rule to bounded SQLite metadata within an
+/// explicit [`ServingVersionWindow`].
+///
+/// # Errors
+/// Returns reset/import guidance for metadata overflow, invalid singletons, or
+/// schema versions outside `window`.
+pub fn admit_sqlite_window(
+    objects: &[SqliteSchemaObject],
+    ledger: SqliteMigrationLedger,
+    version: &[i64],
+    singleton_id: &[i64],
+    identity: &[String],
+    window: ServingVersionWindow,
 ) -> Result<SchemaAdmission> {
     ensure!(objects.len() <= MAX_SCHEMA_OBJECTS, "{RESET_REQUIRED}");
     let mut total = 0usize;
@@ -248,7 +337,7 @@ pub fn admit_sqlite(
             "{RESET_REQUIRED}"
         ),
     }
-    admit_serving(objects.is_empty(), version, identity)
+    admit_serving_window(objects.is_empty(), version, identity, window)
 }
 
 #[cfg(test)]
