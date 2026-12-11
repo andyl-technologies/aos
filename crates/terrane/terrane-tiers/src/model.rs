@@ -8,7 +8,9 @@
 //! - [`read`] / [`read_fill`]: read value and filled stack state.
 //! - [`write()`]: writes to the home store first; cache tiers are filled only
 //!   when the home store accepts the write.
-//! - [`read_ref`] / [`swap_ref`]: refs live strictly at the home store.
+//! - [`read_wal`] / [`resolve_catalog`] / [`append_wal`]: WAL segment appends
+//!   (create-if-absent per `(writer, seq)`) and L1 catalog resolution happen
+//!   strictly at the home store and never touch cache tiers (`catalog_home_only`).
 
 use std::collections::BTreeMap;
 
@@ -118,25 +120,29 @@ impl Tier {
     }
 }
 
-/// Complete state of a tiered stack (`Terrane.Tiers.State`).
+/// Complete state of a tiered stack over a home WAL/L1 store (`Terrane.Tiers.State`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TierState<R = String, V = Vec<u8>> {
-    /// Ordered cache tiers queried before the home store.
+pub struct TierState<W = String, V = String> {
+    /// Ordered cache tiers queried before the home store. They cache only
+    /// verified immutable packs and L1 shards.
     pub caches: Vec<Tier>,
-    /// Authoritative home store blob mapping.
+    /// Authoritative home store immutable blob mapping.
     pub home: BTreeMap<Vec<u8>, Vec<u8>>,
-    /// Refs live strictly at the home store; cache tiers hold no refs.
-    pub refs: BTreeMap<R, V>,
-    /// Acknowledged writes as `(kind, bytes)`.
+    /// Home-store writer-scoped immutable WAL segments keyed by `(writer, seq)`.
+    pub wals: BTreeMap<(W, u64), V>,
+    /// Home-store L1 catalog resolution state (derived strictly at home).
+    pub catalog: Vec<V>,
+    /// Acknowledged immutable body writes as `(kind, bytes)`.
     pub acked: Vec<(Kind, Vec<u8>)>,
 }
 
-impl<R, V> Default for TierState<R, V> {
+impl<W, V> Default for TierState<W, V> {
     fn default() -> Self {
         Self {
             caches: Vec::new(),
             home: BTreeMap::new(),
-            refs: BTreeMap::new(),
+            wals: BTreeMap::new(),
+            catalog: Vec::new(),
             acked: Vec::new(),
         }
     }
@@ -174,9 +180,9 @@ pub fn read_through<H: DigestHash>(
 /// Returns the verified bytes for `(kind, id)` without mutating state
 /// (`Terrane.Tiers.read`).
 #[must_use]
-pub fn read<H: DigestHash, R, V>(
+pub fn read<H: DigestHash, W, V>(
     hash: &H,
-    state: &TierState<R, V>,
+    state: &TierState<W, V>,
     kind: Kind,
     id: &[u8],
 ) -> Option<Vec<u8>> {
@@ -186,17 +192,18 @@ pub fn read<H: DigestHash, R, V>(
 /// Returns the stack state after a read fills passed writable tiers
 /// (`Terrane.Tiers.readFill`).
 #[must_use]
-pub fn read_fill<H: DigestHash, R: Clone, V: Clone>(
+pub fn read_fill<H: DigestHash, W: Clone, V: Clone>(
     hash: &H,
-    state: &TierState<R, V>,
+    state: &TierState<W, V>,
     kind: Kind,
     id: &[u8],
-) -> TierState<R, V> {
+) -> TierState<W, V> {
     let (_, caches) = read_through(hash, kind, id, &state.home, &state.caches);
     TierState {
         caches,
         home: state.home.clone(),
-        refs: state.refs.clone(),
+        wals: state.wals.clone(),
+        catalog: state.catalog.clone(),
         acked: state.acked.clone(),
     }
 }
@@ -226,13 +233,13 @@ pub fn home_put<H: DigestHash>(
 /// writable cache tiers are filled afterwards, and `(kind, bytes)` is recorded
 /// in `acked`.
 #[must_use]
-pub fn write<H: DigestHash, R: Clone, V: Clone>(
+pub fn write<H: DigestHash, W: Clone, V: Clone>(
     hash: &H,
-    state: &TierState<R, V>,
+    state: &TierState<W, V>,
     kind: Kind,
     bytes: &[u8],
     home_accepts: bool,
-) -> (bool, TierState<R, V>) {
+) -> (bool, TierState<W, V>) {
     if !home_accepts {
         return (false, state.clone());
     }
@@ -247,31 +254,59 @@ pub fn write<H: DigestHash, R: Clone, V: Clone>(
         TierState {
             caches,
             home,
-            refs: state.refs.clone(),
+            wals: state.wals.clone(),
+            catalog: state.catalog.clone(),
             acked,
         },
     )
 }
 
-/// Reads a ref strictly from the home store (`Terrane.Tiers.readRef`).
+/// Reads a home-store WAL segment `(writer, seq)` (`Terrane.Tiers.readWal`).
 #[must_use]
-pub fn read_ref<'a, R: Ord, V>(state: &'a TierState<R, V>, name: &R) -> Option<&'a V> {
-    state.refs.get(name)
+pub fn read_wal<'a, W: Ord, V>(state: &'a TierState<W, V>, writer: &W, seq: u64) -> Option<&'a V> {
+    state
+        .wals
+        .iter()
+        .find(|((w, s), _)| w == writer && *s == seq)
+        .map(|(_, v)| v)
 }
 
-/// Compare-and-swaps a ref strictly at the home store (`Terrane.Tiers.swapRef`),
-/// leaving all cache tiers untouched.
+/// Resolves the L1 catalog strictly at the home store (`Terrane.Tiers.resolveCatalog`).
 #[must_use]
-pub fn swap_ref<R: Ord + Clone, V: Eq + Clone>(
-    state: &TierState<R, V>,
-    name: R,
-    expect: Option<&V>,
-    value: V,
-) -> TierState<R, V> {
-    if state.refs.get(&name) != expect {
-        return state.clone();
+pub fn resolve_catalog<W, V>(state: &TierState<W, V>) -> &[V] {
+    &state.catalog
+}
+
+/// Appends an immutable WAL segment at the home store with create-if-absent
+/// semantics on `(writer, seq)` (`Terrane.Tiers.appendWal`).
+///
+/// Fails without mutating anything when `home_accepts` is `false` or when
+/// `(writer, seq)` already exists. Never touches any cache tier
+/// (`catalog_home_only`).
+#[must_use]
+pub fn append_wal<W: Ord + Clone, V: Clone>(
+    state: &TierState<W, V>,
+    writer: W,
+    seq: u64,
+    segment: V,
+    home_accepts: bool,
+) -> (bool, TierState<W, V>) {
+    if !home_accepts || state.wals.contains_key(&(writer.clone(), seq)) {
+        return (false, state.clone());
     }
-    let mut next = state.clone();
-    next.refs.insert(name, value);
-    next
+    let mut wals = state.wals.clone();
+    wals.insert((writer, seq), segment.clone());
+    let mut catalog = Vec::with_capacity(1 + state.catalog.len());
+    catalog.push(segment);
+    catalog.extend(state.catalog.iter().cloned());
+    (
+        true,
+        TierState {
+            caches: state.caches.clone(),
+            home: state.home.clone(),
+            wals,
+            catalog,
+            acked: state.acked.clone(),
+        },
+    )
 }

@@ -1,0 +1,1493 @@
+//! Production non-deleting L0 WAL → L1 Prolly multimap compaction engine
+//! (`Compactor`).
+//!
+//! # Crash-safe commit order
+//!
+//! Every compaction cycle executes strictly in create-before-reference order
+//! using only `GET`, `LIST`, `CREATE` (`If-None-Match: *`), and `SWAP`
+//! (`If-Match`) — never `DELETE`:
+//!
+//! 1. Acquire or renew `<domain>/leases/compact` with `CLOCK_BOOTTIME` fencing
+//!    and verify `STORE` UUID has not rotated.
+//! 2. Resolve the latest accepted L1 [`Manifest`] (`resolve_latest_manifest_keyed`)
+//!    and scan per-writer L0 WAL segments (`scan_writer_slots`), stopping
+//!    cleanly at the first gap or corrupt segment per writer.
+//! 3. Load active recalls from `provenance/recalls/` and
+//!    `<domain>/provenance/recalls/`, overlay newly validated WAL entries onto
+//!    L1 records, and apply compaction-time retention
+//!    ([`plan_compaction_retention`]) using server-clamped `ns = "access"`
+//!    touches strictly from `trusted_touch_writers`.
+//! 4. When new WAL entries arrived (or no manifest exists yet):
+//!    - Upload immutable `pack-dir` shards and root index (`CatalogKey::PackDir`)
+//!    - Upload immutable multimap leaf shards (`CatalogKey::HotcacheShard`)
+//!    - Upload immutable [`Hotcache`] (`CatalogKey::Hotcache`)
+//!    - Re-check fencing & `STORE` UUID, then create immutable L1 [`Manifest`]
+//!      (`CatalogKey::Manifest`)
+//!    - Create immutable signed epoch-keyed [`Snapshot`] (`CatalogKey::Snapshot`)
+//!    - Create/swap signed short-TTL [`Timestamp`] (`CatalogKey::Timestamp`)
+//!    - Best-effort create/swap `_latest` hint (`CatalogKey::ManifestLatest`)
+//! 5. When no new WAL segments arrived and a latest manifest + snapshot already
+//!    exist, refresh the signed [`Timestamp`] so `FreshnessMode::Strict`
+//!    readers remain live.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+use terrane_authz::{Ed25519TokenScheme, Envelope};
+use terrane_catalog::hotcache::{Hotcache, build_hotcache_with_shards, hotcache_digest};
+use terrane_catalog::multimap::{
+    CompactLease, Manifest, Record, decode_shard, encode_shard, manifest_hash, overlay_attributed,
+    renew_lease, resolve_latest_manifest_keyed, takeover_lease,
+};
+use terrane_catalog::pack_dir::{
+    PackDirEntry, PackLocation, encode_pack_dir_index, encode_pack_dir_shard, normalize_pack_dir,
+    pack_dir_tree_root, prolly_pack_dir_shards,
+};
+use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
+use terrane_catalog::recall::{RecallEntry, RecallSet, Snapshot, Timestamp, canonicalize_recalls};
+use terrane_catalog::retention::{
+    NsRetention, RetentionPolicy, extract_access_touches, plan_compaction_retention,
+};
+use terrane_catalog::wal::{
+    AttributedEntry, Budget, GENESIS_HASH, OverlayResult, PulledSegment, PulledSlot, WalSegment,
+    Watermark, attribute_segment, scan_writer_slots, segment_hash, validate_segment,
+};
+use terrane_core::base::Digest;
+use terrane_core::ident::hex_decode;
+use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
+use terrane_format::domain::Domain;
+use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
+use terrane_format::records::StoreRecord;
+use terrane_format::wal_keys::WalKey;
+use terrane_pack::decode_index;
+use terrane_store::{
+    Clock, CreateOutcome, NonceSource, ObjectStore, OpenMode, StoreOp, SwapOutcome, TypedStore,
+};
+
+use crate::error::CompactError;
+
+/// Default Hotcache Bloom filter size in bits (`65_536` = 8 KiB).
+pub const DEFAULT_BLOOM_BITS: usize = 65_536;
+
+/// Default per-domain compaction lease term in seconds.
+pub const DEFAULT_LEASE_TERM_SECS: u64 = 120;
+
+/// Default monotonic `CLOCK_BOOTTIME` safety margin in seconds.
+pub const DEFAULT_LEASE_MARGIN_SECS: u64 = 30;
+
+/// Default signed `Timestamp` TTL in seconds (10 minutes).
+pub const DEFAULT_TIMESTAMP_TTL_SECS: u64 = 600;
+
+/// Distinct Ed25519 signing seeds for `Snapshot` and `Timestamp` authorities.
+///
+/// The two seeds must be strictly distinct (never sharing a key or reusing
+/// token-issuer/client keys).
+#[derive(Clone)]
+pub struct CompactorKeys {
+    /// 32-byte Ed25519 seed exclusively signing epoch-keyed `Snapshot` records.
+    snapshot_seed: [u8; 32],
+    /// 32-byte Ed25519 seed exclusively signing short-TTL `Timestamp` records.
+    timestamp_seed: [u8; 32],
+}
+
+impl std::fmt::Debug for CompactorKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactorKeys")
+            .field("snapshot_pub", &self.snapshot_public_key())
+            .field("timestamp_pub", &self.timestamp_public_key())
+            .finish()
+    }
+}
+
+impl CompactorKeys {
+    /// Constructs a validated key pair, rejecting identical seeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError::InvalidConfig`] when `snapshot_seed == timestamp_seed`.
+    pub fn new(snapshot_seed: [u8; 32], timestamp_seed: [u8; 32]) -> Result<Self, CompactError> {
+        if snapshot_seed == timestamp_seed {
+            return Err(CompactError::InvalidConfig {
+                reason: "snapshot_key_file and ts_key_file must contain distinct Ed25519 seeds",
+            });
+        }
+        Ok(Self {
+            snapshot_seed,
+            timestamp_seed,
+        })
+    }
+
+    /// Loads both seeds from disk and verifies they are distinct.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError::Io`] or [`CompactError::InvalidConfig`].
+    pub fn from_files(snapshot_path: &Path, ts_path: &Path) -> Result<Self, CompactError> {
+        let snapshot_seed = load_ed25519_seed(snapshot_path)?;
+        let timestamp_seed = load_ed25519_seed(ts_path)?;
+        Self::new(snapshot_seed, timestamp_seed)
+    }
+
+    /// Returns the 32-byte Ed25519 verifying key for `Snapshot` records.
+    #[must_use]
+    pub fn snapshot_public_key(&self) -> Vec<u8> {
+        SigningKey::from_bytes(&self.snapshot_seed)
+            .verifying_key()
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// Returns the 32-byte Ed25519 verifying key for `Timestamp` records.
+    #[must_use]
+    pub fn timestamp_public_key(&self) -> Vec<u8> {
+        SigningKey::from_bytes(&self.timestamp_seed)
+            .verifying_key()
+            .to_bytes()
+            .to_vec()
+    }
+}
+
+/// Loads a 32-byte Ed25519 secret seed from `path` (accepts either raw 32 bytes
+/// or trimmed 64-character hex text).
+///
+/// # Errors
+///
+/// Returns [`CompactError::Io`] on read failure or [`CompactError::InvalidConfig`]
+/// if the file does not contain a valid 32-byte seed.
+pub fn load_ed25519_seed(path: &Path) -> Result<[u8; 32], CompactError> {
+    let raw = std::fs::read(path)?;
+    if raw.len() == 32 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&raw);
+        return Ok(seed);
+    }
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        let trimmed = text.trim();
+        if trimmed.len() == 64
+            && let Ok(decoded) = hex_decode(trimmed)
+            && decoded.len() == 32
+        {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&decoded);
+            return Ok(seed);
+        }
+    }
+    Err(CompactError::InvalidConfig {
+        reason: "Ed25519 key file must contain 32 raw bytes or 64 hex characters",
+    })
+}
+
+/// Configuration for [`Compactor`].
+#[derive(Debug, Clone)]
+pub struct CompactorConfig {
+    /// Operator-facing holder identity written into `<domain>/leases/compact`.
+    pub holder: String,
+    /// Disclosure domain compacted by this instance.
+    pub domain: Domain,
+    /// Distinct Ed25519 signing seeds for `Snapshot` and `Timestamp`.
+    pub keys: CompactorKeys,
+    /// Trusted token issuer public keys used to cryptographically validate WAL
+    /// segment capability tokens (when empty, structural/merkle/chain checks
+    /// still run; production deployments always configure issuer keys).
+    pub issuer_keys: Vec<Vec<u8>>,
+    /// Trusted `ns = "access"` touch writer token IDs allowed to refresh LRU
+    /// `last_used` timestamps during retention planning.
+    pub trusted_touch_writers: BTreeSet<Digest>,
+    /// Per-namespace retention rules (`ns_bytes -> NsRetention`).
+    pub retention_by_ns: BTreeMap<Vec<u8>, NsRetention>,
+    /// WAL segment validation budget.
+    pub wal_budget: Budget,
+    /// Hotcache Bloom filter size in bits (`> 0`).
+    pub bloom_bits: usize,
+    /// Short-TTL `Timestamp` validity duration in seconds (`> 0`).
+    pub timestamp_ttl_secs: u64,
+    /// Lease duration in seconds per acquisition or renewal.
+    pub lease_term_secs: u64,
+    /// Monotonic `CLOCK_BOOTTIME` safety margin in seconds (`< lease_term_secs`).
+    pub lease_margin_secs: u64,
+    /// When `true`, compute compaction outputs without writing to the store.
+    pub dry_run: bool,
+}
+
+impl CompactorConfig {
+    /// Constructs a [`CompactorConfig`] with standard production defaults for
+    /// `domain` and `keys`.
+    #[must_use]
+    pub fn with_defaults(holder: impl Into<String>, domain: Domain, keys: CompactorKeys) -> Self {
+        Self {
+            holder: holder.into(),
+            domain,
+            keys,
+            issuer_keys: Vec::new(),
+            trusted_touch_writers: BTreeSet::new(),
+            retention_by_ns: BTreeMap::new(),
+            wal_budget: Budget::standard(),
+            bloom_bits: DEFAULT_BLOOM_BITS,
+            timestamp_ttl_secs: DEFAULT_TIMESTAMP_TTL_SECS,
+            lease_term_secs: DEFAULT_LEASE_TERM_SECS,
+            lease_margin_secs: DEFAULT_LEASE_MARGIN_SECS,
+            dry_run: false,
+        }
+    }
+
+    /// Validates domain, holder, Bloom size, timestamp TTL, and lease fencing bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError::InvalidConfig`] on any invalid field.
+    pub fn validate(&self) -> Result<(), CompactError> {
+        if self.holder.is_empty() {
+            return Err(CompactError::InvalidConfig {
+                reason: "holder name must be non-empty",
+            });
+        }
+        if !self.domain.is_valid() {
+            return Err(CompactError::InvalidConfig {
+                reason: "domain is invalid",
+            });
+        }
+        if self.bloom_bits == 0 {
+            return Err(CompactError::InvalidConfig {
+                reason: "bloom_bits must be strictly positive",
+            });
+        }
+        if self.timestamp_ttl_secs == 0 {
+            return Err(CompactError::InvalidConfig {
+                reason: "timestamp_ttl_secs must be strictly positive",
+            });
+        }
+        if self.lease_term_secs == 0 || self.lease_margin_secs >= self.lease_term_secs {
+            return Err(CompactError::InvalidConfig {
+                reason: "lease_margin_secs must be strictly less than lease_term_secs",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Active per-domain compaction lease held by a [`Compactor`].
+#[derive(Debug, Clone)]
+pub struct ActiveCompactLease {
+    /// Store descriptor read from `STORE` at lease acquisition time.
+    pub store_record: StoreRecord,
+    /// Active `<domain>/leases/compact` lease payload.
+    pub lease: CompactLease,
+    /// Current entity tag of `<domain>/leases/compact`.
+    pub etag: String,
+    /// Hard monotonic `CLOCK_BOOTTIME` deadline after which no write may proceed.
+    pub fencing_deadline_boottime: u64,
+    /// Most recent store clock observed while acquiring or renewing the lease.
+    pub store_now: u64,
+}
+
+impl ActiveCompactLease {
+    /// Verifies `clock.boottime_secs() < self.fencing_deadline_boottime`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError::LeaseFencingExpired`] once the fencing deadline passes.
+    pub fn ensure_fenced(&self, clock: &dyn Clock) -> Result<(), CompactError> {
+        if clock.boottime_secs() >= self.fencing_deadline_boottime {
+            return Err(CompactError::LeaseFencingExpired);
+        }
+        Ok(())
+    }
+}
+
+/// Summary counters returned by [`Compactor::run_once`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CompactReport {
+    /// Active compaction lease epoch.
+    pub lease_epoch: u64,
+    /// Published manifest sequence (either newly compacted or existing on timestamp-only refresh).
+    pub manifest_seq: u64,
+    /// Whether a new L1 manifest + snapshot were committed in this tick.
+    pub compacted: bool,
+    /// Whether the signed `Timestamp` was created or refreshed in this tick.
+    pub timestamp_refreshed: bool,
+    /// Number of newly validated L0 WAL segments folded into L1.
+    pub wal_segments_folded: usize,
+    /// Number of writers whose WAL chain stopped at a gap or corrupt segment.
+    pub quarantined_writers: usize,
+    /// Number of L1 multimap records retained after compaction retention.
+    pub records_retained: usize,
+    /// Number of variants evicted by compaction retention.
+    pub variants_evicted: usize,
+    /// Number of external multimap shards uploaded.
+    pub shards_uploaded: usize,
+    /// Number of `pack-dir` shards uploaded.
+    pub pack_dir_shards_uploaded: usize,
+    /// Number of active recall entries committed into the Snapshot.
+    pub active_recalls: usize,
+}
+
+/// Non-deleting L0 WAL → L1 Prolly multimap compactor over a [`TypedStore`].
+pub struct Compactor<B: ObjectStore> {
+    store: TypedStore<B>,
+    clock: Arc<dyn Clock>,
+    config: CompactorConfig,
+}
+
+impl<B: ObjectStore> Compactor<B> {
+    /// Probes `backend` with the 9-step `createSwap` probe (never issuing
+    /// `DELETE`) and constructs a [`Compactor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError::UnsupportedStoreMode`] if the backend fails the
+    /// 9-step `createSwap` probe, or [`CompactError::InvalidConfig`] on invalid config.
+    pub async fn open(
+        backend: B,
+        probe_prefix: &str,
+        nonces: &dyn NonceSource,
+        clock: Arc<dyn Clock>,
+        config: CompactorConfig,
+    ) -> Result<Self, CompactError> {
+        config.validate()?;
+        let store = TypedStore::open_create_swap(backend, probe_prefix, nonces).await?;
+        if !store.mode().allows(StoreOp::Create) || !store.mode().allows(StoreOp::Swap) {
+            return Err(CompactError::UnsupportedStoreMode);
+        }
+        Ok(Self {
+            store,
+            clock,
+            config,
+        })
+    }
+
+    /// Constructs a [`Compactor`] from an already-probed [`TypedStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError::UnsupportedStoreMode`] if `store.mode()` does
+    /// not permit both `Create` and `Swap`, or [`CompactError::InvalidConfig`]
+    /// on invalid config.
+    pub fn from_store(
+        store: TypedStore<B>,
+        clock: Arc<dyn Clock>,
+        config: CompactorConfig,
+    ) -> Result<Self, CompactError> {
+        config.validate()?;
+        if store.mode() != OpenMode::CreateSwap && store.mode() != OpenMode::ReadWrite {
+            return Err(CompactError::UnsupportedStoreMode);
+        }
+        Ok(Self {
+            store,
+            clock,
+            config,
+        })
+    }
+
+    /// Returns a shared reference to the underlying [`TypedStore`].
+    #[must_use]
+    pub const fn store(&self) -> &TypedStore<B> {
+        &self.store
+    }
+
+    fn compute_fencing_deadline(&self, boot_before: u64) -> u64 {
+        boot_before.saturating_add(
+            self.config
+                .lease_term_secs
+                .saturating_sub(self.config.lease_margin_secs),
+        )
+    }
+
+    fn lease_key(&self) -> Result<String, CompactError> {
+        Ok((CatalogKey::CompactLease {
+            domain: self.config.domain.clone(),
+        })
+        .render()?)
+    }
+
+    async fn read_store_record(&self) -> Result<(StoreRecord, u64), CompactError> {
+        let Some(res) = self.store.get(&StoreKey::Store).await? else {
+            return Err(CompactError::MissingStoreRecord);
+        };
+        let rec = StoreRecord::decode(&res.value)?;
+        Ok((rec, res.store_now))
+    }
+
+    async fn verify_store_uuid(&self, active: &ActiveCompactLease) -> Result<u64, CompactError> {
+        active.ensure_fenced(self.clock.as_ref())?;
+        let (current, store_now) = self.read_store_record().await?;
+        if current.uuid != active.store_record.uuid {
+            return Err(CompactError::StoreUuidRotated);
+        }
+        Ok(store_now)
+    }
+
+    async fn observed_max_manifest_epoch(&self) -> Result<u64, CompactError> {
+        let dom_str = self.config.domain.render()?;
+        let prefix = format!("{dom_str}/manifests/");
+        let mut max_ep = 0u64;
+        for entry in self.store.list_prefix(&prefix).await? {
+            if let Ok(CatalogKey::Manifest { domain, epoch, .. }) = CatalogKey::parse(&entry.key)
+                && domain == self.config.domain
+            {
+                max_ep = max_ep.max(epoch);
+            }
+        }
+        Ok(max_ep)
+    }
+
+    /// Acquires or takes over `<domain>/leases/compact`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError`] if `STORE` is missing, another compactor holds
+    /// an unexpired lease, or the CAS loses a race.
+    pub async fn acquire_lease(&self) -> Result<ActiveCompactLease, CompactError> {
+        self.config.validate()?;
+        let (store_record, _) = self.read_store_record().await?;
+        let observed_max_epoch = self.observed_max_manifest_epoch().await?;
+        let lease_key = self.lease_key()?;
+        let boot_before = self.clock.boottime_secs();
+        let existing = self.store.backend().get(&lease_key).await?;
+
+        match existing {
+            None => {
+                let (_, store_now) = self.read_store_record().await?;
+                let lease = takeover_lease(
+                    &store_record.uuid,
+                    None,
+                    self.config.holder.as_bytes(),
+                    store_now,
+                    self.config.lease_term_secs,
+                    self.config.lease_margin_secs,
+                    observed_max_epoch,
+                )
+                .ok_or(CompactError::InvalidConfig {
+                    reason: "failed to construct initial compaction lease",
+                })?;
+                let encoded = Bytes::from(lease.encode()?);
+                match self.store.backend().create(&lease_key, encoded).await? {
+                    CreateOutcome::Created { etag, store_now } => Ok(ActiveCompactLease {
+                        store_record,
+                        lease,
+                        etag,
+                        fencing_deadline_boottime: self.compute_fencing_deadline(boot_before),
+                        store_now,
+                    }),
+                    CreateOutcome::Taken => Err(CompactError::LeaseLost),
+                }
+            }
+            Some(existing_res) => {
+                let current = CompactLease::decode(&existing_res.value)?;
+                let store_now = existing_res.store_now;
+                if !CompactLease::is_vacant(&store_record.uuid, store_now, Some(&current)) {
+                    return Err(CompactError::LeaseHeldByOther {
+                        domain: self.config.domain.render()?,
+                        holder: String::from_utf8_lossy(&current.holder).into_owned(),
+                        expiry: current.expires_at,
+                    });
+                }
+                let next = takeover_lease(
+                    &store_record.uuid,
+                    Some(&current),
+                    self.config.holder.as_bytes(),
+                    store_now,
+                    self.config.lease_term_secs,
+                    self.config.lease_margin_secs,
+                    observed_max_epoch,
+                )
+                .ok_or(CompactError::LeaseLost)?;
+                let encoded = Bytes::from(next.encode()?);
+                match self
+                    .store
+                    .backend()
+                    .swap(&lease_key, &existing_res.etag, encoded)
+                    .await?
+                {
+                    SwapOutcome::Swapped { etag, store_now } => Ok(ActiveCompactLease {
+                        store_record,
+                        lease: next,
+                        etag,
+                        fencing_deadline_boottime: self.compute_fencing_deadline(boot_before),
+                        store_now,
+                    }),
+                    SwapOutcome::Mismatch => Err(CompactError::LeaseLost),
+                }
+            }
+        }
+    }
+
+    /// Renews an active `<domain>/leases/compact` in place, aborting if `STORE`
+    /// UUID rotated or the fencing deadline passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError`] on fencing expiry, UUID rotation, or CAS conflict.
+    pub async fn renew_active_lease(
+        &self,
+        active: &mut ActiveCompactLease,
+    ) -> Result<(), CompactError> {
+        let store_now = self.verify_store_uuid(active).await?;
+        let boot_before = self.clock.boottime_secs();
+        let Some(renewed) = renew_lease(
+            &active.lease,
+            &active.store_record.uuid,
+            self.config.holder.as_bytes(),
+            active.lease.epoch,
+            store_now,
+            self.config.lease_term_secs,
+        ) else {
+            return Err(CompactError::LeaseFencingExpired);
+        };
+        let lease_key = self.lease_key()?;
+        let encoded = Bytes::from(renewed.encode()?);
+        match self
+            .store
+            .backend()
+            .swap(&lease_key, &active.etag, encoded)
+            .await?
+        {
+            SwapOutcome::Swapped { etag, store_now } => {
+                active.lease = renewed;
+                active.etag = etag;
+                active.store_now = store_now;
+                active.fencing_deadline_boottime = self.compute_fencing_deadline(boot_before);
+                Ok(())
+            }
+            SwapOutcome::Mismatch => Err(CompactError::LeaseLost),
+        }
+    }
+
+    /// Runs a single compaction (or timestamp-refresh) tick, acquiring a fresh
+    /// per-domain compaction lease first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError`] on lease contention, fencing expiry, UUID
+    /// rotation, or store I/O failures.
+    pub async fn run_once(&self) -> Result<CompactReport, CompactError> {
+        let mut lease = None;
+        self.run_once_with_lease(&mut lease).await
+    }
+
+    /// Runs a single compaction (or timestamp-refresh) tick reusing
+    /// `held_lease` when still fenced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError`] on lease, fencing, UUID rotation, or store errors.
+    pub async fn run_once_with_lease(
+        &self,
+        held_lease: &mut Option<ActiveCompactLease>,
+    ) -> Result<CompactReport, CompactError> {
+        self.config.validate()?;
+        let mut lease = match held_lease.take() {
+            Some(mut existing) => match self.renew_active_lease(&mut existing).await {
+                Ok(()) => existing,
+                Err(CompactError::LeaseFencingExpired | CompactError::LeaseLost) => {
+                    self.acquire_lease().await?
+                }
+                Err(err) => return Err(err),
+            },
+            None => self.acquire_lease().await?,
+        };
+
+        let result = self.execute_tick(&mut lease).await;
+        if result.is_ok() {
+            *held_lease = Some(lease);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_tick(
+        &self,
+        lease: &mut ActiveCompactLease,
+    ) -> Result<CompactReport, CompactError> {
+        let mut report = CompactReport {
+            lease_epoch: lease.lease.epoch,
+            ..CompactReport::default()
+        };
+
+        let dom_str = self.config.domain.render()?;
+        let catalog_id = lease.store_record.catalog_id().to_vec();
+
+        // 1. Resolve latest accepted L1 manifest for this domain.
+        let manifest_prefix = format!("{dom_str}/manifests/");
+        let manifest_entries = self.store.list_prefix(&manifest_prefix).await?;
+        let mut keyed_manifests: Vec<(Vec<u8>, Manifest)> = Vec::new();
+        for entry in &manifest_entries {
+            if let Ok(CatalogKey::Manifest { domain, .. }) = CatalogKey::parse(&entry.key)
+                && domain == self.config.domain
+                && let Some(res) = self.store.backend().get(&entry.key).await?
+                && let Ok(m) = Manifest::decode(&res.value)
+            {
+                keyed_manifests.push((entry.key.as_bytes().to_vec(), m));
+            }
+        }
+        let latest_manifest = resolve_latest_manifest_keyed(
+            &catalog_id,
+            &self.config.domain,
+            |_| true,
+            None,
+            &keyed_manifests,
+        );
+
+        // 2. Scan per-writer L0 WAL slots sequentially after each writer's watermark.
+        let wal_prefix = format!("{dom_str}/wal/");
+        let wal_entries = self.store.list_prefix(&wal_prefix).await?;
+        let mut slots_by_writer: BTreeMap<Vec<u8>, Vec<PulledSlot>> = BTreeMap::new();
+        let mut wal_delta_index_keys: BTreeMap<(Vec<u8>, Digest, [u8; NONCE_BYTES]), String> =
+            BTreeMap::new();
+
+        for entry in &wal_entries {
+            if let Ok(wkey) = WalKey::parse(&entry.key) {
+                match wkey {
+                    WalKey::Segment {
+                        domain,
+                        writer,
+                        seq,
+                    } if domain == self.config.domain => {
+                        let slot = match self.store.backend().get(&entry.key).await? {
+                            Some(res) => match WalSegment::decode(&res.value) {
+                                Ok(seg) => {
+                                    let ps = PulledSegment {
+                                        key_seq: seq,
+                                        server_created_at: entry.modified,
+                                        segment: seg,
+                                    };
+                                    if self.validate_pulled_segment(&catalog_id, &ps) {
+                                        PulledSlot::Valid(Box::new(ps))
+                                    } else {
+                                        PulledSlot::Corrupt(seq)
+                                    }
+                                }
+                                Err(_) => PulledSlot::Corrupt(seq),
+                            },
+                            None => continue,
+                        };
+                        slots_by_writer.entry(writer).or_default().push(slot);
+                    }
+                    WalKey::DeltaIndex {
+                        domain,
+                        writer,
+                        id,
+                        nonce,
+                    } if domain == self.config.domain => {
+                        wal_delta_index_keys.insert((writer, id, nonce), entry.key.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut new_attributed: Vec<AttributedEntry> = Vec::new();
+        let mut new_watermarks: BTreeMap<Vec<u8>, Watermark> = BTreeMap::new();
+        if let Some(prev) = &latest_manifest {
+            for (w, wm) in &prev.watermarks {
+                new_watermarks.insert(w.clone(), *wm);
+            }
+        }
+        let mut newly_compacted_deltas: Vec<(Vec<u8>, Digest, [u8; NONCE_BYTES])> = Vec::new();
+
+        for (writer, slots) in slots_by_writer {
+            let wm = new_watermarks
+                .get(&writer)
+                .copied()
+                .unwrap_or(Watermark::EMPTY);
+            match scan_writer_slots(&writer, wm, &slots) {
+                OverlayResult::Ok { entries, tip } => {
+                    for slot in &slots {
+                        if let PulledSlot::Valid(ps) = slot
+                            && ps.segment.header.seq > wm.seq
+                            && ps.segment.header.seq <= tip.seq
+                        {
+                            for (pid, nonce) in &ps.segment.header.delta_packs {
+                                if let Ok(nonce_arr) =
+                                    <[u8; NONCE_BYTES]>::try_from(nonce.as_slice())
+                                {
+                                    newly_compacted_deltas.push((writer.clone(), *pid, nonce_arr));
+                                }
+                            }
+                            report.wal_segments_folded += 1;
+                        }
+                    }
+                    new_attributed.extend(entries);
+                    if tip.seq > wm.seq {
+                        new_watermarks.insert(writer, tip);
+                    }
+                }
+                OverlayResult::GapDetected { .. } | OverlayResult::CorruptChain { .. } => {
+                    // Isolate faulty writer cleanly: fold only contiguous valid
+                    // prefix strictly before the gap/corrupt slot, and never
+                    // poison healthy writers.
+                    let mut prefix_wm = wm;
+                    let mut valid_by_seq: BTreeMap<u64, PulledSegment> = BTreeMap::new();
+                    for slot in slots {
+                        if let PulledSlot::Valid(ps) = slot
+                            && ps.segment.header.seq > wm.seq
+                        {
+                            valid_by_seq.insert(ps.segment.header.seq, *ps);
+                        }
+                    }
+                    let mut next_seq = wm.seq.saturating_add(1);
+                    while let Some(ps) = valid_by_seq.remove(&next_seq) {
+                        if ps.segment.header.prev_wal_hash != prefix_wm.wal_hash {
+                            break;
+                        }
+                        let Ok(sh) = segment_hash(&ps.segment) else {
+                            break;
+                        };
+                        for (pid, nonce) in &ps.segment.header.delta_packs {
+                            if let Ok(nonce_arr) = <[u8; NONCE_BYTES]>::try_from(nonce.as_slice()) {
+                                newly_compacted_deltas.push((writer.clone(), *pid, nonce_arr));
+                            }
+                        }
+                        new_attributed.extend(attribute_segment(&ps));
+                        prefix_wm = Watermark {
+                            seq: next_seq,
+                            wal_hash: sh,
+                        };
+                        report.wal_segments_folded += 1;
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                    if prefix_wm.seq > wm.seq {
+                        new_watermarks.insert(writer, prefix_wm);
+                    }
+                    report.quarantined_writers += 1;
+                }
+            }
+        }
+
+        // 3. Load active recalls (global + domain).
+        let recalls = self.load_active_recalls(&dom_str).await?;
+        report.active_recalls = recalls.entries.len();
+
+        // Check if this is a timestamp-only refresh tick (existing manifest, no
+        // new WAL segments, and recalls unchanged).
+        if let Some(prev) = &latest_manifest
+            && report.wal_segments_folded == 0
+            && prev.recall_root == recalls.root()
+        {
+            report.manifest_seq = prev.seq;
+            self.refresh_timestamp_for_manifest(lease, &catalog_id, prev, &recalls)
+                .await?;
+            report.timestamp_refreshed = true;
+            return Ok(report);
+        }
+
+        // 4. Load existing L1 records from previous manifest's Hotcache/shards.
+        let prev_records = match &latest_manifest {
+            Some(prev) => self.load_manifest_records(prev).await?,
+            None => Vec::new(),
+        };
+
+        // Overlay new WAL entries onto L1 records.
+        let dummy_env = empty_envelope();
+        let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+        let overlaid = overlay_attributed(&auth_scheme, &prev_records, &new_attributed)?;
+
+        // 5. Run compaction-driven retention (server-clamped `ns = "access"`
+        //    touches strictly from `trusted_touch_writers`, TTL, priority-LRU).
+        let store_now = self.verify_store_uuid(lease).await?;
+        let touch_pairs: Vec<(Variant, u64)> = new_attributed
+            .iter()
+            .filter_map(|attr| {
+                terrane_catalog::multimap::record_of_attributed(&auth_scheme, attr)
+                    .ok()
+                    .map(|rec| (record_to_variant(&rec), attr.server_created_at))
+            })
+            .collect();
+        let trusted_writers = &self.config.trusted_touch_writers;
+        let touches = extract_access_touches(
+            |v| trusted_writers.contains(&v.writer_token_id),
+            &recalls,
+            &touch_pairs,
+        );
+
+        let all_variants: Vec<Variant> = overlaid.iter().map(record_to_variant).collect();
+        let retention_by_ns = &self.config.retention_by_ns;
+        let by_ns_fn = |ns: &[u8]| retention_by_ns.get(ns).copied().unwrap_or_default();
+        let ns_rank_fn = |_: &[u8]| 0u64;
+        let size_of_fn = |v: &Variant| u64::try_from(v.metadata.len()).unwrap_or(u64::MAX);
+        let protected_fn = |_: &[Variant], _: &Variant| false;
+        let prio_fn = |_: &Variant| 0u64;
+        let policy = RetentionPolicy {
+            by_ns: &by_ns_fn,
+            ns_rank: &ns_rank_fn,
+            size_of: &size_of_fn,
+            protected_by_live: &protected_fn,
+            eviction_priority: &prio_fn,
+        };
+        let plan = plan_compaction_retention(&policy, &recalls, &touches, store_now, &all_variants);
+        report.variants_evicted = plan.evicted_variants.len();
+
+        let surviving_keys: BTreeSet<(Vec<u8>, Vec<u8>, Digest)> = plan
+            .surviving_variants
+            .iter()
+            .map(|v| (v.ns.clone(), v.key.clone(), v.variant_id))
+            .collect();
+        let retained_records: Vec<Record> = overlaid
+            .into_iter()
+            .filter(|r| {
+                surviving_keys.contains(&(r.rkey.ns.clone(), r.rkey.key.clone(), r.rkey.variant_id))
+            })
+            .collect();
+        report.records_retained = retained_records.len();
+
+        // 6. Build consolidated `pack-dir` shards covering main packs & newly
+        //    compacted WAL delta packs.
+        let pack_dir_rows = self
+            .build_pack_dir_rows(&dom_str, &wal_delta_index_keys, &newly_compacted_deltas)
+            .await?;
+        let pack_dir_shards = prolly_pack_dir_shards(&pack_dir_rows)?;
+        let pack_dir_metas: Vec<_> = pack_dir_shards.iter().map(|(m, _)| m.clone()).collect();
+        let pack_dir_root = pack_dir_tree_root(&pack_dir_metas)?;
+        let pack_dir_index_bytes = encode_pack_dir_index(&pack_dir_metas)?;
+
+        // 7. Build Prolly multimap shards & Hotcache.
+        let (hotcache, external_shards) =
+            build_hotcache_with_shards(&retained_records, self.config.bloom_bits)?;
+        let hc_bytes = hotcache.encode()?;
+        let hc_digest = hotcache_digest(&hotcache)?;
+
+        // 8. Construct next L1 Manifest, signed Snapshot, and signed Timestamp.
+        let (next_seq, prev_seq, prev_hash) = match &latest_manifest {
+            Some(prev) => (prev.seq.saturating_add(1), prev.seq, manifest_hash(prev)?),
+            None => (1, 0, GENESIS_HASH),
+        };
+        let watermarks_vec: Vec<(Vec<u8>, Watermark)> = new_watermarks.into_iter().collect();
+        let next_manifest = Manifest {
+            catalog_id: catalog_id.clone(),
+            domain: self.config.domain.clone(),
+            seq: next_seq,
+            prev_seq,
+            prev_manifest_hash: prev_hash,
+            tree_root: hotcache.root,
+            pack_dir_root,
+            watermarks: watermarks_vec,
+            recall_root: recalls.root(),
+            hotcache_hash: hc_digest,
+            compactor_epoch: lease.lease.epoch,
+            created_at: store_now,
+        };
+        let manifest_bytes = next_manifest.encode()?;
+
+        let sig_scheme = Ed25519StrictScheme;
+        let mut snapshot = Snapshot::of_manifest(&next_manifest, recalls, Vec::new(), Vec::new())?;
+        snapshot.sign(&sig_scheme, &self.config.keys.snapshot_seed)?;
+        let snap_bytes = snapshot.encode()?;
+        let snap_digest = snapshot.digest()?;
+
+        let mut timestamp = Timestamp {
+            catalog_id,
+            domain: self.config.domain.clone(),
+            snapshot_seq: next_seq,
+            snapshot_hash: snap_digest,
+            issued_at: store_now,
+            expires_at: store_now.saturating_add(self.config.timestamp_ttl_secs),
+            signer: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_timestamp(
+            &sig_scheme,
+            &self.config.keys.timestamp_seed,
+            &mut timestamp,
+        )?;
+        let ts_bytes = timestamp.encode()?;
+
+        report.manifest_seq = next_seq;
+        report.pack_dir_shards_uploaded = pack_dir_shards.len();
+        report.shards_uploaded = external_shards.len();
+
+        if self.config.dry_run {
+            report.compacted = true;
+            report.timestamp_refreshed = true;
+            return Ok(report);
+        }
+
+        // ------------------------------------------------------------------
+        // Strict crash-safe commit order (NO DELETE anywhere!):
+        //   pack-dir shards -> pack-dir root -> multimap shards -> Hotcache
+        //   -> Manifest -> Snapshot -> Timestamp -> best-effort _latest.
+        // ------------------------------------------------------------------
+        for (meta, shard) in &pack_dir_shards {
+            let _ = self.verify_store_uuid(lease).await?;
+            let key = (CatalogKey::PackDir {
+                domain: self.config.domain.clone(),
+                node_id: meta.node_id,
+            })
+            .render()?;
+            let encoded = encode_pack_dir_shard(shard)?;
+            let _ = self
+                .store
+                .backend()
+                .create(&key, Bytes::from(encoded))
+                .await?;
+        }
+        {
+            let _ = self.verify_store_uuid(lease).await?;
+            let key = (CatalogKey::PackDir {
+                domain: self.config.domain.clone(),
+                node_id: pack_dir_root,
+            })
+            .render()?;
+            let _ = self
+                .store
+                .backend()
+                .create(&key, Bytes::from(pack_dir_index_bytes))
+                .await?;
+        }
+
+        for (node_id, records) in &external_shards {
+            let _ = self.verify_store_uuid(lease).await?;
+            let key = (CatalogKey::HotcacheShard {
+                domain: self.config.domain.clone(),
+                node_id: *node_id,
+            })
+            .render()?;
+            let encoded = encode_shard(records)?;
+            let _ = self
+                .store
+                .backend()
+                .create(&key, Bytes::from(encoded))
+                .await?;
+        }
+
+        {
+            let _ = self.verify_store_uuid(lease).await?;
+            let hc_key = (CatalogKey::Hotcache {
+                domain: self.config.domain.clone(),
+                digest: hc_digest,
+            })
+            .render()?;
+            let _ = self
+                .store
+                .backend()
+                .create(&hc_key, Bytes::from(hc_bytes))
+                .await?;
+        }
+
+        {
+            let _ = self.verify_store_uuid(lease).await?;
+            let m_key = (CatalogKey::Manifest {
+                domain: self.config.domain.clone(),
+                epoch: lease.lease.epoch,
+                seq: next_seq,
+            })
+            .render()?;
+            match self
+                .store
+                .backend()
+                .create(&m_key, Bytes::from(manifest_bytes.clone()))
+                .await?
+            {
+                CreateOutcome::Created { .. } => {}
+                CreateOutcome::Taken => {
+                    return Err(CompactError::ManifestSlotTaken {
+                        epoch: lease.lease.epoch,
+                        seq: next_seq,
+                    });
+                }
+            }
+        }
+
+        {
+            let _ = self.verify_store_uuid(lease).await?;
+            let snap_key = (CatalogKey::Snapshot {
+                domain: self.config.domain.clone(),
+                epoch: lease.lease.epoch,
+                seq: next_seq,
+            })
+            .render()?;
+            let _ = self
+                .store
+                .backend()
+                .create(&snap_key, Bytes::from(snap_bytes))
+                .await?;
+        }
+
+        self.write_timestamp_cas(lease, Bytes::from(ts_bytes))
+            .await?;
+        self.write_latest_hint_best_effort(lease, Bytes::from(manifest_bytes))
+            .await?;
+
+        report.compacted = true;
+        report.timestamp_refreshed = true;
+        Ok(report)
+    }
+
+    fn validate_pulled_segment(&self, catalog_id: &[u8], ps: &PulledSegment) -> bool {
+        if !self.config.issuer_keys.is_empty() {
+            let dummy_env = empty_envelope();
+            let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+            return validate_segment(
+                &Ed25519StrictScheme,
+                &auth_scheme,
+                &self.config.issuer_keys,
+                self.config.wal_budget,
+                catalog_id,
+                &self.config.domain,
+                ps,
+            );
+        }
+        // Structural + Merkle + catalog/domain/seq binding check when no issuer
+        // keys were configured (e.g. local single-node dev tests).
+        let h = &ps.segment.header;
+        h.catalog_id == catalog_id
+            && h.domain == self.config.domain
+            && h.seq == ps.key_seq
+            && h.seq > 0
+            && terrane_catalog::wal::within_budget(self.config.wal_budget, &ps.segment)
+            && terrane_catalog::wal::merkle_root(&ps.segment.entries)
+                .is_ok_and(|mr| mr == h.segment_merkle_root)
+    }
+
+    async fn load_active_recalls(&self, dom_str: &str) -> Result<RecallSet, CompactError> {
+        let mut entries = Vec::new();
+        for prefix in [
+            "provenance/recalls/".to_owned(),
+            format!("{dom_str}/provenance/recalls/"),
+        ] {
+            for item in self.store.list_prefix(&prefix).await? {
+                if let Some(res) = self.store.backend().get(&item.key).await?
+                    && let Ok(entry) = RecallEntry::decode(&res.value)
+                    && entry.is_well_formed()
+                {
+                    entries.push(entry);
+                }
+            }
+        }
+        Ok(RecallSet {
+            entries: canonicalize_recalls(&entries),
+        })
+    }
+
+    async fn load_manifest_records(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Vec<Record>, CompactError> {
+        let hc_key = (CatalogKey::Hotcache {
+            domain: self.config.domain.clone(),
+            digest: manifest.hotcache_hash,
+        })
+        .render()?;
+        let Some(hc_res) = self.store.backend().get(&hc_key).await? else {
+            return Ok(Vec::new());
+        };
+        let hc = Hotcache::decode(&hc_res.value)?;
+        let mut records = Vec::new();
+        for meta in &hc.shards {
+            let sh_key = (CatalogKey::HotcacheShard {
+                domain: self.config.domain.clone(),
+                node_id: meta.node_id,
+            })
+            .render()?;
+            if let Some(sh_res) = self.store.backend().get(&sh_key).await? {
+                records.extend(decode_shard(&sh_res.value)?);
+            }
+        }
+        Ok(records)
+    }
+
+    async fn build_pack_dir_rows(
+        &self,
+        dom_str: &str,
+        wal_delta_index_keys: &BTreeMap<(Vec<u8>, Digest, [u8; NONCE_BYTES]), String>,
+        newly_compacted_deltas: &[(Vec<u8>, Digest, [u8; NONCE_BYTES])],
+    ) -> Result<Vec<(Digest, PackDirEntry)>, CompactError> {
+        let mut rows: Vec<(Digest, PackDirEntry)> = Vec::new();
+
+        // Main domain packs (`<domain>/packs/`).
+        let pack_prefix = format!("{dom_str}/packs/");
+        for entry in self.store.list_prefix(&pack_prefix).await? {
+            if let Ok(StoreKey::Index { domain, id, nonce }) = StoreKey::parse(&entry.key)
+                && domain == self.config.domain
+                && let Some(res) = self.store.backend().get(&entry.key).await?
+                && let Ok(idx) = decode_index(&res.value)
+            {
+                let loc = PackLocation::Main {
+                    domain,
+                    pack_id: id,
+                    nonce: nonce.to_vec(),
+                };
+                for row in &idx.rows {
+                    rows.push((
+                        row.id,
+                        PackDirEntry {
+                            location: loc.clone(),
+                            offset: row.offset,
+                            len: row.length,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Newly compacted WAL delta packs.
+        for (writer, id, nonce) in newly_compacted_deltas {
+            if let Some(idx_key) = wal_delta_index_keys.get(&(writer.clone(), *id, *nonce))
+                && let Some(res) = self.store.backend().get(idx_key).await?
+                && let Ok(idx) = decode_index(&res.value)
+            {
+                let loc = PackLocation::WalDelta {
+                    domain: self.config.domain.clone(),
+                    writer: writer.clone(),
+                    pack_id: *id,
+                    nonce: nonce.to_vec(),
+                };
+                for row in &idx.rows {
+                    rows.push((
+                        row.id,
+                        PackDirEntry {
+                            location: loc.clone(),
+                            offset: row.offset,
+                            len: row.length,
+                        },
+                    ));
+                }
+            }
+        }
+
+        Ok(normalize_pack_dir(&rows))
+    }
+
+    async fn refresh_timestamp_for_manifest(
+        &self,
+        lease: &ActiveCompactLease,
+        catalog_id: &[u8],
+        manifest: &Manifest,
+        recalls: &RecallSet,
+    ) -> Result<(), CompactError> {
+        let store_now = self.verify_store_uuid(lease).await?;
+        let snap_key = (CatalogKey::Snapshot {
+            domain: self.config.domain.clone(),
+            epoch: manifest.compactor_epoch,
+            seq: manifest.seq,
+        })
+        .render()?;
+        let sig_scheme = Ed25519StrictScheme;
+
+        let snap_digest = if let Some(res) = self.store.backend().get(&snap_key).await? {
+            let snap = Snapshot::decode(&res.value)?;
+            snap.digest()?
+        } else {
+            let mut snap =
+                Snapshot::of_manifest(manifest, recalls.clone(), Vec::new(), Vec::new())?;
+            snap.sign(&sig_scheme, &self.config.keys.snapshot_seed)?;
+            let digest = snap.digest()?;
+            if !self.config.dry_run {
+                let _ = self
+                    .store
+                    .backend()
+                    .create(&snap_key, Bytes::from(snap.encode()?))
+                    .await?;
+            }
+            digest
+        };
+
+        let mut ts = Timestamp {
+            catalog_id: catalog_id.to_vec(),
+            domain: self.config.domain.clone(),
+            snapshot_seq: manifest.seq,
+            snapshot_hash: snap_digest,
+            issued_at: store_now,
+            expires_at: store_now.saturating_add(self.config.timestamp_ttl_secs),
+            signer: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_timestamp(&sig_scheme, &self.config.keys.timestamp_seed, &mut ts)?;
+        if !self.config.dry_run {
+            self.write_timestamp_cas(lease, Bytes::from(ts.encode()?))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn write_timestamp_cas(
+        &self,
+        lease: &ActiveCompactLease,
+        bytes: Bytes,
+    ) -> Result<(), CompactError> {
+        let _ = self.verify_store_uuid(lease).await?;
+        let ts_key = (CatalogKey::Timestamp {
+            domain: self.config.domain.clone(),
+        })
+        .render()?;
+        match self.store.backend().get(&ts_key).await? {
+            None => {
+                let _ = self.store.backend().create(&ts_key, bytes).await?;
+            }
+            Some(existing) => {
+                let _ = self
+                    .store
+                    .backend()
+                    .swap(&ts_key, &existing.etag, bytes)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_latest_hint_best_effort(
+        &self,
+        lease: &ActiveCompactLease,
+        bytes: Bytes,
+    ) -> Result<(), CompactError> {
+        let _ = self.verify_store_uuid(lease).await?;
+        let latest_key = (CatalogKey::ManifestLatest {
+            domain: self.config.domain.clone(),
+        })
+        .render()?;
+        match self.store.backend().get(&latest_key).await? {
+            None => {
+                let _ = self.store.backend().create(&latest_key, bytes).await?;
+            }
+            Some(existing) => {
+                let _ = self
+                    .store
+                    .backend()
+                    .swap(&latest_key, &existing.etag, bytes)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn empty_envelope() -> Envelope {
+    Envelope {
+        method: Vec::new(),
+        target: Vec::new(),
+        body_hash: vec![0u8; 32],
+        timestamp: 0,
+        nonce: vec![0u8; 16],
+        selector_hash: Vec::new(),
+    }
+}
+
+fn sign_timestamp<S: SignatureScheme>(
+    sig_scheme: &S,
+    secret: &[u8],
+    ts: &mut Timestamp,
+) -> Result<(), CompactError> {
+    ts.signer = sig_scheme.public_key(secret)?;
+    let pre = ts.preimage()?;
+    ts.signature = sig_scheme.sign(secret, &pre)?;
+    Ok(())
+}
+
+fn record_to_variant(rec: &Record) -> Variant {
+    Variant {
+        ns: rec.rkey.ns.clone(),
+        key: rec.rkey.key.clone(),
+        variant_id: rec.rkey.variant_id,
+        content_id: rec.val.content_id,
+        unsigned_payload_hash: rec.val.unsigned_payload_hash,
+        writer_token_id: rec.val.writer_token_id,
+        raw_signature: Vec::new(),
+        labels: rec
+            .val
+            .origin_claims
+            .iter()
+            .map(|(k, v)| ScopedLabel::new(TrustScope::Origin, k.clone(), v.clone()))
+            .collect(),
+        attested_at: rec.val.attested_at,
+        metadata: rec.val.metadata.clone(),
+        kind: rec.val.kind,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use terrane_authz::{
+        Grant, Pattern, RootBlock, Segment, Verb, WRITER_ID_CLAIM_KEY, issue_token_ed25519,
+    };
+    use terrane_catalog::recall::{FreshnessMode, check_freshness};
+    use terrane_catalog::wal::{EntryKind, MicroBatch, WalEntry};
+    use terrane_store::{CounterNonceSource, ManualClock, MemoryBucket};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn rejects_identical_snapshot_and_timestamp_seeds() {
+        let same = [0x42; 32];
+        assert!(matches!(
+            CompactorKeys::new(same, same),
+            Err(CompactError::InvalidConfig { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn compactor_opens_create_swap_folds_wal_and_refreshes_timestamp() -> TestResult {
+        let bucket = MemoryBucket::with_clock(2_000, 0);
+        let nonces = CounterNonceSource::default();
+        let store_rec = StoreRecord::new([0xAA; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        // Prepare one cryptographically valid WAL segment.
+        let issuer_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let root = RootBlock {
+            subject: b"ci-writer".to_vec(),
+            grants: vec![
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![
+                            Segment::Literal(b"wal".to_vec()),
+                            Segment::Literal(b"ci-writer".to_vec()),
+                        ],
+                        rest: false,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![Segment::Literal(b"catalog".to_vec())],
+                        rest: true,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+            ],
+            expiry: 50_000,
+            holder: writer_sk.verifying_key().to_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), b"ci-writer".to_vec())],
+        };
+        let token = issue_token_ed25519(&issuer_sk, root)?;
+
+        let mut batch = MicroBatch::empty(16, 65_536, 16);
+        batch.stage_entry(
+            WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"hello-1.0".to_vec(),
+                content_id: Digest::new(*blake3::hash(b"hello-nar").as_bytes()),
+                metadata: b"meta".to_vec(),
+                attested_at: 2_000,
+                kind: EntryKind::Live,
+            },
+            &[],
+        );
+        let seg = batch.flush_segment(
+            &Ed25519StrictScheme,
+            store_rec.catalog_id().to_vec(),
+            Domain::Public,
+            b"ci-writer".to_vec(),
+            1,
+            GENESIS_HASH,
+            0,
+            token,
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?;
+        let seg_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"ci-writer".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket.create(&seg_key, Bytes::from(seg.encode()?)).await?;
+
+        let keys = CompactorKeys::new([0x33; 32], [0x44; 32])?;
+        let snap_pk = keys.snapshot_public_key();
+        let ts_pk = keys.timestamp_public_key();
+        let mut config = CompactorConfig::with_defaults("compactor-1", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+
+        let clock = Arc::new(ManualClock::new(10, 2_000));
+        let compactor = Compactor::open(bucket, "", &nonces, clock.clone(), config).await?;
+        assert_eq!(compactor.store().mode(), OpenMode::CreateSwap);
+
+        // Tick 1: folds WAL segment 1 -> manifest seq 1 + Snapshot + Timestamp.
+        let mut held = None;
+        let r1 = compactor.run_once_with_lease(&mut held).await?;
+        assert!(r1.compacted);
+        assert!(r1.timestamp_refreshed);
+        assert_eq!(r1.manifest_seq, 1);
+        assert_eq!(r1.wal_segments_folded, 1);
+        assert_eq!(r1.records_retained, 1);
+
+        // Verify Snapshot & Timestamp pass `check_freshness` in Strict mode.
+        let snap_key = (CatalogKey::Snapshot {
+            domain: Domain::Public,
+            epoch: r1.lease_epoch,
+            seq: 1,
+        })
+        .render()?;
+        let ts_key = (CatalogKey::Timestamp {
+            domain: Domain::Public,
+        })
+        .render()?;
+        let snap = Snapshot::decode(
+            &compactor
+                .store()
+                .backend()
+                .get(&snap_key)
+                .await?
+                .ok_or("missing snapshot")?
+                .value,
+        )?;
+        let ts = Timestamp::decode(
+            &compactor
+                .store()
+                .backend()
+                .get(&ts_key)
+                .await?
+                .ok_or("missing timestamp")?
+                .value,
+        )?;
+        assert!(check_freshness(
+            &Ed25519StrictScheme,
+            std::slice::from_ref(&snap_pk),
+            std::slice::from_ref(&ts_pk),
+            &store_rec.catalog_id(),
+            &Domain::Public,
+            FreshnessMode::Strict { max_age: 600 },
+            1,
+            2_010,
+            &snap,
+            Some(&ts),
+        ));
+
+        // WAL segment was NOT deleted (structural no-delete invariant!).
+        assert!(compactor.store().backend().get(&seg_key).await?.is_some());
+
+        // Tick 2 with no new WALs: refreshes Timestamp only, keeping manifest_seq == 1.
+        compactor.store().backend().advance(30);
+        clock.advance(30);
+        let r2 = compactor.run_once_with_lease(&mut held).await?;
+        assert!(!r2.compacted);
+        assert!(r2.timestamp_refreshed);
+        assert_eq!(r2.manifest_seq, 1);
+        let ts2 = Timestamp::decode(
+            &compactor
+                .store()
+                .backend()
+                .get(&ts_key)
+                .await?
+                .ok_or("missing refreshed timestamp")?
+                .value,
+        )?;
+        assert!(ts2.issued_at > ts.issued_at);
+
+        // Rotating STORE UUID mid-flight (as `terrane restore` does) aborts compaction immediately.
+        let store_res = compactor
+            .store()
+            .get(&StoreKey::Store)
+            .await?
+            .ok_or("missing STORE")?;
+        let rotated = StoreRecord::new([0xBB; 16]);
+        let _ = compactor
+            .store()
+            .backend()
+            .swap("STORE", &store_res.etag, Bytes::from(rotated.encode()?))
+            .await?;
+        let err = compactor.run_once_with_lease(&mut held).await;
+        assert!(matches!(err, Err(CompactError::StoreUuidRotated)));
+
+        Ok(())
+    }
+}

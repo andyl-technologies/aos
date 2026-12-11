@@ -1,21 +1,28 @@
 [package]
-name = "terrane-publish"
+name = "terrane-compact"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane"
+description = "Non-deleting L0 WAL to L1 Prolly multimap compactor, retention engine, and Snapshot/Timestamp signing daemon (terrane-compact)"
 
 [dependencies]
+blake3.workspace = true
 bytes.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+terrane-authz.workspace = true
+terrane-catalog.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-pack = { path = "../terrane-pack" }
 terrane-store = { path = "../terrane-store" }
-terrane-wire.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

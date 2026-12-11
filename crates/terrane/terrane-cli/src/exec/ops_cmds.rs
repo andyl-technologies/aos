@@ -547,25 +547,36 @@ pub(super) async fn cmd_gc(
         Ok(json!({
             "dryRun": dry_run,
             "leaseEpoch": report.lease_epoch,
-            "refsScanned": report.refs_scanned,
+            "domainsScanned": report.domains_scanned,
+            "manifestsScanned": report.manifests_scanned,
+            "walsScanned": report.wals_scanned,
             "liveObjects": report.live_objects,
-            "packsCompacted": report.packs_compacted,
             "packsTombstoned": report.packs_tombstoned,
             "packsRestored": report.packs_restored,
             "packsDeleted": report.packs_deleted,
+            "metaTombstoned": report.meta_tombstoned,
+            "metaRestored": report.meta_restored,
+            "metaDeleted": report.meta_deleted,
+            "walsDeleted": report.wals_deleted,
+            "walsQuarantined": report.wals_quarantined,
+            "quarantinedWalsDeleted": report.quarantined_wals_deleted,
+            "manifestsDeleted": report.manifests_deleted,
+            "recallsPruned": report.recalls_pruned,
+            "probesDeleted": report.probes_deleted,
             "orphanTombstonesSwept": report.orphan_tombstones_swept,
             "orphanFilesReclaimed": report.orphan_files_reclaimed,
         })
         .to_string())
     } else {
         Ok(format!(
-            "gc{} complete: refs={} live_objects={} tombstoned={} deleted={} compacted={}",
+            "gc{} complete: domains={} manifests={} wals={} live_objects={} tombstoned={} deleted={}",
             if dry_run { " (dry-run)" } else { "" },
-            report.refs_scanned,
+            report.domains_scanned,
+            report.manifests_scanned,
+            report.wals_scanned,
             report.live_objects,
             report.packs_tombstoned,
-            report.packs_deleted,
-            report.packs_compacted
+            report.packs_deleted
         ))
     }
 }

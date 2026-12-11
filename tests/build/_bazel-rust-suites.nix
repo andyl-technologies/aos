@@ -332,6 +332,8 @@ in rec {
       "//crates/terrane/terrane-conformance:pr6_vectors"
       "//crates/terrane/terrane-conformance:pr7_vectors"
       "//crates/terrane/terrane-conformance:pr8_vectors"
+      "//crates/terrane/terrane-compact:terrane_compact_bin_test"
+      "//crates/terrane/terrane-compact:terrane_compact_test"
       "//crates/terrane/terrane-conformance:pr9_vectors"
       "//crates/terrane/terrane-conformance:pr10_vectors"
       "//crates/terrane/terrane-conformance:catalog_vectors"
@@ -353,7 +355,6 @@ in rec {
       "//crates/terrane/terrane-nar:terrane_nar_test"
       "//crates/terrane/terrane-pack:terrane_pack_test"
       "//crates/terrane/terrane-procedure:terrane_procedure_test"
-      "//crates/terrane/terrane-publish:terrane_publish_test"
       "//crates/terrane/terrane-seal:terrane_seal_test"
       "//crates/terrane/terrane-store:s3_live"
       "//crates/terrane/terrane-store:terrane_store_test"
@@ -382,7 +383,7 @@ in rec {
     pkgs.runCommand "aos-bazel-terrane-check" {
       buildDeps = [terrane-tests terrane-package];
     } ''
-      for bin in terrane-job terraned terrane-gc terrane-cached terrane-seal terrane-fuse; do
+      for bin in terrane-job terraned terrane-gc terrane-compact terrane-cached terrane-seal terrane-fuse; do
         ${terrane-package}/bin/"$bin" --help > "$TMPDIR/$bin.help"
         grep -Fq 'Usage:' "$TMPDIR/$bin.help"
       done

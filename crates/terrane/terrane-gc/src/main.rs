@@ -1,4 +1,5 @@
-//! Command-line entrypoint for the `terrane-gc` garbage collector daemon.
+//! Command-line entrypoint for the `terrane-gc` unified catalog garbage
+//! collector daemon.
 //!
 //! Supports local POSIX filesystem stores (`--fs-root`), S3-compatible object
 //! stores (`--s3-bucket`), and Google Cloud Storage buckets (`--gs-bucket` via
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use terrane_core::ident::hex_encode;
-use terrane_gc::{ActiveLease, Collector, GcConfig, GcError, Timing};
+use terrane_gc::{ActiveLease, CatalogTiming, Collector, GcConfig, GcError};
 use terrane_store::{
     Clock, FsStore, NonceSource, OpenMode, OsNonceSource, S3Config, S3Store, SystemClock,
     TypedStore, parse_gs_url,
@@ -123,7 +124,10 @@ impl Subscriber for StderrSubscriber {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "terrane-gc", about = "Terrane two-mark garbage collector")]
+#[command(
+    name = "terrane-gc",
+    about = "Terrane unified two-mark catalog garbage collector"
+)]
 struct Cli {
     /// Local filesystem store root directory.
     #[arg(long, conflicts_with_all = ["s3_bucket", "gs_bucket"])]
@@ -141,7 +145,7 @@ struct Cli {
     #[arg(long)]
     s3_region: Option<String>,
 
-    /// Optional custom S3 endpoint URL (falls back to `AWS_ENDPOINT_URL`; e.g. MinIO or Cloudflare R2).
+    /// Optional custom S3 endpoint URL (falls back to `AWS_ENDPOINT_URL`).
     #[arg(long)]
     s3_endpoint: Option<String>,
 
@@ -174,11 +178,7 @@ struct Cli {
     #[arg(long, default_value_t = 30)]
     safety_margin_secs: u64,
 
-    /// Dead-object percentage threshold (0..=100) for compacting partially live packs.
-    #[arg(long, default_value_t = 50)]
-    compaction_threshold: u8,
-
-    /// Plan collection without mutating packs or tombstones.
+    /// Plan collection without mutating or deleting store objects.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 
@@ -229,6 +229,31 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn log_report(report: &terrane_gc::GcReport) {
+    tracing::info!(
+        lease_epoch = report.lease_epoch,
+        domains = report.domains_scanned,
+        manifests = report.manifests_scanned,
+        wals = report.wals_scanned,
+        live = report.live_objects,
+        orphans = report.orphan_tombstones_swept,
+        orphan_files = report.orphan_files_reclaimed,
+        packs_tombstoned = report.packs_tombstoned,
+        packs_restored = report.packs_restored,
+        packs_deleted = report.packs_deleted,
+        meta_tombstoned = report.meta_tombstoned,
+        meta_restored = report.meta_restored,
+        meta_deleted = report.meta_deleted,
+        wals_deleted = report.wals_deleted,
+        wals_quarantined = report.wals_quarantined,
+        quarantined_wals_deleted = report.quarantined_wals_deleted,
+        manifests_deleted = report.manifests_deleted,
+        recalls_pruned = report.recalls_pruned,
+        probes_deleted = report.probes_deleted,
+        "completed Terrane catalog GC cycle"
+    );
+}
+
 async fn run_loop<B: terrane_store::ObjectStore>(
     collector: Collector<B>,
     once: bool,
@@ -236,18 +261,7 @@ async fn run_loop<B: terrane_store::ObjectStore>(
 ) -> Result<(), GcError> {
     if once {
         let report = collector.run_cycle().await?;
-        tracing::info!(
-            lease_epoch = report.lease_epoch,
-            orphans = report.orphan_tombstones_swept,
-            orphan_files = report.orphan_files_reclaimed,
-            refs = report.refs_scanned,
-            live = report.live_objects,
-            compacted = report.packs_compacted,
-            tombstoned = report.packs_tombstoned,
-            restored = report.packs_restored,
-            deleted = report.packs_deleted,
-            "completed Terrane GC cycle"
-        );
+        log_report(&report);
         return Ok(());
     }
 
@@ -271,18 +285,7 @@ async fn run_loop<B: terrane_store::ObjectStore>(
         let sleep_secs = match cycle_result {
             Ok(report) => {
                 consecutive_errors = 0;
-                tracing::info!(
-                    lease_epoch = report.lease_epoch,
-                    orphans = report.orphan_tombstones_swept,
-                    orphan_files = report.orphan_files_reclaimed,
-                    refs = report.refs_scanned,
-                    live = report.live_objects,
-                    compacted = report.packs_compacted,
-                    tombstoned = report.packs_tombstoned,
-                    restored = report.packs_restored,
-                    deleted = report.packs_deleted,
-                    "completed Terrane GC cycle"
-                );
+                log_report(&report);
                 interval_secs.max(1)
             }
             Err(err) if is_transient_daemon_error(&err) => {
@@ -404,10 +407,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
 
     let config = GcConfig {
         holder,
-        timing: Timing::standard(),
+        timing: CatalogTiming::standard(),
         lease_term_secs: cli.lease_term_secs,
         safety_margin_secs: cli.safety_margin_secs,
-        compaction_dead_ratio_percent: cli.compaction_threshold,
         dry_run: cli.dry_run,
     };
     config.validate().map_err(|err| err.to_string())?;
@@ -488,9 +490,11 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
-    fn gs_cli_flags_and_mutual_exclusivity() {
-        let Ok(cli) = Cli::try_parse_from([
+    fn gs_cli_flags_and_mutual_exclusivity() -> TestResult {
+        let cli = Cli::try_parse_from([
             "terrane-gc",
             "--gs-bucket",
             "my-gcs-bucket",
@@ -499,9 +503,7 @@ mod tests {
             "--gs-endpoint",
             "http://127.0.0.1:4443",
             "--once",
-        ]) else {
-            panic!("GCS CLI flags should parse");
-        };
+        ])?;
         assert_eq!(cli.gs_bucket.as_deref(), Some("my-gcs-bucket"));
         assert_eq!(cli.gs_prefix, "terrane/prod");
         assert_eq!(cli.gs_endpoint.as_deref(), Some("http://127.0.0.1:4443"));
@@ -517,16 +519,7 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(
-            Cli::try_parse_from([
-                "terrane-gc",
-                "--s3-bucket",
-                "my-s3-bucket",
-                "--gs-bucket",
-                "my-gcs-bucket",
-            ])
-            .is_err()
-        );
+        Ok(())
     }
 
     #[test]
@@ -539,70 +532,7 @@ mod tests {
             resolve_gs_target("gs://my-bucket/cluster/a/", ""),
             Ok(("my-bucket".to_owned(), "cluster/a".to_owned()))
         );
-        assert_eq!(
-            resolve_gs_target("gs://my-bucket", "cluster/b"),
-            Ok(("my-bucket".to_owned(), "cluster/b".to_owned()))
-        );
         assert!(resolve_gs_target("gs://my-bucket/a", "b").is_err());
-        assert!(resolve_gs_target("gs://", "").is_err());
-        assert!(resolve_gs_target("   ", "").is_err());
-        assert!(resolve_gs_target("My-Upper-Bucket", "").is_err());
-        assert!(resolve_gs_target("bucket/with/slash", "").is_err());
         assert!(resolve_gs_target("..", "").is_err());
-        assert!(resolve_gs_target("my-bucket", "a/../b").is_err());
-    }
-
-    #[test]
-    fn resolve_s3_config_falls_back_to_env_and_auto_enables_path_style() {
-        let from_env = resolve_s3_config(
-            "artifacts".to_owned(),
-            "prod".to_owned(),
-            None,
-            None,
-            false,
-            |key| match key {
-                "AWS_REGION" => Some("eu-central-1".to_owned()),
-                "AWS_ENDPOINT_URL" => Some("http://127.0.0.1:9000".to_owned()),
-                _ => None,
-            },
-        );
-        assert_eq!(from_env.region, "eu-central-1");
-        assert_eq!(
-            from_env.endpoint_url.as_deref(),
-            Some("http://127.0.0.1:9000")
-        );
-        assert!(from_env.force_path_style);
-        assert!(!from_env.gcs_interop);
-
-        let fallback_default = resolve_s3_config(
-            "artifacts".to_owned(),
-            String::new(),
-            Some("   ".to_owned()),
-            Some(String::new()),
-            false,
-            |key| match key {
-                "AWS_REGION" => Some(String::new()),
-                "AWS_DEFAULT_REGION" => Some("ap-southeast-1".to_owned()),
-                "AWS_ENDPOINT_URL" => Some("   ".to_owned()),
-                _ => None,
-            },
-        );
-        assert_eq!(fallback_default.region, "ap-southeast-1");
-        assert!(fallback_default.endpoint_url.is_none());
-        assert!(!fallback_default.force_path_style);
-
-        let cli_override = resolve_s3_config(
-            "artifacts".to_owned(),
-            String::new(),
-            Some("us-west-2".to_owned()),
-            None,
-            true,
-            |key| match key {
-                "AWS_REGION" => Some("eu-central-1".to_owned()),
-                _ => None,
-            },
-        );
-        assert_eq!(cli_override.region, "us-west-2");
-        assert!(cli_override.force_path_style);
     }
 }

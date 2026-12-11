@@ -7,6 +7,7 @@ aos_package(
     artifacts = {
         "//crates/terrane/terrane-cached:terrane-cached": "bin/terrane-cached",
         "//crates/terrane/terrane-cli:terrane": "bin/terrane",
+        "//crates/terrane/terrane-compact:terrane-compact": "bin/terrane-compact",
         "//crates/terrane/terrane-fuse:terrane-fuse": "bin/terrane-fuse",
         "//crates/terrane/terrane-gc:terrane-gc": "bin/terrane-gc",
         "//crates/terrane/terrane-jobs:terrane-job": "bin/terrane-job",
@@ -16,6 +17,7 @@ aos_package(
     executables = [
         "bin/terrane",
         "bin/terrane-cached",
+        "bin/terrane-compact",
         "bin/terrane-fuse",
         "bin/terrane-gc",
         "bin/terrane-job",
