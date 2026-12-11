@@ -133,12 +133,11 @@ inductive Call where
   interface and the namespace; deletes the connection-tracking entries for
   `address`; feeds `script` to `nft -f -`. -/
   | netDown (id : Nat)
-  /-- Job: `mode`, `desired`, `graph` source. Computes the closure of
-  `desired` and performs `Store.procedure`: registers roots through the Nix
-  daemon (so realization holds a temporary root), bind-mounts each path
-  read-only on the staging directory in dependency order, unmounts
-  referrer-first, and drops roots last. In open mode it registers and drops
-  roots and mounts nothing. Must reproduce the `update` vectors. -/
+  /-- Job: `desired`, `graph` source. Computes the closure of
+  `desired` and performs `Store.procedure`: registers roots through the host
+  Nix store, bind-mounts each path read-only on the staging directory in
+  dependency order, unmounts referrer-first, and drops roots last. Must
+  reproduce the `update` vectors. -/
   | storeSync (id : Nat)
   /-- Unmounts every path from the store staging directory. Keeps the
   roots. -/

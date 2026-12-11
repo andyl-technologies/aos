@@ -19,18 +19,13 @@ libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mount", "net", "process", "termios", "thread"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-terrane-authz = { workspace = true }
-terrane-cache-core = { workspace = true }
 terrane-checkout = { workspace = true }
 terrane-core = { workspace = true }
 terrane-format = { workspace = true }
 terrane-host-ipc = { workspace = true }
 terrane-index = { workspace = true }
-terrane-mount = { workspace = true }
 terrane-pack = { workspace = true }
 terrane-store = { workspace = true }
-terrane-surfaces = { workspace = true }
-terrane-trust = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 zbus = { workspace = true }

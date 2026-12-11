@@ -1187,3 +1187,25 @@ pub(crate) fn get_array_items<'a>(
         Some(_) => Err(field_err(key, "expected array")),
     }
 }
+
+/// Maximum number of host-layered Nix configuration modules accepted for one sandbox.
+pub const MAX_CONFIG_MODULES: usize = 32;
+
+/// Maximum UTF-8 byte length of a single host-layered Nix configuration module (1 MiB).
+pub const MAX_CONFIG_MODULE_BYTES: usize = 1_048_576;
+
+/// Returns whether `name` is a valid host-layered Nix config module filename.
+///
+/// Host-layered modules use the `00-host-` prefix and `.nix` suffix with only
+/// ASCII alphanumerics, `.`, `_`, or `-`, and no `..` path traversal sequences.
+#[must_use]
+pub fn valid_config_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 96
+        && name.starts_with("00-host-")
+        && name.ends_with(".nix")
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
