@@ -1,0 +1,728 @@
+//! Pure-Rust Nix ATerm `.drv` parser and flat ephemeral direct-PID-1 child
+//! sandbox [`Spec`] planner.
+//!
+//! # ATerm `.drv` grammar
+//!
+//! ```text
+//! Derive(
+//!   [(outName, outPath, hashAlgo, hash), ...],
+//!   [(inputDrvPath, [outName, ...]), ...],
+//!   [inputSrcPath, ...],
+//!   "platform",
+//!   "builder",
+//!   [arg, ...],
+//!   [(envKey, envVal), ...]
+//! )
+//! ```
+//!
+//! Every planned build worker uses [`InitMode::Ephemeral`] (`aos-sbx-init
+//! --ephemeral`), `nesting.max_depth = 0`, zero host-authority surfaces
+//! (`attachments = []`, `secrets = []`, `sockets = []`), and a completely
+//! offline network namespace unless the derivation is a fixed-output
+//! derivation (FOD) and the broker scope explicitly permits FOD networking.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use aos_sandbox_core::nesting::NestingSpec;
+use aos_sandbox_core::spec::{
+    Allow, InitMode, Limits, MAX_ENV, MAX_ROOTS, Network, Spec, Target, valid_env_name,
+    valid_env_value,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default memory limit for an ephemeral build child sandbox (`512 MiB`).
+pub const DEFAULT_BUILD_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default CPU quota percent for an ephemeral build child sandbox (`200%`).
+pub const DEFAULT_BUILD_CPU_PERCENT: u64 = 200;
+
+/// Default tasks limit for an ephemeral build child sandbox.
+pub const DEFAULT_BUILD_TASKS: u64 = 256;
+
+/// Default disk quota for an ephemeral build child sandbox (`1 GiB`).
+pub const DEFAULT_BUILD_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Errors returned while parsing an ATerm `.drv` expression.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DrvError {
+    /// Input ended before the `.drv` term was complete.
+    #[error("unexpected end of ATerm derivation input at byte {offset}")]
+    UnexpectedEof {
+        /// Byte offset where input terminated.
+        offset: usize,
+    },
+
+    /// Encountered a character or token that does not match the ATerm grammar.
+    #[error("expected {expected} at byte {offset}")]
+    Expected {
+        /// Human-readable expected token description.
+        expected: &'static str,
+        /// Byte offset of the mismatch.
+        offset: usize,
+    },
+
+    /// Invalid escape sequence inside a quoted ATerm string.
+    #[error("invalid string escape sequence at byte {offset}")]
+    InvalidEscape {
+        /// Byte offset of the invalid escape.
+        offset: usize,
+    },
+
+    /// Duplicate output, input derivation, or environment variable key.
+    #[error("duplicate {kind} key `{key}` in derivation")]
+    DuplicateKey {
+        /// Section name (`"output"`, `"inputDrv"`, or `"env"`).
+        kind: &'static str,
+        /// Duplicated key.
+        key: String,
+    },
+
+    /// Trailing non-whitespace characters remained after `Derive(...)`.
+    #[error("trailing bytes after Derive(...) at byte {offset}")]
+    TrailingBytes {
+        /// Byte offset where trailing bytes began.
+        offset: usize,
+    },
+}
+
+/// One declared derivation output (`(name, path, hashAlgo, hash)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrvOutput {
+    /// Expected output store path (empty for floating content-addressed outputs).
+    pub path: String,
+    /// Fixed-output hash algorithm (e.g. `"sha256"` or `"r:sha256"`), or empty
+    /// for input-addressed derivations.
+    pub hash_algo: String,
+    /// Expected fixed-output digest, or empty for input-addressed derivations.
+    pub hash: String,
+}
+
+impl DrvOutput {
+    /// Returns `true` when this output carries a fixed-output hash declaration.
+    #[must_use]
+    pub fn is_fixed_output(&self) -> bool {
+        !self.hash_algo.is_empty() && !self.hash.is_empty()
+    }
+}
+
+/// Parsed Nix ATerm derivation (`Derive([...],[...],[...],"...","...",[...],[...])`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Derivation {
+    /// Output definitions keyed by output name (e.g. `"out"`, `"dev"`).
+    pub outputs: BTreeMap<String, DrvOutput>,
+    /// Input derivations mapped to the list of required output names.
+    pub input_drvs: BTreeMap<String, Vec<String>>,
+    /// Direct input source store paths.
+    pub input_srcs: Vec<String>,
+    /// Target system tuple (e.g. `"x86_64-linux"`).
+    pub platform: String,
+    /// Builder executable path inside the store.
+    pub builder: String,
+    /// Command-line arguments passed to `builder`.
+    pub args: Vec<String>,
+    /// Environment variables passed to the builder.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Derivation {
+    /// Parses a complete Nix ATerm `.drv` string into a [`Derivation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DrvError`] if the input violates the `Derive(...)` grammar,
+    /// contains malformed escapes or duplicate keys, or has trailing bytes.
+    pub fn parse(input: &str) -> Result<Self, DrvError> {
+        let mut parser = Parser::new(input);
+        let drv = parser.parse_derivation()?;
+        parser.expect_eof()?;
+        Ok(drv)
+    }
+
+    /// Returns `true` when this derivation is a fixed-output derivation (FOD):
+    /// exactly one `"out"` output declaring a non-empty `hash_algo` and `hash`.
+    #[must_use]
+    pub fn is_fod(&self) -> bool {
+        self.outputs.len() == 1
+            && self
+                .outputs
+                .get("out")
+                .is_some_and(DrvOutput::is_fixed_output)
+    }
+
+    /// Returns the fixed-output [`DrvOutput`] when [`Self::is_fod`] is `true`.
+    #[must_use]
+    pub fn fod_output(&self) -> Option<&DrvOutput> {
+        if self.is_fod() {
+            self.outputs.get("out")
+        } else {
+            None
+        }
+    }
+
+    /// Returns the sorted, deduplicated set of direct input store paths
+    /// (`input_srcs` and `input_drvs` keys).
+    #[must_use]
+    pub fn direct_input_paths(&self) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        for src in &self.input_srcs {
+            paths.insert(src.clone());
+        }
+        for drv in self.input_drvs.keys() {
+            paths.insert(drv.clone());
+        }
+        paths.into_iter().collect()
+    }
+
+    /// Serializes this [`Derivation`] back into canonical Nix ATerm `.drv` form.
+    #[must_use]
+    pub fn to_aterm(&self) -> String {
+        let mut out = String::from("Derive([");
+        for (idx, (name, o)) in self.outputs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('(');
+            push_aterm_str(&mut out, name);
+            out.push(',');
+            push_aterm_str(&mut out, &o.path);
+            out.push(',');
+            push_aterm_str(&mut out, &o.hash_algo);
+            out.push(',');
+            push_aterm_str(&mut out, &o.hash);
+            out.push(')');
+        }
+        out.push_str("],[");
+        for (idx, (path, outs)) in self.input_drvs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('(');
+            push_aterm_str(&mut out, path);
+            out.push_str(",[");
+            for (oi, out_name) in outs.iter().enumerate() {
+                if oi > 0 {
+                    out.push(',');
+                }
+                push_aterm_str(&mut out, out_name);
+            }
+            out.push_str("])");
+        }
+        out.push_str("],[");
+        for (idx, src) in self.input_srcs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_aterm_str(&mut out, src);
+        }
+        out.push_str("],");
+        push_aterm_str(&mut out, &self.platform);
+        out.push(',');
+        push_aterm_str(&mut out, &self.builder);
+        out.push_str(",[");
+        for (idx, arg) in self.args.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_aterm_str(&mut out, arg);
+        }
+        out.push_str("],[");
+        for (idx, (k, v)) in self.env.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('(');
+            push_aterm_str(&mut out, k);
+            out.push(',');
+            push_aterm_str(&mut out, v);
+            out.push(')');
+        }
+        out.push_str("])");
+        out
+    }
+}
+
+fn push_aterm_str(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+struct Parser<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    const fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_literal(&mut self, lit: &'static str) -> Result<(), DrvError> {
+        let rest = self.input.get(self.pos..).unwrap_or("");
+        if rest.starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(DrvError::Expected {
+                expected: lit,
+                offset: self.pos,
+            })
+        }
+    }
+
+    fn expect_byte(&mut self, byte: u8, expected: &'static str) -> Result<(), DrvError> {
+        match self.peek() {
+            Some(b) if b == byte => {
+                self.pos += 1;
+                Ok(())
+            }
+            None => Err(DrvError::UnexpectedEof { offset: self.pos }),
+            Some(_) => Err(DrvError::Expected {
+                expected,
+                offset: self.pos,
+            }),
+        }
+    }
+
+    fn expect_eof(&self) -> Result<(), DrvError> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(DrvError::TrailingBytes { offset: self.pos })
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, DrvError> {
+        self.expect_byte(b'"', "\"")?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or(DrvError::UnexpectedEof { offset: self.pos })?;
+                self.pos += 1;
+                match esc {
+                    b'\\' => out.push('\\'),
+                    b'"' => out.push('"'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => {
+                        return Err(DrvError::InvalidEscape {
+                            offset: self.pos - 1,
+                        });
+                    }
+                }
+            } else {
+                let slice = self
+                    .input
+                    .get(self.pos..)
+                    .ok_or(DrvError::UnexpectedEof { offset: self.pos })?;
+                let ch = slice
+                    .chars()
+                    .next()
+                    .ok_or(DrvError::UnexpectedEof { offset: self.pos })?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(DrvError::UnexpectedEof { offset: self.pos })
+    }
+
+    fn parse_list<T, F>(&mut self, mut parse_elem: F) -> Result<Vec<T>, DrvError>
+    where
+        F: FnMut(&mut Self) -> Result<T, DrvError>,
+    {
+        self.expect_byte(b'[', "[")?;
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(items);
+        }
+        loop {
+            items.push(parse_elem(self)?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(items);
+                }
+                None => return Err(DrvError::UnexpectedEof { offset: self.pos }),
+                Some(_) => {
+                    return Err(DrvError::Expected {
+                        expected: "`,` or `]`",
+                        offset: self.pos,
+                    });
+                }
+            }
+        }
+    }
+
+    fn parse_derivation(&mut self) -> Result<Derivation, DrvError> {
+        self.expect_literal("Derive(")?;
+
+        let output_tuples = self.parse_list(|p| {
+            p.expect_byte(b'(', "(")?;
+            let name = p.parse_string()?;
+            p.expect_byte(b',', ",")?;
+            let path = p.parse_string()?;
+            p.expect_byte(b',', ",")?;
+            let hash_algo = p.parse_string()?;
+            p.expect_byte(b',', ",")?;
+            let hash = p.parse_string()?;
+            p.expect_byte(b')', ")")?;
+            Ok((
+                name,
+                DrvOutput {
+                    path,
+                    hash_algo,
+                    hash,
+                },
+            ))
+        })?;
+        let mut outputs = BTreeMap::new();
+        for (name, output) in output_tuples {
+            if outputs.insert(name.clone(), output).is_some() {
+                return Err(DrvError::DuplicateKey {
+                    kind: "output",
+                    key: name,
+                });
+            }
+        }
+
+        self.expect_byte(b',', ",")?;
+
+        let input_drv_tuples = self.parse_list(|p| {
+            p.expect_byte(b'(', "(")?;
+            let drv_path = p.parse_string()?;
+            p.expect_byte(b',', ",")?;
+            let outs = p.parse_list(Self::parse_string)?;
+            p.expect_byte(b')', ")")?;
+            Ok((drv_path, outs))
+        })?;
+        let mut input_drvs = BTreeMap::new();
+        for (drv_path, outs) in input_drv_tuples {
+            if input_drvs.insert(drv_path.clone(), outs).is_some() {
+                return Err(DrvError::DuplicateKey {
+                    kind: "inputDrv",
+                    key: drv_path,
+                });
+            }
+        }
+
+        self.expect_byte(b',', ",")?;
+        let input_srcs = self.parse_list(Self::parse_string)?;
+
+        self.expect_byte(b',', ",")?;
+        let platform = self.parse_string()?;
+
+        self.expect_byte(b',', ",")?;
+        let builder = self.parse_string()?;
+
+        self.expect_byte(b',', ",")?;
+        let args = self.parse_list(Self::parse_string)?;
+
+        self.expect_byte(b',', ",")?;
+        let env_tuples = self.parse_list(|p| {
+            p.expect_byte(b'(', "(")?;
+            let key = p.parse_string()?;
+            p.expect_byte(b',', ",")?;
+            let val = p.parse_string()?;
+            p.expect_byte(b')', ")")?;
+            Ok((key, val))
+        })?;
+        let mut env = BTreeMap::new();
+        for (key, val) in env_tuples {
+            if env.insert(key.clone(), val).is_some() {
+                return Err(DrvError::DuplicateKey { kind: "env", key });
+            }
+        }
+
+        self.expect_byte(b')', ")")?;
+
+        Ok(Derivation {
+            outputs,
+            input_drvs,
+            input_srcs,
+            platform,
+            builder,
+            args,
+            env,
+        })
+    }
+}
+
+/// Sanitizes an arbitrary derivation name into a valid AOS sandbox name
+/// (`[a-z0-9][a-z0-9._-]*`, length `1..=63`).
+#[must_use]
+pub fn sanitize_sandbox_name(raw: &str, prefix: &str) -> String {
+    let mut name = String::with_capacity(63);
+    for ch in prefix.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '-' | '.' | '_')
+        {
+            name.push(lower);
+        }
+    }
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        name = "bld".to_string();
+    }
+    if !raw.is_empty() && name.len() < 62 {
+        name.push('-');
+        for ch in raw.chars() {
+            if name.len() >= 63 {
+                break;
+            }
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_lowercase()
+                || lower.is_ascii_digit()
+                || matches!(lower, '-' | '.' | '_')
+            {
+                name.push(lower);
+            } else {
+                name.push('-');
+            }
+        }
+    }
+    name.truncate(63);
+    name
+}
+
+/// Plans a flat ephemeral direct-PID-1 child sandbox [`Spec`] for building
+/// `drv`.
+///
+/// Properties guaranteed by the returned [`Spec`]:
+/// - `init_mode = InitMode::Ephemeral` (`aos-sbx-init --ephemeral`).
+/// - `nesting.parent = parent_id`, `nesting.max_depth = 0`, `max_children = 0`.
+/// - `roots = closure_roots` (truncated to [`MAX_ROOTS`] if needed).
+/// - Completely offline network (`dns = false`, `allow = []`, `publish = []`)
+///   unless `drv.is_fod() && allow_fod_net`.
+/// - Zero host-authority surfaces (`attachments = []`, `secrets = []`,
+///   `sockets = []`).
+/// - `TERRANE_DOMAIN=<domain>` recorded in `env` for host-side routing and
+///   attestation.
+#[must_use]
+pub fn plan_ephemeral_build_spec(
+    parent_id: Option<u64>,
+    drv: &Derivation,
+    closure_roots: Vec<String>,
+    base: &str,
+    domain: &str,
+    allow_fod_net: bool,
+) -> Spec {
+    let raw_name = drv.env.get("name").map_or("drv", String::as_str);
+    let name = sanitize_sandbox_name(raw_name, "drv");
+
+    let network = if drv.is_fod() && allow_fod_net {
+        Network {
+            dns: true,
+            allow: vec![Allow {
+                target: Target::Internet,
+                port: None,
+                proto: None,
+            }],
+            publish: Vec::new(),
+        }
+    } else {
+        Network {
+            dns: false,
+            allow: Vec::new(),
+            publish: Vec::new(),
+        }
+    };
+
+    let mut env = Vec::new();
+    if valid_env_value(domain) {
+        env.push(("TERRANE_DOMAIN".to_string(), domain.to_string()));
+    }
+    env.push(("NIX_BUILD_TOP".to_string(), "/build".to_string()));
+
+    for (key, val) in &drv.env {
+        if env.len() >= MAX_ENV {
+            break;
+        }
+        if key == "TERRANE_DOMAIN" || key == "NIX_BUILD_TOP" {
+            continue;
+        }
+        if valid_env_name(key) && valid_env_value(val) {
+            env.push((key.clone(), val.clone()));
+        }
+    }
+
+    let roots = if closure_roots.len() > MAX_ROOTS {
+        closure_roots.into_iter().take(MAX_ROOTS).collect()
+    } else {
+        closure_roots
+    };
+
+    Spec {
+        version: 1,
+        name,
+        base: base.to_string(),
+        roots,
+        limits: Limits {
+            memory: DEFAULT_BUILD_MEMORY_BYTES,
+            cpu: DEFAULT_BUILD_CPU_PERCENT,
+            tasks: DEFAULT_BUILD_TASKS,
+            disk: DEFAULT_BUILD_DISK_BYTES,
+        },
+        fuse: false,
+        network,
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 1000,
+        group: 1000,
+        workdir: "/build".to_string(),
+        env,
+        init_mode: InitMode::Ephemeral,
+        nesting: NestingSpec {
+            max_depth: 0,
+            max_children: 0,
+            parent: parent_id,
+            disk_pool: 0,
+            build_broker: false,
+        },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use aos_sandbox_core::nesting::child_host_authority_free;
+
+    use super::*;
+
+    const SAMPLE_DRV: &str = concat!(
+        "Derive(",
+        "[(\"out\",\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0\",\"\",\"\")],",
+        "[(\"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc.drv\",[\"out\"])],",
+        "[\"/nix/store/cccccccccccccccccccccccccccccccc-src.tar\"],",
+        "\"x86_64-linux\",",
+        "\"/nix/store/dddddddddddddddddddddddddddddddd-bash/bin/bash\",",
+        "[\"-e\",\"/nix/store/cccccccccccccccccccccccccccccccc-builder.sh\"],",
+        "[(\"NAME\",\"hello-1.0\"),(\"builder\",\"/bin/sh\"),(\"name\",\"hello-1.0\"),(\"note\",\"line1\\nline2\\\"q\\\"\")]",
+        ")"
+    );
+
+    const SAMPLE_FOD: &str = concat!(
+        "Derive(",
+        "[(\"out\",\"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-src.tar.gz\",\"sha256\",\"0000000000000000000000000000000000000000000000000000000000000001\")],",
+        "[],",
+        "[],",
+        "\"x86_64-linux\",",
+        "\"builtin:fetchurl\",",
+        "[],",
+        "[(\"name\",\"src.tar.gz\"),(\"url\",\"https://example.invalid/src.tar.gz\")]",
+        ")"
+    );
+
+    #[test]
+    fn parse_and_round_trip_aterm_derivation() {
+        let drv = Derivation::parse(SAMPLE_DRV).unwrap();
+        assert!(!drv.is_fod());
+        assert_eq!(drv.platform, "x86_64-linux");
+        assert_eq!(drv.args.len(), 2);
+        assert_eq!(drv.env.get("note").unwrap(), "line1\nline2\"q\"");
+        assert_eq!(drv.direct_input_paths().len(), 2);
+
+        let reencoded = drv.to_aterm();
+        let reparsed = Derivation::parse(&reencoded).unwrap();
+        assert_eq!(drv, reparsed);
+    }
+
+    #[test]
+    fn reject_malformed_and_trailing_aterm() {
+        assert!(Derivation::parse("NotDerive()").is_err());
+        assert!(Derivation::parse(&format!("{SAMPLE_DRV} extra")).is_err());
+        assert!(Derivation::parse("Derive([(\"out\",\"/nix/store/a\",\"\",\"\")").is_err());
+    }
+
+    #[test]
+    fn plan_ephemeral_spec_enforces_offline_and_host_authority_free() {
+        let drv = Derivation::parse(SAMPLE_DRV).unwrap();
+        let roots = vec!["/nix/store/cccccccccccccccccccccccccccccccc-src.tar".to_string()];
+        let spec = plan_ephemeral_build_spec(
+            Some(42),
+            &drv,
+            roots.clone(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "private/team-a",
+            true,
+        );
+
+        assert_eq!(spec.init_mode, InitMode::Ephemeral);
+        assert_eq!(spec.nesting.parent, Some(42));
+        assert_eq!(spec.nesting.max_depth, 0);
+        assert_eq!(spec.roots, roots);
+        assert!(spec.network.is_offline());
+        assert!(child_host_authority_free(&spec));
+        assert_eq!(spec.problems(), Vec::new());
+        assert!(
+            spec.env
+                .contains(&("TERRANE_DOMAIN".to_string(), "private/team-a".to_string()))
+        );
+    }
+
+    #[test]
+    fn fod_network_only_enabled_when_explicitly_permitted() {
+        let fod = Derivation::parse(SAMPLE_FOD).unwrap();
+        assert!(fod.is_fod());
+
+        let offline = plan_ephemeral_build_spec(
+            Some(9),
+            &fod,
+            Vec::new(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "public",
+            false,
+        );
+        assert!(offline.network.is_offline());
+        assert_eq!(offline.problems(), Vec::new());
+
+        let online = plan_ephemeral_build_spec(
+            Some(9),
+            &fod,
+            Vec::new(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "public",
+            true,
+        );
+        assert!(!online.network.is_offline());
+        assert!(online.network.dns);
+        assert!(online.network.publish.is_empty());
+        assert!(child_host_authority_free(&online));
+        assert_eq!(online.problems(), Vec::new());
+    }
+}

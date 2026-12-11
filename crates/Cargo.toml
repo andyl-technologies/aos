@@ -112,6 +112,7 @@ members = [
     "release/aos-release-format",
     "release/aos-release-signer",
 
+    "sandbox/aos-build-broker",
     "sandbox/aos-sandbox",
     "sandbox/aos-sandbox-core",
     "sandbox/aos-sbx-init",
@@ -381,6 +382,7 @@ crucible-control-server = { path = "crucible/crucible-control-server" }
 crucible-node-format = { path = "crucible/crucible-node-format" }
 crucible-node-transport = { path = "crucible/crucible-node-transport" }
 crucible-ram = { path = "crucible/crucible-ram" }
+aos-build-broker = { path = "sandbox/aos-build-broker" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sbx-init = { path = "sandbox/aos-sbx-init" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }

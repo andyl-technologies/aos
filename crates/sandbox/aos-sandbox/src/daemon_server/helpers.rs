@@ -193,12 +193,18 @@ pub(crate) fn run_store_sync_helper(
     if !helper_exists(config, "aos-sbx-store") {
         return Ok(());
     }
+    let store_mode = if sbx.spec.nesting.build_broker {
+        "broker"
+    } else {
+        "local"
+    };
     let job = json!({
         "desired": sbx.spec.roots,
         "init": policy.init,
         "base": sbx.spec.base,
         "slot": sbx.meta.slot,
         "uidBase": policy.uid_base,
+        "storeMode": store_mode,
     });
     run_helper(config, &HelperCall::StoreSync(sbx.meta.id), &job, None).map(|_| ())
 }

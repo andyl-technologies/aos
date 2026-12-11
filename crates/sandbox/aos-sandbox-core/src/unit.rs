@@ -91,7 +91,11 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
             "--bind-ro={}:/etc/resolv.conf",
             Runtime::ResolvConf.path(host.id)
         ),
-        format!("--bind={}:/nix/store", Runtime::Store.path(host.id)),
+        if spec.nesting.build_broker {
+            format!("--bind-ro={}:/nix/store", Runtime::Store.path(host.id))
+        } else {
+            format!("--bind={}:/nix/store", Runtime::Store.path(host.id))
+        },
         format!("--bind-ro={}", host.init),
         format!("--bind-ro={}:/mnt", Runtime::Mnt.path(host.id)),
         format!(
@@ -115,6 +119,13 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         args.push(format!(
             "--bind={}:/run/host/sandbox.sock",
             Runtime::ChildSocket.path(host.id)
+        ));
+    }
+
+    if spec.nesting.build_broker {
+        args.push(format!(
+            "--bind={}:/run/host/build.sock",
+            Runtime::BuildSocket.path(host.id)
         ));
     }
 

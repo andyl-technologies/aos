@@ -29,6 +29,18 @@ use serde_json::Value;
 use crate::rootfs::{is_mountpoint, parse_helper_args, read_stdin_json, with_idmap_fsuid};
 use crate::sys::{mount_idmapped_bind, openat2_beneath_no_symlinks};
 
+/// Store staging strategy used by `aos-sbx-store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoreMode {
+    /// Read-only `/nix/store` backed by the host `aos-build-broker`
+    /// (`/run/host/build.sock`), with zero writable `nix-store-upper/` and
+    /// zero `nix-store --dump-db | --load-db` SQLite seeding.
+    Broker,
+    /// Legacy local writable `nix-store-upper/` staging directory.
+    #[default]
+    Local,
+}
+
 /// Parsed job payload for `aos-sbx-store sync`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreSyncJob {
@@ -42,6 +54,9 @@ pub struct StoreSyncJob {
     pub slot: Option<u64>,
     /// Optional host policy `uidBase` (used for idmapped local store mounts).
     pub uid_base: Option<u64>,
+    /// Store mount mode (`Broker` for read-only `/nix/store` + build broker,
+    /// `Local` for legacy writable staging).
+    pub store_mode: StoreMode,
 }
 
 /// Runs the `aos-sbx-store` CLI helper.
@@ -89,6 +104,13 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
     let base = parse_optional_base_store_path(job)?;
     let slot = job.get("slot").and_then(Value::as_u64);
     let uid_base = job.get("uidBase").and_then(Value::as_u64);
+    let store_mode = match job.get("storeMode").and_then(Value::as_str) {
+        Some("broker") => StoreMode::Broker,
+        None | Some("local") => StoreMode::Local,
+        Some(other) => {
+            return Err((2, format!("invalid job.storeMode `{other}`")));
+        }
+    };
 
     Ok(StoreSyncJob {
         desired,
@@ -96,6 +118,7 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         base,
         slot,
         uid_base,
+        store_mode,
     })
 }
 
@@ -238,7 +261,10 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     }
 
     let root_dir = PathBuf::from(Runtime::Root.path(id));
-    let store_dir = prepare_local_store_mounts(id, job, &root_dir)?;
+    let store_dir = match job.store_mode {
+        StoreMode::Broker => prepare_broker_readonly_store_mount(id, job, &root_dir)?,
+        StoreMode::Local => prepare_local_store_mounts(id, job, &root_dir)?,
+    };
     let init_name = job
         .init
         .as_deref()
@@ -302,10 +328,13 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
 
     // Step 4: execute mounts (dependency-first), unmounts (referrer-first),
     // and finally drop obsolete GC roots.
-    let local_uid_first = job
-        .slot
-        .zip(job.uid_base)
-        .map(|(slot, uid_base)| host_uid(uid_base, slot, 0));
+    let local_uid_first = match job.store_mode {
+        StoreMode::Broker => None,
+        StoreMode::Local => job
+            .slot
+            .zip(job.uid_base)
+            .map(|(slot, uid_base)| host_uid(uid_base, slot, 0)),
+    };
 
     for action in actions {
         match action {
@@ -332,7 +361,9 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         }
     }
 
-    seed_local_nix_db(id, &target);
+    if job.store_mode == StoreMode::Local {
+        seed_local_nix_db(id, &target);
+    }
 
     // Step 5: maintain the read-only host profile (`/run/host/profile/{bin,sbin}`)
     // for installed store roots via atomic symlink replacement without mutating
@@ -607,6 +638,85 @@ fn unmount_store_entry(store_dir: &Path, store_path: &str) {
     }
 }
 
+/// Prepares a strictly read-only `/nix/store` staging mount at
+/// `/run/aos-sandbox/<id>/store` for broker-backed sandboxes (`StoreMode::Broker`).
+///
+/// Creates zero writable `nix-store-upper/` directory, performs zero `nixbld`
+/// ownership changes, skips `nix-store --dump-db | --load-db`, and configures
+/// guest `/etc/nix/nix.conf` to speak to the host `aos-build-broker` at
+/// `unix:///run/host/build.sock`.
+fn prepare_broker_readonly_store_mount(
+    id: u64,
+    job: &StoreSyncJob,
+    root_dir: &Path,
+) -> Result<PathBuf, (i32, String)> {
+    let store_stage = PathBuf::from(Runtime::Store.path(id));
+    fs::create_dir_all(&store_stage).map_err(|e| {
+        (
+            1,
+            format!("mkdir broker store stage {}: {e}", store_stage.display()),
+        )
+    })?;
+    let _ = fs::set_permissions(&store_stage, fs::Permissions::from_mode(0o755));
+
+    if !is_mountpoint(&store_stage) {
+        mount_idmapped_bind(&store_stage, &store_stage, None, false, false, false, false)
+            .map_err(|e| (1, format!("bind-mount broker /nix/store stage: {e}")))?;
+        if let Ok(c_dst) = CString::new(store_stage.as_os_str().as_bytes()) {
+            // SAFETY: Setting dedicated shared propagation on the staging mount we own.
+            unsafe {
+                let _ = libc::mount(
+                    std::ptr::null(),
+                    c_dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_PRIVATE,
+                    std::ptr::null(),
+                );
+                let _ = libc::mount(
+                    std::ptr::null(),
+                    c_dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_SHARED,
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+
+    if let Some(init_path) = &job.init
+        && let Some(init_name) = Path::new(init_path).file_name()
+    {
+        let mp = store_stage.join(init_name);
+        if !mp.exists() {
+            let _ = fs::write(&mp, b"");
+        }
+    }
+
+    if root_dir.is_dir() {
+        let uid_first = job
+            .slot
+            .zip(job.uid_base)
+            .map(|(slot, base)| host_uid(base, slot, 0));
+        let write_conf = || -> std::io::Result<()> {
+            fs::create_dir_all(root_dir.join("nix/store"))?;
+            let etc_nix = root_dir.join("etc/nix");
+            fs::create_dir_all(&etc_nix)?;
+            fs::write(
+                etc_nix.join("nix.conf"),
+                b"experimental-features = nix-command flakes\nstore = unix:///run/host/build.sock\n",
+            )?;
+            Ok(())
+        };
+        if let Some(uf) = uid_first {
+            let _ = with_idmap_fsuid(uf, write_conf);
+        } else {
+            let _ = write_conf();
+        }
+    }
+
+    Ok(store_stage)
+}
+
 /// Prepares a writable, XFS-quota-charged `/nix/store` staging mount at
 /// `/run/aos-sandbox/<id>/store` (slave-bound into the container via
 /// `systemd-nspawn --bind=...:/nix/store` so live `store add`/`remove` mounts
@@ -819,7 +929,33 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use super::read_base_roots;
+    use serde_json::json;
+
+    use super::{StoreMode, parse_store_sync_job, read_base_roots};
+
+    #[test]
+    fn parse_store_sync_job_recognizes_broker_and_rejects_unknown_mode() {
+        let broker = parse_store_sync_job(&json!({
+            "desired": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tool"],
+            "storeMode": "broker"
+        }))
+        .expect("broker mode job");
+        assert_eq!(broker.store_mode, StoreMode::Broker);
+
+        let default_job = parse_store_sync_job(&json!({
+            "desired": []
+        }))
+        .expect("default mode job");
+        assert_eq!(default_job.store_mode, StoreMode::Local);
+
+        assert!(
+            parse_store_sync_job(&json!({
+                "desired": [],
+                "storeMode": "invalid"
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn read_base_roots_parses_regular_manifest_and_rejects_symlinks() {

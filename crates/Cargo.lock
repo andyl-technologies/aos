@@ -408,6 +408,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-build-broker"
+version = "0.1.0"
+dependencies = [
+ "aos-sandbox-core",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "clap",
+ "hex",
+ "http",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "terrane-catalog",
+ "terrane-core",
+ "terrane-index",
+ "terrane-nar",
+ "terrane-surfaces",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "aos-build-client"
 version = "0.1.0"
 dependencies = [

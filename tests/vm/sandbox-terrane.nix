@@ -258,9 +258,10 @@ in
       run_as("alice", "aos-sandbox start seeded")
       assert run_as("alice", "aos-sandbox exec seeded -- cat /work/data.txt").strip() == "v2"
       assert run_as("alice", "aos-sandbox exec seeded -- /work/tool.sh").strip() == "tool-ran-v2"
-      # Verify guest systemd PID 1 + in-sandbox nix-daemon.socket (zero host proxy unit)!
+      # Verify guest systemd PID 1 and zero guest or host-proxy nix-daemon!
       assert run_as("alice", "aos-sandbox exec seeded -- cat /proc/1/comm").strip() == "systemd"
-      assert run_as("alice", "aos-sandbox exec seeded -- systemctl is-active nix-daemon.socket").strip() == "active"
+      fail_as("alice", "aos-sandbox exec seeded -- systemctl is-active --quiet nix-daemon.socket")
+      fail_as("alice", "aos-sandbox exec seeded -- systemctl is-active --quiet nix-daemon.service")
       vm.fail("systemctl is-active --quiet 'aos-sandbox-*-nix.service'")
       # Verify `/nix/store` is writable inside `StoreMode::Local` (charged to sandbox XFS quota)
       # and isolated from the host `/nix/store`!

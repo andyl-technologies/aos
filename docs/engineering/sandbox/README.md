@@ -9,7 +9,9 @@ one CLI.
 The design is specified as a Lean model, which
 [Formal model](formal-model.md) describes. Native integration with Terrane
 content-addressed trees is described in
-[Terrane integration](terrane-integration.md). The model is the reference an
+[Terrane integration](terrane-integration.md), and hierarchical nesting,
+ephemeral direct-PID-1 build workers, and the zero-`nix-daemon` build broker
+are described in [Build broker and nesting](build-broker.md). The model is the reference an
 implementation is built from: it fixes every schema, path, unit property,
 `systemd-nspawn` argument, firewall rule, wire message, command-line form,
 helper invocation, and daemon procedure, and proves the properties below.

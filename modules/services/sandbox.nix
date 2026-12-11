@@ -29,21 +29,24 @@
 
   # Build a tailored sandbox base root tree via `pkgs.mkSandboxBase` for any
   # declarative sandbox that requests host-time `packages` or `modules`.
-  tailoredBaseFor = name: sbx:
+  tailoredBaseDrvFor = name: sbx:
     if sbx.packages != [] || sbx.modules != []
-    then "${pkgs.mkSandboxBase {
-      name = "aos-sandbox-${name}";
-      packages = sbx.packages;
-      modules = sbx.modules;
-    }}"
-    else "${pkgs.aos-sandbox-base}";
+    then
+      pkgs.mkSandboxBase {
+        name = "aos-sandbox-${name}";
+        packages = sbx.packages;
+        modules = sbx.modules;
+      }
+    else pkgs.aos-sandbox-base;
 
-  tailoredBases = lib.mapAttrs tailoredBaseFor enabledSandboxes;
+  tailoredBaseDrvs = lib.mapAttrs tailoredBaseDrvFor enabledSandboxes;
+  baseDrvsWithContext = lib.unique ([pkgs.aos-sandbox-base] ++ builtins.attrValues tailoredBaseDrvs);
+  tailoredBases = lib.mapAttrs (_: drv: builtins.unsafeDiscardStringContext "${drv}") tailoredBaseDrvs;
 
   sanitizeStem = raw: let
     base = builtins.baseNameOf (builtins.toString raw);
     stripped = lib.removeSuffix ".nix" base;
-    chars = lib.stringToCharacters stripped;
+    chars = builtins.genList (i: builtins.substring i 1 stripped) (builtins.stringLength stripped);
     clean = lib.concatStrings (map (c:
       if builtins.match "[A-Za-z0-9._-]" c != null
       then c
@@ -88,8 +91,13 @@ in {
       ]
       ++ lib.optional cfg.terrane.enable pkgs.terrane;
 
+    # Keep configured sandbox base root trees in the host toplevel closure while
+    # passing context-free store paths into the native effect graph.
+    environment.etc."aos/sandbox/base-closures".text =
+      lib.concatStringsSep "\n" (map (drv: "${drv}") baseDrvsWithContext) + "\n";
+
     aos.sandbox.bases = lib.mkDefault (
-      lib.unique (["${pkgs.aos-sandbox-base}"] ++ builtins.attrValues tailoredBases)
+      lib.unique ([(builtins.unsafeDiscardStringContext "${pkgs.aos-sandbox-base}")] ++ builtins.attrValues tailoredBases)
     );
 
     aos.sandbox._resolvedSandboxBases = tailoredBases;

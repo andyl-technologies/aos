@@ -62,9 +62,10 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Init` | PID 1's replies, control messages, exit statuses, and a command's environment. |
 | `Sandbox.Report` | Phase observation, status fields, journals, and the audit record's fields. |
 | `Sandbox.Disclosure` | Multi-tenant observational non-interference (`listView`, `statusView`), cross-owner firewall isolation, and secret-value non-disclosure. |
+| `Sandbox.Nesting` | Hierarchical sandbox nesting: monotonic depth/child/disk/resource/network/domain attenuation, zero host authority on child sockets, strict subtree visibility, and bottom-up cascade teardown ordering. |
 | `Sandbox.Programs` | Table of all 10 binaries, their identities, specifying modules, vector commands, and capability-separation theorems (mechanically checked against the tree). |
 | `SandboxAudit` | Fails the build when any `Sandbox` declaration (including `_private` helpers) depends on a nonstandard axiom. |
-| `Reference` | The JSON schemas of the spec and policy, and the 32 reference commands. Translation only; not audited. |
+| `Reference` | The JSON schemas of the spec and policy, and the 33 reference commands. Translation only; not audited. |
 | `Main` | `sandbox-model`, the executable reference model. |
 
 ## What is proved

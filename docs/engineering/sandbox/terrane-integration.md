@@ -61,49 +61,33 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
   sandbox's project quota) and prune obsolete commit directories automatically
   on refresh, detach, and stop.
 
-## Unified local `/nix/store`, guest `systemd` PID 1, and in-sandbox `nix-daemon`
+## Unified read-only `/nix/store`, guest `systemd` PID 1, and `aos-build-broker`
 
-Every sandbox uses one unified, self-contained Nix store model and boots guest
-`systemd` as PID 1 — there is no host `nix-daemon` proxy (`aos-sbx-nixproxy` is
-retired) and no `--store` mode switching:
+Sandboxes run with zero `nix-daemon` inside the guest (`aos-sandbox-nix-daemon`,
+`nix-daemon.service`, and `nixbld1..32` are retired) and no host `nix-daemon`
+proxy (`aos-sbx-nixproxy` is retired). See [Build broker and nesting](build-broker.md)
+for the complete zero-`nix-daemon` execution architecture.
 
-- **Static seccomp trampoline + guest `systemd` PID 1.** `aos-sbx-init`
+- **Static seccomp trampoline + two PID 1 modes.** `aos-sbx-init`
   (statically linked with `allowedReferences = []`) installs the 3-rule BPF
-  seccomp filter first, forks its `exec.sock` (FD 3) command/PTY agent into
-  `/sys/fs/cgroup/aos-agent.scope` (preventing cgroupv2 `EBUSY` on root
-  `cgroup.subtree_control`), closes FD 3, and `execve`s `/lib/systemd/systemd`
-  as PID 1. `systemd-nspawn` runs with `--notify-ready=yes` (host `Type=notify`
-  waits until guest `multi-user.target` is ready) and
-  `--kill-signal=SIGRTMIN+3` (clean guest `poweroff.target` on `stop`).
-- **Multi-user guest services and in-sandbox `nix-daemon`.** The default base
-  root tree (`pkgs.aos-sandbox-base`) ships `root`, `sandbox` (UID 1000),
-  `systemd-journal`, `nixbld1..32` (UIDs 30001..30032, group `nixbld` GID
-  30000), and `nobody`, alongside `systemd-journald` and socket-activated
-  `nix-daemon.socket` / `nix-daemon.service`. `nix-daemon.service` runs under
-  `PrivateMounts=yes` via `aos-sandbox-nix-daemon`, which unmounts container
-  `/proc/*` submounts only inside its private mount namespace and launches
-  `nix-daemon` inside an identity-mapped (`0..65535`) child user namespace so
-  per-derivation `sandbox = true` builds (`sandbox-fallback = false`,
-  `build-users-group = nixbld`) can mount isolated per-build `procfs` and
-  configure loopback inside their own nested build namespaces while keeping
-  outer sandbox `/proc` masks intact, `CAP_NET_ADMIN` absent on the sandbox's
-  outer network namespace, and all seccomp rules (`NETLINK_NETFILTER` blocked)
-  enforced.
-- **Writable XFS-quota `/nix/store` + live closure propagation.**
-  `aos-sbx-store` mounts a writable, XFS-quota-charged `/nix/store` staging
-  directory (`/run/aos-sandbox/<id>/store`, owned by container `0:30000` mode
-  `1775`, slave-bound into the container via `--bind=...:/nix/store`), mounts
-  registered read-only closure dependencies and base closures
-  (`/etc/aos-sandbox-roots`) underneath it with `MS_SHARED` live propagation,
-  seeds `/nix/var/nix/db/db.sqlite`, and **never binds the host `nix-daemon`
-  socket** (proved unconditionally in `Sandbox.Unit.argv_no_host_nix_daemon`).
-- All in-sandbox builds execute inside the sandbox's own cgroup (`MemoryMax`,
-  `CPUQuota`, `TasksMax`), XFS project quota (`maxDisk`), and network namespace
-  (`nftables` egress rules, including Fixed-Output Derivations). Nothing a
-  sandbox builds can mutate the host `/nix/store`, and removing the sandbox
-  reclaims 100% of un-promoted transient build artifacts immediately.
-- Outputs that should outlive the sandbox are promoted explicitly to Terrane
-  (`aos sandbox export terrane`) or immutable workspace exports.
+  seccomp filter first. In `InitMode::Systemd`, it forks its `exec.sock` (FD 3)
+  command/PTY agent into `/sys/fs/cgroup/aos-agent.scope` and `execve`s
+  `/lib/systemd/systemd` as PID 1. In `InitMode::Ephemeral` (`--ephemeral`),
+  it remains PID 1, signals `READY=1` directly over `NOTIFY_SOCKET`, and serves
+  build commands with minimal startup overhead.
+- **Host build broker (`/run/host/build.sock`).** Guest `/etc/nix/nix.conf`,
+  `/etc/systemd/system.conf`, `/etc/profile`, `apply-host-config`, and
+  `host-config-ctl` route Nix commands to `NIX_REMOTE=unix:///run/host/build.sock`,
+  served by `aos-build-broker` with an immutable per-sandbox `BuildScope` and
+  host-side `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` output promotion.
+- **Scoped read-only `/nix/store` + per-domain Terrane caches.**
+  `aos-sbx-store` supports `StoreMode::Broker` (strictly read-only `/nix/store`
+  without writable `nix-store-upper/` or SQLite DB seeding), and
+  `scoped_store.rs` synthesizes reference-closed `.trnindex` views over
+  per-domain `(terrane-cached, terrane-seal)` pairs (`domains/public`,
+  `domains/private/<name>`). `Sandbox.Unit.argv_no_host_nix_daemon` continues
+  to guarantee that the legacy host `/nix/var/nix/daemon-socket/socket` is
+  never bound into any sandbox.
 
 ## Formal invariants
 

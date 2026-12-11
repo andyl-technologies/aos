@@ -1,10 +1,12 @@
 ##! aos-sandbox-guest — Native AOS guest integration package for local sandboxes.
 ##!
-##! Provides the sandbox guest helper scripts (`aos-sandbox-nix-daemon`,
-##! `sandbox-setup`, `apply-host-config`, `host-config-ctl`) and the native AOS
-##! package module (`_aos-sandbox-guest/module.nix`) declaring guest identities, configuration
+##! Provides the sandbox guest helper scripts (`sandbox-setup`,
+##! `apply-host-config`, `host-config-ctl`) and the native AOS package module
+##! (`_aos-sandbox-guest/module.nix`) declaring guest identities, configuration
 ##! files, container-native systemd units, and bootstrap services through the
-##! standard AOS abilities/effects layer.
+##! standard AOS abilities/effects layer. Guest Nix invocations route through
+##! the host `aos-build-broker` at `/run/host/build.sock` (zero guest
+##! `nix-daemon`).
 {
   lib,
   mkDerivation,
@@ -16,10 +18,8 @@
   dbus,
   findutils,
   nix,
-  sed,
   service-management,
   systemd,
-  util-linux,
 }:
 mkDerivation {
   pname = "aos-sandbox-guest";
@@ -61,8 +61,6 @@ mkDerivation {
     bash
     coreutils
     findutils
-    sed
-    util-linux
     nix
     apm
     systemd
@@ -73,59 +71,7 @@ mkDerivation {
       name = "install";
       script = ''
         set -eu
-        mkdir -p "$out/bin" "$out/libexec/aos-sandbox-guest"
-
-        cat > "$out/bin/aos-sandbox-nix-daemon" << 'EOF'
-        #!${bash}/bin/bash
-        set -eu
-
-        export PATH="${util-linux}/bin:${coreutils}/bin:${sed}/bin:${nix}/bin:/usr/bin:/bin"
-
-        # Unmount all container-userns /proc/* submounts inside nix-daemon's
-        # PrivateMounts=yes namespace (including /proc/kmsg and
-        # /proc/sys/kernel/random/boot_id) so Linux's mnt_already_visible()
-        # permits per-derivation CLONE_NEWPID procfs mounts (`sandbox = true`).
-        # Other sandbox processes keep their masked /proc view untouched.
-        for pass in 1 2; do
-          for m in $(sed -n 's|^[^ ]* [^ ]* [^ ]* [^ ]* \(/proc/[^ ]*\) .*|\1|p' /proc/self/mountinfo | sort -ru); do
-            umount -l "$m" 2>/dev/null || true
-          done
-        done
-        rem="$(sed -n 's|^[^ ]* [^ ]* [^ ]* [^ ]* \(/proc/[^ ]*\) .*|\1|p' /proc/self/mountinfo || true)"
-        if [ -n "$rem" ]; then
-          echo "aos-sandbox-nix-daemon: remaining /proc submounts: $rem" >&2
-        fi
-
-        # Spawn nix-daemon in an identity-mapped child user namespace (0..65535) so
-        # per-derivation CLONE_NEWNET build sandboxes can bring up loopback `lo`
-        # while CAP_NET_ADMIN remains absent on the sandbox's outer network namespace
-        # and all seccomp filters (including NETLINK_NETFILTER denial) stay enforced.
-        fifo="/run/nix-daemon-userns.fifo"
-        rm -f "$fifo"
-        mkfifo -m 0600 "$fifo"
-
-        unshare -U --keep-caps ${bash}/bin/bash -c 'read _ < "$1"; rm -f "$1"; export LISTEN_PID=$$; exec "$2" --daemon' _ "$fifo" "${nix}/bin/nix-daemon" &
-        child=$!
-
-        self_ns="$(readlink /proc/$$/ns/user)"
-        i=0
-        while [ "$i" -lt 200 ]; do
-          child_ns="$(readlink "/proc/$child/ns/user" 2>/dev/null || true)"
-          if [ -n "$child_ns" ] && [ "$child_ns" != "$self_ns" ]; then
-            break
-          fi
-          sleep 0.01
-          i=$((i + 1))
-        done
-
-        printf '0 0 65536\n' > "/proc/$child/uid_map"
-        printf '0 0 65536\n' > "/proc/$child/gid_map"
-        printf 'go\n' > "$fifo"
-
-        trap 'kill -TERM "$child" 2>/dev/null || true' TERM INT
-        wait "$child"
-        EOF
-        chmod 0755 "$out/bin/aos-sandbox-nix-daemon"
+        mkdir -p "$out/libexec/aos-sandbox-guest"
 
         cat > "$out/libexec/aos-sandbox-guest/sandbox-setup" << 'EOF'
         #!${bash}/bin/bash
@@ -137,9 +83,7 @@ mkDerivation {
           /var/tmp \
           /var/empty \
           /run/user/0 \
-          /run/user/1000 \
-          /nix/var/nix/daemon-socket \
-          /nix/var/nix/builds
+          /run/user/1000
         chmod 1777 /tmp /var/tmp
         chmod 0755 /root /home /home/sandbox
         chown 1000:1000 /home/sandbox
@@ -159,7 +103,11 @@ mkDerivation {
 
         export PATH="${apm}/bin:${nix}/bin:${coreutils}/bin:${findutils}/bin:/usr/bin:/bin"
         export AOS_RUNTIME="container"
-        export NIX_REMOTE="local"
+        if [ -S /run/host/build.sock ]; then
+          export NIX_REMOTE="unix:///run/host/build.sock"
+        else
+          export NIX_REMOTE="local"
+        fi
         unset AOS_CONTAINER_READ_ONLY
 
         config_dir="/run/host/config/modules"
@@ -234,7 +182,11 @@ mkDerivation {
 
         export PATH="${apm}/bin:${nix}/bin:${coreutils}/bin:/usr/bin:/bin"
         export AOS_RUNTIME="container"
-        export NIX_REMOTE="local"
+        if [ -S /run/host/build.sock ]; then
+          export NIX_REMOTE="unix:///run/host/build.sock"
+        else
+          export NIX_REMOTE="local"
+        fi
         unset AOS_CONTAINER_READ_ONLY
 
         worktree="/var/lib/aos/config/modules.d"
