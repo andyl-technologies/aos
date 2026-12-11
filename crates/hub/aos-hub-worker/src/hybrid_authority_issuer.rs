@@ -293,9 +293,10 @@ impl HybridAuthorityIssuer {
         };
         let bytes = sign_issuer_reply(&signer, &control, reply)?;
         let final_observation = clock.observe()?;
+        // Persist post-signing clock advances so they survive Durable Object
+        // eviction and cannot regress across restarts.
+        persist_clock_floor(&storage, final_observation.observed_at).await?;
         validate_request_deadline(&control, final_observation)?;
-        // No application await follows this observation. Its hosted clock and
-        // continuation bound remains part of explicit operator qualification.
         if let Some(expiry) = lease_expiry {
             ensure!(
                 final_observation

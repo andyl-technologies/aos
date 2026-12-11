@@ -189,6 +189,25 @@ impl<B: Backend> Backend for TimingBackend<B> {
         result
     }
 
+    async fn migrate_schema_window(
+        &self,
+        window: super::schema_lineage::ServingVersionWindow,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let result = self.inner.migrate_schema_window(window).await;
+        self.timings.record("migrate_schema_window", "", started);
+        result
+    }
+
+    async fn acquire_backfill_lock(
+        &self,
+    ) -> Result<Option<Box<dyn super::MigrationBackfillGuard>>> {
+        let started = Instant::now();
+        let result = self.inner.acquire_backfill_lock().await;
+        self.timings.record("acquire_backfill_lock", "", started);
+        result
+    }
+
     async fn execute_insert(&self, sql: &str, params: &[Value]) -> Result<i64> {
         let started = Instant::now();
         let r = self.inner.execute_insert(sql, params).await;

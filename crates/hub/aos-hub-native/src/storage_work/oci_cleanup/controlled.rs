@@ -80,16 +80,27 @@ async fn existing_database(url: &str) -> Result<Database> {
         SqlxBackend::connect_sqlite_read_only(path).await?
     };
     let versions = backend
-        .query("SELECT version FROM schema_version", &[])
-        .await?;
+        .query("SELECT version FROM schema_version LIMIT 2", &[])
+        .await?
+        .into_iter()
+        .map(|row| row.get::<i64>(0))
+        .collect::<Result<Vec<_>>>()?;
     let identities = backend
-        .query("SELECT identity FROM hub_schema_identity", &[])
-        .await?;
+        .query("SELECT identity FROM hub_schema_identity LIMIT 2", &[])
+        .await?
+        .into_iter()
+        .map(|row| row.get::<String>(0))
+        .collect::<Result<Vec<_>>>()?;
+    let window = aos_hub_db::backend::schema_lineage::ServingVersionWindow::from_env()?;
+    let admission = aos_hub_db::backend::schema_lineage::admit_serving_window(
+        false,
+        &versions,
+        &identities,
+        window,
+    )
+    .context("controlled pair existing schema differs")?;
     ensure!(
-        versions.len() == 1
-            && versions[0].get::<i64>(0)? == aos_hub_db::db::MIGRATIONS.len() as i64
-            && identities.len() == 1
-            && identities[0].get::<String>(0)? == aos_hub_db::db::SCHEMA_IDENTITY,
+        window.admits_settled(admission.applied),
         "controlled pair existing schema differs"
     );
     let db = Database::attach(Box::new(backend));

@@ -54,6 +54,49 @@ pub(crate) enum Command {
         /// Owner-private file containing the existing storage control HMAC key.
         #[arg(long, env = "HUB_STORAGE_WORK_KEY_FILE")]
         storage_work_key_file: PathBuf,
+        /// Optional base URL of the dedicated Native or Worker authority issuer.
+        #[arg(
+            long,
+            env = "HUB_AUTHORITY_ISSUER_URL",
+            requires_all = [
+                "issuer_installation_file",
+                "issuer_publisher_key_file",
+                "issuer_key_id",
+                "issuer_public_key_file",
+            ]
+        )]
+        issuer_url: Option<String>,
+        /// JSON file containing the immutable `IssuerInstallation` for the live issuer.
+        #[arg(
+            long,
+            env = "HUB_AUTHORITY_ISSUER_INSTALLATION_FILE",
+            requires = "issuer_url"
+        )]
+        issuer_installation_file: Option<PathBuf>,
+        /// Owner-private file containing the publisher HMAC key for the live issuer.
+        #[arg(
+            long,
+            env = "HUB_AUTHORITY_PUBLISHER_KEY_FILE",
+            requires = "issuer_url"
+        )]
+        issuer_publisher_key_file: Option<PathBuf>,
+        /// Key ID of the live issuer's pinned Ed25519 signing key.
+        #[arg(long, env = "HUB_AUTHORITY_ISSUER_KEY_ID", requires = "issuer_url")]
+        issuer_key_id: Option<String>,
+        /// File containing the live issuer's pinned Ed25519 verifying key hex.
+        #[arg(
+            long,
+            env = "HUB_AUTHORITY_ISSUER_PUBLIC_KEY_FILE",
+            requires = "issuer_url"
+        )]
+        issuer_public_key_file: Option<PathBuf>,
+        /// Qualified absolute clock uncertainty in seconds for issuer reply verification.
+        #[arg(
+            long,
+            env = "HUB_AUTHORITY_CLOCK_UNCERTAINTY_SECS",
+            default_value_t = 2
+        )]
+        issuer_clock_uncertainty_secs: i64,
     },
     /// Run the hub server.
     Serve(Box<ServeArgs>),
@@ -888,6 +931,9 @@ pub(crate) struct ServeArgs {
     /// HMAC key shared with the hybrid Worker ingress.
     #[arg(long, env = "HUB_HYBRID_INGRESS_KEY_FILE")]
     pub(crate) hybrid_ingress_key_file: Option<PathBuf>,
+    /// Optional previous hybrid ingress HMAC key file retained during secret rotation.
+    #[arg(long, env = "HUB_HYBRID_INGRESS_PREVIOUS_KEY_FILE")]
+    pub(crate) hybrid_ingress_previous_key_file: Option<PathBuf>,
     /// HTTPS origin of the hybrid Worker storage executor.
     #[arg(long, env = "HUB_HYBRID_WORKER_URL")]
     pub(crate) hybrid_worker_url: Option<String>,

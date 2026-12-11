@@ -169,11 +169,12 @@ impl FrontTransport for HttpFront {
             response.status().as_u16(),
             response.headers(),
             response.body().len(),
-        ) {
+        ) && let Some(store_key) = cache_store_key(key, response.headers())
+        {
             self.cache
                 .lock()
                 .unwrap()
-                .insert(key.to_owned(), (self.now + age, response.clone()));
+                .insert(store_key.to_owned(), (self.now + age, response.clone()));
         }
         Ok(())
     }
@@ -194,7 +195,7 @@ fn key(headers: &HeaderMap) -> Option<String> {
     request_key(
         "deployment",
         "asset-build",
-        BrowseCacheRevision::from_headers(headers),
+        BrowseCacheRevision::default(),
         &Method::GET,
         &url::Url::parse("https://public.invalid/example/-/packages").unwrap(),
         headers,
@@ -613,4 +614,224 @@ fn browse_cache_keys_vary_by_publication_and_visibility_revision_and_refuse_priv
         Some("public, max-age=10"),
         false,
     ));
+}
+
+#[tokio::test]
+async fn hybrid_front_cache_ignores_client_headers_hits_stored_and_invalidates_on_bump() {
+    // 1. Untrusted client-supplied revision headers cannot fragment cache keys
+    //    and are classified as internal headers to strip before origin proxy.
+    let url = url::Url::parse("https://public.invalid/example/-/packages").unwrap();
+    let trusted_v1 = BrowseCacheRevision {
+        publication: Some("kv-pub-1"),
+        visibility: Some("kv-vis-1"),
+    };
+    let clean_headers = HeaderMap::new();
+    let mut spoofed_headers = HeaderMap::new();
+    spoofed_headers.insert(
+        PUBLICATION_REVISION_HEADER,
+        "attacker-pub-999".parse().unwrap(),
+    );
+    spoofed_headers.insert(
+        VISIBILITY_REVISION_HEADER,
+        "attacker-vis-999".parse().unwrap(),
+    );
+
+    assert!(is_internal_revision_header(PUBLICATION_REVISION_HEADER));
+    assert!(is_internal_revision_header("X-AOS-PUBLICATION-REVISION"));
+    assert!(is_internal_revision_header(VISIBILITY_REVISION_HEADER));
+    assert!(is_internal_revision_header("X-AOS-VISIBILITY-REVISION"));
+    assert!(!is_internal_revision_header("accept"));
+
+    let key_clean = request_key(
+        "deployment",
+        "asset-build",
+        trusted_v1,
+        &Method::GET,
+        &url,
+        &clean_headers,
+    )
+    .unwrap();
+    let key_spoofed = request_key(
+        "deployment",
+        "asset-build",
+        trusted_v1,
+        &Method::GET,
+        &url,
+        &spoofed_headers,
+    )
+    .unwrap();
+    assert_eq!(
+        key_clean, key_spoofed,
+        "client-supplied revision headers must not fragment or poison cache keys"
+    );
+
+    // 2. Origin responses carrying trusted public revision headers store under
+    //    the exact lookup key so subsequent read_cache hits without re-hitting origin.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_route = Arc::clone(&calls);
+    let app = Router::new()
+        .route(
+            "/rev-public",
+            get(move || {
+                let calls = Arc::clone(&calls_route);
+                async move {
+                    let count = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        [
+                            ("cache-control", "public, max-age=3600, immutable"),
+                            (PUBLICATION_REVISION_HEADER, "etag-v1"),
+                            (VISIBILITY_REVISION_HEADER, "public"),
+                        ],
+                        format!("public-body-{count}"),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/rev-private",
+            get(|| async {
+                (
+                    [
+                        ("cache-control", "public, max-age=3600, immutable"),
+                        (VISIBILITY_REVISION_HEADER, "private"),
+                    ],
+                    "must-not-cache",
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cache: Cache = Arc::new(Mutex::new(BTreeMap::new()));
+    let shield = OriginShield::new(ShieldLimits::default());
+    let mut first_transport = HttpFront {
+        address,
+        path: "/rev-public",
+        cache: Arc::clone(&cache),
+        now: 100,
+        cache_unavailable: false,
+    };
+    let first = dispatch(
+        &mut first_transport,
+        &shield,
+        OriginClass::Browse,
+        "client",
+        Some(&key_clean),
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.body(), b"public-body-1");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent read under the same trusted revision MUST hit the cache.
+    let mut second_transport = HttpFront {
+        address,
+        path: "/rev-public",
+        cache: Arc::clone(&cache),
+        now: 105,
+        cache_unavailable: false,
+    };
+    let second = dispatch(
+        &mut second_transport,
+        &shield,
+        OriginClass::Browse,
+        "client",
+        Some(&key_clean),
+        105,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.body(), b"public-body-1");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "written cache entry with origin revision headers must be hit by read_cache"
+    );
+
+    // 3. A server-side revision bump produces a new key and misses the old entry.
+    let trusted_v2 = BrowseCacheRevision {
+        publication: Some("kv-pub-2"),
+        visibility: Some("kv-vis-1"),
+    };
+    let key_v2 = request_key(
+        "deployment",
+        "asset-build",
+        trusted_v2,
+        &Method::GET,
+        &url,
+        &clean_headers,
+    )
+    .unwrap();
+    assert_ne!(key_clean, key_v2);
+    let mut third_transport = HttpFront {
+        address,
+        path: "/rev-public",
+        cache: Arc::clone(&cache),
+        now: 110,
+        cache_unavailable: false,
+    };
+    let third = dispatch(
+        &mut third_transport,
+        &shield,
+        OriginClass::Browse,
+        "client",
+        Some(&key_v2),
+        110,
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.body(), b"public-body-2");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "revision bump must miss the stale cache entry"
+    );
+
+    // Origin response marked visibility=private is never stored.
+    let mut private_headers = HeaderMap::new();
+    private_headers.insert(VISIBILITY_REVISION_HEADER, "private".parse().unwrap());
+    assert!(cache_store_key(&key_clean, &private_headers).is_none());
+
+    server.abort();
+}
+
+#[test]
+fn browse_purge_keys_match_active_kv_revisions_instead_of_default() {
+    let origin = url::Url::parse("https://hub.example.test").unwrap();
+    let revision = BrowseCacheRevision {
+        publication: Some("reg-rev-42"),
+        visibility: Some("inst-rev-9"),
+    };
+
+    let purge_keys = registry_browse_purge_keys(&origin, "dep-1", "demo", revision);
+    let expected_root = browse_cache_key_url(
+        url::Url::parse("https://hub.example.test/").unwrap(),
+        "dep-1",
+        BrowseCacheRevision {
+            publication: None,
+            visibility: Some("inst-rev-9"),
+        },
+    );
+    let expected_packages = browse_cache_key_url(
+        url::Url::parse("https://hub.example.test/demo/-/packages").unwrap(),
+        "dep-1",
+        revision,
+    );
+    let wrong_default_packages = browse_cache_key_url(
+        url::Url::parse("https://hub.example.test/demo/-/packages").unwrap(),
+        "dep-1",
+        BrowseCacheRevision::default(),
+    );
+
+    assert_eq!(purge_keys[0], expected_root);
+    assert_eq!(
+        instance_browse_purge_key(&origin, "dep-1", revision.visibility),
+        expected_root
+    );
+    assert!(purge_keys.contains(&expected_packages));
+    assert!(!purge_keys.contains(&wrong_default_packages));
 }

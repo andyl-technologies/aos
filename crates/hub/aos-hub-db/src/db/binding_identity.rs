@@ -239,8 +239,8 @@ impl Database {
         self.backend
             .execute(
                 "INSERT INTO binding_identity_reservations(stable_id, reservation_id, reserved_at)
-             SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
-               SELECT 1 FROM binding_identity_reservations WHERE stable_id = ?1)",
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(stable_id) DO NOTHING",
                 &vals![stable_id, reservation_id, reserved_at],
             )
             .await?;

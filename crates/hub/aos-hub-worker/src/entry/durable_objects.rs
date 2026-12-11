@@ -609,7 +609,16 @@ impl HubDb {
         }
 
         let backend = crate::sqldobackend::SqlDoBackend::new(self.state.storage());
-        crate::sqldobackend::ensure_migrated(&backend).await?;
+        let max_compat = self
+            .env
+            .var(aos_hub_db::backend::schema_lineage::MAX_COMPATIBLE_SCHEMA_VERSION_ENV)
+            .ok()
+            .map(|value| value.to_string());
+        let window =
+            aos_hub_db::backend::schema_lineage::ServingVersionWindow::from_max_compatible_str(
+                max_compat.as_deref(),
+            )?;
+        crate::sqldobackend::ensure_migrated_with_window(&backend, window).await?;
         *migrated = true;
         Ok(())
     }

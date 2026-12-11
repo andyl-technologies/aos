@@ -81,19 +81,28 @@ pub async fn open_existing(url: &str) -> Result<Database> {
         SqlxBackend::connect_sqlite_read_only(path).await?
     };
     let versions = backend
-        .query("SELECT version FROM schema_version", &[])
-        .await?;
-    ensure!(
-        versions.len() == 1
-            && versions[0].get::<i64>(0)? == aos_hub_db::db::MIGRATIONS.len() as i64,
-        "operator database schema version differs"
-    );
+        .query("SELECT version FROM schema_version LIMIT 2", &[])
+        .await?
+        .into_iter()
+        .map(|row| row.get::<i64>(0))
+        .collect::<Result<Vec<_>>>()?;
     let identities = backend
-        .query("SELECT identity FROM hub_schema_identity", &[])
-        .await?;
+        .query("SELECT identity FROM hub_schema_identity LIMIT 2", &[])
+        .await?
+        .into_iter()
+        .map(|row| row.get::<String>(0))
+        .collect::<Result<Vec<_>>>()?;
+    let window = aos_hub_db::backend::schema_lineage::ServingVersionWindow::from_env()?;
+    let admission = aos_hub_db::backend::schema_lineage::admit_serving_window(
+        false,
+        &versions,
+        &identities,
+        window,
+    )
+    .context("operator database schema lineage or version differs")?;
     ensure!(
-        identities.len() == 1 && identities[0].get::<String>(0)? == aos_hub_db::db::SCHEMA_IDENTITY,
-        "operator database schema identity differs"
+        window.admits_settled(admission.applied),
+        "operator database schema version differs"
     );
     let database = Database::attach(Box::new(backend));
     database.validate_binding_identity_reservations().await?;

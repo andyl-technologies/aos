@@ -1302,3 +1302,111 @@ async fn already_written_ledger_revision_reconciles_issuer_reservation_cleanly()
         .unwrap()
     );
 }
+
+#[tokio::test]
+async fn reconcile_already_written_initial_install_binds_gen1_and_refuses_advanced_ledger() {
+    let gen1 = publication();
+    let mut journal = MemoryJournal::default();
+    let authority_str = gen1.authority.authority_id.as_str();
+    let installation_key = format!("authority/{authority_str}/issuer-installation");
+    let installation = serde_json::json!({
+        "format_version": 1,
+        "issuer_resource_id": "issuer-1",
+        "runtime_identity": DEPLOYMENT,
+        "authority": gen1.authority,
+        "executor_identity": EXECUTOR,
+    });
+    let domain_key = "issuer-resource-domain-v1";
+    let domain = serde_json::json!({
+        "resource": "issuer-1",
+        "runtime": DEPLOYMENT,
+        "namespace": NAMESPACE,
+        "executor": EXECUTOR,
+    });
+    let op_key = format!("authority/{authority_str}/issuer-control/1");
+    let receipt_val = serde_json::json!({
+        "operation_digest": "a".repeat(64),
+        "registry_predecessor": null,
+    });
+
+    // Before gen1 is written to the ledger, returns Ok(false) so normal handle() runs.
+    assert!(
+        !reconcile_already_written_initial_install(
+            &mut journal,
+            &gen1,
+            NAMESPACE,
+            EXECUTOR,
+            &installation_key,
+            &installation,
+            domain_key,
+            &domain,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Write gen1 directly via `/control` (without an issuer installation pin).
+    publish(&mut journal, gen1.clone(), 100).await;
+    assert!(!journal.values.contains_key(&installation_key));
+
+    // Initial issuer Install reconciles gen1 and atomically pins installation/domain/op.
+    assert!(
+        reconcile_already_written_initial_install(
+            &mut journal,
+            &gen1,
+            NAMESPACE,
+            EXECUTOR,
+            &installation_key,
+            &installation,
+            domain_key,
+            &domain,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(journal.values.get(&installation_key), Some(&installation));
+    assert_eq!(journal.values.get(domain_key), Some(&domain));
+    assert_eq!(journal.values.get(&op_key), Some(&receipt_val));
+
+    // Exact replay is idempotent.
+    assert!(
+        reconcile_already_written_initial_install(
+            &mut journal,
+            &gen1,
+            NAMESPACE,
+            EXECUTOR,
+            &installation_key,
+            &installation,
+            domain_key,
+            &domain,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Once the ledger advances to gen2, initial install reconciliation fails closed.
+    let gen2 = next_state(&gen1, StorageAuthorityAdmissionState::Blocked);
+    publish(&mut journal, gen2, 101).await;
+    assert!(
+        reconcile_already_written_initial_install(
+            &mut journal,
+            &gen1,
+            NAMESPACE,
+            EXECUTOR,
+            &installation_key,
+            &installation,
+            domain_key,
+            &domain,
+            &op_key,
+            &receipt_val,
+        )
+        .await
+        .is_err()
+    );
+}

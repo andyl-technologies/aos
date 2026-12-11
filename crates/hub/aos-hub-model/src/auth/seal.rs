@@ -100,6 +100,19 @@ pub trait SecretSealer: Send + Sync {
     fn active_key_id(&self) -> Option<&str> {
         None
     }
+
+    /// Returns whether `sealed` is framed under [`Self::active_key_id`] AND
+    /// cryptographically authenticates under the current active key material.
+    ///
+    /// Prevents online secret rotation from silently skipping rows when an
+    /// operator reuses a JSON keyring label (such as `"k1"` or `"default"`)
+    /// with newly rotated key bytes.
+    fn is_sealed_with_active_key(&self, sealed: &str) -> bool {
+        let Some(target_kid) = self.active_key_id() else {
+            return false;
+        };
+        sealed_key_id(sealed) == Some(target_kid) && self.unseal(sealed).is_ok()
+    }
 }
 
 /// Validates a sealing key identifier (`[A-Za-z0-9._-]`, 1..=64 bytes).
@@ -241,6 +254,32 @@ impl AesGcmSealer {
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed))
     }
 
+    /// Unseals `sealed` using **only** the currently active sealing key,
+    /// requiring versioned framing (`v1:<active_key_id>:<payload>`) and never
+    /// falling back to retained non-active keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sealed` is not framed with `self.active_key_id`,
+    /// if the active key is missing, or if AES-256-GCM authentication fails.
+    pub fn unseal_with_active_key(&self, sealed: &str) -> Result<String> {
+        let rest = sealed
+            .strip_prefix("v1:")
+            .context("sealed secret is not v1-framed")?;
+        let (kid, encoded) = rest
+            .split_once(':')
+            .context("malformed versioned sealed secret")?;
+        ensure!(
+            kid == self.active_key_id && !encoded.is_empty() && !encoded.contains(':'),
+            "sealed secret is not framed under active sealing key"
+        );
+        let active = self
+            .keys
+            .get(&self.active_key_id)
+            .context("active sealing key is missing from keyring")?;
+        Self::decrypt_payload(active, encoded)
+    }
+
     fn decrypt_payload(cipher: &Aes256Gcm, encoded: &str) -> Result<String> {
         let framed = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded)
@@ -308,6 +347,10 @@ impl SecretSealer for AesGcmSealer {
 
     fn active_key_id(&self) -> Option<&str> {
         Some(&self.active_key_id)
+    }
+
+    fn is_sealed_with_active_key(&self, sealed: &str) -> bool {
+        self.unseal_with_active_key(sealed).is_ok()
     }
 }
 

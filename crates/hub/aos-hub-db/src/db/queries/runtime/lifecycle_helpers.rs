@@ -15,10 +15,11 @@ impl Database {
             "Hub schema identity ledger must contain exactly one row"
         );
         let identity: String = rows[0].get(0)?;
+        let window = crate::backend::schema_lineage::ServingVersionWindow::from_env()?;
         anyhow::ensure!(
             crate::backend::schema_lineage::is_compatible_serving_identity(
                 &identity,
-                MIGRATIONS.len()
+                window.max_compatible_version
             ),
             "unsupported Hub schema identity '{identity}'; expected lineage '{SCHEMA_LINEAGE}'"
         );
@@ -34,8 +35,20 @@ impl Database {
         // The driver admits lineage before even creating bookkeeping tables,
         // under the same connection/lock used for the canonical forward writes.
         self.backend.migrate_schema().await?;
-        self.backfill_mirror_import_index().await?;
-        self.backfill_binding_identity_reservations().await?;
+        let guard = self.backend.acquire_backfill_lock().await?;
+        let backfill_result = async {
+            self.backfill_mirror_import_index().await?;
+            self.backfill_binding_identity_reservations().await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Some(guard) = guard {
+            let release_result = guard.release().await;
+            backfill_result?;
+            release_result?;
+        } else {
+            backfill_result?;
+        }
         Ok(())
     }
 

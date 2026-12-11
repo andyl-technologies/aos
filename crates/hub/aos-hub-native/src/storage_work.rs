@@ -196,6 +196,8 @@ pub struct RemoteStorageWorkClient {
     binding_publication_gate: Mutex<()>,
     binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts,
     published_bindings: RwLock<BTreeMap<i64, StorageBindingSnapshot>>,
+    authority_issuer: Option<StorageAuthorityIssuerTarget>,
+    issuer_clock_floor: std::sync::atomic::AtomicI64,
 }
 
 impl RemoteStorageWorkClient {
@@ -268,7 +270,17 @@ impl RemoteStorageWorkClient {
             binding_publication_gate: Mutex::new(()),
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
             published_bindings: RwLock::new(BTreeMap::new()),
+            authority_issuer: None,
+            issuer_clock_floor: std::sync::atomic::AtomicI64::new(0),
         })
+    }
+
+    /// Attaches a live authority issuer target so authority synchronization
+    /// enforces the ordered Ledger -> Issuer -> SQL acknowledgement pipeline.
+    #[must_use]
+    pub fn with_authority_issuer(mut self, issuer: StorageAuthorityIssuerTarget) -> Self {
+        self.authority_issuer = Some(issuer);
+        self
     }
 
     #[cfg(test)]
