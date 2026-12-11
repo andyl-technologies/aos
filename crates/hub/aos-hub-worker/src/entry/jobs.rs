@@ -795,6 +795,15 @@ pub(super) async fn run_job(
                 worker::console_log!("job reset index {registry_id}: registry gone");
                 return Ok(());
             };
+            let starting_generation = db
+                .index_status(registry.id)
+                .await
+                .map_err(|error| {
+                    worker::Error::RustError(format!(
+                        "job reset index status {registry_id}: {error:#}"
+                    ))
+                })?
+                .map(|status| status.generation);
             let placement = db
                 .reconciled_surface_reader(aos_hub_db::db::SurfaceTarget::Registry(registry.id))
                 .await
@@ -803,11 +812,15 @@ pub(super) async fn run_job(
                         "job reset index placement {registry_id}: {error:#}"
                     ))
                 })?;
-            db.mark_index_empty_from_placement(registry.id, placement.id)
-                .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("job reset index {registry_id}: {error:#}"))
-                })?;
+            db.mark_index_empty_from_placement_at_generation(
+                registry.id,
+                placement.id,
+                starting_generation,
+            )
+            .await
+            .map_err(|error| {
+                worker::Error::RustError(format!("job reset index {registry_id}: {error:#}"))
+            })?;
         }
         Job::RefreshPublicationObject {
             registry_id,

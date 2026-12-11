@@ -1,6 +1,6 @@
 //! Authenticated bounded calls to the permanent physical-key reservation owner.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use futures_util::StreamExt as _;
@@ -511,10 +511,6 @@ async fn execute_destination(
         );
         let latest = crate::direct_upload::config::guard_latest_now(env)?;
         context.foreground.validate_at(latest)?;
-        ensure!(
-            latest < admission.expires_at.get(),
-            "direct original admission no longer eligible"
-        );
         Ok(())
     };
     let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {

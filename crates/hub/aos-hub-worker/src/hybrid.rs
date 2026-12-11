@@ -1934,8 +1934,17 @@ pub(crate) async fn proxy_origin(
         .map(|(_, authority)| authority)
         .ok_or_else(|| worker::Error::RustError("public authority is missing".into()))?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-    let key = HybridIngressKey::new(env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let primary_ingress = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
+    let previous_ingress = env
+        .secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY")
+        .ok()
+        .map(|secret| secret.to_string())
+        .filter(|value| !value.is_empty());
+    let key = HybridIngressKey::from_primary_and_optional_previous(
+        primary_ingress.as_bytes(),
+        previous_ingress.as_deref().map(str::as_bytes),
+    )
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let now = aos_hub_model::clock::now_unix_secs();
     let assertion = HybridIngressAssertion {
         version: 1,
@@ -2308,5 +2317,6 @@ fn is_forwarded_header(name: &str) -> bool {
         || name == "upgrade"
         || name == "cf-connecting-ip"
         || name == "x-aos-hybrid-upload-phase"
+        || crate::hybrid_front::is_internal_revision_header(&name)
         || aos_hub_db::hybrid_ingress::is_hybrid_transport_header(&name)
 }

@@ -255,6 +255,92 @@ impl Database {
         if !valid {
             bail!("invalid publication state transition {expected_state}->{next_state}");
         }
+        if expected_state == "preparing" && next_state == "writing_pointers" {
+            let Some(pub_row) = self
+                .backend
+                .query_opt(
+                    "SELECT registry_id FROM registry_publications WHERE publication_id = ?1",
+                    &vals![publication_id],
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let registry_id: i64 = pub_row.get(0)?;
+            // Lock the owning registry row so concurrent pointer-phase
+            // transitions on the same registry serialize under READ COMMITTED,
+            // preventing two simultaneous `writing_pointers` publications,
+            // sibling `releasing` staged releases, or unsealed manifest
+            // sessions from entering pointer mutation.
+            let batch_result = self
+                .backend
+                .checked_batch(&[
+                    CheckedStatement::row_lock(
+                        "registries",
+                        "resource_version",
+                        "id = ?1",
+                        vals![registry_id],
+                        1,
+                    ),
+                    Statement::new(
+                        "UPDATE registry_publications
+                         SET state = 'writing_pointers'
+                         WHERE publication_id = ?1 AND registry_id = ?2
+                           AND state = 'preparing'
+                           AND NOT EXISTS (
+                             SELECT 1 FROM (
+                               SELECT registry_id, publication_id, state
+                               FROM registry_publications
+                             ) other_pub
+                             WHERE other_pub.registry_id = ?2
+                               AND other_pub.publication_id <> ?1
+                               AND other_pub.state = 'writing_pointers')
+                           AND NOT EXISTS (
+                             SELECT 1 FROM staged_releases sibling_stage
+                             WHERE sibling_stage.registry_id = ?2
+                               AND sibling_stage.state = 'releasing'
+                               AND (sibling_stage.publication_id IS NULL
+                                 OR (sibling_stage.publication_id <> ?1
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM (
+                                       SELECT publication_id, state, completed_at
+                                       FROM registry_publications
+                                     ) sibling_pub
+                                     WHERE sibling_pub.publication_id = sibling_stage.publication_id
+                                       AND (sibling_pub.state = 'ready'
+                                         OR (sibling_pub.state = 'retired'
+                                           AND sibling_pub.completed_at IS NOT NULL))))))
+                           AND NOT EXISTS (
+                             SELECT 1 FROM registry_publication_manifest_sessions session
+                             WHERE session.publication_id = ?1
+                               AND session.state <> 'sealed')
+                           AND NOT EXISTS (
+                             SELECT 1 FROM staged_release_revisions revision
+                             JOIN staged_releases stage
+                               ON stage.registry_id = revision.registry_id
+                              AND stage.stage_id = revision.stage_id
+                             WHERE revision.publication_id = ?1
+                               AND (revision.revision <> stage.current_revision
+                                 OR stage.state <> 'releasing'))",
+                        vals![publication_id, registry_id],
+                    )
+                    .expecting(1),
+                ])
+                .await;
+            return match batch_result {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if message.contains("checked batch expected")
+                        || message.contains("checked lock group expected")
+                    {
+                        Ok(false)
+                    } else {
+                        Err(error)
+                    }
+                }
+            };
+        }
         Ok(self
             .backend
             .execute(
@@ -262,14 +348,6 @@ impl Database {
                completed_at = CASE WHEN ?3 IN ('ready','failed') THEN ?4 ELSE completed_at END,
                retired_at = CASE WHEN ?3 = 'retired' THEN ?4 ELSE retired_at END
              WHERE publication_id = ?1 AND state = ?2
-               AND (?3 <> 'writing_pointers' OR NOT EXISTS (
-                 SELECT 1 FROM staged_release_revisions revision
-                 JOIN staged_releases stage
-                   ON stage.registry_id = revision.registry_id
-                  AND stage.stage_id = revision.stage_id
-                 WHERE revision.publication_id = ?1
-                   AND (revision.revision <> stage.current_revision
-                     OR stage.state <> 'releasing')))
                AND (?3 <> 'ready' OR (EXISTS (
                  SELECT 1 FROM registry_publication_placements pp
                  WHERE pp.publication_id = ?1 AND pp.required = 1)

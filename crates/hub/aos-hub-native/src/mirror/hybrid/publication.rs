@@ -104,16 +104,26 @@ pub(super) async fn admit(
         return Ok(publication);
     }
 
+    let lease_token = hex::encode(Sha256::digest(
+        format!(
+            "mirror-manifest-lease:{}:{}:{}:{}",
+            publication.publication_id, registry_id, manifest_digest, placement_id
+        )
+        .as_bytes(),
+    ));
     let session = db
         .begin_registry_publication_manifest_session(
             &publication.publication_id,
             registry_id,
             &manifest_digest,
             i64::try_from(manifest.len())?,
-            &uuid::Uuid::new_v4().simple().to_string(),
+            &lease_token,
             now(),
         )
         .await?;
+    if session.state == "sealed" {
+        return Ok(publication);
+    }
     for (index, chunk) in manifest.chunks(256).enumerate() {
         db.append_registry_publication_manifest_chunk(
             &publication.publication_id,

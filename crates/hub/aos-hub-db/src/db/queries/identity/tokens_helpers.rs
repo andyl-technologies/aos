@@ -140,8 +140,44 @@ impl Database {
         };
         let now = unix_now();
         let grants = self.effective_scopes(auth.owner).await?;
-        auth.permissions
-            .retain(|permission| aos_hub_model::domain::iam::allow(&grants, *permission, &context));
+        // Also collect active memberships held on live descendants of
+        // `auth.scope`. If a principal loses an org- or instance-level grant
+        // while keeping grants on a child scope (for example, a project or
+        // registry beneath it), the token stays valid for permissions held on
+        // those descendants; downstream request authorization always intersects
+        // with the target's live IAM grants so permissions are never widened.
+        let descendant_roles: Vec<aos_hub_model::domain::Role> = self
+            .backend
+            .query(
+                "SELECT DISTINCT m.role
+                   FROM memberships m
+                   JOIN authorization_scope_ancestors a
+                     ON a.descendant_scope_key = m.scope_key
+                   JOIN authorization_scopes s
+                     ON s.scope_key = m.scope_key
+                   LEFT JOIN orgs o ON o.id = s.org_id
+                  WHERE m.principal_kind = ?1
+                    AND m.principal_id = ?2
+                    AND a.ancestor_scope_key = ?3
+                    AND s.retired_at IS NULL
+                    AND (s.org_id IS NULL OR o.deleted_at IS NULL)",
+                &vals![auth.owner.kind.as_str(), auth.owner.id, auth.scope.as_str()],
+            )
+            .await
+            .context("loading descendant grants for token scope")?
+            .iter()
+            .filter_map(|row| {
+                row.get::<String>(0)
+                    .ok()
+                    .and_then(|role| aos_hub_model::domain::Role::parse(&role))
+            })
+            .collect();
+        auth.permissions.retain(|permission| {
+            aos_hub_model::domain::iam::allow(&grants, *permission, &context)
+                || descendant_roles
+                    .iter()
+                    .any(|role| aos_hub_model::domain::role_grants(*role).contains(permission))
+        });
         if auth.permissions.is_empty() {
             return Ok(None);
         }

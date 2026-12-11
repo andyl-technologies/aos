@@ -214,6 +214,14 @@ async fn run_scan_body(
                 scan.inventory_id
             )
         })?;
+    if inventory.registry_id != scan.registry_id {
+        anyhow::bail!(
+            "assessment inventory {} belongs to registry {}, not scan registry {}",
+            inventory.id,
+            inventory.registry_id,
+            scan.registry_id
+        );
+    }
 
     let evaluated_at = Timestamp::from_unix_seconds(u64::try_from(now.max(0)).unwrap_or(0))?;
     let active_dispositions = db
@@ -481,6 +489,19 @@ pub async fn dispatch_due_assessment_schedules(
     now: i64,
     limit: u32,
 ) -> Result<usize> {
+    let reclaimed = db
+        .reclaim_stale_assessment_scans(
+            now,
+            aos_hub_db::db::DEFAULT_ASSESSMENT_SCAN_LEASE_SECS,
+            limit,
+        )
+        .await?;
+    if reclaimed > 0 {
+        tracing::warn!(
+            reclaimed,
+            "reclaimed stale running assessment scans past execution lease"
+        );
+    }
     let due = db.list_due_assessment_schedules(now, limit).await?;
     let mut dispatched = 0_usize;
 

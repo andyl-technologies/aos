@@ -2,15 +2,17 @@
 
 use super::*;
 
-/// Refuses deleting an in-service placement (`desired_state <> 'offline'`) that
-/// holds the sole remaining verified (`present`) copy of any live object.
+/// Refuses deleting any placement (including `offline` placements) that holds
+/// the sole remaining verified (`present`) copy of any live object.
 ///
-/// Empty placements, offline/drained placements, and placements whose live
-/// objects all have another verified copy on another active in-service placement
-/// remain delete-eligible. Objects linked solely to failed or retired registry
-/// publications are historical and do not block registry-placement deletion.
-const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "(desired_state = 'offline'
-  OR NOT EXISTS (
+/// Empty placements and placements whose live objects all have another verified
+/// copy on another active in-service placement remain delete-eligible. Objects
+/// linked solely to failed or unpinned retired registry publications do not
+/// block registry-placement deletion, while objects belonging to pinned retired
+/// publications (referenced by publication head state, release bundle
+/// publications, timestamp publications, or active/released staged releases)
+/// remain protected.
+const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "NOT EXISTS (
     SELECT 1
     FROM object_placements op
     JOIN surface_objects so ON so.id = op.surface_object_id
@@ -29,7 +31,28 @@ const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "(desired_state = 'offline'
           JOIN registry_publications pub
             ON pub.publication_id = rpo.publication_id
           WHERE rpo.surface_object_id = so.id
-            AND pub.state NOT IN ('failed', 'retired')
+            AND (
+              pub.state NOT IN ('failed', 'retired')
+              OR (pub.state = 'retired' AND (
+                EXISTS (
+                  SELECT 1 FROM registry_publication_state rps
+                  WHERE rps.current_publication_id = pub.publication_id
+                )
+                OR EXISTS (
+                  SELECT 1 FROM release_bundle_publications rbp
+                  WHERE rbp.publication_id = pub.publication_id
+                )
+                OR EXISTS (
+                  SELECT 1 FROM release_timestamp_publications rtp
+                  WHERE rtp.publication_id = pub.publication_id
+                )
+                OR EXISTS (
+                  SELECT 1 FROM staged_releases sr
+                  WHERE sr.publication_id = pub.publication_id
+                    AND sr.state IN ('ready', 'releasing', 'released')
+                )
+              ))
+            )
         )
         OR NOT EXISTS (
           SELECT 1 FROM registry_publication_objects rpo
@@ -46,7 +69,7 @@ const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "(desired_state = 'offline'
           AND other_op.state = 'present'
           AND other_p.desired_state = 'active'
       )
-  ))";
+  )";
 
 /// Returns the `instance_config` key persisting a registry's monotonic
 /// key-roster version floor.
@@ -181,7 +204,7 @@ impl Database {
             indexed_placement_id,
             None,
             Some(expected_generation),
-            None,
+            snapshot.roster_version,
         )
         .await
     }
@@ -208,7 +231,7 @@ impl Database {
             Some(indexed_placement_id),
             Some((image_presence, observed_at)),
             Some(expected_generation),
-            None,
+            snapshot.roster_version,
         )
         .await
     }
@@ -260,6 +283,25 @@ impl Database {
         registry_id: i64,
         placement_id: i64,
     ) -> Result<()> {
+        self.mark_index_empty_from_placement_at_generation(registry_id, placement_id, None)
+            .await
+    }
+
+    /// Mark a registry's index `empty`, guarded by an optional pre-fetch
+    /// `registry_index.generation` compare-and-swap so a slow indexer cannot
+    /// wipe a registry that was indexed concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `placement_id` is not the authoritative reconciled
+    /// reader for the registry, when `expected_generation` is stale, when a
+    /// key-roster floor or revoked key is recorded, or on database failure.
+    pub async fn mark_index_empty_from_placement_at_generation(
+        &self,
+        registry_id: i64,
+        placement_id: i64,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
         self.assert_registry_index_mutation_source(registry_id, Some(placement_id))
             .await?;
         if let Some(floor) = self.key_roster_version_floor(registry_id).await? {
@@ -279,11 +321,21 @@ impl Database {
             !has_revoked_key,
             "cannot clear registry key roster to empty while revoked keys are recorded"
         );
-        let generation = self
-            .index_status(registry_id)
-            .await?
-            .context("empty registry has no index state")?
-            .generation;
+        let generation = match expected_generation {
+            Some(expected) => {
+                anyhow::ensure!(
+                    expected >= 0,
+                    "expected registry index generation cannot be negative"
+                );
+                expected
+            }
+            None => {
+                self.index_status(registry_id)
+                    .await?
+                    .context("empty registry has no index state")?
+                    .generation
+            }
+        };
         let next_generation = generation
             .checked_add(1)
             .context("registry index generation overflowed")?;
@@ -379,10 +431,16 @@ impl Database {
             ),
         ];
         let statement_count = statements.len();
-        let mut checked = vec![Self::registry_index_mutation_guard(
-            registry_id,
-            Some(placement_id),
-        )];
+        let mut checked = vec![
+            Self::registry_index_mutation_guard(registry_id, Some(placement_id)),
+            CheckedStatement::row_lock(
+                "registry_index",
+                "generation",
+                "registry_id = ?1 AND generation = ?2",
+                vals![registry_id, generation],
+                1,
+            ),
+        ];
         checked.extend(
             statements
                 .into_iter()
@@ -1027,21 +1085,34 @@ impl Database {
             .map_or((None, None), |range| (Some(range.start), Some(range.end)));
         let (registry_id, cache_id) = input.surface.ids();
         let now = unix_now();
-        let batch_result = self
-            .backend
-            .checked_batch(&[
-                // Lock the owning binding row first so concurrent placement
-                // creations on the same binding serialize before the
-                // prefix-overlap `NOT EXISTS` guard runs under READ COMMITTED.
-                CheckedStatement::row_lock(
-                    "bindings",
-                    "resource_version",
-                    "id = ?1",
-                    vals![input.binding_id],
-                    1,
-                ),
+        let mut create_statements = Vec::with_capacity(6);
+        if let Some(reg_id) = registry_id {
+            // Lock any existing `oci_registry_state` row before checking
+            // `oci_gc_registry_locks` so placement creation serializes against
+            // concurrent OCI GC apply lock acquisition under READ COMMITTED
+            // without eagerly creating `oci_registry_state` for non-OCI registries.
+            create_statements.push(
                 Statement::new(
-                    "INSERT INTO surface_placements
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch
+                     WHERE registry_id = ?1",
+                    vals![reg_id],
+                )
+                .unchecked(),
+            );
+        }
+        // Lock the owning binding row before the prefix-overlap `NOT EXISTS`
+        // guard runs under READ COMMITTED.
+        create_statements.push(CheckedStatement::row_lock(
+            "bindings",
+            "resource_version",
+            "id = ?1",
+            vals![input.binding_id],
+            1,
+        ));
+        create_statements.extend([
+            Statement::new(
+                "INSERT INTO surface_placements
                     (registry_id, cache_id, name, binding_id,
                      consumer_scope_key, binding_grant_generation, binding_grant_state,
                      prefix, kind,
@@ -1071,43 +1142,43 @@ impl Database {
                            AND substr(existing.prefix, length(?5) + 1, 1) = '/')
                          OR (substr(?5, 1, length(existing.prefix)) = existing.prefix
                            AND substr(?5, length(existing.prefix) + 1, 1) = '/')))",
-                    vals![
-                        registry_id,
-                        cache_id,
-                        input.name,
-                        input.binding_id,
-                        prefix,
-                        input.kind,
-                        input.desired_state,
-                        input.desired_read_enabled,
-                        input.read_order,
-                        hash_range_start,
-                        hash_range_end,
-                        input.requires_conditional_writes,
-                        now
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO surface_placement_observations
+                vals![
+                    registry_id,
+                    cache_id,
+                    input.name,
+                    input.binding_id,
+                    prefix,
+                    input.kind,
+                    input.desired_state,
+                    input.desired_read_enabled,
+                    input.read_order,
+                    hash_range_start,
+                    hash_range_end,
+                    input.requires_conditional_writes,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO surface_placement_observations
                      (placement_id, state, completeness, observed_at)
                      SELECT id, 'provisioning', 'unknown', ?3
                      FROM surface_placements
                      WHERE binding_id = ?1 AND prefix = ?2",
-                    vals![input.binding_id, prefix, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO registry_placement_publication_watermarks
+                vals![input.binding_id, prefix, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO registry_placement_publication_watermarks
                      (placement_id, registry_id, mutable_publication_id, observed_at)
                      SELECT id, registry_id, NULL, ?3
                      FROM surface_placements
                      WHERE binding_id = ?1 AND prefix = ?2 AND registry_id IS NOT NULL",
-                    vals![input.binding_id, prefix, now],
-                )
-                .expecting(u64::from(registry_id.is_some())),
-            ])
-            .await;
+                vals![input.binding_id, prefix, now],
+            )
+            .expecting(u64::from(registry_id.is_some())),
+        ]);
+        let batch_result = self.backend.checked_batch(&create_statements).await;
         if let Err(error) = batch_result {
             // SQL engines format uniqueness failures differently. Inspect
             // the now-authoritative rows after the failed statement so a
@@ -1518,6 +1589,36 @@ impl Database {
         );
         let values = vals![id, expected_version, placement_target_id].to_vec();
 
+        let Some(owner_row) = self
+            .backend
+            .query_opt(
+                "SELECT registry_id, cache_id FROM surface_placements WHERE id = ?1",
+                &vals![id],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let owner_registry_id: Option<i64> = owner_row.get(0)?;
+        let owner_cache_id: Option<i64> = owner_row.get(1)?;
+        let surface_lock = match (owner_registry_id, owner_cache_id) {
+            (Some(registry_id), None) => CheckedStatement::row_lock(
+                "registries",
+                "resource_version",
+                "id = ?1",
+                vals![registry_id],
+                1,
+            ),
+            (None, Some(cache_id)) => CheckedStatement::row_lock(
+                "binary_caches",
+                "resource_version",
+                "id = ?1",
+                vals![cache_id],
+                1,
+            ),
+            _ => bail!("surface placement {id} has malformed surface ownership"),
+        };
+
         if self
             .backend
             .query_opt(
@@ -1530,7 +1631,11 @@ impl Database {
             return Ok(false);
         }
 
+        // Lock the owning surface row first so concurrent deletes of the last
+        // two placements on the same cache or registry serialize before
+        // evaluating `SOLE_LIVE_COPY_DRAIN_GUARD` under READ COMMITTED.
         let mut statements = vec![
+            surface_lock,
             Statement::new(
                 format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
                 values.clone(),
@@ -1646,6 +1751,36 @@ impl Database {
         );
         let values = vals![id, expected_version, placement_target_id].to_vec();
 
+        let Some(owner_row) = self
+            .backend
+            .query_opt(
+                "SELECT registry_id, cache_id FROM surface_placements WHERE id = ?1",
+                &vals![id],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let owner_registry_id: Option<i64> = owner_row.get(0)?;
+        let owner_cache_id: Option<i64> = owner_row.get(1)?;
+        let surface_lock = match (owner_registry_id, owner_cache_id) {
+            (Some(registry_id), None) => CheckedStatement::row_lock(
+                "registries",
+                "resource_version",
+                "id = ?1",
+                vals![registry_id],
+                1,
+            ),
+            (None, Some(cache_id)) => CheckedStatement::row_lock(
+                "binary_caches",
+                "resource_version",
+                "id = ?1",
+                vals![cache_id],
+                1,
+            ),
+            _ => bail!("surface placement {id} has malformed surface ownership"),
+        };
+
         if self
             .backend
             .query_opt(
@@ -1658,7 +1793,11 @@ impl Database {
             return Ok(false);
         }
 
+        // Lock the owning surface row first so concurrent deletes of the last
+        // two placements on the same cache or registry serialize before
+        // evaluating `SOLE_LIVE_COPY_DRAIN_GUARD` under READ COMMITTED.
         let mut statements = vec![
+            surface_lock,
             Statement::new(
                 format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
                 values.clone(),

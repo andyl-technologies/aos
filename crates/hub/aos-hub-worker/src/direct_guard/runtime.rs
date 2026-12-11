@@ -4,10 +4,10 @@
 //! each provider dispatch, and no failed request or provider HEAD clears an
 //! unresolved effect. Final receipts remain held until authenticated Native commit.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use worker::{Env, Method, Request, Response, ResponseBody, State, Storage};
 
 #[cfg(feature = "do-e2e")]
@@ -16,7 +16,7 @@ use super::effects::{managed_promote, recover_known_pending, recover_publication
 
 use super::{
     state::{Reservation, Source},
-    transport::{self, Operation, Reply, Turn, OWNER, TURN_DOMAIN, TURN_HEADER, TURN_PATH},
+    transport::{self, OWNER, Operation, Reply, TURN_DOMAIN, TURN_HEADER, TURN_PATH, Turn},
 };
 use crate::direct_upload::{
     config::QualifiedConfig,
@@ -76,7 +76,7 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
     );
     if matches!(
         turn.operation,
-        Operation::ReadPublication | Operation::NativeCommit { .. }
+        Operation::ReadPublication | Operation::NativeCommit { .. } | Operation::ReleaseAborted
     ) {
         return historical_metadata(env, state, &turn).await;
     }
@@ -269,8 +269,7 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
             })
         }
         Operation::ReleaseAborted => {
-            release_aborted(env, &storage, &turn, placement).await?;
-            Ok(Reply::Acknowledged)
+            anyhow::bail!("direct metadata operation reached provider authority path")
         }
     }
 }
@@ -376,6 +375,10 @@ async fn historical_metadata(env: &Env, state: &State, turn: &Turn) -> Result<Re
             write(&storage, OWNER, &committed).await?;
             Ok(Reply::Acknowledged)
         }
+        Operation::ReleaseAborted => {
+            release_aborted(env, &storage, turn, placement).await?;
+            Ok(Reply::Acknowledged)
+        }
         _ => anyhow::bail!("direct historical route attempted provider dispatch"),
     }
 }
@@ -388,7 +391,7 @@ async fn retain_native_control(
     body: &str,
     signature: &str,
 ) -> Result<()> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use sha2::{Digest as _, Sha256};
 
     ensure!(
@@ -1019,7 +1022,7 @@ pub(crate) async fn check_external_stage(
     );
     let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
     ensure!(
-        now < authorization.permission.expires_at.get() && now < owner.admission.expires_at.get(),
+        now < authorization.permission.expires_at.get(),
         "direct external publication permission expired"
     );
     let key = format!("direct-guard/external-effect/v1/{operation_id}");

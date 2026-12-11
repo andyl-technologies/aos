@@ -172,10 +172,10 @@ impl Database {
             let now = unix_now();
             if user_id != principal.id
                 || now >= expires_at
-                || now.saturating_sub(last_seen_at)
-                    > aos_hub_model::auth::session::IDLE_TIMEOUT_SECS
-                || now.saturating_sub(created_at)
-                    > aos_hub_model::auth::session::ABSOLUTE_LIFETIME_SECS
+                || now >= last_seen_at.saturating_add(aos_hub_model::auth::session::IDLE_TIMEOUT_SECS)
+                || now
+                    >= created_at
+                        .saturating_add(aos_hub_model::auth::session::ABSOLUTE_LIFETIME_SECS)
                 || claims.exp <= now
             {
                 return Ok(None);

@@ -397,7 +397,7 @@ pub(crate) async fn configure_hub_route(
                 logical_id: "worker-e2e-local".to_string(),
             },
             &aos_hub_db::db::NetworkPolicyRevisionSpec {
-                protected_transport_required: false,
+                protected_transport_required: true,
                 trusted_ingress_kind: "none".to_string(),
                 trusted_ingress_configuration: "{}".to_string(),
                 source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
@@ -411,7 +411,7 @@ pub(crate) async fn configure_hub_route(
             LOCAL_E2E_BOUNDARY_ID,
             1,
             "verified",
-            false,
+            true,
             "none",
             None,
             1,
@@ -617,7 +617,7 @@ pub(crate) async fn configure_oci_route(
                 logical_id: "worker-e2e-local".to_string(),
             },
             &aos_hub_db::db::NetworkPolicyRevisionSpec {
-                protected_transport_required: false,
+                protected_transport_required: true,
                 trusted_ingress_kind: "none".to_string(),
                 trusted_ingress_configuration: "{}".to_string(),
                 source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
@@ -627,7 +627,7 @@ pub(crate) async fn configure_oci_route(
             "worker-e2e-local-boundary",
         )
         .await?;
-        db.reconcile_network_policy_revision(boundary_id, 1, "verified", false, "none", None, 1)
+        db.reconcile_network_policy_revision(boundary_id, 1, "verified", true, "none", None, 1)
             .await?;
         let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {
             boundary_resource_version: 1,

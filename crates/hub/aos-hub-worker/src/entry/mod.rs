@@ -206,13 +206,13 @@ fn anonymous_browse_target(req: &Request) -> Result<Option<AnonymousBrowseTarget
     }))
 }
 
-const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
+pub(crate) const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
 
-fn browse_registry_revision_key(slug: &str) -> String {
+pub(crate) fn browse_registry_revision_key(slug: &str) -> String {
     format!("__aos_browse_rev:registry:{slug}")
 }
 
-async fn read_kv_revision(env: &Env, key: &str) -> Option<String> {
+pub(crate) async fn read_kv_revision(env: &Env, key: &str) -> Option<String> {
     let kv = env.kv(crate::handlers::bindings::KV_SESSIONS).ok()?;
     let store = crate::workerkv::WorkerKv::new(kv);
     let bytes = store.get(key).await.ok().flatten()?;
@@ -263,6 +263,11 @@ fn browse_cache_key_url(
 }
 
 pub(self) async fn purge_registry_browse_cache(env: &Env, slug: &str) -> Result<()> {
+    // Capture the active KV revisions before advancing them so edge Cache API
+    // deletes target the exact revisioned keys currently served to readers.
+    let prior_visibility = read_kv_revision(env, BROWSE_INSTANCE_REVISION_KEY).await;
+    let prior_publication = read_kv_revision(env, &browse_registry_revision_key(slug)).await;
+
     let kv = crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
     let next_rev = uuid::Uuid::new_v4().simple().to_string();
     let _ = kv
@@ -279,28 +284,23 @@ pub(self) async fn purge_registry_browse_cache(env: &Env, slug: &str) -> Result<
     let origin = env
         .var(HUB_EXTERNAL_URL)
         .map_err(|_| worker::Error::RustError(format!("{HUB_EXTERNAL_URL} is required")))?;
-    let mut url = url::Url::parse(&origin.to_string())
+    let origin_url = url::Url::parse(&origin.to_string())
         .map_err(|error| worker::Error::RustError(format!("browse cache origin: {error}")))?;
+    let deployment = env
+        .var(HUB_DEPLOYMENT_ID)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let prior_revision = crate::hybrid_front::BrowseCacheRevision {
+        publication: prior_publication.as_deref(),
+        visibility: prior_visibility.as_deref(),
+    };
     let cache = Cache::default();
-    for path in [
-        "/".to_string(),
-        format!("/{slug}/"),
-        format!("/{slug}/-/packages"),
-        format!("/{slug}/-/images"),
-        format!("/{slug}/-/containers"),
-        // Query-bearing container detail pages are deliberately not
-        // cached; purging the canonical index prevents stale discovery.
-        format!("/{slug}/-/channels"),
-        format!("/{slug}/-/releases"),
-        format!("/{slug}/-/health"),
-    ] {
-        url.set_path(&path);
-        url.set_query(None);
-        let key = browse_cache_key_url(
-            url.clone(),
-            env,
-            crate::hybrid_front::BrowseCacheRevision::default(),
-        )?;
+    for key in crate::hybrid_front::registry_browse_purge_keys(
+        &origin_url,
+        &deployment,
+        slug,
+        prior_revision,
+    ) {
         let _ = cache.delete(key, false).await?;
     }
     Ok(())
@@ -615,38 +615,40 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
     }
     if invalidates_browse && (200..300).contains(&resp.status_code()) {
+        // Read the active visibility revision and await the KV bump + cache
+        // invalidation BEFORE returning the 2xx mutation response so immediate
+        // follow-up reads never observe stale pre-mutation public HTML.
+        let prior_visibility = read_kv_revision(&env, BROWSE_INSTANCE_REVISION_KEY).await;
         let kv = crate::workerkv::WorkerKv::new(env.kv(crate::handlers::bindings::KV_SESSIONS)?);
         let next_rev = uuid::Uuid::new_v4().simple().to_string();
-        let root_cache_key = env
+        if let Err(error) = kv
+            .put(BROWSE_INSTANCE_REVISION_KEY, next_rev.as_bytes(), None)
+            .await
+        {
+            worker::console_error!("browse visibility revision bump: {error:#}");
+        }
+        if let Err(error) = kv.delete(aos_hub_service::directory::DIRECTORY_KEY).await {
+            worker::console_error!("browse directory invalidation: {error:#}");
+        }
+        let deployment = env
+            .var(HUB_DEPLOYMENT_ID)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        if let Some(root_cache_key) = env
             .var(HUB_EXTERNAL_URL)
             .ok()
             .and_then(|origin| url::Url::parse(&origin.to_string()).ok())
-            .and_then(|mut url| {
-                url.set_path("/");
-                url.set_query(None);
-                browse_cache_key_url(
-                    url,
-                    &env,
-                    crate::hybrid_front::BrowseCacheRevision::default(),
+            .map(|origin_url| {
+                crate::hybrid_front::instance_browse_purge_key(
+                    &origin_url,
+                    &deployment,
+                    prior_visibility.as_deref(),
                 )
-                .ok()
-            });
-        ctx.wait_until(async move {
-            if let Err(error) = kv
-                .put(BROWSE_INSTANCE_REVISION_KEY, next_rev.as_bytes(), None)
-                .await
-            {
-                worker::console_error!("browse visibility revision bump: {error:#}");
-            }
-            if let Err(error) = kv.delete(aos_hub_service::directory::DIRECTORY_KEY).await {
-                worker::console_error!("browse directory invalidation: {error:#}");
-            }
-            if let Some(cache_key) = root_cache_key {
-                if let Err(error) = Cache::default().delete(cache_key, false).await {
-                    worker::console_error!("browse root cache invalidation: {error}");
-                }
-            }
-        });
+            })
+            && let Err(error) = Cache::default().delete(root_cache_key, false).await
+        {
+            worker::console_error!("browse root cache invalidation: {error}");
+        }
     }
     worker::console_log!(
         "hub_edge_request status={} route={shard_kind} dispatch_ms={duration_ms}",

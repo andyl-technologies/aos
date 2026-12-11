@@ -333,5 +333,155 @@ async fn downgrade_and_zero_version_refuse_without_any_write() {
     }
 }
 
+#[tokio::test]
+async fn forward_compat_window_admits_one_generation_ahead_without_writes_and_rejects_beyond() {
+    let backend = SqlxBackend::connect_sqlite(":memory:").await.unwrap();
+    backend.migrate_schema().await.unwrap();
+
+    // Simulate a database migrated one generation ahead of an older binary
+    // targeting `MIGRATIONS.len() - 1` with `max_compatible_version = MIGRATIONS.len()`.
+    let older_target = MIGRATIONS.len() - 1;
+    let rolling_window =
+        ServingVersionWindow::with_forward_compat(older_target, MIGRATIONS.len()).unwrap();
+    let before = fingerprint(&backend).await;
+    backend
+        .migrate_schema_window(rolling_window)
+        .await
+        .expect("older binary with forward-compat window must serve against DB 1 gen ahead");
+    assert_eq!(
+        fingerprint(&backend).await,
+        before,
+        "forward-compat admission must not modify an ahead-migrated database"
+    );
+
+    // Also test a current binary configured to tolerate +1 future generation.
+    let ahead = MIGRATIONS.len() + 1;
+    backend
+        .execute(
+            "UPDATE schema_version SET version = ?1",
+            &[crate::value::Value::Int(i64::try_from(ahead).unwrap())],
+        )
+        .await
+        .unwrap();
+    backend
+        .execute(
+            "UPDATE hub_schema_identity SET identity = ?1",
+            &[crate::value::Value::Text(format!(
+                "{}/{ahead}",
+                crate::db::SCHEMA_LINEAGE
+            ))],
+        )
+        .await
+        .unwrap();
+    let ahead_before = fingerprint(&backend).await;
+    let current_plus_one =
+        ServingVersionWindow::with_forward_compat(MIGRATIONS.len(), ahead).unwrap();
+    backend
+        .migrate_schema_window(current_plus_one)
+        .await
+        .expect("binary with +1 forward compat must admit ahead DB");
+    assert_eq!(fingerprint(&backend).await, ahead_before);
+
+    // A DB beyond `max_compatible_version` (+2) MUST be rejected without writes.
+    let too_far = ahead + 1;
+    backend
+        .execute(
+            "UPDATE schema_version SET version = ?1",
+            &[crate::value::Value::Int(i64::try_from(too_far).unwrap())],
+        )
+        .await
+        .unwrap();
+    backend
+        .execute(
+            "UPDATE hub_schema_identity SET identity = ?1",
+            &[crate::value::Value::Text(format!(
+                "{}/{too_far}",
+                crate::db::SCHEMA_LINEAGE
+            ))],
+        )
+        .await
+        .unwrap();
+    let too_far_before = fingerprint(&backend).await;
+    assert!(
+        backend
+            .migrate_schema_window(current_plus_one)
+            .await
+            .is_err(),
+        "DB beyond max_compatible_version must fail closed"
+    );
+    assert_eq!(fingerprint(&backend).await, too_far_before);
+}
+
+#[tokio::test]
+async fn concurrent_database_open_serializes_startup_backfills() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("concurrent-backfill.sqlite");
+    let setup = SqlxBackend::connect_sqlite(path.to_str().unwrap())
+        .await
+        .unwrap();
+    setup.migrate_schema().await.unwrap();
+    // Seed un-backfilled bindings rows (missing `binding_identity_reservations`).
+    let org_scope = "org:11111111111111111111111111111111";
+    setup
+        .execute(
+            "INSERT INTO orgs (id, stable_id, slug, name, created_at) \
+             VALUES (1, ?1, 'concurrent-org', 'Concurrent Org', 1700000000)",
+            &[crate::value::Value::Text(org_scope.into())],
+        )
+        .await
+        .unwrap();
+    setup
+        .execute(
+            "INSERT OR IGNORE INTO authorization_scopes (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at) \
+             VALUES ('instance', 'instance', NULL, NULL, 'instance', 1700000000)",
+            &[],
+        )
+        .await
+        .unwrap();
+    setup
+        .execute(
+            "INSERT INTO authorization_scopes (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at) \
+             VALUES (?1, 'organization', 1, 'instance', ?1, 1700000000)",
+            &[crate::value::Value::Text(org_scope.into())],
+        )
+        .await
+        .unwrap();
+    for idx in 1..=8_i64 {
+        setup
+            .execute(
+                "INSERT INTO bindings (id, org_id, name, kind, is_instance_default, created_at, stable_id, owner_scope_key, object_bucket, object_prefix, endpoint_scheme, endpoint_host_kind, endpoint_host_bytes, endpoint_port, signing_region, access_mode, resource_version, updated_at) \
+                 VALUES (?1, 1, ?2, 's3', 0, 1700000000, ?3, ?4, 'bucket-test', 'prefix', 'https', 'dns', ?5, 443, 'us-east-1', 'private', 1, 1700000000)",
+                &[
+                    crate::value::Value::Int(idx),
+                    crate::value::Value::Text(format!("b-{idx}")),
+                    crate::value::Value::Text(format!("stable-concurrent-{idx}")),
+                    crate::value::Value::Text(org_scope.into()),
+                    crate::value::Value::Bytes(b"s3.example.test".to_vec()),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    drop(setup);
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        crate::db::Database::open(&path),
+        crate::db::Database::open(&path),
+        crate::db::Database::open(&path),
+        crate::db::Database::open(&path),
+    );
+    let db = r1.unwrap();
+    r2.unwrap();
+    r3.unwrap();
+    r4.unwrap();
+
+    db.validate_binding_identity_reservations().await.unwrap();
+    let reservation = db
+        .binding_identity_reservation("stable-concurrent-1")
+        .await
+        .unwrap();
+    assert!(reservation.is_some());
+}
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod dialects;

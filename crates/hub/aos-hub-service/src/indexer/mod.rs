@@ -398,6 +398,10 @@ async fn index_registry_inner(
     indexed_placement_id: Option<i64>,
     snapshot_leases: &mut Vec<String>,
 ) -> Result<IndexOutcome> {
+    let starting_generation = db
+        .index_status(registry.id)
+        .await?
+        .map(|item| item.generation);
     let refs_bytes = match fetch.fetch("info/refs").await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -411,8 +415,12 @@ async fn index_registry_inner(
             // that `empty` no longer masquerades as in-progress work.
             let placement_id = indexed_placement_id
                 .context("empty registry indexing requires an authoritative placement")?;
-            db.mark_index_empty_from_placement(registry.id, placement_id)
-                .await?;
+            db.mark_index_empty_from_placement_at_generation(
+                registry.id,
+                placement_id,
+                starting_generation,
+            )
+            .await?;
             return Ok(empty_outcome());
         }
         Err(err) if is_transient_backend_error(&err) => {
@@ -534,8 +542,12 @@ async fn index_registry_inner(
             None => {
                 let placement_id = indexed_placement_id
                     .context("unreleased registry indexing requires an authoritative placement")?;
-                db.mark_index_empty_from_placement(registry.id, placement_id)
-                    .await?;
+                db.mark_index_empty_from_placement_at_generation(
+                    registry.id,
+                    placement_id,
+                    starting_generation,
+                )
+                .await?;
                 return Ok(empty_outcome());
             }
         },
@@ -569,6 +581,7 @@ async fn index_registry_inner(
     // In-band rotation: the roster committed by a verified commit extends
     // the trusted set for tag verification (apm pins these on sync).
     let mut roster_rows = Vec::new();
+    let roster_version = tree.keys.as_ref().and_then(|keys| keys.version);
     if let Some(keys) = &tree.keys {
         for key in &keys.active {
             roster_rows.push((key.id.clone(), key.key.clone(), "active".to_string()));
@@ -1004,6 +1017,7 @@ async fn index_registry_inner(
         caches,
         cache_stack,
         roster: roster_rows,
+        roster_version,
         packages: tree.packages,
         releases,
         release_artifact_snapshots,

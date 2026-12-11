@@ -58,4 +58,38 @@ impl RpcService {
 
         Ok(owner_grants)
     }
+
+    /// Checks that issuing one more token for `(owner, scope)` will not exceed
+    /// any applicable organization's `org_quotas.max_tokens` cap.
+    pub(in crate::service) async fn require_token_quota_available(
+        &self,
+        owner: Principal,
+        scope: &Scope,
+    ) -> Result<(), RpcError> {
+        let org_ids = self
+            .db
+            .token_quota_org_ids(owner, scope.as_str())
+            .await
+            .map_err(RpcError::internal)?;
+        for org_id in org_ids {
+            let quota = self
+                .db
+                .org_quota(org_id)
+                .await
+                .map_err(RpcError::internal)?;
+            if let Some(max_tokens) = quota.max_tokens {
+                let active = self
+                    .db
+                    .org_active_token_count(org_id)
+                    .await
+                    .map_err(RpcError::internal)?;
+                if active >= max_tokens {
+                    return Err(RpcError::ResourceExhausted(format!(
+                        "org token quota of {max_tokens} reached"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }

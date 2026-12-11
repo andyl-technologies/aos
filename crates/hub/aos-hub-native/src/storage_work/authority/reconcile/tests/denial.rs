@@ -667,3 +667,231 @@ async fn issuer_ordered_denial_reconcile_refuses_sql_ack_until_issuer_confirms()
     issuer_task.abort();
     ledger_server.abort();
 }
+
+#[tokio::test]
+async fn uninstalled_issuer_bootstraps_generation_one_via_install_and_rejects_higher_generation() {
+    use aos_hub_db::storage_authority::lease::control::{
+        ISSUER_CONTROL_PATH, IssuerInstallation, IssuerLiveState, IssuerOperation,
+        IssuerPublicationReceipt, IssuerReply, IssuerRequest, sign_issuer_reply,
+        verify_issuer_request,
+    };
+    use aos_hub_db::storage_authority::lease::{
+        BoundedLeaseRevocationPolicy, EpochLeaseIssuerJournal, EpochLeaseSigningKey,
+        EpochLeaseVerifier, LeaseClock, LeaseInteger, LeaseTimingProfile,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[derive(Clone)]
+    struct UninstalledIssuerMock {
+        publisher_key: StorageWorkKey,
+        signing_key: Arc<EpochLeaseSigningKey>,
+        policy: BoundedLeaseRevocationPolicy,
+        state: Arc<Mutex<Option<IssuerLiveState>>>,
+        operations: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    async fn mock_issuer_handler(
+        State(mock): State<UninstalledIssuerMock>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::response::Response {
+        let signature = headers
+            .get(STORAGE_WORK_SIGNATURE_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        verify_issuer_request(&mock.publisher_key, signature, &body).unwrap();
+        let request: IssuerRequest = serde_json::from_slice(&body).unwrap();
+        let now = aos_hub_model::clock::now_unix_secs();
+        let mut guard = mock.state.lock().await;
+        let op_name = match &request.operation {
+            IssuerOperation::Current => "current",
+            IssuerOperation::Install(_) => "install",
+            IssuerOperation::Publish(_) => "publish",
+            IssuerOperation::Deny(_) => "deny",
+            IssuerOperation::Issue { .. } => "issue",
+        };
+        mock.operations.lock().await.push(op_name);
+
+        let mut applied = None;
+        match &request.operation {
+            IssuerOperation::Current => {
+                if guard.is_none() {
+                    return (
+                        axum::http::StatusCode::CONFLICT,
+                        "live issuer requires reconciliation",
+                    )
+                        .into_response();
+                }
+            }
+            IssuerOperation::Install(publication) => {
+                let journal = EpochLeaseIssuerJournal::initialize_fresh_namespace(
+                    publication,
+                    EXECUTOR,
+                    mock.policy.clone(),
+                    LeaseClock {
+                        observed_at: now,
+                        uncertainty: 0,
+                    },
+                )
+                .unwrap();
+                let receipt = IssuerPublicationReceipt::from_publication(publication).unwrap();
+                *guard = Some(IssuerLiveState {
+                    installation: request.installation.clone(),
+                    publication: publication.clone(),
+                    journal,
+                });
+                applied = Some(receipt);
+            }
+            _ => {
+                return (axum::http::StatusCode::CONFLICT, "unexpected operation").into_response();
+            }
+        }
+        let current = guard.as_ref().unwrap();
+        let reply = IssuerReply {
+            protocol_version: 1,
+            issuer_key_id: "test-issuer-key".into(),
+            installation: request.installation.clone(),
+            nonce: request.nonce.clone(),
+            request_digest: request.digest().unwrap(),
+            current: current.head().unwrap(),
+            applied,
+            lease: None,
+        };
+        let signed = sign_issuer_reply(&mock.signing_key, &request, reply).unwrap();
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            signed,
+        )
+            .into_response()
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = directory.path().join("hub.db");
+    let db = database(&db_path).await;
+    let first = db
+        .storage_authority_publication(&authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap();
+    assert_eq!(first.generation, 1);
+
+    let journal = Arc::new(Mutex::new(Journal::default()));
+    let (client, ledger_server) = actual_client(ActualMock {
+        journal: journal.clone(),
+        lose_response: Arc::new(Mutex::new(false)),
+    })
+    .await;
+
+    let publisher_hex = "55".repeat(32);
+    let seed_bytes = [0x66u8; 32];
+    let signing_key =
+        Arc::new(EpochLeaseSigningKey::from_bytes("test-issuer-key".into(), &seed_bytes).unwrap());
+    let public_key_bytes = ed25519_dalek::SigningKey::from_bytes(&seed_bytes)
+        .verifying_key()
+        .to_bytes();
+    let installation = IssuerInstallation {
+        format_version: 1,
+        issuer_resource_id: "issuer-resource-gen1".into(),
+        runtime_identity: "deployment-1".into(),
+        authority: first.authority.clone(),
+        executor_identity: EXECUTOR.into(),
+    };
+    let policy = BoundedLeaseRevocationPolicy::new(LeaseTimingProfile {
+        profile_id: "test-profile".into(),
+        review_digest: "9".repeat(64),
+        maximum_lifetime: LeaseInteger::new(30).unwrap(),
+        maximum_clock_uncertainty: LeaseInteger::new(2).unwrap(),
+    });
+
+    let mock_state = Arc::new(Mutex::new(None));
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let issuer_mock = UninstalledIssuerMock {
+        publisher_key: StorageWorkKey::new(&publisher_hex).unwrap(),
+        signing_key,
+        policy,
+        state: mock_state.clone(),
+        operations: operations.clone(),
+    };
+    let issuer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_addr = issuer_listener.local_addr().unwrap();
+    let issuer_router = Router::new()
+        .route(ISSUER_CONTROL_PATH, post(mock_issuer_handler))
+        .with_state(issuer_mock);
+    let issuer_task = tokio::spawn(async move {
+        axum::serve(issuer_listener, issuer_router).await.unwrap();
+    });
+
+    // Load target via `from_files` (the exact production CLI loader) and attach
+    // it to `RemoteStorageWorkClient::with_authority_issuer`.
+    let installation_path = directory.path().join("installation.json");
+    std::fs::write(
+        &installation_path,
+        serde_json::to_vec(&installation).unwrap(),
+    )
+    .unwrap();
+    let publisher_path = directory.path().join("publisher.key");
+    std::fs::write(&publisher_path, &publisher_hex).unwrap();
+    std::fs::set_permissions(&publisher_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let pubkey_path = directory.path().join("issuer.pub");
+    std::fs::write(&pubkey_path, hex::encode(public_key_bytes)).unwrap();
+
+    let target = super::StorageAuthorityIssuerTarget::from_files(
+        format!("http://{issuer_addr}"),
+        &installation_path,
+        &publisher_path,
+        "test-issuer-key".into(),
+        &pubkey_path,
+        2,
+    )
+    .unwrap();
+    let client = client.with_authority_issuer(target);
+
+    // 1. Fresh gen-1 synchronization hits HTTP 409 on Current, then issues Install.
+    let result = client
+        .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap();
+    assert!(result.control_synchronized);
+    assert!(result.issuer_synchronized);
+    assert_eq!(result.desired_generation, 1);
+    assert_eq!(acknowledged(&db_path), Some(1));
+    assert_eq!(*operations.lock().await, vec!["current", "install"]);
+
+    // 2. If the issuer is uninstalled and SQL is already at generation > 1,
+    //    reconciliation MUST fail closed instead of attempting Install.
+    *mock_state.lock().await = None;
+    advance(&db).await;
+    let err = client
+        .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not installed"));
+    assert_eq!(acknowledged(&db_path), None);
+    assert_eq!(acknowledged_outbox(&db_path), vec![1]);
+
+    // Confirm verifier constructor parity.
+    let _verifier =
+        EpochLeaseVerifier::from_bytes("test-issuer-key".into(), &public_key_bytes).unwrap();
+
+    issuer_task.abort();
+    ledger_server.abort();
+}
+
+#[test]
+fn reconcile_issuer_clock_floor_enforces_monotonicity() {
+    let floor = std::sync::atomic::AtomicI64::new(0);
+    let first = super::observe_monotonic_issuer_clock(&floor, 1_700_000_100, 2).unwrap();
+    assert_eq!(first.observed_at, 1_700_000_100);
+    assert_eq!(first.uncertainty, 2);
+
+    // Equal and advancing observations succeed.
+    let same = super::observe_monotonic_issuer_clock(&floor, 1_700_000_100, 2).unwrap();
+    assert_eq!(same.observed_at, 1_700_000_100);
+    let advanced = super::observe_monotonic_issuer_clock(&floor, 1_700_000_105, 2).unwrap();
+    assert_eq!(advanced.observed_at, 1_700_000_105);
+
+    // Regressing below the floor fails closed.
+    let err = super::observe_monotonic_issuer_clock(&floor, 1_700_000_104, 2).unwrap_err();
+    assert!(err.to_string().contains("regressed"));
+}

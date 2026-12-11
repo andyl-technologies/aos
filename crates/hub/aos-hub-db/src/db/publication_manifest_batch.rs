@@ -59,18 +59,22 @@ pub struct RegistryPublicationManifestSessionRecord {
 const MANIFEST_SESSION_LEASE_SECONDS: i64 = 15 * 60;
 
 impl Database {
-    /// Creates or resumes a bounded manifest-admission session.
+    /// Creates or resumes a bounded manifest-admission session atomically.
     ///
-    /// An unexpired exact session returns its existing token so a client that
-    /// lost the begin response can resume. An expired session rotates ownership
-    /// to `lease_token`; a sealed session remains replayable with its original
-    /// token. A publication that already contains untracked declarations cannot
-    /// be converted into the chunked protocol.
+    /// The `registry_publications` row is locked inside a single checked batch
+    /// so session creation, expired-lease rotation, and ownership verification
+    /// execute atomically. An unexpired exact session succeeds only when
+    /// `lease_token` matches the active owner. An expired accepting session
+    /// atomically rotates ownership to `lease_token`. A sealed session returns
+    /// its continuation cursor with `lease_token` cleared so persisted tokens
+    /// are never disclosed after sealing. A publication that already contains
+    /// untracked declarations cannot be converted into the chunked protocol.
     ///
     /// # Errors
     ///
     /// Returns an error for malformed identity or counts, incompatible session
-    /// metadata, a publication outside `preparing`, or persistence failure.
+    /// metadata, an active lease owned by another caller, a publication outside
+    /// `preparing`, or persistence failure.
     pub async fn begin_registry_publication_manifest_session(
         &self,
         publication_id: &str,
@@ -90,74 +94,86 @@ impl Database {
             .checked_add(MANIFEST_SESSION_LEASE_SECONDS)
             .ok_or_else(|| anyhow::anyhow!("publication manifest lease overflowed"))?;
         self.backend
-            .execute(
-                "INSERT INTO registry_publication_manifest_sessions
-                   (publication_id, registry_id, lease_token, manifest_digest,
-                    expected_object_count, admitted_object_count,
-                    next_chunk_index, state, lease_expires_at, created_at,
-                    updated_at)
-                 SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
-                        0, 0, 'accepting', ?6, ?7, ?7
-                   FROM registry_publications publication
-                  WHERE publication_id = ?1 AND registry_id = ?2
-                    AND manifest_digest = ?3 AND state = 'preparing'
-                    AND NOT EXISTS (SELECT 1
-                      FROM registry_publication_objects object
-                     WHERE object.publication_id = publication.publication_id)
-                 ON CONFLICT(publication_id) DO NOTHING",
-                &vals![
-                    publication_id,
-                    registry_id,
-                    manifest_digest,
-                    lease_token,
-                    expected_object_count,
-                    lease_expires_at,
-                    now
-                ],
-            )
+            .checked_batch(&[
+                CheckedStatement::row_lock(
+                    "registry_publications",
+                    "state",
+                    "publication_id = ?1 AND registry_id = ?2 AND manifest_digest = ?3 AND state = 'preparing'",
+                    vals![publication_id, registry_id, manifest_digest],
+                    1,
+                ),
+                CheckedStatement::unchecked(
+                    "INSERT INTO registry_publication_manifest_sessions
+                       (publication_id, registry_id, lease_token, manifest_digest,
+                        expected_object_count, admitted_object_count,
+                        next_chunk_index, state, lease_expires_at, created_at,
+                        updated_at)
+                     SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
+                            0, 0, 'accepting', ?6, ?7, ?7
+                       FROM registry_publications publication
+                      WHERE publication_id = ?1 AND registry_id = ?2
+                        AND manifest_digest = ?3 AND state = 'preparing'
+                        AND NOT EXISTS (SELECT 1
+                          FROM registry_publication_objects object
+                         WHERE object.publication_id = publication.publication_id)
+                     ON CONFLICT(publication_id) DO NOTHING",
+                    vals![
+                        publication_id,
+                        registry_id,
+                        manifest_digest,
+                        lease_token,
+                        expected_object_count,
+                        lease_expires_at,
+                        now
+                    ],
+                ),
+                CheckedStatement::unchecked(
+                    "UPDATE registry_publication_manifest_sessions
+                        SET lease_token = ?4, lease_expires_at = ?5,
+                            updated_at = ?6, resource_version = resource_version + 1
+                      WHERE publication_id = ?1 AND registry_id = ?2
+                        AND manifest_digest = ?3 AND expected_object_count = ?7
+                        AND state = 'accepting'
+                        AND lease_expires_at <= ?6",
+                    vals![
+                        publication_id,
+                        registry_id,
+                        manifest_digest,
+                        lease_token,
+                        lease_expires_at,
+                        now,
+                        expected_object_count
+                    ],
+                ),
+                CheckedStatement::exact(
+                    "UPDATE registry_publication_manifest_sessions
+                        SET updated_at = updated_at
+                      WHERE publication_id = ?1 AND registry_id = ?2
+                        AND manifest_digest = ?3 AND expected_object_count = ?4
+                        AND (state = 'sealed'
+                          OR (state = 'accepting'
+                            AND lease_token = ?5
+                            AND lease_expires_at > ?6))",
+                    vals![
+                        publication_id,
+                        registry_id,
+                        manifest_digest,
+                        expected_object_count,
+                        lease_token,
+                        now
+                    ],
+                    1,
+                ),
+            ])
             .await?;
 
         let mut session = self
             .registry_publication_manifest_session(publication_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("publication cannot begin a manifest session"))?;
-        if session.registry_id != registry_id
-            || session.manifest_digest != manifest_digest
-            || session.expected_object_count != expected_object_count
-        {
-            bail!("publication manifest session metadata does not match");
-        }
-        if session.state == "accepting" {
-            if session.lease_expires_at.is_some_and(|at| at <= now) {
-                let affected = self
-                    .backend
-                    .execute(
-                        "UPDATE registry_publication_manifest_sessions
-                            SET lease_token = ?2, lease_expires_at = ?3,
-                                updated_at = ?4, resource_version = resource_version + 1
-                          WHERE publication_id = ?1 AND state = 'accepting'
-                            AND lease_expires_at <= ?4 AND resource_version = ?5",
-                        &vals![
-                            publication_id,
-                            lease_token,
-                            lease_expires_at,
-                            now,
-                            session.resource_version
-                        ],
-                    )
-                    .await?;
-                if affected != 1 {
-                    bail!("publication manifest lease changed concurrently");
-                }
-                session = self
-                    .registry_publication_manifest_session(publication_id)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("publication manifest session disappeared"))?;
-            } else if session.lease_token != lease_token {
-                // Never disclose or hand over a live lease token owned by a
-                // different caller while the current lease is still unexpired.
-                bail!("publication manifest session is actively leased by another caller");
-            }
+            .ok_or_else(|| anyhow::anyhow!("publication manifest session disappeared"))?;
+        if session.state == "sealed" {
+            // Never return a persisted lease token once a session is sealed.
+            session.lease_token.clear();
         }
         Ok(session)
     }
@@ -872,6 +888,108 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+
+        // PUB-M1 / NEW-PUB-6: sealing a manifest session must clear `lease_token`
+        // when `begin_registry_publication_manifest_session` resumes a sealed session.
+        let org_id = db
+            .create_org("manifest-seal-org", "Manifest Seal")
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        let binding_id = db
+            .create_topology_binding(
+                Some(org_id),
+                "manifest-seal-binding",
+                &org.stable_id,
+                "registry",
+                "r2",
+                None,
+                Some("manifest-seal-bucket"),
+                Some("registry"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let reg2 = db
+            .create_managed_registry(org_id, "", "seal-mask", "public", &[], false)
+            .await
+            .unwrap();
+        let placement = db
+            .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+                surface: crate::db::SurfaceTarget::Registry(reg2),
+                name: "primary".into(),
+                binding_id,
+                prefix: "p1".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let pub2 = "publication-sealed-mask";
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub2.into(),
+            registry_id: reg2,
+            generation: "gen-sealed-mask".into(),
+            manifest_digest: manifest_digest.clone(),
+            refs_digest: "b".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.begin_registry_publication_manifest_session(
+            pub2,
+            reg2,
+            &manifest_digest,
+            1,
+            "seal-lease-secret",
+            100,
+        )
+        .await
+        .unwrap();
+        db.append_registry_publication_manifest_chunk(
+            pub2,
+            "seal-lease-secret",
+            0,
+            &"d".repeat(64),
+            &immutable,
+            101,
+        )
+        .await
+        .unwrap();
+        db.seal_registry_publication_manifest_session(
+            pub2,
+            "seal-lease-secret",
+            &[placement.id],
+            102,
+        )
+        .await
+        .unwrap();
+        let sealed_resume = db
+            .begin_registry_publication_manifest_session(
+                pub2,
+                reg2,
+                &manifest_digest,
+                1,
+                "other-caller-token",
+                103,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sealed_resume.state, "sealed");
+        assert!(
+            sealed_resume.lease_token.is_empty(),
+            "sealed manifest resume must never disclose persisted lease_token"
         );
     }
 

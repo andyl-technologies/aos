@@ -290,7 +290,6 @@ impl Database {
             if rows.is_empty() {
                 break;
             }
-            let mut statements = Vec::with_capacity(rows.len());
             for row in rows {
                 let record = MirrorImportRecord::decode(
                     &row.get::<String>(0)?,
@@ -309,19 +308,44 @@ impl Database {
                     "mirror generation 6 operation is missing its atomic source index"
                 );
                 cursor = record.original.job_id.clone();
-                statements.push(CheckedStatement::exact(
-                    "UPDATE mirror_import_objects SET source_path = ?2, source_path_digest = ?3, copy_operation_id = ?4 WHERE job_id = ?1 AND original_digest = ?5 AND source_path IS NULL",
-                    vals![
-                        record.original.job_id,
-                        record.original.path,
-                        record.original.source_path_digest(),
-                        record.original.copy_operation_id,
-                        digest(&record.original)?
-                    ],
-                    1,
-                ));
+                let source_path_digest = record.original.source_path_digest();
+                let expected_digest = digest(&record.original)?;
+                let updated = self
+                    .backend
+                    .execute(
+                        "UPDATE mirror_import_objects SET source_path = ?2, source_path_digest = ?3, copy_operation_id = ?4 WHERE job_id = ?1 AND original_digest = ?5 AND source_path IS NULL",
+                        &vals![
+                            record.original.job_id,
+                            record.original.path,
+                            source_path_digest,
+                            record.original.copy_operation_id,
+                            expected_digest
+                        ],
+                    )
+                    .await?;
+                if updated == 0 {
+                    // Another replica may have backfilled this exact row concurrently;
+                    // verify the persisted index matches identically and fail closed on any drift.
+                    let existing = self
+                        .backend
+                        .query_opt(
+                            "SELECT original_digest, source_path, source_path_digest, copy_operation_id FROM mirror_import_objects WHERE job_id = ?1",
+                            &vals![record.original.job_id],
+                        )
+                        .await?
+                        .context("mirror import object disappeared during startup backfill")?;
+                    ensure!(
+                        existing.get::<String>(0)? == expected_digest
+                            && existing.get::<Option<String>>(1)?.as_deref()
+                                == Some(record.original.path.as_str())
+                            && existing.get::<Option<String>>(2)?.as_deref()
+                                == Some(source_path_digest.as_str())
+                            && existing.get::<Option<String>>(3)?
+                                == record.original.copy_operation_id,
+                        "concurrent mirror import backfill diverged from original record"
+                    );
+                }
             }
-            self.backend.checked_batch(&statements).await?;
         }
         Ok(())
     }
@@ -669,14 +693,20 @@ impl Database {
             "mirror abort original digest does not match retained original"
         );
         ensure!(
-            retained.state != "committed" && retained.commit_digest.is_none(),
-            "committed mirror import cannot be aborted; retire with guard acknowledgement instead"
+            matches!(retained.state.as_str(), "admitted" | "staged_verified")
+                && retained.commit_digest.is_none()
+                && retained
+                    .progress
+                    .as_ref()
+                    .is_none_or(|progress| progress.destination.is_none()),
+            "published or committed mirror import cannot be aborted without destination cleanup"
         );
         self.backend
             .checked_batch(&[CheckedStatement::exact(
                 "DELETE FROM mirror_import_objects
                   WHERE job_id = ?1 AND original_digest = ?2
-                    AND state <> 'committed' AND commit_digest IS NULL",
+                    AND state IN ('admitted', 'staged_verified')
+                    AND commit_digest IS NULL",
                 vals![job_id, expected_original_digest],
                 1,
             )])

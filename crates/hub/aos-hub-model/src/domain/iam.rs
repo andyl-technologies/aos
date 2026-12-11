@@ -621,15 +621,35 @@ pub fn allow(
     })
 }
 
+/// Returns whether `grants` contain some grant covering `target` whose
+/// [`Role::rank`] is at least `role.rank()`.
+///
+/// This is the rank-ceiling predicate (`holdsRank` in `Hub.Iam.Ceiling`):
+/// an actor may replace or revoke an existing membership only when it holds a
+/// role of at least that membership's rank on `target`'s ancestor closure, and
+/// may grant a desired role only when it satisfies both rank and
+/// [`grants_cover_role`].
+#[must_use]
+pub fn grants_cover_rank(
+    grants: &[(Scope, Role)],
+    role: Role,
+    target: &AuthorizationContext,
+) -> bool {
+    grants
+        .iter()
+        .any(|(scope, held)| target.is_covered_by(scope) && held.rank() >= role.rank())
+}
+
 /// Returns whether `grants` cover every permission implied by `role` at `target`.
 ///
-/// This is the permission-subset ceiling check for membership administration:
-/// an actor may grant, modify, or revoke a membership of `role` at `target`
-/// only when the actor already holds every permission verb that `role` confers
-/// via [`role_grants`]. Comparing [`Role::rank`] alone is insufficient because
-/// [`Role::Admin`] and [`Role::Maintainer`] confer incomparable permission sets
-/// (`Admin` lacks `Publish`, `ChannelAdvance`, `KeysManage`, and
-/// `AssessmentDispositionReview`).
+/// This is the permission-subset ceiling check (`contains` in `Hub.Iam.Ceiling`)
+/// for granting a desired membership role: an actor may confer `role` at
+/// `target` only when the actor already holds every permission verb that `role`
+/// confers via [`role_grants`]. Comparing [`Role::rank`] alone is insufficient
+/// for grants because [`Role::Admin`] and [`Role::Maintainer`] confer
+/// incomparable permission sets (`Admin` lacks `Publish`, `ChannelAdvance`,
+/// `KeysManage`, and `AssessmentDispositionReview`). Replacing or revoking an
+/// existing membership is capped by [`grants_cover_rank`] instead.
 #[must_use]
 pub fn grants_cover_role(
     grants: &[(Scope, Role)],
@@ -1246,5 +1266,13 @@ mod tests {
             Role::Maintainer,
             &org_context
         ));
+
+        // Rank ceiling (`grants_cover_rank`) separates demotion/revocation from
+        // granting: Admin outranks Maintainer (can demote/revoke) while lacking
+        // Maintainer's permissions (cannot grant).
+        assert!(grants_cover_rank(&admin, Role::Maintainer, &org_context));
+        assert!(!grants_cover_role(&admin, Role::Maintainer, &org_context));
+        assert!(!grants_cover_rank(&admin, Role::Owner, &org_context));
+        assert!(!grants_cover_rank(&maintainer, Role::Admin, &org_context));
     }
 }

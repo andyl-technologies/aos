@@ -5,19 +5,19 @@
 //! receipts contain enough progress to recover after a crash before the next
 //! progress write. Scheduler expiry never authorizes a second attempt.
 
-use anyhow::{ensure, Context as _, Result};
-use aos_hub_db::mirror_work::digest;
+use anyhow::{Context as _, Result, ensure};
+use aos_hub_db::mirror_work::MIRROR_PART_BYTES;
 use aos_hub_db::mirror_work::MirrorOriginal;
 use aos_hub_db::mirror_work::MirrorPart;
 use aos_hub_db::mirror_work::MirrorProgress;
 use aos_hub_db::mirror_work::MirrorStep;
 use aos_hub_db::mirror_work::MirrorVerifiedObject;
-use aos_hub_db::mirror_work::MIRROR_PART_BYTES;
+use aos_hub_db::mirror_work::digest;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkPlan;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use futures_util::StreamExt as _;
 use js_sys::{Array, Object, Reflect};
 use sha2::{Digest as _, Sha256};
@@ -934,7 +934,10 @@ fn effect(
 async fn replay(guard: &HybridObjectGuard, effect: &Mutation) -> Result<Option<MirrorProgress>> {
     match guard.begin_mutation(effect).await? {
         Some(MutationOutcome::Mirror { progress }) => Ok(Some(progress)),
-        None => Ok(None),
+        None => {
+            guard.mark_mutation_dispatched(effect).await?;
+            Ok(None)
+        }
         _ => anyhow::bail!("mirror effect has incompatible positive receipt"),
     }
 }

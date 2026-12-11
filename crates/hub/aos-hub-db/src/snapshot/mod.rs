@@ -428,6 +428,13 @@ impl SnapshotClassifier {
         })
     }
 
+    /// Returns whether `version` has a checked-in snapshot classification
+    /// contract and compiled schema identity.
+    #[must_use]
+    pub fn is_supported_generation(version: usize) -> bool {
+        generation_contract(version).is_ok() && snapshot_schema_identity(version).is_ok()
+    }
+
     /// Constructs only a checked-in supported catalogue from compiled source.
     ///
     /// This factory does not authenticate an archive or choose its generation.

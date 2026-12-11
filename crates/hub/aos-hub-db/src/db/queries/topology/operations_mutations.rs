@@ -1219,10 +1219,14 @@ impl Database {
                             ],
                         )
                         .unchecked(),
+                        // Mark dead-lettered rows with a negative sentinel timestamp
+                        // (`-now`) so they leave the pending queue (`materialized_at IS NULL`)
+                        // while staying distinguishable from normally materialized rows
+                        // (`materialized_at > 0`) and exempt from age-based pruning.
                         Statement::new(
                             "UPDATE topology_event_outbox SET materialized_at = ?2
                              WHERE event_id = ?1 AND materialized_at IS NULL",
-                            vals![event.event_id, unix_now()],
+                            vals![event.event_id, -unix_now().max(1)],
                         )
                         .expecting(1),
                     ])

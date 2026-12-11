@@ -196,6 +196,8 @@ pub struct RemoteStorageWorkClient {
     binding_publication_gate: Mutex<()>,
     binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts,
     published_bindings: RwLock<BTreeMap<i64, StorageBindingSnapshot>>,
+    authority_issuer: Option<StorageAuthorityIssuerTarget>,
+    issuer_clock_floor: std::sync::atomic::AtomicI64,
 }
 
 impl RemoteStorageWorkClient {
@@ -268,7 +270,17 @@ impl RemoteStorageWorkClient {
             binding_publication_gate: Mutex::new(()),
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
             published_bindings: RwLock::new(BTreeMap::new()),
+            authority_issuer: None,
+            issuer_clock_floor: std::sync::atomic::AtomicI64::new(0),
         })
+    }
+
+    /// Attaches a live authority issuer target so authority synchronization
+    /// enforces the ordered Ledger -> Issuer -> SQL acknowledgement pipeline.
+    #[must_use]
+    pub fn with_authority_issuer(mut self, issuer: StorageAuthorityIssuerTarget) -> Self {
+        self.authority_issuer = Some(issuer);
+        self
     }
 
     #[cfg(test)]
@@ -1779,7 +1791,15 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
                 "storage Worker read unrelated source bytes for prepared control"
             );
         }
-        (StorageWorkOperation::DeleteOciStaging { .. }, StorageWorkOutcome::OciStagingDeleted) => {
+        (StorageWorkOperation::DeleteOciStaging { .. }, StorageWorkOutcome::OciStagingDeleted)
+        | (
+            StorageWorkOperation::DeleteDirectStaging { .. },
+            StorageWorkOutcome::DirectStagingDeleted,
+        )
+        | (
+            StorageWorkOperation::ReapDirectUpload { .. },
+            StorageWorkOutcome::DirectUploadReaped { .. },
+        ) => {
             anyhow::ensure!(
                 result.source_bytes == 0,
                 "storage Worker staging deletion returned source bytes"
@@ -3615,6 +3635,10 @@ impl SurfaceWrite for HybridR2MultipartWriter {
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
+        if aos_hub_db::storage_work::admitted_direct_staging_path(path) {
+            return delete_hybrid_direct_staging(&self.work, &self.placement, &self.binding, path)
+                .await;
+        }
         delete_hybrid_probe(&self.work, &self.placement, &self.binding, path).await
     }
 
@@ -3821,6 +3845,73 @@ async fn write_hybrid_probe(
         "storage Worker did not acknowledge probe write"
     );
     Ok(())
+}
+
+async fn delete_hybrid_direct_staging(
+    work: &RemoteStorageWorkClient,
+    placement: &SurfacePlacementRecord,
+    binding: &BindingRecord,
+    path: &str,
+) -> Result<()> {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"aos-hybrid-direct-staging-delete-v1\0");
+    hasher.update(placement.id.to_be_bytes());
+    hasher.update(binding.id.to_be_bytes());
+    hasher.update(path.as_bytes());
+    let operation_id = format!("direct-stage-del:{}", hex::encode(hasher.finalize()));
+    let plan = work.plan_for_placement_with_operation_id(
+        placement,
+        binding,
+        StorageWorkOperation::DeleteDirectStaging { path: path.into() },
+        Some(operation_id),
+        aos_hub_model::clock::now_unix_secs(),
+    )?;
+    let result = work.execute(&plan).await?;
+    anyhow::ensure!(
+        matches!(result.outcome, StorageWorkOutcome::DirectStagingDeleted),
+        "storage Worker did not acknowledge direct staging cleanup"
+    );
+    Ok(())
+}
+
+impl RemoteStorageWorkClient {
+    /// Reaps an expired direct-upload session on the Worker side (open R2
+    /// multipart uploads, closed R2 staging objects, `direct_guard` release,
+    /// and `HybridDirectUpload` DO settlement), returning any open external S3
+    /// `(placement_id, upload_id)` pairs for Native S3 abort.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Worker refuses the reap plan or fails to settle
+    /// the session's staging resources, guards, or journal.
+    pub async fn reap_direct_upload(
+        &self,
+        placement: &SurfacePlacementRecord,
+        binding: &BindingRecord,
+        admission: aos_hub_db::direct_upload::DirectUploadAdmission,
+        abort_operation_id: String,
+        now: i64,
+    ) -> Result<Vec<(u64, String)>> {
+        let operation_id = format!("reap-direct:{abort_operation_id}");
+        let plan = self.plan_for_placement_with_operation_id(
+            placement,
+            binding,
+            StorageWorkOperation::ReapDirectUpload {
+                admission,
+                abort_operation_id,
+            },
+            Some(operation_id),
+            now,
+        )?;
+        let result = self.execute(&plan).await?;
+        let StorageWorkOutcome::DirectUploadReaped {
+            external_open_uploads,
+        } = result.outcome
+        else {
+            bail!("storage Worker did not acknowledge direct upload reap");
+        };
+        Ok(external_open_uploads)
+    }
 }
 
 async fn delete_hybrid_probe(

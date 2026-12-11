@@ -141,14 +141,6 @@ impl RpcService {
             return Ok(response);
         }
 
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_ACK_ALERT,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, AckAlertPlan) = self
             .load_control_plan(
                 auth,
@@ -158,9 +150,22 @@ impl RpcService {
             )
             .await?;
         let registry = self.registry_or_not_found(&input.slug).await?;
+        if registry.id != input.registry_id {
+            return Err(RpcError::FailedPrecondition(
+                "registry identity changed after planning".into(),
+            ));
+        }
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentAlertAcknowledge)
             .await?;
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_ACK_ALERT,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
         let updated = self
             .db
             .acknowledge_assessment_alert(
@@ -179,6 +184,17 @@ impl RpcService {
                 )
             })?;
 
+        self.record_assessment_audit(
+            &claims,
+            &registry,
+            Some(&plan.plan_id),
+            "assessment.alert.acknowledge",
+            &format!(
+                "alert_id={} revision={}",
+                updated.alert_id, updated.revision
+            ),
+        )
+        .await;
         let response = pb::AssessmentAlertResponse {
             alert: Some(alert_to_pb(&registry.slug, updated)),
         };

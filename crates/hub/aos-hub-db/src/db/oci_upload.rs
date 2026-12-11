@@ -131,6 +131,26 @@ impl Database {
         let expected_digest = input.expected_digest.map(|digest| digest.to_string());
         let checked_authority = !authority.is_empty();
         let mut statements = vec![
+            // Lock org_usage before oci_registry_state (`orgUsage < state < guarded`)
+            // so concurrent quota accounting, OCI GC apply, and purge-fence
+            // acquisition serialize without lock-order inversion.
+            Statement::new(
+                "UPDATE org_usage SET updated_at = updated_at
+                 WHERE org_id = (SELECT org_id FROM registries WHERE id = ?1)",
+                vals![input.registry_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE registry_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
+                vals![input.registry_id, input.now],
+            )
+            .expecting(1),
             Statement::new(
                 "UPDATE registries SET updated_at = updated_at
                  WHERE id = ?1
@@ -141,6 +161,13 @@ impl Database {
                 vals![input.registry_id],
             )
             .expecting(1),
+        ];
+        if let Some(direct) = direct {
+            // Reservation and quota/upload creation share one real transaction.
+            // A lost acknowledgment cannot create a replacement logical owner.
+            statements.push(direct.reservation_statement(&upload_id)?);
+        }
+        statements.extend([
             Statement::new(
                 "INSERT INTO oci_quota_reservations
                    (id, registry_id, org_id, owner_kind, owner_id,
@@ -192,13 +219,6 @@ impl Database {
                 vals![quota_id, input.now],
             )
             .expecting(1),
-        ];
-        if let Some(direct) = direct {
-            // Reservation and quota/upload creation share one real transaction.
-            // A lost acknowledgment cannot create a replacement logical owner.
-            statements.insert(1, direct.reservation_statement(&upload_id)?);
-        }
-        statements.push(
             Statement::new(
                 "INSERT INTO oci_upload_sessions
                    (id, registry_id, repository_id, publication_id,
@@ -243,20 +263,7 @@ impl Database {
                 ],
             )
             .expecting(1),
-        );
-        statements.push(
-            Statement::new(
-                "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                 WHERE registry_id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
-                vals![input.registry_id, input.now],
-            )
-            .expecting(1),
-        );
+        ]);
         let mut checked = authority;
         checked.extend(statements);
         if let Err(error) = self.backend.checked_batch(&checked).await {
@@ -1252,12 +1259,15 @@ impl Database {
             .transpose()
     }
 
-    /// Returns exact writer evidence recorded before upload completion.
+    /// Returns exact writer evidence recorded under the current upload's active
+    /// blob claim before upload completion.
     ///
     /// Materialization and relational completion are separate failure
-    /// boundaries. This lookup lets a retry in `completing` state reuse the
-    /// immutable object and placement observation instead of rewriting the
-    /// same digest or abandoning the durable upload session.
+    /// boundaries. Binding the lookup to an active `oci_blob_claims` row owned
+    /// by `upload_id` (with `observed_at >= claimed_at`) lets a retry in
+    /// `completing` state reuse its own immutable object and placement
+    /// observation without adopting stale uncatalogued rows left behind by
+    /// unrelated failed uploads.
     ///
     /// # Errors
     ///
@@ -1268,6 +1278,7 @@ impl Database {
         placement_id: i64,
         digest: Sha256Digest,
         byte_size: u64,
+        upload_id: &str,
     ) -> Result<Option<OciUploadedObjectEvidence>> {
         let size = checked_u64(byte_size, "uploaded object size")?;
         self.backend
@@ -1276,7 +1287,16 @@ impl Database {
                         placement.resource_version, observation.observation_version,
                         presence.observed_inventory_generation, presence.etag,
                         presence.observed_at
-                 FROM surface_objects object JOIN object_placements presence
+                 FROM surface_objects object
+                 JOIN oci_blob_claims claim
+                   ON claim.registry_id = object.registry_id
+                  AND claim.digest = ?6
+                  AND claim.upload_id = ?7
+                 JOIN oci_upload_sessions upload
+                   ON upload.id = claim.upload_id
+                  AND upload.registry_id = claim.registry_id
+                  AND upload.state = 'completing'
+                 JOIN object_placements presence
                    ON presence.surface_object_id = object.id
                   AND presence.registry_id = object.registry_id
                  JOIN surface_placements placement ON placement.id = presence.placement_id
@@ -1290,13 +1310,17 @@ impl Database {
                    AND presence.placement_id = ?5 AND presence.state = 'present'
                    AND presence.observed_hash = ?3 AND presence.observed_size = ?4
                    AND presence.etag IS NOT NULL
+                   AND presence.observed_at >= claim.claimed_at
+                   AND object.updated_at >= claim.claimed_at
                    AND presence.catalog_object_resource_version = object.resource_version",
                 &vals![
                     registry_id,
                     oci_blob_object_key(digest),
                     digest.encoded(),
                     size,
-                    placement_id
+                    placement_id,
+                    digest.to_string(),
+                    upload_id
                 ],
             )
             .await?
@@ -1626,33 +1650,14 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "UPDATE oci_blobs SET unreferenced_since = COALESCE(unreferenced_since, ?2),
-                    updated_at = ?2
-                 WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions
-                   WHERE id = ?1) AND digest = ?3 AND lifecycle_state = 'active'
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = oci_blobs.registry_id
-                       AND tag.digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = oci_blobs.registry_id
-                       AND root.index_digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = oci_blobs.registry_id
-                       AND evidence.referrer_digest = oci_blobs.digest
-                       AND evidence.verification = 'verified')
-                   AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
-                     WHERE upload.registry_id = oci_blobs.registry_id
-                       AND upload.state IN('active', 'completing')
-                       AND (upload.expected_digest = oci_blobs.digest
-                         OR upload.final_digest = oci_blobs.digest))
-                   AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
-                     LEFT JOIN oci_publication_objects object
-                       ON object.publication_id = publication.id
-                      AND object.digest = oci_blobs.digest
-                     WHERE publication.registry_id = oci_blobs.registry_id
-                       AND publication.state IN('preparing', 'committing')
-                       AND (publication.root_digest = oci_blobs.digest
-                         OR object.digest IS NOT NULL))",
+                format!(
+                    "UPDATE oci_blobs SET unreferenced_since = COALESCE(unreferenced_since, ?2),
+                        updated_at = ?2
+                     WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions
+                       WHERE id = ?1) AND digest = ?3 AND lifecycle_state = 'active'
+                       {}",
+                    crate::db::oci::oci_blob_unreferenced_predicate("?2")
+                ),
                 vals![input.upload_id, input.now, digest],
             )
             .unchecked(),

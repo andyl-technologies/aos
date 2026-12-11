@@ -3,7 +3,7 @@
 //! Journal identity precedes every provider effect. A lost or negative effect
 //! reply cannot manufacture a terminal receipt or permit dispatch replay.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageGrant;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation;
@@ -13,10 +13,10 @@ use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use worker::Env;
 
-use super::observation::{timed, TimingPhase};
+use super::observation::{TimingPhase, timed};
 
 use super::{
-    authority::{current, MaterialProfile, StageAuthority},
+    authority::{MaterialProfile, StageAuthority, current},
     config::QualifiedConfig,
     journal::{self, PartRecord},
     managed,
@@ -275,11 +275,41 @@ async fn grant_inner(
         &request.part,
     ))?;
     let record = match existing.take() {
-        Some(existing) => {
+        Some(mut existing) => {
             ensure!(
-                existing.grant_id == grant_id && existing.part == request.part,
+                existing.session == request.session
+                    && existing.placement == request.placement
+                    && existing.part == request.part,
                 "direct original grant changed"
             );
+            let latest_now = authority.latest_now()?;
+            if latest_now >= existing.expires_at.get()
+                && existing.observed.is_none()
+                && expires > existing.expires_at.get()
+            {
+                let next_revision = WireInteger::new(
+                    existing
+                        .grant_revision
+                        .get()
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("direct grant revision overflow"))?,
+                );
+                existing.grant_id = journal::digest(&(
+                    &request.operation_id,
+                    &request.session,
+                    &request.placement,
+                    &request.part,
+                    next_revision,
+                ))?;
+                existing.grant_revision = next_revision;
+                existing.issued_at = WireInteger::new(issued);
+                existing.expires_at = WireInteger::new(expires);
+            } else {
+                ensure!(
+                    existing.grant_id == grant_id && existing.part == request.part,
+                    "direct original grant changed"
+                );
+            }
             existing
         }
         None => PartRecord {
@@ -448,6 +478,99 @@ pub(crate) enum AbortPlacementReceipt {
         /// Positive provider acknowledgement of the exact deletion.
         provider_closed: bool,
     },
+    /// Acknowledged deletion (or confirmed absence) of a closed/frozen staging
+    /// object during abort-after-freeze.
+    ClosedStage {
+        /// Required original placement.
+        placement_id: WireInteger,
+        /// Observed closed staging object receipt when deleted, or `None` if already absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object: Option<managed::ObjectReceipt>,
+        /// Positive provider acknowledgement of the cleanup.
+        provider_closed: bool,
+    },
+}
+
+/// Validates foreground request freshness for abort without refusing expired admissions.
+fn abort_window(qualified: &QualifiedConfig, context: &DirectRequestContext) -> Result<()> {
+    let latest = qualified.latest_now()?;
+    context.foreground.validate_at(latest)?;
+    Ok(())
+}
+
+/// Checks whether a placement already closed its staging upload into a materialized
+/// staging object under a frozen `complete/v1` request.
+async fn closed_stage_receipt(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    complete: Option<&DirectCompleteRequest>,
+    placement_id: WireInteger,
+) -> Result<Option<verification::ClosedStage>> {
+    let Some(complete) = complete else {
+        return Ok(None);
+    };
+    let operation_id = verification::step_id(
+        admission,
+        placement_id,
+        &complete.operation_id,
+        "close-stage",
+    )?;
+    let Reply::Effect { effect } =
+        storage::call(env, admission, Operation::ReadEffect { operation_id }).await?
+    else {
+        anyhow::bail!("direct stage close lookup differs");
+    };
+    let Some(effect) = effect else {
+        return Ok(None);
+    };
+    ensure!(
+        effect.pending_attempt.is_none(),
+        "direct stage close outcome unknown"
+    );
+    let Some(terminal) = effect.terminal else {
+        return Ok(None);
+    };
+    let closed: verification::ClosedStage = serde_json::from_value(terminal)
+        .map_err(|_| anyhow::anyhow!("direct stage close receipt malformed"))?;
+    Ok(Some(closed))
+}
+
+/// Reports whether any placement's abort effect is currently pending/unknown in
+/// the durable journal after a failed provider abort attempt.
+pub(super) async fn abort_has_unknown_effect(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    abort: &DirectAbortRequest,
+) -> bool {
+    let Ok(Reply::Abort {
+        abort: Some(retained),
+    }) = storage::call(env, admission, Operation::ReadAbort).await
+    else {
+        return false;
+    };
+    if retained != *abort {
+        return false;
+    }
+    for placement in &admission.placements {
+        let Ok(operation_id) = verification::step_id(
+            admission,
+            placement.placement_id,
+            &abort.operation_id,
+            "abort-stage",
+        ) else {
+            return true;
+        };
+        match storage::call(env, admission, Operation::ReadEffect { operation_id }).await {
+            Ok(Reply::Effect {
+                effect: Some(effect),
+            }) if effect.pending_attempt.is_some() => {
+                return true;
+            }
+            Err(_) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(super) async fn abort_one(
@@ -462,8 +585,11 @@ pub(super) async fn abort_one(
 
 /// Aborts the exact original stage while retaining caller cancellation ownership.
 ///
+/// Permits aborting expired admissions and deleting closed/frozen staging objects
+/// (`staged_verified`, abort-after-freeze).
+///
 /// # Errors
-/// Refuses changed originals, expired authority or absent positive closure.
+/// Refuses changed originals, expired foreground window or unresolved provider closure.
 pub(super) async fn abort_one_with_signal(
     env: &Env,
     qualified: &QualifiedConfig,
@@ -472,7 +598,7 @@ pub(super) async fn abort_one_with_signal(
     context: &DirectRequestContext,
     signal: Option<worker::web_sys::AbortSignal>,
 ) -> Result<DirectAbortEvidence> {
-    current(qualified, context, admission)?;
+    abort_window(qualified, context)?;
     storage::call(
         env,
         admission,
@@ -481,25 +607,59 @@ pub(super) async fn abort_one_with_signal(
         },
     )
     .await?;
+    let complete = match storage::call(env, admission, Operation::ReadOriginal).await? {
+        Reply::Original { complete, .. } => complete,
+        _ => anyhow::bail!("direct abort original lookup differs"),
+    };
     let mut receipts = Vec::new();
     for placement in &admission.placements {
         qualified.protected(env, placement).await?;
         let created = created(env, admission, placement.placement_id).await?;
+        let closed =
+            closed_stage_receipt(env, admission, complete.as_ref(), placement.placement_id).await?;
         let operation_id = verification::step_id(
             admission,
             placement.placement_id,
             &abort.operation_id,
             "abort-stage",
         )?;
-        current(qualified, context, admission)?;
-        let receipt = storage::effect(
+        abort_window(qualified, context)?;
+        let receipt = storage::effect_for_side(
             env,
             admission,
             operation_id.clone(),
             &(admission, abort, placement.placement_id),
             false,
+            journal::EffectSide::Abort,
             || async {
-                current(qualified, context, admission)?;
+                abort_window(qualified, context)?;
+                if let Some(closed_stage) = closed {
+                    match closed_stage {
+                        verification::ClosedStage::Managed { object } => {
+                            let key = direct_staging_key(&admission.session_id, placement)?;
+                            let observed = managed::head(env, &key).await?;
+                            if observed.is_some() {
+                                let guard_op = format!("direct-abort-stage:{operation_id}");
+                                crate::hybrid_object::delete_staging_with_operation(
+                                    env, &key, &guard_op,
+                                )
+                                .await?;
+                            }
+                            return Ok(AbortPlacementReceipt::ClosedStage {
+                                placement_id: placement.placement_id,
+                                object: observed.or(Some(object)),
+                                provider_closed: true,
+                            });
+                        }
+                        verification::ClosedStage::External { .. } => {
+                            return Ok(AbortPlacementReceipt::ClosedStage {
+                                placement_id: placement.placement_id,
+                                object: None,
+                                provider_closed: true,
+                            });
+                        }
+                    }
+                }
                 match created {
                     CreatedStage::Managed { receipt } => {
                         let key = direct_staging_key(&admission.session_id, placement)?;
@@ -516,7 +676,7 @@ pub(super) async fn abort_one_with_signal(
                                         placement.placement_id,
                                         &operation_id,
                                     )),
-                                    || current(qualified, context, admission),
+                                    || abort_window(qualified, context),
                                 )
                                 .await?;
                                 Ok(AbortPlacementReceipt::Multipart {
@@ -530,20 +690,22 @@ pub(super) async fn abort_one_with_signal(
                                     admission.intent.byte_size.get() == 0,
                                     "direct empty stage original size differs"
                                 );
-                                managed::abort_empty_checked_observed(
-                                    env,
-                                    &key,
-                                    &original,
-                                    Some(super::observation::Object::new(
-                                        &admission.session_id,
-                                        &admission.logical_fingerprint,
-                                        &admission.intent,
-                                        placement.placement_id,
-                                        &operation_id,
-                                    )),
-                                    || current(qualified, context, admission),
-                                )
-                                .await?;
+                                if managed::head(env, &key).await?.is_some() {
+                                    managed::abort_empty_checked_observed(
+                                        env,
+                                        &key,
+                                        &original,
+                                        Some(super::observation::Object::new(
+                                            &admission.session_id,
+                                            &admission.logical_fingerprint,
+                                            &admission.intent,
+                                            placement.placement_id,
+                                            &operation_id,
+                                        )),
+                                        || abort_window(qualified, context),
+                                    )
+                                    .await?;
+                                }
                                 Ok(AbortPlacementReceipt::EmptyObject {
                                     placement_id: placement.placement_id,
                                     original,
@@ -568,7 +730,7 @@ pub(super) async fn abort_one_with_signal(
                             context.foreground.expires_at,
                         )
                         .await?;
-                        current(qualified, context, admission)?;
+                        abort_window(qualified, context)?;
                         let result = crate::external_object::execute_stage_with_signal(
                             env,
                             &work,
@@ -597,4 +759,204 @@ pub(super) async fn abort_one_with_signal(
         outcome: DirectAbortOutcome::Aborted,
         receipt_digest: Some(journal::digest(&receipts)?),
     })
+}
+
+/// Reaps an expired direct-upload session on the Worker side: retains abort in
+/// the DO journal, aborts open R2 multipart uploads, deletes materialized R2
+/// staging objects, releases `direct_guard` reservations, settles the DO journal,
+/// and returns any open external S3 `(placement_id, upload_id)` pairs so Native
+/// can abort them directly.
+///
+/// # Errors
+///
+/// Fails closed if the session is already committed, if a provider abort or
+/// staging deletion fails, if a `direct_guard` release fails, or if the journal
+/// cannot be marked settled.
+pub(crate) async fn reap_expired_session(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    abort_operation_id: &str,
+) -> Result<Vec<(u64, String)>> {
+    let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+    let origin = env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string();
+    admission.validate(&deployment)?;
+
+    let original = storage::call(env, admission, Operation::ReadOriginal).await;
+    let complete = match original {
+        Ok(Reply::Original { complete, .. }) => complete,
+        Ok(_) => anyhow::bail!("direct reap original reply invalid"),
+        Err(_) => {
+            // Session expired before the Worker DO ever admitted it: still
+            // sweep any DeploymentR2 staging key idempotently and return.
+            for placement in &admission.placements {
+                if matches!(
+                    placement.physical,
+                    DirectPhysicalContext::DeploymentR2 { .. }
+                ) {
+                    let key = direct_staging_key(&admission.session_id, placement)?;
+                    if managed::head(env, &key).await?.is_some() {
+                        let op_id = format!(
+                            "reap-stage:{}:{}",
+                            abort_operation_id,
+                            placement.placement_id.get()
+                        );
+                        crate::hybrid_object::delete_staging_with_operation(env, &key, &op_id)
+                            .await?;
+                    }
+                }
+            }
+            return Ok(Vec::new());
+        }
+    };
+
+    let abort = DirectAbortRequest {
+        session: DirectSessionRef {
+            session_id: admission.session_id.clone(),
+            logical_fingerprint: admission.logical_fingerprint.clone(),
+        },
+        operation_id: abort_operation_id.to_owned(),
+        expected_resource_version: WireInteger::new(1),
+    };
+    storage::call(
+        env,
+        admission,
+        Operation::RetainAbort {
+            abort: abort.clone(),
+        },
+    )
+    .await?;
+
+    let mut external_open_uploads = Vec::new();
+    for placement in &admission.placements {
+        let created = created(env, admission, placement.placement_id).await.ok();
+        let closed =
+            closed_stage_receipt(env, admission, complete.as_ref(), placement.placement_id).await?;
+        let operation_id = verification::step_id(
+            admission,
+            placement.placement_id,
+            &abort.operation_id,
+            "abort-stage",
+        )?;
+
+        match &placement.physical {
+            DirectPhysicalContext::DeploymentR2 { .. } => {
+                let key = direct_staging_key(&admission.session_id, placement)?;
+                let _: AbortPlacementReceipt = storage::effect_for_side(
+                    env,
+                    admission,
+                    operation_id.clone(),
+                    &(admission, &abort, placement.placement_id),
+                    false,
+                    journal::EffectSide::Abort,
+                    || async {
+                        if let Some(verification::ClosedStage::Managed { object }) = closed {
+                            let observed = managed::head(env, &key).await?;
+                            if observed.is_some() {
+                                let guard_op = format!("direct-reap-stage:{operation_id}");
+                                crate::hybrid_object::delete_staging_with_operation(
+                                    env, &key, &guard_op,
+                                )
+                                .await?;
+                            }
+                            return Ok(AbortPlacementReceipt::ClosedStage {
+                                placement_id: placement.placement_id,
+                                object: observed.or(Some(object)),
+                                provider_closed: true,
+                            });
+                        }
+                        if let Some(CreatedStage::Managed { receipt }) = created {
+                            if let Some(upload_id) = receipt.upload_id {
+                                managed::abort_checked_observed(
+                                    env,
+                                    &key,
+                                    &upload_id,
+                                    None,
+                                    || Ok(()),
+                                )
+                                .await?;
+                                return Ok(AbortPlacementReceipt::Multipart {
+                                    placement_id: placement.placement_id,
+                                    upload_id,
+                                    provider_closed: true,
+                                });
+                            }
+                            if let Some(original) = receipt.empty {
+                                if managed::head(env, &key).await?.is_some() {
+                                    let guard_op = format!("direct-reap-empty:{operation_id}");
+                                    crate::hybrid_object::delete_staging_with_operation(
+                                        env, &key, &guard_op,
+                                    )
+                                    .await?;
+                                }
+                                return Ok(AbortPlacementReceipt::EmptyObject {
+                                    placement_id: placement.placement_id,
+                                    original,
+                                    provider_closed: true,
+                                });
+                            }
+                        }
+                        if managed::head(env, &key).await?.is_some() {
+                            let guard_op = format!("direct-reap-stage:{operation_id}");
+                            crate::hybrid_object::delete_staging_with_operation(
+                                env, &key, &guard_op,
+                            )
+                            .await?;
+                        }
+                        Ok(AbortPlacementReceipt::ClosedStage {
+                            placement_id: placement.placement_id,
+                            object: None,
+                            provider_closed: true,
+                        })
+                    },
+                )
+                .await?;
+            }
+            DirectPhysicalContext::External { .. } => {
+                if closed.is_none()
+                    && let Some(CreatedStage::External { result }) = created
+                    && let ExternalStageOutcome::Created { upload_id } = result.outcome
+                {
+                    external_open_uploads.push((placement.placement_id.get(), upload_id));
+                }
+            }
+        }
+    }
+
+    if let Some(complete) = complete.as_ref() {
+        let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
+        let body_digest = journal::digest(&(&admission.session_id, abort_operation_id))?;
+        let authority = url::Url::parse(&origin)?
+            .host_str()
+            .unwrap_or("reaper.internal")
+            .to_owned();
+        let reap_context = DirectRequestContext {
+            deployment_id: deployment,
+            executor_public_origin: origin,
+            public_authority: authority,
+            foreground: DirectForegroundBudget {
+                invocation_id: journal::digest(&uuid::Uuid::new_v4().to_string())?,
+                issued_at: WireInteger::new(now),
+                expires_at: WireInteger::new(now.saturating_add(30)),
+            },
+            request_nonce: journal::digest(&uuid::Uuid::new_v4().to_string())?,
+            request_body_sha256: body_digest,
+            public_method: "POST".into(),
+            public_path: "/aos.hub.v1.DirectUploadService/Abort".into(),
+            issued_at: WireInteger::new(now),
+            expires_at: WireInteger::new(now.saturating_add(30)),
+        };
+        for placement in &admission.placements {
+            crate::direct_guard::release_aborted_reservation(
+                env,
+                admission,
+                complete,
+                placement.placement_id,
+                &reap_context,
+            )
+            .await?;
+        }
+    }
+
+    storage::call(env, admission, Operation::MarkSettled).await?;
+    Ok(external_open_uploads)
 }

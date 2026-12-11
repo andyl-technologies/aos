@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 
-use crate::backend::Statement;
+use crate::backend::{CheckedStatement, Statement};
 use crate::db::Database;
 use crate::value::Row;
 
@@ -33,6 +33,15 @@ impl Database {
     ) -> Result<ObjectDeletionJobRecord> {
         validate_stable_key(job_id, "cache GC deletion job id")?;
         validate_stable_key(request_id, "cache GC deletion request id")?;
+        // Lock `cache_gc_state` first so deletion job claim serializes against
+        // concurrent inventory scan begin and GC plan apply.
+        let state_lock = CheckedStatement::row_lock(
+            "cache_gc_state",
+            "epoch",
+            "cache_id = ?1",
+            vals![cache_id],
+            1,
+        );
         let capacity = Statement::new(
             "UPDATE cache_gc_deletion_capacity SET running_count = running_count + 1
              WHERE cache_id = ?1
@@ -130,7 +139,7 @@ impl Database {
         )
         .unchecked();
         self.backend
-            .checked_batch(&[capacity, statement, receipt, operation])
+            .checked_batch(&[state_lock, capacity, statement, receipt, operation])
             .await?;
         self.object_deletion_job(cache_id, job_id)
             .await?
@@ -178,7 +187,61 @@ impl Database {
                 .await?
                 .context("successful cache GC deletion job disappeared");
         }
+        // Update `org_usage` first so lock acquisition follows `hubRank`
+        // (`org_usage` < `state` < guarded deletion job/receipt rows). All
+        // predicates read the pre-update `running` job state, and any failure
+        // in the checked updates below rolls back the entire batch atomically.
         let statements = vec![
+            Statement::new(
+                "UPDATE org_usage
+                 SET used_bytes = CASE
+                       WHEN used_bytes > COALESCE(
+                         (SELECT COALESCE(job.expected_size, 0)
+                          FROM object_deletion_jobs job
+                          WHERE job.cache_id = ?1 AND job.job_id = ?2),
+                         0
+                       )
+                       THEN used_bytes - COALESCE(
+                         (SELECT COALESCE(job.expected_size, 0)
+                          FROM object_deletion_jobs job
+                          WHERE job.cache_id = ?1 AND job.job_id = ?2),
+                         0
+                       )
+                       ELSE 0
+                     END,
+                     object_count = CASE
+                       WHEN NOT EXISTS (
+                         SELECT 1 FROM object_deletion_jobs job
+                         JOIN object_placements remaining
+                           ON remaining.cache_id = job.cache_id
+                          AND remaining.surface_object_id = job.surface_object_id
+                         WHERE job.cache_id = ?1 AND job.job_id = ?2
+                           AND remaining.placement_id <> job.placement_id
+                           AND remaining.state <> 'missing'
+                       ) AND object_count > 0
+                       THEN object_count - 1
+                       ELSE object_count
+                     END,
+                     updated_at = ?4
+                 WHERE org_id = (
+                   SELECT cache.org_id FROM binary_caches cache WHERE cache.id = ?1
+                 )
+                   AND EXISTS (
+                     SELECT 1 FROM object_deletion_jobs job
+                     WHERE job.cache_id = ?1 AND job.job_id = ?2
+                       AND job.state = 'running'
+                       AND job.active_slot = 1
+                       AND job.resource_version = ?3
+                   )
+                   AND EXISTS (
+                     SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.request_id = ?5 AND receipt.cache_id = ?1
+                       AND receipt.job_id = ?2 AND receipt.state = 'responded'
+                       AND receipt.outcome IN ('deleted', 'not_found')
+                   )",
+                vals![cache_id, job_id, expected_version, finished_at, request_id],
+            )
+            .unchecked(),
             Statement::new(
                 "UPDATE object_placements SET state = 'missing', observed_at = ?4, direct_upload_session_id = NULL
                  WHERE cache_id = ?1 AND state = 'deleting'
@@ -252,49 +315,6 @@ impl Database {
                 vals![cache_id, job_id, expected_version, finished_at, request_id],
             )
             .expecting(1),
-            Statement::new(
-                "UPDATE org_usage
-                 SET used_bytes = CASE
-                       WHEN used_bytes > COALESCE(
-                         (SELECT job.confirmed_reclaimed_bytes
-                          FROM object_deletion_jobs job
-                          WHERE job.cache_id = ?1 AND job.job_id = ?2),
-                         0
-                       )
-                       THEN used_bytes - COALESCE(
-                         (SELECT job.confirmed_reclaimed_bytes
-                          FROM object_deletion_jobs job
-                          WHERE job.cache_id = ?1 AND job.job_id = ?2),
-                         0
-                       )
-                       ELSE 0
-                     END,
-                     object_count = CASE
-                       WHEN NOT EXISTS (
-                         SELECT 1 FROM object_deletion_jobs job
-                         JOIN object_placements remaining
-                           ON remaining.cache_id = job.cache_id
-                          AND remaining.surface_object_id = job.surface_object_id
-                         WHERE job.cache_id = ?1 AND job.job_id = ?2
-                           AND remaining.state <> 'missing'
-                       ) AND object_count > 0
-                       THEN object_count - 1
-                       ELSE object_count
-                     END,
-                     updated_at = ?4
-                 WHERE org_id = (
-                   SELECT cache.org_id FROM binary_caches cache WHERE cache.id = ?1
-                 )
-                   AND EXISTS (
-                     SELECT 1 FROM object_deletion_jobs job
-                     WHERE job.cache_id = ?1 AND job.job_id = ?2
-                       AND job.state = 'succeeded'
-                       AND job.resource_version = ?3 + 1
-                       AND job.finished_at = ?4
-                   )",
-                vals![cache_id, job_id, expected_version, finished_at],
-            )
-            .unchecked(),
             Statement::new(
                 "UPDATE object_deletion_jobs SET state = 'pending',
                    next_attempt_at = NULL, resource_version = resource_version + 1
@@ -810,7 +830,13 @@ impl Database {
                    expected_provider_version
                  FROM object_deletion_jobs
                  WHERE active_slot = 1 AND (
-                   state = 'running' OR (
+                   (state = 'running' AND EXISTS (
+                     SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.cache_id = object_deletion_jobs.cache_id
+                       AND receipt.job_id = object_deletion_jobs.job_id
+                       AND receipt.attempt_number = object_deletion_jobs.attempt_count
+                       AND receipt.state = 'responded'
+                   )) OR (
                      state IN ('pending', 'failed', 'blocked')
                      AND attempt_count < max_attempts
                      AND NOT EXISTS (SELECT 1 FROM cache_inventory_generations inventory
@@ -1062,6 +1088,45 @@ impl Database {
                      WHERE cache_id = ?1 AND job_id = ?2 AND attempt_number = ?3
                        AND state = 'requested'",
                     vals![cache_id, job_id, attempt_count, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE object_deletion_jobs SET state = 'blocked',
+                       error_class = 'dependency_blocked',
+                       error = 'a prerequisite deletion exhausted retries',
+                       next_attempt_at = NULL,
+                       resource_version = resource_version + 1
+                     WHERE cache_id = ?1 AND active_slot = 1
+                       AND state IN ('pending', 'failed', 'blocked')
+                       AND EXISTS (SELECT 1 FROM object_deletion_jobs failed_job
+                         WHERE failed_job.cache_id = ?1 AND failed_job.job_id = ?2
+                           AND failed_job.state = 'blocked')
+                       AND job_id IN (
+                         WITH RECURSIVE blocked_actions(plan_id, action_id) AS (
+                           SELECT dependency.plan_id, dependency.action_id
+                           FROM cache_gc_action_jobs blocked_link
+                           JOIN cache_gc_action_dependencies dependency
+                             ON dependency.cache_id = blocked_link.cache_id
+                            AND dependency.plan_id = blocked_link.plan_id
+                            AND dependency.prerequisite_action_id = blocked_link.action_id
+                           WHERE blocked_link.cache_id = ?1
+                             AND blocked_link.job_id = ?2
+                           UNION
+                           SELECT next_dep.plan_id, next_dep.action_id
+                           FROM blocked_actions current_action
+                           JOIN cache_gc_action_dependencies next_dep
+                             ON next_dep.cache_id = ?1
+                            AND next_dep.plan_id = current_action.plan_id
+                            AND next_dep.prerequisite_action_id = current_action.action_id
+                         )
+                         SELECT dependent.job_id
+                         FROM blocked_actions blocked
+                         JOIN cache_gc_action_jobs dependent
+                           ON dependent.cache_id = ?1
+                          AND dependent.plan_id = blocked.plan_id
+                          AND dependent.action_id = blocked.action_id
+                       )",
+                    vals![cache_id, job_id],
                 )
                 .unchecked(),
                 Statement::new(

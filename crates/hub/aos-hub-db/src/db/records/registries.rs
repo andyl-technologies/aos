@@ -397,6 +397,8 @@ pub struct IndexSnapshot {
     pub cache_stack: Option<String>,
     /// Roster entries as `(key_id, public_key, status)`.
     pub roster: Vec<(String, String, String)>,
+    /// Optional monotonic key-roster version from `keys.toml`.
+    pub roster_version: Option<u64>,
     /// Full package documents.
     pub packages: Vec<aos_registry_format::manifest::PackageToml>,
     /// Verified releases.

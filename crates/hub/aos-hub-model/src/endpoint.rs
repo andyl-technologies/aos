@@ -152,8 +152,19 @@ impl EndpointOrigin {
     /// IPv6 zones/mapped addresses, leading-zero or zero ports, or a missing
     /// effective port.
     pub fn parse(value: &str) -> Result<Self, EndpointOriginError> {
+        // Reject leading/trailing ASCII whitespace and control bytes before
+        // `url::Url::parse` silently trims or strips them.
+        if value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(EndpointOriginError::InvalidUrl {
+                detail: "endpoint origin cannot contain ASCII whitespace or control bytes"
+                    .to_owned(),
+            });
+        }
         let url = Url::parse(value).map_err(|error| {
-            if has_leading_zero_port(value) {
+            if has_invalid_raw_port(value) {
                 EndpointOriginError::InvalidPort
             } else {
                 EndpointOriginError::InvalidUrl {
@@ -192,9 +203,18 @@ impl EndpointOrigin {
         scheme: DeliveryScheme,
         authority: &str,
     ) -> Result<Self, EndpointOriginError> {
+        if authority
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(EndpointOriginError::InvalidAuthority {
+                detail: "request authority cannot contain ASCII whitespace or control bytes"
+                    .to_owned(),
+            });
+        }
         let value = format!("{}://{authority}/", scheme.as_str());
         let url = Url::parse(&value).map_err(|error| {
-            if has_leading_zero_port(&value) {
+            if has_invalid_raw_port(&value) {
                 EndpointOriginError::InvalidPort
             } else {
                 EndpointOriginError::InvalidAuthority {
@@ -293,13 +313,25 @@ impl EndpointOrigin {
             return Err(EndpointOriginError::Ipv6ZoneId);
         }
         // Inspect the raw authority port before url::Url normalization strips
-        // leading zeros (e.g. `:0443` -> default 443, `:080` -> 80, `:00` -> 0).
-        if has_leading_zero_port(original) {
+        // leading zeros (e.g. `:0443` -> default 443, `:080` -> 80, `:00` -> 0)
+        // or drops an empty explicit port (`https://example.com:`).
+        if has_invalid_raw_port(original) {
             return Err(EndpointOriginError::InvalidPort);
         }
         let host = match url.host().ok_or(EndpointOriginError::MissingHost)? {
             Host::Domain(name) => DeliveryHost::Dns(normalize_dns_name(name)?),
-            Host::Ipv4(address) => DeliveryHost::Ipv4(address),
+            Host::Ipv4(address) => {
+                // Reject non-dotted-quad IPv4 aliases (`0x7f.1`, `127.1`,
+                // integer/octal IPv4, leading zeros, or trailing dot) that
+                // WHATWG URL parsing normalizes into an IPv4 address.
+                let raw_host = raw_authority_host(original);
+                if raw_host != Some(address.to_string().as_str()) {
+                    return Err(EndpointOriginError::InvalidUrl {
+                        detail: "IPv4 host must be four canonical decimal octets".to_owned(),
+                    });
+                }
+                DeliveryHost::Ipv4(address)
+            }
             Host::Ipv6(address) => {
                 if address.to_ipv4_mapped().is_some() {
                     return Err(EndpointOriginError::Ipv4MappedIpv6);
@@ -315,6 +347,76 @@ impl EndpointOrigin {
         }
         Ok(Self { scheme, host, port })
     }
+
+    /// Evaluates whether `posture` admits this endpoint origin (`Endpoint.lean`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointAdmitError`] when a public-realm literal address is
+    /// not globally routable, when cleartext HTTP lacks operator
+    /// acknowledgement, or when cleartext HTTP violates `Posture.cleartextSafe`.
+    pub fn admit(&self, posture: &EndpointPosture) -> Result<(), EndpointAdmitError> {
+        let host_is_global = match &self.host {
+            DeliveryHost::Dns(_) => true,
+            DeliveryHost::Ipv4(address) => crate::url_guard::is_global_ip(IpAddr::V4(*address)),
+            DeliveryHost::Ipv6(address) => crate::url_guard::is_global_ip(IpAddr::V6(*address)),
+        };
+        if posture.realm == EndpointRealm::PublicInternet && !host_is_global {
+            return Err(EndpointAdmitError::NonGlobalLiteral);
+        }
+        if self.scheme == DeliveryScheme::Http && !posture.cleartext_acknowledged {
+            return Err(EndpointAdmitError::CleartextNotAcknowledged);
+        }
+        if self.scheme == DeliveryScheme::Http && !posture.cleartext_safe() {
+            return Err(EndpointAdmitError::CleartextUnprotected);
+        }
+        Ok(())
+    }
+}
+
+/// Network realm an endpoint belongs to (`Endpoint.lean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRealm {
+    /// Reachable from the public Internet.
+    PublicInternet,
+    /// A named private network boundary.
+    Boundary(u64),
+}
+
+/// Network policy posture evaluated during endpoint admission (`Endpoint.lean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointPosture {
+    /// Target network realm.
+    pub realm: EndpointRealm,
+    /// Whether the operator explicitly acknowledged cleartext HTTP.
+    pub cleartext_acknowledged: bool,
+    /// Whether protected transport is currently observed for the boundary.
+    pub protected_transport: bool,
+    /// Whether every route on the endpoint serves only anonymous public machine data.
+    pub anonymous_machine_only: bool,
+}
+
+impl EndpointPosture {
+    /// Returns whether cleartext HTTP is safe under this posture (`Posture.cleartextSafe`).
+    #[must_use]
+    pub fn cleartext_safe(&self) -> bool {
+        self.anonymous_machine_only
+            || (self.realm != EndpointRealm::PublicInternet && self.protected_transport)
+    }
+}
+
+/// Reason a network realm refuses to admit a valid [`EndpointOrigin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EndpointAdmitError {
+    /// A literal IP address in the public realm is not globally routable.
+    #[error("public endpoint rejects non-global literal IP address")]
+    NonGlobalLiteral,
+    /// Cleartext HTTP lacks explicit operator acknowledgement.
+    #[error("cleartext HTTP endpoint requires explicit operator acknowledgement")]
+    CleartextNotAcknowledged,
+    /// Cleartext HTTP can carry credentials without observed protected transport.
+    #[error("cleartext HTTP endpoint is unprotected for non-anonymous routes")]
+    CleartextUnprotected,
 }
 
 impl fmt::Display for EndpointOrigin {
@@ -415,7 +517,24 @@ fn normalize_dns_name(name: &str) -> Result<String, EndpointOriginError> {
     {
         return Err(EndpointOriginError::InvalidDnsName);
     }
+    if ascii.rsplit('.').next().is_some_and(|final_label| {
+        final_label.bytes().all(|byte| byte.is_ascii_digit()) || final_label.starts_with("0x")
+    }) {
+        return Err(EndpointOriginError::InvalidDnsName);
+    }
     Ok(ascii)
+}
+
+fn raw_authority_host(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.starts_with('[') {
+        let end = hostport.find(']')?;
+        Some(&hostport[..=end])
+    } else {
+        Some(hostport.split_once(':').map_or(hostport, |(host, _)| host))
+    }
 }
 
 fn authority_contains_zone_id(value: &str) -> bool {
@@ -431,9 +550,8 @@ fn authority_contains_zone_id(value: &str) -> bool {
         .is_some_and(|(host, _after)| host.contains('%'))
 }
 
-fn has_leading_zero_port(value: &str) -> bool {
-    let trimmed = value.trim();
-    let Some((_, rest)) = trimmed.split_once("://") else {
+fn has_invalid_raw_port(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -446,10 +564,7 @@ fn has_leading_zero_port(value: &str) -> bool {
         hostport.rsplit_once(':').map(|(_, port)| port)
     };
     port.is_some_and(|port| {
-        let digits = port.trim();
-        !digits.is_empty()
-            && digits.bytes().all(|byte| byte.is_ascii_digit())
-            && digits.starts_with('0')
+        port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) || port.starts_with('0')
     })
 }
 
@@ -485,6 +600,17 @@ mod tests {
             "https://example.com:0/",
             "https://[::ffff:192.0.2.1]/",
             "https://[fe80::1%25eth0]/",
+            "https://example.com:",
+            "https://[::1]:",
+            "https://0x7f.1",
+            "https://127.1",
+            "https://2130706433",
+            "https://0177.0.0.1",
+            "https://foo.123",
+            "https://foo.0x1",
+            " https://example.com",
+            "https://example.com ",
+            "\thttps://example.com",
         ] {
             assert!(EndpointOrigin::parse(origin).is_err(), "{origin}");
         }

@@ -17,28 +17,24 @@ behavior and not the specification's.
   registry state row. Every catalog-affecting writer advances the epoch with
   a statement that also requires both columns null; apply sets the lock on
   the same row and is refused while the fence is held.
-- **Code today.** Purge-fence Begin now locks and advances
-  `oci_registry_state` first before its quiescence checks
-  (`db/oci_gc/purge_plan.rs:317-340`, `db/oci_gc/remediation.rs:334-342`,
-  `db/registry_delete_operation.rs:429-435`), and manifest deletion likewise
-  locks and advances `oci_registry_state` first
-  (`db/oci_publication.rs:1642-1653`). The remaining gap is that the lock is
+- **Code today.** Purge-fence Begin, manifest deletion, and
+  `begin_oci_upload_session` / `begin_oci_publication_session` now lock
+  `org_usage` and then `oci_registry_state` before guarded rows
+  (`db/oci_upload.rs`, `db/oci_publication.rs`, `db/oci_gc/purge_plan.rs`,
+  `db/registry_delete_operation.rs`). The remaining gap is that the lock is
   still a separate table `oci_gc_registry_locks` (`db/schema.sql:2548-2552`)
   and the fence a row of `oci_registry_purge_fences`
   (`db/schema.sql:1748-1765`), while `oci_registry_state` holds only the
-  epoch and charge counters (`db/schema.sql:1639-1647`). Writers test both
-  with `NOT EXISTS` subqueries inside the epoch update
-  (`db/oci_upload.rs:249-255`), and apply (`db/oci_gc/plan.rs:256-537`) still
-  inserts into `oci_gc_registry_locks` (`:342-346`) before updating
-  `oci_registry_state` (`:369-371`, `:526-531`) and does not check the purge
-  fence.
+  epoch and charge counters (`db/schema.sql:1639-1647`), and apply
+  (`db/oci_gc/plan.rs`) still inserts into `oci_gc_registry_locks` before
+  updating `oci_registry_state`.
 - **Status.** confirmed.
 - **Consequence.** Purge-fence Begin and catalog-affecting writers that lock
-  and advance `oci_registry_state` now serialize on that row. The exposure
-  that remains is the writers that test the lock and do not advance the epoch
-  ([OCI-2](#oci-2-writers-that-check-the-lock-and-do-not-advance-the-epoch)),
-  whose only exclusion from an apply is the subquery, and an apply that can
-  commit under a deletion fence.
+  and advance `oci_registry_state` now serialize on that row in `hubRank`
+  order. The exposure that remains is writers that test the lock without
+  advancing the epoch ([OCI-2](#oci-2-writers-that-check-the-lock-and-do-not-advance-the-epoch))
+  and keeping the lock and fence in separate tables rather than on
+  `oci_registry_state`.
 - **Support.** counterexample `stale_lock_deletes_tagged`;
   `writer_defeats_apply`, `apply_defeats_writer`, `Excl.reach`; vectors
   `oci-gc/unbacked-lock-check-deletes-tagged`,
@@ -72,49 +68,26 @@ behavior and not the specification's.
   `catalog_affecting_serialized`, `quiet_harmless`.
 - **Kind.** correctness.
 
-### OCI-3 The planner stamps rows unreferenced on its own
+### OCI-3 The planner still runs a post-traversal unreferenced_since reconciliation step
 
 - **Requires.** `unreferenced_since` is written only by the step that removes
   a row's last root or inserts an unrooted row, and cleared by the step that
   adds a root.
-- **Code today.** The planner reconciles with a statement of its own
-  (`reconcile_oci_unreferenced_since`, `db/oci_gc/plan.rs:1574-1639`, the
-  update at `:1624-1626`, called at `:94`). The other stampers are the
-  catalog insert (`db/oci.rs:576-580`) and an upload completion that leaves
-  the row unrooted (`db/oci_upload.rs:1576-1602`); a claim clears the stamp
-  (`:820-822`).
+- **Code today.** `reconcile_oci_unreferenced_since`
+  (`db/oci_gc/plan.rs:1606`) now runs *after* `traverse_oci_gc_live_graph`
+  (only when traversal completes cleanly), checks the full unified root
+  predicate, uses `COALESCE(unreferenced_since, ?)`, and skips updates if
+  `mutation_epoch` advanced. The remaining gap is that standalone planner
+  stamping still exists rather than stamping exclusively on root removal or
+  unrooted insert.
 - **Status.** confirmed.
-- **Consequence.** A tagged manifest can carry a stale stamp, so after it is
-  untagged a run tombstones it at once and the grace period is skipped.
+- **Consequence.** Live manifest children are no longer stamped early and
+  existing grace timestamps are never extended, though removing standalone
+  planner reconciliation altogether remains a design cleanup.
 - **Support.** counterexample `standalone_stamp_skips_grace`;
   `drop_restarts_grace`, `apply_waits_for_grace`, `rooted_grace_fresh`;
   vectors `oci-gc/standalone-stamp-skips-grace`,
   `oci-gc/stamp-only-with-root-change-keeps-grace`.
-- **Kind.** correctness.
-
-### OCI-4 Manifest delete checks roots in one repository
-
-- **Requires.** Deleting a manifest from a repository checks roots
-  registry-wide before stamping the shared blob row, and the stamp counts
-  every kind of root: tags, release roots, leases, and upload sessions.
-- **Code today.** `delete_oci_repository_manifest`
-  (`db/oci_publication.rs:1628-1693`) now locks and advances
-  `oci_registry_state` first (`:1642-1653`) and checks registry-wide
-  `oci_tags`, `oci_release_roots`, verified `oci_release_evidence`, and
-  active parent `oci_descriptor_edges` before stamping
-  `oci_blobs.unreferenced_since` (`:1667-1690`). The remaining gap is that
-  the stamp predicate does not exclude digests held by live `oci_leases` or
-  active `oci_upload_sessions`.
-- **Status.** confirmed.
-- **Consequence.** Cross-repository tags, release roots, verified evidence,
-  and parent manifests now prevent stamping, but a digest held only by a live
-  lease or an active upload session can still be stamped unreferenced.
-- **Support.** counterexample `same_repository_check_stamps_tagged`;
-  `stamped_has_no_root`, `stamp_has_no_tag`; vectors
-  `oci-manifest/repository-scoped-stamp-marks-tagged-digest`,
-  `oci-manifest/delete-manifest-shared-digest-not-stamped`,
-  `registry-oci/table-stamp-marks-leased-digest`,
-  `registry-oci/leased-digest-not-stamped`.
 - **Kind.** correctness.
 
 ### OCI-5 The completion claim is not renewed
@@ -143,7 +116,7 @@ behavior and not the specification's.
   `oci-upload/renewal-lets-long-push-finish`.
 - **Kind.** lifetime.
 
-### OCI-7 An applying collection run has no exit
+### OCI-7 Applying collection runs now exit and unlock, but lack a dead action state and undispatched blob restore
 
 - **Requires.** A collection run has two exits. It completes with every
   delete confirmed when its plan is orderly, its targets are current, and
@@ -154,24 +127,19 @@ behavior and not the specification's.
   recorded as leaked for repair. No statement re-targets an action to a
   newer upload version.
 - **Code today.** `Database::finalize_failed_oci_gc_generation`
-  (`db/oci_gc/worker.rs:896-1230`) and bounded lock-expiry recovery in
-  `finalize_ready_oci_gc` (`db/oci_gc/worker.rs:1340-1372`) now finalize an
-  applying run whose actions are all terminal (`confirmed_absent` or
-  `failed`) with at least one failed action once
-  `OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS` has elapsed, releasing
-  `oci_gc_registry_locks` and recording leak accounting. The remaining gap is
-  that cancel still refuses an applying run (`db/oci_gc/cancel.rs:115-122`),
-  action states (`db/schema.sql:3869`) still have no separate `dead` state,
-  undispatched candidates are not restored to `active`
-  ([OCI-9](#oci-9-apply-moves-rows-straight-to-deleting-with-no-restorable-state)),
-  and a run stalled with non-terminal (`pending` or `claimed`) actions still
-  holds the registry lock
-  ([CO-5](coordination.md#co-5-the-oci-collection-lock-has-no-expiry)).
+  (`db/oci_gc/worker.rs`), automatic 24-hour stalled-action failure recovery,
+  and operator `cancel_stalled_applying_oci_gc_run`
+  (`db/oci_gc/cancel.rs:120`, `svc/oci_gc_controller.rs:157`) now ensure
+  stalled or failed applying runs exit and release `oci_gc_registry_locks`
+  (formerly `CO-5`, now conforming in [coordination.md](coordination.md#conforming)).
+  The remaining gap is that action states (`db/schema.sql:3869`) still have
+  no separate `dead` state, and undispatched candidates are deleted rather
+  than restored to `active`
+  ([OCI-9](#oci-9-apply-moves-rows-straight-to-deleting-with-no-restorable-state)).
 - **Status.** confirmed.
-- **Consequence.** Terminal failed runs now release the registry lock after
-  the expiry window, unblocking writers, but a run stalled with non-terminal
-  actions still holds the lock, and failed runs cannot restore undispatched
-  blobs to `active`.
+- **Consequence.** Applying runs no longer permanently wedge
+  `oci_gc_registry_locks`, but failed runs cannot restore undispatched blobs
+  to `active`.
 - **Support.** counterexamples `rigid_stuck`, `rigid_blocks_writers`;
   `applying_can_complete`, `can_unlock`, `finalize_accounts`,
   `Reached.applying_run_can_complete`, `Reached.run_can_confirm`,
@@ -182,22 +150,22 @@ behavior and not the specification's.
   `registry-oci/confirm-dead-action-never-confirmed`.
 - **Kind.** lifetime.
 
-### OCI-8 Repair plans are never executed
+### OCI-8 Repair plan execution is wired in native only, not in Worker
 
 - **Requires.** An untracked-object repair plan is applied under epoch
   equality with no lock or fence held, its deletes run as jobs, and it always
   reaches an executed or aborted state.
-- **Code today.** Plan and apply have a caller
-  (`svc/service/container_admin/mutation.rs:711, 811`). The executor
-  functions (`db/oci_gc/repair_worker.rs:79, 283, 417`) are referenced only
-  from `db/oci_gc/tests.rs`. An applied repair therefore stays `pending`,
-  and a pending repair blocks registry deletion
-  (`db/registry_delete_readiness.rs:579-581`).
+- **Code today.** `OciUntrackedRepairController` (`svc/oci_gc_controller.rs`)
+  is now wired in `aos-hub-native` (`serve_cmd.rs`), with explicit
+  `abort_oci_untracked_repair_plan` (`db/oci_gc/remediation.rs:1173`) and
+  automatic stalled-plan expiration, active `oci_blob_claims` protection,
+  and GC-lock / purge-fence checks in repair worker claim and success. The
+  remaining gap is that `OciUntrackedRepairController` is wired only in
+  `aos-hub-native`, not in `aos-hub-worker`.
 - **Status.** confirmed.
-- **Consequence.** Untracked objects, including those the exit of
-  [OCI-7](#oci-7-an-applying-collection-run-has-no-exit) records as leaked,
-  are never reclaimed, and a registry with an applied repair cannot be
-  deleted.
+- **Consequence.** Native and hybrid deployments execute and expire repair
+  plans without deadlocking registry deletion, while Worker-only deployments
+  still lack a repair controller loop.
 - **Support.** `applying_can_execute`, `mutation_voids_plan`,
   `untracked_is_repairable`, `repair_can_execute`, `leak_can_repair`;
   vectors `oci-repair/plan-applied-and-executed`,
@@ -219,7 +187,7 @@ behavior and not the specification's.
 - **Status.** confirmed.
 - **Consequence.** A run cannot give a candidate back: with no row state
   that means "no delete was ever requested", the exit of
-  [OCI-7](#oci-7-an-applying-collection-run-has-no-exit) cannot restore the
+  [OCI-7](#oci-7-applying-collection-runs-now-exit-and-unlock-but-lack-a-dead-action-state-and-undispatched-blob-restore) cannot restore the
   rows it never touched.
 - **Support.** `finalize_accounts`, `stuck_can_complete`; vector
   `oci-gc/undispatched-candidate-restored`.
@@ -240,28 +208,6 @@ behavior and not the specification's.
 - **Support.** `Orderly.confirms`, `Inv.dispatch`; the parentKept refusal of
   `Hub.Oci.Gc`; vectors `oci-gc/manifest-deleted-before-children`,
   `oci-gc/kept-manifest-protects-children`.
-- **Kind.** correctness.
-
-### OCI-11 A pusher adopts bytes it finds at the canonical key
-
-- **Requires.** A pusher that holds the claim on its digest always writes
-  the canonical object under that claim and never adopts bytes it finds at
-  the key. A pusher that finds the digest catalogued links to the existing
-  row and writes nothing; the reuse goes through the catalogued row only.
-- **Code today.** On a claim, finalize looks for recorded evidence, then
-  probes the canonical key (`probe_materialized_blob`) and materializes only
-  when the probe finds nothing (`svc/oci/upload.rs:1631-1712`); the probe
-  reads size and hash and records them (`:2119-2149`). The claim is an
-  insert with `ON CONFLICT DO NOTHING` (`db/oci_upload.rs:827-839`), refused
-  under the lock or the fence or when a non-active row exists (`:800-808`).
-- **Status.** confirmed.
-- **Consequence.** A delete request for the bytes found may still be in
-  flight, and a conditional delete spares only a newer upload: the push
-  returns success and its object is then deleted.
-- **Support.** `pushed_present`, `finish_present`, `push_present`,
-  `second_push_finishes`, `dedup_finish_accepted`; vectors
-  `oci-gc/late-delete-spares-repushed-object`,
-  `registry-oci/deduplicated-push-finishes-charged-once`.
 - **Kind.** correctness.
 
 ### OCI-13 Staging objects are written before their record
@@ -291,16 +237,13 @@ behavior and not the specification's.
   in flight. The fence is released by a failed attempt with no condition.
 - **Code today.** Purge-fence Begin now locks and advances
   `oci_registry_state.mutation_epoch` first
-  (`db/registry_delete_operation.rs:429-435`,
-  `db/oci_gc/purge_plan.rs:317-340`, `db/oci_gc/remediation.rs:334-342`),
-  and purge-fence Abort drops the epoch equality pin
-  (`db/oci_gc/purge_plan.rs:180-190`, `db/oci_gc/remediation.rs:457-483`) so
-  a failed attempt releases the fence unconditionally. Readiness
-  (`db/registry_delete_readiness.rs:529-557`) and commit
-  (`db/registry_delete.rs:248-277`) also block on non-terminal
-  `direct_upload_sessions` and `native_direct_uploads` in addition to active
-  uploads, publications, and leases. The remaining gap is that neither
-  readiness nor commit checks blob claims, staging rows, cleanup state, or
+  (`db/registry_delete_operation.rs`, `db/oci_gc/purge_plan.rs`,
+  `db/oci_gc/remediation.rs`), guards against live leases, blob claims, GC
+  locks, and expired-plan sweeping (formerly `OCI-20`, now conforming), and
+  purge-fence Abort drops the epoch equality pin so a failed attempt releases
+  the fence unconditionally. Readiness and commit also block on non-terminal
+  `direct_upload_sessions` and `native_direct_uploads`. The remaining gap is
+  that neither readiness nor commit checks staging rows, cleanup state, or
   in-flight provider write settlement before accepting an empty inventory
   generation (`db/registry_delete.rs:317-358`).
 - **Status.** confirmed.
@@ -315,30 +258,6 @@ behavior and not the specification's.
   `oci-delete-registry/late-write-blocks-inventory`,
   `registry-oci/unsettled-begin-seals-empty-generation`,
   `registry-oci/begin-with-request-in-flight-refused`.
-- **Kind.** correctness.
-
-### OCI-15 Inventory pages are appended without comparing the epoch
-
-- **Requires.** Inventory pages are appended, and the generation sealed,
-  only at the epoch it began at; it is used only while that epoch is
-  current.
-- **Code today.** The start epoch is stored (`captured_mutation_epoch`,
-  `db/schema.sql:3765`, `db/oci_gc/inventory.rs:722`). Page append does not
-  compare it (`:888-905`); completion does (`:1086-1090`). Usability is
-  epoch equality and an age bound of 900 s (`db/oci_gc/plan.rs:1063-1070`,
-  `OCI_GC_MAX_INVENTORY_AGE_SECONDS`, `db/oci_gc/mod.rs:63`). Provider
-  writes and deletes do not advance the epoch; recording a write's evidence
-  does (`db/oci_upload.rs:1025-1026`).
-- **Status.** confirmed.
-- **Consequence.** The seal's comparison is the only check that a
-  generation describes the registry it began on. An object that lands
-  without advancing the epoch is missed by a generation that still seals as
-  current; see
-  [OCI-14](#oci-14-registry-deletion-does-not-wait-for-write-requests-to-settle).
-- **Support.** `usable_exact`, `mutation_retires_generation`,
-  `build_compares_registry_epoch`, `exact_generation_complete`; vectors
-  `oci-inventory/mutation-retires-generation`,
-  `oci-inventory/sealed-generation-stale-after-write`.
 - **Kind.** correctness.
 
 ### OCI-16 Finalize releases every committed catalog reservation of the registry
@@ -369,26 +288,6 @@ behavior and not the specification's.
   `registry-oci/collect-returns-exactly-row-size`.
 - **Kind.** correctness.
 
-### OCI-18 Enabling a route does not advance the epoch
-
-- **Requires.** A retiring apply requires that no enabled route serves the
-  registry, and enabling a route is catalog-affecting, so a route enabled
-  between a retiring plan and its apply voids the plan.
-- **Code today.** The retiring guard exists: a planning blocker
-  (`db/oci_gc/plan.rs:197-243`) and an apply guard
-  (`db/oci_gc/retirement.rs:33-45`). Enabling a namespace or a route writes
-  `registry_oci_namespaces` or `routes`, and neither statement touches the
-  registry state row (`db/oci_namespaces.rs:644-663`, `db/topology.rs:3134`).
-  The design page describes the guard and is silent on enabling.
-- **Status.** confirmed.
-- **Consequence.** A route enabled between a retiring plan and its apply
-  does not void the plan. The apply's guard is the only check, and it is a
-  read of tables the apply does not write.
-- **Support.** `catalog_affecting_serialized`, `writer_defeats_apply`; the
-  routeEnabled refusal of `Hub.Oci.Gc`; vector
-  `oci-gc/retiring-run-requires-no-route`.
-- **Kind.** correctness.
-
 ### OCI-19 Cancelling a plan leaves its action rows pending
 
 - **Requires.** The job row of a delete action exists, as a claimable job,
@@ -413,34 +312,6 @@ behavior and not the specification's.
   `registry-oci/job-enqueue-before-apply-refused`.
 - **Kind.** lifetime.
 
-### OCI-20 Whether anything can start under the deletion fence is unexamined
-
-- **Requires.** The deletion fence is taken only on a quiet registry: every
-  upload session ended and holding no claim, the collection lock free, no
-  collection run planned, and every repair plan executed or aborted. A
-  repair plan is refused while the deletion is fenced or committed. An
-  inventory build is not a blocker.
-- **Code today.** `fence_statements`
-  (`db/registry_delete_operation.rs:415-496`) requires epoch equality and no
-  repositories, blobs, active sessions, applying or unexpired planned run,
-  active repair, or existing fence; that much is confirmed. Whether a
-  planned run past its expiry and not yet swept counts as planned, and
-  whether a repair plan can be created while the fence is held, were not
-  examined.
-- **Status.** reported. The conditions of the fence statement were read; the
-  two open questions were not.
-- **Consequence.** A deleted registry accepts no statement but a late
-  delete, so a run or a repair plan unfinished at the commit is unfinished
-  for ever.
-- **Support.** `Reached.shut`, `Reached.shut_ended`, `Reached.deleted_ended`,
-  `Reached.deleted_stays_ended`, `Reached.can_quiesce`,
-  `Reached.empty_registry_can_delete`, `planned_run`, `planned_strict`;
-  vectors `registry-oci/fence-with-planned-run-strands-run`,
-  `registry-oci/fence-with-planned-run-refused`,
-  `registry-oci/fence-with-open-repair-refused`,
-  `registry-oci/fence-with-open-session-refused`.
-- **Kind.** lifetime.
-
 Constants: the plan review window of 900 s (`db/oci_gc/mod.rs:69`), the
 placement action lease of 3600 s (`svc/oci_gc_controller.rs:33`), 8 attempts
 (`db/schema.sql:3851`), the completion lease of 900 s, the inventory lease
@@ -463,6 +334,14 @@ row of `oci_registry_purge_fences`.
 
 ## Conforming
 
+- **Registry-wide root checks on `unreferenced_since` stamping (formerly
+  `OCI-4`, confirmed).** `delete_oci_repository_manifest`
+  (`db/oci_publication.rs:1610`) and all companion stampers share a unified
+  registry-wide root predicate checking `oci_tags`, `oci_release_roots`,
+  verified `oci_release_evidence`, `oci_descriptor_edges`, `oci_leases`,
+  `oci_upload_sessions`, `oci_publication_sessions`, and
+  `staged_release_objects` with `COALESCE(unreferenced_since, ?)`
+  (`stamped_has_no_root`, `stamp_has_no_tag`).
 - **Unique per-acquisition inventory lease tokens and per-instance collector
   identities (formerly `OCI-6`, confirmed).** `inventory_claim_token`
   (`svc/oci_inventory_controller.rs:1734-1739`) salts each acquisition's hash
@@ -470,6 +349,28 @@ row of `oci_registry_purge_fences`.
   (`crates/hub/aos-hub-native/src/main.rs:2088`, `:2948-2959`) assigns each
   native or hybrid replica unique collector and seed identifiers
   (`superseded_refused`, `usable_empty_means_empty`).
+- **No adoption of unclaimed canonical bytes during upload finalize
+  (formerly `OCI-11`, confirmed).** `probe_materialized_blob` was removed
+  from `svc/oci/upload.rs`, and `oci_pending_uploaded_object_evidence`
+  (`db/oci_upload.rs:1275`) binds pending evidence to an active
+  `oci_blob_claims` row owned by the current `upload_id` (`pushed_present`,
+  `finish_present`).
+- **Inventory pages verify `mutation_epoch` including empty pages (formerly
+  `OCI-15`, confirmed).** `db/oci_gc/inventory.rs` verifies
+  `mutation_epoch` on every page checkpoint (empty and non-empty) as well as
+  completion (`usable_exact`, `build_compares_registry_epoch`).
+- **Route and OCI namespace enables advance `mutation_epoch` under GC lock
+  and purge fence guards (formerly `OCI-18`, confirmed).** All six route and
+  OCI namespace epoch bumps (`db/oci_namespaces.rs`, `db/topology.rs`) use
+  checked updates guarded against active `oci_gc_registry_locks` and
+  collecting `oci_registry_purge_fences` (`catalog_affecting_serialized`).
+- **Deletion fence quiescence and repair-plan fencing (formerly `OCI-20`,
+  confirmed).** Purge-fence acquisition guards against `oci_leases`,
+  `oci_blob_claims`, active GC locks, and expired-plan sweeping; delete
+  repair plans no longer bypass `oci_registry_purge_fences`; repair worker
+  claim/success enforce GC lock and purge-fence checks; and provider
+  inventory protects active `oci_blob_claims` and `oci_blobs`
+  (`Reached.shut`, `Reached.can_quiesce`).
 - **Quota reservation tracks uploaded session bytes atomically (formerly
   `OCI-21`, confirmed).** `Database::append_oci_upload_chunk_checked`
   (`db/oci_upload.rs:414-605`) atomically increments `org_usage.used_bytes`

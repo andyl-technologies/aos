@@ -112,17 +112,23 @@ async fn restore_sqlite_inner(
     let exclusions =
         load_exclusions(&credentials.exclusion_files).map_err(|_| SnapshotError::Credentials)?;
 
-    /// Supported canonical-serving snapshot generations eligible for direct
-    /// restore or forward-migrating restore to `MIGRATIONS.len()`. Historical
-    /// baseline generations (`3..=7`) remain excluded.
-    const RESTORABLE_SERVING_GENERATIONS: [usize; 8] = [8, 12, 13, 16, 25, 27, 28, 29];
+    /// Lowest canonical-serving snapshot generation eligible for direct or
+    /// forward-migrating restore (`3..=7` belong to the historical baseline
+    /// lineage and remain excluded).
+    const MIN_RESTORABLE_SERVING_GENERATION: usize = 8;
     let mut catalogues = BTreeMap::new();
-    for generation in RESTORABLE_SERVING_GENERATIONS {
+    for generation in MIN_RESTORABLE_SERVING_GENERATION..=MIGRATIONS.len() {
+        if !aos_hub_db::snapshot::SnapshotClassifier::is_supported_generation(generation) {
+            continue;
+        }
         budget.check()?;
         let catalogue = CompiledSqliteSnapshotCatalogue::load_generation(generation)
             .await
             .map_err(|_| SnapshotError::Verification)?;
         catalogues.insert(generation, catalogue);
+    }
+    if !catalogues.contains_key(&MIGRATIONS.len()) {
+        return Err(SnapshotError::Verification);
     }
 
     let staged_path = parent.join(format!(
@@ -320,15 +326,22 @@ pub async fn restore_postgres(
         .filter(|table| catalogue.disposition(&table.name) == Some(Disposition::Retained))
         .map(|table| (table.name.clone(), table.columns.clone()))
         .collect();
-    let ordered_tables =
-        tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<String>)>> {
+    let (ordered_tables, expected_post_migration_rows) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<(String, Vec<String>)>, u64)> {
             let connection = aos_fs::sqlite::open(
                 &staged_for_order,
                 aos_fs::sqlite::SqliteProfile::ReadOnly {
                     busy_timeout: std::time::Duration::from_secs(5),
                 },
             )?;
-            topological_table_order(&connection, &retained_tables)
+            let ordered = topological_table_order(&connection, &retained_tables)?;
+            // Forward migrations and startup backfills on older archives may
+            // legitimately add rows (such as `binding_identity_reservations`)
+            // after pre-migration archive row counts were verified against the
+            // archive manifest. Verify PostgreSQL's imported row count against
+            // this exact post-migration staged SQLite row count.
+            let post_migration_rows = count_retained_rows(&connection, &ordered)?;
+            Ok((ordered, post_migration_rows))
         })
         .await
         .map_err(|error| {
@@ -363,7 +376,7 @@ pub async fn restore_postgres(
     drop(url);
     budget.check()?;
 
-    if restored_rows != sqlite_report.restored_rows {
+    if restored_rows != expected_post_migration_rows {
         return Err(SnapshotError::Verification);
     }
 
@@ -448,6 +461,28 @@ pub(crate) fn topological_table_order(
     }
 
     Ok(ordered)
+}
+
+/// Counts total rows across all retained tables in a staged SQLite database.
+#[cfg(any(test, feature = "postgres"))]
+pub(crate) fn count_retained_rows(
+    connection: &Connection,
+    tables: &[(String, Vec<String>)],
+) -> Result<u64> {
+    let mut total = 0_u64;
+    for (table, _) in tables {
+        let count: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
+            [],
+            |row| row.get(0),
+        )?;
+        let count = u64::try_from(count)
+            .map_err(|_| anyhow::anyhow!("negative row count for staged table {table}"))?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("staged SQLite row count overflowed u64"))?;
+    }
+    Ok(total)
 }
 
 struct SqliteRestoreProjection {
@@ -868,5 +903,78 @@ mod tests {
             stage: Arc::new(Mutex::new(None)),
         };
         assert!(bad_projection.schema(&manifest7).is_err());
+    }
+
+    #[tokio::test]
+    async fn post_migration_retained_row_count_tracks_rows_added_by_forward_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("v28-with-binding.sqlite");
+        let cat28 = CompiledSqliteSnapshotCatalogue::load_generation(28)
+            .await
+            .unwrap();
+        let manifest28 = cat28.schema_manifest().clone();
+        let mut catalogues = BTreeMap::new();
+        catalogues.insert(28, cat28);
+        let shared = Arc::new(Mutex::new(None::<StagedSqliteRestore>));
+        let mut projection = SqliteRestoreProjection {
+            staged_path: staged.clone(),
+            catalogues,
+            stage: Arc::clone(&shared),
+        };
+        projection.schema(&manifest28).unwrap();
+        let stage = shared.lock().unwrap().take().unwrap();
+        stage.verify_and_commit(0).unwrap();
+
+        // Seed a legacy `bindings` row without a `binding_identity_reservations`
+        // row so forward migration + startup backfill adds a retained row.
+        {
+            let conn = Connection::open(&staged).unwrap();
+            let org_scope = "org:11111111111111111111111111111111";
+            conn.execute(
+                "INSERT INTO orgs (id, stable_id, slug, name, created_at) \
+                 VALUES (1, ?1, 'restore-org', 'Restore Org', 1700000000)",
+                [org_scope],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO authorization_scopes (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at) \
+                 VALUES ('instance', 'instance', NULL, NULL, 'instance', 1700000000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO authorization_scopes (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at) \
+                 VALUES (?1, 'organization', 1, 'instance', ?1, 1700000000)",
+                [org_scope],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bindings (id, org_id, name, kind, is_instance_default, created_at, stable_id, owner_scope_key, object_bucket, object_prefix, endpoint_scheme, endpoint_host_kind, endpoint_host_bytes, endpoint_port, signing_region, access_mode, resource_version, updated_at) \
+                 VALUES (1, 1, 'legacy-b', 's3', 0, 1700000000, 'legacy-stable-1', ?1, 'bucket-test', 'prefix', 'https', 'dns', ?2, 443, 'us-east-1', 'private', 1, 1700000000)",
+                rusqlite::params![org_scope, b"s3.example.test".as_slice()],
+            )
+            .unwrap();
+        }
+
+        // Pre-migration archive count is 4 retained rows (`orgs` + 2 `authorization_scopes` + `bindings`).
+        let pre_migration_rows = 4_u64;
+
+        // Forward-migrate to current generation (backfills `binding_identity_reservations`).
+        let _db = Database::open(&staged).await.unwrap();
+
+        let current_catalogue = CompiledSqliteSnapshotCatalogue::load().await.unwrap();
+        let retained: Vec<(String, Vec<String>)> = current_catalogue
+            .schema()
+            .tables
+            .iter()
+            .filter(|t| current_catalogue.disposition(&t.name) == Some(Disposition::Retained))
+            .map(|t| (t.name.clone(), t.columns.clone()))
+            .collect();
+        let conn = Connection::open(&staged).unwrap();
+        let post_migration_rows = count_retained_rows(&conn, &retained).unwrap();
+        assert!(
+            post_migration_rows > pre_migration_rows,
+            "post-migration count ({post_migration_rows}) must reflect backfilled rows beyond pre-migration count ({pre_migration_rows})"
+        );
     }
 }

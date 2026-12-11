@@ -293,6 +293,19 @@ impl CheckedStatement {
     }
 }
 
+/// Held startup backfill lock guarding post-migration index and reservation
+/// backfills across concurrent replicas.
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+pub trait MigrationBackfillGuard: BackendBounds {
+    /// Explicitly releases the underlying advisory or cooperative backfill lock.
+    ///
+    /// # Errors
+    /// Returns an error if releasing the lock or closing its dedicated
+    /// connection fails.
+    async fn release(self: Box<Self>) -> Result<()>;
+}
+
 /// An async handle to one SQL engine.
 ///
 /// Implementors own their connection and translate the hub's source SQL with
@@ -324,6 +337,38 @@ pub trait Backend: BackendBounds {
     /// driver error when its lock, inspection, transaction or migration fails.
     async fn migrate_schema(&self) -> Result<()> {
         anyhow::bail!(schema_lineage::RESET_REQUIRED)
+    }
+
+    /// Initializes or validates the serving schema under an explicit
+    /// [`schema_lineage::ServingVersionWindow`].
+    ///
+    /// Allows rolling upgrades where an older binary with forward compatibility
+    /// serves against a database migrated up to `window.max_compatible_version`
+    /// without attempting downgrades or failing post-migration checks.
+    ///
+    /// # Errors
+    /// Returns reset/import guidance for unsupported source lineage or versions
+    /// outside `window`, or a driver error on lock/transaction/DDL failure.
+    async fn migrate_schema_window(
+        &self,
+        window: schema_lineage::ServingVersionWindow,
+    ) -> Result<()> {
+        if window == schema_lineage::ServingVersionWindow::current() {
+            return self.migrate_schema().await;
+        }
+        anyhow::bail!(schema_lineage::RESET_REQUIRED)
+    }
+
+    /// Acquires the dialect-appropriate startup backfill lock so concurrent
+    /// replicas do not race while executing post-migration data backfills.
+    ///
+    /// Backends whose runtime already serializes startup (such as single-actor
+    /// Durable Objects) return `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns an error if acquiring the underlying lock fails or times out.
+    async fn acquire_backfill_lock(&self) -> Result<Option<Box<dyn MigrationBackfillGuard>>> {
+        Ok(None)
     }
 
     /// Runs a non-`SELECT` statement, returning the number of rows affected.

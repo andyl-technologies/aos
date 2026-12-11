@@ -132,6 +132,7 @@ pub async fn index_all(
 ///
 /// Returns an error only if the cache inventory cannot be read from HubDb.
 pub async fn rescan_all(
+    env: &worker::Env,
     backend: Box<dyn aos_hub_db::backend::Backend>,
     bucket: Bucket,
     secrets: Arc<dyn SecretVersionResolver>,

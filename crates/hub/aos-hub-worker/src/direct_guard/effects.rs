@@ -3,15 +3,15 @@
 //! Every mutation attempt is retained before actual dispatch. Recovery consumes
 //! only exact positive acknowledgements; unknown attempts have no expiry path.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use worker::{Env, Storage};
 
 use super::{
     runtime::{check_originals, final_key, placement_evidence, read, write},
     state::Reservation,
-    transport::{Reply, Turn, OWNER},
+    transport::{OWNER, Reply, Turn},
 };
 use crate::direct_upload::{
     config::QualifiedConfig,
@@ -374,7 +374,7 @@ fn dispatch_time(
         now,
     )?;
     ensure!(
-        now < turn.admission.expires_at.get() && now < permission.expires_at.get(),
+        now < permission.expires_at.get(),
         "direct final dispatch authorization expired"
     );
     Ok(())

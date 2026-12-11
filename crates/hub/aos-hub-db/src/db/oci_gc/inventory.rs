@@ -902,7 +902,10 @@ impl Database {
                      OR (provider_cursor IS NULL AND CAST(?14 AS VARCHAR) IS NULL))
                    AND object_count + ?10 <= ?15
                    AND resource_version = ?16
-                   AND (object_progress = ?17 OR (object_progress IS NULL AND ?17 IS NULL))",
+                   AND (object_progress = ?17 OR (object_progress IS NULL AND ?17 IS NULL))
+                   AND EXISTS (SELECT 1 FROM oci_registry_state registry_state
+                     WHERE registry_state.registry_id = oci_provider_inventory_generations.registry_id
+                       AND registry_state.mutation_epoch = oci_provider_inventory_generations.captured_mutation_epoch)",
                 vals![
                     input.generation_id,
                     input.collector_id,

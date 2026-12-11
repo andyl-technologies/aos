@@ -619,3 +619,278 @@ async fn concurrent_inventory_admission_and_idempotent_scan_creation_succeed() {
         1
     );
 }
+
+#[tokio::test]
+async fn assessment_hardening_invariants_enforced_in_sql() {
+    use aos_assessment::model::SecurityDisposition;
+
+    let db = Database::open_in_memory().await.expect("db");
+    let org_a = db.create_org("org-a", "Org A").await.expect("org_a");
+    let org_b = db.create_org("org-b", "Org B").await.expect("org_b");
+    let reg_a = db
+        .create_managed_registry(org_a, "", "os", "public", &[], false)
+        .await
+        .expect("reg_a");
+    let reg_b = db
+        .create_managed_registry(org_b, "", "os", "public", &[], false)
+        .await
+        .expect("reg_b");
+    let sa_a = db
+        .create_service_account(org_a, "sa-a")
+        .await
+        .expect("sa_a");
+    let sa_b = db
+        .create_service_account(org_b, "sa-b")
+        .await
+        .expect("sa_b");
+
+    let now = 1_770_000_000_i64;
+    let subject = sample_zlib_subject("1.3.1");
+    let inv_a = db
+        .admit_assessment_inventory(reg_a, std::slice::from_ref(&subject), now)
+        .await
+        .expect("inv_a");
+    let inv_b = db
+        .admit_assessment_inventory(reg_b, std::slice::from_ref(&subject), now)
+        .await
+        .expect("inv_b");
+
+    // NEW-CTL-1: `create_assessment_scan` rejects an inventory from another registry.
+    assert!(
+        db.create_assessment_scan(
+            reg_a,
+            inv_b.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("cross-reg"),
+            now,
+        )
+        .await
+        .is_err()
+    );
+
+    // NEW-CTL-9: `upsert_assessment_schedule` rejects a service account from another org.
+    assert!(
+        db.upsert_assessment_schedule(
+            reg_a,
+            "foreign-sa",
+            &[AssessmentProfile::Vulnerabilities],
+            3600,
+            true,
+            Some(sa_b),
+            "user:1",
+            now,
+        )
+        .await
+        .is_err()
+    );
+    db.upsert_assessment_schedule(
+        reg_a,
+        "own-sa",
+        &[AssessmentProfile::Vulnerabilities],
+        3600,
+        true,
+        Some(sa_a),
+        "user:1",
+        now,
+    )
+    .await
+    .expect("same-org service account succeeds");
+
+    // NEW-CTL-3: `complete_assessment_scan` rejects unrequested profiles in assessment/heads.
+    let (updates_only_scan, _) = db
+        .create_assessment_scan(
+            reg_a,
+            inv_a.id,
+            &[AssessmentProfile::Updates],
+            "user:1",
+            Some("updates-only"),
+            now,
+        )
+        .await
+        .expect("updates-only scan");
+    assert!(
+        db.claim_assessment_scan(reg_a, &updates_only_scan.scan_id, now + 1)
+            .await
+            .expect("claim")
+    );
+    let vuln_assessment = eval_zlib_assessment(subject.clone(), now + 2, true);
+    assert!(
+        db.complete_assessment_scan(
+            reg_a,
+            &updates_only_scan.scan_id,
+            &vuln_assessment,
+            86_400,
+            now + 2,
+        )
+        .await
+        .is_err()
+    );
+
+    // NEW-CTL-4: `reclaim_stale_assessment_scans` fails only expired `running` scans.
+    let (fresh_scan, _) = db
+        .create_assessment_scan(
+            reg_a,
+            inv_a.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("fresh-running"),
+            now + 800,
+        )
+        .await
+        .expect("fresh scan");
+    assert!(
+        db.claim_assessment_scan(reg_a, &fresh_scan.scan_id, now + 800)
+            .await
+            .expect("claim fresh")
+    );
+    let reclaimed = db
+        .reclaim_stale_assessment_scans(now + 1000, 900, 50)
+        .await
+        .expect("reclaim");
+    assert_eq!(reclaimed, 1);
+    assert_eq!(
+        db.get_assessment_scan(reg_a, &updates_only_scan.scan_id)
+            .await
+            .expect("get stale")
+            .expect("stale exists")
+            .state,
+        super::AssessmentScanState::Failed
+    );
+    assert_eq!(
+        db.get_assessment_scan(reg_a, &fresh_scan.scan_id)
+            .await
+            .expect("get fresh")
+            .expect("fresh exists")
+            .state,
+        super::AssessmentScanState::Running
+    );
+
+    // NEW-CTL-2: Revoking a disposition mid-scan prevents `complete_assessment_scan`
+    // from suppressing the finding or resolving the open alert.
+    let opening_assessment = eval_zlib_assessment(subject.clone(), now + 801, true);
+    let opened = db
+        .complete_assessment_scan(
+            reg_a,
+            &fresh_scan.scan_id,
+            &opening_assessment,
+            86_400,
+            now + 801,
+        )
+        .await
+        .expect("open alert");
+    assert_eq!(opened.opened.len(), 1);
+
+    let disp = db
+        .create_assessment_disposition(
+            reg_a,
+            "unit:zlib-1",
+            "CVE-2026-5000",
+            DispositionDecision::Mitigated,
+            "Temporary mitigation",
+            now + 86_400,
+            "user:1",
+            now + 810,
+        )
+        .await
+        .expect("create disp");
+
+    let (midscan, _) = db
+        .create_assessment_scan(
+            reg_a,
+            inv_a.id,
+            &[AssessmentProfile::Vulnerabilities],
+            "user:1",
+            Some("midscan-revoke"),
+            now + 811,
+        )
+        .await
+        .expect("midscan");
+    assert!(
+        db.claim_assessment_scan(reg_a, &midscan.scan_id, now + 812)
+            .await
+            .expect("claim midscan")
+    );
+
+    // Evaluate while the disposition was active, then revoke it BEFORE commit.
+    let ts = Timestamp::from_unix_seconds((now + 813) as u64).expect("ts");
+    let eval_with_disp = evaluate(&AssessmentInput {
+        profiles: vec![AssessmentProfile::Vulnerabilities],
+        evaluated_at: ts,
+        freshness_ttl_seconds: DEFAULT_FRESHNESS_TTL_SECONDS,
+        subjects: vec![subject],
+        upstream_observations: Vec::new(),
+        advisory_observations: vec![AdvisoryObservation {
+            subject_ref: "unit:zlib-1".into(),
+            component_name: "main".into(),
+            provider: AdvisoryProvider::Nvd,
+            observed_at: ts,
+            status: ObservationStatus::Complete,
+            diagnostic: None,
+        }],
+        advisories: vec![AdvisoryRecord {
+            provider: AdvisoryProvider::Nvd,
+            advisory_id: "CVE-2026-5000".into(),
+            aliases: BTreeSet::new(),
+            severity: Severity::Critical,
+            cvss_tenths: Some(98),
+            summary: "Critical inflate bug".into(),
+            withdrawn: false,
+            modified_at: Some(ts),
+            affected: vec![AdvisoryPackage {
+                ecosystem: None,
+                name: None,
+                purl: None,
+                cpe_prefix: Some("cpe:2.3:a:zlib:zlib".into()),
+                ranges: vec![AffectedRange {
+                    scheme: VersionScheme::Semver,
+                    introduced: Some("1.0.0".into()),
+                    fixed: Some("1.3.2".into()),
+                    last_affected: None,
+                    exact_versions: Vec::new(),
+                }],
+            }],
+            references: Vec::new(),
+        }],
+        kev_cves: BTreeSet::new(),
+        dispositions: vec![SecurityDisposition {
+            disposition_id: disp.disposition_id.clone(),
+            subject_ref: "unit:zlib-1".into(),
+            advisory_id: "CVE-2026-5000".into(),
+            decision: DispositionDecision::Mitigated,
+            justification: "Temporary mitigation".into(),
+            expires_at: Timestamp::from_unix_seconds((now + 86_400) as u64).expect("exp"),
+        }],
+    })
+    .expect("eval with disp");
+    assert_eq!(eval_with_disp.summary.unresolved_vulnerabilities, 0);
+
+    // Revoke mid-scan!
+    assert!(
+        db.revoke_assessment_disposition(reg_a, &disp.disposition_id, now + 814)
+            .await
+            .expect("revoke disp")
+    );
+    let transitions = db
+        .complete_assessment_scan(reg_a, &midscan.scan_id, &eval_with_disp, 86_400, now + 815)
+        .await
+        .expect("complete after midscan revoke");
+    assert!(
+        transitions.resolved.is_empty(),
+        "mid-scan revoked disposition must NOT resolve the open alert"
+    );
+    let completed = db
+        .get_assessment_scan(reg_a, &midscan.scan_id)
+        .await
+        .expect("get completed")
+        .expect("completed exists");
+    assert_eq!(
+        completed.summary_vulns, 1,
+        "stripped revoked disposition must keep vulnerability unresolved"
+    );
+    let open_alerts = db
+        .list_assessment_alerts(reg_a, Some(AssessmentAlertState::Open), 10, None)
+        .await
+        .expect("open alerts");
+    assert_eq!(open_alerts.items.len(), 1);
+}

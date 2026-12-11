@@ -1558,23 +1558,7 @@ async fn admin_cannot_grant_or_revoke_maintainer_or_owner_via_membership_plans()
         Err(RpcError::PermissionDenied(_))
     ));
 
-    // Admin cannot revoke Maintainer or Owner.
-    assert!(matches!(
-        service
-            .plan_set_membership(
-                Some(&admin_auth),
-                pb::PlanSetMembershipRequest {
-                    principal_kind: "user".into(),
-                    principal_ref: "maintainer@ceiling-rpc.test".into(),
-                    scope: org.stable_id.clone(),
-                    role: String::new(),
-                    expected_resource_version: "maintainer".into(),
-                    idempotency_key: "admin-revoke-maint".into(),
-                },
-            )
-            .await,
-        Err(RpcError::PermissionDenied(_))
-    ));
+    // Admin cannot revoke an Owner, but CAN demote and revoke a Maintainer.
     assert!(matches!(
         service
             .plan_set_membership(
@@ -1591,6 +1575,76 @@ async fn admin_cannot_grant_or_revoke_maintainer_or_owner_via_membership_plans()
             .await,
         Err(RpcError::PermissionDenied(_))
     ));
+    let demote_plan = service
+        .plan_set_membership(
+            Some(&admin_auth),
+            pb::PlanSetMembershipRequest {
+                principal_kind: "user".into(),
+                principal_ref: "maintainer@ceiling-rpc.test".into(),
+                scope: org.stable_id.clone(),
+                role: "viewer".into(),
+                expected_resource_version: "maintainer".into(),
+                idempotency_key: "admin-demote-maint".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    service
+        .apply_set_membership(
+            Some(&admin_auth),
+            pb::ApplyTopologyPlanRequest {
+                plan_id: demote_plan.plan_id,
+                idempotency_key: "admin-demote-maint-apply".into(),
+                confirmation_hash: demote_plan.confirmation_hash,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db.membership_snapshot("user", maint_id, &org.stable_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .role,
+        "viewer"
+    );
+    db.grant_membership("user", maint_id, &org.stable_id, Role::Maintainer.as_str())
+        .await
+        .unwrap();
+    let revoke_plan = service
+        .plan_set_membership(
+            Some(&admin_auth),
+            pb::PlanSetMembershipRequest {
+                principal_kind: "user".into(),
+                principal_ref: "maintainer@ceiling-rpc.test".into(),
+                scope: org.stable_id.clone(),
+                role: String::new(),
+                expected_resource_version: "maintainer".into(),
+                idempotency_key: "admin-revoke-maint".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    service
+        .apply_set_membership(
+            Some(&admin_auth),
+            pb::ApplyTopologyPlanRequest {
+                plan_id: revoke_plan.plan_id,
+                idempotency_key: "admin-revoke-maint-apply".into(),
+                confirmation_hash: revoke_plan.confirmation_hash,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(db
+        .membership_snapshot("user", maint_id, &org.stable_id)
+        .await
+        .unwrap()
+        .is_none());
 
     // Admin can still grant Developer, and Owner can grant Maintainer.
     let dev_plan = service
@@ -1784,4 +1838,173 @@ async fn partial_grant_loss_preserves_unrelated_read_on_same_bearer_token() {
             .await,
         Err(RpcError::PermissionDenied(_))
     ));
+}
+
+#[tokio::test]
+async fn invitation_cancel_ceiling_and_ctl5_denied_apply_does_not_strand_plan() {
+    let (service, db, _lease, _root_auth) = injected_service(vec![], vec![]).await;
+    let org_id = db.create_org("inv-ceil", "Inv Ceil").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let owner_id = db.create_user("owner@inv-ceil.test", None).await.unwrap();
+    let admin_id = db.create_user("admin@inv-ceil.test", None).await.unwrap();
+    db.grant_membership("user", owner_id, &org.stable_id, Role::Owner.as_str())
+        .await
+        .unwrap();
+    db.grant_membership("user", admin_id, &org.stable_id, Role::Admin.as_str())
+        .await
+        .unwrap();
+
+    let (_, owner_secret) = db
+        .create_token(
+            Principal::user(owner_id),
+            &org.stable_id,
+            &[Permission::MembersManage],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let owner_auth = format!(
+        "Bearer {}",
+        service
+            .jwt_keys
+            .mint(&db.validate_token(&owner_secret).await.unwrap().unwrap(), 3_600)
+            .unwrap()
+    );
+    let (_, admin_secret) = db
+        .create_token(
+            Principal::user(admin_id),
+            &org.stable_id,
+            &[Permission::MembersManage],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let admin_auth = format!(
+        "Bearer {}",
+        service
+            .jwt_keys
+            .mint(&db.validate_token(&admin_secret).await.unwrap().unwrap(), 3_600)
+            .unwrap()
+    );
+
+    // Seed an Owner invitation and a Maintainer invitation.
+    let now = aos_hub_model::clock::now_unix_secs();
+    let owner_inv_id = db
+        .create_invitation(
+            org_id,
+            "new-owner@inv-ceil.test",
+            &org.stable_id,
+            Role::Owner.as_str(),
+            &aos_hub_model::auth::token::sha256_hex("sec-owner"),
+            now + 3600,
+        )
+        .await
+        .unwrap();
+    let maint_inv_id = db
+        .create_invitation(
+            org_id,
+            "new-maint@inv-ceil.test",
+            &org.stable_id,
+            Role::Maintainer.as_str(),
+            &aos_hub_model::auth::token::sha256_hex("sec-maint"),
+            now + 3600,
+        )
+        .await
+        .unwrap();
+
+    let owner_inv = db.invitation_record(org_id, owner_inv_id).await.unwrap().unwrap();
+    let maint_inv = db.invitation_record(org_id, maint_inv_id).await.unwrap().unwrap();
+    let owner_ver = crate::service::invitation_resource_version(&owner_inv).unwrap();
+    let maint_ver = crate::service::invitation_resource_version(&maint_inv).unwrap();
+
+    // NEW-IAM-5: Admin cannot plan cancellation of a pending Owner invitation.
+    assert!(matches!(
+        service
+            .plan_cancel_invitation(
+                Some(&admin_auth),
+                pb::PlanCancelInvitationRequest {
+                    org_slug: org.slug.clone(),
+                    invitation_id: owner_inv_id,
+                    expected_resource_version: owner_ver.clone(),
+                    idempotency_key: "admin-cancel-owner-inv".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+
+    // Admin CAN cancel a pending Maintainer invitation (rank ceiling on cancellation).
+    let cancel_maint_plan = service
+        .plan_cancel_invitation(
+            Some(&admin_auth),
+            pb::PlanCancelInvitationRequest {
+                org_slug: org.slug.clone(),
+                invitation_id: maint_inv_id,
+                expected_resource_version: maint_ver,
+                idempotency_key: "admin-cancel-maint-inv".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    service
+        .apply_cancel_invitation(
+            Some(&admin_auth),
+            pb::ApplyTopologyPlanRequest {
+                plan_id: cancel_maint_plan.plan_id,
+                confirmation_hash: cancel_maint_plan.confirmation_hash,
+                idempotency_key: "admin-cancel-maint-inv-apply".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // CTL-5: If an owner creates a cancel plan and is temporarily demoted to Admin
+    // before apply, the denied apply must NOT strand the plan reserved (`apply_idempotency_key`).
+    let second_owner = db.create_user("owner2@inv-ceil.test", None).await.unwrap();
+    db.grant_membership("user", second_owner, &org.stable_id, Role::Owner.as_str())
+        .await
+        .unwrap();
+    let cancel_owner_plan = service
+        .plan_cancel_invitation(
+            Some(&owner_auth),
+            pb::PlanCancelInvitationRequest {
+                org_slug: org.slug.clone(),
+                invitation_id: owner_inv_id,
+                expected_resource_version: owner_ver,
+                idempotency_key: "owner-cancel-owner-inv".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    db.grant_membership("user", owner_id, &org.stable_id, Role::Admin.as_str())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .apply_cancel_invitation(
+                Some(&owner_auth),
+                pb::ApplyTopologyPlanRequest {
+                    plan_id: cancel_owner_plan.plan_id.clone(),
+                    confirmation_hash: cancel_owner_plan.confirmation_hash.clone(),
+                    idempotency_key: "denied-apply-key".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+    let plan_row = db
+        .topology_plan(&cancel_owner_plan.plan_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        plan_row.apply_idempotency_key.is_none(),
+        "CTL-5: denied apply must not strand topology_plans.apply_idempotency_key reserved"
+    );
 }

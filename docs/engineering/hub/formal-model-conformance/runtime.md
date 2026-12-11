@@ -9,39 +9,24 @@ the code and the model, not reproduced on a running system.
 to be. A path given without its crate directory is cited as the survey
 recorded it.
 
-### RUN-1 Multi-process modes run process-local exclusion
+### RUN-1 Multi-process modes still have unfenced publish leases and no startup admissibility check
 
 - **Requires.** In replicated, Worker-only, and hybrid deployments every
   exclusion mechanism in play is decided by durable state checked in the
   statement that commits the protected write. Optimizations may be
   process-local. Startup refuses otherwise and reports the mechanisms.
-- **Code today.** The publish lease is in memory by default
-  (`crates/hub/aos-hub-native/src/server.rs:152`) and database-backed only
-  for PostgreSQL URLs (`crates/hub/aos-hub-native/src/main.rs:1557-1563`).
-  The PostgreSQL lease gates admission only: `DatabasePublishLease` has
-  acquire and release and nothing else
-  (`crates/hub/aos-hub-service/src/lease.rs:215-251`), acquire is three
-  statements with no transaction
-  (`crates/hub/aos-hub-db/src/db/publish_lease.rs:38-63`), the table has no
-  generation column (`schema.sql:1056-1060`), and no statement that commits a
-  publication reads `publish_leases`; see
-  [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition).
-  Also process-local: the rate limiter (`ratelimit.rs:256-257`), the local
-  delete lock (`local_fs_delete.rs:21-27`), the snapshot mutex
-  (`image_snapshot.rs:26`, disabled in hybrid at `main.rs:1431-1433`), the
-  pack admission controller
-  (`crates/hub/aos-hub-service/src/service/pack_admission.rs`, wired at
-  `crates/hub/aos-hub-service/src/service.rs:1258-1262`, `:1649`),
-  the reaper cursor (`direct_upload_reaper.rs:167`), and the inventory
-  continuation (`main.rs:2976`). Hybrid requires PostgreSQL
-  (`main.rs:1252-1257`). No startup check compares the mode with the
-  mechanisms.
+- **Code today.** `acquire_publish_lease` is now atomic and wired for both
+  PostgreSQL and MySQL (`crates/hub/aos-hub-db/src/db/publish_lease.rs:28-109`,
+  `crates/hub/aos-hub-native/src/serve_cmd.rs`), and hybrid ingress nonces
+  are durable (formerly `RUN-3`, now conforming). The remaining gaps are that
+  `publish_leases` still gates admission only (no publication commit reads
+  it, [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition)),
+  `server.rs:152` defaults to `InMemoryLease`, Worker queue effects run
+  unfenced outside `complete_worker_job` ([RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced)),
+  and no startup check verifies deployment-mode mechanism admissibility.
 - **Status.** confirmed.
-- **Consequence.** Two replicas both hold an in-memory lease, and on
-  PostgreSQL a publication whose lease was taken over still commits. The
-  `reported_*_offenders` theorems list what must change per mode: the publish
-  lease everywhere, the ingress nonce in hybrid, queue execution in
-  Worker-only.
+- **Consequence.** A publication whose lease was taken over can still commit,
+  and Worker queue executions can duplicate effects after takeover.
 - **Support.** `admissible_multi_fenced`, `exclusion_transfers`,
   `reported_replicated_postgres_offenders`, `reported_hybrid_offenders`,
   `reported_worker_only_offenders`; counterexample
@@ -70,30 +55,6 @@ recorded it.
   `deployment/hybrid-console-asset-mismatch`,
   `deployment/hybrid-peer-unreachable`.
 - **Kind.** design change.
-
-### RUN-3 A captured ingress envelope is replayable for its lifetime
-
-- **Requires.** The origin accepts only an envelope from a trusted key, for
-  this deployment, binding method, path, and body, inside a 30 second
-  lifetime with 5 seconds of future tolerance. For a non-safe method the
-  origin records the envelope's request identifier in a durable table in the
-  transaction that admits the request and refuses a second arrival. Rows are
-  forgotten only after expiry plus the skew bound.
-- **Code today.** The envelope is signed, verified, and bound to the request
-  (`crates/hub/aos-hub-db/src/hybrid_ingress.rs:124-150`, constants
-  `:116-117`, window rule `:622-626`; signed at
-  `crates/hub/aos-hub-worker/src/hybrid.rs:1936-1950`; verified at
-  `crates/hub/aos-hub-native/src/server.rs:291`; authority, client, and
-  scheme taken from the envelope at `server.rs:409-433`; transport headers
-  stripped at `hybrid.rs:1954-1958`, `2293-2308`). There is no nonce store.
-- **Status.** confirmed (the absence by absence).
-- **Consequence.** A captured mutating envelope can be replayed for 30
-  seconds. Safe methods are exempt by design.
-- **Support.** `mutation_once`, `replayed_mutation_refused`,
-  `safe_replay_tolerated`; counterexample `ingress_without_nonce_replays`;
-  vectors `ingress/replayed-mutation-refused`,
-  `ingress/two-replicas-one-accepts`, `ingress/safe-read-replay-tolerated`.
-- **Kind.** correctness.
 
 ### RUN-6 Results are not accepted against current fences
 
@@ -150,26 +111,23 @@ recorded it.
   `mutation_never_resent`.
 - **Kind.** correctness.
 
-### RUN-8 Queue executions create the row on delivery
+### RUN-8 Queue claim is atomic, but rows are still created on delivery and effects run unfenced
 
 - **Requires.** A job row exists before any message for it. A delivery claims
   an existing row in one statement and never creates one. The effect and its
   follow-up rows are written in the transaction that completes the row under
   its claim number.
-- **Code today.** The claim is three non-transactional statements that create
-  the row on delivery (`crates/hub/aos-hub-db/src/db/worker_jobs.rs:58-68`,
-  `:70-79`, `:99-111`); the lease is 900 seconds with no heartbeat; the token
-  is checked only at complete and release (`:140-151`, `:172-183`), so
-  effects are unfenced; the continuation identity is a hash of parent
-  operation, sequence, cursor, and job
-  (`crates/hub/aos-hub-service/src/jobs.rs:190-217`); completed rows are
-  pruned after 14 days
+- **Code today.** `claim_worker_job` (`crates/hub/aos-hub-db/src/db/worker_jobs.rs:58-97`)
+  is now atomic, but still creates rows on delivery, has a 900-second lease
+  with no heartbeat, executes effects and follow-up rows outside
+  `complete_worker_job` without carrying the claim token
+  (`crates/hub/aos-hub-worker/src/entry/jobs.rs:294-354`), and prunes
+  completed rows on a fixed 14-day horizon
   (`crates/hub/aos-hub-db/src/db/retention_prune.rs:540-562`).
 - **Status.** confirmed.
-- **Consequence.** A slow consumer taken over at 900 seconds runs its effect
-  a second time; a message redelivered after its row was pruned reruns
-  finished work, and no fixed retention makes that safe for follow-up
-  chains.
+- **Consequence.** A slow consumer taken over at 900 seconds can run its
+  effect a second time, and a message redelivered after its row was pruned
+  can rerun finished work.
 - **Support.** `applied_once`, `serial_execution`,
   `redelivery_after_done_refused`, `delivery_without_record_refused`,
   `takeover_fences_completion`; counterexamples
@@ -180,27 +138,27 @@ recorded it.
   `queue-job/takeover-fences-late-finish`.
 - **Kind.** correctness.
 
-### RUN-9 Placement copies are unfenced and the last copy can be removed
+### RUN-9 Sole-copy deletion is now locked and guarded, while placement copies remain unfenced and no drain controller exists
 
 - **Requires.** A placement is marked complete only by the scan that owns the
   claim, with evidence for every live object. A copy goes through the per-key
   guard and can only write catalogued bytes. Evict and remove are refused
   while the placement holds the last verified copy. A drain is executed by a
   controller.
-- **Code today.** Scan claim, heartbeat, finish, and evidence writes are
-  fenced by token, version, and lease; the copy phase is not
-  (`crates/hub/aos-hub-service/src/placement_scan.rs:248-452`, `:798-915`),
-  and external bindings re-read the claim and then act
-  (`db/external_copy.rs:55-100`). Readiness requires presence rows with
-  matching hash and size
-  (`crates/hub/aos-hub-db/src/db/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:705-737`).
-  `delete_surface_placement` (`:1249-1361` of the same file) has no check
-  that other placements hold copies. Drain sets the desired state and creates
-  an operation that no controller executes.
-- **Status.** confirmed (the drain by absence).
-- **Consequence.** A late copy by a superseded scan can leave wrong bytes in
-  a placement marked complete; deleting a placement can remove the only
-  verified copy; a draining placement stays draining.
+- **Code today.** `delete_surface_placement`
+  (`crates/hub/aos-hub-db/src/db/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:1547`)
+  now locks the owning surface row first before evaluating
+  `SOLE_LIVE_COPY_DRAIN_GUARD`, removes the `desired_state = 'offline'`
+  bypass, and protects objects of pinned `'retired'` publications. The
+  remaining gaps are that the placement scan copy phase is still unfenced
+  (`crates/hub/aos-hub-service/src/placement_scan.rs:248-452`), direct
+  deletion of `'active'` placements is still permitted when another copy
+  exists, and no drain controller executes draining placements.
+- **Status.** confirmed.
+- **Consequence.** Concurrent deletion of the last two placements can no
+  longer destroy every copy, while unfenced copies, direct active deletion,
+  and missing drain execution remain open (see also
+  [RUN-17](#run-17-nothing-requires-fresh-evidence-before-a-placement-leaves-service)).
 - **Support.** `complete_serves_live`, `last_copy_kept`,
   `remove_needs_other_copies`, `copy_keeps_content`,
   `drained_can_be_removed`; counterexample `raw_copy_corrupts_complete`;
@@ -209,28 +167,27 @@ recorded it.
   `placement-scan/takeover-refuses-late-evidence`.
 - **Kind.** correctness and lifetime.
 
-### RUN-10 The edge cache key has no publication generation
+### RUN-10 Edge cache keys now carry trusted server-side revisions, while multi-edge adoption gating remains open
 
 - **Requires.** Cache entries are keyed by resource and the origin's
   publication generation. A visibility change commits only after every edge
   adopted the announced generation. While the origin is down only entries
   marked origin-independent are served.
-- **Code today.** The hybrid front key hashes deployment, asset version, URL,
-  and three accept headers
-  (`crates/hub/aos-hub-worker/src/hybrid_front/policy.rs:95-148`), admits
-  only responses with status 200, at most 256 KiB, no `set-cookie`, and
-  `public`, `immutable`, and a positive max-age (`:154-215`), and caps
-  freshness at 60 seconds. Requests with authorization, a cookie, a query,
-  or a range bypass it, and nothing stale is served on origin failure. The
-  Worker-only browse cache is keyed by URL and deployment with a 10 second
-  lifetime (`crates/hub/aos-hub-worker/src/lib.rs:810-848`, `:1654-1657`).
+- **Code today.** The hybrid front (`crates/hub/aos-hub-worker/src/hybrid_front/policy.rs`,
+  `runtime.rs`) now strips client-supplied publication/visibility revision
+  headers, unifies read and write cache keys using trusted server-side KV
+  revisions, native browse responses emit trusted revision headers
+  (`crates/hub/aos-hub-service/src/connect/browse_routes.rs`), and
+  Worker-only mutations await KV browse revision bumps with active-revision
+  cache purges before returning 2xx responses
+  (`crates/hub/aos-hub-worker/src/entry/mod.rs`). The remaining gap is that
+  visibility-narrowing commits do not yet wait for explicit multi-edge
+  generation adoption (`commit_before_adopt_serves_stale`), and origin-outage
+  origin-independent serving is not distinguished.
 - **Status.** confirmed.
-- **Consequence.** After a surface is made private, a cached response can be
-  served for up to the cap. The hybrid front's exposure is bounded by 60
-  seconds and by admitting only immutable responses; the browse cache has no
-  such restriction. The specification also differs in two smaller ways: it
-  allows `public, max-age` pages, which the hybrid front does not admit, and
-  it bypasses on a session cookie where the code bypasses on any cookie.
+- **Consequence.** Untrusted revision header injection, unreachable
+  read/write cache keys, and unversioned browse-cache purges are closed;
+  coordinated multi-edge generation adoption before commit remains open.
 - **Support.** `restricted_never_served`, `hit_is_current`,
   `never_stores_private`, `outage_serves_only_independent`; counterexamples
   `generationless_key_serves_stale`, `commit_before_adopt_serves_stale`;
@@ -238,30 +195,26 @@ recorded it.
   `edge-cache/change-waits-for-every-edge`.
 - **Kind.** correctness.
 
-### RUN-11 The queue's message retention is a platform default
+### RUN-11 Message retention is now configured in wrangler.toml, while queue creation and DLQ consumption remain bare
 
 - **Requires.** The deployment sets the queue's message retention
   explicitly, so that the redelivery bound plus the skew is at most the
   retention of completed execution records and the inequality is a property
   of the deployment. With record-first executions
-  ([RUN-8](#run-8-queue-executions-create-the-row-on-delivery)) safety does
-  not depend on the bound; it keeps a pruned row from having a message left.
-- **Code today.** `crates/hub/aos-hub-worker/wrangler.toml:134-145` sets
-  `max_batch_size = 10`, `max_batch_timeout = 5`, `max_concurrency = 4`,
-  `max_retries = 5`, and a dead-letter queue. The generator writes the same
-  (`crates/hub/aos-hub-native/src/cloudflare.rs:1003-1013`, constant at
-  `:105`) and creates queues with a bare create (`:1118-1120`). No message
-  retention, retry delay, or delivery delay is configured, and messages are
-  retried and acknowledged plainly
-  (`crates/hub/aos-hub-worker/src/lib.rs:1772,1782,1788`). Completed rows are
-  pruned after 14 days (`retention_prune.rs:24`). No consumer of the
-  dead-letter queue was found.
-- **Status.** confirmed (the missing settings and the missing consumer by
-  absence).
-- **Consequence.** The 4 days in `QueueTiming.standard` is the platform's
-  default, which an operator can raise to 14 days, equal to the prune
-  retention. With rows created on delivery, as the code does today, a
-  message that outlives its row reruns finished work.
+  ([RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced))
+  safety does not depend on the bound; it keeps a pruned row from having a
+  message left.
+- **Code today.** Both checked-in `crates/hub/aos-hub-worker/wrangler.toml`
+  and generated `render_wrangler_toml`
+  (`crates/hub/aos-hub-native/src/cloudflare.rs:1019`, `:1036`) now set
+  `message_retention_period = 345600` (4 days, well below the 14-day
+  completed-row prune horizon). The remaining gap is that
+  `queue_create_args` (`cloudflare.rs:1118-1120`) still runs a bare create
+  without retention flags, and no consumer of the dead-letter queue exists.
+- **Status.** confirmed.
+- **Consequence.** Generated and checked-in wrangler configs now bind the
+  4-day queue retention explicitly; CLI queue creation flags and DLQ
+  consumption remain open.
 - **Support.** `QueueTiming.standard_valid`, `pruned_after_last_delivery`;
   counterexample `early_prune_reruns`; vector
   `queue-job/prune-only-after-retention`.
@@ -280,10 +233,12 @@ recorded it.
   durable on PostgreSQL but its token is not carried by the commit; the
   queue execution claim is durable but its effects carry no token; no store
   remembers ingress envelopes.
-- **Status.** reported. The three facts in the surveyed manifest are those of
-  [RUN-1](#run-1-multi-process-modes-run-process-local-exclusion),
-  [RUN-8](#run-8-queue-executions-create-the-row-on-delivery), and
-  [RUN-3](#run-3-a-captured-ingress-envelope-is-replayable-for-its-lifetime).
+- **Status.** reported. The two remaining facts in the surveyed manifest are
+  those of
+  [RUN-1](#run-1-multi-process-modes-still-have-unfenced-publish-leases-and-no-startup-admissibility-check)
+  and
+  [RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced);
+  `RUN-3` is now conforming.
 - **Consequence.** A mechanism's strength is a label somebody assigns. A
   lease that is only read when work starts can be called fenced, and a
   change that drops the token from a protected write passes review.
@@ -331,9 +286,9 @@ recorded it.
 - **Status.** reported.
 - **Consequence.** After a database restore the counter is granted again,
   and a scan that held a claim before the restore writes evidence under it.
-  The restored nonce table (once
-  [RUN-3](#run-3-a-captured-ingress-envelope-is-replayable-for-its-lifetime)
-  is fixed) has forgotten an envelope that is still inside its window, and
+  The restored nonce table (see
+  [Conforming](#conforming), formerly `RUN-3`)
+  has forgotten an envelope that is still inside its window, and
   the mutation is accepted a second time.
 - **Support.** `tokens_never_repeat`, `restore_fences_earlier_claims`,
   `earlier_envelope_refused`, `reconciling_admits_nothing`; counterexamples
@@ -351,7 +306,7 @@ recorded it.
   committing transaction, and edges apply purges as they arrive. A content
   update that changes no visibility relies on purge plus lifetime. A change
   that restricts visibility goes through the generation
-  ([RUN-10](#run-10-the-edge-cache-key-has-no-publication-generation)),
+  ([RUN-10](#run-10-edge-cache-keys-now-carry-trusted-server-side-revisions-while-multi-edge-adoption-gating-remains-open)),
   never through purge alone.
 - **Code today.** No purge is sent; freshness is the 60 second and 10 second
   caps.
@@ -375,7 +330,7 @@ recorded it.
   versions' bodies cannot both be right for an item, the newer behavior is
   gated on schema admission, not on which binary holds the claim.
 - **Code today.** Effects are written outside the fenced completion, as in
-  [RUN-8](#run-8-queue-executions-create-the-row-on-delivery).
+  [RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced).
 - **Status.** reported; it rests on the code confirmed for RUN-8, and no
   loop was examined across two binary versions.
 - **Consequence.** During a rolling deploy an item taken over by a worker of
@@ -400,7 +355,7 @@ recorded it.
   verified copy in service. Repair copies through the per-key guard and then
   verifies. A surface's only placement cannot be drained.
 - **Code today.** As
-  [RUN-9](#run-9-placement-copies-are-unfenced-and-the-last-copy-can-be-removed):
+  [RUN-9](#run-9-sole-copy-deletion-is-now-locked-and-guarded-while-placement-copies-remain-unfenced-and-no-drain-controller-exists):
   no controller executes a drain, `delete_surface_placement` deletes an
   in-service placement with no check of other copies, and the copy phase is
   unfenced. No guard on drain exists, so none evaluates the age of a
@@ -425,6 +380,15 @@ recorded it.
 
 ## Conforming
 
+- **Durable hybrid ingress replay protection and multi-key rotation (formerly
+  `RUN-3`, confirmed).** All mutating hybrid ingress requests record
+  single-use nonces in `egress_request_nonces` with 30-second skew grace
+  (`crates/hub/aos-hub-native/src/server.rs:398-430`,
+  `crates/hub/aos-hub-db/src/db/egress_nonce.rs`), and `HybridIngressKey`
+  supports primary plus `previous_keys`
+  (`crates/hub/aos-hub-db/src/hybrid_ingress.rs:542-730`) wired into native
+  and Worker ingress configuration for zero-downtime secret rotation
+  (`mutation_once`, `replayed_mutation_refused`, `safe_replay_tolerated`).
 - **Egress nonce skew margin and bounded lifetime (formerly `RUN-4`,
   confirmed).** `admit_egress_request`
   (`crates/hub/aos-hub-db/src/db/egress_nonce.rs:20-92`) rejects nonces

@@ -7,14 +7,14 @@
 
 use std::cell::Cell;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageResult;
-use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt as _;
+use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use worker::{Env, MessageExt as _};
 
@@ -29,7 +29,7 @@ use super::{
 use super::observation::queue::QueueObservation;
 use super::verification_capacity::Capacity;
 
-pub(crate) use super::verification_capacity::{object_observation, ObjectObservation};
+pub(crate) use super::verification_capacity::{ObjectObservation, object_observation};
 
 pub(crate) const BULK_QUEUE: &str = "HUB_DIRECT_VERIFY_BULK";
 pub(crate) const METADATA_QUEUE: &str = "HUB_DIRECT_VERIFY_METADATA";
@@ -245,12 +245,13 @@ pub(crate) async fn close_checked_with_signal<F: Fn() -> Result<()>>(
                 .upload_id
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("direct managed stage upload absent"))?;
-            let object = storage::effect(
+            let object = storage::effect_for_side(
                 env,
                 admission,
                 operation_id.clone(),
                 &(complete, placement_id, upload_id),
                 false,
+                journal::EffectSide::Completion,
                 || {
                     managed::complete_checked_observed(
                         env,
@@ -276,7 +277,7 @@ pub(crate) async fn close_checked_with_signal<F: Fn() -> Result<()>>(
                 ExternalStageOutcome::EmptyClosed { .. } => {
                     return Ok(ClosedStage::External {
                         result: result.clone(),
-                    })
+                    });
                 }
                 ExternalStageOutcome::Created { upload_id } => upload_id,
                 _ => anyhow::bail!("direct external stage create receipt differs"),
@@ -537,12 +538,13 @@ pub(crate) async fn run_fixture(
     let replayed = Cell::new(true);
     let source_dispatch = || replayed.set(false);
     qualification_attempt::enter(attempt, Phase::ImmutableIntegrityRead);
-    let proof = storage::effect(
+    let proof = storage::effect_for_side(
         env,
         &job.admission,
         operation_id.clone(),
         job,
         true,
+        journal::EffectSide::Completion,
         || async {
             let proof =
                 verify_with_attempt(env, job, &operation_id, &source_dispatch, attempt).await?;
@@ -601,9 +603,15 @@ async fn run_qualified(
     )?;
     let replayed = Cell::new(true);
     let source_dispatch = || replayed.set(false);
-    let proof = storage::effect(env, &job.admission, operation_id.clone(), job, true, || {
-        verify_observed(env, job, &operation_id, &source_dispatch)
-    })
+    let proof = storage::effect_for_side(
+        env,
+        &job.admission,
+        operation_id.clone(),
+        job,
+        true,
+        journal::EffectSide::Completion,
+        || verify_observed(env, job, &operation_id, &source_dispatch),
+    )
     .await?;
     Ok((proof, replayed.get()))
 }

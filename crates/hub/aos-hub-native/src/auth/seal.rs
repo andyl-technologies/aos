@@ -170,16 +170,11 @@ fn row_is_already_current(sealed: &str, encrypt_sealer: &dyn SecretSealer, force
     if force {
         return false;
     }
-    let Some(target_kid) = encrypt_sealer.active_key_id() else {
-        return false;
-    };
-    if sealed_key_id(sealed) != Some(target_kid) {
-        return false;
-    }
-    // Never blindly skip rows carrying the ambiguous legacy `"default"` label:
-    // verify `encrypt_sealer` can actually decrypt the row before treating it
-    // as current.
-    target_kid != DEFAULT_KEY_ID || encrypt_sealer.unseal(sealed).is_ok()
+    // Always verify that `sealed` both carries the active key ID framing AND
+    // cryptographically decrypts under the current active key material, so
+    // reusing a JSON keyring label (such as `"k1"`) for rotated key bytes
+    // never silently skips resealing.
+    encrypt_sealer.is_sealed_with_active_key(sealed)
 }
 
 pub async fn reseal_database_secrets(
@@ -1325,6 +1320,82 @@ mod tests {
             .unwrap();
         assert_eq!(second.rotated, 0);
         assert_eq!(second.already_current, 2);
+        assert_eq!(second.skipped_concurrent, 0);
+    }
+
+    #[tokio::test]
+    async fn reused_json_keyring_label_with_rotated_material_is_resealed_not_skipped() {
+        let dir = private_tempdir();
+        let db_path = dir.path().join("reused-label-rotate.sqlite");
+        let db = crate::db::Database::open(&db_path).await.unwrap();
+        let org = db.create_org("reused-label", "Reused Label").await.unwrap();
+
+        let old_k1_hex = hex::encode([0x11u8; KEY_LEN]);
+        let new_k1_hex = hex::encode([0x22u8; KEY_LEN]);
+        let old_keyring_json = format!(r#"{{"activeKeyId":"k1","keys":{{"k1":"{old_k1_hex}"}}}}"#);
+        let new_keyring_json = format!(r#"{{"activeKeyId":"k1","keys":{{"k1":"{new_k1_hex}"}}}}"#);
+
+        let old_sealer = parse_keyring_or_single_key(old_keyring_json.as_bytes()).unwrap();
+        let new_sealer = parse_keyring_or_single_key(new_keyring_json.as_bytes()).unwrap();
+        assert_eq!(old_sealer.active_key_id(), Some("k1"));
+        assert_eq!(new_sealer.active_key_id(), Some("k1"));
+
+        let initial_sealed = old_sealer.seal("oidc-secret-under-old-k1").unwrap();
+        assert_eq!(sealed_key_id(&initial_sealed), Some("k1"));
+        assert!(old_sealer.is_sealed_with_active_key(&initial_sealed));
+        assert!(!new_sealer.is_sealed_with_active_key(&initial_sealed));
+
+        db.upsert_idp_config(&aos_hub_model::identity::IdpConfigRecord {
+            org_id: org,
+            issuer: "https://idp-reused-label.example.test".into(),
+            authorization_endpoint: "https://idp-reused-label.example.test/auth".into(),
+            token_endpoint: "https://idp-reused-label.example.test/token".into(),
+            jwks_uri: "https://idp-reused-label.example.test/jwks".into(),
+            client_id: "cid-reused".into(),
+            client_secret_enc: Some(initial_sealed.clone()),
+            scopes: "openid email".into(),
+            groups_claim: None,
+            role_map_json: "{}".into(),
+            allow_jit: true,
+            enforce_sso: false,
+            default_role: "viewer".into(),
+            resource_version: 1,
+            incarnation_id: None,
+            mutation_plan_id: None,
+        })
+        .await
+        .unwrap();
+
+        // Even with force=false and identical label `"k1"`, resealing MUST NOT
+        // skip the row because the ciphertext does not decrypt under new_sealer.
+        let report = reseal_database_secrets(&db, &old_sealer, &new_sealer, false)
+            .await
+            .unwrap();
+        assert_eq!(report.rotated, 1);
+        assert_eq!(report.already_current, 0);
+        assert_eq!(report.skipped_concurrent, 0);
+
+        let updated = db
+            .idp_config(org)
+            .await
+            .unwrap()
+            .unwrap()
+            .client_secret_enc
+            .unwrap();
+        assert_ne!(updated, initial_sealed);
+        assert_eq!(sealed_key_id(&updated), Some("k1"));
+        assert_eq!(
+            new_sealer.unseal(&updated).unwrap(),
+            "oidc-secret-under-old-k1"
+        );
+        assert!(old_sealer.unseal(&updated).is_err());
+
+        // Subsequent pass with new_sealer skips the now-current row.
+        let second = reseal_database_secrets(&db, &new_sealer, &new_sealer, false)
+            .await
+            .unwrap();
+        assert_eq!(second.rotated, 0);
+        assert_eq!(second.already_current, 1);
         assert_eq!(second.skipped_concurrent, 0);
     }
 }

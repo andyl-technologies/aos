@@ -41,6 +41,7 @@ impl RpcService {
         let grants = self
             .authorize_access_token_issue(&claims, owner, &scope, &perms)
             .await?;
+        self.require_token_quota_available(owner, &scope).await?;
         let mut permissions = perms
             .iter()
             .map(|permission| permission.as_str().to_string())

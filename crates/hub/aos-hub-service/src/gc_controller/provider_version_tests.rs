@@ -261,7 +261,13 @@ async fn cache_provider_version_flows_from_inventory_through_review_and_receipt(
         Arc::new(db),
         Arc::new(RecordingStorage(Arc::clone(&recorded))),
     );
-    let stats = controller.run_due(103, 10).await.unwrap();
+    let fresh = controller.run_due(103, 10).await.unwrap();
+    assert_eq!(
+        fresh.examined, 0,
+        "fresh running deletion job must not be re-executed by another pass before lease expiry"
+    );
+    let reclaim_at = 102 + aos_hub_db::db::CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
+    let stats = controller.run_due(reclaim_at, 10).await.unwrap();
     assert_eq!(stats.failed, 1);
     assert_eq!(
         recorded

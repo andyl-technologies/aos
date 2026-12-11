@@ -329,6 +329,17 @@ impl SqlDoBackend {
 /// Returns an error when migration SQL fails or the persisted schema identity
 /// is absent or unsupported.
 pub(crate) async fn ensure_migrated(backend: &SqlDoBackend) -> Result<()> {
+    ensure_migrated_with_window(
+        backend,
+        aos_hub_db::backend::schema_lineage::ServingVersionWindow::current(),
+    )
+    .await
+}
+
+pub(crate) async fn ensure_migrated_with_window(
+    backend: &SqlDoBackend,
+    window: aos_hub_db::backend::schema_lineage::ServingVersionWindow,
+) -> Result<()> {
     let storage = backend.storage.clone();
     let transactional = SqlDoBackend {
         storage: storage.clone(),
@@ -338,7 +349,7 @@ pub(crate) async fn ensure_migrated(backend: &SqlDoBackend) -> Result<()> {
     backend.metrics.record_transaction();
     storage
         .transaction(move |_transaction| async move {
-            migrate_held(&transactional)
+            migrate_held(&transactional, window)
                 .await
                 .map_err(|error| worker::Error::RustError(error.to_string()))
         })
@@ -346,9 +357,17 @@ pub(crate) async fn ensure_migrated(backend: &SqlDoBackend) -> Result<()> {
         .map_err(|_| anyhow!(aos_hub_db::backend::schema_lineage::RESET_REQUIRED))
 }
 
-async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
-    let admission = inspect_held(backend).await?;
-    if admission.applied < MIGRATIONS.len() {
+async fn migrate_held(
+    backend: &SqlDoBackend,
+    window: aos_hub_db::backend::schema_lineage::ServingVersionWindow,
+) -> Result<()> {
+    anyhow::ensure!(
+        window.target_version <= MIGRATIONS.len(),
+        "{}",
+        aos_hub_db::backend::schema_lineage::RESET_REQUIRED
+    );
+    let admission = inspect_held(backend, window).await?;
+    if admission.needs_migration(window.target_version) {
         // Admission precedes the first bookkeeping write in this same DO turn.
         // The surrounding storage transaction keeps all DDL and its marker
         // atomic, including cancellation/eviction and concurrent requests.
@@ -361,7 +380,7 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
                 )
                 .await?;
         }
-        for migration in &MIGRATIONS[admission.applied..] {
+        for migration in &MIGRATIONS[admission.applied..window.target_version] {
             backend.execute_batch(migration).await?;
         }
         if admission.applied == 0 {
@@ -378,7 +397,7 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
             backend
                 .execute(
                     "INSERT INTO _do_migrations (id,applied) VALUES (0,?1) ON CONFLICT(id) DO UPDATE SET applied=?1",
-                    &[Value::Int(i64::try_from(MIGRATIONS.len())?)],
+                    &[Value::Int(i64::try_from(window.target_version)?)],
                 )
                 .await?;
         } else {
@@ -396,7 +415,7 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
                 .execute(
                     "UPDATE _do_migrations SET applied=?1 WHERE id=0 AND applied=?2",
                     &[
-                        Value::Int(i64::try_from(MIGRATIONS.len())?),
+                        Value::Int(i64::try_from(window.target_version)?),
                         Value::Int(i64::try_from(admission.applied)?),
                     ],
                 )
@@ -407,9 +426,9 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
             );
         }
     }
-    let current = inspect_held(backend).await?;
+    let current = inspect_held(backend, window).await?;
     anyhow::ensure!(
-        current.applied == MIGRATIONS.len(),
+        window.admits_settled(current.applied),
         "HubDb canonical migration did not settle"
     );
     Ok(())
@@ -417,6 +436,7 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
 
 async fn inspect_held(
     backend: &SqlDoBackend,
+    window: aos_hub_db::backend::schema_lineage::ServingVersionWindow,
 ) -> Result<aos_hub_db::backend::schema_lineage::SchemaAdmission> {
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_BYTES;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_DEFINITION_BYTES;
@@ -425,7 +445,7 @@ async fn inspect_held(
     use aos_hub_db::backend::schema_lineage::RESET_REQUIRED;
     use aos_hub_db::backend::schema_lineage::SqliteMigrationLedger;
     use aos_hub_db::backend::schema_lineage::SqliteSchemaObject;
-    use aos_hub_db::backend::schema_lineage::admit_sqlite;
+    use aos_hub_db::backend::schema_lineage::admit_sqlite_window;
 
     let totals = backend.query(
         "SELECT COUNT(*),COALESCE(SUM(length(CAST(type AS BLOB))+length(CAST(name AS BLOB))+length(CAST(tbl_name AS BLOB))+COALESCE(length(CAST(sql AS BLOB)),0)),0) FROM sqlite_schema",
@@ -499,12 +519,13 @@ async fn inspect_held(
             identity.push(row.get::<String>(0)?);
         }
     }
-    admit_sqlite(
+    admit_sqlite_window(
         &objects,
         SqliteMigrationLedger::Worker,
         &versions,
         &ids,
         &identity,
+        window,
     )
 }
 
@@ -628,6 +649,13 @@ fn changes(sql_storage: &SqlStorage, metrics: &SqlDoMetrics) -> Result<u64> {
 impl Backend for SqlDoBackend {
     async fn migrate_schema(&self) -> Result<()> {
         ensure_migrated(self).await
+    }
+
+    async fn migrate_schema_window(
+        &self,
+        window: aos_hub_db::backend::schema_lineage::ServingVersionWindow,
+    ) -> Result<()> {
+        ensure_migrated_with_window(self, window).await
     }
 
     fn dialect(&self) -> Dialect {

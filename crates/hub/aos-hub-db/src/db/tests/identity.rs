@@ -1687,31 +1687,8 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
         .await
         .is_err());
 
-    // Admin cannot revoke or demote an existing Maintainer or Owner.
-    let maint_snapshot = db
-        .membership_snapshot("user", maintainer, &org_scope)
-        .await
-        .unwrap();
-    assert!(db
-        .replace_membership_if_current(
-            Principal::user(maintainer),
-            &org_scope,
-            maint_snapshot.as_ref(),
-            None,
-            Principal::user(admin),
-        )
-        .await
-        .is_err());
-    assert!(db
-        .replace_membership_if_current(
-            Principal::user(maintainer),
-            &org_scope,
-            maint_snapshot.as_ref(),
-            Some("viewer"),
-            Principal::user(admin),
-        )
-        .await
-        .is_err());
+    // Admin cannot revoke an Owner, but CAN demote or revoke a Maintainer
+    // (rank ceiling on current/revoked roles; permission containment only on desired).
     let owner_snapshot = db
         .membership_snapshot("user", owner, &org_scope)
         .await
@@ -1726,6 +1703,35 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
         )
         .await
         .is_err());
+    let maint_snapshot = db
+        .membership_snapshot("user", maintainer, &org_scope)
+        .await
+        .unwrap();
+    db.replace_membership_if_current(
+        Principal::user(maintainer),
+        &org_scope,
+        maint_snapshot.as_ref(),
+        Some("viewer"),
+        Principal::user(admin),
+    )
+    .await
+    .unwrap();
+    db.grant_membership("user", maintainer, &org_scope, "maintainer")
+        .await
+        .unwrap();
+    let maint_snapshot2 = db
+        .membership_snapshot("user", maintainer, &org_scope)
+        .await
+        .unwrap();
+    db.replace_membership_if_current(
+        Principal::user(maintainer),
+        &org_scope,
+        maint_snapshot2.as_ref(),
+        None,
+        Principal::user(admin),
+    )
+    .await
+    .unwrap();
 
     // Admin can still grant and revoke Developer.
     db.replace_membership_if_current(
@@ -2241,4 +2247,430 @@ async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_versi
             .is_some(),
         "failed approve_device must roll back approved_by_user"
     );
+}
+
+#[tokio::test]
+async fn session_elevation_fencing_idle_email_and_skew_safe_delete() {
+    use aos_hub_model::auth::session::{ABSOLUTE_LIFETIME_SECS, IDLE_TIMEOUT_SECS};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("sess-fence@acme.test", None).await.unwrap();
+    let now = unix_now();
+
+    // 1. `validate_session_at` returns None at exact idle death boundary, keeps
+    //    the row within the 30s skew margin, and deletes it once past skew.
+    let secret = db
+        .create_session(user, ABSOLUTE_LIFETIME_SECS, 0)
+        .await
+        .unwrap();
+    let hash = aos_hub_model::auth::token::sha256_hex(&secret);
+    let created_at: i64 = db
+        .backend
+        .query_opt(
+            "SELECT created_at FROM sessions WHERE id_hash = ?1",
+            &vals![hash],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let skew = crate::db::retention_prune::RETENTION_CLOCK_SKEW_GRACE_SECS;
+    let idle_death = created_at + IDLE_TIMEOUT_SECS;
+    assert!(db
+        .validate_session_at(&secret, idle_death)
+        .await
+        .unwrap()
+        .is_none());
+    let still_present_in_skew = db
+        .backend
+        .query_opt("SELECT 1 FROM sessions WHERE id_hash = ?1", &vals![hash])
+        .await
+        .unwrap()
+        .is_some();
+    assert!(
+        still_present_in_skew,
+        "dead session must not be deleted before skew grace expires"
+    );
+    assert!(db
+        .validate_session_at(&secret, idle_death + skew)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        db.backend
+            .query_opt("SELECT 1 FROM sessions WHERE id_hash = ?1", &vals![hash])
+            .await
+            .unwrap()
+            .is_some(),
+        "dead session at exact skew boundary must not yet be deleted"
+    );
+    assert!(db
+        .validate_session_at(&secret, idle_death + skew + 1)
+        .await
+        .unwrap()
+        .is_none());
+    let deleted_past_skew = db
+        .backend
+        .query_opt("SELECT 1 FROM sessions WHERE id_hash = ?1", &vals![hash])
+        .await
+        .unwrap()
+        .is_none();
+    assert!(deleted_past_skew, "session past death + skew must be pruned");
+
+    // 2. `session_email` and `elevate_session` reject idle-expired sessions,
+    //    and `elevate_session` advances `last_seen_at` on live sessions.
+    let live_secret = db
+        .create_session(user, ABSOLUTE_LIFETIME_SECS, 0)
+        .await
+        .unwrap();
+    let live_hash = aos_hub_model::auth::token::sha256_hex(&live_secret);
+    db.backend
+        .execute(
+            "UPDATE sessions SET last_seen_at = ?2 WHERE id_hash = ?1",
+            &vals![live_hash, now - 120],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db.session_email(&live_secret).await.unwrap().as_deref(),
+        Some("sess-fence@acme.test")
+    );
+    db.elevate_session(&live_secret).await.unwrap();
+    let bumped_seen: i64 = db
+        .backend
+        .query_opt(
+            "SELECT last_seen_at FROM sessions WHERE id_hash = ?1",
+            &vals![live_hash],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(bumped_seen >= now, "elevate_session must advance last_seen_at");
+
+    // Backdate past idle timeout: both `session_email` and `elevate_session` must fail closed.
+    db.backend
+        .execute(
+            "UPDATE sessions SET last_seen_at = ?2 WHERE id_hash = ?1",
+            &vals![live_hash, now - IDLE_TIMEOUT_SECS],
+        )
+        .await
+        .unwrap();
+    assert!(db.session_email(&live_secret).await.unwrap().is_none());
+    assert!(db.elevate_session(&live_secret).await.is_err());
+
+    // Unknown and expired sessions also fail `elevate_session`.
+    let expired = db.create_session(user, -10, 0).await.unwrap();
+    assert!(db.elevate_session(&expired).await.is_err());
+    assert!(db.elevate_session("unknown-session-secret").await.is_err());
+}
+
+#[tokio::test]
+async fn delete_service_account_and_user_cascade_revocations_and_bump_guards() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("cascade-org", "Cascade Org").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    db.create_project(org_id, "sub", "Sub").await.unwrap();
+    let project_scope = db.list_projects(org_id).await.unwrap()[0].scope_key.clone();
+
+    let owner = db.create_user("owner@cascade.test", None).await.unwrap();
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+
+    // IAM-33: Service account deletion revokes tokens, refresh families, pending
+    // device codes, and bumps `owner_guard_version` on every membership scope.
+    let sa_id = db.create_service_account(org_id, "ci-bot").await.unwrap();
+    db.grant_membership("service_account", sa_id, &project_scope, "maintainer")
+        .await
+        .unwrap();
+    let (sa_token_id, _sa_secret) = db
+        .create_token(
+            Principal::service_account(sa_id),
+            &project_scope,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, sa_device_code, _) = db
+        .start_device_authorization(&project_scope, &[Permission::Read])
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE device_codes SET issued_token_id = ?2 WHERE user_code = ?1",
+            &vals![sa_device_code, sa_token_id],
+        )
+        .await
+        .unwrap();
+    let sa_guard_before = db.scope_guard_versions(&project_scope).await.unwrap()[0].1;
+
+    db.delete_service_account(sa_id, "ci-bot").await.unwrap();
+
+    let sa_guard_after = db.scope_guard_versions(&project_scope).await.unwrap()[0].1;
+    assert!(sa_guard_after > sa_guard_before);
+    let sa_revoked_at: Option<i64> = db
+        .backend
+        .query_opt("SELECT revoked_at FROM tokens WHERE id = ?1", &vals![sa_token_id])
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(sa_revoked_at.is_some());
+    let sa_device_denied: i64 = db
+        .backend
+        .query_opt(
+            "SELECT denied FROM device_codes WHERE user_code = ?1",
+            &vals![sa_device_code],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(sa_device_denied, 1);
+
+    // IAM-8: `delete_user` bumps `owner_guard_version` on non-owner scopes and
+    // invalidates magic_links, webauthn_challenges, and pending invitations.
+    let member = db.create_user("member@cascade.test", None).await.unwrap();
+    db.grant_membership("user", member, &project_scope, "developer")
+        .await
+        .unwrap();
+    let link = db.create_magic_link("member@cascade.test").await.unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO webauthn_challenges (challenge, user_id, kind, created_at, expires_at)
+             VALUES ('ch-del-user', ?1, 'assertion', ?2, ?3)",
+            &vals![member, unix_now(), unix_now() + 300],
+        )
+        .await
+        .unwrap();
+    let inv_id = db
+        .create_invitation(
+            org_id,
+            "member@cascade.test",
+            &org_scope,
+            "viewer",
+            &aos_hub_model::auth::token::sha256_hex("inv-secret-del"),
+            unix_now() + 3600,
+        )
+        .await
+        .unwrap();
+    let member_guard_before = db.scope_guard_versions(&project_scope).await.unwrap()[0].1;
+
+    assert!(db.delete_user(member).await.unwrap());
+
+    let member_guard_after = db.scope_guard_versions(&project_scope).await.unwrap()[0].1;
+    assert!(member_guard_after > member_guard_before);
+    assert!(db.consume_magic_link(&link).await.unwrap().is_none());
+    assert!(db
+        .take_webauthn_challenge("ch-del-user", "assertion")
+        .await
+        .unwrap()
+        .is_none());
+    let inv = db.invitation_record(org_id, inv_id).await.unwrap().unwrap();
+    assert!(inv.cancelled_at.is_some());
+
+    // IAM-8: `revoke_token` also denies uncollected device codes referencing the token.
+    let (dc_secret, dc_user_code, _) = db
+        .start_device_authorization(&org_scope, &[Permission::Read])
+        .await
+        .unwrap();
+    let owner_grants = db.effective_scopes(Principal::user(owner)).await.unwrap();
+    assert!(db
+        .approve_device(&dc_user_code, Principal::user(owner), &owner_grants)
+        .await
+        .unwrap());
+    let dc_token_id: String = db
+        .backend
+        .query_opt(
+            "SELECT issued_token_id FROM device_codes WHERE user_code = ?1",
+            &vals![dc_user_code],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    db.revoke_token(&dc_token_id).await.unwrap();
+    assert!(matches!(
+        db.poll_device(&dc_secret).await.unwrap(),
+        DevicePollResult::Denied
+    ));
+}
+
+#[tokio::test]
+async fn create_token_fenced_with_minter_and_org_max_tokens_quota() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("quota-tok", "Quota Tok").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let owner = db.create_user("owner@quota-tok.test", None).await.unwrap();
+    let minter = db.create_user("minter@quota-tok.test", None).await.unwrap();
+    let sa_id = db.create_service_account(org_id, "bot").await.unwrap();
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", minter, &org_scope, "admin")
+        .await
+        .unwrap();
+    db.grant_membership("service_account", sa_id, &org_scope, "developer")
+        .await
+        .unwrap();
+
+    // IAM-34: Stale/deleted minter incarnation is rejected by `create_token_fenced_with_minter`.
+    let guards = db.scope_guard_versions(&org_scope).await.unwrap();
+    assert!(db
+        .create_token_fenced_with_minter(
+            Principal::service_account(sa_id),
+            &org_scope,
+            &[Permission::Read],
+            None,
+            None,
+            &guards,
+            Some((Principal::user(minter), "00000000-0000-4000-8000-000000000000")),
+        )
+        .await
+        .is_err());
+
+    let minter_inc = db
+        .ensure_principal_incarnation(Principal::user(minter))
+        .await
+        .unwrap();
+    let (tok1_id, _) = db
+        .create_token_fenced_with_minter(
+            Principal::service_account(sa_id),
+            &org_scope,
+            &[Permission::Read],
+            None,
+            None,
+            &guards,
+            Some((Principal::user(minter), &minter_inc)),
+        )
+        .await
+        .unwrap();
+
+    // NEW-CTL-5: Enforce `org_quotas.max_tokens` atomically.
+    db.set_org_quota(
+        org_id,
+        &OrgQuota {
+            max_bytes: None,
+            max_objects: None,
+            max_registries: None,
+            max_tokens: Some(2),
+        },
+    )
+    .await
+    .unwrap();
+    let (_tok2_id, _) = db
+        .create_token(
+            Principal::user(owner),
+            &org_scope,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let err = db
+        .create_token(
+            Principal::user(owner),
+            &org_scope,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .expect_err("third active token must hit max_tokens=2");
+    assert!(
+        err.to_string().contains("org token quota"),
+        "unexpected error: {err:#}"
+    );
+
+    // Revoking one token frees a slot.
+    db.revoke_token(&tok1_id).await.unwrap();
+    db.create_token(
+        Principal::user(owner),
+        &org_scope,
+        &[Permission::Read],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn descendant_grant_keeps_parent_scoped_token_and_refresh_family_alive() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("desc-survive", "Desc Survive").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let reg_id = db
+        .create_managed_registry(org_id, "", "os", "private", &[], false)
+        .await
+        .unwrap();
+    let reg_scope = db.registry_authorization_scope(reg_id).await.unwrap();
+
+    let user = db.create_user("desc@acme.test", None).await.unwrap();
+    let owner = db.create_user("owner@acme.test", None).await.unwrap();
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", user, &org_scope, "maintainer")
+        .await
+        .unwrap();
+    db.grant_membership("user", user, &reg_scope, "viewer")
+        .await
+        .unwrap();
+
+    let (device_code, user_code, _) = db
+        .start_device_authorization(&org_scope, &[Permission::Read, Permission::Publish])
+        .await
+        .unwrap();
+    let grants = db.effective_scopes(Principal::user(user)).await.unwrap();
+    assert!(db
+        .approve_device(&user_code, Principal::user(user), &grants)
+        .await
+        .unwrap());
+    let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
+        panic!("expected approved device grant");
+    };
+
+    // Revoke org-level Maintainer while retaining child registry Viewer.
+    db.revoke_membership("user", user, &org_scope)
+        .await
+        .unwrap();
+
+    // Refresh must survive with narrowed Read permission (Publish dropped) rather
+    // than falsely revoking the refresh family.
+    let RefreshTokenResult::Rotated(rotated) = db
+        .rotate_refresh_token(&grant.refresh_token)
+        .await
+        .unwrap()
+    else {
+        panic!("expected refresh rotation to survive with descendant grant");
+    };
+    assert!(rotated.auth.permissions.contains(&Permission::Read));
+    assert!(!rotated.auth.permissions.contains(&Permission::Publish));
+
+    // Once the remaining descendant grant is also revoked, refresh fails closed.
+    db.revoke_membership("user", user, &reg_scope)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.rotate_refresh_token(&rotated.refresh_token)
+            .await
+            .unwrap(),
+        RefreshTokenResult::Invalid
+    ));
 }

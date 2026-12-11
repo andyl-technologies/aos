@@ -81,12 +81,17 @@ impl PlacementScanController {
         }
 
         let cache_quota_target = self.binary_cache_replication_quota_org(surface).await?;
+        let ref_edges = if let Some((cache_id, _)) = cache_quota_target {
+            self.db.cache_object_reference_edges(cache_id).await?
+        } else {
+            Vec::new()
+        };
         let mut ordered_catalogue: Vec<&SurfaceObjectRecord> = catalogue.iter().collect();
-        ordered_catalogue.sort_by(|left, right| {
-            replication_copy_priority(&left.object_key)
-                .cmp(&replication_copy_priority(&right.object_key))
-                .then_with(|| left.object_key.cmp(&right.object_key))
-        });
+        sort_replication_items_references_first(
+            &mut ordered_catalogue,
+            |object| object.object_key.as_str(),
+            &ref_edges,
+        );
 
         let mut copied_bytes = 0_u64;
         for object in ordered_catalogue {
@@ -122,7 +127,7 @@ impl PlacementScanController {
             }
             .await;
             let size = self
-                .finish_replication_cache_ticket(cache_quota_target, ticket, copy_result)
+                .finish_replication_cache_ticket(ticket, copy_result)
                 .await?;
             copied_bytes = copied_bytes
                 .checked_add(size)
