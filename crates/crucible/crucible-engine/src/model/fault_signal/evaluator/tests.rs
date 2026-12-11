@@ -677,17 +677,17 @@ fn stochastic_keys_ignore_unselected_identity_domains() {
 
 #[test]
 fn window_includes_the_current_live_sample() {
-    let result = evaluate_window(
-        PureSignalOperator::WindowMean,
-        10,
-        4,
-        SignalRounding::NearestTiesToEven,
-        SignalOverflow::Error,
-        &SignalCoordinate::VirtualTime { ticks: 10 },
-        0,
-        None,
-        &EvaluatedSignal::Value(SignalValue::I64(7)),
-    );
+    let result = evaluate_window(WindowEvaluation {
+        operator: PureSignalOperator::WindowMean,
+        window: 10,
+        retained_samples: 4,
+        rounding: SignalRounding::NearestTiesToEven,
+        overflow: SignalOverflow::Error,
+        coordinate: &SignalCoordinate::VirtualTime { ticks: 10 },
+        same_coordinate_sequence: 0,
+        history: None,
+        current: &EvaluatedSignal::Value(SignalValue::I64(7)),
+    });
     assert!(matches!(
         result,
         Ok(EvaluatedSignal::Value(SignalValue::I64(7)))

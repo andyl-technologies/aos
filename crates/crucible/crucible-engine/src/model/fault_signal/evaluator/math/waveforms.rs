@@ -54,17 +54,27 @@ pub(in crate::model::fault_signal) fn evaluate_boundary(
     }
 }
 
-// crucible-lint: allow rust-allow -- ramp evaluation retains both endpoints, the query coordinate, and explicit rounding policy.
-#[allow(clippy::too_many_arguments)]
+pub(in crate::model::fault_signal) struct RampParameters<'a> {
+    pub(in crate::model::fault_signal) start: &'a SignalCoordinate,
+    pub(in crate::model::fault_signal) end: &'a SignalCoordinate,
+    pub(in crate::model::fault_signal) start_value: &'a SignalValue,
+    pub(in crate::model::fault_signal) end_value: &'a SignalValue,
+    pub(in crate::model::fault_signal) rounding: SignalRounding,
+    pub(in crate::model::fault_signal) overflow: SignalOverflow,
+}
+
 pub(in crate::model::fault_signal) fn evaluate_ramp(
-    start: &SignalCoordinate,
-    end: &SignalCoordinate,
-    start_value: &SignalValue,
-    end_value: &SignalValue,
+    params: RampParameters<'_>,
     coordinate: &SignalCoordinate,
-    rounding: SignalRounding,
-    overflow: SignalOverflow,
 ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+    let RampParameters {
+        start,
+        end,
+        start_value,
+        end_value,
+        rounding,
+        overflow,
+    } = params;
     if coordinate <= start {
         return Ok(EvaluatedSignal::Value(start_value.clone()));
     }
@@ -83,17 +93,27 @@ pub(in crate::model::fault_signal) fn evaluate_ramp(
     )?))
 }
 
-// crucible-lint: allow rust-allow -- triangle evaluation retains its complete waveform and arithmetic policy.
-#[allow(clippy::too_many_arguments)]
+pub(in crate::model::fault_signal) struct PeriodicWaveform<'a> {
+    pub(in crate::model::fault_signal) epoch: &'a SignalCoordinate,
+    pub(in crate::model::fault_signal) period: u64,
+    pub(in crate::model::fault_signal) phase: u64,
+    pub(in crate::model::fault_signal) minimum: &'a SignalValue,
+    pub(in crate::model::fault_signal) maximum: &'a SignalValue,
+    pub(in crate::model::fault_signal) rounding: SignalRounding,
+}
+
 pub(in crate::model::fault_signal) fn evaluate_triangle(
-    epoch: &SignalCoordinate,
-    period: u64,
-    phase: u64,
-    minimum: &SignalValue,
-    maximum: &SignalValue,
+    waveform: PeriodicWaveform<'_>,
     coordinate: &SignalCoordinate,
-    rounding: SignalRounding,
 ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+    let PeriodicWaveform {
+        epoch,
+        period,
+        phase,
+        minimum,
+        maximum,
+        rounding,
+    } = waveform;
     let position = coordinate_offset(epoch, coordinate)?
         .checked_add(phase)
         .ok_or(SignalEvaluationError::ArithmeticOverflow)?
@@ -123,17 +143,18 @@ pub(in crate::model::fault_signal) fn evaluate_triangle(
     }
 }
 
-// crucible-lint: allow rust-allow -- sawtooth evaluation retains its complete waveform and arithmetic policy.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::model::fault_signal) fn evaluate_sawtooth(
-    epoch: &SignalCoordinate,
-    period: u64,
-    phase: u64,
-    minimum: &SignalValue,
-    maximum: &SignalValue,
+    waveform: PeriodicWaveform<'_>,
     coordinate: &SignalCoordinate,
-    rounding: SignalRounding,
 ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+    let PeriodicWaveform {
+        epoch,
+        period,
+        phase,
+        minimum,
+        maximum,
+        rounding,
+    } = waveform;
     let position = coordinate_offset(epoch, coordinate)?
         .checked_add(phase)
         .ok_or(SignalEvaluationError::ArithmeticOverflow)?

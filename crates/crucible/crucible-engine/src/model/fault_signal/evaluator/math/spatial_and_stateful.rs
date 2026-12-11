@@ -319,17 +319,19 @@ pub(in crate::model::fault_signal::evaluator) fn evaluate_stateful_node(
                     integrate_to_cadence(
                         accumulator,
                         pending,
-                        prior,
-                        last,
-                        now,
-                        cadence_nanos
-                            .checked_mul(SIM_TICKS_PER_NS)
-                            .ok_or(SignalEvaluationError::ArithmeticOverflow)?,
-                        time_unit_nanos
-                            .checked_mul(SIM_TICKS_PER_NS)
-                            .ok_or(SignalEvaluationError::ArithmeticOverflow)?,
-                        *rounding,
-                        *overflow,
+                        CadenceIntegration {
+                            previous_input: prior,
+                            last_ticks: last,
+                            now_ticks: now,
+                            cadence_ticks: cadence_nanos
+                                .checked_mul(SIM_TICKS_PER_NS)
+                                .ok_or(SignalEvaluationError::ArithmeticOverflow)?,
+                            time_unit_ticks: time_unit_nanos
+                                .checked_mul(SIM_TICKS_PER_NS)
+                                .ok_or(SignalEvaluationError::ArithmeticOverflow)?,
+                            rounding: *rounding,
+                            overflow: *overflow,
+                        },
                     )?;
                 }
             }

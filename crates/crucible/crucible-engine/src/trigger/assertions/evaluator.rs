@@ -536,18 +536,15 @@ impl HostAssertionEvaluator {
     {
         self.observe_prefix(prefix, oracle);
         let once_latches = &mut self.once_latches;
+        let context = HostConditionContext {
+            white_box_policies: &self.white_box_policies,
+            code_points: &self.code_points,
+            mem_places: &self.mem_places,
+            scheduler_quiescence: self.terminal_quiescence.as_ref(),
+        };
         for state in &mut self.states {
             if is_terminal {
-                finalize_host_assertion_state(
-                    state,
-                    prefix,
-                    oracle,
-                    once_latches,
-                    &self.white_box_policies,
-                    &self.code_points,
-                    &self.mem_places,
-                    self.terminal_quiescence.as_ref(),
-                );
+                finalize_host_assertion_state(state, prefix, oracle, once_latches, context);
             } else {
                 finalize_non_terminal_host_assertion_state(state, prefix, &self.white_box_policies);
             }
