@@ -1015,9 +1015,9 @@ structure WriterBinding where
   deriving DecidableEq, Repr
 
 /-- Whether a writer identifier is a valid non-wildcard UTF-8 protocol name
-(forbidding `*` and `**` pattern metacharacters as well as `/` and control bytes). -/
-def validWriterId (writerId : Bytes) : Bool :=
-  validUtf8Name writerId && writerId != [0x2A] && writerId != [0x2A, 0x2A]
+(forbidding `*` and `**` pattern metacharacters as well as `/` and control bytes).
+Reuses `Terrane.validWriterName`. -/
+abbrev validWriterId : Bytes → Bool := Terrane.validWriterName
 
 /-- Whether `token` authorizes a writer to append to `(binding.domain,
 binding.writerId)` at server-observed object creation time `serverCreatedAt`:

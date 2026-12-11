@@ -715,13 +715,11 @@ end Probe
 
 /-! ## Keys -/
 
-/-- The keys of a store. `δ` names disclosure domains, `π` unique
-non-reusable pack upload identifiers (`(id, nonce)`), and `ρ` refs. Their
-text forms (`Terrane.Format.Keys`) are `STORE`, `PROBE/<nonce>`,
-`<domain>/packs/<aa>/<id>-<nonce>.pack`,
-`<domain>/packs/<aa>/<id>-<nonce>.idx`, `<domain>/refs/<name>`,
-`<domain>/logs/<name>/<seq>`, `gc/lease`, and
-`gc/trash/<domain>/<id>-<nonce>`. -/
+/-- Abstract key algebra for a store (`Terrane.Store`). `δ` names disclosure
+domains, `π` unique non-reusable pack upload identifiers (`(id, nonce)`), and
+`ρ` abstract swap/log handles. Concrete object-store paths for the WAL/L1
+catalog live in `Terrane.Format.Keys` (`Key`, `CatalogKey`) and
+`Terrane.Wal.Keys` (`WalKey`). -/
 inductive Key (δ π ρ : Type) where
   /-- The store descriptor: store identifier and format. -/
   | store
@@ -1279,16 +1277,15 @@ def hexNonceValid (hexNonce : Bytes) : Bool :=
   hexNonce.length == 32 && hexNonce.all isLowerHexByte
 
 /-- Whether a writer name is a valid non-wildcard UTF-8 protocol name
-(`validUtf8Name`, neither `*` nor `**`). -/
-def probeWriterNameValid (w : Bytes) : Bool :=
-  validUtf8Name w && w != [0x2A] && w != [0x2A, 0x2A]
+(`validUtf8Name`, neither `*` nor `**`). Reuses `Terrane.validWriterName`. -/
+abbrev probeWriterNameValid : Bytes → Bool := Terrane.validWriterName
 
 /-- Whether `prefix_` is a permitted startup probe prefix: either `""` (bucket
 root `PROBE/<hex-nonce>`) or a canonical writer WAL inbox prefix
 `<domain>/wal/<writer>/` (`public/wal/<writer>/` or
 `private/<domName>/wal/<writer>/` with valid UTF-8 domain/writer names).
-Forbids arbitrary prefixes such as `public/refs/heads/` where
-`<prefix_>PROBE/<hex>` would collide with valid `.ref` keys, as well as
+Forbids arbitrary prefixes such as `public/manifests/` or `public/catalog/`
+where `<prefix_>PROBE/<hex>` could overlap non-probe areas, as well as
 traversal prefixes like `../`. -/
 def probePrefixValid (prefix_ : Bytes) : Bool :=
   prefix_.isEmpty ||

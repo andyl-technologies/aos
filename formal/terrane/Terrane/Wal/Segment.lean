@@ -98,6 +98,9 @@ structure WalEntry where
   /-- Writer-claimed attestation timestamp (seconds), bounded against
   `serverCreatedAt` on pull. -/
   attestedAt : Nat
+  /-- Whether this entry carries a live realization or an explicit deletion
+  tombstone (defaults to `.live`). -/
+  kind : EntryKind := .live
   deriving DecidableEq, Repr
 
 /-- Standard upper bound on raw encoded WAL segment size (16 MiB), checked
@@ -215,19 +218,19 @@ inductive PulledSlot where
 def domainHash (tag body : Bytes) : Digest :=
   ⟨Blake3.hash256 (tag ++ 0x00 :: body)⟩
 
-/-- Canonical CBOR encoding of one `WalEntry` (signature-free). -/
+/-- Canonical CBOR encoding of one `WalEntry` (signature-free, binding `kind`). -/
 def entryValue (e : WalEntry) : Cbor.Value :=
   .array [.bytes e.ns, .bytes e.key, .bytes e.contentId.bytes, .bytes e.metadata,
-    .uint e.attestedAt]
+    .uint e.attestedAt, .uint e.kind.toNat]
 
 /-- Canonical signature-free, timestamp-free unsigned payload digest for an entry
 in `domain`. Excludes both raw signature bytes AND writer-chosen `e.attestedAt`,
-so neither signature malleability nor re-signing with a tweaked `attestedAt`
-can evade `.unsignedPayload` recalls. -/
+while binding `e.kind` so live entries and deletion tombstones live in disjoint
+recall spaces. -/
 def computeUnsignedPayloadHash (domain : Domain) (e : WalEntry) : Digest :=
   domainHash unsignedPayloadDomain
     (Cbor.encode (.array [Format.Token.domainValue domain, .bytes e.ns, .bytes e.key,
-      .bytes e.contentId.bytes, .bytes e.metadata]))
+      .bytes e.contentId.bytes, .bytes e.metadata, .uint e.kind.toNat]))
 
 /-- Mutating writer-chosen `attestedAt` does not alter `computeUnsignedPayloadHash`. -/
 theorem computeUnsignedPayloadHash_attestedAt_invariant (domain : Domain) (e : WalEntry) (t : Nat) :
@@ -470,11 +473,12 @@ private theorem entryValue_injective {a b : WalEntry} (h : entryValue a = entryV
   unfold entryValue at h
   simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq,
     Cbor.Value.uint.injEq] at h
-  cases a with | mk ns₁ k₁ c₁ m₁ t₁ =>
-  cases b with | mk ns₂ k₂ c₂ m₂ t₂ =>
+  cases a with | mk ns₁ k₁ c₁ m₁ t₁ kind₁ =>
+  cases b with | mk ns₂ k₂ c₂ m₂ t₂ kind₂ =>
   cases c₁; cases c₂
   simp only at h
-  obtain ⟨rfl, rfl, rfl, rfl, rfl, _⟩ := h
+  obtain ⟨rfl, rfl, rfl, rfl, rfl, hKind, _⟩ := h
+  cases EntryKind.toNat_injective hKind
   rfl
 
 private theorem merkleTree_hashWith_injective {h : Bytes → Bytes}
@@ -750,13 +754,15 @@ theorem deltaPacksDistinct_nodup {ds : List (Digest × Bytes)}
 /-! ## Concrete Canonical `Format.Layout` Wire Codec for `.wal` Segments -/
 
 /-- Canonical CBOR `Format.Layout` for one `WalEntry`:
-`[ns, key, contentId(32B), metadata, attestedAt]`. -/
+`[ns, key, contentId(32B), metadata, attestedAt, kindTag]`. -/
 def walEntryLayout : Format.Layout WalEntry where
   toValue := entryValue
   fromValue
-    | .array [.bytes ns, .bytes key, cidV, .bytes meta_, .uint att] =>
+    | .array [.bytes ns, .bytes key, cidV, .bytes meta_, .uint att, .uint kindTag] =>
       if validCatalogNamespace ns && !key.contains 0x00 then
-        (Format.readDigest cidV).map fun cid => ⟨ns, key, cid, meta_, att⟩
+        match Format.readDigest cidV, EntryKind.ofNat? kindTag with
+        | some cid, some kind => some ⟨ns, key, cid, meta_, att, kind⟩
+        | _, _ => none
       else none
     | _ => none
 
@@ -765,9 +771,13 @@ theorem walEntryLayout_exact : walEntryLayout.Exact := by
   simp only [walEntryLayout] at h ⊢
   split at h
   · split at h
-    · obtain ⟨cid, hCid, rfl⟩ := Option.map_eq_some_iff.mp h
-      have hCidEq : Cbor.Value.bytes cid.bytes = _ := Format.digestValue_of_readDigest hCid
-      simp only [entryValue, hCidEq]
+    · split at h
+      · rename_i hCid hKind
+        cases h
+        have hCidEq : Cbor.Value.bytes _ = _ := Format.digestValue_of_readDigest hCid
+        have hKindEq := EntryKind.toNat_of_ofNat? hKind
+        simp only [entryValue, hCidEq, hKindEq]
+      · cases h
     · cases h
   · cases h
 

@@ -205,13 +205,6 @@ private theorem lookup_filter_eq_key {α β : Type} [BEq α] [LawfulBEq α]
       have hB2 : (k == k') = false := beq_false_of_ne hEq
       simp [List.lookup, hB1, hB2, ih]
 
-private theorem find?_filter_self {α : Type} (p : α → Bool) (xs : List α) :
-    (xs.filter p).find? p = xs.find? p := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih =>
-    cases h : p x <;> simp [h, ih]
-
 /-- Projecting a domain shelf down to `writer` preserves `walSlotOccupied writer seq`
 (both uncompacted L0 WAL slots AND compacted L1 watermarks for `writer`), so even
 a WAL-write-only token (`domain ∉ token.readable`) enforces `412 conflict` on
@@ -223,11 +216,31 @@ theorem walWriterProjection_preserves_slot_occupied (shelf : Shelf) (writer : By
     DomainCatalog.hasWalSlot DomainCatalog.writerWatermark DomainCatalog.walWriterProjection
   dsimp only
   rw [lookup_filter_eq_key]
-  cases hM : shelf.catalog.manifest with
-  | none => rfl
-  | some m =>
-    simp only [Option.map_some, Multimap.Manifest.watermarkOf, find?_filter_self]
-    rfl
+  change (shelf.catalog.hasWalSlot writer seq ||
+      decide (seq ≤ match (if shelf.catalog.writerWatermark writer == 0 then none
+        else some (DomainCatalog.writerWatermarkManifest writer
+          (shelf.catalog.writerWatermark writer))) with
+        | none => 0
+        | some m => (m.watermarkOf writer).seq)) =
+    (shelf.catalog.hasWalSlot writer seq || decide (seq ≤ shelf.catalog.writerWatermark writer))
+  cases hWm : (shelf.catalog.writerWatermark writer == 0) with
+  | true =>
+    have hZero : shelf.catalog.writerWatermark writer = 0 := beq_iff_eq.mp hWm
+    simp [hZero]
+  | false =>
+    simp [DomainCatalog.writerWatermarkManifest, Multimap.Manifest.watermarkOf]
+
+/-- **Zero Global Manifest Metadata Leak (`walWriterProjection_no_global_manifest_leak`):**
+Two domain catalogs that agree ONLY on `writer`'s own compacted watermark sequence
+and `writer`'s own L0 WAL inbox have identical `walWriterProjection writer`,
+regardless of global manifest `seq`, `treeRoot`, `packDirRoot`, `recallRoot`,
+`hotcacheHash`, `compactorEpoch`, `createdAt`, other writers, L1 records,
+snapshots, endorsements, or recalls. -/
+theorem walWriterProjection_no_global_manifest_leak (writer : Bytes) (c₁ c₂ : DomainCatalog)
+    (hWm : c₁.writerWatermark writer = c₂.writerWatermark writer)
+    (hWals : (c₁.wals.filter fun p => p.1 == writer) = (c₂.wals.filter fun p => p.1 == writer)) :
+    c₁.walWriterProjection writer = c₂.walWriterProjection writer := by
+  simp [DomainCatalog.walWriterProjection, hWm, hWals]
 
 /-- Non-interference on the wire across ALL 13 routes. Two gateways with the
 same replay state whose stores (and optional backing stores) agree on:
@@ -856,7 +869,7 @@ and only appends when `(writer, seq)` is neither occupied in L0 WALs nor already
 compacted (`walSlotOccupied writer seq = false`). -/
 theorem wal_append_verified {config : Config} {domain : Domain} {writer : Bytes} {effect : Effect}
     (mem : effect ∈ (serveWalAppend config shelves now token proof request domain writer).2) :
-    Condition.parse request.ifMatch request.ifNoneMatch = some .create ∧
+    Condition.parse request.ifNoneMatch = some .create ∧
       ∃ seg,
         effect = .putWal domain writer seg.header.seq request.body seg ∧
         Wal.decodeSegment request.body config.budget = some seg ∧
@@ -873,7 +886,7 @@ theorem wal_append_verified {config : Config} {domain : Domain} {writer : Bytes}
   · split at mem
     · simp at mem
     · next hCond =>
-      have hCreate : Condition.parse request.ifMatch request.ifNoneMatch = some .create := by
+      have hCreate : Condition.parse request.ifNoneMatch = some .create := by
         simpa using hCond
       cases hDec : Wal.decodeSegment request.body config.budget with
       | none => simp [hDec] at mem
@@ -900,52 +913,61 @@ theorem wal_append_verified {config : Config} {domain : Domain} {writer : Bytes}
 `preconditionRequired` (when the store is writable). -/
 theorem walAppend_requires_create_condition {config : Config} {domain : Domain} {writer : Bytes}
     (hWritable : config.writable = true)
-    (hNotCreate : Condition.parse request.ifMatch request.ifNoneMatch ≠ some .create) :
+    (hNotCreate : Condition.parse request.ifNoneMatch ≠ some .create) :
     serveWalAppend config shelves now token proof request domain writer =
       (⟨.preconditionRequired, .none⟩, []) := by
-  have hNe : (Condition.parse request.ifMatch request.ifNoneMatch != some .create) = true := by
+  have hNe : (Condition.parse request.ifNoneMatch != some .create) = true := by
     simp [hNotCreate]
   simp [serveWalAppend, hWritable, hNe]
 
-/-- Every effect of `serveWalPackPut` stores the writer-scoped delta pack under
-`config.packNonce` only after `verified` succeeded and no live upload exists for
-`(writer, pack)`. -/
+/-- Every effect of `serveWalPackPut` requires `(Authz.writerIdClaimKey, writer)`
+in `token.root.claims`, stores the writer-scoped delta pack under
+`config.packNonce` only after `verified` succeeded, and only when no live upload
+exists for `(writer, pack)`. -/
 theorem walPackPut_effects {config : Config} {domain : Domain} {writer : Bytes} {pack : Digest}
     {effect : Effect}
-    (mem : effect ∈ (serveWalPackPut config shelves now request domain writer pack).2) :
-    ∃ index, effect = .putWalPack domain writer pack config.packNonce request.body index ∧
-      verified config pack request.body = some index ∧
-      (shelves domain).findLiveWalPack writer pack = none := by
+    (mem : effect ∈ (serveWalPackPut config shelves now token request domain writer pack).2) :
+    (Authz.writerIdClaimKey, writer) ∈ token.root.claims ∧
+      ∃ index, effect = .putWalPack domain writer pack config.packNonce request.body index ∧
+        verified config pack request.body = some index ∧
+        (shelves domain).findLiveWalPack writer pack = none := by
   unfold serveWalPackPut at mem
   split at mem
   · simp at mem
   · split at mem
     · simp at mem
-    · split at mem
+    · next hClaim =>
+      have hMemClaim : (Authz.writerIdClaimKey, writer) ∈ token.root.claims := by
+        simpa using hClaim
+      split at mem
       · simp at mem
-      · next index passed =>
-        split at mem
+      · split at mem
         · simp at mem
-        · next noLive =>
+        · next index passed =>
           split at mem
           · simp at mem
-          · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-            exact ⟨index, mem, passed, noLive⟩
+          · next noLive =>
+            split at mem
+            · simp at mem
+            · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+              exact ⟨hMemClaim, index, mem, passed, noLive⟩
 
-/-- A writer-scoped WAL delta pack is stored only when `Format.Pack.verify` accepted it. -/
+/-- A writer-scoped WAL delta pack is stored only when `token` binds
+`(Authz.writerIdClaimKey, writer)` and `Format.Pack.verify` accepted it. -/
 theorem walPackPut_verified {config : Config} {domain : Domain} {writer : Bytes} {pack : Digest}
     {nonce : Bytes} {bytes : Bytes} {index : Pack.Index}
     (mem : Effect.putWalPack domain writer pack nonce bytes index ∈
-      (serveWalPackPut config shelves now request domain writer pack).2) :
-    nonce = config.packNonce ∧ bytes = request.body ∧
+      (serveWalPackPut config shelves now token request domain writer pack).2) :
+    (Authz.writerIdClaimKey, writer) ∈ token.root.claims ∧
+      nonce = config.packNonce ∧ bytes = request.body ∧
       ∃ bodies, Pack.verify Ident.id config.decompress pack bytes (Pack.encodeIndex index) =
           .ok bodies ∧
         ∀ b ∈ bodies, ∃ content,
           b.content config.decompress = some content ∧ Ident.id b.kind content = b.id := by
-  obtain ⟨idx, hEq, hVer, -⟩ := walPackPut_effects mem
+  obtain ⟨hClaim, idx, hEq, hVer, -⟩ := walPackPut_effects mem
   cases hEq
   obtain ⟨-, bodies, hOk, -, hSound⟩ := verified_sound hVer
-  exact ⟨rfl, rfl, bodies, hOk, hSound⟩
+  exact ⟨hClaim, rfl, rfl, bodies, hOk, hSound⟩
 
 /-- Every object-store operation generated by a validated `serveWalPackPut`
 effect is an immutable, valid `WalKey.deltaPack` or `WalKey.deltaIndex`. -/
@@ -954,18 +976,18 @@ theorem walPackPut_operations_immutable {config : Config} {domain : Domain} {wri
     (hWf : (Route.walPackPut domain writer pack).wellFormed = true)
     (hNonce : config.packNonce.length = Keys.nonceBytes)
     {effect : Effect} {op : Operation}
-    (hEff : effect ∈ (serveWalPackPut config shelves now request domain writer pack).2)
+    (hEff : effect ∈ (serveWalPackPut config shelves now token request domain writer pack).2)
     (hOp : op ∈ effect.operations) :
     op.allowed = true := by
-  obtain ⟨idx, rfl, -, -⟩ := walPackPut_effects hEff
+  obtain ⟨-, idx, rfl, -, -⟩ := walPackPut_effects hEff
   simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at hWf
   simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at hOp
   rcases hOp with rfl | rfl <;>
     simp [Operation.allowed, Wal.WalKey.keyClass, Wal.WalKey.valid, hWf.1.1, hWf.1.2, hWf.2, hNonce]
 
 /-- Every effect of `serveEndorse` carries a well-formed, live,
-catalogId/domain-bound, policy-authorized, cryptographically verified
-`Endorsement`. -/
+catalogId/domain-bound, policy-authorized (matching `labelKey`, `labelValue`,
+and `authorizedEndorsers`), cryptographically verified `Endorsement`. -/
 theorem endorse_verified {config : Config} {domain : Domain} {effect : Effect}
     (mem : effect ∈ (serveEndorse config now request domain).2) :
     ∃ e, effect = .putEndorsement domain e ∧
@@ -973,7 +995,9 @@ theorem endorse_verified {config : Config} {domain : Domain} {effect : Effect}
       e.wellFormed = true ∧ e.liveAt now = true ∧
       e.target.catalogId = config.catalogId ∧
       e.target.domain = domain ∧
-      (∃ p ∈ config.policies, e.endorser ∈ p.authorizedEndorsers) ∧
+      (∃ p ∈ config.policies,
+        p.labelKey = e.labelKey ∧ p.labelValue = e.labelValue ∧
+        e.endorser ∈ p.authorizedEndorsers) ∧
       config.sigScheme.verify e.endorser (endorsementPreimage e) e.signature = true := by
   unfold serveEndorse at mem
   split at mem
@@ -989,8 +1013,9 @@ theorem endorse_verified {config : Config} {domain : Domain} {effect : Effect}
           simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
           simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true, List.contains_eq_mem,
             decide_eq_true_eq] at hOk
+          obtain ⟨p, hpMem, ⟨hK, hV⟩, hEnd⟩ := hOk.1.2
           exact ⟨e, mem, rfl, hOk.1.1.1.1.1, hOk.1.1.1.1.2, hOk.1.1.1.2, hOk.1.1.2,
-            hOk.1.2, hOk.2⟩
+            ⟨p, hpMem, hK, hV, hEnd⟩, hOk.2⟩
         · simp at mem
 
 /-- Every effect of `serveRecall` carries a well-formed `RecallEntry` bounded by
@@ -1031,7 +1056,7 @@ theorem serve_effects_domain {config : Config} {readable : List Domain} {route :
     obtain ⟨-, _, rfl, -⟩ := wal_append_verified mem
     rfl
   | walPackPut domain writer pack =>
-    obtain ⟨_, rfl, -⟩ := walPackPut_effects (now := now) mem
+    obtain ⟨-, _, rfl, -⟩ := walPackPut_effects (now := now) mem
     rfl
   | endorse domain =>
     obtain ⟨_, rfl, -⟩ := endorse_verified mem
@@ -1080,5 +1105,34 @@ theorem walAppend_operations_immutable {config : Config} {domain : Domain} {writ
   have hPos : 0 < seg.header.seq := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.1.2
   have hLim : seg.header.seq < Format.Keys.seqLimit := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.2
   simp [Operation.allowed, Wal.WalKey.keyClass, Wal.WalKey.valid, hWf.1, hWf.2, hPos, hLim]
+
+/-- Every object-store operation generated by a validated `serveEndorse` effect is
+an immutable, valid `CatalogKey.endorsement` create-if-absent operation. -/
+theorem endorse_operations_immutable {config : Config} {domain : Domain}
+    (hDom : Keys.domainValid domain = true)
+    {effect : Effect} {op : Operation}
+    (hEff : effect ∈ (serveEndorse config now request domain).2)
+    (hOp : op ∈ effect.operations) :
+    op.allowed = true := by
+  obtain ⟨e, rfl, -, hWf, -⟩ := endorse_verified hEff
+  simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at hOp
+  subst hOp
+  simp only [Endorsement.wellFormed, Bool.and_eq_true, beq_iff_eq] at hWf
+  simp [Operation.allowed, Keys.CatalogKey.keyClass, Keys.CatalogKey.valid, hDom,
+    hWf.1.1.1.2, Blake3.hash256_length]
+
+/-- Every object-store operation generated by a validated `serveRecall` effect is
+an immutable, valid `CatalogKey.recall` create-if-absent operation. -/
+theorem recall_operations_immutable {config : Config} {domain : Domain}
+    (hDom : Keys.domainValid domain = true)
+    {effect : Effect} {op : Operation}
+    (hEff : effect ∈ (serveRecall config now request domain).2)
+    (hOp : op ∈ effect.operations) :
+    op.allowed = true := by
+  obtain ⟨r, rfl, -, -, -⟩ := recall_wellFormed hEff
+  simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at hOp
+  subst hOp
+  simp [Operation.allowed, Keys.CatalogKey.keyClass, Keys.CatalogKey.valid, hDom,
+    Blake3.hash256_length]
 
 end Terrane.Wire.Gateway

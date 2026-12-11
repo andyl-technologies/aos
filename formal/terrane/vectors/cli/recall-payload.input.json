@@ -1,0 +1,11 @@
+{
+  "args": [
+    "recall",
+    "payload",
+    "blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "--reason",
+    "unsigned-leak",
+    "--store",
+    "https://store.example/"
+  ]
+}

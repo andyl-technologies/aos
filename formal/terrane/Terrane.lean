@@ -365,7 +365,6 @@ def allDomainTags : List Bytes :=
   , Provenance.timestampDomain
   , Nix.Catalog.narContentDomain
   , Nix.Catalog.nixBindingMetaDomain
-  , Nix.Serve.nixTombstoneDomain
   , Cache.Reapi.casBlobContentDomain
   , Cache.Reapi.actionResultContentDomain
   , Cache.Oci.ociManifestDomain
@@ -376,7 +375,7 @@ def allDomainTags : List Bytes :=
   , Refs.refOpMetaDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 36 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 35 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

@@ -313,10 +313,6 @@ def requestFromJson (j : Json) : Except String VecRequest := do
       | "updateActionResult" =>
         pure (.updateActionResult (← digestFromJson (← j.getObjVal? "action"))
           (← textField j "result"))
-      | "evictBlob" =>
-        pure (.evictBlob (← algFromJson j) (← textField j "hash"))
-      | "evictResult" =>
-        pure (.evictResult (← algFromJson j) (← textField j "hash"))
       | _ => throw s!"unknown call {other}"
     return .standard ⟨instanceName, call⟩
 
@@ -474,21 +470,11 @@ def run (j : Json) : Except String Json := do
           else some ((fileTable.lookup bytes).getD [], (childTable.lookup bytes).getD [])
         match vreq with
         | .standard req =>
-          let outputs : Bytes → Option (List BlobDigest) :=
-            if treeOutTable.isEmpty && fileTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
-              fun result => some ((table.lookup result).getD [])
-            else
-              transitiveOutputsChecked st.toStore direct parseDir depth
-          let (response, nextSt) := serve cfg outputs req st
+          let (response, nextSt) := serve cfg direct parseDir depth req st
           (answers ++ [responseToJson req.call.verb response], nextSt)
         | .checkedUpdate inst action result =>
           let (response, nextSt) :=
-            if inst != cfg.instanceName then (.refused .invalidInstance, st)
-            else if !cfg.actionCacheUpdateEnabled then (.refused .permissionDenied, st)
-            else
-              match updateActionResultChecked st direct parseDir depth action result with
-              | .ok next => (.written, next)
-              | .error err => (.refused err, st)
+            serve cfg direct parseDir depth ⟨inst, .updateActionResult action result⟩ st
           (answers ++ [responseToJson .commit response], nextSt))
       (([] : List Json), initSt)
     return played (answers, projectCatalogState tree finalSt)
@@ -532,8 +518,8 @@ def parseTreeToCatalogState (tree : Node) : Option (CatalogState × List Bytes) 
   | .dir root =>
     let mut blobs : List (Bytes × Bytes) := []
     let mut manifests : List ((Bytes × Bytes) × (Bytes × ManifestMeta)) := []
-    let mut tags : List ((Bytes × Bytes) × TagValue) := []
-    let mut referrers : List ((Bytes × Bytes × Bytes) × ReferrerValue) := []
+    let mut tags : List ((Bytes × Bytes) × Bytes) := []
+    let mut referrers : List ((Bytes × Bytes × Bytes) × ReferrerMeta) := []
     let mut repoNames : List Bytes := []
     -- First pass: blobs
     for (topName, topNode) in root do
@@ -607,7 +593,7 @@ def parseTreeToCatalogState (tree : Node) : Option (CatalogState × List Bytes) 
             match subj with
             | some s =>
               if (parseDigest s).isNone || s == d then none
-              referrers := upsertAssoc (repo, s, d) (.live bs.length mt) referrers
+              referrers := upsertAssoc (repo, s, d) ⟨bs.length, mt⟩ referrers
             | none => pure ()
             manifests := upsertAssoc (repo, d) (bs, ⟨mt, blobRefs, manRefs, subj⟩) manifests
           | _ => none
@@ -635,7 +621,7 @@ def parseTreeToCatalogState (tree : Node) : Option (CatalogState × List Bytes) 
           | .symlink link =>
             let target ← parseTagTarget link
             if !presentDigests.contains target then none
-            tags := upsertAssoc (repo, tname) (.live target) tags
+            tags := upsertAssoc (repo, tname) target tags
           | _ => none
       | _ => none
     some ({ blobs := blobs, manifests := manifests, tags := tags, referrers := referrers,
@@ -658,11 +644,8 @@ def buildRepoNode (st : CatalogState) (repo : Bytes) : Node :=
     match mmeta.subject with
     | some s => Tree.insert d (contents.file s) acc
     | none => acc) []
-  let tagEs := st.tags.foldl (fun acc ((r, t), tv) =>
-    if r == repo then
-      match tv with
-      | .live d => Tree.insert t (.symlink (targetPrefix ++ d)) acc
-      | .tombstone => acc
+  let tagEs := st.tags.foldl (fun acc ((r, t), d) =>
+    if r == repo then Tree.insert t (.symlink (targetPrefix ++ d)) acc
     else acc) []
   .dir [
     (manifestRefsDir, .dir manRefs),
@@ -1177,30 +1160,27 @@ def run (j : Json) : Except String Json := do
           let touch : Option Multimap.Retention.AccessTouch :=
             if used == 0 then none else some ⟨v.ns, v.key, v.variantId, used⟩
           (v, path, repo, d, touch)
-        let tagEntries := st.tags.filterMap fun ((repo, tname), tv) =>
-          match tv with
-          | .tombstone => none
-          | .live target =>
-            let mpath := mkManPath repo target
-            let carried := (addedFn mpath).getD (FixtureSide.timeOf true side mpath)
-            let used := FixtureSide.timeOf false side mpath
-            let k := Oci.tagKey repo tname
-            let payload := Oci.encodeTagValue (.live target)
-            let v : Provenance.Variant := {
-              ns := Oci.ociNamespace
-              key := k
-              variantId := mkVarId (Oci.ociNamespace ++ 0x00 :: k)
-              contentId := Oci.ociTagContentId payload
-              unsignedPayloadHash := Oci.ociTagContentId payload
-              writerTokenId := mkVarId (Ident.ascii "oci-writer")
-              rawSignature := []
-              labels := []
-              attestedAt := carried
-              metadata := payload
-            }
-            let touch : Option Multimap.Retention.AccessTouch :=
-              if used == 0 then none else some ⟨v.ns, v.key, v.variantId, used⟩
-            some (v, touch)
+        let tagEntries := st.tags.map fun ((repo, tname), target) =>
+          let mpath := mkManPath repo target
+          let carried := (addedFn mpath).getD (FixtureSide.timeOf true side mpath)
+          let used := FixtureSide.timeOf false side mpath
+          let k := Oci.tagKey repo tname
+          let payload := Oci.encodeTagMeta target
+          let v : Provenance.Variant := {
+            ns := Oci.ociNamespace
+            key := k
+            variantId := mkVarId (Oci.ociNamespace ++ 0x00 :: k)
+            contentId := Oci.ociTagContentId payload
+            unsignedPayloadHash := Oci.ociTagContentId payload
+            writerTokenId := mkVarId (Ident.ascii "oci-writer")
+            rawSignature := []
+            labels := []
+            attestedAt := carried
+            metadata := payload
+          }
+          let touch : Option Multimap.Retention.AccessTouch :=
+            if used == 0 then none else some ⟨v.ns, v.key, v.variantId, used⟩
+          (v, touch)
         let blobEntries := st.blobs.map fun (h, bs) =>
           let path := mkBlobPath h
           let carried := (addedFn path).getD (FixtureSide.timeOf true side path)

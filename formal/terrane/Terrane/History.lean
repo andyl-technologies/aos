@@ -473,9 +473,10 @@ theorem fastForward_mergeBases {h : History τ} (sound : Sound h) {target fork :
 /-! ## Fold -/
 
 /-- What a fold computed: the content of the commit to write. The caller adds
-the author, time, message, and signature, stores the commit, and moves the
-target ref to it with one compare-and-swap that expects the head it folded
-onto. If that compare-and-swap fails, the fold starts over from the new head. -/
+the author, time, message, and signature, stores the commit, and appends a
+signed WAL `RefOp` advancing the target ref from the head it folded onto. If a
+concurrent writer already advanced the target ref, the fold starts over from
+the new head. -/
 structure Folded (τ : Type) where
   /-- The merge base that was used. -/
   base : Digest

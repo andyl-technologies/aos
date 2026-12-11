@@ -2380,7 +2380,7 @@ def recordOfAttributedWith (h : Bytes → Bytes) (hash : Hash) (authScheme : Aut
   let uph := Wal.computeUnsignedPayloadHash ae.domain ae.entry
   ⟨⟨ae.entry.ns, ae.entry.key, vid⟩,
     ⟨ae.entry.contentId, uph, tokId, ae.entry.metadata,
-      sortLabels ae.token.root.claims, ae.effectiveAttestedAt⟩⟩
+      sortLabels ae.token.root.claims, ae.effectiveAttestedAt, ae.entry.kind⟩⟩
 
 /-- Converts a provenance-attributed WAL entry (from `Wal.scanWriterChain`)
 into a canonical `Multimap.Record`, deriving `variantId` and
@@ -2450,16 +2450,17 @@ theorem recordOfAttributedWith_compatible {h : Bytes → Bytes} (hinj : Blake3.H
   unfold Wal.entryValue at hEntVal
   simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq,
     Cbor.Value.uint.injEq] at hEntVal
-  obtain ⟨hNs, hK, hCidBytes, hMeta, hAtt, _⟩ := hEntVal
+  obtain ⟨hNs, hK, hCidBytes, hMeta, hAtt, hKindNat, _⟩ := hEntVal
+  have hKindEq : a.entry.kind = b.entry.kind := EntryKind.toNat_injective hKindNat
   have hCidEq : a.entry.contentId = b.entry.contentId := by
     cases ha : a.entry.contentId; cases hb : b.entry.contentId
     rw [ha, hb] at hCidBytes; exact congrArg Digest.mk hCidBytes
   have hEntEq : a.entry = b.entry := by
     cases ha : a.entry; cases hb : b.entry
-    rw [ha, hb] at hNs hK hCidEq hMeta hAtt
-    simp only at hNs hK hCidEq hMeta hAtt
-    subst hNs; subst hK; subst hCidEq; subst hMeta; subst hAtt; rfl
-  refine ⟨hCidEq, ?_, hTokEq, hMeta⟩
+    rw [ha, hb] at hNs hK hCidEq hMeta hAtt hKindEq
+    simp only at hNs hK hCidEq hMeta hAtt hKindEq
+    subst hNs; subst hK; subst hCidEq; subst hMeta; subst hAtt; subst hKindEq; rfl
+  refine ⟨hCidEq, ?_, hTokEq, hMeta, hKindEq⟩
   simp [recordOfAttributedWith, hDomEq, hEntEq]
 
 /-- Exact-preimage collision corollary for concrete BLAKE3 `recordOfAttributed`:

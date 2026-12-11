@@ -194,7 +194,9 @@ theorem sortTiersDesc_sorted (ts : List Tier) :
 
 /-- Evaluates permitted tiers in descending priority order, applying separate
 fail-closed barriers for pure misses (`allowFallbackOnMiss`) versus recall
-evictions (`allowFallbackOnRecall`). -/
+evictions (`allowFallbackOnRecall`), and treating winning `.tombstone` variants
+as explicit deletions (`none`) that never leak as `200 OK` and never silently
+fall back to lower-trust tiers. -/
 def selectFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
     (keyVariants : List Variant) (orderedTiers : List Tier) : Option Variant :=
   match orderedTiers with
@@ -203,7 +205,10 @@ def selectFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
     let tierAll := keyVariants.filter (Variant.satisfiesTier requiredLocal tier)
     let tierAdmitted := tierAll.filter fun v => !isRecalled recalls v
     match pickBestVariant tierAdmitted with
-    | some win => some win
+    | some win =>
+      match win.kind with
+      | .live => some win
+      | .tombstone => none
     | none =>
       let allowFb := if tierAll.isEmpty then tier.allowFallbackOnMiss else tier.allowFallbackOnRecall
       if allowFb then selectFromTiers requiredLocal recalls keyVariants rest
@@ -257,7 +262,8 @@ def variantOfRecord (env : RouterEnv) (policies : List QuorumPolicy)
     rawSignature := []
     labels := originLabs ++ endorsedLabs ++ localLabs
     attestedAt := r.val.attestedAt
-    metadata := r.val.metadata }
+    metadata := r.val.metadata
+    kind := r.val.kind }
 
 /-- Returns `true` iff every writer identifier in `pulledByWriter` appears at most
 once, preventing split-entry equivocation bypasses across duplicate writer
@@ -698,7 +704,7 @@ theorem pickBestVariant_order_independent {xs ys : List Variant}
 private theorem selectFromTiers_mem {req : List ScopedLabel} {recalls : RecallSet}
     {keyVariants : List Variant} {tiers : List Tier} {v : Variant}
     (picked : selectFromTiers req recalls keyVariants tiers = some v) :
-    v ∈ keyVariants ∧ isRecalled recalls v = false ∧
+    v ∈ keyVariants ∧ isRecalled recalls v = false ∧ v.kind = .live ∧
       ∃ t ∈ tiers, v.satisfiesTier req t = true := by
   induction tiers with
   | nil => cases picked
@@ -709,20 +715,25 @@ private theorem selectFromTiers_mem {req : List ScopedLabel} {recalls : RecallSe
         ((keyVariants.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) with
     | some w =>
       rw [hPick] at picked
-      cases picked
-      have hF1 := List.mem_filter.mp (pickBestVariant_mem hPick)
-      have hF2 := List.mem_filter.mp hF1.1
-      have hNotRec : isRecalled recalls v = false := by
-        simpa using hF1.2
-      exact ⟨hF2.1, hNotRec, tier, List.mem_cons_self, hF2.2⟩
+      dsimp only at picked
+      cases hKind : w.kind with
+      | tombstone => rw [hKind] at picked; cases picked
+      | live =>
+        rw [hKind] at picked
+        cases picked
+        have hF1 := List.mem_filter.mp (pickBestVariant_mem hPick)
+        have hF2 := List.mem_filter.mp hF1.1
+        have hNotRec : isRecalled recalls v = false := by
+          simpa using hF1.2
+        exact ⟨hF2.1, hNotRec, hKind, tier, List.mem_cons_self, hF2.2⟩
     | none =>
       rw [hPick] at picked
       dsimp only at picked
       by_cases hFb : (if (keyVariants.filter (Variant.satisfiesTier req tier)).isEmpty then
           tier.allowFallbackOnMiss else tier.allowFallbackOnRecall) = true
       · simp only [hFb, ite_true] at picked
-        obtain ⟨hMem, hRec, t, htMem, htSat⟩ := ih picked
-        exact ⟨hMem, hRec, t, List.mem_cons_of_mem _ htMem, htSat⟩
+        obtain ⟨hMem, hRec, hKind, t, htMem, htSat⟩ := ih picked
+        exact ⟨hMem, hRec, hKind, t, List.mem_cons_of_mem _ htMem, htSat⟩
       · simp only [hFb] at picked
         cases picked
 
@@ -773,7 +784,7 @@ theorem deny_overrides_all_positive {env : RouterEnv} {snap : Snapshot} {ts : Op
     · cases picked
     · rename_i hFresh
       simp only [Bool.not_eq_true', Bool.not_eq_false] at hPol hFresh
-      obtain ⟨hMem, hNotRec, t, htMem, htSat⟩ := selectFromTiers_mem picked
+      obtain ⟨hMem, hNotRec, _, t, htMem, htSat⟩ := selectFromTiers_mem picked
       simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hMem
       exact ⟨hPol, hFresh, hNotRec, hMem.1, hMem.2.1, hMem.2.2, t, htMem, htSat⟩
 
@@ -1866,5 +1877,84 @@ theorem authorizedPrefixScan_never_returns_recalled {hash : Hash} {env : RouterE
                 obtain ⟨_, _, hNotRec, _, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
                 exact ⟨hNotRec, hVNs, hVKey⟩
   exact ⟨hFacts.1, hFacts.2.1, hFacts.2.2, hPre⟩
+
+/-- **Tombstones Never Leak (`select_never_returns_tombstone`):**
+`select` NEVER returns a variant with `kind = .tombstone` (every `some v` has
+`v.kind = .live`). -/
+theorem select_never_returns_tombstone {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
+    {variants : List Variant} {sel : Selector} {ns key : Bytes} {v : Variant}
+    (picked : select env snap ts variants sel ns key = some v) :
+    v.kind = .live := by
+  unfold select at picked
+  split at picked
+  · cases picked
+  · split at picked
+    · cases picked
+    · exact (selectFromTiers_mem picked).2.2.1
+
+/-- **Tombstones Block Lower-Tier Fallback (`tombstone_blocks_lower_tier_fallback`):**
+When the winning non-recalled variant in the top tier `tier` is a `.tombstone`,
+`selectFromTiers` returns `none` and NEVER falls back to `rest` — even when
+`tier.allowFallbackOnMiss = true` and `tier.allowFallbackOnRecall = true`! -/
+theorem tombstone_blocks_lower_tier_fallback {req : List ScopedLabel} {recalls : RecallSet}
+    {keyVariants : List Variant} {tier : Tier} {rest : List Tier} {tomb : Variant}
+    (hPick : pickBestVariant
+      ((keyVariants.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) =
+      some tomb)
+    (hTomb : tomb.kind = .tombstone) :
+    selectFromTiers req recalls keyVariants (tier :: rest) = none := by
+  unfold selectFromTiers
+  dsimp only
+  rw [hPick]
+  dsimp only
+  rw [hTomb]
+
+/-- **Authorized Select Never Returns Tombstones (`authorizedSelect_never_returns_tombstone`):**
+Every variant returned by `authorizedSelect` carries `kind = .live`. -/
+theorem authorizedSelect_never_returns_tombstone {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns key : Bytes} {reloadedAfterGap : Bool} {v : Variant}
+    (picked : authorizedSelect hash env token possession manifest l1 budget pulledByWriter
+      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
+    v.kind = .live := by
+  unfold authorizedSelect at picked
+  split at picked
+  · cases picked
+  · split at picked
+    · cases picked
+    · split at picked
+      · cases picked
+      · split at picked
+        · cases picked
+        · split at picked
+          · cases picked
+          · cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+                budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
+            | none => rw [hWal] at picked; cases picked
+            | some l0 =>
+              rw [hWal] at picked
+              exact select_never_returns_tombstone picked
+
+/-- **Authorized Prefix-Scan Never Returns Tombstones (`authorizedPrefixScan_never_returns_tombstone`):**
+Every `(k, v)` returned by `authorizedPrefixScan` carries `v.kind = .live`. -/
+theorem authorizedPrefixScan_never_returns_tombstone {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns keyPrefix : Bytes} {reloadedAfterGap : Bool}
+    {rows : List (Bytes × Variant)}
+    (ok : authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
+      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap = some rows)
+    {k : Bytes} {v : Variant} (mem : (k, v) ∈ rows) :
+    v.kind = .live :=
+  authorizedSelect_never_returns_tombstone ((authorizedPrefixScan_agrees_with_select ok k v).mp mem).2
 
 end Terrane.Provenance

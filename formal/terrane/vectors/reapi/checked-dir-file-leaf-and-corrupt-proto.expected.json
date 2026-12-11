@@ -13,30 +13,9 @@
                   {
                     "node": {
                       "type": "file",
-                      "contents": "res-corrupt-proto"
-                    },
-                    "name": "1cfba237dac15e7c3b233deecad82ee400c1b8f5edb5d90f0a5579b8d12f8342"
-                  },
-                  {
-                    "node": {
-                      "type": "file",
-                      "contents": "res-missing-leaf"
-                    },
-                    "name": "4d3afd921f14fdb8ddb4001a271abd518f5ec3a1b27950813ea01d288d590a29"
-                  },
-                  {
-                    "node": {
-                      "type": "file",
                       "contents": "res-file-leaf"
                     },
                     "name": "88e7a7617c241f30412b14e4825a94a3c4a4eb7c3692f5b577608414b3bd14bc"
-                  },
-                  {
-                    "node": {
-                      "type": "file",
-                      "contents": "res-corrupt-dir"
-                    },
-                    "name": "d19b2ad12723d2c974657c6df0e2e0926a01f2a8e90430d9aa2be7b005f103d0"
                   }
                 ]
               },
@@ -102,24 +81,24 @@
       "result": "res-file-leaf"
     },
     {
-      "written": true,
-      "verb": "commit"
+      "verb": "commit",
+      "refused": "notFound"
     },
     {
       "verb": "read",
       "result": null
     },
     {
-      "written": true,
-      "verb": "commit"
+      "verb": "commit",
+      "refused": "notFound"
     },
     {
       "verb": "read",
       "result": null
     },
     {
-      "written": true,
-      "verb": "commit"
+      "verb": "commit",
+      "refused": "notFound"
     },
     {
       "verb": "read",

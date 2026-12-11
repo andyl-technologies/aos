@@ -587,29 +587,38 @@ private def resolveBranchFromTiers (requiredLocal : List Provenance.ScopedLabel)
     match Provenance.pickBestVariant (heads.map (·.variant)) with
     | some winner => some winner
     | none =>
-      let hadRecalled := tierBindings.any fun b =>
+      let hadDelete := tierBindings.any fun b =>
         match b.op with
-        | .advance _ _ => isRecalled recalls b.variant
-        | .delete _ => false
-      if hadRecalled then
-        if tier.allowFallbackOnRecall then
-          resolveBranchFromTiers requiredLocal recalls ancestorsOf named rest
-        else none
+        | .delete _ => !isRecalled recalls b.variant
+        | .advance _ _ => false
+      if hadDelete then
+        none
       else
-        if tier.allowFallbackOnMiss then
-          resolveBranchFromTiers requiredLocal recalls ancestorsOf named rest
-        else none
+        let hadRecalled := tierBindings.any fun b =>
+          match b.op with
+          | .advance _ _ => isRecalled recalls b.variant
+          | .delete _ => false
+        if hadRecalled then
+          if tier.allowFallbackOnRecall then
+            resolveBranchFromTiers requiredLocal recalls ancestorsOf named rest
+          else none
+        else
+          if tier.allowFallbackOnMiss then
+            resolveBranchFromTiers requiredLocal recalls ancestorsOf named rest
+          else none
 
 /-- Authoritative tier-scoped primary-head branch resolution over `ns = "refs"`.
-Uses ONLY authenticated `snap.recalls`, validates `name.valid`, checks
-`freshnessPolicyAllowed` and `checkFreshness`, and evaluates `activeHeads`
-strictly **inside each selector tier** so untrusted/lower-tier writers can
-NEVER suppress or delete a trusted tier's active branch head, while honoring
-both `allowFallbackOnRecall` and `allowFallbackOnMiss` barriers. -/
+Uses ONLY authenticated `snap.recalls`, validates `name.valid` AND
+`name.space == .heads`, checks `freshnessPolicyAllowed` and `checkFreshness`,
+and evaluates `activeHeads` strictly **inside each selector tier** so
+untrusted/lower-tier writers can NEVER suppress or delete a trusted tier's
+active branch head, while honoring `allowFallbackOnRecall`, `allowFallbackOnMiss`,
+and explicit deletion barriers (an admitted `.delete` clearing all active heads
+in a tier fails closed `none` without falling back to lower tiers). -/
 def resolveBranch (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (ancestorsOf : Digest → List Digest) (bindings : List RefBinding)
     (sel : Selector) (name : Name) : Option Variant :=
-  if !name.valid then none
+  if !name.valid || name.space != .heads then none
   else if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
   else if !Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
       env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then none
@@ -702,7 +711,42 @@ theorem resolveBranch_respects_recall_barrier
       · rw [hSort]
         unfold resolveBranchFromTiers
         dsimp only
-        rw [hNoHeads, hHadRec, hNoFallback]
+        rw [hNoHeads]
+        simp only [List.map_nil, Provenance.pickBestVariant]
+        split
+        · rfl
+        · simp [hNoFallback]
+
+/-- **Branch Deletion Blocks Lower-Tier Fallback (`resolveBranch_delete_blocks_lower_tier_fallback`):**
+When the highest-priority tier `tier` has an admitted non-recalled `.delete`
+binding that cleared all of its active heads (`activeHeads ... = []`),
+`resolveBranch` fails closed (`none`) and NEVER falls back to lower-priority
+tiers — even when `tier.allowFallbackOnMiss = true` and `tier.allowFallbackOnRecall = true`! -/
+theorem resolveBranch_delete_blocks_lower_tier_fallback
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest) (bindings : List RefBinding)
+    (sel : Selector) (name : Name) (tier : Provenance.Tier) (rest : List Provenance.Tier)
+    (hSort : Provenance.sortTiersDesc sel.tiers = tier :: rest)
+    (hNoHeads : activeHeads ancestorsOf snap.recalls
+      ((bindings.filter fun b =>
+        b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [])
+    (hHadDel : ((bindings.filter fun b =>
+        b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier).any
+        (fun b => match b.op with | .delete _ => !isRecalled snap.recalls b.variant | .advance _ _ => false) = true) :
+    resolveBranch env snap ts ancestorsOf bindings sel name = none := by
+  unfold resolveBranch
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · rw [hSort]
+        unfold resolveBranchFromTiers
+        dsimp only
+        rw [hNoHeads, hHadDel]
         rfl
 
 /-- Earliest-wins ordering for immutable tag bindings: smaller `attestedAt`,

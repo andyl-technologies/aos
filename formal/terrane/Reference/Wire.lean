@@ -271,17 +271,15 @@ def renderedJson (route : Wire.Route) : Json :=
 
 def conditionJson : Condition → Json
   | .create => "create"
-  | .swap seq => Json.mkObj [("swap", toJson seq)]
 
 def run (j : Json) : Except String Json := do
   let (path, query) := cut (bytes (← j.getObjValAs? String "url"))
   let route := (Method.parse (bytes (← j.getObjValAs? String "method"))).bind fun method =>
     parse method path query
-  let ifMatch := (optional String j "ifMatch").map bytes
   let ifNoneMatch := (optional String j "ifNoneMatch").map bytes
   let condition :=
-    if ifMatch.isSome || ifNoneMatch.isSome then
-      [("condition", orNull conditionJson (Condition.parse ifMatch ifNoneMatch))]
+    if ifNoneMatch.isSome then
+      [("condition", orNull conditionJson (Condition.parse ifNoneMatch))]
     else []
   return Json.mkObj ([
     ("route", orNull routeJson route),
@@ -302,7 +300,6 @@ def parseOutcome (j : Json) : Except String Outcome := do
   | "created" => pure .created
   | "pending" => pure .pending
   | "partialContent" => pure .partialContent
-  | "notModified" => pure .notModified
   | "redirect" => return .redirect (bytes (← j.getObjValAs? String "location"))
   | "absent" => pure .absent
   | "conflict" => pure .conflict
@@ -321,7 +318,6 @@ def outcomeName : Outcome → String
   | .created => "created"
   | .pending => "pending"
   | .partialContent => "partialContent"
-  | .notModified => "notModified"
   | .redirect _ => "redirect"
   | .absent => "absent"
   | .conflict => "conflict"
@@ -426,7 +422,7 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
       let hotcacheVars ← (fieldOr (List Json) cj "hotcache" []).mapM parseVariant
       let l1Records : List Multimap.Record := hotcacheVars.map fun v =>
         ⟨⟨v.ns, v.key, v.variantId⟩,
-         ⟨v.contentId, v.unsignedPayloadHash, v.writerTokenId, v.metadata, [], v.attestedAt⟩⟩
+         ⟨v.contentId, v.unsignedPayloadHash, v.writerTokenId, v.metadata, [], v.attestedAt, v.kind⟩⟩
       let l1 : Multimap.Multimap := Multimap.normalize l1Records
       let (hc, hcShards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 64 4
       let watermarks ← (fieldOr (List Json) cj "watermarks" []).mapM fun row => do
@@ -606,7 +602,6 @@ def parseRequest (j : Json) : Except String Request := do
       | _ => throw "range must be a pair [offset, length] of natural numbers"
   let unsigned : Request := {
     method, path, query, token, proof := none
-    ifMatch := (optional String j "ifMatch").map bytes
     ifNoneMatch := (optional String j "ifNoneMatch").map bytes
     range, body
   }
@@ -673,10 +668,7 @@ def keyJson (key : Format.Keys.Key) : Json :=
 def operationJson : Operation → Json
   | .create key value => Json.mkObj [("create", keyJson key), ("value", hex value)]
   | .createWal key value => Json.mkObj [("createWal", text key.render), ("value", hex value)]
-  | .appendEndorsement domain value =>
-    Json.mkObj [("appendEndorsement", domainJson domain), ("value", hex value)]
-  | .appendRecall domain value =>
-    Json.mkObj [("appendRecall", domainJson domain), ("value", hex value)]
+  | .createCatalog key value => Json.mkObj [("createCatalog", text key.render), ("value", hex value)]
 
 def effectFields : Effect → List (String × Json)
   | .putPack domain pack _ _ _ => [("putPack", digestJson pack), ("domain", domainJson domain)]

@@ -22,8 +22,9 @@ acknowledged and nothing is cached. A cache tier is therefore never the only
 holder of data a writer was told is stored: losing every cache tier loses no
 acknowledged write.
 
-**Refs.** Refs are read and compare-and-swapped at the home store only. A
-tier has no refs, so no tier can serve a stale or forged ref.
+**Refs.** Refs are resolved and appended via the WAL/L1 catalog at the home
+store only. A cache tier holds no catalog metadata, so no tier can serve a
+stale or forged ref.
 
 **Shared directories.** A tier may be read-only: a directory another
 instance owns, mounted so a nested instance reuses the host's bytes without

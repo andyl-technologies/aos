@@ -448,78 +448,53 @@ theorem manifestMetaLayout_exact : manifestMetaLayout.Exact := by
     · cases hIf
   · cases h
 
-/-- Value stored under `t/<repo>:<tag>`: live binding `[0] ++ digest` or
-tombstone delete `[1]`. -/
-inductive TagValue where
-  /-- Live tag pointing to `digest`. -/
-  | live (digest : Bytes)
-  /-- Deleted tag tombstone (`[1]`). -/
-  | tombstone
+/-- Encodes a live tag target under `t/<repo>:<tag>` (raw `sha256:<64-hex>`
+digest bytes; deletions use unified `EntryKind.tombstone`). -/
+def encodeTagMeta (digest : Bytes) : Bytes := digest
+
+/-- Decodes a live tag target, failing closed (`none`) on any invalid digest. -/
+def decodeTagMeta (bs : Bytes) : Option Bytes :=
+  if (parseDigest bs).isSome then some bs else none
+
+theorem decodeTagMeta_encode {digest : Bytes} (hd : (parseDigest digest).isSome = true) :
+    decodeTagMeta (encodeTagMeta digest) = some digest := by
+  simp [encodeTagMeta, decodeTagMeta, hd]
+
+/-- Live referrer descriptor metadata `(size, mediaType)` stored under
+`r/<repo>:<subject>:<referrer>` (deletions use unified `EntryKind.tombstone`). -/
+structure ReferrerMeta where
+  size : Nat
+  mediaType : Bytes
   deriving DecidableEq, Repr
 
-/-- Encodes `TagValue`: `[0] ++ digest` for live, `[1]` for tombstone. -/
-def encodeTagValue : TagValue → Bytes
-  | .live digest => 0x00 :: digest
-  | .tombstone => [0x01]
+/-- Encodes `ReferrerMeta`: `seqText size ++ mediaType`. -/
+def encodeReferrerMeta (rm : ReferrerMeta) : Bytes :=
+  Format.Keys.seqText rm.size ++ rm.mediaType
 
-/-- Decodes `TagValue`, failing closed (`none`) on any other encoding or
-invalid manifest digest. -/
-def decodeTagValue : Bytes → Option TagValue
-  | 0x00 :: digest => if (parseDigest digest).isSome then some (.live digest) else none
-  | [0x01] => some .tombstone
-  | _ => none
-
-theorem decodeTagValue_live {digest : Bytes} (hd : (parseDigest digest).isSome = true) :
-    decodeTagValue (encodeTagValue (.live digest)) = some (.live digest) := by
-  simp [encodeTagValue, decodeTagValue, hd]
-
-theorem decodeTagValue_tombstone :
-    decodeTagValue (encodeTagValue .tombstone) = some .tombstone := rfl
-
-/-- Value stored under `r/<repo>:<subject>:<referrer>`: live descriptor or
-tombstone delete. -/
-inductive ReferrerValue where
-  /-- Live referrer manifest descriptor `(size, mediaType)`. -/
-  | live (size : Nat) (mediaType : Bytes)
-  /-- Tombstoned referrer index entry. -/
-  | tombstone
-  deriving DecidableEq, Repr
-
-/-- Encodes `ReferrerValue`: `[0] ++ seqText size ++ mediaType` for live,
-`[1]` for tombstone. -/
-def encodeReferrerValue : ReferrerValue → Bytes
-  | .live sz mt => 0x00 :: (Format.Keys.seqText sz ++ mt)
-  | .tombstone => [0x01]
-
-/-- Decodes `ReferrerValue`, failing closed (`none`) on any malformed prefix or
+/-- Decodes `ReferrerMeta`, failing closed (`none`) on any malformed prefix or
 out-of-range size (`≥ Format.Keys.seqLimit`). -/
-def decodeReferrerValue : Bytes → Option ReferrerValue
-  | 0x00 :: rest =>
-    if rest.length ≥ 20 then
-      (Format.Keys.number (rest.take 20)).bind fun sz =>
-        if sz < Format.Keys.seqLimit then some (.live sz (rest.drop 20)) else none
-    else none
-  | [0x01] => some .tombstone
-  | _ => none
+def decodeReferrerMeta (bs : Bytes) : Option ReferrerMeta :=
+  if bs.length ≥ 20 then
+    (Format.Keys.number (bs.take 20)).bind fun sz =>
+      if sz < Format.Keys.seqLimit then some ⟨sz, bs.drop 20⟩ else none
+  else none
 
-theorem decodeReferrerValue_live {sz : Nat} {mt : Bytes} (hSz : sz < Format.Keys.seqLimit) :
-    decodeReferrerValue (encodeReferrerValue (.live sz mt)) = some (.live sz mt) := by
-  have hLen20 : (Format.Keys.seqText sz).length = 20 := by
+theorem decodeReferrerMeta_encode {rm : ReferrerMeta} (hSz : rm.size < Format.Keys.seqLimit) :
+    decodeReferrerMeta (encodeReferrerMeta rm) = some rm := by
+  have hLen20 : (Format.Keys.seqText rm.size).length = 20 := by
     simp [Format.Keys.seqText, Format.Keys.digits_length, Format.Keys.seqWidth]
-  have hGe : (Format.Keys.seqText sz ++ mt).length ≥ 20 := by
+  have hGe : (Format.Keys.seqText rm.size ++ rm.mediaType).length ≥ 20 := by
     simp only [List.length_append, hLen20]; omega
-  have hTake : (Format.Keys.seqText sz ++ mt).take 20 = Format.Keys.seqText sz := by
+  have hTake : (Format.Keys.seqText rm.size ++ rm.mediaType).take 20 = Format.Keys.seqText rm.size := by
     rw [← hLen20, List.take_left]
-  have hDrop : (Format.Keys.seqText sz ++ mt).drop 20 = mt := by
+  have hDrop : (Format.Keys.seqText rm.size ++ rm.mediaType).drop 20 = rm.mediaType := by
     rw [← hLen20, List.drop_left]
-  have hNum : Format.Keys.number (Format.Keys.seqText sz) = some sz := by
+  have hNum : Format.Keys.number (Format.Keys.seqText rm.size) = some rm.size := by
     unfold Format.Keys.seqText
     exact Format.Keys.number_digits (Nat.lt_trans hSz Format.Keys.seqLimit_lt_pow)
-  simp only [encodeReferrerValue, decodeReferrerValue, hGe, ↓reduceIte, hTake, hDrop, hNum,
+  cases rm
+  simp only [encodeReferrerMeta, decodeReferrerMeta, hGe, ↓reduceIte, hTake, hDrop, hNum,
     Option.bind_some, hSz]
-
-theorem decodeReferrerValue_tombstone :
-    decodeReferrerValue (encodeReferrerValue .tombstone) = some .tombstone := rfl
 
 /-! ## Protocol types -/
 
@@ -783,10 +758,10 @@ structure CatalogState where
   blobs : List (Bytes × Bytes) := []
   /-- Live manifests and image indexes keyed by `(repo, digest)` (`m/<repo>:<digest>`). -/
   manifests : List ((Bytes × Bytes) × (Bytes × ManifestMeta)) := []
-  /-- Tag records (live or `[1]` tombstones) keyed by `(repo, tag)` (`t/<repo>:<tag>`). -/
-  tags : List ((Bytes × Bytes) × TagValue) := []
-  /-- OCI v1.1 referrer index records keyed by `(repo, subject, referrer)` (`r/<repo>:<subj>:<ref>`). -/
-  referrers : List ((Bytes × Bytes × Bytes) × ReferrerValue) := []
+  /-- Live tag bindings keyed by `(repo, tag)` (`t/<repo>:<tag>`). -/
+  tags : List ((Bytes × Bytes) × Bytes) := []
+  /-- Live OCI v1.1 referrer index records keyed by `(repo, subject, referrer)` (`r/<repo>:<subj>:<ref>`). -/
+  referrers : List ((Bytes × Bytes × Bytes) × ReferrerMeta) := []
   /-- Pending WAL micro-batch staging `ns = "oci"` entries before segment flush. -/
   batch : Wal.MicroBatch := Wal.MicroBatch.empty 256 65536
   /-- Monotonic gateway timestamp for WAL entry attestation. -/
@@ -796,7 +771,7 @@ structure CatalogState where
 /-- Empty OCI registry state. -/
 def CatalogState.empty : CatalogState := {}
 
-/-- Builds one `Multimap.Record` in `ns = "oci"`. -/
+/-- Builds one live `Multimap.Record` in `ns = "oci"`. -/
 def mkOciRecord (key : Bytes) (cid : Digest) (mmeta : Bytes) (attestedAt : Nat) : Multimap.Record where
   rkey := ⟨ociNamespace, key, ociVariantId key⟩
   val := {
@@ -806,20 +781,26 @@ def mkOciRecord (key : Bytes) (cid : Digest) (mmeta : Bytes) (attestedAt : Nat) 
     metadata := mmeta
     originClaims := []
     attestedAt := attestedAt
+    kind := .live
   }
 
-/-- Builds one `Wal.WalEntry` in `ns = "oci"`. -/
+/-- Builds one live `Wal.WalEntry` in `ns = "oci"`. -/
 def mkOciWalEntry (key : Bytes) (cid : Digest) (mmeta : Bytes) (now : Nat) : Wal.WalEntry where
   ns := ociNamespace
   key := key
   contentId := cid
   metadata := mmeta
   attestedAt := now
+  kind := .live
 
-/-- Non-CBOR sentinel metadata byte (`0xFF`, CBOR break) for WAL deletion
-tombstones of `m/<repo>:<digest>` and `b/<hash>`, disjoint from every valid
-`manifestMetaLayout` and `blobMetaLayout` encoding. -/
-def ociDeleteTombstoneMeta : Bytes := [0xFF]
+/-- Builds one first-class `EntryKind.tombstone` `Wal.WalEntry` in `ns = "oci"`. -/
+def mkOciTombstoneEntry (key : Bytes) (now : Nat) : Wal.WalEntry where
+  ns := ociNamespace
+  key := key
+  contentId := Wal.genesisHash
+  metadata := []
+  attestedAt := now
+  kind := .tombstone
 
 /-- Projects a `CatalogState` to its canonical L1+L0 `Multimap.Multimap` in `ns = "oci"`. -/
 def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
@@ -827,11 +808,11 @@ def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
     mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now
   let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
     mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now
-  let tagRecs := st.tags.map fun ((repo, t), tv) =>
-    let payload := encodeTagValue tv
+  let tagRecs := st.tags.map fun ((repo, t), d) =>
+    let payload := encodeTagMeta d
     mkOciRecord (tagKey repo t) (ociTagContentId payload) payload st.now
-  let refRecs := st.referrers.map fun ((repo, subj, ref), rv) =>
-    let payload := encodeReferrerValue rv
+  let refRecs := st.referrers.map fun ((repo, subj, ref), rm) =>
+    let payload := encodeReferrerMeta rm
     mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId payload) payload st.now
   Multimap.normalize (blobRecs ++ manRecs ++ tagRecs ++ refRecs)
 
@@ -864,16 +845,15 @@ structure Sound (st : CatalogState) : Prop where
       st.manifests.lookup (repo, c) = some (cb, cmeta) ∧ cmeta.manifestRefs = []) ∧
     (∀ s, mmeta.subject = some s →
       (parseDigest s).isSome = true ∧ s ≠ digest ∧
-      st.referrers.lookup (repo, s, digest) = some (.live bytes.length mmeta.mediaType))
-  tags : ∀ repo name tv, st.tags.lookup (repo, name) = some tv →
+      st.referrers.lookup (repo, s, digest) = some ⟨bytes.length, mmeta.mediaType⟩)
+  tags : ∀ repo name d, st.tags.lookup (repo, name) = some d →
     validRepo repo = true ∧ validTag name = true ∧
-    (∀ d, tv = .live d → (st.manifests.lookup (repo, d)).isSome = true)
-  referrers : ∀ repo subj ref rv, st.referrers.lookup (repo, subj, ref) = some rv →
+    (st.manifests.lookup (repo, d)).isSome = true
+  referrers : ∀ repo subj ref rm, st.referrers.lookup (repo, subj, ref) = some rm →
     validRepo repo = true ∧ (parseDigest subj).isSome = true ∧ (parseDigest ref).isSome = true ∧
-    (∀ sz mt, rv = .live sz mt →
-      sz < Format.Keys.seqLimit ∧
-      ∃ bytes mmeta, st.manifests.lookup (repo, ref) = some (bytes, mmeta) ∧
-        mmeta.subject = some subj ∧ bytes.length = sz ∧ mmeta.mediaType = mt)
+    rm.size < Format.Keys.seqLimit ∧
+    ∃ bytes mmeta, st.manifests.lookup (repo, ref) = some (bytes, mmeta) ∧
+      mmeta.subject = some subj ∧ bytes.length = rm.size ∧ mmeta.mediaType = rm.mediaType
 
 /-- Empty `CatalogState` is `Sound`. -/
 theorem empty_sound : Sound CatalogState.empty where
@@ -911,12 +891,9 @@ theorem index_children_present {st : CatalogState} (hs : Sound st)
 def getBlob (st : CatalogState) (hash : Bytes) : Option Bytes :=
   st.blobs.lookup hash
 
-/-- Reads a live tag target in `repo`. Returns `none` for tombstoned (`[1]`) or
-absent tags. -/
+/-- Reads a live tag target in `repo`. -/
 def getTag (st : CatalogState) (repo name : Bytes) : Option Bytes :=
-  match st.tags.lookup (repo, name) with
-  | some (.live d) => some d
-  | _ => none
+  st.tags.lookup (repo, name)
 
 /-- Reads a manifest by tag or digest, returning `(digest, bytes, mediaType)`. -/
 def getManifest (st : CatalogState) (repo : Bytes) : Reference → Option (Bytes × Bytes × Bytes)
@@ -929,17 +906,19 @@ def getManifest (st : CatalogState) (repo : Bytes) : Reference → Option (Bytes
       (digest, bytes, mmeta.mediaType)
 
 /-- Lists all live tags of `repo` via native `Multimap.prefixScan` over
-`ns = "oci"` with prefix `"t/" ++ repo ++ ":"`, filtering out `[1]` tombstones
-and tags whose target manifest is absent. -/
+`ns = "oci"` with prefix `"t/" ++ repo ++ ":"`, filtering out tombstones and
+tags whose target manifest is absent. -/
 def tagsList (st : CatalogState) (repo : Bytes) : List Bytes :=
   if !validRepo repo then []
   else
     let scanned := Multimap.prefixScan st.toMultimap ociNamespace (tagPrefix repo)
     scanned.filterMap fun rec =>
-      match OciKey.decode rec.rkey.key, decodeTagValue rec.val.metadata with
-      | some (.tag r name), some (.live digest) =>
-        if r == repo && (st.manifests.lookup (repo, digest)).isSome then some name else none
-      | _, _ => none
+      if rec.val.kind != .live then none
+      else
+        match OciKey.decode rec.rkey.key, decodeTagMeta rec.val.metadata with
+        | some (.tag r name), some digest =>
+          if r == repo && (st.manifests.lookup (repo, digest)).isSome then some name else none
+        | _, _ => none
 
 /-- Lists all OCI v1.1 referrer descriptors for `subject` in `repo` via native
 `Multimap.prefixScan` over `ns = "oci"` with prefix `"r/" ++ repo ++ ":" ++ subject ++ ":"`,
@@ -949,12 +928,14 @@ def referrersList (st : CatalogState) (repo subject : Bytes) : List Referrer :=
   else
     let scanned := Multimap.prefixScan st.toMultimap ociNamespace (referrerPrefix repo subject)
     scanned.filterMap fun rec =>
-      match OciKey.decode rec.rkey.key, decodeReferrerValue rec.val.metadata with
-      | some (.referrer r subj refDigest), some (.live sz mt) =>
-        if r == repo && subj == subject && (st.manifests.lookup (repo, refDigest)).isSome then
-          some ⟨refDigest, sz, mt⟩
-        else none
-      | _, _ => none
+      if rec.val.kind != .live then none
+      else
+        match OciKey.decode rec.rkey.key, decodeReferrerMeta rec.val.metadata with
+        | some (.referrer r subj refDigest), some rm =>
+          if r == repo && subj == subject && (st.manifests.lookup (repo, refDigest)).isSome then
+            some ⟨refDigest, rm.size, rm.mediaType⟩
+          else none
+        | _, _ => none
 
 private theorem mem_insert_fresh {x : Multimap.Record} {m : Multimap.Multimap}
     (hClaims : x.val.originClaims = [])
@@ -1093,20 +1074,20 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
         rec = mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now) ∨
       (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
         rec = mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now) ∨
-      (∃ repo t tv, st.tags.lookup (repo, t) = some tv ∧
-        rec = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagValue tv)) (encodeTagValue tv) st.now) ∨
-      (∃ repo subj ref rv, st.referrers.lookup (repo, subj, ref) = some rv ∧
-        rec = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerValue rv))
-          (encodeReferrerValue rv) st.now) := by
+      (∃ repo t d, st.tags.lookup (repo, t) = some d ∧
+        rec = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagMeta d)) (encodeTagMeta d) st.now) ∨
+      (∃ repo subj ref rm, st.referrers.lookup (repo, subj, ref) = some rm ∧
+        rec = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerMeta rm))
+          (encodeReferrerMeta rm) st.now) := by
   let blobRecs := st.blobs.map fun (h, bs) =>
     mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now
   let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
     mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now
-  let tagRecs := st.tags.map fun ((repo, t), tv) =>
-    let payload := encodeTagValue tv
+  let tagRecs := st.tags.map fun ((repo, t), d) =>
+    let payload := encodeTagMeta d
     mkOciRecord (tagKey repo t) (ociTagContentId payload) payload st.now
-  let refRecs := st.referrers.map fun ((repo, subj, ref), rv) =>
-    let payload := encodeReferrerValue rv
+  let refRecs := st.referrers.map fun ((repo, subj, ref), rm) =>
+    let payload := encodeReferrerMeta rm
     mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId payload) payload st.now
   let raw := blobRecs ++ manRecs ++ tagRecs ++ refRecs
   have raw_mem_iff : ∀ r, r ∈ raw ↔
@@ -1114,11 +1095,11 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
         r = mkOciRecord (blobKey h) (ociBlobContentId bs) (blobMetaLayout.encode bs.length) st.now) ∨
       (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
         r = mkOciRecord (manifestKey repo d) (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) st.now) ∨
-      (∃ repo t tv, st.tags.lookup (repo, t) = some tv ∧
-        r = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagValue tv)) (encodeTagValue tv) st.now) ∨
-      (∃ repo subj ref rv, st.referrers.lookup (repo, subj, ref) = some rv ∧
-        r = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerValue rv))
-          (encodeReferrerValue rv) st.now) := by
+      (∃ repo t d, st.tags.lookup (repo, t) = some d ∧
+        r = mkOciRecord (tagKey repo t) (ociTagContentId (encodeTagMeta d)) (encodeTagMeta d) st.now) ∨
+      (∃ repo subj ref rm, st.referrers.lookup (repo, subj, ref) = some rm ∧
+        r = mkOciRecord (referrerKey repo subj ref) (ociReferrerContentId (encodeReferrerMeta rm))
+          (encodeReferrerMeta rm) st.now) := by
     intro r
     simp only [raw, blobRecs, manRecs, tagRecs, refRecs, List.mem_append, List.mem_map, Prod.exists]
     constructor
@@ -1241,31 +1222,30 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
 
 /-- **Exactness of Native `Multimap.prefixScan` Tag Listing (`tags_list_exact`):**
 For any sound OCI catalog state and valid `repo`, `name ∈ tagsList st repo` iff
-`st` holds a live (non-tombstoned) tag `(repo, name) ↦ .live d` targeting a
-present manifest `d` in `repo`. -/
+`st` holds a live tag `(repo, name) ↦ digest` targeting a present manifest
+`digest` in `repo`. -/
 theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
     (hRepo : validRepo repo = true) :
     name ∈ tagsList st repo ↔
-      ∃ digest, st.tags.lookup (repo, name) = some (.live digest) ∧
+      ∃ digest, st.tags.lookup (repo, name) = some digest ∧
         (st.manifests.lookup (repo, digest)).isSome = true := by
   unfold tagsList
   simp only [hRepo, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_filterMap]
   constructor
   · rintro ⟨rec, hScan, hRes⟩
     have hInMm : rec ∈ st.toMultimap := (List.mem_filter.mp hScan).1
-    cases hDec : OciKey.decode rec.rkey.key with
-    | none => simp [hDec] at hRes
-    | some ok =>
-      cases ok with
-      | blob _ | manifest _ _ | referrer _ _ _ => simp [hDec] at hRes
-      | tag r t =>
-        simp only [hDec] at hRes
-        cases hTv : decodeTagValue rec.val.metadata with
-        | none => simp [hTv] at hRes
-        | some tv =>
-          cases tv with
-          | tombstone => simp [hTv] at hRes
-          | live d =>
+    split at hRes
+    · cases hRes
+    · cases hDec : OciKey.decode rec.rkey.key with
+      | none => simp [hDec] at hRes
+      | some ok =>
+        cases ok with
+        | blob _ | manifest _ _ | referrer _ _ _ => simp [hDec] at hRes
+        | tag r t =>
+          simp only [hDec] at hRes
+          cases hTv : decodeTagMeta rec.val.metadata with
+          | none => simp [hTv] at hRes
+          | some d =>
             simp only [hTv] at hRes
             split at hRes
             · rename_i hCond
@@ -1275,7 +1255,7 @@ theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
               obtain ⟨rfl, hMan⟩ := hCond
               rcases (mem_toMultimap_iff st rec hs).mp hInMm with
                 ⟨h, bs, hLk, rfl⟩ | ⟨r', d', bs, mmeta, hLk, rfl⟩ |
-                ⟨r', t', tv', hLk, rfl⟩ | ⟨r', s', f', rv', hLk, rfl⟩
+                ⟨r', t', d', hLk, rfl⟩ | ⟨r', s', f', rm', hLk, rfl⟩
               · have hv : (OciKey.blob h).Valid = true := by
                   rw [OciKey.Valid, hs.blobs h bs hLk]; exact validHash_sha256Hex bs
                 have hDE : OciKey.decode (blobKey h) = some (.blob h) := ociKey_decode_encode hv
@@ -1287,20 +1267,19 @@ theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
                 have hDE : OciKey.decode (manifestKey r' d') = some (.manifest r' d') := ociKey_decode_encode hv
                 simp only [mkOciRecord] at hDec
                 rw [hDE] at hDec; cases hDec
-              · have hT := hs.tags r' t' tv' hLk
+              · have hT := hs.tags r' t' d' hLk
                 have hv : (OciKey.tag r' t').Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
                 have hDE : OciKey.decode (tagKey r' t') = some (.tag r' t') := ociKey_decode_encode hv
                 simp only [mkOciRecord] at hDec
                 rw [hDE] at hDec
                 cases hDec
-                cases tv' with
-                | tombstone => simp [mkOciRecord, encodeTagValue, decodeTagValue] at hTv
-                | live d' =>
-                  simp only [mkOciRecord, encodeTagValue, decodeTagValue] at hTv
-                  split at hTv
-                  · cases hTv; exact ⟨d, hLk, hMan⟩
-                  · cases hTv
-              · have hR := hs.referrers r' s' f' rv' hLk
+                cases hPd : (parseDigest d').isSome with
+                | false => simp [mkOciRecord, encodeTagMeta, decodeTagMeta, hPd] at hTv
+                | true =>
+                  simp [mkOciRecord, encodeTagMeta, decodeTagMeta, hPd] at hTv
+                  subst hTv
+                  exact ⟨d', hLk, hMan⟩
+              · have hR := hs.referrers r' s' f' rm' hLk
                 have hv : (OciKey.referrer r' s' f').Valid = true := by
                   simp [OciKey.Valid, hR.1, hR.2.1, hR.2.2.1]
                 have hDE : OciKey.decode (referrerKey r' s' f') = some (.referrer r' s' f') :=
@@ -1309,22 +1288,22 @@ theorem tags_list_exact {st : CatalogState} (hs : Sound st) {repo name : Bytes}
                 rw [hDE] at hDec; cases hDec
             · cases hRes
   · rintro ⟨digest, hTag, hMan⟩
-    have hT := hs.tags repo name (.live digest) hTag
+    have hT := hs.tags repo name digest hTag
     cases hMLk : st.manifests.lookup (repo, digest) with
     | none => rw [hMLk] at hMan; simp at hMan
     | some pair =>
       have hMDig : digest = digestOf pair.1 := (hs.manifests repo digest pair.1 pair.2 hMLk).2.1
       have hDigValid : (parseDigest digest).isSome = true := by
         rw [hMDig, parseDigest_digestOf]; rfl
-      let r := mkOciRecord (tagKey repo name) (ociTagContentId (encodeTagValue (.live digest)))
-        (encodeTagValue (.live digest)) st.now
+      let r := mkOciRecord (tagKey repo name) (ociTagContentId (encodeTagMeta digest))
+        (encodeTagMeta digest) st.now
       refine ⟨r, ?_, ?_⟩
-      · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr (.inr (.inr (.inl ⟨repo, name, .live digest, hTag, rfl⟩))), ?_⟩
+      · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr (.inr (.inr (.inl ⟨repo, name, digest, hTag, rfl⟩))), ?_⟩
         simp only [r, mkOciRecord, tagKey, beq_self_eq_true, Bool.true_and]
         exact (Store.bytesPrefix_iff _ _).mpr ⟨name, rfl⟩
       · have hv : (OciKey.tag repo name).Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
         have hDec : OciKey.decode (tagKey repo name) = some (.tag repo name) := ociKey_decode_encode hv
-        simp [r, mkOciRecord, hDec, decodeTagValue_live hDigValid, hMan]
+        simp [r, mkOciRecord, hDec, decodeTagMeta_encode hDigValid, hMan]
 
 /-- **Exactness of Native `Multimap.prefixScan` Referrers API (`referrers_exact`):**
 For any sound OCI catalog state, valid `repo`, and valid `subject` digest,
@@ -1343,19 +1322,18 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
   constructor
   · rintro ⟨rec, hScan, hRes⟩
     have hInMm : rec ∈ st.toMultimap := (List.mem_filter.mp hScan).1
-    cases hDec : OciKey.decode rec.rkey.key with
-    | none => simp [hDec] at hRes
-    | some ok =>
-      cases ok with
-      | blob _ | manifest _ _ | tag _ _ => simp [hDec] at hRes
-      | referrer r s f =>
-        simp only [hDec] at hRes
-        cases hRv : decodeReferrerValue rec.val.metadata with
-        | none => simp [hRv] at hRes
-        | some rv =>
-          cases rv with
-          | tombstone => simp [hRv] at hRes
-          | live sz mt =>
+    split at hRes
+    · cases hRes
+    · cases hDec : OciKey.decode rec.rkey.key with
+      | none => simp [hDec] at hRes
+      | some ok =>
+        cases ok with
+        | blob _ | manifest _ _ | tag _ _ => simp [hDec] at hRes
+        | referrer r s f =>
+          simp only [hDec] at hRes
+          cases hRv : decodeReferrerMeta rec.val.metadata with
+          | none => simp [hRv] at hRes
+          | some rm =>
             simp only [hRv] at hRes
             split at hRes
             · rename_i hCond
@@ -1365,7 +1343,7 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
               obtain ⟨⟨rfl, rfl⟩, _⟩ := hCond
               rcases (mem_toMultimap_iff st rec hs).mp hInMm with
                 ⟨h, bs, hLk, rfl⟩ | ⟨r', d', bs, mmeta, hLk, rfl⟩ |
-                ⟨r', t', tv', hLk, rfl⟩ | ⟨r', s', f', rv', hLk, rfl⟩
+                ⟨r', t', d', hLk, rfl⟩ | ⟨r', s', f', rm', hLk, rfl⟩
               · have hv : (OciKey.blob h).Valid = true := by
                   rw [OciKey.Valid, hs.blobs h bs hLk]; exact validHash_sha256Hex bs
                 have hDE : OciKey.decode (blobKey h) = some (.blob h) := ociKey_decode_encode hv
@@ -1377,12 +1355,12 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
                 have hDE : OciKey.decode (manifestKey r' d') = some (.manifest r' d') := ociKey_decode_encode hv
                 simp only [mkOciRecord] at hDec
                 rw [hDE] at hDec; cases hDec
-              · have hT := hs.tags r' t' tv' hLk
+              · have hT := hs.tags r' t' d' hLk
                 have hv : (OciKey.tag r' t').Valid = true := by simp [OciKey.Valid, hT.1, hT.2.1]
                 have hDE : OciKey.decode (tagKey r' t') = some (.tag r' t') := ociKey_decode_encode hv
                 simp only [mkOciRecord] at hDec
                 rw [hDE] at hDec; cases hDec
-              · have hR := hs.referrers r' s' f' rv' hLk
+              · have hR := hs.referrers r' s' f' rm' hLk
                 have hv : (OciKey.referrer r' s' f').Valid = true := by
                   simp [OciKey.Valid, hR.1, hR.2.1, hR.2.2.1]
                 have hDE : OciKey.decode (referrerKey r' s' f') = some (.referrer r' s' f') :=
@@ -1390,39 +1368,32 @@ theorem referrers_exact {st : CatalogState} (hs : Sound st) {repo subject : Byte
                 simp only [mkOciRecord] at hDec
                 rw [hDE] at hDec
                 cases hDec
-                cases rv' with
-                | tombstone =>
-                  simp only [mkOciRecord, decodeReferrerValue_tombstone] at hRv
-                  cases hRv
-                | live sz' mt' =>
-                  have hRSpec := hR.2.2.2 sz' mt' rfl
-                  simp only [mkOciRecord, decodeReferrerValue_live hRSpec.1] at hRv
-                  cases hRv
-                  exact hRSpec.2
+                simp only [mkOciRecord, decodeReferrerMeta_encode hR.2.2.2.1] at hRv
+                cases hRv
+                exact hR.2.2.2.2
             · cases hRes
   · rintro ⟨bytes, mmeta, hMan, hSubjEq, hLenEq, hMtEq⟩
     have hM := hs.manifests repo ref.digest bytes mmeta hMan
-    have hRefLk : st.referrers.lookup (repo, subject, ref.digest) =
-        some (.live ref.size ref.mediaType) := by
+    let rm : ReferrerMeta := ⟨ref.size, ref.mediaType⟩
+    have hRefLk : st.referrers.lookup (repo, subject, ref.digest) = some rm := by
       have h := (hM.2.2.2.2 subject hSubjEq).2.2
       rwa [hLenEq, hMtEq] at h
     have hRefDigValid : (parseDigest ref.digest).isSome = true := by
       rw [hM.2.1, parseDigest_digestOf]; rfl
-    let payload := encodeReferrerValue (.live ref.size ref.mediaType)
+    let payload := encodeReferrerMeta rm
     let r := mkOciRecord (referrerKey repo subject ref.digest) (ociReferrerContentId payload)
       payload st.now
     refine ⟨r, ?_, ?_⟩
     · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st r hs).mpr
-        (.inr (.inr (.inr ⟨repo, subject, ref.digest, .live ref.size ref.mediaType, hRefLk, rfl⟩))), ?_⟩
+        (.inr (.inr (.inr ⟨repo, subject, ref.digest, rm, hRefLk, rfl⟩))), ?_⟩
       simp only [r, mkOciRecord, referrerKey, beq_self_eq_true, Bool.true_and]
       exact (Store.bytesPrefix_iff _ _).mpr ⟨ref.digest, rfl⟩
     · have hv : (OciKey.referrer repo subject ref.digest).Valid = true := by
         simp [OciKey.Valid, hRepo, hSubj, hRefDigValid]
       have hDec : OciKey.decode (referrerKey repo subject ref.digest) =
           some (.referrer repo subject ref.digest) := ociKey_decode_encode hv
-      have hDecRv : decodeReferrerValue payload = some (.live ref.size ref.mediaType) :=
-        decodeReferrerValue_live hSizeLt
-      simp [r, mkOciRecord, hDec, hDecRv, hMan]
+      have hDecRv : decodeReferrerMeta payload = some rm := decodeReferrerMeta_encode hSizeLt
+      simp [r, mkOciRecord, hDec, hDecRv, rm, hMan]
 
 /-! ## Unified Write Operations (WAL Micro-Batching & Atomic Referrer Indexing) -/
 
@@ -1494,14 +1465,14 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
   | some err => .error err
   | none =>
     let d := digestOf bytes
-    let tagPayload := encodeTagValue (.live d)
+    let tagPayload := encodeTagMeta d
     match st.manifests.lookup (repo, d) with
     | some _ =>
       let (tags', batch') :=
         match reference with
         | .tag name =>
           let tEntry := mkOciWalEntry (tagKey repo name) (ociTagContentId tagPayload) tagPayload st.now
-          (upsertAssoc (repo, name) (.live d) st.tags, st.batch.stageEntry tEntry)
+          (upsertAssoc (repo, name) d st.tags, st.batch.stageEntry tEntry)
         | .digest _ => (st.tags, st.batch)
       .ok { st with tags := tags', batch := batch', now := st.now + 1 }
     | none =>
@@ -1512,17 +1483,17 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
       let (refs', batch2) :=
         match subject with
         | some subj =>
-          let rv := ReferrerValue.live bytes.length mediaType
-          let rPayload := encodeReferrerValue rv
+          let rm : ReferrerMeta := ⟨bytes.length, mediaType⟩
+          let rPayload := encodeReferrerMeta rm
           let rEntry := mkOciWalEntry (referrerKey repo subj d)
             (ociReferrerContentId rPayload) rPayload st.now
-          (upsertAssoc (repo, subj, d) rv st.referrers, batch1.stageEntry rEntry)
+          (upsertAssoc (repo, subj, d) rm st.referrers, batch1.stageEntry rEntry)
         | none => (st.referrers, batch1)
       let (tags', batch3) :=
         match reference with
         | .tag name =>
           let tEntry := mkOciWalEntry (tagKey repo name) (ociTagContentId tagPayload) tagPayload st.now
-          (upsertAssoc (repo, name) (.live d) st.tags, batch2.stageEntry tEntry)
+          (upsertAssoc (repo, name) d st.tags, batch2.stageEntry tEntry)
         | .digest _ => (st.tags, batch2)
       .ok { st with
         manifests := upsertAssoc (repo, d) (bytes, mmeta) st.manifests
@@ -1532,9 +1503,9 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
         now := st.now + 1 }
 
 /-- Deletes a manifest by digest. Refused with `.denied` while any image index
-in `repo` references it; otherwise removes the manifest, stages a WAL tombstone
-for `m/<repo>:<digest>`, tombstones all tags of `repo` pointing at it (`[1]`),
-and tombstones its `r/` referrer entry if it had a `subject`. -/
+in `repo` references it; otherwise removes the manifest, erases all tags of
+`repo` pointing at it and its `r/` referrer entry (if any), and stages unified
+`EntryKind.tombstone` WAL entries for each deleted key into `st.batch`. -/
 def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error CatalogState :=
   if validRepo repo then
     if (parseDigest digest).isSome then
@@ -1543,24 +1514,19 @@ def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error Cata
       | some (_, mmeta) =>
         if manifestReferenced st repo digest then .error .denied
         else
-          let manTomb := mkOciWalEntry (manifestKey repo digest)
-            Wal.genesisHash ociDeleteTombstoneMeta st.now
+          let manTomb := mkOciTombstoneEntry (manifestKey repo digest) st.now
           let batch0 := st.batch.stageEntry manTomb
-          let tombTag := encodeTagValue .tombstone
-          let tags' := st.tags.map fun entry =>
-            if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry
+          let tags' := st.tags.filter fun entry => !(entry.1.1 == repo && entry.2 == digest)
           let tagTombs := st.tags.filterMap fun entry =>
-            if entry.1.1 == repo && entry.2 == .live digest then
-              some (mkOciWalEntry (tagKey repo entry.1.2) (ociTagContentId tombTag) tombTag st.now)
+            if entry.1.1 == repo && entry.2 == digest then
+              some (mkOciTombstoneEntry (tagKey repo entry.1.2) st.now)
             else none
           let batch1 := tagTombs.foldl (fun b e => b.stageEntry e) batch0
           let (refs', batch2) :=
             match mmeta.subject with
             | some subj =>
-              let rPayload := encodeReferrerValue .tombstone
-              let rEntry := mkOciWalEntry (referrerKey repo subj digest)
-                (ociReferrerContentId rPayload) rPayload st.now
-              (upsertAssoc (repo, subj, digest) .tombstone st.referrers, batch1.stageEntry rEntry)
+              let rEntry := mkOciTombstoneEntry (referrerKey repo subj digest) st.now
+              (eraseAssoc (repo, subj, digest) st.referrers, batch1.stageEntry rEntry)
             | none => (st.referrers, batch1)
           .ok { st with
             manifests := eraseAssoc (repo, digest) st.manifests
@@ -1571,33 +1537,33 @@ def deleteManifest (repo digest : Bytes) (st : CatalogState) : Except Error Cata
     else .error .digestInvalid
   else .error .nameInvalid
 
-/-- Deletes a tag by emitting a `[1]` tombstone (`TagValue.tombstone`) under
-`t/<repo>:<name>` and staging it into `st.batch`, leaving `st.manifests`
-completely untouched. -/
+/-- Deletes a tag by erasing `(repo, name)` from `st.tags` and staging a unified
+`EntryKind.tombstone` WAL entry under `t/<repo>:<name>` into `st.batch`, leaving
+`st.manifests` completely untouched. -/
 def deleteTag (repo name : Bytes) (st : CatalogState) : Except Error CatalogState :=
   if validRepo repo then
     if validTag name then
       match getTag st repo name with
       | some _ =>
-        let payload := encodeTagValue .tombstone
-        let entry := mkOciWalEntry (tagKey repo name) (ociTagContentId payload) payload st.now
+        let entry := mkOciTombstoneEntry (tagKey repo name) st.now
         .ok { st with
-          tags := upsertAssoc (repo, name) .tombstone st.tags
+          tags := eraseAssoc (repo, name) st.tags
           batch := st.batch.stageEntry entry
           now := st.now + 1 }
       | none => .error .manifestUnknown
     else .error .tagInvalid
   else .error .nameInvalid
 
-/-- Deletes a blob and stages a WAL tombstone for `b/<hash>`. Refused with
-`.denied` while any manifest in any repository references it. -/
+/-- Deletes a blob and stages a unified `EntryKind.tombstone` WAL entry for
+`b/<hash>`. Refused with `.denied` while any manifest in any repository
+references it. -/
 def deleteBlob (hash : Bytes) (st : CatalogState) : Except Error CatalogState :=
   match st.blobs.lookup hash with
   | none => .error .blobUnknown
   | some _ =>
     if blobReferenced st hash then .error .denied
     else
-      let blobTomb := mkOciWalEntry (blobKey hash) Wal.genesisHash ociDeleteTombstoneMeta st.now
+      let blobTomb := mkOciTombstoneEntry (blobKey hash) st.now
       .ok { st with
         blobs := eraseAssoc hash st.blobs
         batch := st.batch.stageEntry blobTomb
@@ -1825,7 +1791,7 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                             split at hLk
                             · rename_i hEq
                               cases hEq; cases hLk
-                              exact ⟨hRepo, hTagOk, fun _ hd => by cases hd; simp [hEx]⟩
+                              exact ⟨hRepo, hTagOk, by simp [hEx]⟩
                             · exact hs.tags r t tv hLk
                           referrers := hs.referrers
                         }
@@ -1899,12 +1865,12 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                           cases reference with
                           | digest _ =>
                             have hT := hs.tags r t tv hLk
-                            refine ⟨hT.1, hT.2.1, fun d hd => ?_⟩
+                            refine ⟨hT.1, hT.2.1, ?_⟩
                             dsimp only
                             rw [lookup_upsertAssoc]
                             split
                             · rfl
-                            · exact hT.2.2 d hd
+                            · exact hT.2.2
                           | tag name =>
                             have hTagOk := hRefValid name rfl
                             dsimp only at hLk
@@ -1912,28 +1878,26 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                             split at hLk
                             · rename_i hEq
                               cases hEq; cases hLk
-                              refine ⟨hRepo, hTagOk, fun d hd => ?_⟩
-                              cases hd
+                              refine ⟨hRepo, hTagOk, ?_⟩
                               dsimp only
                               rw [lookup_upsertAssoc]
                               simp
                             · have hT := hs.tags r t tv hLk
-                              refine ⟨hT.1, hT.2.1, fun d hd => ?_⟩
+                              refine ⟨hT.1, hT.2.1, ?_⟩
                               dsimp only
                               rw [lookup_upsertAssoc]
                               split
                               · rfl
-                              · exact hT.2.2 d hd
-                        referrers := fun r subj ref rv hLk => by
+                              · exact hT.2.2
+                        referrers := fun r subj ref rm hLk => by
                           dsimp only at hLk
                           cases subject with
                           | none =>
-                            have hR := hs.referrers r subj ref rv hLk
-                            refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
-                            obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                            have hR := hs.referrers r subj ref rm hLk
+                            obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2
                             have hPairNe : (r, ref) ≠ (repo, digestOf bytes) := by
                               intro hEq; cases hEq; rw [hEx] at hMLk; cases hMLk
-                            refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                            refine ⟨hR.1, hR.2.1, hR.2.2.1, hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
                             dsimp only
                             rw [lookup_upsertAssoc]
                             simp [hPairNe, hMLk]
@@ -1946,59 +1910,33 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                               obtain ⟨hSValid, _⟩ := hSubjOk subj rfl
                               have hDigValid : (parseDigest (digestOf bytes)).isSome = true := by
                                 rw [parseDigest_digestOf]; rfl
-                              refine ⟨hRepo, hSValid, hDigValid, fun sz mt hLive => ?_⟩
-                              cases hLive
-                              refine ⟨hLen, bytes, ⟨mediaType, refs, manifestRefs, some subj⟩, ?_, rfl, rfl, rfl⟩
+                              refine ⟨hRepo, hSValid, hDigValid, hLen, bytes,
+                                ⟨mediaType, refs, manifestRefs, some subj⟩, ?_, rfl, rfl, rfl⟩
                               dsimp only
                               rw [lookup_upsertAssoc]
                               simp
-                            · have hR := hs.referrers r subj ref rv hLk
-                              refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
-                              obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                            · have hR := hs.referrers r subj ref rm hLk
+                              obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2
                               have hPairNe : (r, ref) ≠ (repo, digestOf bytes) := by
                                 intro hEq; cases hEq; rw [hEx] at hMLk; cases hMLk
-                              refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                              refine ⟨hR.1, hR.2.1, hR.2.2.1, hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
                               dsimp only
                               rw [lookup_upsertAssoc]
                               simp [hPairNe, hMLk]
                       }
     · cases hRef
 
-private theorem map_tags_fst_eq (repo digest : Bytes) (xs : List ((Bytes × Bytes) × TagValue)) :
-    (xs.map fun entry =>
-      if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry).map
-        Prod.fst = xs.map Prod.fst := by
-  induction xs with
-  | nil => rfl
-  | cons p rest ih =>
-    simp only [List.map_cons]
-    split <;> exact congrArg (p.1 :: ·) ih
+private theorem nodup_keys_filter {α β : Type} (p : α × β → Bool) {xs : List (α × β)}
+    (hNd : (xs.map Prod.fst).Nodup) : ((xs.filter p).map Prod.fst).Nodup :=
+  hNd.sublist (List.filter_sublist.map Prod.fst)
 
-private theorem lookup_map_tags (repo digest : Bytes) (k : Bytes × Bytes)
-    (xs : List ((Bytes × Bytes) × TagValue)) :
-    (xs.map fun entry =>
-      if entry.1.1 == repo && entry.2 == .live digest then (entry.1, .tombstone) else entry).lookup k =
-    match xs.lookup k with
-    | none => none
-    | some tv => some (if k.1 == repo && tv == .live digest then .tombstone else tv) := by
-  induction xs with
-  | nil => rfl
-  | cons p rest ih =>
-    obtain ⟨k', tv'⟩ := p
-    simp only [List.map_cons]
-    by_cases hCond : (k'.1 == repo && tv' == .live digest) = true
-    · simp only [hCond, ↓reduceIte, List.lookup]
-      by_cases hEq : k = k'
-      · subst hEq; simp [hCond]
-      · have hB : (k == k') = false := beq_false_of_ne hEq
-        simp only [hB]
-        exact ih
-    · simp only [hCond, Bool.false_eq_true, ↓reduceIte, List.lookup]
-      by_cases hEq : k = k'
-      · subst hEq; simp [hCond]
-      · have hB : (k == k') = false := beq_false_of_ne hEq
-        simp only [hB]
-        exact ih
+private theorem lookup_filter_assoc {α β : Type} [DecidableEq α] (p : α × β → Bool)
+    {xs : List (α × β)} (hNd : (xs.map Prod.fst).Nodup) (k : α) (v : β)
+    (hLk : (xs.filter p).lookup k = some v) :
+    xs.lookup k = some v ∧ p (k, v) = true := by
+  have hMem : (k, v) ∈ xs.filter p := (lookup_mem_iff_nodup (nodup_keys_filter p hNd) k v).mp hLk
+  obtain ⟨hIn, hP⟩ := List.mem_filter.mp hMem
+  exact ⟨(lookup_mem_iff_nodup hNd k v).mpr hIn, hP⟩
 
 /-- `deleteManifest` preserves `Sound`. -/
 theorem deleteManifest_preserves_sound {repo digest : Bytes} {st st' : CatalogState}
@@ -2028,12 +1966,12 @@ theorem deleteManifest_preserves_sound {repo digest : Bytes} {st st' : CatalogSt
           refine {
             blobsNodup := hs.blobsNodup
             manifestsNodup := by dsimp only; exact nodup_keys_eraseAssoc _ hs.manifestsNodup
-            tagsNodup := by dsimp only; rw [map_tags_fst_eq]; exact hs.tagsNodup
+            tagsNodup := by dsimp only; exact nodup_keys_filter _ hs.tagsNodup
             referrersNodup := by
               dsimp only
               cases mmeta.subject with
               | none => exact hs.referrersNodup
-              | some _ => exact nodup_keys_upsertAssoc hs.referrersNodup
+              | some _ => exact nodup_keys_eraseAssoc _ hs.referrersNodup
             blobs := hs.blobs
             manifests := fun r d bs cm hMLk => by
               dsimp only at hMLk
@@ -2059,66 +1997,52 @@ theorem deleteManifest_preserves_sound {repo digest : Bytes} {st st' : CatalogSt
                   cases mmeta.subject with
                   | none => exact hRefLk
                   | some subj =>
-                    rw [lookup_upsertAssoc]
+                    rw [lookup_eraseAssoc]
                     have hTripNe : (r, s, d) ≠ (repo, subj, digest) := by
                       intro hEq
                       obtain ⟨h1, h23⟩ := Prod.mk.inj hEq
                       obtain ⟨_, h3⟩ := Prod.mk.inj h23
                       exact hNePair (Prod.ext h1 h3)
                     simp [hTripNe, hRefLk]
-            tags := fun r t tv hTLk => by
+            tags := fun r t d hTLk => by
               dsimp only at hTLk
-              rw [lookup_map_tags] at hTLk
-              cases hOrig : st.tags.lookup (r, t) with
-              | none => rw [hOrig] at hTLk; cases hTLk
-              | some origTv =>
-                rw [hOrig] at hTLk
-                simp only [Option.some.injEq] at hTLk
-                have hT := hs.tags r t origTv hOrig
-                refine ⟨hT.1, hT.2.1, fun d hd => ?_⟩
-                by_cases hCond : (r == repo && origTv == .live digest) = true
-                · simp only [hCond, ↓reduceIte] at hTLk
-                  rw [← hTLk] at hd
-                  cases hd
-                · simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hTLk
-                  subst hTLk
-                  have hPairNe : (r, d) ≠ (repo, digest) := by
-                    intro hEq
-                    obtain ⟨hrEq, hdEq⟩ := Prod.mk.inj hEq
-                    subst hrEq; subst hdEq; subst hd
-                    exact hCond (by simp)
-                  dsimp only
-                  rw [lookup_eraseAssoc]
-                  simp [hPairNe, hT.2.2 d hd]
-            referrers := fun r subj ref rv hRLk => by
+              have hMem := (lookup_mem_iff_nodup (nodup_keys_filter _ hs.tagsNodup) (r, t) d).mp hTLk
+              obtain ⟨hIn, hKeep⟩ := List.mem_filter.mp hMem
+              have hOrig := (lookup_mem_iff_nodup hs.tagsNodup (r, t) d).mpr hIn
+              have hT := hs.tags r t d hOrig
+              refine ⟨hT.1, hT.2.1, ?_⟩
+              have hPairNe : (r, d) ≠ (repo, digest) := by
+                intro hEq
+                obtain ⟨hrEq, hdEq⟩ := Prod.mk.inj hEq
+                subst hrEq; subst hdEq
+                simp at hKeep
+              dsimp only
+              rw [lookup_eraseAssoc]
+              simp [hPairNe, hT.2.2]
+            referrers := fun r subj ref rm hRLk => by
               dsimp only at hRLk
               cases hSubjM : mmeta.subject with
               | none =>
                 rw [hSubjM] at hRLk
-                have hR := hs.referrers r subj ref rv hRLk
-                refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
-                obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                have hR := hs.referrers r subj ref rm hRLk
+                obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2
                 have hPairNe : (r, ref) ≠ (repo, digest) := by
                   intro hEq
                   cases hEq
                   rw [hLk] at hMLk; cases hMLk
                   rw [hSubjM] at hSubjEq; cases hSubjEq
-                refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                refine ⟨hR.1, hR.2.1, hR.2.2.1, hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
                 dsimp only
                 rw [lookup_eraseAssoc]
                 simp [hPairNe, hMLk]
               | some s0 =>
                 rw [hSubjM] at hRLk
-                rw [lookup_upsertAssoc] at hRLk
+                rw [lookup_eraseAssoc] at hRLk
                 split at hRLk
-                · rename_i hEq
-                  cases hEq; cases hRLk
-                  have hS0Valid := ((hs.manifests repo digest bytes mmeta hLk).2.2.2.2 subj hSubjM).1
-                  exact ⟨hRepo, hS0Valid, hDig, fun _ _ h => by cases h⟩
+                · cases hRLk
                 · rename_i hTripNe
-                  have hR := hs.referrers r subj ref rv hRLk
-                  refine ⟨hR.1, hR.2.1, hR.2.2.1, fun sz mt hLive => ?_⟩
-                  obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2 sz mt hLive
+                  have hR := hs.referrers r subj ref rm hRLk
+                  obtain ⟨hSz, bs, cm, hMLk, hSubjEq, hBsLen, hMtEq⟩ := hR.2.2.2
                   have hPairNe : (r, ref) ≠ (repo, digest) := by
                     intro hEq
                     obtain ⟨hrEq, hrefEq⟩ := Prod.mk.inj hEq
@@ -2127,7 +2051,7 @@ theorem deleteManifest_preserves_sound {repo digest : Bytes} {st st' : CatalogSt
                     rw [hSubjM] at hSubjEq
                     cases hSubjEq
                     exact hTripNe rfl
-                  refine ⟨hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
+                  refine ⟨hR.1, hR.2.1, hR.2.2.1, hSz, bs, cm, ?_, hSubjEq, hBsLen, hMtEq⟩
                   dsimp only
                   rw [lookup_eraseAssoc]
                   simp [hPairNe, hMLk]
@@ -2180,28 +2104,24 @@ theorem deleteTag_preserves_sound {repo name : Bytes} {st st' : CatalogState}
     (hs : Sound st) (hDel : deleteTag repo name st = .ok st') : Sound st' := by
   unfold deleteTag at hDel
   split at hDel
-  · rename_i hRepo
-    split at hDel
-    · rename_i hTag
-      cases hG : getTag st repo name with
+  · split at hDel
+    · cases hG : getTag st repo name with
       | none => rw [hG] at hDel; cases hDel
       | some d =>
         rw [hG] at hDel; cases hDel
         refine {
           blobsNodup := hs.blobsNodup
           manifestsNodup := hs.manifestsNodup
-          tagsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.tagsNodup
+          tagsNodup := by dsimp only; exact nodup_keys_eraseAssoc _ hs.tagsNodup
           referrersNodup := hs.referrersNodup
           blobs := hs.blobs
           manifests := hs.manifests
-          tags := fun r t tv hLk => by
+          tags := fun r t d' hLk => by
             dsimp only at hLk
-            rw [lookup_upsertAssoc] at hLk
+            rw [lookup_eraseAssoc] at hLk
             split at hLk
-            · rename_i hEq
-              cases hEq; cases hLk
-              exact ⟨hRepo, hTag, fun _ h => by cases h⟩
-            · exact hs.tags r t tv hLk
+            · cases hLk
+            · exact hs.tags r t d' hLk
           referrers := hs.referrers
         }
     · cases hDel
@@ -2321,104 +2241,112 @@ theorem serveParsed_ignores_caller_refs (parse : Bytes → Option ParsedManifest
 
 /-! ## Compaction-Driven OCI Retention Policy (`ociRetentionPolicy`) -/
 
-/-- Decoded OCI record extracted from a `Provenance.Variant` in `ns = "oci"`. -/
+/-- Decoded live OCI record extracted from a live `Provenance.Variant` in
+`ns = "oci"`. Deletions use first-class `EntryKind.tombstone` rather than
+ad-hoc metadata sentinels. -/
 inductive OciVariantKind where
   /-- Blob `b/<hash>` with decoded byte size. -/
   | blob (hash : Bytes) (size : Nat)
-  /-- Delete tombstone for blob `b/<hash>` (`ociDeleteTombstoneMeta`). -/
-  | blobTombstone (hash : Bytes)
   /-- Manifest or index `m/<repo>:<digest>` with decoded `ManifestMeta`. -/
   | manifest (repo digest : Bytes) (mmeta : ManifestMeta)
-  /-- Delete tombstone for manifest `m/<repo>:<digest>` (`ociDeleteTombstoneMeta`). -/
-  | manifestTombstone (repo digest : Bytes)
-  /-- Tag `t/<repo>:<name>` with decoded `TagValue`. -/
-  | tag (repo name : Bytes) (tv : TagValue)
-  /-- Referrer index `r/<repo>:<subject>:<referrer>` with decoded `ReferrerValue`. -/
-  | referrer (repo subject refDigest : Bytes) (rv : ReferrerValue)
+  /-- Live tag `t/<repo>:<name>` pointing to `digest`. -/
+  | tag (repo name digest : Bytes)
+  /-- Live referrer index `r/<repo>:<subject>:<referrer>` with `ReferrerMeta`. -/
+  | referrer (repo subject refDigest : Bytes) (rm : ReferrerMeta)
   deriving DecidableEq, Repr
 
-/-- Decodes an `ns = "oci"` `Provenance.Variant` into its structured
+/-- Decodes a live `ns = "oci"` `Provenance.Variant` into its structured
 `OciVariantKind`, failing closed (`none`) if EITHER the key or metadata is
-corrupt or unparseable. Explicit WAL delete tombstones (`ociDeleteTombstoneMeta`)
-on blob or manifest keys decode cleanly to `.blobTombstone` / `.manifestTombstone`
-so deletions never trigger the corrupt-metadata GC freeze. -/
+corrupt or unparseable. -/
 def parseOciVariant (v : Variant) : Option OciVariantKind :=
   match OciKey.decode v.key with
-  | some (.blob hash) =>
-    if v.metadata == ociDeleteTombstoneMeta then some (.blobTombstone hash)
-    else (blobMetaLayout.decode v.metadata).map (.blob hash)
-  | some (.manifest repo digest) =>
-    if v.metadata == ociDeleteTombstoneMeta then some (.manifestTombstone repo digest)
-    else (manifestMetaLayout.decode v.metadata).map (.manifest repo digest)
-  | some (.tag repo name) => (decodeTagValue v.metadata).map (.tag repo name)
-  | some (.referrer repo subj ref) => (decodeReferrerValue v.metadata).map (.referrer repo subj ref)
+  | some (.blob hash) => (blobMetaLayout.decode v.metadata).map (.blob hash)
+  | some (.manifest repo digest) => (manifestMetaLayout.decode v.metadata).map (.manifest repo digest)
+  | some (.tag repo name) => (decodeTagMeta v.metadata).map (.tag repo name)
+  | some (.referrer repo subj ref) => (decodeReferrerMeta v.metadata).map (.referrer repo subj ref)
   | none => none
 
-/-- Dependency protection predicate for OCI compaction retention over `ns = "oci"`:
-* **Corrupt variants NEVER protect themselves:** if `parseOciVariant v = none`,
-  `ociProtectedByLive` returns `false`, so unparseable garbage entries can
-  always be evicted by TTL/quota once expired.
-* **Trusted-tier fail-closed on corrupt metadata:** if ANY surviving `ns = "oci"`
-  variant `u ∈ live` from a trusted/admitted tier (`isTrustedVariant u = true`)
-  fails `parseOciVariant`, EVERY parseable `ns = "oci"` variant is protected
-  (`true`). Untrusted corrupt entries (`isTrustedVariant u = false`) NEVER
-  freeze OCI GC!
-* **Delete tombstones are evictable:** `.blobTombstone`, `.manifestTombstone`,
-  and `.referrer ... .tombstone` are never protected (`false`).
-* **Live tags → manifests:** a live (non-tombstoned) tag `t/<repo>:<name>`
-  targeting `digest` protects `m/<repo>:<digest>`.
-* **Live indexes → child manifests:** a live manifest/index `m/<repo>:<idx>`
-  with `child ∈ mmeta.manifestRefs` protects `m/<repo>:<child>`.
-* **Live subjects → referrers:** a live manifest `m/<repo>:<subj>` protects
-  every referrer manifest `m/<repo>:<ref>` with `mmeta.subject = some subj` AND
-  every referrer index entry `r/<repo>:<subj>:<ref>`.
-* **Live manifests → blobs:** a live manifest `m/<repo>:<d>` with
-  `hash ∈ mmeta.blobRefs` protects `b/<hash>`. -/
+/-- Strict 4-stratum DAG rank of a parsed OCI variant:
+* `0`: `.tag` (roots)
+* `1`: non-referrer image index (`.manifest` with `subject = none`, `!manifestRefs.isEmpty`)
+* `2`: non-referrer leaf image (`.manifest` with `subject = none`, `manifestRefs.isEmpty`)
+* `3`: referrer manifest (`.manifest` with `subject = some _`) or `.referrer` index record
+* `4`: `.blob` (leaves)
+Every protection edge in `ociProtectedByLive` strictly increases `ociStratum`,
+making self-pinning and cycles of ANY length mathematically impossible! -/
+def ociStratum : OciVariantKind → Nat
+  | .tag _ _ _ => 0
+  | .manifest _ _ mmeta =>
+    if mmeta.subject.isSome then 3
+    else if mmeta.manifestRefs.isEmpty then 2
+    else 1
+  | .referrer _ _ _ _ => 3
+  | .blob _ _ => 4
+
+/-- Dependency protection predicate for OCI compaction retention over `ns = "oci"`.
+Every protection edge strictly increases the 4-stratum OCI DAG rank
+(`ociStratum u < ociStratum v`):
+* **Deletion tombstones (`v.kind == .tombstone`) and corrupt variants
+  (`parseOciVariant v = none`) NEVER protect themselves** and tombstones NEVER
+  trigger `anyTrustedCorrupt`.
+* **Trusted-tier fail-closed on corrupt metadata:** if ANY surviving live
+  trusted `ns = "oci"` variant (`u.kind == .live && isTrustedVariant u`) fails
+  `parseOciVariant`, EVERY parseable live `ns = "oci"` variant is protected.
+  Untrusted entries (`isTrustedVariant u = false`, corrupt OR parseable) have
+  ZERO effect on `ociProtectedByLive`!
+* **Strictly acyclic 4-stratum dependency protection:**
+  * Stratum 0 (`.tag`) protects any target `.manifest` (Strata 1–3) or `.referrer` (Stratum 3).
+  * Stratum 1 (non-referrer index) protects its non-referrer leaf child manifests (Stratum 2),
+    its referrers (Stratum 3), and its blobs (Stratum 4).
+  * Stratum 2 (non-referrer leaf image) protects its referrers (Stratum 3) and blobs (Stratum 4).
+  * Stratum 3 (referrer manifest) protects its blobs (Stratum 4).
+  * Untagged fresh indexes and subject images protect their closures within TTL,
+    while expired self-references and detached cycles (`M1 ↔ M2`) NEVER self-pin! -/
 def ociProtectedByLive (isTrustedVariant : Variant → Bool := fun _ => true)
     (live : List Variant) (v : Variant) : Bool :=
-  if v.ns != ociNamespace then false
+  if v.ns != ociNamespace || v.kind != .live then false
   else
     match parseOciVariant v with
     | none => false
     | some kind =>
       let anyTrustedCorrupt := live.any fun u =>
-        u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone
+        u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone
       if anyTrustedCorrupt then true
       else
         match kind with
         | .tag _ _ _ => false
-        | .blobTombstone _ => false
-        | .manifestTombstone _ _ => false
         | .manifest repo digest mmeta =>
           live.any fun u =>
-            u.ns == ociNamespace &&
+            u.ns == ociNamespace && u.kind == .live && isTrustedVariant u &&
               match parseOciVariant u with
-              | some (.tag r _ (.live target)) => r == repo && target == digest
-              | some (.manifest r d pMeta) =>
-                r == repo &&
-                  (pMeta.manifestRefs.contains digest || (mmeta.subject == some d))
+              | some (.tag r _ target) => r == repo && target == digest
+              | some (.manifest r d uMeta) =>
+                r == repo && d != digest && uMeta.subject.isNone && (
+                  (mmeta.subject.isNone && mmeta.manifestRefs.isEmpty &&
+                    uMeta.manifestRefs.contains digest) ||
+                  (mmeta.subject == some d))
               | _ => false
-        | .referrer _ _ _ .tombstone => false
-        | .referrer repo subj ref (.live _ _) =>
+        | .referrer repo subj _ _ =>
           live.any fun u =>
-            u.ns == ociNamespace &&
+            u.ns == ociNamespace && u.kind == .live && isTrustedVariant u &&
               match parseOciVariant u with
-              | some (.manifest r d mMeta) =>
-                r == repo && (d == subj || (d == ref && mMeta.subject == some subj))
+              | some (.tag r _ target) => r == repo && target == subj
+              | some (.manifest r d uMeta) => r == repo && d == subj && uMeta.subject.isNone
               | _ => false
         | .blob hash _ =>
           live.any fun u =>
-            u.ns == ociNamespace &&
+            u.ns == ociNamespace && u.kind == .live && isTrustedVariant u &&
               match parseOciVariant u with
-              | some (.manifest _ _ mMeta) => mMeta.blobRefs.contains hash
+              | some (.manifest _ _ uMeta) => uMeta.blobRefs.contains hash
               | _ => false
 
-/-- Unified compaction-driven retention policy for OCI under `ns = "oci"`. -/
+/-- Unified compaction-driven retention policy for OCI under `ns = "oci"`.
+Deletion tombstones carry 0 payload bytes for quota accounting. -/
 def ociRetentionPolicy (ociRet : Multimap.Retention.NsRetention)
     (sizeOf : Variant → Nat)
     (isTrustedVariant : Variant → Bool := fun _ => true) : Multimap.Retention.RetentionPolicy where
   byNs := fun ns => if ns == ociNamespace then ociRet else {}
-  sizeOf := sizeOf
+  sizeOf := fun v => if v.kind == .tombstone then 0 else sizeOf v
   protectedByLive := ociProtectedByLive isTrustedVariant
   nsRank := fun ns => if ns == ociNamespace then 0 else 1
 
@@ -2438,93 +2366,61 @@ theorem ociRetentionPolicy_monotone (ociRet : Multimap.Retention.NsRetention)
     | none => rw [hPv] at hProt; cases hProt
     | some kind =>
       rw [hPv] at hProt
-      by_cases hC2 : (l2.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = true
+      by_cases hC2 : (l2.any fun u =>
+          u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) = true
       · simp [hC2]
-      · have hC1 : (l1.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
-          cases h : l1.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone with
+      · have hC1 : (l1.any fun u =>
+            u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
+          cases h : l1.any fun u =>
+              u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone with
           | false => rfl
           | true =>
             obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp h
             exact absurd (List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩) hC2
         simp only [hC1, Bool.false_eq_true, ↓reduceIte] at hProt
-        simp only [hC2]
+        simp only [hC2, Bool.false_eq_true, ↓reduceIte]
         cases kind with
         | tag _ _ _ => cases hProt
-        | blobTombstone _ => cases hProt
-        | manifestTombstone _ _ => cases hProt
-        | manifest _ _ _ =>
+        | manifest repo digest mmeta =>
           obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
           exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
-        | referrer _ _ _ rv =>
-          cases rv with
-          | tombstone => cases hProt
-          | live _ _ =>
-            obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
-            exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
-        | blob _ _ =>
+        | referrer repo subj _ _ =>
+          obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
+          exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
+        | blob hash _ =>
           obtain ⟨u, hu1, huCond⟩ := List.any_eq_true.mp hProt
           exact List.any_eq_true.mpr ⟨u, hSub u hu1, huCond⟩
 
-private theorem ociProtected_of_closure {isTrustedVariant : Variant → Bool}
-    {live : List Variant} {parent child : Variant}
-    (hParentIn : parent ∈ live) (hParentNs : parent.ns = ociNamespace)
-    (hChildNs : child.ns = ociNamespace)
-    (hEdge :
-      (∃ repo name digest mmeta,
-        parseOciVariant parent = some (.tag repo name (.live digest)) ∧
-        parseOciVariant child = some (.manifest repo digest mmeta)) ∨
-      (∃ repo idxDigest idxMeta childDigest childMeta,
-        parseOciVariant parent = some (.manifest repo idxDigest idxMeta) ∧
-        childDigest ∈ idxMeta.manifestRefs ∧
-        parseOciVariant child = some (.manifest repo childDigest childMeta)) ∨
-      (∃ repo manDigest manMeta hash sz,
-        parseOciVariant parent = some (.manifest repo manDigest manMeta) ∧
-        hash ∈ manMeta.blobRefs ∧
-        parseOciVariant child = some (.blob hash sz))) :
-    ociProtectedByLive isTrustedVariant live child = true := by
-  unfold ociProtectedByLive
-  simp only [hChildNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  rcases hEdge with ⟨repo, name, digest, mmeta, hP, hC⟩ |
-      ⟨repo, idxD, idxM, cD, cM, hP, hIn, hC⟩ |
-      ⟨repo, mD, mM, h, sz, hP, hIn, hC⟩
-  · rw [hC]; dsimp only
-    split
-    · rfl
-    · refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
-      simp [hParentNs, hP]
-  · rw [hC]; dsimp only
-    split
-    · rfl
-    · refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
-      simp [hParentNs, hP, hIn]
-  · rw [hC]; dsimp only
-    split
-    · rfl
-    · refine List.any_eq_true.mpr ⟨parent, hParentIn, ?_⟩
-      simp [hParentNs, hP, hIn]
-
-/-- **OCI Compaction Retention Preserves Full Closure (`ociRetention_preserves_closures`):**
-For ANY non-recalled OCI variant `child ∈ variants`, if a surviving `parent` in
-`planCompactionRetentionFixpoint (ociRetentionPolicy ...)` (or single-pass
-`planCompactionRetention`) references `child` via:
-1. live tag → target manifest, OR
-2. live image index → child manifest (`childDigest ∈ idxMeta.manifestRefs`), OR
-3. live manifest → referenced blob (`hash ∈ manMeta.blobRefs`),
-then `child` MUST survive! -/
+/-- **OCI Compaction Retention Preserves Full Trusted Closure
+(`ociRetention_preserves_closures`):**
+For ANY non-recalled, non-tombstoned live OCI variant `child ∈ variants`, if a
+surviving trusted live `parent` references `child` via:
+1. live trusted tag → target manifest, OR
+2. live trusted non-referrer image index → distinct non-referrer leaf child manifest
+   (`idxMeta.subject = none`, `childMeta.subject = none`, `childMeta.manifestRefs = []`,
+    `childD ∈ idxMeta.manifestRefs`, `idxD ≠ childD`), OR
+3. live trusted manifest → referenced blob (`hash ∈ manMeta.blobRefs`),
+then `child` MUST survive (for both single-pass and fixed-point compaction)! -/
 theorem ociRetention_preserves_closures (ociRet : Multimap.Retention.NsRetention)
     (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool := fun _ => true)
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant)
     {parent child : Variant}
     (hChildMem : child ∈ variants) (hNotRec : isRecalled recalls child = false)
-    (hParentNs : parent.ns = ociNamespace) (hChildNs : child.ns = ociNamespace)
+    (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSupersedes t child = false)
+    (hParentNs : parent.ns = ociNamespace) (hParentLive : parent.kind = .live)
+    (hParentTrusted : isTrustedVariant parent = true)
+    (hChildNs : child.ns = ociNamespace) (hChildLive : child.kind = .live)
     (hEdge :
       (∃ repo name digest mmeta,
-        parseOciVariant parent = some (.tag repo name (.live digest)) ∧
+        parseOciVariant parent = some (.tag repo name digest) ∧
         parseOciVariant child = some (.manifest repo digest mmeta)) ∨
       (∃ repo idxDigest idxMeta childDigest childMeta,
         parseOciVariant parent = some (.manifest repo idxDigest idxMeta) ∧
-        childDigest ∈ idxMeta.manifestRefs ∧
+        idxMeta.subject = none ∧
+        childMeta.subject = none ∧ childMeta.manifestRefs = [] ∧
+        childDigest ∈ idxMeta.manifestRefs ∧ idxDigest ≠ childDigest ∧
         parseOciVariant child = some (.manifest repo childDigest childMeta)) ∨
       (∃ repo manDigest manMeta hash sz,
         parseOciVariant parent = some (.manifest repo manDigest manMeta) ∧
@@ -2542,33 +2438,64 @@ theorem ociRetention_preserves_closures (ociRet : Multimap.Retention.NsRetention
       child ∈ (Multimap.Retention.planCompactionRetentionFixpoint
         (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants) := by
+  have mkProt : ∀ {live : List Variant}, parent ∈ live →
+      ociProtectedByLive isTrustedVariant live child = true := by
+    intro live hPIn
+    unfold ociProtectedByLive
+    simp only [hChildNs, hChildLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+    rcases hEdge with ⟨repo, name, digest, mmeta, hP, hC⟩ |
+        ⟨repo, idxD, idxM, cD, cM, hP, hIdxS, hCS, hCEmp, hIn, hNe, hC⟩ |
+        ⟨repo, mD, mM, h, sz, hP, hIn, hC⟩
+    · rw [hC]; dsimp only
+      split
+      · rfl
+      · exact List.any_eq_true.mpr ⟨parent, hPIn, by simp [hParentNs, hParentLive, hParentTrusted, hP]⟩
+    · rw [hC]; dsimp only
+      split
+      · rfl
+      · refine List.any_eq_true.mpr ⟨parent, hPIn, ?_⟩
+        simp [hParentNs, hParentLive, hParentTrusted, hP, hIdxS, hCS, hCEmp, hNe,
+          List.contains_eq_mem, hIn]
+    · rw [hC]; dsimp only
+      split
+      · rfl
+      · refine List.any_eq_true.mpr ⟨parent, hPIn, ?_⟩
+        simp [hParentNs, hParentLive, hParentTrusted, hP, List.contains_eq_mem, hIn]
   refine ⟨fun hP => ?_, fun hP => ?_⟩
   · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hChildMem hNotRec
-      (ociProtected_of_closure hP hParentNs hChildNs hEdge)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hChildMem hNotRec hNotSup
+      (mkProt hP)
   · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hChildMem hNotRec
-      (ociProtected_of_closure hP hParentNs hChildNs hEdge)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hChildMem hNotRec hNotSup
+      (mkProt hP)
 
-/-- **OCI Compaction Retention Preserves `subject` Referrers (`ociRetention_preserves_subject_referrers`):**
-Whenever a subject manifest `subjVar` survives compaction retention, EVERY
-non-recalled referrer manifest `refVar` (whose `mmeta.subject = some subjDigest`)
-AND every non-recalled `r/<repo>:<subjDigest>:<refDigest>` index record in
-`variants` MUST survive (for both single-pass and fixed-point compaction)! -/
+/-- **OCI Compaction Retention Preserves `subject` Referrers
+(`ociRetention_preserves_subject_referrers`):**
+Whenever a live trusted non-referrer subject manifest `subjVar` (`subjMeta.subject = none`)
+survives compaction (tagged OR untagged within TTL!), EVERY non-recalled, non-tombstoned
+live referrer manifest `refVar` (with `refMeta.subject = some subjDigest`,
+`subjDigest ≠ refDigest`) AND every live `r/<repo>:<subjDigest>:<refDigest>`
+index record in `variants` MUST survive (for both single-pass and fixed-point
+compaction)! -/
 theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.NsRetention)
     (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool := fun _ => true)
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant)
     {subjVar refVar : Variant} {repo subjDigest : Bytes} {subjMeta : ManifestMeta}
     (hRefMem : refVar ∈ variants) (hNotRec : isRecalled recalls refVar = false)
-    (hSubjNs : subjVar.ns = ociNamespace) (hRefNs : refVar.ns = ociNamespace)
+    (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSupersedes t refVar = false)
+    (hSubjNs : subjVar.ns = ociNamespace) (hSubjLive : subjVar.kind = .live)
+    (hSubjTrusted : isTrustedVariant subjVar = true)
     (hSubjParse : parseOciVariant subjVar = some (.manifest repo subjDigest subjMeta))
+    (hSubjNotRef : subjMeta.subject = none)
+    (hRefNs : refVar.ns = ociNamespace) (hRefLive : refVar.kind = .live)
     (hRefKind :
       (∃ refDigest refMeta,
         parseOciVariant refVar = some (.manifest repo refDigest refMeta) ∧
-        refMeta.subject = some subjDigest) ∨
-      (∃ refDigest sz mt,
-        parseOciVariant refVar = some (.referrer repo subjDigest refDigest (.live sz mt)))) :
+        refMeta.subject = some subjDigest ∧ subjDigest ≠ refDigest) ∨
+      (∃ refDigest rm,
+        parseOciVariant refVar = some (.referrer repo subjDigest refDigest rm))) :
     (subjVar ∈ (Multimap.Retention.planCompactionRetention
         (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
         recalls touches now variants).survivingVariants →
@@ -2583,41 +2510,263 @@ theorem ociRetention_preserves_subject_referrers (ociRet : Multimap.Retention.Ns
         recalls touches now variants).survivingVariants) := by
   have mkProt : ∀ {live : List Variant}, subjVar ∈ live →
       ociProtectedByLive isTrustedVariant live refVar = true := by
-    intro live hSubjIn
+    intro live hSIn
     unfold ociProtectedByLive
-    simp only [hRefNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    rcases hRefKind with ⟨refD, refM, hP, hS⟩ | ⟨refD, sz, mt, hP⟩
+    simp only [hRefNs, hRefLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+    rcases hRefKind with ⟨refD, refM, hP, hS, hNe⟩ | ⟨refD, rm, hP⟩
     · rw [hP]; dsimp only
       split
       · rfl
-      · refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
-        simp [hSubjNs, hSubjParse, hS]
+      · refine List.any_eq_true.mpr ⟨subjVar, hSIn, ?_⟩
+        simp [hSubjNs, hSubjLive, hSubjTrusted, hSubjParse, hSubjNotRef, hS, hNe]
     · rw [hP]; dsimp only
       split
       · rfl
-      · refine List.any_eq_true.mpr ⟨subjVar, hSubjIn, ?_⟩
-        simp [hSubjNs, hSubjParse]
+      · refine List.any_eq_true.mpr ⟨subjVar, hSIn, ?_⟩
+        simp [hSubjNs, hSubjLive, hSubjTrusted, hSubjParse, hSubjNotRef]
   refine ⟨fun hS => ?_, fun hS => ?_⟩
   · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hRefMem hNotRec (mkProt hS)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hRefMem hNotRec hNotSup
+      (mkProt hS)
   · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hRefMem hNotRec (mkProt hS)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hRefMem hNotRec hNotSup
+      (mkProt hS)
+
+/-- **Strict DAG Acyclicity (`ociProtected_strict_stratum`):**
+Whenever no live trusted corrupt OCI variant exists in `live` and
+`ociProtectedByLive isTrustedVariant live v = true` for a parsed variant
+`parseOciVariant v = some kv`, there exists a live trusted protector `u ∈ live`
+with `parseOciVariant u = some ku` and STRICTLY SMALLER stratum rank
+(`ociStratum ku < ociStratum kv`). Consequently, NO self-loop and NO cycle of
+ANY length can ever protect its own minimum-stratum member! -/
+theorem ociProtected_strict_stratum (isTrustedVariant : Variant → Bool)
+    (live : List Variant) {v : Variant} {kv : OciVariantKind}
+    (hPv : parseOciVariant v = some kv)
+    (hNoCorrupt : ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live →
+      isTrustedVariant u = true → (parseOciVariant u).isSome = true)
+    (hProt : ociProtectedByLive isTrustedVariant live v = true) :
+    ∃ u ∈ live, ∃ ku, u.ns = ociNamespace ∧ u.kind = .live ∧
+      isTrustedVariant u = true ∧ parseOciVariant u = some ku ∧
+      ociStratum ku < ociStratum kv := by
+  unfold ociProtectedByLive at hProt
+  split at hProt
+  · cases hProt
+  · rw [hPv] at hProt
+    dsimp only at hProt
+    have hClean : (live.any fun u =>
+        u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
+      rw [List.any_eq_false]
+      intro u hu
+      simp only [Bool.and_eq_true, beq_iff_eq, not_and]
+      intro hU
+      have hS := hNoCorrupt u hu hU.1.1 hU.1.2 hU.2
+      cases hP : parseOciVariant u <;> simp [hP] at hS ⊢
+    simp only [hClean, Bool.false_eq_true, ↓reduceIte] at hProt
+    cases kv with
+    | tag _ _ _ => cases hProt
+    | manifest repo digest mmeta =>
+      obtain ⟨u, huIn, huCond⟩ := List.any_eq_true.mp hProt
+      simp only [Bool.and_eq_true, beq_iff_eq] at huCond
+      obtain ⟨⟨⟨huNs, huLive⟩, huTrust⟩, huMatch⟩ := huCond
+      cases hPu : parseOciVariant u with
+      | none => rw [hPu] at huMatch; cases huMatch
+      | some ku =>
+        rw [hPu] at huMatch
+        refine ⟨u, huIn, ku, huNs, huLive, huTrust, hPu, ?_⟩
+        cases ku with
+        | blob _ _ | referrer _ _ _ _ => cases huMatch
+        | tag _ _ _ =>
+          simp only [ociStratum]
+          split
+          · omega
+          · split <;> omega
+        | manifest r d uMeta =>
+          simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne,
+            List.contains_eq_mem, decide_eq_true_eq] at huMatch
+          obtain ⟨⟨⟨_, _⟩, huSubjNone⟩, hDisj⟩ := huMatch
+          have huSubjFalse : uMeta.subject.isSome = false := by
+            cases hS : uMeta.subject <;> simp [hS] at huSubjNone ⊢
+          rcases hDisj with ⟨⟨hmSubjNone, hmEmp⟩, hMem⟩ | hmSubjEq
+          · have hmSubjFalse : mmeta.subject.isSome = false := by
+              cases hS : mmeta.subject <;> simp [hS] at hmSubjNone ⊢
+            have huNonEmp : uMeta.manifestRefs.isEmpty = false := by
+              cases hR : uMeta.manifestRefs with
+              | nil => rw [hR] at hMem; cases hMem
+              | cons _ _ => rfl
+            simp [ociStratum, huSubjFalse, huNonEmp, hmSubjFalse, hmEmp]
+          · have hmSubjTrue : mmeta.subject.isSome = true := by simp [hmSubjEq]
+            simp only [ociStratum, huSubjFalse, hmSubjTrue, Bool.false_eq_true, ↓reduceIte]
+            split <;> omega
+    | referrer repo subj ref rm =>
+      obtain ⟨u, huIn, huCond⟩ := List.any_eq_true.mp hProt
+      simp only [Bool.and_eq_true, beq_iff_eq] at huCond
+      obtain ⟨⟨⟨huNs, huLive⟩, huTrust⟩, huMatch⟩ := huCond
+      cases hPu : parseOciVariant u with
+      | none => rw [hPu] at huMatch; cases huMatch
+      | some ku =>
+        rw [hPu] at huMatch
+        refine ⟨u, huIn, ku, huNs, huLive, huTrust, hPu, ?_⟩
+        cases ku with
+        | blob _ _ | referrer _ _ _ _ => cases huMatch
+        | tag _ _ _ => simp [ociStratum]
+        | manifest r d uMeta =>
+          simp only [Bool.and_eq_true, beq_iff_eq] at huMatch
+          have huSubjFalse : uMeta.subject.isSome = false := by
+            cases hS : uMeta.subject <;> simp [hS] at huMatch ⊢
+          simp only [ociStratum, huSubjFalse, Bool.false_eq_true, ↓reduceIte]
+          split <;> omega
+    | blob hash sz =>
+      obtain ⟨u, huIn, huCond⟩ := List.any_eq_true.mp hProt
+      simp only [Bool.and_eq_true, beq_iff_eq] at huCond
+      obtain ⟨⟨⟨huNs, huLive⟩, huTrust⟩, huMatch⟩ := huCond
+      cases hPu : parseOciVariant u with
+      | none => rw [hPu] at huMatch; cases huMatch
+      | some ku =>
+        rw [hPu] at huMatch
+        refine ⟨u, huIn, ku, huNs, huLive, huTrust, hPu, ?_⟩
+        cases ku with
+        | blob _ _ | tag _ _ _ | referrer _ _ _ _ => cases huMatch
+        | manifest r d uMeta =>
+          simp only [ociStratum]
+          split
+          · omega
+          · split <;> omega
+
+/-- **Detached Cycles Are Never Protected (`oci_detached_cycle_not_protected`):**
+For ANY untagged detached cycle of manifests `M1 ↔ M2 ↔ ...` — whether a
+`manifestRefs` cycle (`M1.manifestRefs = [M2], M2.manifestRefs = [M1]`, all
+Stratum 1) OR a `subject` cycle (`M1.subject = some M2, M2.subject = some M1`,
+all Stratum 3) — as long as no live trusted `.tag` targets `v` (and for a
+`subject` cycle, no external non-referrer manifest has digest `subj`),
+`ociProtectedByLive isTrustedVariant live v = false`! -/
+theorem oci_detached_cycle_not_protected (isTrustedVariant : Variant → Bool)
+    (live : List Variant) {v : Variant} {repo digest : Bytes} {mmeta : ManifestMeta}
+    (hPv : parseOciVariant v = some (.manifest repo digest mmeta))
+    (hNoCorrupt : ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live →
+      isTrustedVariant u = true → (parseOciVariant u).isSome = true)
+    (hNoTag : ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live →
+      isTrustedVariant u = true →
+      ∀ r name target, parseOciVariant u = some (.tag r name target) → (r, target) ≠ (repo, digest))
+    (hCycleKind :
+      (mmeta.subject = none ∧ !mmeta.manifestRefs.isEmpty) ∨
+      (∃ subj, mmeta.subject = some subj ∧
+        ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live → isTrustedVariant u = true →
+          ∀ r d uMeta, parseOciVariant u = some (.manifest r d uMeta) →
+            r = repo → d = subj → uMeta.subject.isSome = true)) :
+    ociProtectedByLive isTrustedVariant live v = false := by
+  cases hP : ociProtectedByLive isTrustedVariant live v with
+  | false => rfl
+  | true =>
+    exfalso
+    unfold ociProtectedByLive at hP
+    split at hP
+    · cases hP
+    · rw [hPv] at hP
+      dsimp only at hP
+      have hClean : (live.any fun u =>
+          u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
+        rw [List.any_eq_false]
+        intro u hu
+        simp only [Bool.and_eq_true, beq_iff_eq, not_and]
+        intro hU
+        have hS := hNoCorrupt u hu hU.1.1 hU.1.2 hU.2
+        cases hPu : parseOciVariant u <;> simp [hPu] at hS ⊢
+      simp only [hClean, Bool.false_eq_true, ↓reduceIte] at hP
+      obtain ⟨u, huIn, huCond⟩ := List.any_eq_true.mp hP
+      simp only [Bool.and_eq_true, beq_iff_eq] at huCond
+      obtain ⟨⟨⟨huNs, huLive⟩, huTrust⟩, huMatch⟩ := huCond
+      cases hPu : parseOciVariant u with
+      | none => rw [hPu] at huMatch; cases huMatch
+      | some ku =>
+        rw [hPu] at huMatch
+        cases ku with
+        | blob _ _ | referrer _ _ _ _ => cases huMatch
+        | tag r name target =>
+          simp only [Bool.and_eq_true, beq_iff_eq] at huMatch
+          exact hNoTag u huIn huNs huLive huTrust r name target hPu (Prod.ext huMatch.1 huMatch.2)
+        | manifest r d uMeta =>
+          simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne,
+            List.contains_eq_mem, decide_eq_true_eq] at huMatch
+          obtain ⟨⟨⟨hrEq, hdNe⟩, huSubjNone⟩, hDisj⟩ := huMatch
+          rcases hCycleKind with ⟨hmSubjNone, hmNonEmp⟩ | ⟨subj, hmSubjSome, hSubjIsRef⟩
+          · rcases hDisj with ⟨⟨_, hmEmp⟩, _⟩ | hmEq
+            · rw [hmEmp] at hmNonEmp; cases hmNonEmp
+            · rw [hmSubjNone] at hmEq; cases hmEq
+          · rcases hDisj with ⟨⟨hmNone, _⟩, _⟩ | hmEq
+            · rw [hmSubjSome] at hmNone; cases hmNone
+            · rw [hmSubjSome] at hmEq
+              have hdEq : subj = d := Option.some.inj hmEq
+              have hSome := hSubjIsRef u huIn huNs huLive huTrust r d uMeta hPu hrEq hdEq.symm
+              cases hS : uMeta.subject <;> simp [hS] at huSubjNone hSome
+
+/-- **Self-Referential Manifests Cannot Self-Pin (`oci_self_ref_manifest_not_protected`):**
+An untagged manifest `M` whose own `manifestRefs` contains its own digest `D`
+and/or whose `subject` equals `some D` (and with no other manifest pointing to
+`D`) is NEVER protected by `ociProtectedByLive`! -/
+theorem oci_self_ref_manifest_not_protected (isTrustedVariant : Variant → Bool)
+    (live : List Variant) {v : Variant} {repo digest : Bytes} {mmeta : ManifestMeta}
+    (hPv : parseOciVariant v = some (.manifest repo digest mmeta))
+    (hNoCorrupt : ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live →
+      isTrustedVariant u = true → (parseOciVariant u).isSome = true)
+    (hNoTag : ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live →
+      isTrustedVariant u = true →
+      ∀ r name target, parseOciVariant u = some (.tag r name target) → (r, target) ≠ (repo, digest))
+    (hNoOtherParent : ∀ u ∈ live, u.ns = ociNamespace → u.kind = .live →
+      isTrustedVariant u = true →
+      ∀ r d uMeta, parseOciVariant u = some (.manifest r d uMeta) →
+        r = repo → d ≠ digest →
+        digest ∉ uMeta.manifestRefs ∧ mmeta.subject ≠ some d) :
+    ociProtectedByLive isTrustedVariant live v = false := by
+  unfold ociProtectedByLive
+  split
+  · rfl
+  · rw [hPv]; dsimp only
+    have hClean : (live.any fun u =>
+        u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
+      rw [List.any_eq_false]
+      intro u hu
+      simp only [Bool.and_eq_true, beq_iff_eq, not_and]
+      intro hU
+      have hS := hNoCorrupt u hu hU.1.1 hU.1.2 hU.2
+      cases hPu : parseOciVariant u <;> simp [hPu] at hS ⊢
+    simp only [hClean, Bool.false_eq_true, ↓reduceIte]
+    rw [List.any_eq_false]
+    intro u hu
+    simp only [Bool.and_eq_true, beq_iff_eq, not_and]
+    intro hU
+    cases hPu : parseOciVariant u with
+    | none => simp
+    | some ku =>
+      cases ku with
+      | blob _ _ | referrer _ _ _ _ => simp
+      | tag r name target =>
+        simp only [Bool.and_eq_true, beq_iff_eq]
+        rintro ⟨hr, ht⟩
+        exact hNoTag u hu hU.1.1 hU.1.2 hU.2 r name target hPu (Prod.ext hr ht)
+      | manifest r d uMeta =>
+        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne,
+          List.contains_eq_mem, decide_eq_true_eq]
+        rintro ⟨⟨⟨hr, hNe⟩, _⟩, ⟨_, hIn⟩ | hSubj⟩
+        · exact (hNoOtherParent u hu hU.1.1 hU.1.2 hU.2 r d uMeta hPu hr hNe).1 hIn
+        · exact (hNoOtherParent u hu hU.1.1 hU.1.2 hU.2 r d uMeta hPu hr hNe).2 hSubj
 
 /-- **OCI Compaction Retention Fails Closed on Trusted Corrupt Metadata
 (`ociRetention_corrupt_fail_closed`):**
-If ANY surviving trusted `ns = "oci"` variant (`isTrustedVariant corrupt = true`)
-fails `parseOciVariant`, then EVERY non-recalled parseable `ns = "oci"` variant
-`v ∈ variants` (`(parseOciVariant v).isSome = true`) survives (zero risk of
-deleting live closures due to trusted corrupt metadata, while never letting
-unparseable garbage pin itself)! -/
+If ANY surviving live trusted `ns = "oci"` variant (`isTrustedVariant corrupt = true`,
+`corrupt.kind = .live`) fails `parseOciVariant`, then EVERY non-recalled,
+non-tombstoned parseable live `ns = "oci"` variant `v ∈ variants` survives! -/
 theorem ociRetention_corrupt_fail_closed (ociRet : Multimap.Retention.NsRetention)
     (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool := fun _ => true)
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant)
     {corrupt v : Variant}
     (hvMem : v ∈ variants) (hvNotRec : isRecalled recalls v = false)
-    (hCorruptNs : corrupt.ns = ociNamespace) (hCorruptTrusted : isTrustedVariant corrupt = true)
-    (hvNs : v.ns = ociNamespace) (hvValid : (parseOciVariant v).isSome = true)
+    (hvNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSupersedes t v = false)
+    (hCorruptNs : corrupt.ns = ociNamespace) (hCorruptLive : corrupt.kind = .live)
+    (hCorruptTrusted : isTrustedVariant corrupt = true)
+    (hvNs : v.ns = ociNamespace) (hvLive : v.kind = .live)
+    (hvValid : (parseOciVariant v).isSome = true)
     (hCorrupt : parseOciVariant corrupt = none) :
     (corrupt ∈ (Multimap.Retention.planCompactionRetention
         (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
@@ -2635,36 +2784,36 @@ theorem ociRetention_corrupt_fail_closed (ociRet : Multimap.Retention.NsRetentio
       ociProtectedByLive isTrustedVariant live v = true := by
     intro live hIn
     unfold ociProtectedByLive
-    simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    simp only [hvNs, hvLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
     cases hPv : parseOciVariant v with
     | none => rw [hPv] at hvValid; cases hvValid
     | some kind =>
-      have hAny : (live.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = true :=
-        List.any_eq_true.mpr ⟨corrupt, hIn, by simp [hCorruptNs, hCorruptTrusted, hCorrupt]⟩
+      have hAny : (live.any fun u =>
+          u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) = true :=
+        List.any_eq_true.mpr ⟨corrupt, hIn, by simp [hCorruptNs, hCorruptLive, hCorruptTrusted, hCorrupt]⟩
       simp [hAny]
   refine ⟨fun hC => ?_, fun hC => ?_⟩
   · exact Multimap.Retention.retention_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hvMem hvNotRec (mkProt hC)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hvMem hvNotRec hvNotSup (mkProt hC)
   · exact Multimap.Retention.fixpoint_preserves_protected _ recalls touches now variants
-      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hvMem hvNotRec (mkProt hC)
+      (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant) hvMem hvNotRec hvNotSup (mkProt hC)
 
-/-- **Untrusted Corrupt Entries Cannot Freeze OCI GC
+/-- **Untrusted Entries Cannot Pin or Freeze OCI GC
 (`untrusted_corrupt_entry_cannot_freeze_oci_gc`):**
 1. An unparseable variant `corrupt` (`parseOciVariant corrupt = none`) NEVER
    protects itself (`ociProtectedByLive isTrustedVariant live corrupt = false`).
-2. An untrusted corrupt entry (`isTrustedVariant corrupt = false`,
-   `parseOciVariant corrupt = none`) has ZERO effect on `ociProtectedByLive`
-   for any variant `v` (`ociProtectedByLive isTrustedVariant (corrupt :: live) v =
-   ociProtectedByLive isTrustedVariant live v`).
-3. Once its idle TTL expires (`effectiveLastUsed + ttl ≤ now`), `corrupt` itself
-   is evicted by BOTH `planCompactionRetention` and `planCompactionRetentionFixpoint`
-   (it cannot self-pin or freeze OCI GC!). -/
+2. ANY untrusted variant `u` (`isTrustedVariant u = false`, whether corrupt OR
+   parseable!) has ZERO effect on `ociProtectedByLive` for ANY variant `v`!
+3. Once its idle TTL expires (`effectiveLastUsed + ttl ≤ now`), a live corrupt
+   variant `corrupt` is evicted by BOTH `planCompactionRetention` and
+   `planCompactionRetentionFixpoint`! -/
 theorem untrusted_corrupt_entry_cannot_freeze_oci_gc
     (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
     (isTrustedVariant : Variant → Bool)
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant) {corrupt : Variant}
     (hCorruptNs : corrupt.ns = ociNamespace)
+    (hCorruptLive : corrupt.kind = .live)
     (hUntrusted : isTrustedVariant corrupt = false)
     (hCorrupt : parseOciVariant corrupt = none) :
     (∀ live, ociProtectedByLive isTrustedVariant live corrupt = false) ∧
@@ -2680,27 +2829,27 @@ theorem untrusted_corrupt_entry_cannot_freeze_oci_gc
           recalls touches now variants).survivingVariants) := by
   have hSelfFalse : ∀ live, ociProtectedByLive isTrustedVariant live corrupt = false := fun live => by
     unfold ociProtectedByLive
-    simp [hCorruptNs, hCorrupt]
+    simp [hCorruptNs, hCorruptLive, hCorrupt]
   have hInert : ∀ live v, ociProtectedByLive isTrustedVariant (corrupt :: live) v =
       ociProtectedByLive isTrustedVariant live v := by
     intro live v
     unfold ociProtectedByLive
-    by_cases hVNs : v.ns = ociNamespace
-    · simp only [hVNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-      cases parseOciVariant v with
+    split
+    · rfl
+    · cases parseOciVariant v with
       | none => rfl
       | some kind =>
-        simp only [List.any_cons, hUntrusted, Bool.and_false, Bool.false_and, Bool.false_or]
+        have hCorruptEq :
+            ((corrupt :: live).any fun u =>
+              u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) =
+            (live.any fun u =>
+              u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) := by
+          simp [List.any_cons, hUntrusted]
+        dsimp only
+        rw [hCorruptEq]
         split
         · rfl
-        · cases kind with
-          | tag _ _ _ => rfl
-          | blobTombstone _ => rfl
-          | manifestTombstone _ _ => rfl
-          | manifest _ _ _ => simp [hCorrupt]
-          | referrer _ _ _ rv => cases rv <;> simp [hCorrupt]
-          | blob _ _ => simp [hCorrupt]
-    · simp [hVNs]
+        · cases kind <;> simp [List.any_cons, hUntrusted]
   refine ⟨hSelfFalse, hInert, ?_⟩
   intro ttl hTtl hExp
   have hSingle : corrupt ∉ (Multimap.Retention.planCompactionRetention
@@ -2710,17 +2859,19 @@ theorem untrusted_corrupt_entry_cannot_freeze_oci_gc
     unfold Multimap.Retention.planCompactionRetention at hcSurv
     dsimp only at hcSurv
     let pol := ociRetentionPolicy ociRet sizeOf isTrustedVariant
+    let effPol := Multimap.Retention.effectivePolicy pol
     let tMap := Multimap.Retention.mergeTouches touches
     let notRec := variants.filter fun u => !isRecalled recalls u
-    let orderedNss := Multimap.Retention.sortNsByRank pol (Multimap.Retention.distinctNamespaces notRec)
-    have hcNotRec : corrupt ∈ notRec :=
-      Multimap.Retention.sweepNamespaces_subset pol tMap now orderedNss hcSurv
+    let afterTomb := notRec.filter fun u => !(notRec.any fun t => Multimap.Retention.tombstoneSupersedes t u)
+    let orderedNss := Multimap.Retention.sortNsByRank effPol (Multimap.Retention.distinctNamespaces afterTomb)
+    have hcAfter : corrupt ∈ afterTomb :=
+      Multimap.Retention.sweepNamespaces_subset effPol tMap now orderedNss hcSurv
     have hNsIn : ociNamespace ∈ orderedNss :=
       Multimap.Retention.mem_sortNsByRank.mpr
-        (Multimap.Retention.mem_distinctNamespaces.mpr ⟨corrupt, hcNotRec, hCorruptNs⟩)
+        (Multimap.Retention.mem_distinctNamespaces.mpr ⟨corrupt, hcAfter, hCorruptNs⟩)
     have hDrop : ∀ (nss : List Bytes) (live : List Variant),
         ociNamespace ∈ nss →
-        corrupt ∉ Multimap.Retention.sweepNamespaces pol tMap now live nss := by
+        corrupt ∉ Multimap.Retention.sweepNamespaces effPol tMap now live nss := by
       intro nss
       induction nss with
       | nil => intro _ h; cases h
@@ -2728,124 +2879,130 @@ theorem untrusted_corrupt_entry_cannot_freeze_oci_gc
         intro live hIn hcS
         rw [Multimap.Retention.sweepNamespaces] at hcS
         rcases List.mem_cons.mp hIn with rfl | hRest
-        · have hStep := Multimap.Retention.sweepNamespaces_subset pol tMap now rest hcS
+        · have hStep := Multimap.Retention.sweepNamespaces_subset effPol tMap now rest hcS
           unfold Multimap.Retention.sweepNamespace at hStep
           have hAfter := (List.mem_filter.mp hStep).1
           have hCond := (List.mem_filter.mp hAfter).2
-          have hProtF : pol.protectedByLive live corrupt = false := hSelfFalse live
-          have hTtlT : Multimap.Retention.ttlExpired pol tMap now corrupt = true := by
+          have hProtF : effPol.protectedByLive live corrupt = false := by
+            show (ociProtectedByLive isTrustedVariant live corrupt ||
+              Multimap.Retention.tombstoneGuardsLive live corrupt) = false
+            simp [hSelfFalse live, Multimap.Retention.tombstoneGuardsLive, hCorruptLive]
+          have hTtlT : Multimap.Retention.ttlExpired effPol tMap now corrupt = true := by
             unfold Multimap.Retention.ttlExpired
-            simp [pol, ociRetentionPolicy, hCorruptNs, hTtl, hExp, tMap]
+            simp [effPol, Multimap.Retention.effectivePolicy, pol, ociRetentionPolicy,
+              hCorruptNs, hTtl, hExp, tMap]
           simp [hCorruptNs, hProtF, hTtlT] at hCond
-        · exact ih (Multimap.Retention.sweepNamespace pol tMap now live ns) hRest hcS
-    exact hDrop orderedNss notRec hNsIn hcSurv
+        · exact ih (Multimap.Retention.sweepNamespace effPol tMap now live ns) hRest hcS
+    exact hDrop orderedNss afterTomb hNsIn hcSurv
   refine ⟨hSingle, fun hcFix => hSingle (Multimap.Retention.fixpoint_subset_single_pass
     (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants hcFix)⟩
 
-/-- **OCI Delete Tombstones Are Clean & Evictable (`oci_delete_tombstone_not_corrupt_and_evictable`):**
-A WAL delete tombstone (`v.metadata = ociDeleteTombstoneMeta`) on a blob or
-manifest key:
-1. Parses cleanly via `parseOciVariant` (never `none`, so it NEVER trips
-   `anyTrustedCorrupt` or freezes OCI compaction GC).
-2. Is unprotected (`ociProtectedByLive isTrustedVariant live v = false`) whenever
-   `live` contains no genuinely corrupt trusted OCI variants.
-3. Is evicted by both `planCompactionRetention` and
-   `planCompactionRetentionFixpoint` once its idle TTL expires (when all
-   surviving trusted OCI variants in `variants` parse cleanly). -/
+/-- **Unified `EntryKind.tombstone` Never Freezes OCI GC
+(`oci_delete_tombstone_not_corrupt_and_evictable`):**
+Any first-class OCI deletion tombstone (`v.kind = .tombstone`):
+1. Is completely ignored by `ociProtectedByLive` (`false`) regardless of its
+   `metadata` bytes — it NEVER trips `anyTrustedCorrupt` and NEVER freezes OCI GC.
+2. Has ZERO effect on `ociProtectedByLive` of any other variant (`v :: live` vs `live`).
+3. Once no older same-key `.live` variant remains and its idle TTL expires, it is
+   evicted cleanly by BOTH `planCompactionRetention` and
+   `planCompactionRetentionFixpoint`! -/
 theorem oci_delete_tombstone_not_corrupt_and_evictable
     (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
     (isTrustedVariant : Variant → Bool := fun _ => true)
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant) {v : Variant}
-    (hvNs : v.ns = ociNamespace)
-    (hvMeta : v.metadata = ociDeleteTombstoneMeta)
-    (hvKey : (∃ hash, OciKey.decode v.key = some (.blob hash)) ∨
-             (∃ repo digest, OciKey.decode v.key = some (.manifest repo digest))) :
-    (parseOciVariant v).isSome = true ∧
-    (∀ live : List Variant,
-      (∀ u ∈ live, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
-      ociProtectedByLive isTrustedVariant live v = false) ∧
+    (hvNs : v.ns = ociNamespace) (hvTomb : v.kind = .tombstone) :
+    (∀ live, ociProtectedByLive isTrustedVariant live v = false) ∧
+    (∀ live w, ociProtectedByLive isTrustedVariant (v :: live) w =
+      ociProtectedByLive isTrustedVariant live w) ∧
     (∀ ttl, ociRet.ttl = some ttl →
       Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
-      (∀ u ∈ variants, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
+      (∀ u ∈ variants, u.kind = .live → u.ns = v.ns → u.key = v.key → v.attestedAt < u.attestedAt) →
       v ∉ (Multimap.Retention.planCompactionRetention
             (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
             recalls touches now variants).survivingVariants ∧
       v ∉ (Multimap.Retention.planCompactionRetentionFixpoint
             (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
             recalls touches now variants).survivingVariants) := by
-  have hParse : (∃ hash, parseOciVariant v = some (.blobTombstone hash)) ∨
-      (∃ repo digest, parseOciVariant v = some (.manifestTombstone repo digest)) := by
-    rcases hvKey with ⟨hash, hk⟩ | ⟨repo, digest, hk⟩
-    · left; exact ⟨hash, by simp [parseOciVariant, hk, hvMeta]⟩
-    · right; exact ⟨repo, digest, by simp [parseOciVariant, hk, hvMeta]⟩
-  have hSome : (parseOciVariant v).isSome = true := by
-    rcases hParse with ⟨_, h⟩ | ⟨_, _, h⟩ <;> simp [h]
-  have hUnprot : ∀ live : List Variant,
-      (∀ u ∈ live, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
-      ociProtectedByLive isTrustedVariant live v = false := by
-    intro live hClean
+  have hSelfFalse : ∀ live, ociProtectedByLive isTrustedVariant live v = false := fun live => by
     unfold ociProtectedByLive
-    simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-    have hNoCorrupt :
-        (live.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone) = false := by
-      cases hAny : live.any fun u => u.ns == ociNamespace && isTrustedVariant u && (parseOciVariant u).isNone with
-      | false => rfl
-      | true =>
-        obtain ⟨u, huIn, huC⟩ := List.any_eq_true.mp hAny
-        simp only [Bool.and_eq_true, beq_iff_eq] at huC
-        have hS := hClean u huIn huC.1.1 huC.1.2
-        cases hP : parseOciVariant u with
-        | none => simp [hP] at hS
-        | some _ => simp [hP] at huC
-    rcases hParse with ⟨_, h⟩ | ⟨_, _, h⟩ <;> simp [h, hNoCorrupt]
-  refine ⟨hSome, hUnprot, ?_⟩
-  intro ttl hTtl hExp hAllClean
+    simp [hvTomb]
+  have hInert : ∀ live w, ociProtectedByLive isTrustedVariant (v :: live) w =
+      ociProtectedByLive isTrustedVariant live w := by
+    intro live w
+    unfold ociProtectedByLive
+    split
+    · rfl
+    · cases parseOciVariant w with
+      | none => rfl
+      | some kind =>
+        have hCorruptEq :
+            ((v :: live).any fun u =>
+              u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) =
+            (live.any fun u =>
+              u.ns == ociNamespace && u.kind == .live && isTrustedVariant u && (parseOciVariant u).isNone) := by
+          simp [List.any_cons, hvTomb]
+        dsimp only
+        rw [hCorruptEq]
+        split
+        · rfl
+        · cases kind <;> simp [List.any_cons, hvTomb]
+  refine ⟨hSelfFalse, hInert, ?_⟩
+  intro ttl hTtl hExp hNoOlderLive
   have hSingle : v ∉ (Multimap.Retention.planCompactionRetention
       (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants).survivingVariants := by
     intro hvSurv
     unfold Multimap.Retention.planCompactionRetention at hvSurv
     dsimp only at hvSurv
     let pol := ociRetentionPolicy ociRet sizeOf isTrustedVariant
+    let effPol := Multimap.Retention.effectivePolicy pol
     let tMap := Multimap.Retention.mergeTouches touches
     let notRec := variants.filter fun u => !isRecalled recalls u
-    let orderedNss := Multimap.Retention.sortNsByRank pol (Multimap.Retention.distinctNamespaces notRec)
-    have hCleanNotRec : ∀ u ∈ notRec, u.ns = ociNamespace → isTrustedVariant u = true →
-        (parseOciVariant u).isSome = true :=
-      fun u hu => hAllClean u (List.mem_filter.mp hu).1
-    have hvNotRec : v ∈ notRec :=
-      Multimap.Retention.sweepNamespaces_subset pol tMap now orderedNss hvSurv
+    let afterTomb := notRec.filter fun u => !(notRec.any fun t => Multimap.Retention.tombstoneSupersedes t u)
+    let orderedNss := Multimap.Retention.sortNsByRank effPol (Multimap.Retention.distinctNamespaces afterTomb)
+    have hvAfter : v ∈ afterTomb :=
+      Multimap.Retention.sweepNamespaces_subset effPol tMap now orderedNss hvSurv
     have hNsIn : ociNamespace ∈ orderedNss :=
       Multimap.Retention.mem_sortNsByRank.mpr
-        (Multimap.Retention.mem_distinctNamespaces.mpr ⟨v, hvNotRec, hvNs⟩)
+        (Multimap.Retention.mem_distinctNamespaces.mpr ⟨v, hvAfter, hvNs⟩)
     have hEvictSweep : ∀ (nss : List Bytes) (live : List Variant),
         ociNamespace ∈ nss →
-        (∀ u ∈ live, u.ns = ociNamespace → isTrustedVariant u = true → (parseOciVariant u).isSome = true) →
-        v ∉ Multimap.Retention.sweepNamespaces pol tMap now live nss := by
+        (∀ u ∈ live, u ∈ variants) →
+        v ∉ Multimap.Retention.sweepNamespaces effPol tMap now live nss := by
       intro nss
       induction nss with
-      | nil => intro _ h; cases h
+      | nil => intro _ h _; cases h
       | cons ns rest ih =>
-        intro live hIn hCl hvS
+        intro live hIn hSub hvS
         rw [Multimap.Retention.sweepNamespaces] at hvS
         rcases List.mem_cons.mp hIn with rfl | hInRest
-        · have hvAfterStep : v ∈ Multimap.Retention.sweepNamespace pol tMap now live ociNamespace :=
-            Multimap.Retention.sweepNamespaces_subset pol tMap now rest hvS
-          unfold Multimap.Retention.sweepNamespace at hvAfterStep
-          have hvAfterTtl := (List.mem_filter.mp hvAfterStep).1
+        · have hvStep := Multimap.Retention.sweepNamespaces_subset effPol tMap now rest hvS
+          unfold Multimap.Retention.sweepNamespace at hvStep
+          have hvAfterTtl := (List.mem_filter.mp hvStep).1
           have hCond := (List.mem_filter.mp hvAfterTtl).2
-          have hProtF : pol.protectedByLive live v = false := hUnprot live hCl
-          have hTtlT : Multimap.Retention.ttlExpired pol tMap now v = true := by
+          have hNoGuard : Multimap.Retention.tombstoneGuardsLive live v = false := by
+            simp only [Multimap.Retention.tombstoneGuardsLive, hvTomb, beq_self_eq_true, Bool.true_and,
+              List.any_eq_false]
+            intro u hu
+            simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, not_and]
+            intro hUL hLe
+            have hGt := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
+            omega
+          have hProtF : effPol.protectedByLive live v = false := by
+            show (ociProtectedByLive isTrustedVariant live v ||
+              Multimap.Retention.tombstoneGuardsLive live v) = false
+            rw [hSelfFalse live, hNoGuard]
+            rfl
+          have hTtlT : Multimap.Retention.ttlExpired effPol tMap now v = true := by
             unfold Multimap.Retention.ttlExpired
-            simp [pol, ociRetentionPolicy, hvNs, hTtl, hExp, tMap]
+            simp [effPol, Multimap.Retention.effectivePolicy, pol, ociRetentionPolicy,
+              hvNs, hTtl, hExp, tMap]
           simp [hvNs, hProtF, hTtlT] at hCond
-        · exact ih (Multimap.Retention.sweepNamespace pol tMap now live ns) hInRest
-            (fun u hu => hCl u (Multimap.Retention.sweepNamespace_subset pol tMap now live ns hu)) hvS
-    exact hEvictSweep orderedNss notRec hNsIn hCleanNotRec hvSurv
-  refine ⟨hSingle, ?_⟩
-  intro hvFix
-  have hSub := Multimap.Retention.fixpoint_subset_single_pass
-    (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants hvFix
-  exact hSingle hSub
+        · exact ih (Multimap.Retention.sweepNamespace effPol tMap now live ns) hInRest
+            (fun u hu => hSub u (Multimap.Retention.sweepNamespace_subset effPol tMap now live ns hu)) hvS
+    exact hEvictSweep orderedNss afterTomb hNsIn
+      (fun u hu => (List.mem_filter.mp (List.mem_filter.mp hu).1).1) hvSurv
+  exact ⟨hSingle, fun hvFix => hSingle (Multimap.Retention.fixpoint_subset_single_pass
+    (ociRetentionPolicy ociRet sizeOf isTrustedVariant) recalls touches now variants hvFix)⟩
 
 end Terrane.Cache.Oci

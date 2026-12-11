@@ -1,70 +1,47 @@
 {
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "hello"
+                    },
+                    "name": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "world"
+                    },
+                    "name": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "cas"
+      }
+    ]
+  },
   "responses": [
     {
       "verb": "commit",
-      "written": true
+      "refused": "notFound"
     },
     {
-      "result": null,
-      "verb": "read"
+      "verb": "read",
+      "result": null
     }
-  ],
-  "tree": {
-    "entries": [
-      {
-        "name": "ac",
-        "node": {
-          "entries": [
-            {
-              "name": "sha256",
-              "node": {
-                "entries": [
-                  {
-                    "name": "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6",
-                    "node": {
-                      "contents": "res-1",
-                      "type": "file"
-                    }
-                  }
-                ],
-                "type": "dir"
-              }
-            }
-          ],
-          "type": "dir"
-        }
-      },
-      {
-        "name": "cas",
-        "node": {
-          "entries": [
-            {
-              "name": "sha256",
-              "node": {
-                "entries": [
-                  {
-                    "name": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-                    "node": {
-                      "contents": "hello",
-                      "type": "file"
-                    }
-                  },
-                  {
-                    "name": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
-                    "node": {
-                      "contents": "world",
-                      "type": "file"
-                    }
-                  }
-                ],
-                "type": "dir"
-              }
-            }
-          ],
-          "type": "dir"
-        }
-      }
-    ],
-    "type": "dir"
-  }
+  ]
 }

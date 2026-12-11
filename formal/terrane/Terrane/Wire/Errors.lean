@@ -18,7 +18,6 @@ ok                    200     the route's own body      0
 created               201     the route's own body      0
 pending               202     none                      0
 partialContent        206     the bytes of the range    0
-notModified           304     none                      0
 redirect              307     none; Location header     0
 absent                404     [5]                       2    ENOENT
 conflict              412     [6]                       116  ESTALE
@@ -82,9 +81,6 @@ inductive Outcome where
   | pending
   /-- The requested byte range of a pack follows. -/
   | partialContent
-  /-- The resource still has the entity tag the caller named in
-  `If-None-Match`. -/
-  | notModified
   /-- The bytes are at this URL. -/
   | redirect (location : Bytes)
   /-- The thing asked about does not exist, as far as this caller may
@@ -116,7 +112,6 @@ def Outcome.status : Outcome → Nat
   | .created => 201
   | .pending => 202
   | .partialContent => 206
-  | .notModified => 304
   | .redirect _ => 307
   | .absent => 404
   | .conflict => 412
@@ -133,7 +128,6 @@ def Outcome.code : Outcome → Nat
   | .ok => 0
   | .created => 1
   | .partialContent => 2
-  | .notModified => 3
   | .redirect _ => 4
   | .absent => 5
   | .conflict => 6
@@ -149,13 +143,13 @@ def Outcome.code : Outcome → Nat
 /-- Whether an outcome is a success: the caller got what it asked for or
 was told where it is. -/
 def Outcome.success : Outcome → Bool
-  | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => true
+  | .ok | .created | .pending | .partialContent | .redirect _ => true
   | _ => false
 
 /-- The body of a failure, or `none` for a success, whose body belongs to
 the route. -/
 def Outcome.body : Outcome → Option Value
-  | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => none
+  | .ok | .created | .pending | .partialContent | .redirect _ => none
   | .absent => some (.array [.uint 5])
   | .conflict => some (.array [.uint 6])
   | .preconditionRequired => some (.array [.uint 7])
@@ -257,7 +251,7 @@ theorem Errno.code_pos (errno : Errno) : 0 < errno.code := by
 /-- The errno a mount returns when a filesystem call meets this outcome, or
 `none` when the call succeeds. -/
 def Outcome.error : Outcome → Option Errno
-  | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => none
+  | .ok | .created | .pending | .partialContent | .redirect _ => none
   | .absent => some .absent
   | .conflict => some .stale
   | .preconditionRequired | .invalid => some .invalid
@@ -348,7 +342,7 @@ def Outcome.transient : Outcome → Bool
 /-- What a client does after an outcome. `walWrite` says the request was a
 WAL append (`POST /v1/<domain>/wal/<writer>`). -/
 def advice (walWrite : Bool) : Outcome → Advice
-  | .ok | .created | .partialContent | .notModified => .done
+  | .ok | .created | .partialContent => .done
   | .pending => .recheck
   | .redirect location => .follow location
   | .conflict => .reread

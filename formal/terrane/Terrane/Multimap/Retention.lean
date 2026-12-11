@@ -187,70 +187,102 @@ theorem lost_touch_safe {kept all : List AccessTouch}
   omega
 
 /-- Decodes and authenticates one `ns = "access"` touch variant `(v, serverCreatedAt)`:
-1. Requires `v.ns = "access"` and `trustedTouchWriter v = true` so untrusted
-   writers cannot pin arbitrary targets via forged access touches.
+1. Requires `v.ns = "access"`, `v.kind = .live`, `!isRecalled recalls v` (recalled
+   or tombstoned touch variants can never pin targets), and `trustedTouchWriter v = true`
+   so untrusted writers cannot pin arbitrary targets via forged access touches.
 2. Decodes canonical CBOR `AccessTouch` from `v.metadata`.
 3. Clamps `lastUsed` to `min t.lastUsed serverCreatedAt` so future-dated touch
    timestamps can never extend retention past server time. -/
 def decodeTrustedAccessTouch (trustedTouchWriter : Variant → Bool)
-    (v : Variant) (serverCreatedAt : Nat) : Option AccessTouch :=
-  if v.ns != accessNamespace || !trustedTouchWriter v then none
+    (recalls : RecallSet) (v : Variant) (serverCreatedAt : Nat) : Option AccessTouch :=
+  if v.ns != accessNamespace || v.kind != .live || isRecalled recalls v || !trustedTouchWriter v then
+    none
   else
     (decodeAccessTouch v.metadata).map fun t =>
       { t with lastUsed := min t.lastUsed serverCreatedAt }
 
-/-- Extracts all authenticated, server-clamped `AccessTouch` records from a list
-of `(variant, serverCreatedAt)` pairs. -/
+/-- Extracts all authenticated, non-recalled, server-clamped `AccessTouch` records
+from a list of `(variant, serverCreatedAt)` pairs. -/
 def extractAccessTouches (trustedTouchWriter : Variant → Bool)
-    (touchVariants : List (Variant × Nat)) : List AccessTouch :=
+    (recalls : RecallSet) (touchVariants : List (Variant × Nat)) : List AccessTouch :=
   touchVariants.filterMap fun (v, serverCreatedAt) =>
-    decodeTrustedAccessTouch trustedTouchWriter v serverCreatedAt
+    decodeTrustedAccessTouch trustedTouchWriter recalls v serverCreatedAt
 
 /-- **Untrusted Access Touches Cannot Pin (`untrusted_access_touch_cannot_pin`):**
 Appending any list of `(v, serverCreatedAt)` touch variants from untrusted
 writers (`trustedTouchWriter v = false`) leaves `extractAccessTouches`,
 `mergeTouches`, and `effectiveLastUsed` completely unchanged! -/
 theorem untrusted_access_touch_cannot_pin (trustedTouchWriter : Variant → Bool)
-    (trusted untrusted : List (Variant × Nat))
+    (recalls : RecallSet) (trusted untrusted : List (Variant × Nat))
     (hUntrusted : ∀ p ∈ untrusted, trustedTouchWriter p.1 = false) :
-    extractAccessTouches trustedTouchWriter (trusted ++ untrusted) =
-      extractAccessTouches trustedTouchWriter trusted ∧
+    extractAccessTouches trustedTouchWriter recalls (trusted ++ untrusted) =
+      extractAccessTouches trustedTouchWriter recalls trusted ∧
     (∀ target,
-      mergeTouches (extractAccessTouches trustedTouchWriter (trusted ++ untrusted)) target =
-        mergeTouches (extractAccessTouches trustedTouchWriter trusted) target) ∧
+      mergeTouches (extractAccessTouches trustedTouchWriter recalls (trusted ++ untrusted)) target =
+        mergeTouches (extractAccessTouches trustedTouchWriter recalls trusted) target) ∧
     (∀ v,
-      effectiveLastUsed (mergeTouches (extractAccessTouches trustedTouchWriter (trusted ++ untrusted))) v =
-        effectiveLastUsed (mergeTouches (extractAccessTouches trustedTouchWriter trusted)) v) := by
-  have hDrop : extractAccessTouches trustedTouchWriter untrusted = [] := by
+      effectiveLastUsed
+          (mergeTouches (extractAccessTouches trustedTouchWriter recalls (trusted ++ untrusted))) v =
+        effectiveLastUsed
+          (mergeTouches (extractAccessTouches trustedTouchWriter recalls trusted)) v) := by
+  have hDrop : extractAccessTouches trustedTouchWriter recalls untrusted = [] := by
     unfold extractAccessTouches
     induction untrusted with
     | nil => rfl
     | cons p rest ih =>
       have hF := hUntrusted p List.mem_cons_self
-      have hNone : decodeTrustedAccessTouch trustedTouchWriter p.1 p.2 = none := by
+      have hNone : decodeTrustedAccessTouch trustedTouchWriter recalls p.1 p.2 = none := by
         simp [decodeTrustedAccessTouch, hF]
       simp only [List.filterMap_cons, hNone]
       exact ih fun q hq => hUntrusted q (List.mem_cons_of_mem _ hq)
-  have hEq : extractAccessTouches trustedTouchWriter (trusted ++ untrusted) =
-      extractAccessTouches trustedTouchWriter trusted := by
+  have hEq : extractAccessTouches trustedTouchWriter recalls (trusted ++ untrusted) =
+      extractAccessTouches trustedTouchWriter recalls trusted := by
     unfold extractAccessTouches at hDrop ⊢
     rw [List.filterMap_append, hDrop, List.append_nil]
   exact ⟨hEq, fun target => by rw [hEq], fun v => by rw [hEq]⟩
 
+/-- **Recalled Access Touches Cannot Pin (`recalled_access_touch_cannot_pin`):**
+Appending any list of recalled `(v, serverCreatedAt)` touch variants
+(`isRecalled recalls v = true`) leaves `extractAccessTouches`, `mergeTouches`,
+and `effectiveLastUsed` completely unchanged! -/
+theorem recalled_access_touch_cannot_pin (trustedTouchWriter : Variant → Bool)
+    (recalls : RecallSet) (clean recalled : List (Variant × Nat))
+    (hRecalled : ∀ p ∈ recalled, isRecalled recalls p.1 = true) :
+    extractAccessTouches trustedTouchWriter recalls (clean ++ recalled) =
+      extractAccessTouches trustedTouchWriter recalls clean ∧
+    (∀ target,
+      mergeTouches (extractAccessTouches trustedTouchWriter recalls (clean ++ recalled)) target =
+        mergeTouches (extractAccessTouches trustedTouchWriter recalls clean) target) := by
+  have hDrop : extractAccessTouches trustedTouchWriter recalls recalled = [] := by
+    unfold extractAccessTouches
+    induction recalled with
+    | nil => rfl
+    | cons p rest ih =>
+      have hR := hRecalled p List.mem_cons_self
+      have hNone : decodeTrustedAccessTouch trustedTouchWriter recalls p.1 p.2 = none := by
+        simp [decodeTrustedAccessTouch, hR]
+      simp only [List.filterMap_cons, hNone]
+      exact ih fun q hq => hRecalled q (List.mem_cons_of_mem _ hq)
+  have hEq : extractAccessTouches trustedTouchWriter recalls (clean ++ recalled) =
+      extractAccessTouches trustedTouchWriter recalls clean := by
+    unfold extractAccessTouches at hDrop ⊢
+    rw [List.filterMap_append, hDrop, List.append_nil]
+  exact ⟨hEq, fun target => by rw [hEq]⟩
+
 /-- **Future Access Touches Are Server-Clamped (`future_access_touch_clamped`):**
 If every `(v, serverCreatedAt)` touch variant has `serverCreatedAt ≤ bound`,
-then `mergeTouches (extractAccessTouches trustedTouchWriter touchVariants) target ≤ bound`
+then `mergeTouches (extractAccessTouches trustedTouchWriter recalls touchVariants) target ≤ bound`
 regardless of arbitrarily large client-supplied `AccessTouch.lastUsed` values! -/
 theorem future_access_touch_clamped (trustedTouchWriter : Variant → Bool)
-    (touchVariants : List (Variant × Nat)) (bound : Nat)
+    (recalls : RecallSet) (touchVariants : List (Variant × Nat)) (bound : Nat)
     (hBound : ∀ p ∈ touchVariants, p.2 ≤ bound) (target : Bytes × Bytes × Digest) :
-    mergeTouches (extractAccessTouches trustedTouchWriter touchVariants) target ≤ bound := by
-  have hAllLe : ∀ t ∈ extractAccessTouches trustedTouchWriter touchVariants, t.lastUsed ≤ bound := by
+    mergeTouches (extractAccessTouches trustedTouchWriter recalls touchVariants) target ≤ bound := by
+  have hAllLe : ∀ t ∈ extractAccessTouches trustedTouchWriter recalls touchVariants, t.lastUsed ≤ bound := by
     intro t ht
     unfold extractAccessTouches at ht
     obtain ⟨⟨v, srvTs⟩, hIn, hDec⟩ := List.mem_filterMap.mp ht
     unfold decodeTrustedAccessTouch at hDec
-    cases hCond : (v.ns != accessNamespace || !trustedTouchWriter v) with
+    cases hCond : (v.ns != accessNamespace || v.kind != .live || isRecalled recalls v || !trustedTouchWriter v) with
     | true => simp [hCond] at hDec
     | false =>
       simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hDec
@@ -830,21 +862,65 @@ theorem sweepNamespace_preserves_other_ns (pol : RetentionPolicy)
   have hEq : v.ns = ns := beq_iff_eq.mp (List.mem_filter.mp hInNs).2
   exact hNe hEq
 
+/-- Whether a non-recalled `.tombstone` variant `t` dominates and supersedes a
+`.live` variant `v` for the same `(ns, key)`:
+- `t.kind == .tombstone` and `v.kind == .live`,
+- `t.ns == v.ns` and `t.key == v.key`,
+- every label carried by `v` is also carried by `t` (`v.labels ⊆ t.labels`), so
+  every provenance tier admitting `v` also admits `t` (preventing an untrusted
+  writer lacking trusted origin/endorsed labels from deleting a higher-trust
+  live entry during compaction),
+- `t` strictly beats `v` under `Provenance.variantBetter` (`v.attestedAt < t.attestedAt`
+  or `v.attestedAt = t.attestedAt ∧ t.variantId.bytes < v.variantId.bytes`). -/
+def tombstoneSupersedes (t v : Variant) : Bool :=
+  (t.kind == .tombstone) &&
+    (v.kind == .live) &&
+    (t.ns == v.ns) &&
+    (t.key == v.key) &&
+    (v.labels.all fun l => t.labels.contains l) &&
+    (decide (v.attestedAt < t.attestedAt) ||
+      ((v.attestedAt == t.attestedAt) && decide (t.variantId.bytes < v.variantId.bytes)))
+
+/-- Whether a `.tombstone` variant `t` must remain protected while `live` still
+contains an older (or same-timestamp) `.live` variant for the same `(ns, key)`,
+preventing cross-tier tombstone-eviction resurrection when `t` and `v` have
+different label sets. -/
+def tombstoneGuardsLive (live : List Variant) (t : Variant) : Bool :=
+  (t.kind == .tombstone) &&
+    live.any fun v =>
+      (v.kind == .live) && (v.ns == t.ns) && (v.key == t.key) &&
+        decide (v.attestedAt ≤ t.attestedAt)
+
+/-- Effective compaction retention policy augmenting `pol.protectedByLive` with
+`tombstoneGuardsLive` so no `.tombstone` is ever evicted while an older live
+variant for `(ns, key)` still survives. -/
+def effectivePolicy (pol : RetentionPolicy) : RetentionPolicy :=
+  { pol with
+    protectedByLive := fun live v => pol.protectedByLive live v || tombstoneGuardsLive live v }
+
 /-- **Single-Pass Dependency-Ranked Compaction Retention (`planCompactionRetention`):**
 1. Evicts EVERY recalled variant unconditionally (regardless of TTL, touches,
    or `protectedByLive`).
-2. Sorts all surviving namespaces ascending by `(pol.nsRank ns, ns)` and sweeps
-   them sequentially (`sweepNamespaces`), updating the live set after each
-   namespace's TTL + LRU quota pass so evicting a referrer immediately
+2. Collapses/drops every `.live` variant superseded by a non-recalled `.tombstone`
+   (`tombstoneSupersedes t v = true`) BEFORE TTL/quota sweeps, preventing same-tier
+   tombstone-eviction resurrection while allowing tombstones to expire once older
+   live variants are gone.
+3. Sorts all surviving namespaces ascending by `(pol.nsRank ns, ns)` and sweeps
+   them sequentially under `effectivePolicy pol` (protecting any `.tombstone`
+   while an older same-key `.live` variant still exists), updating the live set
+   after each namespace's TTL + LRU quota pass so evicting a referrer immediately
    unprotects its higher-rank dependencies within the same compaction pass.
-3. Prunes every `ns = "access"` touch record whose target variant did not
+4. Prunes every `ns = "access"` touch record whose target variant did not
    survive into `survivingVariants`. -/
 def planCompactionRetention (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant) : RetentionPlan :=
   let touchMap := mergeTouches touches
   let notRecalled := variants.filter fun v => !isRecalled recalls v
-  let orderedNss := sortNsByRank pol (distinctNamespaces notRecalled)
-  let survivors := sweepNamespaces pol touchMap now notRecalled orderedNss
+  let afterTombstones := notRecalled.filter fun v =>
+    !(notRecalled.any fun t => tombstoneSupersedes t v)
+  let effPol := effectivePolicy pol
+  let orderedNss := sortNsByRank effPol (distinctNamespaces afterTombstones)
+  let survivors := sweepNamespaces effPol touchMap now afterTombstones orderedNss
   let evicted := variants.filter fun v => !survivors.contains v
   let keptTouches := touches.filter fun t =>
     survivors.any fun v =>
@@ -857,6 +933,17 @@ def ProtectedMonotone (pol : RetentionPolicy) : Prop :=
   ∀ l1 l2 : List Variant, (∀ x ∈ l1, x ∈ l2) →
     ∀ v, pol.protectedByLive l1 v = true → pol.protectedByLive l2 v = true
 
+theorem effectivePolicy_monotone {pol : RetentionPolicy} (hMono : ProtectedMonotone pol) :
+    ProtectedMonotone (effectivePolicy pol) := by
+  intro l1 l2 hSub v hProt
+  simp only [effectivePolicy, Bool.or_eq_true] at hProt ⊢
+  rcases hProt with hP | hT
+  · exact .inl (hMono l1 l2 hSub v hP)
+  · right
+    simp only [tombstoneGuardsLive, Bool.and_eq_true, List.any_eq_true] at hT ⊢
+    obtain ⟨hKind, u, huMem, huCond⟩ := hT
+    exact ⟨hKind, u, hSub u huMem, huCond⟩
+
 /-! ## Core Retention Theorems -/
 
 /-- **Recalls Override Everything (`retention_drops_all_recalled`):**
@@ -868,9 +955,48 @@ theorem retention_drops_all_recalled (pol : RetentionPolicy) (recalls : RecallSe
     v ∉ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
   unfold planCompactionRetention
   intro hIn
-  have hNotRec := sweepNamespaces_subset pol (mergeTouches touches) now _ hIn
+  have hAfterTomb := sweepNamespaces_subset (effectivePolicy pol) (mergeTouches touches) now _ hIn
+  have hNotRec := (List.mem_filter.mp hAfterTomb).1
   have hCond := (List.mem_filter.mp hNotRec).2
   simp [hRec] at hCond
+
+/-- **No Same-Scope Tombstone-Eviction Resurrection (`retention_no_tombstone_resurrection`):**
+Whenever a non-recalled `.tombstone` `t ∈ variants` supersedes a `.live` variant
+`v` (`tombstoneSupersedes t v = true`), `v` is ALWAYS dropped by
+`planCompactionRetention` — even if `t` itself is later TTL-expired or
+quota-evicted in the same compaction pass! -/
+theorem retention_no_tombstone_resurrection (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
+    (hSup : tombstoneSupersedes t v = true) :
+    v ∉ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
+  unfold planCompactionRetention
+  intro hIn
+  have hAfterTomb := sweepNamespaces_subset (effectivePolicy pol) (mergeTouches touches) now _ hIn
+  have hNotSup := (List.mem_filter.mp hAfterTomb).2
+  have htIn : t ∈ variants.filter fun u => !isRecalled recalls u :=
+    List.mem_filter.mpr ⟨ht, by simp [hNotRecT]⟩
+  have hAny : (variants.filter fun u => !isRecalled recalls u).any (fun u => tombstoneSupersedes u v) = true :=
+    List.any_eq_true.mpr ⟨t, htIn, hSup⟩
+  simp [hAny] at hNotSup
+
+/-- **Untrusted Tombstone Isolation (`untrusted_tombstone_cannot_delete_higher_trust_live`):**
+If a `.live` variant `v` carries any label `l ∈ v.labels` not present on
+tombstone `t` (`l ∉ t.labels`), then `tombstoneSupersedes t v = false` — so an
+untrusted writer lacking trusted origin/endorsed labels can never cause
+compaction to drop a higher-trust live entry. -/
+theorem untrusted_tombstone_cannot_delete_higher_trust_live {t v : Variant}
+    {l : Provenance.ScopedLabel} (hlV : l ∈ v.labels) (hlNotT : l ∉ t.labels) :
+    tombstoneSupersedes t v = false := by
+  have hAllFalse : (v.labels.all fun x => t.labels.contains x) = false := by
+    cases h : v.labels.all (fun x => t.labels.contains x) with
+    | false => rfl
+    | true =>
+      have hMem := List.all_eq_true.mp h l hlV
+      exact absurd (List.contains_iff_mem.mp hMem) hlNotT
+  unfold tombstoneSupersedes
+  rw [hAllFalse]
+  simp only [Bool.and_false, Bool.false_and]
 
 private theorem sweepNamespaces_preserves_protected (pol : RetentionPolicy)
     (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat)
@@ -913,19 +1039,84 @@ private theorem sweepNamespaces_preserves_protected (pol : RetentionPolicy)
 
 /-- **Protected Variants Never Evicted (`retention_preserves_protected`):**
 Under any monotone protection predicate (`ProtectedMonotone pol`), any
-non-recalled variant `v ∈ variants` protected by the FINAL surviving set
-`plan.survivingVariants` ALWAYS survives `planCompactionRetention`! -/
+non-recalled, non-tombstoned variant `v ∈ variants` protected by the FINAL
+surviving set `plan.survivingVariants` ALWAYS survives `planCompactionRetention`! -/
 theorem retention_preserves_protected (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant)
     (hMono : ProtectedMonotone pol)
     {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false)
+    (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false → tombstoneSupersedes t v = false)
     (hProt : pol.protectedByLive
       (planCompactionRetention pol recalls touches now variants).survivingVariants v = true) :
     v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
   unfold planCompactionRetention at hProt ⊢
   dsimp only at hProt ⊢
-  exact sweepNamespaces_preserves_protected pol (mergeTouches touches) now hMono _
-    (List.mem_filter.mpr ⟨hv, by simp [hNotRec]⟩) hProt
+  have hInNotRec : v ∈ variants.filter fun u => !isRecalled recalls u :=
+    List.mem_filter.mpr ⟨hv, by simp [hNotRec]⟩
+  have hNotAny : (variants.filter fun u => !isRecalled recalls u).any (fun t => tombstoneSupersedes t v) = false := by
+    cases hA : (variants.filter fun u => !isRecalled recalls u).any (fun t => tombstoneSupersedes t v) with
+    | false => rfl
+    | true =>
+      obtain ⟨t, htMem, htSup⟩ := List.any_eq_true.mp hA
+      obtain ⟨htIn, htRecB⟩ := List.mem_filter.mp htMem
+      have htRecF : isRecalled recalls t = false := by simpa using htRecB
+      rw [hNotSup t htIn htRecF] at htSup
+      cases htSup
+  have hInAfter : v ∈ (variants.filter fun u => !isRecalled recalls u).filter fun u =>
+      !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u) :=
+    List.mem_filter.mpr ⟨hInNotRec, by simp [hNotAny]⟩
+  have hEffProt : (effectivePolicy pol).protectedByLive
+      (sweepNamespaces (effectivePolicy pol) (mergeTouches touches) now
+        ((variants.filter fun u => !isRecalled recalls u).filter fun u =>
+          !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u))
+        (sortNsByRank (effectivePolicy pol) (distinctNamespaces
+          ((variants.filter fun u => !isRecalled recalls u).filter fun u =>
+            !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u))))) v = true := by
+    show pol.protectedByLive _ v || tombstoneGuardsLive _ v = true
+    rw [hProt]
+    rfl
+  exact sweepNamespaces_preserves_protected (effectivePolicy pol) (mergeTouches touches) now
+    (effectivePolicy_monotone hMono) _ hInAfter hEffProt
+
+/-- **Cross-Tier Tombstone Anti-Resurrection (`retention_tombstone_outlives_older_live`):**
+Under any monotone protection policy, a non-recalled `.tombstone` `t ∈ variants`
+is NEVER evicted while ANY older (or same-timestamp) `.live` variant `v` for the
+same `(ns, key)` still survives in `plan.survivingVariants`! -/
+theorem retention_tombstone_outlives_older_live (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    (hMono : ProtectedMonotone pol)
+    {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
+    (htKind : t.kind = .tombstone)
+    (hvSurv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants)
+    (hvKind : v.kind = .live) (hSameNs : v.ns = t.ns) (hSameKey : v.key = t.key)
+    (hOlder : v.attestedAt ≤ t.attestedAt) :
+    t ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
+  unfold planCompactionRetention at hvSurv ⊢
+  dsimp only at hvSurv ⊢
+  let notRec := variants.filter fun u => !isRecalled recalls u
+  let afterTomb := notRec.filter fun u => !(notRec.any fun x => tombstoneSupersedes x u)
+  let effPol := effectivePolicy pol
+  let surv := sweepNamespaces effPol (mergeTouches touches) now afterTomb
+    (sortNsByRank effPol (distinctNamespaces afterTomb))
+  have htInNotRec : t ∈ notRec :=
+    List.mem_filter.mpr ⟨ht, by simp [hNotRecT]⟩
+  have htNotSup : notRec.any (fun u => tombstoneSupersedes u t) = false := by
+    cases hA : notRec.any (fun u => tombstoneSupersedes u t) with
+    | false => rfl
+    | true =>
+      obtain ⟨u, _, huSup⟩ := List.any_eq_true.mp hA
+      simp [tombstoneSupersedes, htKind] at huSup
+  have htInAfter : t ∈ afterTomb :=
+    List.mem_filter.mpr ⟨htInNotRec, by simp [htNotSup]⟩
+  have hGuard : tombstoneGuardsLive surv t = true := by
+    simp only [tombstoneGuardsLive, htKind, beq_self_eq_true, Bool.true_and, List.any_eq_true]
+    exact ⟨v, hvSurv, by simp [hvKind, hSameNs, hSameKey, hOlder]⟩
+  have hEffProt : effPol.protectedByLive surv t = true := by
+    show pol.protectedByLive surv t || tombstoneGuardsLive surv t = true
+    rw [hGuard]
+    exact Bool.or_true _
+  exact sweepNamespaces_preserves_protected effPol (mergeTouches touches) now
+    (effectivePolicy_monotone hMono) _ htInAfter hEffProt
 
 /-- **Priority-First LRU Eviction Order (`retention_priority_lru_order`):**
 Within any namespace `ns`, among unprotected post-TTL candidates, `selectQuotaVictims`
@@ -1091,16 +1282,16 @@ private theorem sweepNamespaces_respects_quota (pol : RetentionPolicy)
 /-- **Quota Enforcement (`retention_respects_quota`):**
 For any deduplicated input `variants.Nodup`, any monotone protection policy,
 and any namespace `ns` with `(pol.byNs ns).quotaBytes = some quota`, whenever
-the initially protected variants in `ns` do not exceed `quota`, the surviving
-variants in `ns` after `planCompactionRetention` satisfy
-`totalBytes pol.sizeOf survivingInNs ≤ quota`! -/
+the initially protected variants (including live-guarding tombstones under
+`effectivePolicy pol`) in `ns` do not exceed `quota`, the surviving variants in
+`ns` after `planCompactionRetention` satisfy `totalBytes pol.sizeOf survivingInNs ≤ quota`! -/
 theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) {variants : List Variant} (hNodup : variants.Nodup)
     (hMono : ProtectedMonotone pol)
     {ns : Bytes} {quota : Nat} (hQuota : (pol.byNs ns).quotaBytes = some quota) :
     let notRecalled := variants.filter fun u => !isRecalled recalls u
     let initProt := (notRecalled.filter fun u => u.ns == ns).filter fun u =>
-      pol.protectedByLive notRecalled u
+      (effectivePolicy pol).protectedByLive notRecalled u
     totalBytes pol.sizeOf initProt ≤ quota →
     totalBytes pol.sizeOf
       ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
@@ -1108,71 +1299,85 @@ theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
   intro notRecalled initProt hProtLe
   unfold planCompactionRetention
   dsimp only
-  let orderedNss := sortNsByRank pol (distinctNamespaces notRecalled)
+  let effPol := effectivePolicy pol
+  let afterTombstones := notRecalled.filter fun v =>
+    !(notRecalled.any fun t => tombstoneSupersedes t v)
+  let orderedNss := sortNsByRank effPol (distinctNamespaces afterTombstones)
+  have hEffMono : ProtectedMonotone effPol := effectivePolicy_monotone hMono
+  have hEffQuota : (effPol.byNs ns).quotaBytes = some quota := hQuota
+  have hAfterNd : afterTombstones.Nodup := (hNodup.filter _).filter _
   by_cases hNsIn : ns ∈ orderedNss
-  · apply sweepNamespaces_respects_quota pol (mergeTouches touches) now hQuota orderedNss
-      (hNodup.filter _) hNsIn
+  · apply sweepNamespaces_respects_quota effPol (mergeTouches touches) now hEffQuota orderedNss
+      hAfterNd hNsIn
     intro sub hSubNd hSub
+    have hSubNotRec : ∀ x ∈ sub, x ∈ notRecalled := fun x hx =>
+      (List.mem_filter.mp (hSub x hx)).1
     have hProtSub : ∀ x ∈ ((sub.filter fun u => u.ns == ns).filter fun u =>
-        pol.protectedByLive sub u), x ∈ initProt := by
+        effPol.protectedByLive sub u), x ∈ initProt := by
       intro x hx
       obtain ⟨hxNs, hxProt⟩ := List.mem_filter.mp hx
       obtain ⟨hxInSub, hEqNs⟩ := List.mem_filter.mp hxNs
       exact List.mem_filter.mpr
-        ⟨List.mem_filter.mpr ⟨hSub x hxInSub, hEqNs⟩, hMono sub notRecalled hSub x hxProt⟩
+        ⟨List.mem_filter.mpr ⟨hSubNotRec x hxInSub, hEqNs⟩, hEffMono sub notRecalled hSubNotRec x hxProt⟩
     exact Nat.le_trans (totalBytes_le_of_subset_nodup pol.sizeOf ((hSubNd.filter _).filter _) hProtSub)
       hProtLe
-  · have hEmpty : ((sweepNamespaces pol (mergeTouches touches) now notRecalled orderedNss).filter
+  · have hEmpty : ((sweepNamespaces effPol (mergeTouches touches) now afterTombstones orderedNss).filter
         fun u => u.ns == ns) = [] := by
-      cases hList : (sweepNamespaces pol (mergeTouches touches) now notRecalled orderedNss).filter
+      cases hList : (sweepNamespaces effPol (mergeTouches touches) now afterTombstones orderedNss).filter
           fun u => u.ns == ns with
       | nil => rfl
       | cons hd tl =>
         exfalso
-        have hMem : hd ∈ (sweepNamespaces pol (mergeTouches touches) now notRecalled orderedNss).filter
+        have hMem : hd ∈ (sweepNamespaces effPol (mergeTouches touches) now afterTombstones orderedNss).filter
             fun u => u.ns == ns := by rw [hList]; exact List.mem_cons_self
         obtain ⟨hInSurv, hEqNs⟩ := List.mem_filter.mp hMem
-        have hInNotRec := sweepNamespaces_subset pol (mergeTouches touches) now orderedNss hInSurv
+        have hInAfter := sweepNamespaces_subset effPol (mergeTouches touches) now orderedNss hInSurv
         apply hNsIn
-        exact mem_sortNsByRank.mpr (mem_distinctNamespaces.mpr ⟨hd, hInNotRec, beq_iff_eq.mp hEqNs⟩)
+        exact mem_sortNsByRank.mpr (mem_distinctNamespaces.mpr ⟨hd, hInAfter, beq_iff_eq.mp hEqNs⟩)
     rw [hEmpty]
     simp [totalBytes]
 
-/-- Exact characterization of `planCompactionRetention` under `ttlOnlyPolicy`:
-a variant `v ∈ variants` survives iff it is not recalled and its idle TTL has
-not expired. -/
+/-- Exact characterization of `planCompactionRetention` under `ttlOnlyPolicy`
+on a live-only candidate set (`∀ u ∈ variants, u.kind = .live`): a variant
+`v ∈ variants` survives iff it is not recalled and its idle TTL has not expired. -/
 theorem planCompactionRetention_ttlOnly_mem (variantTtl : Nat) (recalls : RecallSet)
-    (now : Nat) {variants : List Variant} {v : Variant} (hv : v ∈ variants) :
+    (now : Nat) {variants : List Variant} (hAllLive : ∀ u ∈ variants, u.kind = .live)
+    {v : Variant} (hv : v ∈ variants) :
     v ∈ (planCompactionRetention (ttlOnlyPolicy variantTtl) recalls [] now variants).survivingVariants ↔
       isRecalled recalls v = false ∧ ¬(v.attestedAt + variantTtl ≤ now) := by
-  have hTtl : ∀ u, ttlExpired (ttlOnlyPolicy variantTtl) (mergeTouches []) now u =
+  let effPol := effectivePolicy (ttlOnlyPolicy variantTtl)
+  have hTtl : ∀ u, ttlExpired effPol (mergeTouches []) now u =
       decide (u.attestedAt + variantTtl ≤ now) := fun u => by
-    simp [ttlExpired, ttlOnlyPolicy, effectiveLastUsed, mergeTouches]
+    simp [effPol, effectivePolicy, ttlExpired, ttlOnlyPolicy, effectiveLastUsed, mergeTouches]
   have hSweep : ∀ (nss : List Bytes) (live : List Variant),
-      (v ∈ sweepNamespaces (ttlOnlyPolicy variantTtl) (mergeTouches []) now live nss) ↔
-      (v ∈ live ∧ (v.ns ∈ nss → ¬(v.attestedAt + variantTtl ≤ now))) := by
+      (∀ u ∈ live, u.kind = .live) →
+      ((v ∈ sweepNamespaces effPol (mergeTouches []) now live nss) ↔
+        (v ∈ live ∧ (v.ns ∈ nss → ¬(v.attestedAt + variantTtl ≤ now)))) := by
     intro nss
     induction nss with
-    | nil => intro live; simp [sweepNamespaces]
+    | nil => intro live _; simp [sweepNamespaces]
     | cons ns rest ih =>
-      intro live
-      rw [sweepNamespaces, ih]
-      have hStep : v ∈ sweepNamespace (ttlOnlyPolicy variantTtl) (mergeTouches []) now live ns ↔
+      intro live hLiveAll
+      have hStepLive : ∀ u ∈ sweepNamespace effPol (mergeTouches []) now live ns, u.kind = .live :=
+        fun u hu => hLiveAll u (sweepNamespace_subset effPol (mergeTouches []) now live ns hu)
+      rw [sweepNamespaces, ih _ hStepLive]
+      have hStep : v ∈ sweepNamespace effPol (mergeTouches []) now live ns ↔
           v ∈ live ∧ (v.ns = ns → ¬(v.attestedAt + variantTtl ≤ now)) := by
         unfold sweepNamespace
         dsimp only
-        have hVic : selectQuotaVictims (ttlOnlyPolicy variantTtl) (mergeTouches []) ns
+        have hVic : selectQuotaVictims effPol (mergeTouches []) ns
             ((live.filter fun u =>
-              u.ns != ns || (ttlOnlyPolicy variantTtl).protectedByLive live u ||
-                !ttlExpired (ttlOnlyPolicy variantTtl) (mergeTouches []) now u).filter fun u => u.ns == ns)
+              u.ns != ns || effPol.protectedByLive live u ||
+                !ttlExpired effPol (mergeTouches []) now u).filter fun u => u.ns == ns)
             (live.filter fun u =>
-              u.ns != ns || (ttlOnlyPolicy variantTtl).protectedByLive live u ||
-                !ttlExpired (ttlOnlyPolicy variantTtl) (mergeTouches []) now u) = [] := by
-          simp [selectQuotaVictims, ttlOnlyPolicy]
+              u.ns != ns || effPol.protectedByLive live u ||
+                !ttlExpired effPol (mergeTouches []) now u) = [] := by
+          simp [selectQuotaVictims, effPol, effectivePolicy, ttlOnlyPolicy]
         rw [hVic]
         simp only [List.mem_filter, List.contains_nil, Bool.not_false, and_true,
           Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, hTtl v, decide_eq_false_iff_not]
-        have hProtF : (ttlOnlyPolicy variantTtl).protectedByLive live v = false := rfl
+        have hProtF : effPol.protectedByLive live v = false := by
+          simp [effPol, effectivePolicy, ttlOnlyPolicy, tombstoneGuardsLive, hAllLive v hv]
         rw [hProtF]
         simp only [Bool.false_eq_true, or_false]
         constructor
@@ -1195,7 +1400,16 @@ theorem planCompactionRetention_ttlOnly_mem (variantTtl : Nat) (recalls : Recall
           fun hR => hAll (List.mem_cons_of_mem _ hR)⟩
   unfold planCompactionRetention
   dsimp only
-  rw [hSweep]
+  have hAfterEq : ((variants.filter fun u => !isRecalled recalls u).filter fun u =>
+      !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u)) =
+      (variants.filter fun u => !isRecalled recalls u) := by
+    apply List.filter_eq_self.mpr
+    intro u hu
+    simp only [Bool.not_eq_true', List.any_eq_false]
+    intro t ht
+    have htLive := hAllLive t (List.mem_filter.mp ht).1
+    simp [tombstoneSupersedes, htLive]
+  rw [hAfterEq, hSweep _ _ (fun u hu => hAllLive u (List.mem_filter.mp hu).1)]
   constructor
   · rintro ⟨hNotRec, hExp⟩
     obtain ⟨_, hRecF⟩ := List.mem_filter.mp hNotRec
@@ -1250,7 +1464,8 @@ private theorem planCompactionRetention_subset (pol : RetentionPolicy) (recalls 
     (hv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants) :
     v ∈ variants := by
   unfold planCompactionRetention at hv
-  exact (List.mem_filter.mp (sweepNamespaces_subset pol (mergeTouches touches) now _ hv)).1
+  exact (List.mem_filter.mp (List.mem_filter.mp
+    (sweepNamespaces_subset (effectivePolicy pol) (mergeTouches touches) now _ hv)).1).1
 
 private theorem fixpointSurviving_subset (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (fuel : Nat) :
@@ -1300,37 +1515,53 @@ private theorem fixpointSurviving_preserves_protected (pol : RetentionPolicy) (r
     (touches : List AccessTouch) (now : Nat) (hMono : ProtectedMonotone pol) (fuel : Nat) :
     ∀ {cur : List Variant} {v : Variant},
       v ∈ cur → isRecalled recalls v = false →
+      (∀ t ∈ cur, isRecalled recalls t = false → tombstoneSupersedes t v = false) →
       pol.protectedByLive (fixpointSurviving pol recalls touches now fuel cur) v = true →
       v ∈ fixpointSurviving pol recalls touches now fuel cur := by
   induction fuel with
-  | zero => intro _ _ hv _ _; exact hv
+  | zero => intro _ _ hv _ _ _; exact hv
   | succ k ih =>
-    intro cur v hv hNotRec hProt
+    intro cur v hv hNotRec hNotSup hProt
     unfold fixpointSurviving at hProt ⊢
     dsimp only at hProt ⊢
     by_cases hStop : ((planCompactionRetention pol recalls touches now cur).survivingVariants.length == cur.length) = true
     · simp only [hStop, ↓reduceIte] at hProt ⊢
-      exact retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hProt
+      exact retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hNotSup hProt
     · simp only [hStop] at hProt ⊢
       have hProtNext :
           pol.protectedByLive (planCompactionRetention pol recalls touches now cur).survivingVariants v = true :=
         hMono _ _ (fun _ hx => fixpointSurviving_subset pol recalls touches now k hx) v hProt
       have hvNext : v ∈ (planCompactionRetention pol recalls touches now cur).survivingVariants :=
-        retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hProtNext
-      exact ih hvNext hNotRec hProt
+        retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hNotSup hProtNext
+      exact ih hvNext hNotRec
+        (fun t ht hRec => hNotSup t (planCompactionRetention_subset pol recalls touches now cur ht) hRec)
+        hProt
 
 /-- **Fixed-Point Protected Variants Never Evicted:** Under any monotone
-protection predicate, any non-recalled variant `v ∈ variants` protected by the
-final fixed-point surviving set ALWAYS survives `planCompactionRetentionFixpoint`! -/
+protection predicate, any non-recalled, non-tombstoned variant `v ∈ variants`
+protected by the final fixed-point surviving set ALWAYS survives
+`planCompactionRetentionFixpoint`! -/
 theorem fixpoint_preserves_protected (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant)
     (hMono : ProtectedMonotone pol)
     {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false)
+    (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false → tombstoneSupersedes t v = false)
     (hProt : pol.protectedByLive
       (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants v = true) :
     v ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants :=
   fixpointSurviving_preserves_protected pol recalls touches now hMono (variants.length + 1)
-    hv hNotRec hProt
+    hv hNotRec hNotSup hProt
+
+/-- **Fixed-Point No Tombstone Resurrection:** No `.live` variant superseded by
+a non-recalled `.tombstone` ever survives `planCompactionRetentionFixpoint`. -/
+theorem fixpoint_no_tombstone_resurrection (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
+    (hSup : tombstoneSupersedes t v = true) :
+    v ∉ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants := by
+  intro hv
+  exact retention_no_tombstone_resurrection pol recalls touches now variants ht hNotRecT hSup
+    (fixpoint_subset_single_pass pol recalls touches now variants hv)
 
 /-- **Fixed-Point Orphan Touch Pruning:** Every `ns = "access"` touch surviving
 `planCompactionRetentionFixpoint` references an actual surviving variant. -/
@@ -1367,7 +1598,8 @@ private theorem planCompactionRetention_sublist (pol : RetentionPolicy) (recalls
     (touches : List AccessTouch) (now : Nat) (variants : List Variant) :
     (planCompactionRetention pol recalls touches now variants).survivingVariants.Sublist variants := by
   unfold planCompactionRetention
-  exact (sweepNamespaces_sublist pol (mergeTouches touches) now _ _).trans List.filter_sublist
+  exact ((sweepNamespaces_sublist (effectivePolicy pol) (mergeTouches touches) now _ _).trans
+    List.filter_sublist).trans List.filter_sublist
 
 private theorem fixpointSurviving_sublist (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (fuel : Nat) :
@@ -1433,7 +1665,8 @@ theorem fixpoint_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
     (hInitProtLe :
       let notRec := variants.filter fun u => !isRecalled recalls u
       totalBytes pol.sizeOf
-        ((notRec.filter fun u => u.ns == ns).filter fun u => pol.protectedByLive notRec u) ≤
+        ((notRec.filter fun u => u.ns == ns).filter fun u =>
+          (effectivePolicy pol).protectedByLive notRec u) ≤
         quota) :
     totalBytes pol.sizeOf
       ((planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants.filter

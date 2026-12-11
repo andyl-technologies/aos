@@ -93,15 +93,13 @@ structure DomainCatalog where
   endorsements : List Endorsement
   /-- Monotone permanent recall set. -/
   recalls : RecallSet
-  /-- Pending micro-batch WAL entries buffered prior to segment flush. -/
-  batchBuffer : List Wal.WalEntry
   /-- Whether this cached catalog snapshot is fresh with respect to backing storage. -/
   cacheFresh : Bool
   deriving DecidableEq, Repr
 
 /-- An empty domain catalog. -/
 def DomainCatalog.empty : DomainCatalog :=
-  ⟨none, none, none, [], none, [], [], ⟨[]⟩, [], true⟩
+  ⟨none, none, none, [], none, [], [], ⟨[]⟩, true⟩
 
 /-- Whether a writer's L0 WAL inbox in `catalog` already holds a slot at `seq`. -/
 def DomainCatalog.hasWalSlot (catalog : DomainCatalog) (writer : Bytes) (seq : Nat) : Bool :=
@@ -122,12 +120,33 @@ WAL slot in `catalog.wals` OR already compacted into `catalog.manifest`
 def DomainCatalog.walSlotOccupied (catalog : DomainCatalog) (writer : Bytes) (seq : Nat) : Bool :=
   catalog.hasWalSlot writer seq || decide (seq ≤ catalog.writerWatermark writer)
 
+/-- Canonical constant placeholder `Manifest` carrying ONLY `writer`'s own
+compacted watermark `wm` (zero global manifest metadata: constant `catalogId`,
+`domain`, `seq`, `prevSeq`, `prevManifestHash`, `treeRoot`, `packDirRoot`,
+`recallRoot`, `hotcacheHash`, `compactorEpoch`, and `createdAt`). -/
+def DomainCatalog.writerWatermarkManifest (writer : Bytes) (wm : Nat) : Multimap.Manifest where
+  catalogId := []
+  domain := .public
+  seq := 0
+  prevSeq := 0
+  prevManifestHash := Wal.genesisHash
+  treeRoot := Wal.genesisHash
+  packDirRoot := Wal.genesisHash
+  watermarks := [(writer, ⟨wm, Wal.genesisHash⟩)]
+  recallRoot := Wal.genesisHash
+  hotcacheHash := Wal.genesisHash
+  compactorEpoch := 0
+  createdAt := 0
+
 /-- Projects `catalog` down to ONLY `writer`'s own WAL inbox (`wals`) and own
-compacted watermark (`manifest.watermarks`), hiding every other writer, all L1
+compacted watermark sequence (`catalog.writerWatermark writer`), hiding every
+other writer, ALL global manifest metadata (`seq`, `treeRoot`, `packDirRoot`,
+`recallRoot`, `hotcacheHash`, `compactorEpoch`, `createdAt`, etc.), all L1
 records, snapshots, endorsements, and recalls. -/
 def DomainCatalog.walWriterProjection (writer : Bytes) (catalog : DomainCatalog) : DomainCatalog where
-  manifest := catalog.manifest.map fun m =>
-    { m with watermarks := m.watermarks.filter fun p => p.1 == writer }
+  manifest :=
+    let wm := catalog.writerWatermark writer
+    if wm == 0 then none else some (DomainCatalog.writerWatermarkManifest writer wm)
   snapshot := none
   timestamp := none
   l1 := []
@@ -135,7 +154,6 @@ def DomainCatalog.walWriterProjection (writer : Bytes) (catalog : DomainCatalog)
   wals := catalog.wals.filter fun p => p.1 == writer
   endorsements := []
   recalls := ⟨[]⟩
-  batchBuffer := []
   cacheFresh := true
 
 /-- Adds a newly accepted WAL segment to a writer's L0 WAL inbox list. -/
@@ -349,9 +367,7 @@ structure Request where
   /-- The proof of the `Terrane-Proof` header (`Format.Token.Proof.parse`);
   `none` when it is missing or malformed. -/
   proof : Option Proof
-  /-- The `If-Match` header. -/
-  ifMatch : Option Bytes
-  /-- The `If-None-Match` header. -/
+  /-- The `If-None-Match` header (only `*` is accepted for create-if-absent WAL appends). -/
   ifNoneMatch : Option Bytes
   /-- The `Range` header: first byte and length. -/
   range : Option (Nat × Nat)
@@ -457,33 +473,33 @@ inductive Effect where
   | putRecall (domain : Domain) (entry : RecallEntry)
   deriving DecidableEq, Repr
 
-/-- One request to the object store. -/
+/-- One request to the object store. Every gateway write is an immutable
+create-if-absent operation across main-store keys, WAL keys, or catalog/provenance
+keys (`CatalogKey.endorsement` / `CatalogKey.recall`). -/
 inductive Operation where
   /-- Create an immutable main-store object key if absent. -/
   | create (key : Keys.Key) (value : Bytes)
   /-- Create an immutable WAL key if absent (`If-None-Match: *`). -/
   | createWal (key : Wal.WalKey) (value : Bytes)
-  /-- Persist a provenance endorsement object in `domain`. -/
-  | appendEndorsement (domain : Domain) (value : Bytes)
-  /-- Persist a permanent recall entry in `domain`. -/
-  | appendRecall (domain : Domain) (value : Bytes)
+  /-- Create an immutable catalog/provenance object key if absent
+  (`CatalogKey.endorsement` or `CatalogKey.recall`). -/
+  | createCatalog (key : Keys.CatalogKey) (value : Bytes)
   deriving DecidableEq, Repr
 
 /-- Whether an object-store operation is permitted by key-class policy:
 `create` only targets immutable `Keys.Key`s, `createWal` only targets valid
-immutable `Wal.WalKey`s, and provenance appends are always append-only. -/
+immutable `Wal.WalKey`s, and `createCatalog` only targets valid immutable
+`Keys.CatalogKey`s. -/
 def Operation.allowed : Operation → Bool
   | .create key _ => key.keyClass == some .immutable
   | .createWal key _ => key.keyClass == some .immutable && key.valid
-  | .appendEndorsement domain _ => Keys.domainValid domain
-  | .appendRecall domain _ => Keys.domainValid domain
+  | .createCatalog key _ => key.keyClass == .immutable && key.valid
 
 /-- The domain an operation belongs to. -/
 def Operation.domain? : Operation → Option Domain
   | .create key _ => key.domain?
   | .createWal key _ => some key.domain
-  | .appendEndorsement domain _ => some domain
-  | .appendRecall domain _ => some domain
+  | .createCatalog key _ => some key.domain
 
 /-- The requests an effect sends, in order. A pack is written before its
 index, so an index is never visible without its pack. -/
@@ -497,9 +513,11 @@ def Effect.operations : Effect → List Operation
     [.createWal (.deltaPack domain writer pack nonce) bytes,
       .createWal (.deltaIndex domain writer pack nonce) (Pack.encodeIndex index)]
   | .putEndorsement domain e =>
-    [.appendEndorsement domain (encodeEndorsement e)]
+    let bytes := encodeEndorsement e
+    [.createCatalog (.endorsement domain e.target.contentId ⟨Blake3.hash256 bytes⟩) bytes]
   | .putRecall domain r =>
-    [.appendRecall domain (encodeRecallEntry r)]
+    let bytes := encodeRecallEntry r
+    [.createCatalog (.recall domain ⟨Blake3.hash256 bytes⟩) bytes]
 
 /-- The domain an effect changes. -/
 def Effect.domain : Effect → Domain
@@ -835,7 +853,7 @@ def serveWalAppend (config : Config) (shelves : Domain → Shelf) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (writer : Bytes) : Response × List Effect :=
   if !config.writable then (⟨.readOnly, .none⟩, [])
-  else if Condition.parse request.ifMatch request.ifNoneMatch != some .create then
+  else if Condition.parse request.ifNoneMatch != some .create then
     (⟨.preconditionRequired, .none⟩, [])
   else
     match Wal.decodeSegment request.body config.budget with
@@ -856,14 +874,18 @@ def serveWalAppend (config : Config) (shelves : Domain → Shelf) (now : Nat)
           (⟨.created, .none⟩, [.putWal domain writer seg.header.seq request.body seg])
       else (⟨.invalid, .none⟩, [])
 
-/-- Handles `PUT /v1/<domain>/wal/<writer>/packs/<id>`: verifies the delta pack
-via `Format.Pack.verify` and writes `WalKey.deltaPack` + `WalKey.deltaIndex`
-under `<domain>/wal/<writer>/packs/`. Authorized strictly by the writer's own
-WAL ref scope (`⟨domain, some ["wal", writer], .commit⟩`). -/
+/-- Handles `PUT /v1/<domain>/wal/<writer>/packs/<id>`: verifies that `token`
+binds `(Authz.writerIdClaimKey, writer)` in its root claims (matching
+`Wal.validateSegment` so a broad ref-scoped token cannot write into another
+writer's delta-pack prefix), verifies the delta pack via `Format.Pack.verify`,
+and writes `WalKey.deltaPack` + `WalKey.deltaIndex` under
+`<domain>/wal/<writer>/packs/`. -/
 def serveWalPackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat)
-    (request : Request) (domain : Domain) (writer : Bytes) (pack : Digest) :
+    (token : Authz.Token) (request : Request) (domain : Domain) (writer : Bytes) (pack : Digest) :
     Response × List Effect :=
   if !config.writable then (⟨.readOnly, .none⟩, [])
+  else if !decide ((Authz.writerIdClaimKey, writer) ∈ token.root.claims) then
+    (⟨.invalid, .none⟩, [])
   else if config.maxPack < request.body.length then (⟨.tooLarge, .none⟩, [])
   else
     match verified config pack request.body with
@@ -878,8 +900,8 @@ def serveWalPackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat)
             [.putWalPack domain writer pack config.packNonce request.body index])
 
 /-- Handles `POST /v1/<domain>/provenance/endorse`, enforcing `catalogId`,
-`domain`, authorized-endorser membership in `config.policies`, liveness, and
-cryptographic signature verification. -/
+`domain`, matching `(labelKey, labelValue)` + authorized-endorser membership in
+`config.policies`, liveness, and cryptographic signature verification. -/
 def serveEndorse (config : Config) (now : Nat) (request : Request) (domain : Domain) :
     Response × List Effect :=
   if !config.writable then (⟨.readOnly, .none⟩, [])
@@ -891,7 +913,9 @@ def serveEndorse (config : Config) (now : Nat) (request : Request) (domain : Dom
       if e.wellFormed && e.liveAt now &&
          e.target.catalogId == config.catalogId &&
          e.target.domain == domain &&
-         (config.policies.any fun p => p.authorizedEndorsers.contains e.endorser) &&
+         (config.policies.any fun p =>
+           p.labelKey == e.labelKey && p.labelValue == e.labelValue &&
+           p.authorizedEndorsers.contains e.endorser) &&
          config.sigScheme.verify e.endorser (endorsementPreimage e) e.signature then
         (⟨.created, .none⟩, [.putEndorsement domain e])
       else (⟨.invalid, .none⟩, [])
@@ -919,7 +943,7 @@ def serve (config : Config) (readable : List Domain) (shelves : Domain → Shelf
   match route with
   | .packPut domain pack => servePackPut config shelves now request domain pack
   | .walAppend domain writer => serveWalAppend config shelves now token proof request domain writer
-  | .walPackPut domain writer pack => serveWalPackPut config shelves now request domain writer pack
+  | .walPackPut domain writer pack => serveWalPackPut config shelves now token request domain writer pack
   | .endorse domain => serveEndorse config now request domain
   | .recall domain => serveRecall config now request domain
   | route => (serveRead config.toReader readable shelves backing now token proof request route, [])

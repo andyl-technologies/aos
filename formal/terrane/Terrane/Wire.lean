@@ -51,16 +51,15 @@ never smuggle a separator into a component (`component_no_slash`).
 * `pctDecode_pctEncode`, `component_pctEncode`, `component_no_slash`,
   `parsePath_renderPath`, `parsePath_no_slash`: percent-encoding and path
   bijectivity.
-* `parseDecimal_decimal`, `decimal_of_parseDecimal`, `parseEtag_etag`: decimal
-  and ETag canonicality.
+* `parseDecimal_decimal`, `decimal_of_parseDecimal`: decimal canonicality.
 * `parseDomain_domainText`, `parseDomain_valid`, `Route.components_domain`,
   `key_domain`, `route_domain`: URL and store-key domain alignment.
 * `parse_render`, `render_injective`, `parse_wellFormed`: exact route
   bijectivity across all 13 routes.
 * `required_none_iff`, `required_domain`, `required_nonWal_of_not_walRoute`:
   token requirements for every route.
-* `Condition.parse_headers`, `Condition.parse_neither`, `Condition.parse_both`:
-  strict conditional-write header parsing.
+* `Condition.parse_header`, `Condition.parse_none`: strict `If-None-Match: *`
+  create-if-absent header parsing.
 -/
 
 namespace Terrane.Wire
@@ -284,17 +283,6 @@ def readDigits : Bytes → Nat → Option Nat
 def parseDecimal (text : Bytes) : Option Nat :=
   (readDigits text 0).filter fun n => decimal n == text
 
-/-- The entity tag of a sequence-tagged resource: its `seq` in decimal, in
-double quotes. -/
-def etag (seq : Nat) : Bytes :=
-  0x22 :: decimal seq ++ [0x22]
-
-/-- The `seq` an entity tag denotes. Refuses anything `etag` does not write
-(weak tags included), `seq = 0`, and any `seq ≥ Cbor.limit` (`2^64`). -/
-def parseEtag (text : Bytes) : Option Nat :=
-  (parseDecimal ((text.drop 1).take (text.length - 2))).filter fun seq =>
-    decide (0 < seq ∧ seq < Cbor.limit) && (etag seq == text)
-
 theorem digit_ofNat {d : Nat} (small : d < 10) : digit (UInt8.ofNat (48 + d)) = some d := by
   have value : (UInt8.ofNat (48 + d)).toNat = 48 + d := by
     rw [UInt8.toNat_ofNat']
@@ -355,18 +343,6 @@ theorem decimal_of_parseDecimal {text : Bytes} {n : Nat} (read : parseDecimal te
     decimal n = text := by
   simp only [parseDecimal, Option.filter_eq_some_iff, beq_iff_eq] at read
   exact read.2
-
-theorem parseEtag_bounds {text : Bytes} {seq : Nat} (h : parseEtag text = some seq) :
-    0 < seq ∧ seq < Cbor.limit := by
-  simp only [parseEtag, Option.filter_eq_some_iff, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact h.2.1
-
-theorem parseEtag_etag {seq : Nat} (pos : 0 < seq) (small : seq < Cbor.limit) :
-    parseEtag (etag seq) = some seq := by
-  have inner : ((etag seq).drop 1).take ((etag seq).length - 2) = decimal seq := by
-    simp [etag]
-  simp only [parseEtag, inner, parseDecimal_decimal, Option.filter_some, pos, small, and_self,
-    decide_true, beq_self_eq_true, Bool.and_true, ↓reduceIte]
 
 /-- Prefix of an HTTP byte-range header: `bytes=`. -/
 def rangePrefix : Bytes := ascii "bytes="
@@ -443,35 +419,25 @@ theorem parseRange_rejects_u64_max :
 
 /-! ## Conditional headers -/
 
-/-- The precondition header of a conditional write (`If-None-Match: *` for
-create-if-absent WAL appends, or `If-Match: "<seq>"`). -/
+/-- The precondition header of a create-if-absent conditional write
+(`If-None-Match: *` for WAL appends). -/
 inductive Condition where
   | create
-  | swap (seq : Nat)
   deriving DecidableEq, Repr
 
-def Condition.parse (ifMatch ifNoneMatch : Option Bytes) : Option Condition :=
-  match ifMatch, ifNoneMatch with
-  | none, some [0x2A] => some .create
-  | some value, none => (parseEtag value).map .swap
-  | _, _ => none
+def Condition.parse (ifNoneMatch : Option Bytes) : Option Condition :=
+  match ifNoneMatch with
+  | some [0x2A] => some .create
+  | _ => none
 
-def Condition.headers : Condition → Option Bytes × Option Bytes
-  | .create => (none, some [0x2A])
-  | .swap seq => (some (etag seq), none)
+def Condition.header : Condition → Bytes
+  | .create => [0x2A]
 
-theorem Condition.parse_headers {c : Condition}
-    (bounded : ∀ seq, c = .swap seq → 0 < seq ∧ seq < Cbor.limit) :
-    Condition.parse (c.headers).1 (c.headers).2 = some c := by
-  cases c with
-  | create => rfl
-  | swap seq =>
-    obtain ⟨hPos, hSmall⟩ := bounded seq rfl
-    simp [Condition.headers, Condition.parse, parseEtag_etag hPos hSmall]
+theorem Condition.parse_header (c : Condition) :
+    Condition.parse (some c.header) = some c := by
+  cases c; rfl
 
-theorem Condition.parse_neither : Condition.parse none none = none := rfl
-
-theorem Condition.parse_both (a b : Bytes) : Condition.parse (some a) (some b) = none := rfl
+theorem Condition.parse_none : Condition.parse none = none := rfl
 
 /-! ## Domains in URLs -/
 

@@ -167,9 +167,13 @@ view always separates the subdirectory. -/
 def ref? (raw : Text) : Option Refs.Name :=
   if raw.contains ':' then none else Refs.Name.parse (bytes raw)
 
+/-- Reads a digest: `blake3:` and 64 lowercase hexadecimal digits. -/
+def digest? (raw : Text) : Option Digest :=
+  Ident.parse (bytes raw)
+
 /-- Reads a commit: `blake3:` and 64 lowercase hexadecimal digits. -/
 def commit? (raw : Text) : Option Digest :=
-  Ident.parse (bytes raw)
+  digest? raw
 
 /-- Reads a ref or a commit. No ref name begins with `blake3:`, so the two
 never overlap. -/
@@ -569,6 +573,8 @@ inductive Kind where
   | view
   /-- A ref or a commit. -/
   | rev
+  /-- A `blake3:<64-hex>` content, payload, or token digest (never a ref name). -/
+  | digest
   /-- A full ref name. -/
   | ref
   /-- The part of a ref name below `tags/` or `jobs/`. -/
@@ -605,6 +611,7 @@ inductive Kind where
 def accepts : Kind → Text → Bool
   | .view, raw => (view? raw).isSome
   | .rev, raw => (rev? raw).isSome
+  | .digest, raw => (digest? raw).isSome
   | .ref, raw => (ref? raw).isSome
   | .refPath, raw => !raw.contains ':' && (treePath? raw).isSome
   | .treePath, raw => (treePath? raw).isSome
@@ -708,8 +715,9 @@ def Command.allFlags (command : Command) : List Flag :=
 * `endorse TARGET --label KEY=VALUE` signs and publishes a provenance
   endorsement for a content digest or ref target.
 * `recall content DIGEST` permanently recalls a content digest across all
-  selectors; `recall token TOKEN_ID` permanently revokes a token (replacing
-  the retired per-ref epoch fence).
+  selectors; `recall payload DIGEST` permanently recalls an unsigned payload
+  digest (`RecallTarget.unsignedPayload`); `recall token TOKEN_ID` permanently
+  revokes a token by root token ID.
 * `push REMOTE [REF...]` and `pull REMOTE [REF...]` copy refs and their
   objects to or from another store (default `--ref`).
 * `mount VIEW DIR` mounts a view; `unmount DIR` removes the mount.
@@ -741,8 +749,9 @@ def commands : List Command :=
    ⟨[t!"promote"], [arg t!"rev" .rev], [one t!"into" .domain, one t!"target" .ref]⟩,
    ⟨[t!"endorse"], [arg t!"target" .rev],
       [one t!"label" .claim, one t!"key" .path, one t!"expires" .number]⟩,
-   ⟨[t!"recall", t!"content"], [arg t!"digest" .rev], [one t!"reason" .text]⟩,
-   ⟨[t!"recall", t!"token"], [arg t!"tokenId" .rev],
+   ⟨[t!"recall", t!"content"], [arg t!"digest" .digest], [one t!"reason" .text]⟩,
+   ⟨[t!"recall", t!"payload"], [arg t!"digest" .digest], [one t!"reason" .text]⟩,
+   ⟨[t!"recall", t!"token"], [arg t!"tokenId" .digest],
       [one t!"expires" .number, one t!"reason" .text]⟩,
    ⟨[t!"push"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"pull"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
@@ -1410,9 +1419,9 @@ inductive Failure where
   the token does not cover, a fenced writer, a second write to a tag, a
   checkout into a directory that is not empty, a store opened read-only. -/
   | refused
-  /-- The operation lost to concurrent or divergent work: a ref moved under
-  the compare-and-swap, or a merge under policy `fail` found conflicts.
-  Running the command again may succeed. -/
+  /-- The operation lost to concurrent or divergent work: a WAL sequence slot
+  was already claimed (`If-None-Match: *`), a branch diverged, or a merge under
+  policy `fail` found conflicts. Running the command again may succeed. -/
   | conflict
   /-- A ref, commit, path, or object does not exist, or the token does not
   let the caller see it; the two are not told apart. -/
