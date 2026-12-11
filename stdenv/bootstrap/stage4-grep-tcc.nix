@@ -15,9 +15,11 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.grep.url;
-    sha256 = sources.grep.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.grep) url hash;
   };
 in
   builtins.derivation {
@@ -31,7 +33,10 @@ in
 
         export PATH="${bash}/bin:${tinycc}/bin:${posix-tools}/bin"
         CC="${tinycc}/bin/tcc"
-        SRC=${src}
+        ${lib.unpackPosixGz {
+          inherit posix-tools src;
+          topDir = "grep-${sources.grep.version}";
+        }}
 
         mkdir $out
         mkdir $out/bin

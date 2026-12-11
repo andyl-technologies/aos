@@ -16,9 +16,11 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.findutils.url;
-    sha256 = sources.findutils.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.findutils) url hash;
   };
 in
   builtins.derivation {
@@ -32,7 +34,10 @@ in
 
         export PATH="${bash}/bin:${tinycc}/bin:${posix-tools}/bin"
         CC="${tinycc}/bin/tcc"
-        SRC=${src}
+        ${lib.unpackPosixGz {
+          inherit posix-tools src;
+          topDir = "findutils-${sources.findutils.version}";
+        }}
 
         mkdir $out
         mkdir $out/bin

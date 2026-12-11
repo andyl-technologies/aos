@@ -23,6 +23,7 @@
   diffutils, # diffutils (stage 4)
   gawk, # GNU awk (stage 4)
   tar, # GNU tar (stage 4)
+  posix-tools,
   buildPlatform,
   ...
 }: let
@@ -30,9 +31,10 @@
   lib = import ./lib.nix;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.patch.url;
-    sha256 = sources.patch.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.patch) url hash;
   };
 in
   builtins.derivation {
@@ -76,8 +78,14 @@ in
         export PATH="$TMPDIR/wrappers:$PATH"
 
         # Copy source to writable directory
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        # patch-2.5.9.tar.gz stores 02775 setgid directory modes that tar-1.12-tcc
+        # attempts to chmod inside the unprivileged sandbox; posix-tools untar
+        # ignores setgid bits.
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "patch-${sources.patch.version}";
+          usePosixUntar = true;
+        }}
         cd $TMPDIR/src
 
         ${lib.freezeAutotoolsMtimes}

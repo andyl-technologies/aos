@@ -28,6 +28,7 @@
   gnumake, # Output of stage4-gnumake-tcc.nix
   gawk, # GNU awk (stage 4)
   tar, # GNU tar (stage 4)
+  posix-tools,
   buildPlatform,
   ...
 }: let
@@ -36,9 +37,10 @@
 
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.gcc.url;
-    sha256 = sources.gcc.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.gcc) url hash;
   };
 
   target = "i686-unknown-linux-gnu";
@@ -208,8 +210,10 @@ in
         export PATH="$TMPDIR/wrappers:$PATH"
 
         # ── Copy source to writable directory ─────────────────────────────
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "gcc-${sources.gcc.version}";
+        }}
         SRC=$TMPDIR/src
 
         # ── Apply Guix bootstrap patch ─────────────────────────────────────
