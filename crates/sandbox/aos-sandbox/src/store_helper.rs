@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
 
 use crate::rootfs::{is_mountpoint, parse_helper_args, read_stdin_json, with_idmap_fsuid};
-use crate::sys::mount_idmapped_bind;
+use crate::sys::{mount_idmapped_bind, openat2_beneath_no_symlinks};
 
 /// Parsed job payload for `aos-sbx-store sync`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,14 +174,40 @@ fn parse_optional_base_store_path(job: &Value) -> Result<Option<String>, (i32, S
     }
 }
 
-/// Reads optional base-required store roots from
-/// `<root_dir>/etc/aos-sandbox-roots`, validating each entry with
-/// [`valid_store_path`].
-fn read_base_roots(root_dir: &Path) -> Vec<String> {
-    let manifest = root_dir.join("etc/aos-sandbox-roots");
-    let Ok(raw) = fs::read_to_string(&manifest) else {
+const MAX_BASE_ROOTS_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Reads optional base-required store roots from `<lower_dir>/etc/aos-sandbox-roots`.
+///
+/// Always opens the manifest strictly from the host-verified read-only `lower`
+/// base tree using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS)` — never from the merged overlayfs root — so a
+/// sandbox guest cannot tamper with `/etc/aos-sandbox-roots` in its writable
+/// upper layer to mount arbitrary host `/nix/store` paths.
+#[must_use]
+pub fn read_base_roots(lower_dir: &Path) -> Vec<String> {
+    let Ok(fd) =
+        openat2_beneath_no_symlinks(lower_dir, "etc/aos-sandbox-roots", libc::O_RDONLY as u64)
+    else {
         return Vec::new();
     };
+    let file = File::from(fd);
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_BASE_ROOTS_MANIFEST_BYTES {
+        return Vec::new();
+    }
+
+    let mut raw = String::new();
+    if file
+        .take(MAX_BASE_ROOTS_MANIFEST_BYTES + 1)
+        .read_to_string(&mut raw)
+        .is_err()
+        || (raw.len() as u64) > MAX_BASE_ROOTS_MANIFEST_BYTES
+    {
+        return Vec::new();
+    }
+
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -218,9 +245,12 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()));
 
     // Merge user-requested roots with any runtime closures declared by the
-    // base root tree (`/etc/aos-sandbox-roots`, e.g. guest `systemd` and `nix`).
+    // read-only lower base root tree (`/etc/aos-sandbox-roots`, e.g. guest
+    // `systemd` and `nix`). Never read from merged `Runtime::Root`, which
+    // includes the guest-writable overlay upper layer.
+    let lower_dir = PathBuf::from(run_dir(id)).join("lower");
     let mut effective_desired = job.desired.clone();
-    for base_root in read_base_roots(&root_dir) {
+    for base_root in read_base_roots(&lower_dir) {
         if !effective_desired
             .iter()
             .any(|existing| existing == &base_root)
@@ -781,5 +811,51 @@ fn seed_local_nix_db(id: u64, closure_paths: &[String]) {
             let _ = stdin.write_all(&dump.stdout);
         }
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::read_base_roots;
+
+    #[test]
+    fn read_base_roots_parses_regular_manifest_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lower = tmp.path().join("lower");
+        let upper = tmp.path().join("upper");
+        fs::create_dir_all(lower.join("etc")).expect("mkdir lower/etc");
+        fs::create_dir_all(upper.join("etc")).expect("mkdir upper/etc");
+
+        let legitimate = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-systemd";
+        let injected = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-secret";
+        fs::write(
+            lower.join("etc/aos-sandbox-roots"),
+            format!("# comment\n{legitimate}\n{legitimate}\nnot-a-store-path\n"),
+        )
+        .expect("write lower manifest");
+        // Tampering with an upper layer manifest must have no effect on `read_base_roots(&lower)`.
+        fs::write(upper.join("etc/aos-sandbox-roots"), format!("{injected}\n"))
+            .expect("write upper manifest");
+
+        assert_eq!(read_base_roots(&lower), vec![legitimate.to_string()]);
+
+        // Symlink at `etc/aos-sandbox-roots` must be rejected by `RESOLVE_NO_SYMLINKS`.
+        let symlink_lower = tmp.path().join("symlink-lower");
+        fs::create_dir_all(symlink_lower.join("etc")).expect("mkdir symlink-lower/etc");
+        symlink(
+            upper.join("etc/aos-sandbox-roots"),
+            symlink_lower.join("etc/aos-sandbox-roots"),
+        )
+        .expect("create manifest symlink");
+        assert!(read_base_roots(&symlink_lower).is_empty());
+
+        // Symlinked `etc` directory must also be rejected.
+        let symlink_etc = tmp.path().join("symlink-etc");
+        fs::create_dir_all(&symlink_etc).expect("mkdir symlink-etc");
+        symlink(upper.join("etc"), symlink_etc.join("etc")).expect("create etc symlink");
+        assert!(read_base_roots(&symlink_etc).is_empty());
     }
 }
