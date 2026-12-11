@@ -672,17 +672,62 @@ pub(super) fn nar_proof(info: &aos_nar::info::NarInfo) -> Result<MirrorVerificat
     Ok(proof)
 }
 
-/// Copies a full verified surface through bounded storage-side controls.
+/// Copies a full verified surface through bounded storage-side controls under
+/// a freshly acquired durable `publish_leases` lease (`PUB-X1`).
 ///
 /// # Errors
-/// Returns an error for upstream trust failures, unsupported storage-side
-/// formats, current authority changes or unsettled effects. Failed attempts are
-/// visible in the mirror status; no Native source-body fallback is available.
+/// Returns an error for upstream trust failures, an active conflicting lease,
+/// unsupported storage-side formats, current authority changes, or unsettled
+/// effects. Failed attempts are visible in the mirror status; no Native
+/// source-body fallback is available.
 pub async fn sync_full_mirror(
     db: &std::sync::Arc<Database>,
     work: &std::sync::Arc<RemoteStorageWorkClient>,
     registry: &RegistryRecord,
 ) -> Result<super::MirrorSyncResult> {
+    let now = aos_hub_model::clock::now_unix_secs();
+    let lease_token = format!(
+        "mirror-sync:{}:{}",
+        registry.id,
+        uuid::Uuid::new_v4().simple()
+    );
+    if let Some(holder) = db
+        .acquire_publish_lease(registry.id, &lease_token, now)
+        .await?
+    {
+        anyhow::bail!("mirror publish lease is held by {holder}");
+    }
+    let result = sync_full_mirror_with_lease(db, work, registry, &lease_token, now).await;
+    if let Err(error) = db.release_publish_lease(registry.id, &lease_token).await {
+        tracing::warn!(
+            registry_id = registry.id,
+            lease_token = %lease_token,
+            error = %format!("{error:#}"),
+            "releasing hybrid mirror publish lease failed"
+        );
+    }
+    result
+}
+
+/// Copies a full verified surface through bounded storage-side controls while
+/// fenced by an already-acquired durable `publish_leases` lease (`PUB-X1`).
+///
+/// # Errors
+/// Returns an error when the lease is lost or expired, on upstream trust
+/// failures, unsupported storage-side formats, current authority changes, or
+/// unsettled effects.
+pub async fn sync_full_mirror_with_lease(
+    db: &std::sync::Arc<Database>,
+    work: &std::sync::Arc<RemoteStorageWorkClient>,
+    registry: &RegistryRecord,
+    lease_token: &str,
+    lease_now: i64,
+) -> Result<super::MirrorSyncResult> {
+    ensure!(
+        db.renew_publish_lease(registry.id, lease_token, lease_now)
+            .await?,
+        "mirror publish lease is not held by this worker"
+    );
     let source = db
         .registry_mirror(registry.id)
         .await?
@@ -778,24 +823,14 @@ pub async fn sync_full_mirror(
         copied += publish_group(db, work, leaves, &publication.publication_id).await?;
         copied += publish_group(db, work, narinfos, &publication.publication_id).await?;
         let pointer_phase: Result<usize> = async {
-            publication::begin_pointers(db, &publication, placement_id).await?;
+            publication::begin_pointers(db, &publication, placement_id, lease_token, lease_now)
+                .await?;
             let pointer_copied =
                 publish_group(db, work, pointers, &publication.publication_id).await?;
-            publication::finish(db, &publication, placement_id).await?;
+            publication::finish(db, &publication, placement_id, lease_token, lease_now).await?;
             Ok(pointer_copied)
         }
         .await;
-        if let Err(error) = db
-            .release_publish_lease(publication.registry_id, &publication.publication_id)
-            .await
-        {
-            tracing::warn!(
-                registry_id = publication.registry_id,
-                publication_id = %publication.publication_id,
-                error = %format!("{error:#}"),
-                "releasing mirror publish lease failed"
-            );
-        }
         copied += pointer_phase?;
         use aos_hub_service::fetch::SurfaceProvider as _;
         let provider = crate::storage_work::HybridSurfaceProvider::new(
@@ -824,7 +859,12 @@ pub async fn sync_full_mirror(
         })
     }
     .await;
-    if let Err(error) = &attempt {
+    if let Err(error) = &attempt
+        && db
+            .verify_publish_lease(registry.id, lease_token, lease_now)
+            .await
+            .unwrap_or(false)
+    {
         db.update_mirror_sync(
             registry.id,
             aos_hub_model::clock::now_unix_secs(),

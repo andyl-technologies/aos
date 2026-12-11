@@ -8,12 +8,12 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 use crate::backend::CheckedStatement;
 use crate::value::Value;
 
-use super::{row_to_cache_write_ticket, validate_key_bytes, CacheWriteTicketRecord, Database};
+use super::{CacheWriteTicketRecord, Database, row_to_cache_write_ticket, validate_key_bytes};
 
 /// Maximum proxy upload tickets admitted in one database transaction.
 pub const MAX_CACHE_WRITE_TICKET_ADMISSION_BATCH: usize = 256;
@@ -206,11 +206,22 @@ impl Database {
             }
         }
 
-        let statements = admissions
-            .iter()
-            .map(|admission| {
-                CheckedStatement::exact(
-                    "INSERT INTO cache_write_tickets
+        // PUB-A2 / hubRank: Lock `cache_gc_state` and advance its epoch first
+        // so bulk proxy ticket admission serializes against write-authority
+        // promotion/removal and invalidates stale GC plans under READ COMMITTED.
+        let mut statements = Vec::with_capacity(admissions.len() + 1);
+        statements.push(CheckedStatement::exact(
+            "UPDATE cache_gc_state
+             SET epoch = epoch + 1,
+                 epoch_owner_token = ?2,
+                 resource_version = resource_version + 1
+             WHERE cache_id = ?1",
+            vals![cache_id, admissions[0].ticket_id.as_str()],
+            1,
+        ));
+        statements.extend(admissions.iter().map(|admission| {
+            CheckedStatement::exact(
+                "INSERT INTO cache_write_tickets
                          (ticket_id, cache_id, object_key, declared_size, upload_kind,
                           placement_id, placement_resource_version,
                           placement_write_spec_version, binding_id,
@@ -256,23 +267,22 @@ impl Database {
                            AND object.cache_id = job.cache_id
                           WHERE job.cache_id = ?2 AND job.active_slot = 1
                             AND object.object_key = ?4)",
-                    vals![
-                        admission.ticket_id.as_str(),
-                        cache_id,
-                        placement_id,
-                        admission.object_key.as_str(),
-                        quota_org_id,
-                        expected_placement_resource_version,
-                        expected_binding_write_revision,
-                        expires_at,
-                        now,
-                        expected_write_credential_generation,
-                        admission.declared_size
-                    ],
-                    1,
-                )
-            })
-            .collect::<Vec<_>>();
+                vals![
+                    admission.ticket_id.as_str(),
+                    cache_id,
+                    placement_id,
+                    admission.object_key.as_str(),
+                    quota_org_id,
+                    expected_placement_resource_version,
+                    expected_binding_write_revision,
+                    expires_at,
+                    now,
+                    expected_write_credential_generation,
+                    admission.declared_size
+                ],
+                1,
+            )
+        }));
         self.backend.checked_batch(&statements).await
     }
 }

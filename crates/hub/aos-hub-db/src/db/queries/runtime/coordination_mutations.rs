@@ -190,18 +190,55 @@ impl Database {
         Ok(())
     }
 
+    /// Appends the owning surface coordination row lock in `hubRank` order
+    /// (`registries` for registries, `cache_gc_state` for caches) before any
+    /// `surface_write_authorities` mutation so write-authority transitions
+    /// serialize against publications and cache write tickets under
+    /// `READ COMMITTED` (`PUB-A2` / `PUB-J1`).
+    fn push_write_authority_surface_locks(
+        statements: &mut Vec<CheckedStatement>,
+        authority: &SurfaceWriteAuthorityRecord,
+    ) {
+        if let Some(registry_id) = authority.registry_id {
+            statements.push(
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+            );
+        }
+        if let Some(cache_id) = authority.cache_id {
+            // Lock `cache_gc_state` when initialized (`hubRank`: state before
+            // guarded tickets and authorities). A cache without `cache_gc_state`
+            // cannot admit any write ticket, so 0 affected rows is safe there.
+            statements.push(
+                Statement::new(
+                    "UPDATE cache_gc_state
+                     SET resource_version = resource_version
+                     WHERE cache_id = ?1",
+                    vals![cache_id],
+                )
+                .unchecked(),
+            );
+        }
+    }
+
     /// Requests promotion or credential rotation with an authority CAS.
     ///
     /// The candidate may equal the current placement when only the immutable
     /// binding revision changes. Serializes against in-flight registry
-    /// publications by locking the owning `registries` row first (`PUB-A2` /
-    /// `PUB-J1`), and also allows superseding a `failed` authority row with a
-    /// newly eligible candidate (`PUB-A3`).
+    /// publications and cache write tickets by locking the owning surface
+    /// coordination row (`registries` or `cache_gc_state`) first (`PUB-A2` /
+    /// `PUB-J1`), refuses promotion while any live publish lease or active OCI
+    /// publication exists (`PUB-A1`), and allows superseding a `failed`
+    /// authority row with a newly eligible candidate (`PUB-A3`).
     ///
     /// # Errors
     ///
-    /// Returns an error for a stale authority, an active publication or cache
-    /// write ticket, or an ineligible candidate.
+    /// Returns an error for a stale authority, an active publication, live
+    /// publish lease, active OCI publication, cache write ticket, or an
+    /// ineligible candidate.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_surface_write_promotion(
         &self,
@@ -226,16 +263,9 @@ impl Database {
                     "write authority is stale or the requested writer is ineligible",
                 )
             })?;
-        let mut statements = Vec::with_capacity(2);
-        if let Some(registry_id) = authority.registry_id {
-            statements.push(
-                Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                    vals![registry_id],
-                )
-                .expecting(1),
-            );
-        }
+        let now = unix_now();
+        let mut statements = Vec::with_capacity(3);
+        Self::push_write_authority_surface_locks(&mut statements, &authority);
         statements.push(
             Statement::new(
                 "UPDATE surface_write_authorities
@@ -276,7 +306,13 @@ impl Database {
                      (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
                AND NOT EXISTS (SELECT 1 FROM registry_publications pub
                  WHERE pub.registry_id = surface_write_authorities.registry_id
-                   AND pub.state IN ('preparing', 'writing_pointers'))",
+                   AND pub.state IN ('preparing', 'writing_pointers'))
+               AND NOT EXISTS (SELECT 1 FROM publish_leases pl
+                 WHERE pl.registry_id = surface_write_authorities.registry_id
+                   AND pl.deadline > ?8)
+               AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions ops
+                 WHERE ops.registry_id = surface_write_authorities.registry_id
+                   AND ops.state IN ('preparing', 'committing'))",
                 vals![
                     authority_id,
                     expected_incarnation_id,
@@ -285,7 +321,7 @@ impl Database {
                     placement_id,
                     expected_candidate_write_spec_version,
                     binding_write_revision,
-                    unix_now()
+                    now
                 ],
             )
             .expecting(1),
@@ -304,10 +340,14 @@ impl Database {
     ///
     /// Cancellation is itself reconciled under a new generation. Effective
     /// writes therefore remain fenced until the controller confirms the
-    /// restored tuple at that generation. A `failed` authority row may always
-    /// exit back to `pending` even if its previously observed writer has since
-    /// become ineligible (`PUB-A3`); confirmation still enforces full writer
-    /// eligibility before returning to `ready`.
+    /// restored tuple at that generation. When cancelling a promotion to a
+    /// different candidate placement, the cancelled candidate's placement
+    /// `resource_version` is incremented atomically so any stale writer pinned
+    /// to that candidate is durably fenced before the old writer returns
+    /// (`PUB-A4`). A `failed` authority row may always exit back to `pending`
+    /// even if its previously observed writer has since become ineligible
+    /// (`PUB-A3`); confirmation still enforces full writer eligibility before
+    /// returning to `ready`.
     ///
     /// # Errors
     ///
@@ -318,9 +358,19 @@ impl Database {
         authority_id: i64,
         expected_version: i64,
     ) -> Result<SurfaceWriteAuthorityRecord> {
-        let affected = self
-            .backend
-            .execute(
+        let authority = self
+            .surface_write_authority_by_id(authority_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "write authority has no observed writer or its resource version is stale"
+                )
+            })?;
+        let now = unix_now();
+        let mut statements = Vec::with_capacity(4);
+        Self::push_write_authority_surface_locks(&mut statements, &authority);
+        statements.push(
+            Statement::new(
                 "UPDATE surface_write_authorities
              SET desired_placement_id = observed_placement_id,
                  desired_write_spec_version = observed_write_spec_version,
@@ -351,12 +401,32 @@ impl Database {
                      AND br.writes_supported = 1 AND bo.state = 'valid'
                      AND (p.requires_conditional_writes = 0
                        OR br.conditional_writes_supported = 1)))",
-                &vals![authority_id, expected_version, unix_now()],
+                vals![authority_id, expected_version, now],
             )
-            .await?;
-        if affected != 1 {
-            bail!("write authority has no observed writer or its resource version is stale");
+            .expecting(1),
+        );
+        // PUB-A4: Fence the cancelled candidate placement's resource version
+        // when reverting to a distinct observed placement so no write pinned to
+        // the cancelled candidate can land after the old writer returns.
+        if authority
+            .observed_placement_id
+            .is_some_and(|observed| observed != authority.desired_placement_id)
+        {
+            statements.push(
+                Statement::new(
+                    "UPDATE surface_placements
+                     SET resource_version = resource_version + 1, updated_at = ?2
+                     WHERE id = ?1",
+                    vals![authority.desired_placement_id, now],
+                )
+                .expecting(1),
+            );
         }
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!(
+                "write authority has no observed writer or its resource version is stale"
+            )
+        })?;
         self.surface_write_authority_by_id(authority_id)
             .await?
             .context("cancelled write promotion disappeared")
@@ -1270,6 +1340,41 @@ impl Database {
         .await
     }
 
+    /// Confirms write authority after verifying an explicit old-writer fence
+    /// floor (`PUB-A1` / `PUB-A4`), optionally under a controller lease fence.
+    ///
+    /// Refuses confirmation unless `fenced_generation >= desired_generation`
+    /// and every active-writer fence (`publish_leases`, `registry_publications`,
+    /// `cache_write_tickets`, `oci_publication_sessions`) is clear.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `fenced_generation < desired_generation`, the
+    /// lease or authority CAS is stale, an active writer remains in flight, or
+    /// the database operation fails.
+    pub async fn confirm_surface_write_authority_after_fence(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        desired_generation: i64,
+        fenced_generation: i64,
+        fence: Option<&ControllerLeaseFence<'_>>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        if fenced_generation < desired_generation {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(
+                "write authority confirmation requires fencing the old writer at the desired generation",
+            )
+            .into());
+        }
+        self.confirm_surface_write_authority_inner(
+            authority_id,
+            expected_version,
+            desired_generation,
+            fence,
+        )
+        .await
+    }
+
     async fn confirm_surface_write_authority_inner(
         &self,
         authority_id: i64,
@@ -1285,11 +1390,13 @@ impl Database {
                     "write authority reconciliation CAS is stale or no longer eligible",
                 )
             })?;
+        let now = unix_now();
         let lock_authority = Statement::new(
             "UPDATE surface_write_authorities
              SET updated_at = updated_at
              WHERE id = ?1 AND resource_version = ?2 AND desired_generation = ?3
-               AND reconciliation_state = 'pending'",
+               AND reconciliation_state = 'pending'
+               AND (observed_generation IS NULL OR desired_generation > observed_generation)",
             vals![authority_id, expected_version, desired_generation],
         )
         .expecting(1);
@@ -1303,6 +1410,7 @@ impl Database {
                  resource_version = resource_version + 1, updated_at = ?4
              WHERE id = ?1 AND resource_version = ?2 AND desired_generation = ?3
                AND reconciliation_state = 'pending'
+               AND (observed_generation IS NULL OR desired_generation > observed_generation)
                AND EXISTS (SELECT 1 FROM surface_placements p
                  JOIN surface_placement_observations po ON po.placement_id = p.id
                  JOIN surface_placement_write_capabilities pc
@@ -1328,28 +1436,75 @@ impl Database {
                      (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
                AND NOT EXISTS (SELECT 1 FROM registry_publications pub
                  WHERE pub.registry_id = surface_write_authorities.registry_id
-                   AND pub.state IN ('preparing', 'writing_pointers'))",
-            vals![authority_id, expected_version, desired_generation, unix_now()],
+                   AND pub.state IN ('preparing', 'writing_pointers'))
+               AND NOT EXISTS (SELECT 1 FROM publish_leases pl
+                 WHERE pl.registry_id = surface_write_authorities.registry_id
+                   AND pl.deadline > ?4)
+               AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions ops
+                 WHERE ops.registry_id = surface_write_authorities.registry_id
+                   AND ops.state IN ('preparing', 'committing'))",
+            vals![authority_id, expected_version, desired_generation, now],
         )
         .expecting(1);
-        let mut statements = Vec::with_capacity(4);
+        let mut statements = Vec::with_capacity(7);
         if let Some(fence) = fence {
             statements.push(Self::controller_lease_guard_statement(fence)?);
         }
-        // Lock `registries` before `surface_write_authorities` to match the
-        // global lock order shared with publication creation and promotion
-        // requests under READ COMMITTED.
+        // Lock the owning surface state row (`registries` or `cache_gc_state`)
+        // before `surface_write_authorities` to match `hubRank` lock order
+        // shared with publication creation, cache write tickets, and promotion
+        // requests under READ COMMITTED (`PUB-A2` / `PUB-J1`).
+        Self::push_write_authority_surface_locks(&mut statements, &authority);
+        statements.push(lock_authority);
+        statements.push(mutation);
+        // PUB-A1: Durably fence the old writer before confirming promotion so
+        // no stale writer pinned to the prior generation/placement/epoch can
+        // land a write after the new writer is confirmed.
         if let Some(registry_id) = authority.registry_id {
             statements.push(
                 Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                    vals![registry_id],
+                    "DELETE FROM publish_leases
+                     WHERE registry_id = ?1 AND deadline <= ?2",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        if let Some(cache_id) = authority.cache_id {
+            statements.push(
+                Statement::new(
+                    "UPDATE cache_gc_state
+                     SET epoch = epoch + 1,
+                         topology_generation = topology_generation + 1,
+                         resource_version = resource_version + 1
+                     WHERE cache_id = ?1",
+                    vals![cache_id],
+                )
+                .unchecked(),
+            );
+        }
+        if let Some(old_placement_id) = authority.observed_placement_id
+            && old_placement_id != authority.desired_placement_id
+        {
+            statements.push(
+                Statement::new(
+                    "UPDATE surface_placements
+                     SET resource_version = resource_version + 1, updated_at = ?2
+                     WHERE id = ?1",
+                    vals![old_placement_id, now],
                 )
                 .expecting(1),
             );
         }
-        statements.push(lock_authority);
-        statements.push(mutation);
         self.backend.checked_batch(&statements).await.map_err(|_| {
             SurfaceWriteAuthorityMutationFailure::new(
                 "write authority reconciliation CAS is stale or no longer eligible",
@@ -1457,21 +1612,29 @@ impl Database {
         authority_id: i64,
         expected_version: i64,
     ) -> Result<SurfaceWriteAuthorityRecord> {
-        let affected = self
-            .backend
-            .execute(
+        let authority = self
+            .surface_write_authority_by_id(authority_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("write authority is not failed or its resource version is stale")
+            })?;
+        let mut statements = Vec::with_capacity(3);
+        Self::push_write_authority_surface_locks(&mut statements, &authority);
+        statements.push(
+            Statement::new(
                 "UPDATE surface_write_authorities
                  SET desired_generation = desired_generation + 1,
                      reconciliation_state = 'pending', reconciliation_error = NULL,
                      resource_version = resource_version + 1, updated_at = ?3
                  WHERE id = ?1 AND resource_version = ?2
                    AND reconciliation_state = 'failed'",
-                &vals![authority_id, expected_version, unix_now()],
+                vals![authority_id, expected_version, unix_now()],
             )
-            .await?;
-        if affected != 1 {
-            bail!("write authority is not failed or its resource version is stale");
-        }
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!("write authority is not failed or its resource version is stale")
+        })?;
         self.surface_write_authority_by_id(authority_id)
             .await?
             .context("retried write authority disappeared")
@@ -1481,9 +1644,11 @@ impl Database {
     ///
     /// The observed generation is part of the delete fence so a stale plan
     /// cannot erase a newly promoted or retried writer. Locks the owning
-    /// `registries` row first and refuses removal while a registry publication
-    /// is in `preparing` or `writing_pointers` (`PUB-A2` / `PUB-J1`).
-    /// Placement rows remain intact and may continue serving eligible reads.
+    /// surface coordination row (`registries` or `cache_gc_state`) first and
+    /// refuses removal while a registry publication, live publish lease, active
+    /// OCI publication, or cache write ticket is in flight (`PUB-A1` / `PUB-A2`
+    /// / `PUB-J1`). Placement rows remain intact and may continue serving
+    /// eligible reads.
     ///
     /// # Errors
     ///
@@ -1504,16 +1669,9 @@ impl Database {
         let Some(authority) = self.surface_write_authority_by_id(authority_id).await? else {
             return Ok(false);
         };
-        let mut statements = Vec::with_capacity(2);
-        if let Some(registry_id) = authority.registry_id {
-            statements.push(
-                Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                    vals![registry_id],
-                )
-                .expecting(1),
-            );
-        }
+        let now = unix_now();
+        let mut statements = Vec::with_capacity(3);
+        Self::push_write_authority_surface_locks(&mut statements, &authority);
         statements.push(
             Statement::new(
                 "DELETE FROM surface_write_authorities
@@ -1529,12 +1687,19 @@ impl Database {
                          (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
                    AND NOT EXISTS (SELECT 1 FROM registry_publications pub
                      WHERE pub.registry_id = surface_write_authorities.registry_id
-                       AND pub.state IN ('preparing', 'writing_pointers'))",
+                       AND pub.state IN ('preparing', 'writing_pointers'))
+                   AND NOT EXISTS (SELECT 1 FROM publish_leases pl
+                     WHERE pl.registry_id = surface_write_authorities.registry_id
+                       AND pl.deadline > ?5)
+                   AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions ops
+                     WHERE ops.registry_id = surface_write_authorities.registry_id
+                       AND ops.state IN ('preparing', 'committing'))",
                 vals![
                     authority_id,
                     expected_incarnation_id,
                     expected_version,
-                    expected_observed_generation
+                    expected_observed_generation,
+                    now
                 ],
             )
             .expecting(1),

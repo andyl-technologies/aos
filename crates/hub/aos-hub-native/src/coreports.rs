@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 
@@ -33,9 +33,9 @@ use aos_hub_db::db::Database;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_model::binding::BindingKind;
-use aos_hub_model::secret_version::validate_secret_version_ref;
 use aos_hub_model::secret_version::ResolvedSecretVersion;
 use aos_hub_model::secret_version::SecretVersionResolver;
+use aos_hub_model::secret_version::validate_secret_version_ref;
 use aos_hub_service::fetch as core_fetch;
 use aos_hub_service::ratelimit as core_rl;
 use aos_hub_service::reindex as core_reindex;
@@ -253,49 +253,48 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                                     .body(b"aos-conditional-write-probe".to_vec()),
                             )
                             .await
-                            {
-                                let first_status = first.status();
-                                statuses.insert(
-                                    "conditionalWriteCreateStatus".into(),
-                                    first_status.as_u16().into(),
-                                );
-                                if first_status.is_success() {
-                                    let second_now = aos_hub_model::clock::now_unix_secs();
-                                    if let Ok(second_url) =
-                                        surface.conditional_create_url(&cond_path, second_now)
-                                        && let Ok(second) = send_without_request_url(
-                                            self.client
-                                                .put(&second_url)
-                                                .header(reqwest::header::IF_NONE_MATCH, "*")
-                                                .body(b"aos-conditional-write-probe-2".to_vec()),
-                                        )
-                                        .await
-                                        {
-                                            let second_status = second.status();
-                                            statuses.insert(
-                                                "conditionalWriteConflictStatus".into(),
-                                                second_status.as_u16().into(),
-                                            );
-                                            conditional_writes_supported = second_status
-                                                == reqwest::StatusCode::PRECONDITION_FAILED;
-                                        }
-                                    // Best-effort cleanup; write-only credentials may lack
-                                    // DELETE permission, so cleanup status is informational.
-                                    if let Ok(delete_url) = surface.object_url(
-                                        S3Method::Delete,
-                                        &cond_path,
-                                        aos_hub_model::clock::now_unix_secs(),
+                        {
+                            let first_status = first.status();
+                            statuses.insert(
+                                "conditionalWriteCreateStatus".into(),
+                                first_status.as_u16().into(),
+                            );
+                            if first_status.is_success() {
+                                let second_now = aos_hub_model::clock::now_unix_secs();
+                                if let Ok(second_url) =
+                                    surface.conditional_create_url(&cond_path, second_now)
+                                    && let Ok(second) = send_without_request_url(
+                                        self.client
+                                            .put(&second_url)
+                                            .header(reqwest::header::IF_NONE_MATCH, "*")
+                                            .body(b"aos-conditional-write-probe-2".to_vec()),
                                     )
-                                        && let Ok(cleanup_status) =
-                                            self.send(reqwest::Method::DELETE, &delete_url).await
-                                        {
-                                            statuses.insert(
-                                                "conditionalWriteCleanupStatus".into(),
-                                                cleanup_status.as_u16().into(),
-                                            );
-                                        }
+                                    .await
+                                {
+                                    let second_status = second.status();
+                                    statuses.insert(
+                                        "conditionalWriteConflictStatus".into(),
+                                        second_status.as_u16().into(),
+                                    );
+                                    conditional_writes_supported =
+                                        second_status == reqwest::StatusCode::PRECONDITION_FAILED;
+                                }
+                                // Best-effort cleanup; write-only credentials may lack
+                                // DELETE permission, so cleanup status is informational.
+                                if let Ok(delete_url) = surface.object_url(
+                                    S3Method::Delete,
+                                    &cond_path,
+                                    aos_hub_model::clock::now_unix_secs(),
+                                ) && let Ok(cleanup_status) =
+                                    self.send(reqwest::Method::DELETE, &delete_url).await
+                                {
+                                    statuses.insert(
+                                        "conditionalWriteCleanupStatus".into(),
+                                        cleanup_status.as_u16().into(),
+                                    );
                                 }
                             }
+                        }
                     }
                     multipart_ok
                 } else {
@@ -1349,6 +1348,54 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         write_atomic(&contained, bytes).await
     }
 
+    fn supports_conditional_write(&self) -> bool {
+        true
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &core_sw::ConditionalWritePrecondition,
+    ) -> Result<core_sw::ConditionalWriteOutcome> {
+        let target = crate::fetch::safe_join(&self.root, path)
+            .with_context(|| format!("resolving surface path {path}"))?;
+        let contained = self.contained_target(&target).await?;
+        let _guard = crate::local_fs_delete::lock_object(&contained).await;
+        match precondition {
+            core_sw::ConditionalWritePrecondition::IfAbsent => {
+                if tokio::fs::try_exists(&contained)
+                    .await
+                    .with_context(|| format!("probing {}", contained.display()))?
+                {
+                    return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+                }
+            }
+            core_sw::ConditionalWritePrecondition::IfMatch(expected_etag) => {
+                let expected = core_sw::strong_if_match_etag(expected_etag)?;
+                let metadata = match tokio::fs::metadata(&contained).await {
+                    Ok(metadata) => metadata,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("reading identity for {}", contained.display())
+                        });
+                    }
+                };
+                let actual = core_sw::strong_if_match_etag(&crate::local_fs_delete::delete_etag(
+                    path, &metadata,
+                ))?;
+                if actual != expected {
+                    return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+                }
+            }
+        }
+        write_atomic(&contained, bytes).await?;
+        Ok(core_sw::ConditionalWriteOutcome::Written)
+    }
+
     async fn delete(&self, path: &str) -> Result<()> {
         let target = crate::fetch::safe_join(&self.root, path)
             .with_context(|| format!("resolving surface path {path}"))?;
@@ -1683,8 +1730,7 @@ async fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
 async fn sync_directory(path: &Path) -> Result<()> {
     let dir = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        aos_fs::sync_directory(&dir)
-            .with_context(|| format!("syncing directory {}", dir.display()))
+        aos_fs::sync_directory(&dir).with_context(|| format!("syncing directory {}", dir.display()))
     })
     .await
     .context("joining directory sync task")?
@@ -1954,8 +2000,7 @@ impl core_fetch::OriginFetch for ReqwestOriginFetch {
         // `Content-Range: bytes start-end/total` on a 206 gives both the served
         // range and the full size; a plain 200 carries the size in
         // `Content-Length` and serves the whole object.
-        
-        
+
         let (served, total) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let cr = resp
                 .headers()
@@ -1977,9 +2022,11 @@ impl core_fetch::OriginFetch for ReqwestOriginFetch {
             }
             (Some((cr.0, cr.1)), cr.2)
         } else {
-            (None, resp
-                .content_length()
-                .context("origin 200 without a Content-Length")?)
+            (
+                None,
+                resp.content_length()
+                    .context("origin 200 without a Content-Length")?,
+            )
         };
         // `reqwest::Error` satisfies `Body::from_stream`'s `Into<BoxError>` bound,
         // so the chunked body streams straight through with no re-wrapping.
@@ -2030,6 +2077,18 @@ async fn send_s3_request(
     range: Option<&str>,
     if_match: Option<&str>,
 ) -> Result<reqwest::Response> {
+    send_s3_request_conditional(http, method, raw_url, body, range, if_match, None).await
+}
+
+async fn send_s3_request_conditional(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    raw_url: &str,
+    body: Option<Vec<u8>>,
+    range: Option<&str>,
+    if_match: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<reqwest::Response> {
     let mut current = url::Url::parse(raw_url).context("invalid presigned S3 URL")?;
     let authenticated_origin = url_origin(&current);
     let mut redirects = 0_usize;
@@ -2041,6 +2100,9 @@ async fn send_s3_request(
         }
         if let Some(value) = if_match {
             request = request.header(reqwest::header::IF_MATCH, value);
+        }
+        if let Some(value) = if_none_match {
+            request = request.header(reqwest::header::IF_NONE_MATCH, value);
         }
         if let Some(bytes) = body.as_ref() {
             request = request.body(bytes.clone());
@@ -2168,8 +2230,7 @@ impl core_fetch::SurfaceFetch for S3Fetch {
                 status.as_u16(),
             ));
         }
-        
-        
+
         let (served, total) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let cr = resp
                 .headers()
@@ -2187,9 +2248,11 @@ impl core_fetch::SurfaceFetch for S3Fetch {
             }
             (Some((cr.0, cr.1)), cr.2)
         } else {
-            (None, resp
-                .content_length()
-                .context("s3 200 without a Content-Length")?)
+            (
+                None,
+                resp.content_length()
+                    .context("s3 200 without a Content-Length")?,
+            )
         };
         let strong_etag = resp
             .headers()
@@ -2264,17 +2327,18 @@ impl core_fetch::SurfaceFetch for S3Fetch {
         let mut paths = Vec::new();
         for key in keys {
             if let Some(relative) = self.surface.relative_from_key(&key)
-                && !relative.is_empty() {
-                    anyhow::ensure!(
-                        relative.starts_with(prefix),
-                        "S3 listing returned an object outside the requested prefix"
-                    );
-                    paths.push(relative);
-                    anyhow::ensure!(
-                        paths.len() <= limit,
-                        "S3 listing page exceeds the requested key limit"
-                    );
-                }
+                && !relative.is_empty()
+            {
+                anyhow::ensure!(
+                    relative.starts_with(prefix),
+                    "S3 listing returned an object outside the requested prefix"
+                );
+                paths.push(relative);
+                anyhow::ensure!(
+                    paths.len() <= limit,
+                    "S3 listing page exceeds the requested key limit"
+                );
+            }
         }
         paths.sort();
         paths.dedup();
@@ -2360,6 +2424,48 @@ impl core_sw::SurfaceWrite for S3Write {
             bail!("s3 PUT {path}: status {}", resp.status());
         }
         Ok(())
+    }
+
+    fn supports_conditional_write(&self) -> bool {
+        true
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &core_sw::ConditionalWritePrecondition,
+    ) -> Result<core_sw::ConditionalWriteOutcome> {
+        let url =
+            self.surface
+                .object_url(S3Method::Put, path, aos_hub_model::clock::now_unix_secs())?;
+        let (if_match, if_none_match) = match precondition {
+            core_sw::ConditionalWritePrecondition::IfAbsent => (None, Some("*")),
+            core_sw::ConditionalWritePrecondition::IfMatch(etag) => {
+                (Some(core_sw::strong_if_match_etag(etag)?), None)
+            }
+        };
+        let resp = send_s3_request_conditional(
+            &self.http,
+            reqwest::Method::PUT,
+            &url,
+            Some(bytes.to_vec()),
+            None,
+            if_match.as_deref(),
+            if_none_match,
+        )
+        .await
+        .with_context(|| format!("s3 conditional PUT {path}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(core_sw::ConditionalWriteOutcome::Written);
+        }
+        if status == reqwest::StatusCode::PRECONDITION_FAILED
+            || status == reqwest::StatusCode::CONFLICT
+        {
+            return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+        }
+        bail!("s3 conditional PUT {path}: status {status}");
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -2625,8 +2731,8 @@ mod multipart_tests {
 
     #[test]
     fn native_placement_io_retries_only_known_transient_kinds() {
-        use aos_hub_service::placement_read::classify_read_error;
         use aos_hub_service::placement_read::ReadFailureClass;
+        use aos_hub_service::placement_read::classify_read_error;
 
         for kind in [
             std::io::ErrorKind::Interrupted,
@@ -2736,10 +2842,11 @@ mod multipart_tests {
             .await
             .unwrap();
 
-        assert!(w
-            .complete_multipart(path, &upload_id, &[part])
-            .await
-            .is_err());
+        assert!(
+            w.complete_multipart(path, &upload_id, &[part])
+                .await
+                .is_err()
+        );
         assert!(!dir.path().join(path).exists());
         assert!(w.multipart_terminal_marker(&upload_id).exists());
         assert_eq!(
@@ -2760,10 +2867,11 @@ mod multipart_tests {
             .await
             .unwrap();
 
-        assert!(w
-            .complete_multipart(path, &upload_id, &[part])
-            .await
-            .is_err());
+        assert!(
+            w.complete_multipart(path, &upload_id, &[part])
+                .await
+                .is_err()
+        );
         assert_eq!(
             tokio::fs::read(dir.path().join(path)).await.unwrap(),
             b"payload"
@@ -2775,10 +2883,10 @@ mod multipart_tests {
     #[tokio::test]
     async fn http_relay_mailer_posts_json_and_bearer_token() {
         use aos_hub_service::auth::magic::Mailer as _;
+        use axum::Router;
         use axum::extract::State;
         use axum::http::{HeaderMap, StatusCode};
         use axum::routing::post;
-        use axum::Router;
         use std::sync::Mutex;
 
         let captured = Arc::new(Mutex::new(Vec::<(Option<String>, serde_json::Value)>::new()));
@@ -2841,10 +2949,10 @@ mod multipart_tests {
     #[tokio::test]
     async fn s3_credential_probe_detects_if_none_match_conditional_write_support() {
         use aos_hub_service::topology_probe::StorageCredentialProbeProvider as _;
+        use axum::Router;
         use axum::extract::{Request, State};
         use axum::http::StatusCode;
         use axum::response::IntoResponse;
-        use axum::Router;
         use std::collections::HashSet;
         use std::sync::Mutex;
 
@@ -2965,5 +3073,73 @@ mod multipart_tests {
             assert_eq!(result.conditional_writes_supported, enforce);
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn local_fs_write_conditional_enforces_if_absent_and_if_match() {
+        use core_sw::{ConditionalWriteOutcome, ConditionalWritePrecondition, SurfaceWrite as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = LocalFsWrite {
+            root: dir.path().to_path_buf(),
+            #[cfg(test)]
+            durability_failure: None,
+        };
+        let fetcher = crate::fetch::LocalFsFetch::new(dir.path());
+        assert!(writer.supports_conditional_write());
+
+        // PUB-P6: `IfAbsent` creates a new pointer and refuses a second creator.
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/v1\n",
+                    &ConditionalWritePrecondition::IfAbsent,
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::Written
+        );
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/stale\n",
+                    &ConditionalWritePrecondition::IfAbsent,
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::PreconditionFailed
+        );
+
+        // `IfMatch` succeeds with the current ETag and fails once a newer
+        // writer advances the file.
+        let etag_v1 = fetcher.strong_version("HEAD").await.unwrap().unwrap();
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/v2\n",
+                    &ConditionalWritePrecondition::IfMatch(etag_v1.clone()),
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::Written
+        );
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/clobber\n",
+                    &ConditionalWritePrecondition::IfMatch(etag_v1),
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::PreconditionFailed
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("HEAD")).unwrap(),
+            b"ref: refs/heads/v2\n"
+        );
     }
 }

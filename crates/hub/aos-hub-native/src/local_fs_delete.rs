@@ -198,7 +198,7 @@ async fn capture_or_resume(target: &Path, quarantine: &Path) -> Result<()> {
     }
 }
 
-fn delete_etag(path: &str, metadata: &std::fs::Metadata) -> String {
+pub(crate) fn delete_etag(path: &str, metadata: &std::fs::Metadata) -> String {
     if let Some(digest) = crate::fetch::LocalFsFetch::immutable_digest(path) {
         return format!("\"snapshot-sha256-{digest}\"");
     }

@@ -149,20 +149,20 @@ pub(super) async fn begin_pointers(
     db: &Database,
     publication: &RegistryPublicationRecord,
     placement_id: i64,
+    lease_token: &str,
+    at: i64,
 ) -> Result<()> {
     if publication.state == "ready" {
         return Ok(());
     }
-    let at = now();
-    // PUB-P1: Acquire the durable publish lease before entering
-    // `writing_pointers` so mirror pointer flips serialize against client,
-    // seed, and peer-replica publishers in SQL.
-    if let Some(holder) = db
-        .acquire_publish_lease(publication.registry_id, &publication.publication_id, at)
-        .await?
-    {
-        anyhow::bail!("mirror publish lease is held by {holder}");
-    }
+    // PUB-P1 / PUB-X1: Heartbeat and verify the durable mirror publish lease
+    // before entering `writing_pointers` so mirror pointer flips serialize
+    // against client, seed, and peer-replica mirror workers in SQL.
+    ensure!(
+        db.renew_publish_lease(publication.registry_id, lease_token, at)
+            .await?,
+        "mirror publish lease was lost or expired before pointer phase"
+    );
     let current = db
         .registry_publication(&publication.publication_id)
         .await?
@@ -179,7 +179,7 @@ pub(super) async fn begin_pointers(
                 "preparing",
                 "writing_pointers",
                 at,
-                Some(&publication.publication_id),
+                Some(lease_token),
             )
             .await?,
             "mirror pointer phase changed concurrently"
@@ -196,7 +196,7 @@ pub(super) async fn begin_pointers(
         placement
             .watermark_resource_version
             .context("mirror watermark missing")?,
-        now(),
+        at,
     )
     .await?;
     Ok(())
@@ -206,17 +206,23 @@ pub(super) async fn finish(
     db: &Database,
     publication: &RegistryPublicationRecord,
     placement_id: i64,
+    lease_token: &str,
+    at: i64,
 ) -> Result<()> {
     let current = db
         .registry_publication(&publication.publication_id)
         .await?
         .context("mirror publication disappeared")?;
     if current.state != "ready" {
+        ensure!(
+            db.renew_publish_lease(publication.registry_id, lease_token, at)
+                .await?,
+            "mirror publish lease was lost or expired before commit"
+        );
         let placement = db
             .surface_placement(placement_id)
             .await?
             .context("mirror writer disappeared")?;
-        let at = now();
         db.finalize_registry_pointer_advance(
             &publication.publication_id,
             placement_id,
@@ -236,7 +242,7 @@ pub(super) async fn finish(
             &publication.publication_id,
             state.resource_version,
             at,
-            Some(&publication.publication_id),
+            Some(lease_token),
         )
         .await?;
         return Ok(());

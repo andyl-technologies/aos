@@ -145,6 +145,9 @@ impl Database {
                        AND (owner.org_id IS NULL OR org.deleted_at IS NULL)
                        AND (owner.org_id = ?6
                          OR (owner.org_id IS NULL AND CAST(?6 AS BIGINT) IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.cache_id = ?2
+                       AND auth.reconciliation_state <> 'ready')
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
                      JOIN surface_objects object
                        ON object.id = job.surface_object_id
@@ -2101,6 +2104,9 @@ impl Database {
                        AND (owner.org_id IS NULL OR org.deleted_at IS NULL)
                        AND (owner.org_id = ?6
                          OR (owner.org_id IS NULL AND CAST(?6 AS BIGINT) IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.cache_id = ?2
+                       AND auth.reconciliation_state <> 'ready')
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
                      JOIN surface_objects object
                        ON object.id = job.surface_object_id
