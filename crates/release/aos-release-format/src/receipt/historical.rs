@@ -86,11 +86,7 @@ impl PublicationReceiptV1 {
         require_identifier(&self.release_id, "release id")?;
         require_identifier(&self.operation_id, "Hub operation id")?;
         registry_policy(&self.registry)?;
-        if !self.committed_at.ends_with('Z')
-            || humantime::parse_rfc3339(&self.committed_at).is_err()
-        {
-            bail!("publication receipt timestamp must be RFC 3339 UTC");
-        }
+        crate::validation::require_utc_rfc3339(&self.committed_at, "publication receipt timestamp")?;
         match (self.environment, self.staging_receipt_digest) {
             (HubEnvironment::Staging, None) | (HubEnvironment::Production, Some(_)) => Ok(()),
             (HubEnvironment::Staging, Some(_)) => {
@@ -142,22 +138,13 @@ impl QualificationReceiptV1 {
         }
         require_identifier(&self.policy_id, "qualification policy id")?;
         require_identifier(&self.authority_id, "qualification authority id")?;
-        if self.nonce.len() != 64
-            || !self
-                .nonce
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if !aos_core::digest::is_lower_hex_len(&self.nonce, 64) {
             bail!("qualification nonce must be 32 bytes of lowercase hexadecimal");
         }
         if self.result != Outcome::Passed {
             bail!("qualification receipt is not passing");
         }
-        if !self.qualified_at.ends_with('Z')
-            || humantime::parse_rfc3339(&self.qualified_at).is_err()
-        {
-            bail!("qualification timestamp must be RFC 3339 UTC");
-        }
+        crate::validation::require_utc_rfc3339(&self.qualified_at, "qualification timestamp")?;
         Ok(())
     }
 }

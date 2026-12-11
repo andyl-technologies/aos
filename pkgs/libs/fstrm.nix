@@ -1,12 +1,9 @@
 ##! fstrm — Frame Streams implementation in C
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  autoconf,
-  automake,
-  libtool,
+  buildPackages,
   m4,
   pkg-config,
   libevent,
@@ -14,7 +11,7 @@
 }: let
   version = "0.6.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "fstrm";
     smokeTest = lib.qualification.cCompileProbe {
@@ -48,38 +45,18 @@ in
       hash = "sha256-Tw960rdgEZxEGrpYJx6E3mg7PME4Uw0CcQiWZBhm4tI=";
     };
 
-    buildDeps = [gnumake autoconf automake libtool m4 pkg-config];
+    extraBuildDeps = [m4 pkg-config];
     runtimeDeps = [libevent openssl];
     propagatedDeps = [libevent];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd fstrm-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          export ACLOCAL_PATH="${libtool}/share/aclocal:${pkg-config}/share/aclocal''${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
-          autoreconf -fi
-          ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --enable-shared \
-            --enable-static
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    autoreconf = true;
+    dontDisableStatic = true;
+    preConfigure = ''
+      export ACLOCAL_PATH="${buildPackages.libtool}/share/aclocal:${buildPackages.pkg-config}/share/aclocal''${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+    '';
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
     ];
 
     checks = {

@@ -35,7 +35,7 @@
       }
     ];
   };
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  inherit (import ../../lib/testing/helpers.nix) rejects;
   unknownConstraintRejected = rejects (pkgs.lib.packagePlatform.normalize "unknown-constraint" (
     declaration
     // {

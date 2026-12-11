@@ -253,7 +253,6 @@ fn restore_with(command: &mut Command, state_directory: &Path) -> Result<()> {
         return Ok(());
     };
     let file = regular_file(&payload_path(&directory, payload)?)?;
-    let mut decoder = zstd::stream::read::Decoder::new(file)?;
     // Import's root listing goes to a private file, preventing a pipe deadlock
     // while the bounded export is streamed into the child.
     let output = tempfile::tempfile()?;
@@ -265,10 +264,18 @@ fn restore_with(command: &mut Command, state_directory: &Path) -> Result<()> {
         .spawn()?;
     let transfer = (|| -> Result<()> {
         let mut input = child.stdin.take().context("store import has no stdin")?;
-        let bytes = io::copy(
-            &mut decoder.by_ref().take(payload.export_bytes + 1),
+        let bytes = aos_archive::decompress_to_writer(
+            file,
             &mut input,
-        )?;
+            aos_archive::Codec::Zstd,
+            aos_archive::DecodeLimits::new(payload.export_bytes),
+        )
+        .map_err(|error| match error {
+            aos_archive::ArchiveError::ExceedsOutputLimit { .. } => {
+                anyhow::anyhow!("retained initrd export length changed")
+            }
+            other => anyhow::Error::new(other),
+        })?;
         ensure!(
             bytes == payload.export_bytes,
             "retained initrd export length changed"

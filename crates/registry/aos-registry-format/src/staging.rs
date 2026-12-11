@@ -240,11 +240,8 @@ impl StageRevision {
         if self.schema != STAGE_SCHEMA || self.revision == 0 || self.registry.is_empty() {
             bail!("invalid registry stage identity");
         }
-        if !matches!(self.commit.len(), 40 | 64)
-            || !self
-                .commit
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        if !(aos_core::digest::is_lower_hex_len(&self.commit, 40)
+            || aos_core::digest::is_lower_hex_len(&self.commit, 64))
         {
             bail!("invalid registry stage commit");
         }
@@ -286,10 +283,7 @@ impl StageRevision {
                 );
             }
             let hash = object.sha256.strip_prefix("sha256:").unwrap_or("");
-            if hash.len() != 64
-                || !hash
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            if !aos_core::digest::is_lower_hex_len(hash, 64)
                 || object.kind.is_empty()
                 || object.media_type.is_empty()
                 || object.media_type.chars().any(char::is_control)
@@ -346,12 +340,7 @@ pub fn is_immutable_stage_path(path: &str) -> bool {
         || (path.ends_with(".narinfo") && !path.contains('/'))
         || path
             .strip_prefix(crate::keymap::OCI_BLOB_KEY_PREFIX)
-            .is_some_and(|hash| {
-                hash.len() == 64
-                    && hash
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            })
+            .is_some_and(|hash| aos_core::digest::is_lower_hex_len(hash, 64))
 }
 
 mod pointer_bytes {

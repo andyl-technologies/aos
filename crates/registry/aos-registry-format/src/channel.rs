@@ -176,7 +176,9 @@ pub fn parse_partition_target(
 }
 
 fn validate_release_tag_object(object: &str) -> Result<()> {
-    if !matches!(object.len(), 40 | 64) || !object.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !(aos_core::digest::is_lower_hex_len(object, 40)
+        || aos_core::digest::is_lower_hex_len(object, 64))
+    {
         bail!("channel partition requires an exact release tag object id");
     }
     Ok(())

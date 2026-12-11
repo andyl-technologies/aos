@@ -3,7 +3,7 @@
 use crate::{native_state as state, process::run_native};
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Observation, validate_purpose_action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -104,10 +104,14 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             json!({})
         }
         "observe" => {
-            if invocation.action == Action::Remove {
-                json!({"status":if claim.is_some(){"retry-safe"}else{"absent"}})
+            let observation = if invocation.action == Action::Remove {
+                if claim.is_some() {
+                    Observation::RetrySafe
+                } else {
+                    Observation::Absent
+                }
             } else if !is_imported(&input.zpool, &input.pool)? {
-                json!({"status":"retry-safe"})
+                Observation::RetrySafe
             } else if exact(
                 &invocation.revision,
                 &input,
@@ -119,10 +123,11 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                     input.properties.keys().map(String::as_str),
                 )?,
             ) {
-                json!({"status":"current","outputs":{"pool":input.pool,"resource":invocation.id}})
+                Observation::Current(json!({"pool":input.pool,"resource":invocation.id}))
             } else {
-                json!({"status":"retry-safe"})
-            }
+                Observation::RetrySafe
+            };
+            observation.into_wire_json()
         }
         _ => bail!("unsupported pool action"),
     };

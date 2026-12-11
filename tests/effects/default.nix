@@ -78,50 +78,38 @@
     qualificationIdentity = import ./qualification-identity.nix {inherit pkgs;};
     configurationLower = import ./configuration-lower.nix {inherit lib pkgs;};
   };
-  # Force truth as well as evaluation: false regression predicates must fail.
-  checkAll = path: value:
-    if builtins.isAttrs value
-    then builtins.all (name: checkAll (path ++ [name]) value.${name}) (builtins.attrNames value)
-    else if value == true
-    then true
-    else throw "Native check '${builtins.concatStringsSep "." path}' failed.";
+  helpers = import ../../lib/testing/helpers.nix;
 in
-  assert checkAll [] checks;
-    pkgs.mkDerivation {
+  # Force truth as well as evaluation: false regression predicates must fail.
+  assert helpers.verifyAll "native check failed" [] checks;
+    helpers.mkPassCheck pkgs {
       pname = "aos-effect-module-checks";
-      version = "0";
-      src = null;
       buildDeps = [pkgs.python3 pkgs.systemd];
       runtimeDeps = [fixture initrdAccountSeed.serialization];
-      phases = [
-        {
-          name = "check";
-          script = ''
-            export PYTHONDONTWRITEBYTECODE=1
-            test -f ${initrdAccountSeed.serialization}/result
-            ${pkgs.python3}/bin/python3 ${../services}/native-handler.py ${../../pkgs/system/_systemd-abilities/service-handler.py} ${../../pkgs/system/_systemd-abilities/aos_service_resources.py} ${pkgs.aos-configuration-provider}/bin/aos-configuration-provider ${pkgs.systemd}/bin/systemd-analyze ${hostActivationInput} ${packageConvergenceInput} ${projectedServiceInput} ${projectedServiceUnits} ${../../pkgs/system/_systemd-abilities/aos_service_storage.py}
-            ${pkgs.python3}/bin/python3 ${../../pkgs/system/_systemd-abilities/bootstrap-provider-tests.py} ${../../pkgs/system/_systemd-abilities/bootstrap-provider.py} ${../../pkgs/system/_systemd-abilities/aos_service_resources.py}
-            ${pkgs.python3}/bin/python3 ${../services/native-flight-oracle.py} ${../fleet/native-reference-service-flights.py}
-            ${pkgs.python3}/bin/python3 ${../fleet/native-filesystem-firewall-oracles-self-test.py} ${../fleet/native-filesystem-firewall-oracles.py}
-            ${pkgs.python3}/bin/python3 ${../fleet/native-reference-filesystem-flights-self-test.py} ${../fleet/native-reference-filesystem-flights.py}
-            ${pkgs.python3}/bin/python3 ${../fleet/native-activation-evidence-self-test.py} ${../fleet/native-activation-evidence.py}
-            ${pkgs.python3}/bin/python3 ${../fleet/native-kubernetes-oracle-self-test.py} ${../fleet/native-kubernetes-oracle.py}
-            ${pkgs.python3}/bin/python3 ${./native-document-transport-test.py} ${../fleet/native-document-transport.py} ${../fleet/native-activation-flight.py} ${pkgs.bash}/bin/bash ${pkgs.coreutils}/bin
-            ${pkgs.python3}/bin/python3 ${./managed-paths-test.py} ${../../pkgs/system/_aos-host-policy/managed-paths.py}
-            ${pkgs.python3}/bin/python3 ${../build/composefs-directory-source.py} ${../../pkgs/system/build-composefs-dump.py}
-            ${pkgs.python3}/bin/python3 ${./host-store-seed-test.py} ${pkgs.bash}/bin/bash ${pkgs.coreutils} ${../../pkgs/boot/_aos-boot-preparations/aos-host-store-seed.sh} ${pkgs.nix}
-            ${pkgs.python3}/bin/python3 ${./mount-var-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-preparations/mount-var.sh}
-            ${pkgs.python3}/bin/python3 ${./mount-transaction-storage-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-storage/mount-transaction-storage.sh.in}
-            ${pkgs.python3}/bin/python3 ${./seal-transaction-storage-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-storage/seal-transaction-storage.sh.in}
-            ${pkgs.python3}/bin/python3 ${./seed-profile-reconciliation.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-preparations/aos-seed-profiles.sh} ${pkgs.coreutils}/bin ${pkgs.jq}/bin
-            ${pkgs.python3}/bin/python3 ${./network-handler-test.py} ${../../pkgs/system/_systemd-abilities/network-handler.py} ${pkgs.systemd}/lib/tmpfiles.d/systemd-resolve.conf
-            ${pkgs.python3}/bin/python3 ${../abilities/reference-nginx}/test-binding-handler.py
-            ${pkgs.python3}/bin/python3 ${../abilities/native-handler-interception}/self-test.py ${../abilities/native-handler-interception}/native-handler-interception.py
-            ${pkgs.python3}/bin/python3 ${../abilities/native-dependency-barrier}/self-test.py ${../abilities/native-dependency-barrier}/native-dependency-barrier.py
-            mkdir -p "$out"
-            echo PASS > "$out/result"
-            ln -s ${fixture}/fixture.json "$out/deployment.json"
-          '';
-        }
-      ];
+      extraCheck = ''
+        export PYTHONDONTWRITEBYTECODE=1
+        test -f ${initrdAccountSeed.serialization}/result
+        ${pkgs.python3}/bin/python3 ${../services}/native-handler.py ${../../pkgs/system/_systemd-abilities/service-handler.py} ${../../pkgs/system/_systemd-abilities/aos_service_resources.py} ${pkgs.aos-configuration-provider}/bin/aos-configuration-provider ${pkgs.systemd}/bin/systemd-analyze ${hostActivationInput} ${packageConvergenceInput} ${projectedServiceInput} ${projectedServiceUnits} ${../../pkgs/system/_systemd-abilities/aos_service_storage.py}
+        ${pkgs.python3}/bin/python3 ${../../pkgs/system/_systemd-abilities/bootstrap-provider-tests.py} ${../../pkgs/system/_systemd-abilities/bootstrap-provider.py} ${../../pkgs/system/_systemd-abilities/aos_service_resources.py}
+        ${pkgs.python3}/bin/python3 ${../services/native-flight-oracle.py} ${../fleet/native-reference-service-flights.py}
+        ${pkgs.python3}/bin/python3 ${../fleet/native-filesystem-firewall-oracles-self-test.py} ${../fleet/native-filesystem-firewall-oracles.py}
+        ${pkgs.python3}/bin/python3 ${../fleet/native-reference-filesystem-flights-self-test.py} ${../fleet/native-reference-filesystem-flights.py}
+        ${pkgs.python3}/bin/python3 ${../fleet/native-activation-evidence-self-test.py} ${../fleet/native-activation-evidence.py}
+        ${pkgs.python3}/bin/python3 ${../fleet/native-kubernetes-oracle-self-test.py} ${../fleet/native-kubernetes-oracle.py}
+        ${pkgs.python3}/bin/python3 ${./native-document-transport-test.py} ${../fleet/native-document-transport.py} ${../fleet/native-activation-flight.py} ${pkgs.bash}/bin/bash ${pkgs.coreutils}/bin
+        ${pkgs.python3}/bin/python3 ${./managed-paths-test.py} ${../../pkgs/system/_aos-host-policy/managed-paths.py}
+        ${pkgs.python3}/bin/python3 ${../build/composefs-directory-source.py} ${../../pkgs/system/build-composefs-dump.py}
+        ${pkgs.python3}/bin/python3 ${./host-store-seed-test.py} ${pkgs.bash}/bin/bash ${pkgs.coreutils} ${../../pkgs/boot/_aos-boot-preparations/aos-host-store-seed.sh} ${pkgs.nix}
+        ${pkgs.python3}/bin/python3 ${./mount-var-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-preparations/mount-var.sh}
+        ${pkgs.python3}/bin/python3 ${./mount-transaction-storage-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-storage/mount-transaction-storage.sh.in}
+        ${pkgs.python3}/bin/python3 ${./seal-transaction-storage-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-storage/seal-transaction-storage.sh.in}
+        ${pkgs.python3}/bin/python3 ${./seed-profile-reconciliation.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-preparations/aos-seed-profiles.sh} ${pkgs.coreutils}/bin ${pkgs.jq}/bin
+        ${pkgs.python3}/bin/python3 ${./network-handler-test.py} ${../../pkgs/system/_systemd-abilities/network-handler.py} ${pkgs.systemd}/lib/tmpfiles.d/systemd-resolve.conf
+        ${pkgs.python3}/bin/python3 ${../abilities/reference-nginx}/test-binding-handler.py
+        ${pkgs.python3}/bin/python3 ${../abilities/native-handler-interception}/self-test.py ${../abilities/native-handler-interception}/native-handler-interception.py
+        ${pkgs.python3}/bin/python3 ${../abilities/native-dependency-barrier}/self-test.py ${../abilities/native-dependency-barrier}/native-dependency-barrier.py
+      '';
+      postPass = ''
+        ln -s ${fixture}/fixture.json "$out/deployment.json"
+      '';
     }

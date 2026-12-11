@@ -1,8 +1,8 @@
 //! Handles hub signing key commands and their domain-specific request validation.
 
 use crate::cli::{
-    HubReviewedApplyArgs, HubSigningKeyCmd, HubSigningKeyEnrollCmd, HubSigningKeyRetireCmd,
-    HubSigningKeyRotateCmd, HubSigningKeyUsageCmd,
+    HubAccessArgs, HubPaginationArgs, HubReviewedApplyArgs, HubSigningKeyCmd,
+    HubSigningKeyEnrollCmd, HubSigningKeyRetireCmd, HubSigningKeyRotateCmd, HubSigningKeyUsageCmd,
 };
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::apply_topology_plan;
@@ -24,224 +24,250 @@ pub(super) async fn signing_key(printer: &Printer, command: &HubSigningKeyCmd) -
             access,
             scope,
             pagination,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListSigningKeysResponse>(
-                printer,
-                &client,
-                HubTopologyMethod::ListSigningKeys,
-                &hub_types::ListSigningKeysRequest {
-                    scope_key: scope.clone(),
-                    page_size: pagination.page_size.unwrap_or_default(),
-                    page_token: pagination.page_token.clone().unwrap_or_default(),
-                },
-            )
-            .await
-        }
+        } => signing_key_list(printer, access, scope, pagination).await,
         HubSigningKeyCmd::Show {
             access,
             scope,
             name,
+        } => signing_key_show(printer, access, scope, name).await,
+        HubSigningKeyCmd::Enroll { command } => signing_key_enroll(printer, command).await,
+        HubSigningKeyCmd::Rotate { command } => signing_key_rotate(printer, command).await,
+        HubSigningKeyCmd::Retire { command } => signing_key_retire(printer, command).await,
+        HubSigningKeyCmd::Usage { command } => signing_key_usage(printer, command).await,
+    }
+}
+
+async fn signing_key_list(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    scope: &str,
+    pagination: &HubPaginationArgs,
+) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    topology_read::<_, hub_types::ListSigningKeysResponse>(
+        printer,
+        &client,
+        HubTopologyMethod::ListSigningKeys,
+        &hub_types::ListSigningKeysRequest {
+            scope_key: scope.to_owned(),
+            page_size: pagination.page_size.unwrap_or_default(),
+            page_token: pagination.page_token.clone().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+async fn signing_key_show(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    scope: &str,
+    name: &str,
+) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    topology_read::<_, hub_types::SigningKeyResponse>(
+        printer,
+        &client,
+        HubTopologyMethod::GetSigningKey,
+        &hub_types::GetSigningKeyRequest {
+            scope_key: scope.to_owned(),
+            name: name.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn signing_key_enroll(printer: &Printer, command: &HubSigningKeyEnrollCmd) -> Result<()> {
+    match command {
+        HubSigningKeyEnrollCmd::Plan {
+            request,
+            scope,
+            name,
+            public_key_file,
+            public_key_fingerprint,
+            custody,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::SigningKeyResponse>(
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let mutation = retained_plan_mutation(&request.idempotency_key, None);
+            let public_key = read_signing_public_key(public_key_file)?;
+            topology_mutation::<
+                _,
+                hub_types::ApplyTopologyPlanRequest,
+                hub_types::SigningKeyResponse,
+                _,
+            >(
                 printer,
                 &client,
-                HubTopologyMethod::GetSigningKey,
-                &hub_types::GetSigningKeyRequest {
+                HubTopologyMethod::PlanEnrollSigningKey,
+                HubTopologyMethod::EnrollSigningKey,
+                &hub_types::PlanSigningKeyMutationRequest {
                     scope_key: scope.clone(),
                     name: name.clone(),
+                    public_key,
+                    public_key_fingerprint: public_key_fingerprint.clone(),
+                    custody: custody.clone(),
+                    expected_resource_version: String::new(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &mutation,
+                apply_topology_plan,
+            )
+            .await
+        }
+        HubSigningKeyEnrollCmd::Apply(apply) => {
+            apply_signing_key_mutation(
+                printer,
+                apply,
+                HubTopologyMethod::PlanEnrollSigningKey,
+                HubTopologyMethod::EnrollSigningKey,
+            )
+            .await
+        }
+    }
+}
+
+async fn signing_key_rotate(printer: &Printer, command: &HubSigningKeyRotateCmd) -> Result<()> {
+    match command {
+        HubSigningKeyRotateCmd::Plan {
+            request,
+            scope,
+            name,
+            public_key_file,
+            public_key_fingerprint,
+            custody,
+            if_version,
+        } => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let mutation =
+                retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
+            let public_key = read_signing_public_key(public_key_file)?;
+            topology_mutation::<
+                _,
+                hub_types::ApplyTopologyPlanRequest,
+                hub_types::SigningKeyResponse,
+                _,
+            >(
+                printer,
+                &client,
+                HubTopologyMethod::PlanRotateSigningKey,
+                HubTopologyMethod::RotateSigningKey,
+                &hub_types::PlanSigningKeyMutationRequest {
+                    scope_key: scope.clone(),
+                    name: name.clone(),
+                    public_key,
+                    public_key_fingerprint: public_key_fingerprint.clone(),
+                    custody: custody.clone(),
+                    expected_resource_version: if_version.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &mutation,
+                apply_topology_plan,
+            )
+            .await
+        }
+        HubSigningKeyRotateCmd::Apply(apply) => {
+            apply_signing_key_mutation(
+                printer,
+                apply,
+                HubTopologyMethod::PlanRotateSigningKey,
+                HubTopologyMethod::RotateSigningKey,
+            )
+            .await
+        }
+    }
+}
+
+async fn signing_key_retire(printer: &Printer, command: &HubSigningKeyRetireCmd) -> Result<()> {
+    match command {
+        HubSigningKeyRetireCmd::Plan {
+            request,
+            scope,
+            name,
+            if_version,
+        } => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let mutation =
+                retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
+            topology_mutation::<
+                _,
+                hub_types::ApplyTopologyPlanRequest,
+                hub_types::SigningKeyResponse,
+                _,
+            >(
+                printer,
+                &client,
+                HubTopologyMethod::PlanRetireSigningKey,
+                HubTopologyMethod::RetireSigningKey,
+                &hub_types::PlanRetireSigningKeyRequest {
+                    scope_key: scope.clone(),
+                    name: name.clone(),
+                    expected_resource_version: if_version.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &mutation,
+                apply_topology_plan,
+            )
+            .await
+        }
+        HubSigningKeyRetireCmd::Apply(apply) => apply_retire_signing_key(printer, apply).await,
+    }
+}
+
+async fn signing_key_usage(printer: &Printer, command: &HubSigningKeyUsageCmd) -> Result<()> {
+    match command {
+        HubSigningKeyUsageCmd::Show {
+            access,
+            consumer,
+            purpose,
+        } => {
+            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            topology_read::<_, hub_types::SigningKeyUsageResponse>(
+                printer,
+                &client,
+                HubTopologyMethod::GetSigningKeyUsage,
+                &hub_types::GetSigningKeyUsageRequest {
+                    consumer_stable_id: consumer.clone(),
+                    purpose: signing_purpose(purpose)?.to_string(),
                 },
             )
             .await
         }
-        HubSigningKeyCmd::Enroll { command } => match command {
-            HubSigningKeyEnrollCmd::Plan {
-                request,
-                scope,
-                name,
-                public_key_file,
-                public_key_fingerprint,
-                custody,
-            } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation = retained_plan_mutation(&request.idempotency_key, None);
-                let public_key = read_signing_public_key(public_key_file)?;
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::SigningKeyResponse,
-                    _,
-                >(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanEnrollSigningKey,
-                    HubTopologyMethod::EnrollSigningKey,
-                    &hub_types::PlanSigningKeyMutationRequest {
-                        scope_key: scope.clone(),
-                        name: name.clone(),
-                        public_key,
-                        public_key_fingerprint: public_key_fingerprint.clone(),
-                        custody: custody.clone(),
-                        expected_resource_version: String::new(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
-            }
-            HubSigningKeyEnrollCmd::Apply(apply) => {
-                apply_signing_key_mutation(
-                    printer,
-                    apply,
-                    HubTopologyMethod::PlanEnrollSigningKey,
-                    HubTopologyMethod::EnrollSigningKey,
-                )
-                .await
-            }
-        },
-        HubSigningKeyCmd::Rotate { command } => match command {
-            HubSigningKeyRotateCmd::Plan {
-                request,
-                scope,
-                name,
-                public_key_file,
-                public_key_fingerprint,
-                custody,
-                if_version,
-            } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-                let public_key = read_signing_public_key(public_key_file)?;
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::SigningKeyResponse,
-                    _,
-                >(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanRotateSigningKey,
-                    HubTopologyMethod::RotateSigningKey,
-                    &hub_types::PlanSigningKeyMutationRequest {
-                        scope_key: scope.clone(),
-                        name: name.clone(),
-                        public_key,
-                        public_key_fingerprint: public_key_fingerprint.clone(),
-                        custody: custody.clone(),
-                        expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
-            }
-            HubSigningKeyRotateCmd::Apply(apply) => {
-                apply_signing_key_mutation(
-                    printer,
-                    apply,
-                    HubTopologyMethod::PlanRotateSigningKey,
-                    HubTopologyMethod::RotateSigningKey,
-                )
-                .await
-            }
-        },
-        HubSigningKeyCmd::Retire { command } => match command {
-            HubSigningKeyRetireCmd::Plan {
-                request,
-                scope,
-                name,
-                if_version,
-            } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::SigningKeyResponse,
-                    _,
-                >(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanRetireSigningKey,
-                    HubTopologyMethod::RetireSigningKey,
-                    &hub_types::PlanRetireSigningKeyRequest {
-                        scope_key: scope.clone(),
-                        name: name.clone(),
-                        expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
-            }
-            HubSigningKeyRetireCmd::Apply(apply) => apply_retire_signing_key(printer, apply).await,
-        },
-        HubSigningKeyCmd::Usage { command } => match command {
-            HubSigningKeyUsageCmd::Show {
-                access,
-                consumer,
-                purpose,
-            } => {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                topology_read::<_, hub_types::SigningKeyUsageResponse>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::GetSigningKeyUsage,
-                    &hub_types::GetSigningKeyUsageRequest {
-                        consumer_stable_id: consumer.clone(),
-                        purpose: signing_purpose(purpose)?.to_string(),
-                    },
-                )
-                .await
-            }
-            HubSigningKeyUsageCmd::Plan {
-                request,
-                consumer,
-                purpose,
-                signing_key,
-                generation,
-                state,
-                if_version,
-            } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::SigningKeyUsageResponse,
-                    _,
-                >(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanSetSigningKeyUsage,
-                    HubTopologyMethod::SetSigningKeyUsage,
-                    &hub_types::PlanSigningKeyUsageRequest {
-                        consumer_stable_id: consumer.clone(),
-                        purpose: signing_purpose(purpose)?.to_string(),
-                        signing_key_stable_id: signing_key.clone(),
-                        signing_key_generation: generation.get(),
-                        state: state.clone(),
-                        expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
-            }
-            HubSigningKeyUsageCmd::Apply(apply) => apply_signing_key_usage(printer, apply).await,
-        },
+        HubSigningKeyUsageCmd::Plan {
+            request,
+            consumer,
+            purpose,
+            signing_key,
+            generation,
+            state,
+            if_version,
+        } => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let mutation =
+                retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
+            topology_mutation::<
+                _,
+                hub_types::ApplyTopologyPlanRequest,
+                hub_types::SigningKeyUsageResponse,
+                _,
+            >(
+                printer,
+                &client,
+                HubTopologyMethod::PlanSetSigningKeyUsage,
+                HubTopologyMethod::SetSigningKeyUsage,
+                &hub_types::PlanSigningKeyUsageRequest {
+                    consumer_stable_id: consumer.clone(),
+                    purpose: signing_purpose(purpose)?.to_string(),
+                    signing_key_stable_id: signing_key.clone(),
+                    signing_key_generation: generation.get(),
+                    state: state.clone(),
+                    expected_resource_version: if_version.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &mutation,
+                apply_topology_plan,
+            )
+            .await
+        }
+        HubSigningKeyUsageCmd::Apply(apply) => apply_signing_key_usage(printer, apply).await,
     }
 }
 

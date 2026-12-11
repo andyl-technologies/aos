@@ -3,8 +3,8 @@
 use std::{
     os::unix::fs::PermissionsExt as _,
     path::Path,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 use anyhow::{ensure, Result};
@@ -112,31 +112,26 @@ pub(super) fn validate(
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
     let output = directory.path().join("contract.json");
-    let mut child = Command::new(&executable)
+    let mut command = Command::new(&executable);
+    command
         .args(["copy-contract", "--report-file"])
         .arg(base.join(&selected.inputs.provider_report.path))
         .arg("--journal-directory")
         .arg(base.join(&selected.inputs.provider_journal))
         .arg("--output")
-        .arg(&output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        .arg(&output);
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(Duration::from_secs(60))
+        .max_stdout_bytes(0)
+        .max_stderr_bytes(0);
+    let run = aos_proc::run_bounded(command, &limits).map_err(|error| match error {
+        aos_proc::ProcError::Timeout { .. } => {
+            anyhow::anyhow!("Mirror offline provider projection exceeded bound")
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("Mirror offline provider projection exceeded bound");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+        other => anyhow::Error::new(other),
+    })?;
     ensure!(
-        status.success() && files::hash_installed(&executable)? == before,
+        run.status.success() && files::hash_installed(&executable)? == before,
         "Mirror actual provider journal projection refused or executable changed"
     );
     let bytes = files::private_bytes(&output, files::DOCUMENT_LIMIT)?;

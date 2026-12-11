@@ -3,16 +3,7 @@
   pkgs,
   lib,
 }: let
-  # Every fixture leaf is a checked boolean. Forcing an attribute set alone
-  # would allow a false policy check to silently produce a passing derivation.
-  verify = path: value:
-    if builtins.isAttrs value
-    then builtins.all (name: verify (path ++ [name]) value.${name}) (builtins.attrNames value)
-    else if builtins.isList value
-    then builtins.all (item: verify path item) value
-    else if value == true
-    then true
-    else throw "native check failed: ${builtins.concatStringsSep "." path}";
+  helpers = import ../../lib/testing/helpers.nix;
 
   fixture = path: let
     imported =
@@ -26,20 +17,11 @@
     else imported;
 
   suite = name: paths:
-    assert builtins.all (path: verify [name (builtins.baseNameOf path)] (fixture path)) paths;
-      pkgs.mkDerivation {
+  # Every fixture leaf is a checked boolean. Forcing an attribute set alone
+  # would allow a false policy check to silently produce a passing derivation.
+    assert builtins.all (path: helpers.verifyAll "native check failed" [name (builtins.baseNameOf path)] (fixture path)) paths;
+      helpers.mkPassCheck pkgs {
         pname = "aos-native-${name}-checks";
-        version = "0";
-        src = null;
-        phases = [
-          {
-            name = "check";
-            script = ''
-              mkdir -p "$out"
-              echo PASS > "$out/result"
-            '';
-          }
-        ];
       };
 in {
   # These fixtures retain only tiny authored package sources and inert payload

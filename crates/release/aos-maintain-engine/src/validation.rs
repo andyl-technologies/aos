@@ -1,7 +1,7 @@
 //! Exact planned gate execution with sanitized subprocesses and bounded logs.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
@@ -419,6 +419,10 @@ fn execute_gate(
             command.env(name, value);
         }
     }
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     let mut child = command
         .spawn()
         .with_context(|| format!("spawning planned gate {}", gate.id))?;
@@ -536,14 +540,7 @@ fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(arguments)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("running git {}", arguments.join(" ")))
+    crate::git::run_git(root, arguments)
 }
 
 fn git_status(root: &Path) -> Result<Vec<u8>> {
@@ -572,14 +569,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let run_git = |args: &[&str]| -> Result<()> {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()?;
+            let output = aos_proc::git::hermetic_git(root).args(args).output()?;
             assert!(output.status.success(), "git {args:?} failed: {output:?}");
             Ok(())
         };

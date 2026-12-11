@@ -22,6 +22,7 @@ aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-nix-cache.workspace = true
 aos-oci-types.workspace = true
+aos-proc = { workspace = true, features = ["tokio"] }
 aos-registry-authoring.workspace = true
 aos-registry-client.workspace = true
 aos-registry-format.workspace = true

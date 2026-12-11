@@ -15,28 +15,47 @@ use anyhow::{Context, Result, bail};
 use aos_registry_format::consumer::{FEATURE_IMAGE_ARTIFACT_CONTRACT_V1, PACKAGE_META_FORMAT};
 use std::collections::{BTreeSet, HashSet};
 
+/// Inputs used to construct or update one package TOML platform entry.
+pub(in crate::registry_ops) struct PackageTomlInput<'a> {
+    pub coordinate: crate::registry_ops::PackageCoordinate<'a>,
+    pub info: &'a StorePathInfo,
+    pub description: Option<&'a str>,
+    pub homepage: Option<&'a str>,
+    pub license: Option<&'a str>,
+    pub maintainer: Option<&'a str>,
+    pub sysroot: bool,
+    pub previous: Option<&'a str>,
+    pub image_infos: &'a [PublishedImage],
+    pub source_info: Option<&'a StorePathInfo>,
+}
+
 /// Build package TOML content, merging with existing content if present.
 ///
 /// A fresh file is rendered through the TOML value serializer; an existing
 /// file is parsed and the version/platform entry is upserted, preserving
 /// unrelated versions and platforms. Panics if an existing `versions` array
 /// entry is not a table.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::registry_ops) fn build_package_toml(
     existing: &str,
-    name: &str,
-    version: &str,
-    platform: &str,
-    info: &StorePathInfo,
-    description: Option<&str>,
-    homepage: Option<&str>,
-    license: Option<&str>,
-    maintainer: Option<&str>,
-    sysroot: bool,
-    previous: Option<&str>,
-    image_infos: &[PublishedImage],
-    source_info: Option<&StorePathInfo>,
+    input: &PackageTomlInput<'_>,
 ) -> Result<String> {
+    let PackageTomlInput {
+        coordinate:
+            crate::registry_ops::PackageCoordinate {
+                name,
+                version,
+                platform,
+            },
+        info,
+        description,
+        homepage,
+        license,
+        maintainer,
+        sysroot,
+        previous,
+        image_infos,
+        source_info,
+    } = *input;
     let desc = description.context("package description is required")?;
     let lic = license.context("package license is required")?;
     let maint = maintainer.context("package maintainer is required")?;
@@ -272,24 +291,39 @@ pub(crate) fn record_named_output(
     toml::to_string_pretty(&document).context("serializing package TOML with supplemental output")
 }
 
+/// Native companion artifacts and declaration-derived resolution metadata to record.
+pub(crate) struct NativeArtifactsRecord<'a> {
+    pub deployment: &'a aos_registry_format::consumer::NativeArtifactMeta,
+    pub documentation: Option<&'a aos_registry_format::consumer::NativeArtifactMeta>,
+    pub qualification: Option<&'a aos_registry_format::consumer::NativeArtifactMeta>,
+    pub version_requirement: Option<&'a str>,
+    pub os_version: Option<&'a str>,
+    pub dependencies: &'a [aos_deployment_format::model::ModuleDependency],
+}
+
 /// Records native artifacts and declaration-derived resolution metadata with their feature gate.
 ///
 /// # Errors
 /// Returns an error when the exact package coordinate is missing or malformed,
 /// an artifact locator is invalid, or feature gates cannot be merged.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_native_artifacts(
     existing: &str,
-    name: &str,
-    version: &str,
-    platform: &str,
-    deployment: &aos_registry_format::consumer::NativeArtifactMeta,
-    documentation: Option<&aos_registry_format::consumer::NativeArtifactMeta>,
-    qualification: Option<&aos_registry_format::consumer::NativeArtifactMeta>,
-    version_requirement: Option<&str>,
-    os_version: Option<&str>,
-    dependencies: &[aos_deployment_format::model::ModuleDependency],
+    coordinate: crate::registry_ops::PackageCoordinate<'_>,
+    record: &NativeArtifactsRecord<'_>,
 ) -> Result<String> {
+    let crate::registry_ops::PackageCoordinate {
+        name,
+        version,
+        platform,
+    } = coordinate;
+    let NativeArtifactsRecord {
+        deployment,
+        documentation,
+        qualification,
+        version_requirement,
+        os_version,
+        dependencies,
+    } = *record;
     aos_registry_format::native_dependencies::check_version_requirement(
         version,
         version_requirement,

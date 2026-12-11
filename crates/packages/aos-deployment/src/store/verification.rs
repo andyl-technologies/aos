@@ -4,11 +4,9 @@
 //! rooting or executing artifacts. Streaming hashes bound memory independently
 //! of payload size; all subprocesses have fixed deadlines and bounded errors.
 
-use std::io::Read;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use aos_core::Sha256Digest;
 use aos_nix::configure_aos_nix_store;
@@ -16,8 +14,8 @@ use aos_nix::configure_aos_nix_store;
 use crate::retention::AdmittedArtifact;
 
 const STORE_VERIFY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const STORE_VERIFY_ERROR_LIMIT: u64 = 64 * 1024;
-const STORE_VERIFY_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+const STORE_VERIFY_ERROR_LIMIT: usize = 64 * 1024;
+const STORE_VERIFY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Hashes the selected store object's serialized NAR and reports its size.
 ///
@@ -155,32 +153,41 @@ fn run_store_query(
 ) -> anyhow::Result<String> {
     use anyhow::{Context as _, bail};
 
-    let mut child = live_store_command(executable)?
-        .args(arguments)
-        .arg(store_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting nix-store {} {store_path}", arguments.join(" ")))?;
-    let Some(stdout) = child.stdout.take() else {
-        terminate_and_reap(&mut child);
-        bail!("nix-store query stdout was not piped");
+    let mut command = live_store_command(executable)?;
+    command.args(arguments).arg(store_path);
+
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(STORE_VERIFY_TIMEOUT)
+        .max_stdout_bytes(STORE_VERIFY_OUTPUT_LIMIT)
+        .max_stderr_bytes(STORE_VERIFY_ERROR_LIMIT)
+        .reject_on_overflow();
+
+    let output = match aos_proc::run_bounded(command, &limits) {
+        Ok(output) => output,
+        Err(aos_proc::ProcError::Timeout { .. }) => {
+            bail!(
+                "nix-store verification exceeded {} seconds",
+                STORE_VERIFY_TIMEOUT.as_secs()
+            );
+        }
+        Err(aos_proc::ProcError::OutputLimitExceeded { limit, .. }) => {
+            bail!("subprocess output exceeds {limit} bytes");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("starting nix-store {} {store_path}", arguments.join(" "))
+            });
+        }
     };
-    let output = thread::spawn(move || read_bounded(stdout, STORE_VERIFY_OUTPUT_LIMIT));
-    let process_result = wait_for_store_command(child);
-    let output_result = output
-        .join()
-        .map_err(|_| anyhow::anyhow!("nix-store stdout worker panicked"))?;
-    let (status, stderr) = process_result?;
-    let output = output_result?;
-    if !status.success() {
+
+    if !output.status.success() {
         bail!(
             "nix-store {} {store_path} failed: {}",
             arguments.join(" "),
-            String::from_utf8_lossy(&stderr).trim()
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    String::from_utf8(output).context("nix-store query output is not UTF-8")
+    String::from_utf8(output.stdout).context("nix-store query output is not UTF-8")
 }
 
 /// Hashes one object's NAR through the caller-selected Nix executable.
@@ -258,64 +265,6 @@ pub fn live_store_command(executable: Option<&Path>) -> anyhow::Result<Command> 
     }
 
     Ok(command)
-}
-
-fn wait_for_store_command(
-    mut child: std::process::Child,
-) -> anyhow::Result<(std::process::ExitStatus, Vec<u8>)> {
-    use anyhow::Context as _;
-
-    let Some(stderr) = child.stderr.take() else {
-        terminate_and_reap(&mut child);
-        anyhow::bail!("nix-store stderr was not piped");
-    };
-    let stderr = thread::spawn(move || read_bounded(stderr, STORE_VERIFY_ERROR_LIMIT));
-    let deadline = Instant::now() + STORE_VERIFY_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                break Err(anyhow::anyhow!(
-                    "nix-store verification exceeded {} seconds",
-                    STORE_VERIFY_TIMEOUT.as_secs()
-                ));
-            }
-            Err(source) => break Err(source).context("polling nix-store"),
-        }
-    };
-    if status.is_err() {
-        // Dropping Child does not terminate or reap it. Close the process before
-        // joining readers so every error path retains subprocess ownership.
-        terminate_and_reap(&mut child);
-    }
-    let stderr_result = stderr
-        .join()
-        .map_err(|_| anyhow::anyhow!("nix-store stderr worker panicked"))?;
-    let status = status?;
-    let mut stderr = stderr_result?;
-    if stderr.len() > STORE_VERIFY_ERROR_LIMIT as usize {
-        stderr.truncate(STORE_VERIFY_ERROR_LIMIT as usize);
-    }
-    Ok((status, stderr))
-}
-
-fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, std::io::Error> {
-    let capacity = usize::try_from(limit).unwrap_or(usize::MAX);
-    let (retained, truncated) = aos_core::io::read_bounded_draining(&mut reader, capacity)?;
-    if truncated {
-        return Err(std::io::Error::other(format!(
-            "subprocess output exceeds {limit} bytes"
-        )));
-    }
-    Ok(retained)
-}
-
-fn terminate_and_reap(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]

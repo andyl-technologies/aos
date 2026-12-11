@@ -211,7 +211,7 @@ pub(super) struct Opened {
     pub fresh: Rc<dyn Fn() -> Result<()>>,
     // The scope contains the exact key, pending SDK and capacity owners. It
     // remains attached to a handed-off stream until EOF or cancellation.
-    pub scope: Box<dyn std::any::Any>,
+    pub _scope: Box<dyn std::any::Any>,
 }
 
 pub(super) async fn open_closed<R: 'static>(
@@ -356,7 +356,7 @@ pub(super) async fn open_closed<R: 'static>(
     Ok(Opened {
         reader,
         fresh,
-        scope: Box::new(scope),
+        _scope: Box::new(scope),
     })
 }
 

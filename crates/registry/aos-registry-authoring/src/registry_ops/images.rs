@@ -72,18 +72,30 @@ struct ProducerImageInfo {
 
 const MAX_IMAGE_INFO_BYTES: u64 = 1024 * 1024;
 
+/// Store path metadata for an image artifact set and its projected disk/info outputs.
+pub(in crate::registry_ops) struct PublishedImageStorePaths {
+    pub payload: StorePathInfo,
+    pub disk: StorePathInfo,
+    pub info: StorePathInfo,
+}
+
 /// Validates generic artifact identities without interpreting provider fields.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::registry_ops) fn inspect_published_image(
     format: &str,
-    payload: StorePathInfo,
-    disk_store: StorePathInfo,
-    info_store: StorePathInfo,
     contract_schema: &str,
-    name: &str,
-    release: &str,
-    platform: &str,
+    coordinate: crate::registry_ops::PackageCoordinate<'_>,
+    stores: PublishedImageStorePaths,
 ) -> Result<PublishedImage> {
+    let crate::registry_ops::PackageCoordinate {
+        name,
+        version: release,
+        platform,
+    } = coordinate;
+    let PublishedImageStorePaths {
+        payload,
+        disk: disk_store,
+        info: info_store,
+    } = stores;
     validate_single_filename(format, "image format")?;
     if store_dir_from_store_path(&payload.path).is_none() {
         bail!("published image artifact set must be a canonical Nix store path");

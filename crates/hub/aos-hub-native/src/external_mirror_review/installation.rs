@@ -4,8 +4,8 @@ use std::{
     io::Read as _,
     os::unix::fs::MetadataExt as _,
     path::Path,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 use anyhow::{ensure, Context as _, Result};
@@ -66,68 +66,33 @@ fn query_deriver(observer: &Path, file: &TupleFile) -> Result<()> {
                 .any(|part| matches!(part, std::path::Component::ParentDir)),
         "Mirror installed tuple path or deriver differs"
     );
-    let mut child = Command::new(observer)
-        .args(["--query", "--deriver"])
-        .arg(&file.store_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let result = (|| -> Result<()> {
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("Mirror store observer has no output")?;
-        rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK)?;
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            ensure!(
-                Instant::now() < deadline,
-                "Mirror store observer exceeded bound"
-            );
-            match stdout.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    ensure!(
-                        bytes.len() + count <= 4096,
-                        "Mirror store observer output exceeds bound"
-                    );
-                    bytes.extend_from_slice(&buffer[..count]);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => return Err(error.into()),
-            }
+    let mut command = Command::new(observer);
+    command.args(["--query", "--deriver"]).arg(&file.store_path);
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(Duration::from_secs(10))
+        .max_stdout_bytes(4096)
+        .stdout_policy(aos_proc::CapturePolicy::Reject)
+        .max_stderr_bytes(0)
+        .stderr_policy(aos_proc::CapturePolicy::Truncate);
+    let output = aos_proc::run_bounded(command, &limits).map_err(|error| match error {
+        aos_proc::ProcError::Timeout { .. } => {
+            anyhow::anyhow!("Mirror store observer exceeded bound")
         }
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "Mirror store observer did not exit"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        ensure!(
-            status.success()
-                && std::str::from_utf8(&bytes)?.trim()
-                    == file
-                        .deriver
-                        .to_str()
-                        .context("Mirror deriver is not text")?,
-            "Mirror actual installed deriver differs from the retained tuple"
-        );
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
+        aos_proc::ProcError::OutputLimitExceeded { .. } => {
+            anyhow::anyhow!("Mirror store observer output exceeds bound")
+        }
+        other => anyhow::Error::new(other),
+    })?;
+    ensure!(
+        output.status.success()
+            && std::str::from_utf8(&output.stdout)?.trim()
+                == file
+                    .deriver
+                    .to_str()
+                    .context("Mirror deriver is not text")?,
+        "Mirror actual installed deriver differs from the retained tuple"
+    );
+    Ok(())
 }
 
 pub(super) fn selected_installed(

@@ -31,7 +31,6 @@ use std::path::Path;
 /// `--jobs` is zero, when entries are missing and `--fix` was not given
 /// (or pruned nothing), or when reading registry metadata or running the
 /// validation tasks fails.
-#[allow(clippy::too_many_arguments)]
 pub async fn validate(
     config: &ApmConfig,
     package: Option<&str>,
@@ -144,18 +143,18 @@ pub async fn validate(
 
     if missing == 0 {
         if printer.mode() == OutputMode::Json {
-            printer.json(&cache_validation_summary_json(
-                "ok",
+            printer.json(&cache_validation_summary_json(&CacheValidationSummary {
+                status: "ok",
                 package,
                 platform,
                 fix,
                 jobs,
-                mirrors.len(),
-                ok,
+                caches: mirrors.len(),
+                found: ok,
                 missing,
-                0,
-                &results,
-            ));
+                removed: 0,
+                results: &results,
+            }));
             return Ok(());
         }
         printer.success(&format!("All {ok} entries found in caches."));
@@ -171,18 +170,18 @@ pub async fn validate(
             bail!("{ok} found, {missing} missing; no matching registry entries removed.");
         }
         if printer.mode() == OutputMode::Json {
-            printer.json(&cache_validation_summary_json(
-                "fixed",
+            printer.json(&cache_validation_summary_json(&CacheValidationSummary {
+                status: "fixed",
                 package,
                 platform,
                 fix,
                 jobs,
-                mirrors.len(),
-                ok,
+                caches: mirrors.len(),
+                found: ok,
                 missing,
                 removed,
-                &results,
-            ));
+                results: &results,
+            }));
             return Ok(());
         }
         let noun = if removed == 1 { "entry" } else { "entries" };
@@ -222,35 +221,37 @@ struct CacheValidationResult {
     details: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cache_validation_summary_json(
-    status: &str,
-    package: Option<&str>,
-    platform: Option<&str>,
+struct CacheValidationSummary<'a> {
+    status: &'a str,
+    package: Option<&'a str>,
+    platform: Option<&'a str>,
     fix: bool,
     jobs: u32,
     caches: usize,
     found: u32,
     missing: u32,
     removed: usize,
-    results: &[CacheValidationResult],
-) -> serde_json::Value {
+    results: &'a [CacheValidationResult],
+}
+
+fn cache_validation_summary_json(summary: &CacheValidationSummary<'_>) -> serde_json::Value {
     serde_json::json!({
-        "status": status,
-        "package": package,
-        "platform": platform,
-        "fix": fix,
-        "jobs": jobs,
-        "caches": caches,
-        "checked": found + missing,
-        "found": found,
-        "missing": missing,
-        "missing_entries": results
+        "status": summary.status,
+        "package": summary.package,
+        "platform": summary.platform,
+        "fix": summary.fix,
+        "jobs": summary.jobs,
+        "caches": summary.caches,
+        "checked": summary.found + summary.missing,
+        "found": summary.found,
+        "missing": summary.missing,
+        "missing_entries": summary
+            .results
             .iter()
             .filter(|result| !result.found)
             .map(cache_validation_result_json)
             .collect::<Vec<_>>(),
-        "removed": removed,
+        "removed": summary.removed,
     })
 }
 
@@ -503,8 +504,12 @@ fn remove_missing_cache_entries_from_package(
     path: &Path,
     missing_store_paths: &HashSet<String>,
 ) -> Result<usize> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("reading package metadata {}", path.display()))?;
+    const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+    let content = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+    )
+    .with_context(|| format!("reading package metadata {}", path.display()))?;
     let mut toml_val: toml::Value =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
     let mut removed = 0usize;
@@ -582,8 +587,13 @@ fn remove_missing_cache_entries_from_package(
         if remove_package {
             fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
         } else {
-            fs::write(path, toml::to_string_pretty(&toml_val)?)
-                .with_context(|| format!("writing {}", path.display()))?;
+            let rendered = toml::to_string_pretty(&toml_val)?;
+            aos_fs::write_atomic(
+                path,
+                rendered.as_bytes(),
+                aos_fs::AtomicWriteOptions::new().mode(0o644),
+            )
+            .with_context(|| format!("writing {}", path.display()))?;
         }
     }
 
@@ -598,10 +608,7 @@ const MAX_NARINFO_BYTES: usize = 1024 * 1024;
 
 /// Reads a UTF-8 HTTP response body up to `max_bytes` without buffering an
 /// unbounded stream in memory.
-async fn read_bounded_utf8_body(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<String> {
+async fn read_bounded_utf8_body(response: reqwest::Response, max_bytes: usize) -> Result<String> {
     aos_http::body::read_utf8_capped(response, max_bytes as u64)
         .await
         .map_err(|error| match error {
@@ -764,7 +771,11 @@ mod bounded_body_tests {
         );
 
         let sized_over = serve_once(b"hello!".to_vec(), false).await;
-        let resp = client.get(&sized_over).send().await.expect("get sized over");
+        let resp = client
+            .get(&sized_over)
+            .send()
+            .await
+            .expect("get sized over");
         assert!(read_bounded_utf8_body(resp, 5).await.is_err());
 
         let chunked_over = serve_once(b"hello!".to_vec(), true).await;

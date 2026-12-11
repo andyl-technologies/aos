@@ -5,7 +5,7 @@
 //! symbolic link and checks exact bytes before using an input.
 
 use std::fs::File;
-use std::io::{Read as _, Seek as _};
+use std::io::Seek as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +13,6 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::digest::Sha256Digest;
 use rustix::fs::{Mode, OFlags, open, openat, readlinkat};
-use sha2::{Digest as _, Sha256};
 
 use crate::assembly::{AssemblyFileKind, AssemblyFileV1, AssemblyToolV1, UnsignedImageAssemblyV1};
 
@@ -412,20 +411,8 @@ fn validate_tool_file(tool: &AssemblyToolV1) -> Result<()> {
 }
 
 fn hash_reader(reader: &mut File) -> Result<(u64, Sha256Digest)> {
-    let mut hasher = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        size = size
-            .checked_add(u64::try_from(count)?)
-            .context("assembly input size overflow")?;
-        hasher.update(&buffer[..count]);
-    }
-    Ok((size, Sha256Digest::from_bytes(hasher.finalize().into())))
+    let (digest, size) = aos_core::io::hash_reader(reader)?;
+    Ok((size, digest))
 }
 
 fn same_snapshot(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {

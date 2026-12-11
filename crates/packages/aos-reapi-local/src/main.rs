@@ -72,18 +72,7 @@ async fn main() -> ExitCode {
     };
 
     let shutdown = async {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut stream) = sigterm {
-                    stream.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
+        let _ = aos_proc::signal::wait_for_shutdown_signal().await;
     };
 
     match serve_until(config, shutdown).await {

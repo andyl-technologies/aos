@@ -1,15 +1,13 @@
 //! Verified registry pack acquisition and decompression.
 
 use anyhow::{Context, Result, bail};
-use std::io::{BufReader, Read, Write};
+use aos_archive::{ArchiveError, DecodeLimits};
 use std::path::{Path, PathBuf};
 
 /// Compression level used for the zstd transport wrapper.
 pub const ZSTD_LEVEL: &str = "-22";
 /// Long-distance window used by producer and consumer.
 pub const ZSTD_LONG: &str = "27";
-
-#[cfg(test)]
 
 /// Generate a self-contained full pack over `release_commit`.
 ///
@@ -28,8 +26,6 @@ pub async fn full_pack(repo: &Path, release_commit: &str, out_dir: &Path) -> Res
         .await
         .context("full-pack task panicked")?
 }
-
-#[cfg(test)]
 
 /// Build a self-contained pack of everything reachable from `release_commit`
 /// with libgit2's pack builder and indexer, named `pack-<hash>.pack` after its
@@ -113,18 +109,25 @@ fn decompress_zstd_bounded(
     let source = std::fs::File::open(input)
         .with_context(|| format!("opening compressed pack {}", input.display()))?;
 
-    if let Some(dictionary) = dictionary {
-        let dictionary = std::fs::read(dictionary)
-            .with_context(|| format!("reading zstd dictionary {}", dictionary.display()))?;
-        let mut decoder =
-            zstd::stream::read::Decoder::with_dictionary(BufReader::new(source), &dictionary)
-                .context("initializing zstd dictionary decoder")?;
-        copy_bounded(&mut decoder, &mut temporary, maximum_bytes)?;
-    } else {
-        let mut decoder =
-            zstd::stream::read::Decoder::new(source).context("initializing zstd decoder")?;
-        copy_bounded(&mut decoder, &mut temporary, maximum_bytes)?;
-    }
+    let dict_bytes = match dictionary {
+        Some(dictionary) => Some(
+            std::fs::read(dictionary)
+                .with_context(|| format!("reading zstd dictionary {}", dictionary.display()))?,
+        ),
+        None => None,
+    };
+    aos_archive::decompress_zstd_with_dictionary(
+        source,
+        dict_bytes.as_deref(),
+        &mut temporary,
+        DecodeLimits::new(maximum_bytes),
+    )
+    .map_err(|error| match error {
+        ArchiveError::ExceedsOutputLimit { limit } => {
+            anyhow::anyhow!("decompressed pack exceeds {limit} byte limit")
+        }
+        other => anyhow::Error::new(other).context("decompressing zstd pack"),
+    })?;
 
     temporary
         .as_file_mut()
@@ -134,24 +137,6 @@ fn decompress_zstd_bounded(
         .persist(output)
         .map_err(|error| anyhow::anyhow!("installing decompressed pack: {error}"))?;
     Ok(())
-}
-
-fn copy_bounded(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
-    maximum_bytes: u64,
-) -> Result<u64> {
-    aos_core::io::copy_bounded(reader, writer, maximum_bytes).map_err(|error| match error {
-        aos_core::io::BoundedCopyError::ExceedsLimit { limit } => {
-            anyhow::anyhow!("decompressed pack exceeds {limit} byte limit")
-        }
-        aos_core::io::BoundedCopyError::Read(source) => {
-            anyhow::Error::new(source).context("decompressing zstd pack")
-        }
-        aos_core::io::BoundedCopyError::Write(source) => {
-            anyhow::Error::new(source).context("writing decompressed pack")
-        }
-    })
 }
 
 /// Complete a thin pack with bases from `repo`.

@@ -633,6 +633,18 @@ pub(super) fn fingerprint(graph: &CheckedModuleGraph, retire: &[String]) -> Resu
     Ok(aos_core::Sha256Digest::of_bytes(json::to_vec(&(graph.canonical_bytes()?, retire))?).hex())
 }
 
+pub(super) fn policy_fingerprint(
+    graph: &CheckedModuleGraph,
+    retire: &[String],
+    policy: ExecutionPolicy,
+) -> Result<String> {
+    let content = fingerprint(graph, retire)?;
+    if policy == ExecutionPolicy::Complete {
+        return Ok(content);
+    }
+    Ok(aos_core::Sha256Digest::of_bytes(json::to_vec(&(content, policy))?).hex())
+}
+
 #[cfg(test)]
 mod tests {
     use aos_module_format::graph::{InputOption, identity_key};
@@ -928,16 +940,4 @@ mod tests {
                 .is_err()
         );
     }
-}
-
-pub(super) fn policy_fingerprint(
-    graph: &CheckedModuleGraph,
-    retire: &[String],
-    policy: ExecutionPolicy,
-) -> Result<String> {
-    let content = fingerprint(graph, retire)?;
-    if policy == ExecutionPolicy::Complete {
-        return Ok(content);
-    }
-    Ok(aos_core::Sha256Digest::of_bytes(json::to_vec(&(content, policy))?).hex())
 }

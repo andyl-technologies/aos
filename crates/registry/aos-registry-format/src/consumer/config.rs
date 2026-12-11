@@ -29,7 +29,7 @@ pub struct RegistryConfig {
     pub priority: u32,
     /// Whether this registry participates in resolution and updates
     /// (default true).
-    #[serde(default = "default_true")]
+    #[serde(default = "aos_core::serde_helpers::default_true")]
     pub enabled: bool,
     /// Exact commit hash to pin to (mutually exclusive with branch/tag/version).
     #[serde(default)]
@@ -140,11 +140,6 @@ fn default_priority() -> u32 {
     500
 }
 
-/// Serde default for boolean fields that default to `true`.
-fn default_true() -> bool {
-    true
-}
-
 /// Producer-side internal static-cache staging policy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegistryCacheConfig {
@@ -172,7 +167,7 @@ impl RegistryCacheConfig {
 pub struct SigningConfig {
     /// Whether signature verification is enforced for this registry
     /// (default true; see the fail-closed note above).
-    #[serde(default = "default_true")]
+    #[serde(default = "aos_core::serde_helpers::default_true")]
     pub required: bool,
     /// Bootstrap trust anchor in `"name:Ed25519:base64key"` format.
     ///
@@ -375,7 +370,7 @@ pub struct RegistryFileInner {
     pub url: Option<String>,
     #[serde(default = "default_priority")]
     pub priority: u32,
-    #[serde(default = "default_true")]
+    #[serde(default = "aos_core::serde_helpers::default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub commit: Option<String>,

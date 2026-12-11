@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_core::Sha256Digest;
@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use super::{BoundaryEvent, BoundaryObserver};
 use crate::adapter::CancellationToken;
+use crate::provider::Deadline;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -53,10 +54,6 @@ impl SocketBoundaryObserver {
         Ok(Self { socket, timeout })
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "local transport deadlines never enter desired state or journal identities"
-    )]
     fn send(
         &self,
         event: &BoundaryEvent,
@@ -64,10 +61,10 @@ impl SocketBoundaryObserver {
         owner: u32,
         root_owner: u32,
     ) -> Result<()> {
-        let started = Instant::now();
+        let deadline = Deadline::from_duration(self.timeout)
+            .context("boundary observation deadline expired")?;
         let budget = Budget {
-            started,
-            timeout: self.timeout,
+            deadline,
             cancellation,
         };
         budget.remaining()?;
@@ -128,29 +125,20 @@ struct Acknowledgement {
 }
 
 struct Budget<'a> {
-    started: Instant,
-    timeout: Duration,
+    deadline: Deadline,
     cancellation: &'a CancellationToken,
 }
 
 impl Budget<'_> {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "local transport elapsed time only bounds instrumentation"
-    )]
     fn remaining(&self) -> Result<Duration> {
         ensure!(
             !self.cancellation.is_cancelled(),
             "boundary observation cancelled"
         );
         let remaining = self
-            .timeout
-            .checked_sub(self.started.elapsed())
+            .deadline
+            .remaining()
             .context("boundary observation deadline expired")?;
-        ensure!(
-            !remaining.is_zero(),
-            "boundary observation deadline expired"
-        );
         Ok(remaining.min(POLL_INTERVAL))
     }
 

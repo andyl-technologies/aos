@@ -18,7 +18,6 @@
 //! `/nix/store` is re-rooted onto the requested store dir so the published
 //! narinfos describe the paths consumers will actually install.
 
-
 mod closure_discovery;
 mod generate;
 mod static_gc;
@@ -135,7 +134,6 @@ pub(super) struct CachePathInfo {
     pub(super) deriver: Option<String>,
 }
 
-
 /// Upload a generated static cache directory to one destination.
 ///
 /// Pushes `nix-cache-info`, every top-level `*.narinfo`, and the canonical NAR
@@ -162,7 +160,9 @@ pub async fn upload_static_cache(
     let nars = referenced_nar_files(output_dir, &narinfos)?;
 
     #[cfg(unix)]
-    if let Some(coordinator) = cache.direct_coordinator(32, 0).await? {
+    if let Some(hub) = cache.as_hub_upload()
+        && let Some(coordinator) = hub.direct_coordinator(32, 0).await?
+    {
         use aos_hub_api::direct_upload::{
             DirectCapabilitiesTarget, DirectDependencyPhase, DirectUploadTarget,
         };
@@ -270,7 +270,9 @@ pub async fn upload_static_cache(
         .with_context(|| format!("reading {}", cache_info_path.display()))?;
     cache.put_cache_info(&cache_info).await?;
     #[cfg(unix)]
-    cache.finish_direct_uploads().await?;
+    if let Some(hub) = cache.as_hub_upload() {
+        hub.finish_direct_uploads().await?;
+    }
 
     printer.success(&format!("Uploaded static cache files to {upload_url}"));
     Ok(())
@@ -289,7 +291,6 @@ where
         .await
         .map(|_| ())
 }
-
 
 /// Upload a generated static cache to every destination URL.
 ///
@@ -343,9 +344,13 @@ pub async fn upload_static_cache_to_all(
 /// Returns an error when `registry.toml` cannot be read, parsed, or
 /// rewritten, or when its `[caches]` value is malformed.
 pub fn upsert_registry_cache(registry_dir: &Path, cache_url: &str, _priority: u32) -> Result<bool> {
+    const MAX_REGISTRY_TOML_BYTES: usize = 4 * 1024 * 1024;
     let path = registry_dir.join("registry.toml");
-    let content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let content = aos_fs::read_regular_to_string(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?;
     let mut value: TomlValue =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
 
@@ -382,8 +387,13 @@ pub fn upsert_registry_cache(registry_dir: &Path, cache_url: &str, _priority: u3
     }
 
     if changed {
-        std::fs::write(&path, toml::to_string_pretty(&value)?)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let rendered = toml::to_string_pretty(&value)?;
+        aos_fs::write_atomic(
+            &path,
+            rendered.as_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(changed)
 }
@@ -406,7 +416,6 @@ fn cache_stack_contains_endpoint(value: &TomlValue, expected: &str) -> bool {
 fn cache_endpoints_match(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
-
 
 #[cfg(test)]
 mod tests;

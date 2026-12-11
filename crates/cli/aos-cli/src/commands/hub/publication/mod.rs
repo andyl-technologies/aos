@@ -146,35 +146,6 @@ pub(crate) async fn upload_registry_publication(
     )
     .await
 }
-/// Delegates exact publication transfer to the shared registry adapter.
-///
-/// # Errors
-///
-/// Returns an error for credential, inventory, transfer, or publication failures.
-pub(crate) async fn prepare_registry_publication(
-    access: &HubAccessArgs,
-    direct_upload: &DirectUploadArgs,
-    registry: &str,
-    manifest: Option<&std::path::Path>,
-    root: &std::path::Path,
-    printer: &Printer,
-) -> Result<hub_types::RegistryPublication> {
-    hub_publication::prepare_registry_publication_with_options(
-        &PublicationAccess {
-            hub: access.hub.clone(),
-            token: access.token.clone(),
-        },
-        registry,
-        manifest,
-        root,
-        printer,
-        direct_upload::options(access, direct_upload),
-    )
-    .await
-}
-
-/// Re-exports shared descriptor-pinned inventory helpers for command consumers.
-pub(crate) use aos_registry_authoring::registry::hub_publication::inventory;
 
 #[cfg(test)]
 mod transport_tests;

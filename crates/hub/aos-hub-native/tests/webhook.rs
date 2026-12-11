@@ -16,7 +16,7 @@ use aos_hub_model::secret_version::SecretVersionResolver;
 use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{Database, DueDelivery};
-use aos_hub_native::domain::{Permission, Principal, Scope};
+use aos_hub_native::domain::{Permission, Principal};
 use aos_hub_native::server::{router, AppState};
 use aos_hub_native::webhook::{self, WebhookEvent};
 use axum::body::Body;

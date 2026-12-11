@@ -9,7 +9,7 @@ license.workspace = true
 # (sql, keymap, render, model) compile and test on the native host. The crate
 # is a workspace member, but only its pure modules build for the native target
 # — the worker glue (handlers, HubDb/R2/KV access, the indexer) is gated behind
-# `#[cfg(target_arch = "wasm32")]`, exactly like the sibling `aos-registry-spa`
+# `#[cfg(target_arch = "wasm32")]`, exactly like the sibling `aos-registry-web`
 # crate. Build the deployable wasm with
 # `cargo build -p aos-hub-worker --target wasm32-unknown-unknown`.
 [lib]
@@ -88,8 +88,8 @@ worker = { version = "0.8", features = ["queue"] }
 worker-sys = "0.8"
 
 # The Worker serves the *same* shared Connect-JSON axum router as the native hub
-# (aos_hub_service::connect), bridged to the Workers runtime by hand (no
-# axum-cloudflare-adapter — no release tracks the worker version pinned here).
+# (aos_hub_service::connect), bridged directly to the Workers runtime over
+# `workers-rs` + `tower`.
 # axum types-only (default-features=false) is the wasm-clean config; tower's
 # ServiceExt::oneshot drives the Router; http builds the request/response at the
 # bridge boundary.

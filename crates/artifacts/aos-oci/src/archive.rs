@@ -5,17 +5,17 @@
 //! hard links, devices, duplicate paths, absolute paths, and parent traversal
 //! are rejected before any entry is unpacked.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Seek as _, SeekFrom, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use aos_archive::{DeterministicTarBuilder, SafeTarOptions, extract_tar_safe};
+use aos_fs::{Durability, OverwritePolicy, StagedFile};
 use aos_oci_types::{
     ImageIndex, MediaType, RepositoryName, Sha256Digest, Tag, to_canonical_json,
 };
 use serde::Serialize;
-use tar::{Builder, EntryType, Header};
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::layout::{
@@ -27,7 +27,6 @@ use crate::verify_layout;
 
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-const NORMALIZED_MTIME: u64 = 1;
 
 /// A directory-backed OCI layout, optionally owned by a temporary extraction.
 pub struct PreparedLayout {
@@ -77,55 +76,12 @@ pub fn prepare_layout(source: &Path) -> Result<PreparedLayout> {
 
     let temporary = tempfile::tempdir().context("creating OCI archive extraction directory")?;
     let file = File::open(source).with_context(|| format!("opening {}", source.display()))?;
-    let mut archive = tar::Archive::new(BufReader::new(file));
-    archive.set_preserve_permissions(false);
-    archive.set_preserve_ownerships(false);
-
-    let mut paths = BTreeSet::new();
-    let mut count = 0_usize;
-    let mut total = 0_u64;
-    for entry in archive.entries().context("reading OCI archive entries")? {
-        let mut entry = entry.context("reading OCI archive entry")?;
-        count = count
-            .checked_add(1)
-            .context("OCI archive entry count overflow")?;
-        ensure!(
-            count <= MAX_ARCHIVE_ENTRIES,
-            "OCI archive exceeds {MAX_ARCHIVE_ENTRIES} entries"
-        );
-
-        let entry_type = entry.header().entry_type();
-        ensure!(
-            matches!(entry_type, EntryType::Regular | EntryType::Directory),
-            "OCI archive contains a link or special entry"
-        );
-        let path = entry
-            .path()
-            .context("decoding OCI archive path")?
-            .into_owned();
-        validate_relative_path(&path)?;
-        ensure!(
-            paths.insert(path.clone()),
-            "OCI archive contains duplicate path {}",
-            path.display()
-        );
-
-        if entry_type == EntryType::Regular {
-            total = total
-                .checked_add(entry.size())
-                .context("OCI archive byte total overflow")?;
-            ensure!(
-                total <= MAX_ARCHIVE_BYTES,
-                "OCI archive exceeds the 64 GiB extraction limit"
-            );
-        }
-        ensure!(
-            entry
-                .unpack_in(temporary.path())
-                .context("unpacking OCI archive entry")?,
-            "OCI archive entry escaped the extraction root"
-        );
-    }
+    extract_tar_safe(
+        BufReader::new(file),
+        temporary.path(),
+        SafeTarOptions::new(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_BYTES),
+    )
+    .context("extracting OCI archive")?;
 
     Ok(PreparedLayout {
         root: temporary.path().to_path_buf(),
@@ -149,15 +105,25 @@ pub fn write_oci_archive(root: &Path, output: &Path) -> Result<()> {
     descriptors.dedup_by_key(|descriptor| descriptor.digest);
 
     atomic_tar(output, |builder| {
-        append_directory(builder, Path::new("blobs"))?;
-        append_directory(builder, Path::new("blobs/sha256"))?;
+        builder
+            .append_directory(Path::new("blobs"), 0o755)
+            .context("archiving directory blobs")?;
+        builder
+            .append_directory(Path::new("blobs/sha256"), 0o755)
+            .context("archiving directory blobs/sha256")?;
         for descriptor in &descriptors {
             let mut file = open_verified_blob(root, descriptor)?;
             let path = PathBuf::from("blobs/sha256").join(descriptor.digest.encoded());
-            append_reader(builder, &path, &mut file, descriptor.size, 0o644)?;
+            builder
+                .append_reader(&path, &mut file, descriptor.size, 0o644)
+                .with_context(|| format!("archiving {}", path.display()))?;
         }
-        append_bytes(builder, Path::new("index.json"), &index, 0o644)?;
-        append_bytes(builder, Path::new("oci-layout"), OCI_LAYOUT_MARKER, 0o644)?;
+        builder
+            .append_bytes(Path::new("index.json"), &index, 0o644)
+            .context("archiving index.json")?;
+        builder
+            .append_bytes(Path::new("oci-layout"), OCI_LAYOUT_MARKER, 0o644)
+            .context("archiving oci-layout")?;
         Ok(())
     })
 }
@@ -305,12 +271,20 @@ pub fn write_docker_archive(
 
     atomic_tar(output, |builder| {
         for (diff_hex, temporary, size) in &mut layer_files {
-            append_directory(builder, Path::new(diff_hex))?;
+            builder
+                .append_directory(Path::new(diff_hex), 0o755)
+                .with_context(|| format!("archiving directory {diff_hex}"))?;
             let layer_name = PathBuf::from(diff_hex.as_str()).join("layer.tar");
-            append_reader(builder, &layer_name, temporary.as_file_mut(), *size, 0o644)?;
+            builder
+                .append_reader(&layer_name, temporary.as_file_mut(), *size, 0o644)
+                .with_context(|| format!("archiving {}", layer_name.display()))?;
         }
-        append_bytes(builder, Path::new(&config_name), &config_bytes, 0o644)?;
-        append_bytes(builder, Path::new("manifest.json"), &manifest, 0o644)?;
+        builder
+            .append_bytes(Path::new(&config_name), &config_bytes, 0o644)
+            .with_context(|| format!("archiving {config_name}"))?;
+        builder
+            .append_bytes(Path::new("manifest.json"), &manifest, 0o644)
+            .context("archiving manifest.json")?;
         Ok(())
     })?;
 
@@ -342,87 +316,19 @@ fn validate_docker_repository_tag(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_relative_path(path: &Path) -> Result<()> {
-    ensure!(
-        !path.as_os_str().is_empty(),
-        "OCI archive contains an empty path"
-    );
-    ensure!(!path.is_absolute(), "OCI archive contains an absolute path");
-    for component in path.components() {
-        ensure!(
-            matches!(component, Component::Normal(_)),
-            "OCI archive path contains parent, root, or dot components"
-        );
-    }
-    Ok(())
-}
-
 fn atomic_tar(
     output: &Path,
-    populate: impl FnOnce(&mut Builder<&mut File>) -> Result<()>,
+    populate: impl FnOnce(&mut DeterministicTarBuilder<StagedFile>) -> Result<()>,
 ) -> Result<()> {
     let parent = output_parent(output);
     ensure!(parent.is_dir(), "archive output parent does not exist");
-    let mut staged = aos_fs::StagedFile::new(output, aos_fs::AtomicWriteOptions::new().mode(0o644))
+    let mut builder = DeterministicTarBuilder::create_staged(output, 0o644)
         .context("creating temporary archive")?;
-    {
-        let mut builder = Builder::new(staged.as_file_mut());
-        builder.mode(tar::HeaderMode::Deterministic);
-        populate(&mut builder)?;
-        builder.finish().context("finishing tar archive")?;
-    }
-    staged
-        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
+    populate(&mut builder)?;
+    builder
+        .finish_atomic(OverwritePolicy::Replace, Durability::Full)
         .with_context(|| format!("persisting archive to {}", output.display()))?;
     Ok(())
-}
-
-fn append_directory(builder: &mut Builder<&mut File>, path: &Path) -> Result<()> {
-    let mut header = normalized_header(0, 0o755, EntryType::Directory)?;
-    builder
-        .append_data(&mut header, path, std::io::empty())
-        .with_context(|| format!("archiving directory {}", path.display()))
-}
-
-fn append_bytes(
-    builder: &mut Builder<&mut File>,
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-) -> Result<()> {
-    let size = u64::try_from(bytes.len()).context("archive byte length conversion")?;
-    append_reader(builder, path, &mut &bytes[..], size, mode)
-}
-
-fn append_reader(
-    builder: &mut Builder<&mut File>,
-    path: &Path,
-    reader: &mut impl std::io::Read,
-    size: u64,
-    mode: u32,
-) -> Result<()> {
-    let mut header = normalized_header(size, mode, EntryType::Regular)?;
-    builder
-        .append_data(&mut header, path, reader)
-        .with_context(|| format!("archiving {}", path.display()))
-}
-
-fn normalized_header(size: u64, mode: u32, entry_type: EntryType) -> Result<Header> {
-    let mut header = Header::new_gnu();
-    header.set_size(size);
-    header.set_mode(mode);
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_mtime(NORMALIZED_MTIME);
-    header.set_entry_type(entry_type);
-    header
-        .set_username("")
-        .context("setting empty tar username")?;
-    header
-        .set_groupname("")
-        .context("setting empty tar group name")?;
-    header.set_cksum();
-    Ok(header)
 }
 
 fn output_parent(path: &Path) -> &Path {
@@ -446,7 +352,7 @@ mod tests {
 
     #[test]
     fn archive_path_validation_rejects_every_escape_shape() {
-        assert!(validate_relative_path(Path::new("blobs/sha256/abc")).is_ok());
+        assert!(aos_archive::validate_relative_path(Path::new("blobs/sha256/abc")).is_ok());
         for path in [
             "",
             ".",
@@ -454,7 +360,10 @@ mod tests {
             "/index.json",
             "blobs/../index.json",
         ] {
-            assert!(validate_relative_path(Path::new(path)).is_err(), "{path}");
+            assert!(
+                aos_archive::validate_relative_path(Path::new(path)).is_err(),
+                "{path}"
+            );
         }
     }
 }

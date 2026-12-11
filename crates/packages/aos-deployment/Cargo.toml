@@ -13,6 +13,7 @@ aos-deployment-format.workspace = true
 aos-module-format.workspace = true
 aos-nar.workspace = true
 aos-nix.workspace = true
+aos-proc.workspace = true
 aos-registry-format.workspace = true
 aos-release-format.workspace = true
 anyhow.workspace = true

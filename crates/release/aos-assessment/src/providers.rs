@@ -384,49 +384,9 @@ pub fn sanitize_summary(raw: &str) -> String {
 /// are rejected.
 #[must_use]
 pub fn parse_rfc3339_timestamp(raw: &str) -> Option<Timestamp> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 20 || (bytes[10] != b'T' && bytes[10] != b't') {
-        return None;
-    }
-
-    let (body, offset_secs) = if matches!(bytes[bytes.len() - 1], b'Z' | b'z') {
-        (&trimmed[..trimmed.len() - 1], 0_i64)
-    } else if bytes.len() >= 25 {
-        let tz_start = bytes.len() - 6;
-        let tz = &bytes[tz_start..];
-        let sign: i64 = match tz[0] {
-            b'+' => 1,
-            b'-' => -1,
-            _ => return None,
-        };
-        if tz[3] != b':'
-            || !tz[1].is_ascii_digit()
-            || !tz[2].is_ascii_digit()
-            || !tz[4].is_ascii_digit()
-            || !tz[5].is_ascii_digit()
-        {
-            return None;
-        }
-        let tz_hour = i64::from((tz[1] - b'0') * 10 + (tz[2] - b'0'));
-        let tz_minute = i64::from((tz[4] - b'0') * 10 + (tz[5] - b'0'));
-        if tz_hour >= 24 || tz_minute >= 60 {
-            return None;
-        }
-        (&trimmed[..tz_start], sign * (tz_hour * 3_600 + tz_minute * 60))
-    } else {
-        return None;
-    };
-
-    let mut normalized = String::with_capacity(body.len() + 1);
-    normalized.push_str(&body[..10]);
-    normalized.push('T');
-    normalized.push_str(&body[11..]);
-    normalized.push('Z');
-
-    let local_secs = i64::try_from(aos_core::time::parse_rfc3339_utc_secs(&normalized).ok()?).ok()?;
-    let utc_secs = u64::try_from(local_secs.checked_sub(offset_secs)?).ok()?;
-    Timestamp::from_unix_seconds(utc_secs).ok()
+    let utc_secs = aos_core::time::parse_rfc3339_secs(raw.trim()).ok()?;
+    let unix_secs = u64::try_from(utc_secs).ok()?;
+    Timestamp::from_unix_seconds(unix_secs).ok()
 }
 
 /// Parses a decimal CVSS score string or JSON number into integer tenths (0..=100) without floats.

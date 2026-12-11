@@ -1,7 +1,13 @@
 //! Native apply, observation, reconfiguration, and removal checks.
 
-use super::*;
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+use aos_activation::activation::Action;
+use serde_json::json;
 use tempfile::TempDir;
+
+use super::*;
 
 fn fixture() -> (TempDir, NativeFilesystem) {
     let directory = tempfile::tempdir().unwrap();

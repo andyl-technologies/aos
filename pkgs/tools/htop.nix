@@ -1,12 +1,8 @@
 ##! htop — Interactive process viewer
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  autoconf,
-  automake,
-  libtool,
-  gnumake,
   pkg-config,
   ncurses,
   libcap,
@@ -16,7 +12,7 @@
 }: let
   version = "3.5.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "htop";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -44,57 +40,33 @@ in
       hash = "sha256-7fJe4CClJj/7757vWowUOSv3Tniz1ci8ZNk0PdmoJgU=";
     };
 
-    buildDeps = [autoconf automake libtool gnumake pkg-config];
+    extraBuildDeps = [pkg-config];
     runtimeDeps = [ncurses libcap libnl lm-sensors systemd];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd htop-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          sed -i 's|/usr/include/libnl3|${libnl}/include/libnl3|' configure.ac
-          sed -i \
-            -e 's|libnl-3.so|${libnl}/lib/libnl-3.so|' \
-            -e 's|libnl-genl-3.so|${libnl}/lib/libnl-genl-3.so|' \
-            linux/LibNl.c
-          sed -i \
-            's|"libsensors.so"|"${lm-sensors}/lib/libsensors.so"|' \
-            linux/LibSensors.c
-          sed -i \
-            's|"libsystemd.so.0"|"${systemd}/lib/libsystemd.so.0"|' \
-            linux/SystemdMeter.c
-          autoreconf -fi
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix="$out" \
-            --sysconfdir=/etc \
-            --enable-unicode \
-            --enable-affinity \
-            --enable-capabilities \
-            --enable-delayacct \
-            --enable-sensors
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    autoreconf = true;
+    dontDisableStatic = true;
+    postPatch = ''
+      sed -i 's|/usr/include/libnl3|${libnl}/include/libnl3|' configure.ac
+      sed -i \
+        -e 's|libnl-3.so|${libnl}/lib/libnl-3.so|' \
+        -e 's|libnl-genl-3.so|${libnl}/lib/libnl-genl-3.so|' \
+        linux/LibNl.c
+      sed -i \
+        's|"libsensors.so"|"${lm-sensors}/lib/libsensors.so"|' \
+        linux/LibSensors.c
+      sed -i \
+        's|"libsystemd.so.0"|"${systemd}/lib/libsystemd.so.0"|' \
+        linux/SystemdMeter.c
+    '';
+
+    configureFlags = [
+      "--sysconfdir=/etc"
+      "--enable-unicode"
+      "--enable-affinity"
+      "--enable-capabilities"
+      "--enable-delayacct"
+      "--enable-sensors"
     ];
 
     checks = {

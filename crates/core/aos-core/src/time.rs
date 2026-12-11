@@ -167,6 +167,80 @@ pub fn parse_rfc3339_utc_secs(input: &str) -> std::result::Result<u64, TimeError
     unix_secs_from_parts(year, month, day, hour, minute, second)
 }
 
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|z|±HH:MM)`)
+/// into signed UTC Unix epoch seconds, truncating any subsecond fractional
+/// digits.
+///
+/// Accepts uppercase or lowercase `T` and `Z`, optional fractional seconds,
+/// and numeric timezone offsets (`+HH:MM` / `-HH:MM` in `-23:59..=+23:59`)
+/// adjusted to UTC. Unlike [`parse_rfc3339_utc_secs`], pre-1970 timestamps are
+/// permitted and returned as negative epoch seconds.
+///
+/// # Errors
+///
+/// Returns [`TimeError::InvalidFormat`] when `raw` does not match RFC 3339
+/// syntax, [`TimeError::OutOfRange`] when calendar date, time-of-day, or
+/// timezone offset fields are out of bounds, or [`TimeError::Overflow`] if the
+/// resulting epoch second count overflows `i64`.
+pub fn parse_rfc3339_secs(raw: &str) -> std::result::Result<i64, TimeError> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(TimeError::InvalidFormat);
+    }
+
+    let (fractional, offset_secs) = if matches!(bytes[bytes.len() - 1], b'Z' | b'z') {
+        (&bytes[19..bytes.len() - 1], 0_i64)
+    } else if bytes.len() >= 25 && matches!(bytes[bytes.len() - 6], b'+' | b'-') {
+        let tz_start = bytes.len() - 6;
+        let tz = &bytes[tz_start..];
+        if tz[3] != b':' {
+            return Err(TimeError::InvalidFormat);
+        }
+        let sign: i64 = if tz[0] == b'+' { 1 } else { -1 };
+        let tz_hour = parse_ascii_digits_checked(&tz[1..3])?;
+        let tz_minute = parse_ascii_digits_checked(&tz[4..6])?;
+        if tz_hour > 23 || tz_minute > 59 {
+            return Err(TimeError::OutOfRange);
+        }
+        let offset = sign * (tz_hour as i64 * 3_600 + tz_minute as i64 * 60);
+        (&bytes[19..tz_start], offset)
+    } else {
+        return Err(TimeError::InvalidFormat);
+    };
+
+    if !fractional.is_empty()
+        && (fractional.len() < 2
+            || fractional[0] != b'.'
+            || !fractional[1..].iter().all(u8::is_ascii_digit))
+    {
+        return Err(TimeError::InvalidFormat);
+    }
+
+    let year = parse_ascii_digits_checked(&bytes[0..4])?;
+    let month = parse_ascii_digits_checked(&bytes[5..7])?;
+    let day = parse_ascii_digits_checked(&bytes[8..10])?;
+    let hour = parse_ascii_digits_checked(&bytes[11..13])?;
+    let minute = parse_ascii_digits_checked(&bytes[14..16])?;
+    let second = parse_ascii_digits_checked(&bytes[17..19])?;
+
+    let local_secs = signed_unix_secs_from_parts(year, month, day, hour, minute, second)?;
+    local_secs.checked_sub(offset_secs).ok_or(TimeError::Overflow)
+}
+
+/// Reports whether `raw` is a valid RFC 3339 UTC timestamp with a strict
+/// uppercase `Z` suffix (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`, `1970-01-01` or
+/// later).
+#[must_use]
+pub fn is_valid_utc_rfc3339(raw: &str) -> bool {
+    parse_rfc3339_utc_secs(raw).is_ok()
+}
+
 /// Parses an exact `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp into Unix seconds.
 ///
 /// Validates calendar bounds including leap years and rejects pre-1970 dates,
@@ -227,6 +301,32 @@ fn unix_secs_from_parts(
     days_u64
         .checked_mul(86_400)
         .and_then(|secs| secs.checked_add(hour * 3_600 + minute * 60 + second))
+        .ok_or(TimeError::Overflow)
+}
+
+fn signed_unix_secs_from_parts(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> std::result::Result<i64, TimeError> {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return Err(TimeError::OutOfRange);
+    }
+    let year_i64 = i64::try_from(year).map_err(|_| TimeError::Overflow)?;
+    let month_u32 = u32::try_from(month).map_err(|_| TimeError::OutOfRange)?;
+    let day_u32 = u32::try_from(day).map_err(|_| TimeError::OutOfRange)?;
+    let max_day = days_in_month(year_i64, month_u32);
+    if day_u32 < 1 || day_u32 > max_day {
+        return Err(TimeError::OutOfRange);
+    }
+
+    let days = days_from_civil(year_i64, month_u32, day_u32);
+    let time_of_day = (hour * 3_600 + minute * 60 + second) as i64;
+    days.checked_mul(SECS_PER_DAY)
+        .and_then(|secs| secs.checked_add(time_of_day))
         .ok_or(TimeError::Overflow)
 }
 
@@ -384,6 +484,46 @@ mod tests {
         ] {
             assert!(
                 parse_rfc3339_utc_secs(invalid).is_err(),
+                "expected {invalid:?} to fail"
+            );
+            assert!(
+                !is_valid_utc_rfc3339(invalid),
+                "expected {invalid:?} to be invalid UTC RFC 3339"
+            );
+        }
+        assert!(is_valid_utc_rfc3339("2026-01-01T00:00:00Z"));
+        assert!(is_valid_utc_rfc3339("2026-01-01T00:00:00.123Z"));
+    }
+
+    #[test]
+    fn rfc3339_secs_handles_offsets_case_and_pre_epoch() {
+        let base = 1_773_576_000_i64; // 2026-03-15T12:00:00Z
+        assert_eq!(parse_rfc3339_secs("2026-03-15T12:00:00Z"), Ok(base));
+        assert_eq!(parse_rfc3339_secs("2026-03-15t12:00:00z"), Ok(base));
+        assert_eq!(parse_rfc3339_secs("2026-03-15T12:00:00.987Z"), Ok(base));
+        assert_eq!(parse_rfc3339_secs("2026-03-15T17:30:00+05:30"), Ok(base));
+        assert_eq!(
+            parse_rfc3339_secs("2026-03-15T17:30:00.250+05:30"),
+            Ok(base)
+        );
+        assert_eq!(parse_rfc3339_secs("2026-03-15T08:00:00-04:00"), Ok(base));
+        assert_eq!(parse_rfc3339_secs("2026-03-15T12:00:00+00:00"), Ok(base));
+        assert_eq!(parse_rfc3339_secs("1969-12-31T23:59:59Z"), Ok(-1));
+        assert_eq!(parse_rfc3339_secs("1969-12-31T23:00:00-01:00"), Ok(0));
+        assert_eq!(parse_rfc3339_secs("1970-01-01T00:00:00+01:00"), Ok(-3_600));
+
+        for invalid in [
+            "",
+            "2026-03-15T12:00:00",
+            "2026-03-15T12:00:00+24:00",
+            "2026-03-15T12:00:00-00:60",
+            "2026-03-15T12:00:00+0530",
+            "2026-03-15T12:00:00.Z",
+            "2026-03-15 12:00:00Z",
+            "2023-02-29T00:00:00Z",
+        ] {
+            assert!(
+                parse_rfc3339_secs(invalid).is_err(),
                 "expected {invalid:?} to fail"
             );
         }

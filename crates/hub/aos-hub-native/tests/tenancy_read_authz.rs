@@ -22,7 +22,7 @@ use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{
     ChannelSummary, Database, EndpointHostInput, EndpointRevisionSpec, GrantResource,
     IndexSnapshot, NewBindingWriteRevision, NewSurfacePlacementSpec, ReleaseArtifactSnapshot,
-    ReleaseRow, ReleaseSnapshotArtifact, RouteSpec, SurfaceTarget, TokenAuth,
+    ReleaseRow, ReleaseSnapshotArtifact, RouteSpec, SurfaceTarget,
 };
 use aos_hub_native::domain::{Permission, Principal};
 use aos_hub_native::server::{AppState, router};

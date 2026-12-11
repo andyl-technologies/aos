@@ -142,8 +142,9 @@
           cp ${./test_image_matrix.py} "$TMPDIR/image-matrix/test_image_matrix.py"
           cp ${./qualification-image.py} "$TMPDIR/image-matrix/qualification-image.py"
           cp ${./test_qualification_image.py} "$TMPDIR/image-matrix/test_qualification_image.py"
+          cp ${./test_aos_qualification.py} "$TMPDIR/image-matrix/test_aos_qualification.py"
           cd "$TMPDIR/image-matrix"
-          PYTHONDONTWRITEBYTECODE=1 ${buildPackages.python3}/bin/python3 -m unittest -v test_image_matrix test_qualification_image
+          PYTHONDONTWRITEBYTECODE=1 ${buildPackages.python3}/bin/python3 -m unittest -v test_aos_qualification test_image_matrix test_qualification_image
           printf '%s\n' PASS > "$out/result"
         '';
       }

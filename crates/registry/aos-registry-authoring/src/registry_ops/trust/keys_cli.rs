@@ -25,17 +25,28 @@ use super::roster::{
 /// half is printed in `registry:Ed25519:<base64>` form. With `--add` the
 /// public key is also appended to the committed `keys.toml` roster via a
 /// signed commit.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct GenerateRosterKeyRequest<'a> {
+    pub id: &'a str,
+    pub add: bool,
+    pub no_commit: bool,
+    pub signing_key: Option<&'a str>,
+    pub signing_key_id: Option<&'a str>,
+    pub registry: Option<&'a str>,
+}
+
 pub(super) fn generate_roster_key(
     config: &ApmConfig,
-    id: &str,
-    add: bool,
-    no_commit: bool,
-    signing_key: Option<&str>,
-    signing_key_id: Option<&str>,
-    registry: Option<&str>,
+    request: &GenerateRosterKeyRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let GenerateRosterKeyRequest {
+        id,
+        add,
+        no_commit,
+        signing_key,
+        signing_key_id,
+        registry,
+    } = *request;
     validate_roster_key_id(id)?;
     let registry_name = resolve_registry_name(config, registry)?;
 

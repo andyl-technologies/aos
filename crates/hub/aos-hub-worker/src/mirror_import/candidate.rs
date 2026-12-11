@@ -13,7 +13,6 @@ use worker::{Env, Method, Request, Response};
 use crate::direct_upload::config;
 
 pub(crate) struct CandidateMirrorAuthority {
-    profile_digest: String,
     observed_at: i64,
     uncertainty: u64,
 }
@@ -30,10 +29,6 @@ impl CandidateMirrorAuthority {
     /// Reports the exact raw bounded clock selected for this experiment.
     pub(crate) fn uncertainty_seconds(&self) -> u64 {
         self.uncertainty
-    }
-
-    pub(crate) fn profile_digest(&self) -> &str {
-        &self.profile_digest
     }
 }
 
@@ -75,7 +70,6 @@ pub(crate) fn load_profile(env: &Env, expected_profile: &str) -> Result<Candidat
     );
     crate::direct_upload::provider_capacity::policy::configure_bounded(env, 4, 2)?;
     Ok(CandidateMirrorAuthority {
-        profile_digest,
         observed_at: aos_hub_model::clock::now_unix_secs(),
         uncertainty: uncertainty.get(),
     })

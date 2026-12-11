@@ -213,22 +213,35 @@ impl ContainerDsseEnvelope {
     /// Returns an error under the same conditions as [`Self::signature_input`].
     pub fn pae(&self) -> Result<Vec<u8>> {
         let (payload, _) = self.signature_input()?;
-        let mut pae = Vec::with_capacity(
-            payload
-                .len()
-                .saturating_add(self.payload_type.len())
-                .saturating_add(64),
-        );
-        pae.extend_from_slice(b"DSSEv1 ");
-        pae.extend_from_slice(self.payload_type.len().to_string().as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(self.payload_type.as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(payload.len().to_string().as_bytes());
-        pae.push(b' ');
-        pae.extend_from_slice(&payload);
-        Ok(pae)
+        Ok(dsse_pae(&self.payload_type, &payload))
     }
+}
+
+/// Computes the DSSE v1 pre-authentication encoding (`PAE`) for `payload_type`
+/// and `payload`.
+///
+/// Format per DSSE v1:
+///
+/// ```text
+/// DSSEv1 <len(payload_type)> <payload_type> <len(payload)> <payload>
+/// ```
+#[must_use]
+pub fn dsse_pae(payload_type: &str, payload: &[u8]) -> Vec<u8> {
+    let mut pae = Vec::with_capacity(
+        payload
+            .len()
+            .saturating_add(payload_type.len())
+            .saturating_add(64),
+    );
+    pae.extend_from_slice(b"DSSEv1 ");
+    pae.extend_from_slice(payload_type.len().to_string().as_bytes());
+    pae.push(b' ');
+    pae.extend_from_slice(payload_type.as_bytes());
+    pae.push(b' ');
+    pae.extend_from_slice(payload.len().to_string().as_bytes());
+    pae.push(b' ');
+    pae.extend_from_slice(payload);
+    pae
 }
 
 /// One strict signature entry in an AOS container DSSE envelope.

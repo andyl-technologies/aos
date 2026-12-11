@@ -1,10 +1,9 @@
 ##! libexif — EXIF metadata reader and writer used by image processing libraries.
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   buildPackages,
-  stdenv,
 }: let
   version = "0.6.26";
   probeSource = ''
@@ -70,7 +69,7 @@
     exit_code = 0;
   };
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libexif";
     smokeTest = lib.qualification.commandProbe {
@@ -115,53 +114,15 @@ in
       hash = "sha256-SgVe1ldeYcpGwxcr48dTzBbJvs0Pmexx1Y3Q5HFHbAw=";
     };
 
-    buildDeps = [buildPackages.gnumake buildPackages.gettext buildPackages.pkg-config];
+    extraBuildDeps = [buildPackages.gettext buildPackages.pkg-config];
     runtimeDeps = [];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libexif-${version}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            $CONFIG_SHELL ./configure $configureFlags --prefix="$out"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              make check
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install
-            mkdir -p "$out/share/licenses/libexif"
-            cp COPYING "$out/share/licenses/libexif/"
-          '';
-        }
-      ];
+    dontDisableStatic = true;
+    doCheck = true;
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libexif"
+      cp COPYING "$out/share/licenses/libexif/"
+    '';
 
     checks = {
       testing,

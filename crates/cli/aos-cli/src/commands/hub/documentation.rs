@@ -1,10 +1,11 @@
 //! Handles hub documentation commands and their domain-specific request validation.
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{
     HubAccessArgs, HubDocumentationCmd, HubDocumentationReporterCmd,
-    HubDocumentationReporterConfigureCmd,
+    HubDocumentationReporterConfigureCmd, HubPaginationArgs,
 };
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
@@ -35,36 +36,14 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             release,
             platform,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let response: hub_types::GetReleaseAbilityGraphResponse = client
-                .call_topology(
-                    HubTopologyMethod::GetReleaseAbilityGraph,
-                    &hub_types::GetReleaseAbilityGraphRequest {
-                        registry: registry.clone(),
-                        release: release.clone().unwrap_or_default(),
-                        platform: platform.clone().unwrap_or_default(),
-                    },
-                )
-                .await?;
-            let graph = verify_ability_graph_response(&response)?;
-            let identity = response
-                .identity
-                .as_ref()
-                .context("Hub omitted release ability graph identity")?;
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "identity": {
-                        "registry_commit": identity.registry_commit,
-                        "release": identity.release,
-                        "platform": identity.platform,
-                        "graph_sha256": identity.graph_sha256,
-                    },
-                    "graph": graph,
-                }));
-            } else {
-                print_ability_graph(&graph, identity)?;
-            }
-            Ok(())
+            documentation_abilities(
+                printer,
+                access,
+                registry,
+                release.as_deref(),
+                platform.as_deref(),
+            )
+            .await
         }
         HubDocumentationCmd::Report {
             access,
@@ -81,118 +60,25 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             reporter_resource_version,
             valid_for_seconds,
         } => {
-            let bytes = read_bounded_file(
-                transaction,
-                aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
-                "native desired transaction",
-            )?;
-            if let Some(expected) = expected_digest {
-                anyhow::ensure!(
-                    Sha256Digest::of_bytes(&bytes) == Sha256Digest::parse(expected)?,
-                    "native transaction differs from its independent digest"
-                );
-            }
-            let document = aos_module_docs::runtime::RuntimeDocument::from_json(&bytes)?;
-            let graph = document
-                .transaction_graph()
-                .context("report requires a native desired package transaction")?;
-            anyhow::ensure!(
-                document.value()["system"] == platform.as_str(),
-                "transaction platform differs from reporter selection"
-            );
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let response: hub_types::GetPackageAbilityReferenceResponse = client
-                .call_topology(
-                    HubTopologyMethod::GetPackageAbilityReference,
-                    &hub_types::GetPackageAbilityReferenceRequest {
-                        registry: registry.clone(),
-                        package: package.clone(),
-                        version: version.clone(),
-                        platform: platform.clone(),
-                        release: release.clone().unwrap_or_default(),
-                    },
-                )
-                .await?;
-            let identity = response
-                .identity
-                .as_ref()
-                .context("Hub omitted native reference identity")?;
-            anyhow::ensure!(
-                identity.package == *package
-                    && identity.version == *version
-                    && identity.platform == *platform
-                    && release
-                        .as_ref()
-                        .is_none_or(|release| *release == identity.release)
-                    && !identity.release_snapshot_id.is_empty()
-                    && Sha256Digest::of_bytes(&response.canonical_json)
-                        == Sha256Digest::parse(&identity.document_sha256)?
-                    && response.etag == identity.document_sha256,
-                "Hub native reference differs from selected signed identity"
-            );
-            let reference = ReleasedReference {
-                identity: NativePackageIdentity {
-                    registry_commit: identity.registry_commit.clone(),
-                    package: identity.package.clone(),
-                    version: identity.version.clone(),
-                    platform: identity.platform.clone(),
-                    document_sha256: Sha256Digest::parse(&identity.document_sha256)?,
+            documentation_report(
+                printer,
+                DocumentationReportArgs {
+                    access,
+                    transaction,
+                    outputs: outputs.as_deref(),
+                    expected_digest: expected_digest.as_deref(),
+                    registry,
+                    release: release.as_deref(),
+                    package,
+                    version,
+                    platform,
+                    deployment,
+                    sequence: *sequence,
+                    reporter_resource_version: *reporter_resource_version,
+                    valid_for_seconds: *valid_for_seconds,
                 },
-                reference_json: String::from_utf8(response.canonical_json)?,
-            };
-            let reported_outputs = match outputs {
-                Some(path) => serde_json::from_slice(&read_bounded_file(
-                    path,
-                    aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
-                    "reported native outputs",
-                )?)?,
-                None => Default::default(),
-            };
-            let report = NativeDeploymentReport {
-                schema: "aos.module.deployment-report".into(),
-                deployment: deployment.clone(),
-                sequence: *sequence,
-                package: reference.identity.clone(),
-                graph: serde_json::to_value(graph.graph())?,
-                reported_outputs,
-                reported_at_unix_seconds: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .context("system clock precedes Unix epoch")?
-                    .as_secs(),
-                valid_for_seconds: *valid_for_seconds,
-            };
-            report.validate_reference(&reference)?;
-            let canonical_json = report.canonical_bytes()?;
-            let accepted: hub_types::PackageAbilityDeploymentResponse = client
-                .call_topology(
-                    HubTopologyMethod::ReportPackageAbilityDeployment,
-                    &hub_types::ReportPackageAbilityDeploymentRequest {
-                        registry: registry.clone(),
-                        deployment: deployment.clone(),
-                        reporter_resource_version: *reporter_resource_version,
-                        canonical_json: canonical_json.clone(),
-                    },
-                )
-                .await?;
-            anyhow::ensure!(
-                accepted.canonical_json == canonical_json,
-                "Hub changed native reporter assertion bytes"
-            );
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "report": report,
-                    "authority": accepted.authority,
-                    "receivedAt": accepted.received_at,
-                    "expiresAt": accepted.expires_at,
-                    "liveStateVerified": false,
-                }));
-            } else {
-                printer.success(&format!(
-                    "reported deployment overlay for {deployment} (authority={}, expires_at={})",
-                    accepted.authority, accepted.expires_at
-                ));
-            }
-            Ok(())
+            )
+            .await
         }
         HubDocumentationCmd::Search {
             access,
@@ -201,18 +87,13 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             kind,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::SearchPackageDocumentationResponse>(
+            documentation_search(
                 printer,
-                &client,
-                HubTopologyMethod::SearchPackageDocumentation,
-                &hub_types::SearchPackageDocumentationRequest {
-                    registry: registry.clone(),
-                    query: query.clone(),
-                    kind: kind.clone().unwrap_or_default(),
-                    page_size: pagination.page_size.unwrap_or_default(),
-                    page_token: pagination.page_token.clone().unwrap_or_default(),
-                },
+                access,
+                query,
+                registry,
+                kind.as_deref(),
+                pagination,
             )
             .await
         }
@@ -245,22 +126,19 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             extensible,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListPackageOptionsResponse>(
+            documentation_option(
                 printer,
-                &client,
-                HubTopologyMethod::ListPackageOptions,
-                &hub_types::ListPackageOptionsRequest {
-                    registry: registry.clone(),
-                    package: package.clone(),
-                    version: version.clone().unwrap_or_default(),
-                    platform: platform.clone().unwrap_or_default(),
-                    prefix: prefix.clone().unwrap_or_default(),
-                    owner: owner.clone().unwrap_or_default(),
-                    r#type: option_type.clone().unwrap_or_default(),
+                DocumentationOptionArgs {
+                    access,
+                    package,
+                    registry,
+                    version: version.as_deref(),
+                    platform: platform.as_deref(),
+                    prefix: prefix.as_deref(),
+                    owner: owner.as_deref(),
+                    option_type: option_type.as_deref(),
                     extensible: *extensible,
-                    page_size: pagination.page_size.unwrap_or_default(),
-                    page_token: pagination.page_token.clone().unwrap_or_default(),
+                    pagination,
                 },
             )
             .await
@@ -272,38 +150,7 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             from,
             to,
             platform,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let response: hub_types::ComparePackageDocumentationResponse = client
-                .call_topology(
-                    HubTopologyMethod::ComparePackageDocumentation,
-                    &hub_types::ComparePackageDocumentationRequest {
-                        registry: registry.clone(),
-                        package: package.clone(),
-                        from_version: from.clone(),
-                        to_version: to.clone(),
-                        platform: platform.clone(),
-                    },
-                )
-                .await?;
-            let comparison: aos_module_docs::runtime::NativeComparison =
-                serde_json::from_slice(&response.canonical_comparison_json)
-                    .context("Hub returned invalid native comparison JSON")?;
-            anyhow::ensure!(
-                comparison.schema == "aos.module.documentation.comparison"
-                    && comparison.package == *package
-                    && comparison.from_version == *from
-                    && comparison.to_version == *to
-                    && comparison.platform == *platform,
-                "Hub comparison differs from the selected native coordinates"
-            );
-            let comparison = serde_json::to_value(comparison)?;
-            if print_hub_json(printer, "documentation_comparison", comparison.clone()) {
-                return Ok(());
-            }
-            println!("{}", serde_json::to_string_pretty(&comparison)?);
-            Ok(())
-        }
+        } => documentation_compare(printer, access, package, registry, from, to, platform).await,
         HubDocumentationCmd::Fetch {
             access,
             package,
@@ -312,22 +159,16 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             platform,
             output,
         } => {
-            let response = fetch_documentation(
+            documentation_fetch(
+                printer,
                 access,
-                registry,
                 package,
+                registry,
                 version.as_deref(),
                 platform.as_deref(),
+                output,
             )
-            .await?;
-            verify_documentation_response(&response)?;
-            std::fs::write(output, &response.canonical_json)
-                .with_context(|| format!("writing {}", output.display()))?;
-            printer.success(&format!(
-                "Wrote verified documentation to {}",
-                output.display()
-            ));
-            Ok(())
+            .await
         }
         HubDocumentationCmd::Open {
             access,
@@ -336,123 +177,437 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             version,
             platform,
         } => {
-            let response = fetch_documentation(
+            documentation_open(
+                printer,
                 access,
-                registry,
                 package,
+                registry,
                 version.as_deref(),
                 platform.as_deref(),
             )
-            .await?;
-            let identity = response
-                .identity
-                .as_ref()
-                .context("Hub omitted package documentation identity")?;
-            let (origin, _) = crate::commands::auth::resolve_access(
-                access.hub.as_deref(),
-                access.token.as_deref(),
-            )?;
-            verify_documentation_response(&response)?;
-            let mut url = documentation_browser_url(
-                &origin,
-                registry,
-                &identity.package,
-                &identity.version,
-                &identity.platform,
-            )?;
-            url.query_pairs_mut()
-                .append_pair("release", &identity.release)
-                .append_pair("digest", &identity.document_sha256);
-            if print_hub_json(
-                printer,
-                "documentation_url",
-                serde_json::json!({ "url": url.as_str() }),
-            ) {
-                return Ok(());
-            }
-            println!("{url}");
-            Ok(())
+            .await
         }
-        HubDocumentationCmd::Reporter { command } => match command {
-            HubDocumentationReporterCmd::Configure { command } => match command {
-                HubDocumentationReporterConfigureCmd::Plan {
-                    request,
-                    registry,
-                    deployment,
-                    principal_kind,
-                    principal,
-                    enabled,
-                    disabled,
-                    if_version,
-                } => {
-                    let expected_resource_version = if_version
-                        .as_deref()
-                        .filter(|v| !v.is_empty() && *v != "absent")
-                        .map(|v| {
-                            v.parse::<u64>()
-                                .context("--if-version must be an unsigned integer")
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
-                    let effective_enabled = if *disabled { false } else { *enabled };
-                    let client =
-                        hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                    topology_plan(
-                        printer,
-                        &client,
-                        HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
-                        &hub_types::PlanConfigureAbilityDeploymentReporterRequest {
-                            registry: registry.clone(),
-                            deployment: deployment.clone(),
-                            principal_kind: principal_kind.clone(),
-                            principal_ref: principal.clone(),
-                            enabled: effective_enabled,
-                            expected_resource_version,
-                            idempotency_key: request.idempotency_key.clone(),
-                        },
-                        &request.idempotency_key,
-                    )
-                    .await
-                }
-                HubDocumentationReporterConfigureCmd::Apply(apply) => {
-                    let client =
-                        hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                    topology_apply::<_, hub_types::AbilityDeploymentReporter, _>(
-                        printer,
-                        &client,
-                        HubTopologyMethod::ConfigureAbilityDeploymentReporter,
-                        apply,
-                        apply_topology_plan,
-                    )
-                    .await
-                }
+        HubDocumentationCmd::Reporter { command } => documentation_reporter(printer, command).await,
+    }
+}
+
+async fn documentation_abilities(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    registry: &str,
+    release: Option<&str>,
+    platform: Option<&str>,
+) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    let response: hub_types::GetReleaseAbilityGraphResponse = client
+        .call_topology(
+            HubTopologyMethod::GetReleaseAbilityGraph,
+            &hub_types::GetReleaseAbilityGraphRequest {
+                registry: registry.to_owned(),
+                release: release.unwrap_or_default().to_owned(),
+                platform: platform.unwrap_or_default().to_owned(),
             },
-            HubDocumentationReporterCmd::Overlay {
-                access,
+        )
+        .await?;
+    let graph = verify_ability_graph_response(&response)?;
+    let identity = response
+        .identity
+        .as_ref()
+        .context("Hub omitted release ability graph identity")?;
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "identity": {
+                "registry_commit": identity.registry_commit,
+                "release": identity.release,
+                "platform": identity.platform,
+                "graph_sha256": identity.graph_sha256,
+            },
+            "graph": graph,
+        }));
+    } else {
+        print_ability_graph(&graph, identity)?;
+    }
+    Ok(())
+}
+
+struct DocumentationReportArgs<'a> {
+    access: &'a HubAccessArgs,
+    transaction: &'a Path,
+    outputs: Option<&'a Path>,
+    expected_digest: Option<&'a str>,
+    registry: &'a str,
+    release: Option<&'a str>,
+    package: &'a str,
+    version: &'a str,
+    platform: &'a str,
+    deployment: &'a str,
+    sequence: u64,
+    reporter_resource_version: u64,
+    valid_for_seconds: u64,
+}
+
+async fn documentation_report(printer: &Printer, args: DocumentationReportArgs<'_>) -> Result<()> {
+    let bytes = read_bounded_file(
+        args.transaction,
+        aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
+        "native desired transaction",
+    )?;
+    if let Some(expected) = args.expected_digest {
+        anyhow::ensure!(
+            Sha256Digest::of_bytes(&bytes) == Sha256Digest::parse(expected)?,
+            "native transaction differs from its independent digest"
+        );
+    }
+    let document = aos_module_docs::runtime::RuntimeDocument::from_json(&bytes)?;
+    let graph = document
+        .transaction_graph()
+        .context("report requires a native desired package transaction")?;
+    anyhow::ensure!(
+        document.value()["system"] == args.platform,
+        "transaction platform differs from reporter selection"
+    );
+
+    let client = hub_client(&args.access.hub, args.access.token.as_deref()).await?;
+    let reference = fetch_verified_ability_reference(&client, &args).await?;
+    let reported_outputs = match args.outputs {
+        Some(path) => serde_json::from_slice(&read_bounded_file(
+            path,
+            aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
+            "reported native outputs",
+        )?)?,
+        None => Default::default(),
+    };
+    let report = NativeDeploymentReport {
+        schema: "aos.module.deployment-report".into(),
+        deployment: args.deployment.to_owned(),
+        sequence: args.sequence,
+        package: reference.identity.clone(),
+        graph: serde_json::to_value(graph.graph())?,
+        reported_outputs,
+        reported_at_unix_seconds: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock precedes Unix epoch")?
+            .as_secs(),
+        valid_for_seconds: args.valid_for_seconds,
+    };
+    report.validate_reference(&reference)?;
+    let canonical_json = report.canonical_bytes()?;
+    let accepted: hub_types::PackageAbilityDeploymentResponse = client
+        .call_topology(
+            HubTopologyMethod::ReportPackageAbilityDeployment,
+            &hub_types::ReportPackageAbilityDeploymentRequest {
+                registry: args.registry.to_owned(),
+                deployment: args.deployment.to_owned(),
+                reporter_resource_version: args.reporter_resource_version,
+                canonical_json: canonical_json.clone(),
+            },
+        )
+        .await?;
+    anyhow::ensure!(
+        accepted.canonical_json == canonical_json,
+        "Hub changed native reporter assertion bytes"
+    );
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "report": report,
+            "authority": accepted.authority,
+            "receivedAt": accepted.received_at,
+            "expiresAt": accepted.expires_at,
+            "liveStateVerified": false,
+        }));
+    } else {
+        printer.success(&format!(
+            "reported deployment overlay for {} (authority={}, expires_at={})",
+            args.deployment, accepted.authority, accepted.expires_at
+        ));
+    }
+    Ok(())
+}
+
+async fn fetch_verified_ability_reference(
+    client: &aos_hub_client::HubClient,
+    args: &DocumentationReportArgs<'_>,
+) -> Result<ReleasedReference> {
+    let response: hub_types::GetPackageAbilityReferenceResponse = client
+        .call_topology(
+            HubTopologyMethod::GetPackageAbilityReference,
+            &hub_types::GetPackageAbilityReferenceRequest {
+                registry: args.registry.to_owned(),
+                package: args.package.to_owned(),
+                version: args.version.to_owned(),
+                platform: args.platform.to_owned(),
+                release: args.release.unwrap_or_default().to_owned(),
+            },
+        )
+        .await?;
+    let identity = response
+        .identity
+        .as_ref()
+        .context("Hub omitted native reference identity")?;
+    anyhow::ensure!(
+        identity.package == args.package
+            && identity.version == args.version
+            && identity.platform == args.platform
+            && args
+                .release
+                .is_none_or(|release| release == identity.release)
+            && !identity.release_snapshot_id.is_empty()
+            && Sha256Digest::of_bytes(&response.canonical_json)
+                == Sha256Digest::parse(&identity.document_sha256)?
+            && response.etag == identity.document_sha256,
+        "Hub native reference differs from selected signed identity"
+    );
+    Ok(ReleasedReference {
+        identity: NativePackageIdentity {
+            registry_commit: identity.registry_commit.clone(),
+            package: identity.package.clone(),
+            version: identity.version.clone(),
+            platform: identity.platform.clone(),
+            document_sha256: Sha256Digest::parse(&identity.document_sha256)?,
+        },
+        reference_json: String::from_utf8(response.canonical_json)?,
+    })
+}
+
+async fn documentation_search(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    query: &str,
+    registry: &str,
+    kind: Option<&str>,
+    pagination: &HubPaginationArgs,
+) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    topology_read::<_, hub_types::SearchPackageDocumentationResponse>(
+        printer,
+        &client,
+        HubTopologyMethod::SearchPackageDocumentation,
+        &hub_types::SearchPackageDocumentationRequest {
+            registry: registry.to_owned(),
+            query: query.to_owned(),
+            kind: kind.unwrap_or_default().to_owned(),
+            page_size: pagination.page_size.unwrap_or_default(),
+            page_token: pagination.page_token.clone().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+struct DocumentationOptionArgs<'a> {
+    access: &'a HubAccessArgs,
+    package: &'a str,
+    registry: &'a str,
+    version: Option<&'a str>,
+    platform: Option<&'a str>,
+    prefix: Option<&'a str>,
+    owner: Option<&'a str>,
+    option_type: Option<&'a str>,
+    extensible: Option<bool>,
+    pagination: &'a HubPaginationArgs,
+}
+
+async fn documentation_option(printer: &Printer, args: DocumentationOptionArgs<'_>) -> Result<()> {
+    let client = hub_client(&args.access.hub, args.access.token.as_deref()).await?;
+    topology_read::<_, hub_types::ListPackageOptionsResponse>(
+        printer,
+        &client,
+        HubTopologyMethod::ListPackageOptions,
+        &hub_types::ListPackageOptionsRequest {
+            registry: args.registry.to_owned(),
+            package: args.package.to_owned(),
+            version: args.version.unwrap_or_default().to_owned(),
+            platform: args.platform.unwrap_or_default().to_owned(),
+            prefix: args.prefix.unwrap_or_default().to_owned(),
+            owner: args.owner.unwrap_or_default().to_owned(),
+            r#type: args.option_type.unwrap_or_default().to_owned(),
+            extensible: args.extensible,
+            page_size: args.pagination.page_size.unwrap_or_default(),
+            page_token: args.pagination.page_token.clone().unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+async fn documentation_compare(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    package: &str,
+    registry: &str,
+    from: &str,
+    to: &str,
+    platform: &str,
+) -> Result<()> {
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    let response: hub_types::ComparePackageDocumentationResponse = client
+        .call_topology(
+            HubTopologyMethod::ComparePackageDocumentation,
+            &hub_types::ComparePackageDocumentationRequest {
+                registry: registry.to_owned(),
+                package: package.to_owned(),
+                from_version: from.to_owned(),
+                to_version: to.to_owned(),
+                platform: platform.to_owned(),
+            },
+        )
+        .await?;
+    let comparison: aos_module_docs::runtime::NativeComparison =
+        serde_json::from_slice(&response.canonical_comparison_json)
+            .context("Hub returned invalid native comparison JSON")?;
+    anyhow::ensure!(
+        comparison.schema == "aos.module.documentation.comparison"
+            && comparison.package == package
+            && comparison.from_version == from
+            && comparison.to_version == to
+            && comparison.platform == platform,
+        "Hub comparison differs from the selected native coordinates"
+    );
+    let comparison = serde_json::to_value(comparison)?;
+    if print_hub_json(printer, "documentation_comparison", comparison.clone()) {
+        return Ok(());
+    }
+    println!("{}", serde_json::to_string_pretty(&comparison)?);
+    Ok(())
+}
+
+async fn documentation_fetch(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    package: &str,
+    registry: &str,
+    version: Option<&str>,
+    platform: Option<&str>,
+    output: &Path,
+) -> Result<()> {
+    let response = fetch_documentation(access, registry, package, version, platform).await?;
+    verify_documentation_response(&response)?;
+    std::fs::write(output, &response.canonical_json)
+        .with_context(|| format!("writing {}", output.display()))?;
+    printer.success(&format!(
+        "Wrote verified documentation to {}",
+        output.display()
+    ));
+    Ok(())
+}
+
+async fn documentation_open(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    package: &str,
+    registry: &str,
+    version: Option<&str>,
+    platform: Option<&str>,
+) -> Result<()> {
+    let response = fetch_documentation(access, registry, package, version, platform).await?;
+    let identity = response
+        .identity
+        .as_ref()
+        .context("Hub omitted package documentation identity")?;
+    let (origin, _) =
+        crate::commands::auth::resolve_access(access.hub.as_deref(), access.token.as_deref())?;
+    verify_documentation_response(&response)?;
+    let mut url = documentation_browser_url(
+        &origin,
+        registry,
+        &identity.package,
+        &identity.version,
+        &identity.platform,
+    )?;
+    url.query_pairs_mut()
+        .append_pair("release", &identity.release)
+        .append_pair("digest", &identity.document_sha256);
+    if print_hub_json(
+        printer,
+        "documentation_url",
+        serde_json::json!({ "url": url.as_str() }),
+    ) {
+        return Ok(());
+    }
+    println!("{url}");
+    Ok(())
+}
+
+async fn documentation_reporter(
+    printer: &Printer,
+    command: &HubDocumentationReporterCmd,
+) -> Result<()> {
+    match command {
+        HubDocumentationReporterCmd::Configure { command } => match command {
+            HubDocumentationReporterConfigureCmd::Plan {
+                request,
                 registry,
                 deployment,
-                registry_commit,
-                package,
-                version,
-                platform,
+                principal_kind,
+                principal,
+                enabled,
+                disabled,
+                if_version,
             } => {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                topology_read::<_, hub_types::PackageAbilityDeploymentResponse>(
+                let expected_resource_version = if_version
+                    .as_deref()
+                    .filter(|v| !v.is_empty() && *v != "absent")
+                    .map(|v| {
+                        v.parse::<u64>()
+                            .context("--if-version must be an unsigned integer")
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let effective_enabled = if *disabled { false } else { *enabled };
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
-                    HubTopologyMethod::GetPackageAbilityDeployment,
-                    &hub_types::GetPackageAbilityDeploymentRequest {
+                    HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
+                    &hub_types::PlanConfigureAbilityDeploymentReporterRequest {
                         registry: registry.clone(),
                         deployment: deployment.clone(),
-                        registry_commit: registry_commit.clone(),
-                        package: package.clone(),
-                        version: version.clone(),
-                        platform: platform.clone(),
+                        principal_kind: principal_kind.clone(),
+                        principal_ref: principal.clone(),
+                        enabled: effective_enabled,
+                        expected_resource_version,
+                        idempotency_key: request.idempotency_key.clone(),
                     },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubDocumentationReporterConfigureCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::AbilityDeploymentReporter, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::ConfigureAbilityDeploymentReporter,
+                    apply,
+                    apply_topology_plan,
                 )
                 .await
             }
         },
+        HubDocumentationReporterCmd::Overlay {
+            access,
+            registry,
+            deployment,
+            registry_commit,
+            package,
+            version,
+            platform,
+        } => {
+            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            topology_read::<_, hub_types::PackageAbilityDeploymentResponse>(
+                printer,
+                &client,
+                HubTopologyMethod::GetPackageAbilityDeployment,
+                &hub_types::GetPackageAbilityDeploymentRequest {
+                    registry: registry.clone(),
+                    deployment: deployment.clone(),
+                    registry_commit: registry_commit.clone(),
+                    package: package.clone(),
+                    version: version.clone(),
+                    platform: platform.clone(),
+                },
+            )
+            .await
+        }
     }
 }
 

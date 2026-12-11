@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::Action;
 use aos_activation::provider::{
-    JsonMarkerStore, NativeProvider, ProviderInvocation, StateDirLock, validate_purpose_action,
+    JsonMarkerStore, NativeProvider, Observation, ProviderInvocation, StateDirLock,
+    validate_purpose_action,
 };
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
@@ -99,16 +100,20 @@ impl KernelTunableProvider {
             }
             "observe" => {
                 let marker = self.read_marker(&invocation.id)?;
-                if invocation.action == Action::Remove {
-                    json!({"status": if marker.is_none() { "absent" } else { "retry-safe" }})
+                let observation = if invocation.action == Action::Remove {
+                    if marker.is_none() {
+                        Observation::Absent
+                    } else {
+                        Observation::RetrySafe
+                    }
                 } else if self
                     .conflicting_owner_key(&invocation.id, &invocation.input)?
                     .is_some()
                 {
-                    json!({"status": "indeterminate"})
+                    Observation::Indeterminate
                 } else {
                     match self.observed_values_optional(&invocation.input)? {
-                        None => json!({"status": "absent"}),
+                        None => Observation::Absent,
                         Some(values) => {
                             let complete = marker.is_some_and(|marker| {
                                 marker.revision == invocation.revision
@@ -117,13 +122,14 @@ impl KernelTunableProvider {
                                         == invocation.input.values.keys().cloned().collect()
                             }) && values == invocation.input.values;
                             if complete {
-                                json!({"status": "current", "outputs": {"values": values}})
+                                Observation::Current(json!({"values": values}))
                             } else {
-                                json!({"status": "retry-safe"})
+                                Observation::RetrySafe
                             }
                         }
                     }
-                }
+                };
+                observation.into_wire_json()
             }
             _ => bail!("unsupported operation {purpose:?}"),
         };

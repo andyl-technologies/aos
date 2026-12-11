@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 
 use super::super::protocol::{digest, digest_string};
 
-pub(crate) const PATH: &str = "/__hub/lease-scale-acquire";
 const REQUEST_DOMAIN: &[u8] = b"aos-local-lease-scale-request-v1\0";
 const REPLY_DOMAIN: &[u8] = b"aos-local-lease-scale-reply-v1\0";
 const BODY_LIMIT: usize = 4096;

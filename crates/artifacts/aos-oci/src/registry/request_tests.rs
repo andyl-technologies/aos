@@ -5,13 +5,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::http::header::CONTENT_LENGTH;
 use axum::http::{HeaderMap, StatusCode, Version};
 use axum::routing::post;
-use axum::Router;
-use reqwest::redirect::Policy;
 use reqwest::Method;
+use reqwest::redirect::Policy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -283,9 +283,11 @@ async fn immutable_manifest_rejects_a_changed_head_digest() {
         .await
         .expect_err("contradictory retained manifest");
 
-    assert!(error
-        .to_string()
-        .contains("registry manifest digest differs"));
+    assert!(
+        error
+            .to_string()
+            .contains("registry manifest digest differs")
+    );
     assert_eq!(server.requests().len(), 1);
 }
 
@@ -329,14 +331,16 @@ async fn publish_fixture_manifest(
     let digest = aos_oci_types::Sha256Digest::digest(FIXTURE_MANIFEST).to_string();
     super::push::put_manifest(
         client,
-        #[cfg(unix)]
-        None,
-        &reference,
-        manifest_reference.unwrap_or(&digest),
-        aos_oci_types::MediaType::OciImageManifest,
-        FIXTURE_MANIFEST.to_vec(),
-        "repository:aos:pull,push",
-        None,
+        super::push::ManifestPutRequest {
+            #[cfg(unix)]
+            direct: None,
+            reference: &reference,
+            manifest_reference: manifest_reference.unwrap_or(&digest),
+            media_type: aos_oci_types::MediaType::OciImageManifest,
+            bytes: FIXTURE_MANIFEST.to_vec(),
+            scope: "repository:aos:pull,push",
+            cancellation: None,
+        },
     )
     .await
 }
@@ -522,15 +526,19 @@ async fn bearer_token_get_bounds_resets_during_https_establishment() {
         .await
         .expect_err("repeated establishment resets");
 
-    assert!(error
-        .downcast_ref::<reqwest::Error>()
-        .expect("transport error")
-        .is_connect());
+    assert!(
+        error
+            .downcast_ref::<reqwest::Error>()
+            .expect("transport error")
+            .is_connect()
+    );
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests
-        .iter()
-        .all(|r| r.starts_with("CONNECT fixture.invalid:443 HTTP/1.1\r\n")));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.starts_with("CONNECT fixture.invalid:443 HTTP/1.1\r\n"))
+    );
 }
 
 #[tokio::test]

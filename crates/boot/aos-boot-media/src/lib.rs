@@ -16,6 +16,8 @@
 //! - [`device`] resolves labels to unique block devices and validates the
 //!   installed-disk partition set.
 //! - [`digest`] computes and compares SHA-256 identities of files and devices.
+//! - [`directory`] verifies exact flat regular-file membership of signed media
+//!   directories.
 //! - [`block`] writes a byte stream to a block device and verifies it by
 //!   reading it back.
 //! - [`mountinfo`] parses `/proc/self/mountinfo` entries with octal unescaping.
@@ -28,6 +30,7 @@
 pub mod block;
 pub mod device;
 pub mod digest;
+pub mod directory;
 pub mod mountinfo;
 pub mod trust;
 

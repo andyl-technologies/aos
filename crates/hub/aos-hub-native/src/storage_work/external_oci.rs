@@ -48,13 +48,6 @@ impl RemoteStorageWorkClient {
         Ok(self)
     }
 
-    async fn exchange_external_oci(
-        &self,
-        request: &ExternalOciRequest,
-    ) -> Result<ExternalOciReply> {
-        Ok(self.exchange_external_oci_observed(request).await?.0)
-    }
-
     async fn exchange_external_oci_observed(
         &self,
         request: &ExternalOciRequest,

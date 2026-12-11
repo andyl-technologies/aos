@@ -150,15 +150,9 @@ pub fn is_loose_git_object_path(path: &str) -> bool {
     let Some((directory, filename)) = rest.split_once('/') else {
         return false;
     };
-    directory.len() == 2
-        && filename.len() == 62
-        && !filename.contains('/')
-        && directory
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        && filename
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    !filename.contains('/')
+        && aos_core::digest::is_lower_hex_len(directory, 2)
+        && aos_core::digest::is_lower_hex_len(filename, 62)
 }
 
 /// Reports whether `path` is a SHA-256 Git pack-index location.

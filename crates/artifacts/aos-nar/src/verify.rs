@@ -10,11 +10,17 @@ use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
+use aos_archive::{ArchiveError, Codec, DecodeLimits};
+use aos_core::io::CountingReader;
 use thiserror::Error;
 
 use crate::cache::NarCompression;
 use crate::wire;
+
+/// Default maximum decompressed NAR byte count accepted by
+/// [`verify_nar_hash_with_compression`] when the caller has not provided a
+/// signed NAR size ceiling (16 GiB).
+pub const MAX_UNCOMPRESSED_NAR_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Reports a content digest that differs from its authenticated expectation.
 #[derive(Debug, Error)]
@@ -29,7 +35,8 @@ pub enum NarVerificationError {
     },
 }
 
-/// Buffer size for streaming hash computation (64 KiB).
+/// Buffer size for streaming hash computation tests (64 KiB).
+#[cfg(test)]
 const HASH_BUF_SIZE: usize = 64 * 1024;
 
 /// Compute SHA-256 of a file, returning `"sha256:<hex>"` format.
@@ -125,29 +132,63 @@ pub fn verify_nar_hash(path: &Path, expected: &str) -> Result<()> {
     verify_nar_hash_with_compression(path, expected, NarCompression::Zstd)
 }
 
+fn nar_codec(compression: NarCompression) -> Result<Codec> {
+    match compression {
+        NarCompression::None => Ok(Codec::None),
+        NarCompression::Zstd => Ok(Codec::Zstd),
+        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
+    }
+}
+
 /// Verifies a NAR hash using the transport encoding declared by narinfo.
+///
+/// Decompression is bounded by [`MAX_UNCOMPRESSED_NAR_BYTES`] so crafted
+/// compressed payloads cannot trigger unbounded decompression work. Callers
+/// that know the signed NAR size should prefer
+/// [`verify_nar_identity_with_compression`] or
+/// [`verify_nar_hash_with_compression_and_limit`].
 ///
 /// # Errors
 ///
 /// Returns an error when the payload cannot be read or decoded, the encoding
-/// is unsupported, or the resulting NAR digest differs from `expected`.
+/// is unsupported, the decompressed output exceeds [`MAX_UNCOMPRESSED_NAR_BYTES`],
+/// or the resulting NAR digest differs from `expected`.
 pub fn verify_nar_hash_with_compression(
     path: &Path,
     expected: &str,
     compression: NarCompression,
 ) -> Result<()> {
+    verify_nar_hash_with_compression_and_limit(
+        path,
+        expected,
+        compression,
+        MAX_UNCOMPRESSED_NAR_BYTES,
+    )
+}
+
+/// Verifies a NAR hash under an explicit decompressed output ceiling.
+///
+/// # Errors
+///
+/// Returns an error when the payload cannot be read or decoded, the encoding
+/// is unsupported, the decompressed stream exceeds `max_bytes`, or the
+/// resulting NAR digest differs from `expected`.
+pub fn verify_nar_hash_with_compression_and_limit(
+    path: &Path,
+    expected: &str,
+    compression: NarCompression,
+    max_bytes: u64,
+) -> Result<()> {
+    let codec = nar_codec(compression)?;
     let file = File::open(path)
         .with_context(|| format!("opening {} for NAR hash verification", path.display()))?;
-    let reader = BufReader::new(file);
-    let actual = match compression {
-        NarCompression::None => sha256_stream(reader)?,
-        NarCompression::Zstd => {
-            let decoder = zstd::stream::read::Decoder::new(reader)
-                .with_context(|| format!("creating zstd decoder for {}", path.display()))?;
-            sha256_stream(decoder)?
-        }
-        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
-    };
+    let (digest, _) = aos_archive::hash_decompressed(
+        BufReader::new(file),
+        codec,
+        DecodeLimits::new(max_bytes),
+    )
+    .with_context(|| format!("decompressing {} for NAR hash verification", path.display()))?;
+    let actual = digest.to_string();
     if !sha256_hashes_equal(&actual, expected)? {
         return Err(NarVerificationError::HashMismatch {
             expected: expected.to_string(),
@@ -160,9 +201,9 @@ pub fn verify_nar_hash_with_compression(
 
 /// Verifies the signed hash and byte length of a decompressed NAR stream.
 ///
-/// The decoder reads at most one byte beyond `expected_size`, which bounds
-/// work performed on a transport payload that expands beyond its signed NAR
-/// identity.
+/// The decoder stops immediately if the stream expands past `expected_size`,
+/// bounding work performed on a transport payload that disagrees with its
+/// signed NAR identity.
 ///
 /// # Errors
 ///
@@ -175,39 +216,25 @@ pub fn verify_nar_identity_with_compression(
     expected_size: u64,
     compression: NarCompression,
 ) -> Result<()> {
+    let codec = nar_codec(compression)?;
     let file = File::open(path)
         .with_context(|| format!("opening {} for NAR identity verification", path.display()))?;
-    let reader: Box<dyn Read> = match compression {
-        NarCompression::None => Box::new(BufReader::new(file)),
-        NarCompression::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(BufReader::new(file))
-                .with_context(|| format!("creating zstd decoder for {}", path.display()))?,
-        ),
-        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
-    };
-    let limit = expected_size
-        .checked_add(1)
-        .context("expected NAR size cannot be bounded")?;
-    let mut bounded = reader.take(limit);
-    let mut hasher = Sha256::new();
-    let mut actual_size = 0_u64;
-    let mut buffer = vec![0_u8; HASH_BUF_SIZE];
-    loop {
-        let read = bounded
-            .read(&mut buffer)
-            .context("reading decompressed NAR for identity verification")?;
-        if read == 0 {
-            break;
+    let (digest, actual_size) = aos_archive::hash_decompressed(
+        BufReader::new(file),
+        codec,
+        DecodeLimits::new(expected_size),
+    )
+    .map_err(|error| match error {
+        ArchiveError::ExceedsOutputLimit { limit } => {
+            anyhow::anyhow!("decompressed NAR exceeds expected size {limit}")
         }
-        actual_size = actual_size
-            .checked_add(u64::try_from(read)?)
-            .context("decompressed NAR size overflow")?;
-        hasher.update(&buffer[..read]);
-    }
+        other => anyhow::Error::new(other)
+            .context(format!("reading decompressed NAR {}", path.display())),
+    })?;
     if actual_size != expected_size {
         bail!("decompressed NAR size {actual_size} differs from expected size {expected_size}");
     }
-    let actual_hash = format!("sha256:{}", hex::encode(hasher.finalize()));
+    let actual_hash = digest.to_string();
     if !sha256_hashes_equal(&actual_hash, expected_hash)? {
         return Err(NarVerificationError::HashMismatch {
             expected: expected_hash.to_owned(),
@@ -262,17 +289,15 @@ pub fn extract_regular_file_nar_with_compression(
     expected_nar_size: u64,
     compression: NarCompression,
 ) -> Result<()> {
+    let codec = nar_codec(compression)?;
     let file = File::open(path)
         .with_context(|| format!("opening {} for NAR extraction", path.display()))?;
-    let reader = BufReader::new(file);
-    let decoder: Box<dyn Read> = match compression {
-        NarCompression::None => Box::new(reader),
-        NarCompression::Zstd => Box::new(
-            zstd::stream::read::Decoder::new(reader)
-                .with_context(|| format!("creating zstd decoder for {}", path.display()))?,
-        ),
-        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
-    };
+    let decoder = aos_archive::open_decoder(
+        BufReader::new(file),
+        codec,
+        DecodeLimits::new(expected_nar_size),
+    )
+    .with_context(|| format!("creating NAR decoder for {}", path.display()))?;
     let mut reader = CountingReader::new(decoder);
 
     wire::expect_string(&mut reader, wire::NAR_MAGIC, "archive magic")?;
@@ -304,8 +329,6 @@ pub fn extract_regular_file_nar_with_compression(
     output.flush().context("flushing extracted NAR file")?;
     Ok(())
 }
-
-use aos_core::io::CountingReader;
 
 #[cfg(test)]
 #[allow(
@@ -619,6 +642,22 @@ mod tests {
                 &hash,
                 u64::try_from(content.len() - 1).unwrap(),
                 NarCompression::Zstd,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_nar_hash_rejects_zstd_bomb_exceeding_limit() {
+        let bomb = vec![0_u8; 256 * 1024];
+        let (tmp, hash) = zstd_fixture(&bomb);
+
+        assert!(
+            verify_nar_hash_with_compression_and_limit(
+                tmp.path(),
+                &hash,
+                NarCompression::Zstd,
+                4096,
             )
             .is_err()
         );

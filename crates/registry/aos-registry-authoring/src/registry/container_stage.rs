@@ -6,7 +6,6 @@
 //! and channel tags belong to the later verified Hub publication transaction.
 
 use std::fs::{self, File};
-use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
@@ -83,13 +82,22 @@ pub fn capture_layout_objects(
             continue;
         }
         let mut input = File::open(&source)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(object_directory)?;
-        std::io::copy(&mut input, &mut temporary)?;
-        temporary.as_file().sync_all()?;
-        verify_object(temporary.path(), descriptor)?;
-        match temporary.persist_noclobber(&destination) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        let staged = aos_fs::StagedFile::new_in(
+            object_directory,
+            &destination,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )?;
+        let mut hashing = aos_core::io::Sha256Writer::new(staged);
+        std::io::copy(&mut input, &mut hashing)?;
+        let (staged, digest, size) = hashing.finalize();
+        ensure!(
+            size == descriptor.size && digest.hex() == descriptor.digest.encoded(),
+            "container stage object differs from its signed descriptor: {}",
+            source.display()
+        );
+        match staged.persist(aos_fs::OverwritePolicy::FailIfExists, aos_fs::Durability::Full) {
+            Ok(()) => {}
+            Err(error) if error.is_already_exists() => {
                 verify_object(&destination, descriptor)?;
             }
             Err(error) => return Err(error.into()),
@@ -341,18 +349,10 @@ fn verify_object(path: &Path, descriptor: &aos_oci_types::Descriptor) -> Result<
         "container stage object has unexpected type or size: {}",
         path.display()
     );
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0_u8; 128 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
+    let file = File::open(path)?;
+    let (digest, size) = aos_core::io::hash_reader(file)?;
     ensure!(
-        hex::encode(hash.finalize()) == descriptor.digest.encoded(),
+        size == descriptor.size && digest.hex() == descriptor.digest.encoded(),
         "container stage object differs from its signed digest: {}",
         path.display()
     );

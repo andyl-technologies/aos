@@ -1,13 +1,12 @@
 ##! kbd — Linux console keyboard and font utilities
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   autoconf,
   automake,
   libtool,
   gettext,
-  gnumake,
   pkg-config,
   flex,
   bison,
@@ -23,7 +22,7 @@
 }: let
   version = "2.10.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "kbd";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -55,65 +54,45 @@ in
       hash = "sha256-lvi2D5E26eC5JhueY7i0tFai+BeQHpA0lFM4elqh1Bw=";
     };
 
-    buildDeps = [autoconf automake libtool gettext gnumake pkg-config flex bison perl check which];
+    extraBuildDeps = [autoconf automake libtool gettext pkg-config flex bison perl check which];
     runtimeDeps = [zlib bzip2 xz zstd coreutils linux-pam];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd kbd-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          find contrib -type f | while read -r script; do
-            first=$(head -n 1 "$script" 2>/dev/null || true)
-            case "$first" in
-              '#!'*perl*) sed -i "1s|^#!.*|#!${perl}/bin/perl|" "$script" ;;
-              '#!'*) sed -i "1s|^#!.*|#!$CONFIG_SHELL|" "$script" ;;
-            esac
-          done
-          sed -i \
-            -e 's|/usr/bin/tty|${coreutils}/bin/tty|g' \
-            -e 's|/bin/tty|${coreutils}/bin/tty|g' \
-            src/unicode_start src/unicode_stop
-          sed -i \
-            's|$OPT -I m4|$OPT -I m4 -I ${pkg-config}/share/aclocal|' \
-            autogen.sh
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          export PATH=${gettext}/bin:$PATH
-          export AUTOPOINT=${gettext}/bin/autopoint
-          ./autogen.sh
-          ./configure $configureFlags \
-            --prefix="$out" \
-            --enable-optional-progs \
-            --enable-libkeymap
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        script = ''make check'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          "$out/bin/loadkeys" --version | grep -q '${version}'
-        '';
-      }
+    dontDisableStatic = true;
+    postPatch = ''
+      find contrib -type f | while read -r script; do
+        first=$(head -n 1 "$script" 2>/dev/null || true)
+        case "$first" in
+          '#!'*perl*) sed -i "1s|^#!.*|#!${perl}/bin/perl|" "$script" ;;
+          '#!'*) sed -i "1s|^#!.*|#!$CONFIG_SHELL|" "$script" ;;
+        esac
+      done
+      sed -i \
+        -e 's|/usr/bin/tty|${coreutils}/bin/tty|g' \
+        -e 's|/bin/tty|${coreutils}/bin/tty|g' \
+        src/unicode_start src/unicode_stop
+      sed -i \
+        's|$OPT -I m4|$OPT -I m4 -I ${pkg-config}/share/aclocal|' \
+        autogen.sh
+    '';
+
+    preConfigure = ''
+      export PATH=${gettext}/bin:$PATH
+      export AUTOPOINT=${gettext}/bin/autopoint
+      ./autogen.sh
+    '';
+
+    configureFlags = [
+      "--enable-optional-progs"
+      "--enable-libkeymap"
     ];
+
+    doCheck = true;
+    doCrossCheck = true;
+
+    postInstall = ''
+      "$out/bin/loadkeys" --version | grep -q '${version}'
+    '';
 
     checks = {
       testing,

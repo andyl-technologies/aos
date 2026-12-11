@@ -509,9 +509,7 @@ fn canonical_json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).context("serializing canonical topology configuration")
 }
 
-pub(super) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
-    aos_core::digest::sha256_hex(bytes)
-}
+pub(super) use aos_core::digest::sha256_hex;
 
 pub(super) fn validate_stable_id(value: &str, field: &str) -> Result<()> {
     if value.is_empty() || value.len() > 64 {

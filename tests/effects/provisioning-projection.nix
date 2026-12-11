@@ -17,7 +17,7 @@
     .aos
     .provisioning
     .storage;
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  inherit (import ../../lib/testing/helpers.nix) rejects;
   valid = {
     aos.provisioning.storage = {
       partitions = {

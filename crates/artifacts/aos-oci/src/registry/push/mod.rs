@@ -162,29 +162,35 @@ pub(super) async fn run_with_mounts(
     }
 
     let manifest_bytes = read_verified_blob(&options.source, &verified.manifest)?;
+    let manifest_ref = verified.manifest.digest.to_string();
     put_manifest(
         client,
-        #[cfg(unix)]
-        direct.as_ref(),
-        reference,
-        &verified.manifest.digest.to_string(),
-        verified.manifest.media_type,
-        manifest_bytes,
-        &scope,
-        Some(&options.cancellation),
+        ManifestPutRequest {
+            #[cfg(unix)]
+            direct: direct.as_ref(),
+            reference,
+            manifest_reference: &manifest_ref,
+            media_type: verified.manifest.media_type,
+            bytes: manifest_bytes,
+            scope: &scope,
+            cancellation: Some(&options.cancellation),
+        },
     )
     .await?;
 
+    let index_ref = index_digest.to_string();
     put_manifest(
         client,
-        #[cfg(unix)]
-        direct.as_ref(),
-        reference,
-        &index_digest.to_string(),
-        MediaType::OciImageIndex,
-        index_bytes.clone(),
-        &scope,
-        Some(&options.cancellation),
+        ManifestPutRequest {
+            #[cfg(unix)]
+            direct: direct.as_ref(),
+            reference,
+            manifest_reference: &index_ref,
+            media_type: MediaType::OciImageIndex,
+            bytes: index_bytes.clone(),
+            scope: &scope,
+            cancellation: Some(&options.cancellation),
+        },
     )
     .await?;
 
@@ -192,18 +198,21 @@ pub(super) async fn run_with_mounts(
         ManifestReference::Digest(_) => {}
         ManifestReference::Tag(tag) => {
             ensure_not_cancelled(&options.cancellation)?;
+            let tag_ref = tag.to_string();
             // This is the only mutable-pointer operation and is intentionally
             // last, after every blob, child manifest, and index-by-digest PUT.
             put_manifest(
                 client,
-                #[cfg(unix)]
-                direct.as_ref(),
-                reference,
-                &tag.to_string(),
-                MediaType::OciImageIndex,
-                index_bytes,
-                &scope,
-                None,
+                ManifestPutRequest {
+                    #[cfg(unix)]
+                    direct: direct.as_ref(),
+                    reference,
+                    manifest_reference: &tag_ref,
+                    media_type: MediaType::OciImageIndex,
+                    bytes: index_bytes,
+                    scope: &scope,
+                    cancellation: None,
+                },
             )
             .await?;
         }
@@ -279,16 +288,19 @@ pub(super) async fn run_release_graph(
     }
     for document in &graph.documents {
         ensure_not_cancelled(&options.cancellation)?;
+        let digest_ref = document.descriptor.digest.to_string();
         put_manifest(
             client,
-            #[cfg(unix)]
-            direct.as_ref(),
-            reference,
-            &document.descriptor.digest.to_string(),
-            document.descriptor.media_type,
-            document.bytes.clone(),
-            &scope,
-            Some(&options.cancellation),
+            ManifestPutRequest {
+                #[cfg(unix)]
+                direct: direct.as_ref(),
+                reference,
+                manifest_reference: &digest_ref,
+                media_type: document.descriptor.media_type,
+                bytes: document.bytes.clone(),
+                scope: &scope,
+                cancellation: Some(&options.cancellation),
+            },
         )
         .await?;
     }
@@ -747,10 +759,9 @@ fn complete_event(options: &PushOptions, descriptor: &Descriptor) {
     );
 }
 
-
 mod session;
 
-pub(super) use session::{
-    cancel_uploads, delete_manifest, put_manifest, validate_remote_blob_head,
-};
 use session::*;
+pub(super) use session::{
+    ManifestPutRequest, cancel_uploads, delete_manifest, put_manifest, validate_remote_blob_head,
+};

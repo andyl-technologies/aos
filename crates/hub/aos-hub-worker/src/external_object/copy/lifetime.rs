@@ -114,7 +114,7 @@ impl Lifetime {
 
     #[cfg(feature = "do-e2e")]
     /// Attaches a private bracket without changing any resource ownership.
-    pub(in crate::external_object) fn observe(&self, trace: Option<Rc<super::observation::Trace>>) {
+    pub(super) fn observe(&self, trace: Option<Rc<super::observation::Trace>>) {
         *self.resources.trace.borrow_mut() = trace;
     }
 

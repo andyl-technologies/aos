@@ -196,14 +196,16 @@ fn confirm_pending_repair(
         .ok_or_else(|| anyhow::anyhow!("repair proposal digest is unavailable"))?;
     let intent = store.effect_intent(run, "accept-repair", ActorClass::Maintainer, request)?;
     let accepted = repair::accept(
-        store,
-        plan,
+        &repair::AcceptRepairRequest {
+            store,
+            plan,
+            proposal: &proposal,
+            confirmation,
+            confinement,
+            verbose: cli.verbose,
+            quiet: cli.quiet,
+        },
         run,
-        &proposal,
-        confirmation,
-        confinement,
-        cli.verbose,
-        cli.quiet,
     );
     let (outcome, output) = match &accepted {
         Ok(attempt) => (

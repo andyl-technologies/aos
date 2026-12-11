@@ -89,15 +89,8 @@ pub(super) fn validate_remote_endpoint(url: &Url, allowed: Option<&Url>) -> Resu
     if allowed.is_some_and(|allowed| same_authority(url, allowed)) {
         return Ok(());
     }
-    match url.host().context("remote endpoint lacks a host")? {
-        Host::Ipv4(address) => validate_remote_ip(IpAddr::V4(address))?,
-        Host::Ipv6(address) => validate_remote_ip(IpAddr::V6(address))?,
-        Host::Domain(domain) => ensure!(
-            !domain.eq_ignore_ascii_case("localhost")
-                && !domain.to_ascii_lowercase().ends_with(".localhost"),
-            "remote endpoint uses a loopback host name"
-        ),
-    }
+    aos_http::ssrf::validate_remote_url_host(url, aos_http::ssrf::validate_ip_global)
+        .map_err(|error| anyhow::Error::new(error).context("remote endpoint rejected"))?;
     Ok(())
 }
 
@@ -138,18 +131,6 @@ pub(super) fn build_http_client(
         config = config.with_resolve_to_addrs(domain, addresses);
     }
     aos_http::client::build_client(&config).context("building confined OCI HTTP client")
-}
-
-pub(super) fn validate_remote_ip(address: IpAddr) -> Result<()> {
-    let allowed = match address {
-        IpAddr::V4(address) => aos_core::net::is_global_ipv4(address),
-        IpAddr::V6(address) => aos_core::net::is_global_ipv6(address),
-    };
-    ensure!(
-        allowed,
-        "remote endpoint resolves to a local or non-routable address"
-    );
-    Ok(())
 }
 
 pub(super) fn validate_blob_redirect(origin: &Url, redirect: &Url) -> Result<()> {

@@ -47,11 +47,8 @@ fn now() -> Result<u64> {
 /// # Errors
 /// Rejects unavailable OS entropy, unsafe output custody or existing outputs.
 pub fn create_oci_sdk_fixture_key(private_output: &Path, public_output: &Path) -> Result<String> {
-    use rand::TryRngCore as _;
-
     let mut seed = Zeroizing::new([0_u8; 32]);
-    rand::rngs::OsRng
-        .try_fill_bytes(seed.as_mut())
+    aos_crypto::nonce::try_fill_random_bytes(seed.as_mut())
         .map_err(|_| anyhow::anyhow!("OCI fixture OS entropy unavailable"))?;
     let key = SigningKey::from_bytes(&seed);
     let public = hex::encode(key.verifying_key().to_bytes());

@@ -21,6 +21,9 @@
         sourceDirectories = [
           "tools/bazel/toolchains"
           "tools/bazel/rules"
+          "crates/core/aos-core"
+          "crates/core/aos-fs"
+          "crates/core/aos-proc"
           "crates/packages/aos-reapi-local"
         ];
         analysisTargets = ["//crates/packages/aos-reapi-local:package"];
@@ -31,6 +34,9 @@
         sourceDirectories = [
           "tools/bazel/toolchains"
           "tools/bazel/rules"
+          "crates/core/aos-core"
+          "crates/core/aos-fs"
+          "crates/core/aos-proc"
           "crates/packages/aos-reapi-local"
         ];
         analysisTargets = ["//crates/packages/aos-reapi-local:package"];

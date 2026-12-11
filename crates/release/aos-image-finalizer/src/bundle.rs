@@ -11,7 +11,6 @@ use aos_release_format::signing::{
     SignatureAlgorithm, SignatureResponse, SignerRole, SigningContext, SigningOperation,
     verify_response_binding,
 };
-use base64::Engine as _;
 
 use serde::Serialize;
 
@@ -244,8 +243,7 @@ pub async fn seal_image_artifacts(
     {
         bail!("recovery bundle signer response differs from the db certificate");
     }
-    let signature_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&response.signature_base64)
+    let signature_bytes = aos_core::encoding::decode_base64_canonical(&response.signature_base64)
         .context("decoding recovery bundle signature")?;
     if signature_bytes.is_empty() || signature_bytes.len() > MAX_BUNDLE_SIGNATURE_BYTES {
         bail!("recovery bundle signature is empty or oversized");

@@ -215,11 +215,7 @@ impl LocalStageStore {
         let hash = digest
             .strip_prefix("sha256:")
             .context("stage object lacks SHA-256 prefix")?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
+        if !aos_core::digest::is_lower_hex_len(hash, 64) {
             bail!("invalid stage object digest");
         }
         Ok(self.objects_path().join(hash))

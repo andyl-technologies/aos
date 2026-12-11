@@ -175,18 +175,17 @@ impl PinnedTool {
         if maximum_output_bytes == 0 || output.symlink_metadata().is_ok() {
             bail!("exact-tool file output needs a nonzero limit and absent destination");
         }
-        let parent = output
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let temporary = tempfile::NamedTempFile::new_in(parent)?;
+        let staged = aos_fs::StagedFile::new(
+            output,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )?;
         let stderr = tempfile::tempfile()?;
         let stdin = input
             .map(open_regular_nofollow)
             .transpose()?
             .map_or_else(Stdio::null, Stdio::from);
         let status = self
-            .execute(arguments, stdin, temporary.as_file(), &stderr)
+            .execute(arguments, stdin, staged.as_file(), &stderr)
             .await?;
         let stderr = read_bounded(stderr, MAX_DIAGNOSTIC_BYTES, "exact-tool stderr")?;
         if !status.success() {
@@ -196,16 +195,13 @@ impl PinnedTool {
                 String::from_utf8_lossy(&stderr).trim()
             );
         }
-        let size_bytes = temporary.as_file().metadata()?.len();
+        let size_bytes = staged.as_file().metadata()?.len();
         if size_bytes == 0 || size_bytes > maximum_output_bytes {
             bail!("exact-tool file output is empty or exceeds its byte limit");
         }
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist_noclobber(output)
-            .map_err(|error| error.error)
+        staged
+            .persist(aos_fs::OverwritePolicy::FailIfExists, aos_fs::Durability::Full)
             .with_context(|| format!("installing exact-tool output {}", output.display()))?;
-        File::open(parent)?.sync_all()?;
         Ok(ToolFileOutput {
             size_bytes,
             stderr,
@@ -224,12 +220,13 @@ impl PinnedTool {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = self.command(arguments, stdin, stdout, stderr)?.spawn()?;
-        match tokio::time::timeout(self.timeout, child.wait()).await {
+        let mut command = self.command(arguments, stdin, stdout, stderr)?;
+        let guard = aos_proc::AsyncProcessGroupGuard::spawn(&mut command)?;
+        match tokio::time::timeout(self.timeout, guard.wait()).await {
             Ok(status) => Ok(status?),
             Err(_) => {
-                child.kill().await?;
-                let _ = child.wait().await;
+                // Dropping `guard` when the timeout expires immediately sends
+                // SIGKILL to the entire process group (and kill_on_drop reaps).
                 bail!("exact tool {} timed out", self.executable.display());
             }
         }

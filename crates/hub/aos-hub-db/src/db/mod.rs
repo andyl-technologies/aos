@@ -627,6 +627,7 @@ pub fn migration_statements() -> Vec<String> {
 
 /// Returns a MySQL migration statement that is safe to replay after DDL's
 /// implicit commit boundary.
+#[cfg(test)]
 fn mysql_replay_safe_migration_sql(sql: &str) -> String {
     if sql.contains("CREATE TABLE ") && !sql.contains("CREATE TABLE IF NOT EXISTS ") {
         return sql.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1);
@@ -647,6 +648,7 @@ fn mysql_replay_safe_migration_sql(sql: &str) -> String {
 }
 
 /// Extracts the table and index names from a migration `CREATE INDEX`.
+#[cfg(test)]
 fn mysql_migration_index_identity(sql: &str) -> Option<(&str, &str)> {
     let start = sql
         .find("CREATE UNIQUE INDEX ")

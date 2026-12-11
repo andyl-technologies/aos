@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
@@ -289,31 +288,12 @@ pub(super) async fn write_required_registry_blob(
         );
     }
 
-    let parent = output_path
-        .parent()
-        .context("registry artifact path has no parent directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary registry artifact in {}", parent.display()))?;
-    temp.write_all(content)
-        .with_context(|| format!("writing registry artifact {}", output_path.display()))?;
-    temp.as_file()
-        .sync_data()
-        .with_context(|| format!("syncing registry artifact {}", output_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))
-            .with_context(|| {
-                format!(
-                    "setting permissions on registry artifact {}",
-                    output_path.display()
-                )
-            })?;
-    }
-    temp.persist(&output_path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("persisting registry artifact {}", output_path.display()))?;
+    aos_fs::write_atomic(
+        &output_path,
+        content,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("persisting registry artifact {}", output_path.display()))?;
     Ok(())
 }
 

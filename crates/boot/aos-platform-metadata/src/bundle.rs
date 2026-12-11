@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 /// Computes the exact payload digest used by transport pins and source wrappers.
@@ -93,8 +92,7 @@ impl ConfigBundle {
         let mut decoded = BTreeMap::new();
         for (path, encoded) in &self.files {
             validate_path(path)?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
+            let bytes = aos_core::encoding::decode_base64_canonical(encoded)
                 .with_context(|| format!("decoding bundle file {path:?}"))?;
             total = total
                 .checked_add(bytes.len())

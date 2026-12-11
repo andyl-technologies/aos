@@ -445,27 +445,13 @@ fn collect_tree_records(
 }
 
 fn sync_tree(root: &Path) -> Result<()> {
-    let mut directories = vec![root.to_path_buf()];
-    let mut cursor = 0;
-    while cursor < directories.len() {
-        let directory = directories[cursor].clone();
-        cursor += 1;
-        for entry in std::fs::read_dir(&directory)
-            .with_context(|| format!("reading {} for durable sync", directory.display()))?
-        {
-            let path = entry?.path();
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                directories.push(path);
-            } else if metadata.is_file() {
-                sync_file(&path)?;
-            }
-        }
-    }
-    for directory in directories.iter().rev() {
-        sync_directory(directory)?;
-    }
-    Ok(())
+    aos_fs::tree::sync_directory_tree_options(
+        root,
+        aos_fs::tree::SyncTreeOptions::new(true)
+            .symlinks(aos_fs::tree::SymlinkPolicy::Skip)
+            .allow_overlay_whiteouts(true),
+    )
+    .with_context(|| format!("syncing configuration tree {}", root.display()))
 }
 
 fn normalize_tree_directory_modes(root: &Path) -> Result<()> {

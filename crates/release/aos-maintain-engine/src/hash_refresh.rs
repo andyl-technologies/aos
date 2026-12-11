@@ -8,13 +8,11 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_nix::drv::parse_drv_for_fod;
@@ -253,16 +251,16 @@ pub(super) async fn execute(
     let worker_guard = async_guard.clone_handle();
 
     let outcome = tokio::task::spawn_blocking(move || {
-        execute_blocking(
-            &root,
+        execute_blocking(BlockingHashRefresh {
+            root,
             owner_rel,
             original,
             hash_count,
             evaluation_roots,
             check,
             verbose,
-            worker_guard,
-        )
+            guard: worker_guard,
+        })
     })
     .await
     .context("hash refresh worker panicked")??;
@@ -272,9 +270,8 @@ pub(super) async fn execute(
     Ok(outcome)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_blocking(
-    root: &Path,
+struct BlockingHashRefresh {
+    root: PathBuf,
     owner_rel: String,
     original: String,
     hash_count: usize,
@@ -282,7 +279,19 @@ fn execute_blocking(
     check: bool,
     verbose: u8,
     guard: OwnerRestoreGuard,
-) -> Result<HashRefreshOutcome> {
+}
+
+fn execute_blocking(params: BlockingHashRefresh) -> Result<HashRefreshOutcome> {
+    let BlockingHashRefresh {
+        root,
+        owner_rel,
+        original,
+        hash_count,
+        evaluation_roots,
+        check,
+        verbose,
+        guard,
+    } = params;
     let nix = NixCli::new(verbose);
     let cancel = guard.cancel_flag();
     let mut candidate = original;
@@ -577,46 +586,22 @@ fn realize_hash_mismatch(derivation: &Path, cancel: &AtomicBool) -> Result<Strin
 }
 
 fn run_cancellable_command(
-    mut command: Command,
+    command: Command,
     cancel: &AtomicBool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    let mut child = command.spawn()?;
-    let stdout_handle = child.stdout.take().map(|mut reader| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = reader.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut reader| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = reader.read_to_end(&mut buffer);
-            buffer
-        })
-    });
+    const MAX_REFRESH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
-    let status = wait_cancellable(&mut child, cancel)?;
-    let stdout = stdout_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    Ok((status, stdout, stderr))
-}
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(MAX_REFRESH_OUTPUT_BYTES)
+        .max_stderr_bytes(MAX_REFRESH_OUTPUT_BYTES)
+        .cancel(cancel);
 
-fn wait_cancellable(child: &mut Child, cancel: &AtomicBool) -> Result<ExitStatus> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+    match aos_proc::run_bounded(command, &limits) {
+        Ok(output) => Ok((output.status, output.stdout, output.stderr)),
+        Err(aos_proc::ProcError::Cancelled) => {
+            bail!("hash refresh was interrupted; original file restored")
         }
-        if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("hash refresh was interrupted; original file restored");
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        Err(error) => Err(error.into()),
     }
 }
 

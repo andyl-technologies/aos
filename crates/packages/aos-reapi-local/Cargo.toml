@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 aos-fs = { workspace = true }
+aos-proc = { workspace = true, features = ["tokio"] }
 bytes = { workspace = true }
 clap = { workspace = true }
 h2 = "0.4"

@@ -56,7 +56,7 @@ mod lifecycle;
 mod metadata;
 mod native_artifacts;
 mod output_evidence;
-pub(crate) use output_evidence::publish_output_evidence;
+pub(crate) use output_evidence::{OutputEvidenceTarget, publish_output_evidence};
 mod provenance;
 mod publication_inventory;
 mod publish;
@@ -83,15 +83,26 @@ pub use lifecycle::{
     InitialRoster, LocalRegistry, authoring_clone_precious, create, local_registries,
 };
 pub(crate) use metadata::record_named_output;
-pub(crate) use native_artifacts::publish_native_documents;
+pub(crate) use native_artifacts::{NativeDocumentsInput, publish_native_documents};
+
+/// Identifies one package version on a target platform within a registry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PackageCoordinate<'a> {
+    /// Package name within the registry catalog.
+    pub name: &'a str,
+    /// Package version string.
+    pub version: &'a str,
+    /// Target Nix/AOS platform identifier.
+    pub platform: &'a str,
+}
 
 pub(crate) use provenance::require_active_registry_key;
-pub use publish::{PublishRequest, publish};
 pub(crate) use publish::{
     CanonicalNamedOutput, CanonicalReleaseEntry, RegistryPublishTarget,
     preload_canonical_release_entries, publish_canonical_named_output,
     publish_canonical_release_entry,
 };
+pub use publish::{PublishRequest, publish};
 pub use query::{packages, show, unpublish, verify};
 pub use release::{
     ContainerReleaseAttachment, ReleaseReport, ReleaseStorePublish, ReleaseTreeOptions,

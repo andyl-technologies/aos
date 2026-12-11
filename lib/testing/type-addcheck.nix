@@ -10,7 +10,7 @@
     })
     .config
     .value;
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value value)).success;
+  inherit (import ./helpers.nix) rejects;
 
   invalidDefault =
     (lib.evalModules {

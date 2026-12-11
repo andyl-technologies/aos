@@ -41,6 +41,7 @@ environment are derived from those lists.
 
 `lib/derivations/mk-derivation.nix` (re-exported via `lib/derivations.nix`)
 implements `mkDerivation`, which runs the declared phases under the stdenv's
-shell and `PATH`. `pkgs/default.nix` layers the language builders on top of it:
-`mkCargoPackage` and its artifact and test variants, `mkGoPackage`, and
-`mkBazelPackage`.
+shell and `PATH`. `pkgs/build-support/_language-builders.nix` (wired into
+`pkgs/default.nix`) layers the language builders on top of it: `mkCargoPackage`
+and its artifact and test variants, `mkGoPackage`, `mkBazelPackage`,
+`mkAutotoolsPackage`, `mkCmakePackage`, `mkMesonPackage`, and `mkPythonPackage`.

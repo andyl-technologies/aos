@@ -11,7 +11,9 @@ use aos_release_format::state::ReleaseState;
 
 use crate::journal::Journal;
 use crate::options::ReleasePublishArgs;
-use crate::qualification_transition::{AdmittedQualification, verify_staging_evidence};
+use crate::qualification_transition::{
+    AdmittedQualification, StagingEvidenceCheck, verify_staging_evidence,
+};
 use crate::surface::{SignedReceipt, key_map, verify_publication_receipt};
 use crate::verify::VerifiedBundle;
 
@@ -57,16 +59,16 @@ pub(super) fn production_continuity(
         .evidence
         .iter()
         .map(|directory| {
-            verify_staging_evidence(
+            verify_staging_evidence(&StagingEvidenceCheck {
                 plan,
-                &bundle.manifest.payload,
-                &destination.name,
+                manifest: &bundle.manifest.payload,
+                destination: &destination.name,
                 directory,
-                staging_receipt.digest,
-                bundle.summary.manifest_digest,
-                &args.qualification_keys,
-                &bundle.manifest_keys,
-            )
+                staging_digest: staging_receipt.digest,
+                manifest_digest: bundle.summary.manifest_digest,
+                qualification_keys: &args.qualification_keys,
+                review_keys: &bundle.manifest_keys,
+            })
             .with_context(|| format!("verifying qualification evidence {}", directory.display()))
         })
         .collect::<Result<Vec<_>>>()?;

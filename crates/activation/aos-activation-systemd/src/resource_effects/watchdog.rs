@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::Observation;
 use aos_systemd_client::PinnedSystemdManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,9 +141,12 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
 
     if action == "observe" {
         let Some(owned_state) = previous else {
-            return Ok(
-                json!({"status": if invocation.action == Action::Remove {"absent"} else {"retry-safe"}}),
-            );
+            let observation = if invocation.action == Action::Remove {
+                Observation::Absent
+            } else {
+                Observation::RetrySafe
+            };
+            return Ok(observation.into_wire_json());
         };
         if owned_state.revision != invocation.revision && invocation.action == Action::Apply {
             let prior = invocation
@@ -157,7 +161,7 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
                     && owned_state.retiring.is_none(),
                 "watchdog observation cannot authorize update replay"
             );
-            return Ok(json!({"status":"retry-safe"}));
+            return Ok(Observation::RetrySafe.into_wire_json());
         }
         ensure!(
             owned_state.revision == invocation.revision && owned_state.settings == settings,
@@ -168,13 +172,13 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
                 invocation.action == Action::Remove || !owned_state.removing,
                 "watchdog removal remains unfinished"
             );
-            return Ok(json!({"status":"retry-safe"}));
+            return Ok(Observation::RetrySafe.into_wire_json());
         }
         if configuration.as_deref() != Some(desired.as_slice()) {
-            return Ok(json!({"status":"retry-safe"}));
+            return Ok(Observation::RetrySafe.into_wire_json());
         }
         PinnedSystemdManager::connect().await?;
-        return Ok(json!({"status":"current","outputs":{"resource":CONFIGURATION}}));
+        return Ok(Observation::Current(json!({"resource": CONFIGURATION})).into_wire_json());
     }
 
     if action == "remove" {

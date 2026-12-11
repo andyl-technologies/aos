@@ -157,9 +157,7 @@ mod tests {
             .lines()
             .filter(|line| !line.starts_with("-----"))
             .collect();
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(body)
-            .unwrap();
+        let blob = aos_core::encoding::decode_base64_canonical(&body).unwrap();
         assert!(blob.starts_with(b"openssh-key-v1\0"));
     }
 }

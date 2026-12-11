@@ -45,12 +45,21 @@ rather than raw bulk object fetches:
 Local contract coverage runs against source-built components separately from
 hosted provider qualification:
 
-- `checks.fleet.hub-native-container` qualifies the Native Hub container image
-  in AOS-built containerd/runc.
-- `tests/fleet/hub-hybrid.nix` runs a multi-VM contract test with separate
-  client, PostgreSQL Native Hub, Miniflare/workerd Worker with R2 emulation,
-  and Garage S3 machines, comparing hybrid against Worker-only on the same
-  signed fixtures.
+- Active `checks.fleet` Hub suites cover container packaging, OCI distribution,
+  and native Hub workflows: `checks.fleet.hub-native-container` (qualifies the
+  Native Hub container image in AOS-built containerd/runc),
+  `checks.fleet.hub-oci`, `checks.fleet.native-hub-apm-smoke`, and
+  `checks.fleet.native-hub-release-pipeline`.
+- `tests/fleet/hub-hybrid.nix` and `tests/fleet/hub-hybrid-postgres.nix` define
+  multi-VM hybrid contract tests with separate client, PostgreSQL Native Hub,
+  Miniflare/workerd Worker with R2 emulation, and Garage S3 machines, comparing
+  hybrid against Worker-only on the same signed fixtures. Both files are
+  currently excluded from `checks.fleet` auto-discovery in `tests/checks.nix`
+  (`excludedFleetFiles`) while the direct-external S3 fleet qualification
+  harness is stabilized; direct-external runs invoke `hub-hybrid.nix`
+  explicitly with `externalDirect = true` through
+  `tests/fleet/_hub-hybrid-runtime.nix` and
+  `tests/fleet/_hub-direct-development.nix`.
 - Rust unit and integration tests across `aos-hub-db`, `aos-hub-service`,
   `aos-hub-native`, and `aos-hub-worker` verify protocol codecs, fencing,
   idempotency, and failure modes.

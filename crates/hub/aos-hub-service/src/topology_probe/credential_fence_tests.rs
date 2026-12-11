@@ -6,7 +6,6 @@ use crate::topology_probe::DatabaseTopologyProbeScheduler;
 use crate::topology_probe::TopologyProbe;
 use crate::topology_probe::TopologyProbeScheduler;
 
-use anyhow::{Context as _, Result};
 use aos_hub_db::db::*;
 macro_rules! vals {
     ($($value:expr),* $(,)?) => {

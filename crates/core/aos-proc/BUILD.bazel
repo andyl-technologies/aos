@@ -1,0 +1,70 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-proc",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Host-side process-group isolation, bounded subprocess execution, executable validation, hermetic Git, and shutdown signal primitives",
+)
+
+rust_library(
+    name = "aos_proc",
+    crate_name = "aos_proc",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:rustix",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_library(
+    name = "aos_proc_tokio",
+    crate_name = "aos_proc",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["tokio"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:rustix",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_proc_test",
+    crate = ":aos_proc_tokio",
+    deps = [
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_rust_clippy(
+    name = "aos_proc_clippy",
+    deps = [
+        ":aos_proc",
+        ":aos_proc_tokio",
+    ],
+)
+
+aos_rust_doc(
+    name = "aos_proc_doc",
+    crate = ":aos_proc_tokio",
+)
+
+aos_rust_doc_test(
+    name = "aos_proc_doc_test",
+    crate = ":aos_proc_tokio",
+)

@@ -20,7 +20,6 @@ use aos_registry_format::provenance::DsseSignature;
 use aos_registry_format::provenance::{
     DSSE_PAYLOAD_TYPE, DSSE_SIGNATURE_NAMESPACE, DsseEnvelope, dsse_pae,
 };
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use aos_core::Sha256Digest;
 
@@ -93,10 +92,10 @@ fn sign_statement_dsse_jsonl(
         .with_context(|| format!("signing package provenance DSSE envelope with '{key_id}'"))?;
     let envelope = DsseEnvelope {
         payload_type: DSSE_PAYLOAD_TYPE.to_string(),
-        payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+        payload: aos_core::encoding::encode_base64(&payload),
         signatures: vec![DsseSignature {
             key_id: key_id.to_string(),
-            sig: base64::engine::general_purpose::STANDARD.encode(signature.as_bytes()),
+            sig: aos_core::encoding::encode_base64(signature.as_bytes()),
         }],
     };
     let mut jsonl =
@@ -129,8 +128,7 @@ pub fn verify_statement_dsse_jsonl(
     if trusted_keys.is_empty() {
         bail!("package provenance DSSE verification has no trusted keys");
     }
-    let payload = base64::engine::general_purpose::STANDARD
-        .decode(envelope.payload.as_bytes())
+    let payload = aos_core::encoding::decode_base64_canonical(&envelope.payload)
         .context("decoding package provenance DSSE payload")?;
     let pae = dsse_pae(&envelope.payload_type, &payload);
     let trusted_by_id = trusted_provenance_keys_by_id(trusted_keys)?;
@@ -580,8 +578,7 @@ fn trusted_provenance_keys_by_id(
 }
 
 fn decode_dsse_signature(encoded: &str) -> Result<String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.as_bytes())
+    let bytes = aos_core::encoding::decode_base64_canonical(encoded)
         .context("decoding package provenance DSSE signature")?;
     String::from_utf8(bytes).context("package provenance DSSE signature is not UTF-8")
 }

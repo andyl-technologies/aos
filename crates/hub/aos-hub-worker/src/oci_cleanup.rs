@@ -408,7 +408,7 @@ fn signed_reply(
     role: &StorageWorkKey,
 ) -> Result<Response> {
     let (body, signature) = reply.sign(work, role)?;
-    let mut response = Response::from_bytes(body)?;
+    let response = Response::from_bytes(body)?;
     response.headers().set("content-type", "application/json")?;
     response
         .headers()

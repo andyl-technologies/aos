@@ -38,7 +38,6 @@ COMMON_DEPS = [
     "@aos_crates//:futures-util",
     "@aos_crates//:git2",
     "@aos_crates//:hex",
-    "@aos_crates//:libc",
     "@aos_crates//:rayon",
     "@aos_crates//:reqwest",
     "@aos_crates//:rusqlite",
@@ -64,7 +63,7 @@ rust_library(
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-client:aos_registry_client_signing",
+        "//crates/registry/aos-registry-client:aos_registry_client_signing_cli",
     ],
 )
 

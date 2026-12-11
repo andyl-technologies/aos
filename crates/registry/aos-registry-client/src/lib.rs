@@ -5,6 +5,8 @@
 //! verification; installation and activation policy live in their own projects.
 
 pub mod cleanup;
+#[cfg(feature = "cli")]
+pub mod cli_presentation;
 pub mod config;
 pub mod consumer_ops;
 pub mod dry_run;

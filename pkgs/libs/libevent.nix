@@ -1,9 +1,8 @@
 ##! libevent — Event notification library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   openssl,
   zlib,
@@ -12,7 +11,7 @@
 }: let
   version = "2.1.13";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libevent";
     smokeTest = lib.qualification.cCompileProbe {
@@ -44,10 +43,7 @@ in
       hash = "sha256-9+k4O4wLqoG2h+W17swBvu+vGxm2QVHZXtYWR/56MVw=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    extraBuildDeps = [pkg-config];
     runtimeDeps =
       [
         openssl
@@ -60,64 +56,28 @@ in
       );
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libevent-${version}-stable
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if stdenv.isCross && stdenv.hostPlatform.isDarwin
-          then ''
-            # Darwin's linker requires the pthread and OpenSSL companion
-            # dylibs to resolve their libevent-core references at link time.
-            # Treat Darwin like libevent's other no-undefined platforms so
-            # Automake also records the correct parallel-build dependency.
-            sed -i \
-              's/if test x$bwin32 = xtrue || test x$cygwin = xtrue || test x$midipix = xtrue; then/if test x$host_os = xdarwin || test x$bwin32 = xtrue || test x$cygwin = xtrue || test x$midipix = xtrue; then/' \
-              configure
+    dontDisableStatic = true;
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+      # Darwin's linker requires the pthread and OpenSSL companion
+      # dylibs to resolve their libevent-core references at link time.
+      # Treat Darwin like libevent's other no-undefined platforms so
+      # Automake also records the correct parallel-build dependency.
+      sed -i \
+        's/if test x$bwin32 = xtrue || test x$cygwin = xtrue || test x$midipix = xtrue; then/if test x$host_os = xdarwin || test x$bwin32 = xtrue || test x$cygwin = xtrue || test x$midipix = xtrue; then/' \
+        configure
+    '';
 
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --enable-static \
-              --with-openssl=${openssl}
-          ''
-          else ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --enable-static \
-              --with-openssl=${openssl}
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            if [ -f "$out/bin/event_rpcgen.py" ]; then
-              sed -i "1s|^#!.*|#!${python3}/bin/python3|" "$out/bin/event_rpcgen.py"
-            fi
-          ''
-          else ''
-            make install
-          '';
-      }
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
+      "--with-openssl=${openssl}"
     ];
+
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      if [ -f "$out/bin/event_rpcgen.py" ]; then
+        sed -i "1s|^#!.*|#!${python3}/bin/python3|" "$out/bin/event_rpcgen.py"
+      fi
+    '';
 
     meta = {
       description = "Asynchronous event notification library";

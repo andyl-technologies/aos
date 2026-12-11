@@ -15,7 +15,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::Action;
-use aos_activation::provider::{ProviderInvocation, StateDirLock, validate_purpose_action};
+use aos_activation::provider::{
+    Observation, ProviderInvocation, StateDirLock, validate_purpose_action,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -166,17 +168,17 @@ pub fn handle(action: &str, document: &[u8], state_directory: &Path) -> Result<V
                     && gid.is_none_or(|gid| metadata.gid() == gid)
                     && metadata.mode() & 0o7777 == io::mode(&invocation.input.mode)?
                 {
-                    return Ok(json!({"status": "current", "outputs": results(path, &contents)}));
+                    return Ok(Observation::Current(results(path, &contents)).into_wire_json());
                 }
             }
-            let status = if current.is_none() && receipt.is_none() {
-                "absent"
+            let observation = if current.is_none() && receipt.is_none() {
+                Observation::Absent
             } else if safe(current.as_deref(), &expected, receipt.as_ref()) {
-                "retry-safe"
+                Observation::RetrySafe
             } else {
-                "indeterminate"
+                Observation::Indeterminate
             };
-            Ok(json!({"status": status}))
+            Ok(observation.into_wire_json())
         }
         "remove" => {
             let Some(receipt) = &receipt else {
@@ -245,18 +247,23 @@ fn observe_removal(
     receipt_path: &Path,
 ) -> Result<Value> {
     let Some(receipt) = receipt else {
-        return Ok(json!({"status": if current.is_none() { "absent" } else { "indeterminate" }}));
+        let observation = if current.is_none() {
+            Observation::Absent
+        } else {
+            Observation::Indeterminate
+        };
+        return Ok(observation.into_wire_json());
     };
     if !removal_safe(receipt)? {
-        return Ok(json!({"status": "indeterminate"}));
+        return Ok(Observation::Indeterminate.into_wire_json());
     }
     for path in &receipt.owned_paths {
         if io::read_digest(io::owned_path(path)?)?.is_some() {
-            return Ok(json!({"status": "retry-safe"}));
+            return Ok(Observation::RetrySafe.into_wire_json());
         }
     }
     io::unlink(receipt_path)?;
-    Ok(json!({"status": "absent"}))
+    Ok(Observation::Absent.into_wire_json())
 }
 
 fn save(path: &Path, receipt: &Receipt) -> Result<()> {

@@ -323,41 +323,49 @@ pub(in crate::commands) fn confirm_destructive(yes: bool, action: &str) -> Resul
     ))
 }
 
+/// Parameters for planning a topology resource consumer-scope grant or revocation.
+pub(super) struct ConsumerScopeMutationPlan<'a> {
+    pub(super) request: &'a HubReviewedPlanArgs,
+    pub(super) resource_kind: &'a str,
+    pub(super) resource_id: &'a str,
+    pub(super) resource_generation: i64,
+    pub(super) consumer_scope: &'a str,
+    pub(super) if_version: Option<&'a str>,
+    pub(super) pin_resolution_file: Option<&'a Path>,
+}
+
 /// Plans a change to a topology resource consumer scope.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_consumer_scope_mutation(
     printer: &Printer,
-    request: &HubReviewedPlanArgs,
-    resource_kind: &str,
-    resource_id: &str,
-    resource_generation: i64,
-    consumer_scope: &str,
-    if_version: Option<&str>,
-    pin_resolution_file: Option<&Path>,
+    plan: ConsumerScopeMutationPlan<'_>,
     plan_method: impl HubRpc<
         Request = hub_types::PlanConsumerScopeGrantRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
 ) -> Result<()> {
-    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    let client = hub_client(
+        &plan.request.access.hub,
+        plan.request.access.token.as_deref(),
+    )
+    .await?;
     topology_plan(
         printer,
         &client,
         plan_method,
         &hub_types::PlanConsumerScopeGrantRequest {
-            resource_kind: resource_kind.into(),
-            resource_stable_id: resource_id.into(),
-            resource_generation,
-            consumer_scope_key: consumer_scope.into(),
-            expected_resource_version: if_version.unwrap_or_default().into(),
-            idempotency_key: request.idempotency_key.clone(),
-            pin_resolutions: read_pin_resolutions_file(pin_resolution_file)?,
+            resource_kind: plan.resource_kind.into(),
+            resource_stable_id: plan.resource_id.into(),
+            resource_generation: plan.resource_generation,
+            consumer_scope_key: plan.consumer_scope.into(),
+            expected_resource_version: plan.if_version.unwrap_or_default().into(),
+            idempotency_key: plan.request.idempotency_key.clone(),
+            pin_resolutions: read_pin_resolutions_file(plan.pin_resolution_file)?,
         },
-        &request.idempotency_key,
+        &plan.request.idempotency_key,
     )
     .await
 }
@@ -454,28 +462,36 @@ pub(super) async fn apply_delete_topology_resource(
     .await
 }
 
+/// Parameters for planning a network-policy boundary revision lifecycle transition.
+pub(super) struct BoundaryLifecycleMutationPlan<'a> {
+    pub(super) request: &'a HubReviewedPlanArgs,
+    pub(super) boundary_revision: &'a str,
+    pub(super) activation_mode: &'a str,
+    pub(super) default_for_new_plans: bool,
+    pub(super) if_version: Option<&'a str>,
+    pub(super) pin_resolution_file: Option<&'a Path>,
+}
+
 /// Plans a boundary resource lifecycle transition.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_boundary_lifecycle_mutation(
     printer: &Printer,
-    request: &HubReviewedPlanArgs,
-    boundary_revision: &str,
-    activation_mode: &str,
-    default_for_new_plans: bool,
-    if_version: Option<&str>,
-    pin_resolution_file: Option<&Path>,
+    plan: BoundaryLifecycleMutationPlan<'_>,
     plan_method: impl HubRpc<
         Request = hub_types::PlanNetworkPolicyLifecycleRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
 ) -> Result<()> {
     let (boundary_id, revision) =
-        parse_generation_ref(boundary_revision, "network policy revision")?;
-    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+        parse_generation_ref(plan.boundary_revision, "network policy revision")?;
+    let client = hub_client(
+        &plan.request.access.hub,
+        plan.request.access.token.as_deref(),
+    )
+    .await?;
     topology_plan(
         printer,
         &client,
@@ -483,13 +499,13 @@ pub(super) async fn plan_boundary_lifecycle_mutation(
         &hub_types::PlanNetworkPolicyLifecycleRequest {
             boundary_id,
             revision,
-            activation_mode: activation_mode.into(),
-            default_for_new_plans,
-            expected_resource_version: if_version.unwrap_or_default().into(),
-            idempotency_key: request.idempotency_key.clone(),
-            pin_resolutions: read_pin_resolutions_file(pin_resolution_file)?,
+            activation_mode: plan.activation_mode.into(),
+            default_for_new_plans: plan.default_for_new_plans,
+            expected_resource_version: plan.if_version.unwrap_or_default().into(),
+            idempotency_key: plan.request.idempotency_key.clone(),
+            pin_resolutions: read_pin_resolutions_file(plan.pin_resolution_file)?,
         },
-        &request.idempotency_key,
+        &plan.request.idempotency_key,
     )
     .await
 }

@@ -3,7 +3,7 @@
 //! Semantic request bytes exclude credentials and signed query values. Exposed
 //! bodies are application observations; TLS framing and billed bytes are unknown.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
 use aos_hub_service::sigv4;
@@ -18,7 +18,7 @@ use super::{
 };
 
 pub(super) fn unix_now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+    Ok(u64::try_from(aos_hub_model::clock::now_unix_secs())?)
 }
 
 fn boot_now() -> Result<Duration> {

@@ -21,6 +21,7 @@ rust_library(
     deps = [
         "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-proc:aos_proc",
         "//crates/modules/aos-module-format:aos_module_format",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",

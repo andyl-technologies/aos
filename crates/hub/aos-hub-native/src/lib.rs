@@ -66,7 +66,6 @@
 //!   registry, a demo org/user/password, and a sample publish token.
 //! - [`webhook`] — outbound webhooks: the [`webhook::WebhookEvent`] taxonomy,
 //!   HMAC-signed delivery, and the background delivery worker.
-//! - [`ui`] — server-rendered HTML pages.
 //! - [`server`] — axum router assembly tying the above together (including the
 //!   `/healthz` and Prometheus `/metrics` observability endpoints).
 
@@ -130,5 +129,4 @@ pub mod supervisor;
 /// so the Worker shares it; keeps `crate::stack::…` stable.
 pub use aos_hub_service::stack;
 pub mod surface;
-pub mod ui;
 pub mod webhook;

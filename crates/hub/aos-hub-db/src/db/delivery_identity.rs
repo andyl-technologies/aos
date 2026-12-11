@@ -800,9 +800,7 @@ fn canonical_json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).context("serializing canonical delivery identity")
 }
 
-fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
-    aos_core::digest::sha256_hex(bytes)
-}
+use aos_core::digest::sha256_hex;
 
 fn normalize_hostname(hostname: &str) -> Result<String> {
     if hostname.contains(':') {

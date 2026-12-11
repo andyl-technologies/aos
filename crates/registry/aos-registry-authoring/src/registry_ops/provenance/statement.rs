@@ -296,10 +296,11 @@ fn sha256_digest_from_statement_digest(digest: &Value, label: &str) -> Result<St
         .get("sha256")
         .and_then(Value::as_str)
         .with_context(|| format!("provenance statement {label} missing sha256"))?;
-    if sha256.len() != 64 || !sha256.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    let lower = sha256.to_ascii_lowercase();
+    if !aos_core::digest::is_lower_hex_len(&lower, 64) {
         bail!("provenance statement {label} has invalid sha256 digest '{sha256}'");
     }
-    Ok(format!("sha256:{}", sha256.to_ascii_lowercase()))
+    Ok(format!("sha256:{lower}"))
 }
 
 pub(in crate::registry_ops) fn ensure_safe_package_provenance_statement_path(

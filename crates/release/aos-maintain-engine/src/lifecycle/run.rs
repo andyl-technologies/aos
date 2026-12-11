@@ -301,14 +301,16 @@ pub(crate) async fn run_command(
             request,
         )?;
         let materialized = materialize::execute(
-            &store,
-            &plan,
+            &materialize::MaterializeContext {
+                store: &store,
+                plan: &plan,
+                confinement,
+                verbose: cli.verbose,
+                quiet: cli.quiet,
+                printer,
+                stream,
+            },
             &mut run,
-            confinement,
-            cli.verbose,
-            cli.quiet,
-            printer,
-            stream,
         )
         .await;
         let (outcome, output) = match &materialized {

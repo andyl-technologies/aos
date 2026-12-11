@@ -585,22 +585,24 @@ fn verify_oid(oid: &str, inflated: &[u8]) -> Result<()> {
 }
 
 /// Write the compressed object verbatim to its loose path, creating the fanout
-/// directory. Writes are atomic via a temp file rename so a concurrent reader
-/// never sees a partial object.
+/// directory. Writes are atomic via a uniquely named sibling temp file, fsync,
+/// and rename so concurrent writers never collide and readers never observe a
+/// partial object.
 async fn write_loose_verbatim(loose_path: &Path, compressed: &[u8]) -> Result<()> {
-    if let Some(parent) = loose_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let tmp = loose_path.with_extension("tmp");
-    tokio::fs::write(&tmp, compressed)
-        .await
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    tokio::fs::rename(&tmp, loose_path)
-        .await
-        .with_context(|| format!("installing {}", loose_path.display()))?;
-    Ok(())
+    let dest = loose_path.to_path_buf();
+    let payload = compressed.to_vec();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &dest,
+            &payload,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o644)
+                .create_parents(true),
+        )
+        .with_context(|| format!("installing {}", dest.display()))
+    })
+    .await
+    .context("joining loose object write task")?
 }
 
 /// The loose path `objects/<oid[0:2]>/<oid[2:]>` for `oid`.
@@ -611,7 +613,7 @@ fn loose_object_path(objects_dir: &Path, oid: &str) -> Result<std::path::PathBuf
 
 /// Validate that `oid` is a 64-character lowercase SHA-256 hex string.
 fn validate_oid(oid: &str) -> Result<()> {
-    if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if aos_core::digest::is_lower_hex_len(oid, 64) {
         Ok(())
     } else {
         bail!("not a valid sha256 object id: {oid:?}");

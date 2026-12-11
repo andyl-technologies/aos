@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
 use aos_activation::provider::{
-    JsonMarkerStore, NativeProvider, StateDirLock, validate_purpose_action,
+    JsonMarkerStore, NativeProvider, Observation, StateDirLock, validate_purpose_action,
 };
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
@@ -129,15 +129,16 @@ impl<D: BpfDomain> BpfPolicyEngine<D> {
                 let observation =
                     self.observe(&desired, &context, &invocation.id, &invocation.revision)?;
                 match (invocation.action, observation.state) {
-                    (_, PolicyState::Absent) => serde_json::json!({"status": "absent"}),
+                    (_, PolicyState::Absent) => Observation::Absent,
                     (Action::Apply, PolicyState::Applied) => {
-                        serde_json::json!({"status": "current", "outputs": {"loaded": observation.loaded}})
+                        Observation::Current(serde_json::json!({"loaded": observation.loaded}))
                     }
                     (_, PolicyState::Drifted) | (Action::Remove, PolicyState::Applied) => {
-                        serde_json::json!({"status": "retry-safe"})
+                        Observation::RetrySafe
                     }
-                    (_, PolicyState::Unknown) => serde_json::json!({"status": "indeterminate"}),
+                    (_, PolicyState::Unknown) => Observation::Indeterminate,
                 }
+                .into_wire_json()
             }
         };
         aos_core::json::canonical_json(&output)

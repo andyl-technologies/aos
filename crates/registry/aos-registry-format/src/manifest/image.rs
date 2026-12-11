@@ -350,7 +350,7 @@ pub struct ImageArtifactContractDocumentReference {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nar_hash: String,
     /// Exact uncompressed NAR size of [`ImageArtifactContractDocumentReference::store_path`].
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "aos_core::serde_helpers::is_zero_u64")]
     pub nar_size: u64,
     /// Media type of the metadata document.
     pub media_type: String,
@@ -459,17 +459,10 @@ pub fn immutable_image_object_sha256(object_key: &str) -> anyhow::Result<Option<
 
 pub(super) fn validate_sha256(value: &str, label: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        aos_core::digest::is_lower_hex_len(value, 64),
         "{label} SHA-256 must be 64 lowercase hexadecimal characters"
     );
     Ok(())
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 fn validate_image_filename(filename: &str) -> anyhow::Result<()> {

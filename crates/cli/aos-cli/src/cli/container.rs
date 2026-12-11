@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 
+/// Selects the local artifact layout produced by `aos container build` and `pull`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ContainerFormat {
     /// Produce a directory in OCI image-layout format.

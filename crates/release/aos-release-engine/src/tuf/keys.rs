@@ -11,7 +11,6 @@ use anyhow::{Context as _, Result, bail};
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::signing::{SignerRequirement, TrustedEd25519Key};
 use aos_release_format::tuf::{RootMetadataV1, TufRole, TufRolePolicyV1};
-use base64::Engine as _;
 
 use crate::capture;
 
@@ -70,7 +69,7 @@ pub(super) fn role_keys(
             .find(|key| key.key_id == key_id)
             .context("TUF role references an absent root key")?;
         let declared_bytes =
-            base64::engine::general_purpose::STANDARD.decode(&declared.public_key_base64)?;
+            aos_core::encoding::decode_base64_canonical(&declared.public_key_base64)?;
         let trusted = TrustedEd25519Key::from_encoded(
             key_id,
             &capture::control_file(&path, "TUF role public key")?,
@@ -106,8 +105,7 @@ pub(super) fn resolve_multiparty_role_keys(
                 .iter()
                 .find(|key| key.key_id == *key_id)
                 .context("TUF role references an absent root key")?;
-            let raw = base64::engine::general_purpose::STANDARD
-                .decode(&declared.public_key_base64)
+            let raw = aos_core::encoding::decode_base64_canonical(&declared.public_key_base64)
                 .context("decoding root TUF public key")?;
             trusted.push(TrustedEd25519Key::from_encoded(key_id.clone(), &raw)?);
             identities.insert(key_id.clone(), declared.verification_identity.clone());
@@ -142,7 +140,7 @@ pub(super) fn resolve_multiparty_role_keys(
             .find(|key| key.key_id == key_id)
             .context("TUF role references an absent root key")?;
         let declared_bytes =
-            base64::engine::general_purpose::STANDARD.decode(&declared.public_key_base64)?;
+            aos_core::encoding::decode_base64_canonical(&declared.public_key_base64)?;
         let key = TrustedEd25519Key::from_encoded(
             key_id.clone(),
             &capture::control_file(&path, "TUF role public key")?,
@@ -210,7 +208,7 @@ mod tests {
         let k1 = make_key_bytes(0x11);
         let k2 = make_key_bytes(0x22);
         let k3 = make_key_bytes(0x33);
-        let b64 = |b: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(b);
+        let b64 = |b: &[u8; 32]| aos_core::encoding::encode_base64(b);
 
         let root = RootMetadataV1 {
             schema_version: TUF_ROOT_V1.to_owned(),

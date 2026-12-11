@@ -106,22 +106,35 @@ pub(super) fn record_output_facts(
     Ok(toml::to_string_pretty(&document)?)
 }
 
+/// Registry directory and package output coordinate for signed output evidence.
+pub(crate) struct OutputEvidenceTarget<'a> {
+    pub directory: &'a Path,
+    pub registry: &'a str,
+    pub coordinate: crate::registry_ops::PackageCoordinate<'a>,
+    pub output: &'a str,
+}
+
 /// Signs an output's exact native binding and appends its audit evidence.
 ///
 /// # Errors
 /// Rejects missing native companions, unavailable NARs, untrusted signers,
 /// conflicting output identities, and failed statement or catalog writes.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_output_evidence(
-    directory: &Path,
-    registry: &str,
-    name: &str,
-    version: &str,
-    platform: &str,
-    output: &str,
+    target: &OutputEvidenceTarget<'_>,
     signer: &mut dyn ProvenanceSigner,
     store: &StoreQueries,
 ) -> Result<()> {
+    let OutputEvidenceTarget {
+        directory,
+        registry,
+        coordinate:
+            crate::registry_ops::PackageCoordinate {
+                name,
+                version,
+                platform,
+            },
+        output,
+    } = *target;
     validate_external_provenance_signer(directory, signer)?;
     let catalog_path = directory
         .join("packages")
@@ -190,9 +203,7 @@ pub(crate) async fn publish_output_evidence(
     };
     let statement = publish_provenance_statement(
         registry,
-        name,
-        version,
-        platform,
+        target.coordinate,
         &info,
         Some(&source),
         &binding,
@@ -214,9 +225,7 @@ pub(crate) async fn publish_output_evidence(
     fs::write(&statement_path, &artifact.jsonl)?;
     append_package_provenance_transparency_log(
         directory,
-        name,
-        version,
-        platform,
+        target.coordinate,
         &info,
         Some(&source),
         &artifact,
@@ -283,15 +292,19 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
             .replace("measurement = \"sha256:primary-measurement\"\n", "");
         let native = super::super::metadata::record_native_artifacts(
             &clean,
-            "example",
-            "1",
-            "x86_64-linux",
-            &deployment,
-            None,
-            None,
-            None,
-            None,
-            &[],
+            crate::registry_ops::PackageCoordinate {
+                name: "example",
+                version: "1",
+                platform: "x86_64-linux",
+            },
+            &super::super::metadata::NativeArtifactsRecord {
+                deployment: &deployment,
+                documentation: None,
+                qualification: None,
+                version_requirement: None,
+                os_version: None,
+                dependencies: &[],
+            },
         )
         .unwrap();
 
@@ -343,15 +356,19 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
 
         let primary = super::super::metadata::record_native_artifacts(
             catalog(),
-            "example",
-            "1",
-            "x86_64-linux",
-            &deployment,
-            None,
-            None,
-            None,
-            None,
-            &[],
+            crate::registry_ops::PackageCoordinate {
+                name: "example",
+                version: "1",
+                platform: "x86_64-linux",
+            },
+            &super::super::metadata::NativeArtifactsRecord {
+                deployment: &deployment,
+                documentation: None,
+                qualification: None,
+                version_requirement: None,
+                os_version: None,
+                dependencies: &[],
+            },
         )
         .unwrap();
         let encoded = record_output_facts(
@@ -401,8 +418,8 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
     #[tokio::test]
     #[ignore = "requires the explicitly source-built selected-output fixture and primary companion"]
     async fn source_built_named_outputs_receive_distinct_signed_evidence() {
-        use super::super::metadata::{build_package_toml, record_named_output};
-        use super::super::native_artifacts::publish_native_documents;
+        use super::super::metadata::{PackageTomlInput, build_package_toml, record_named_output};
+        use super::super::native_artifacts::{NativeDocumentsInput, publish_native_documents};
         use super::super::test_support::{init_test_transparency_repo, test_provenance_signer};
         use crate::registry_ops::git::{commit_index_unsigned, stage_paths};
 
@@ -441,20 +458,25 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         commit_index_unsigned(directory.path(), "Initialize publication fixture").unwrap();
         let catalog_path = directory.path().join("packages/s/selected-handler.toml");
         fs::create_dir_all(catalog_path.parent().unwrap()).unwrap();
+        let coordinate = crate::registry_ops::PackageCoordinate {
+            name: &available.name,
+            version: &available.version,
+            platform: "x86_64-linux",
+        };
         let mut catalog = build_package_toml(
             "",
-            &available.name,
-            &available.version,
-            "x86_64-linux",
-            &info,
-            Some("Selected output integration fixture"),
-            None,
-            Some("Apache-2.0"),
-            Some("Example Maintainer"),
-            false,
-            None,
-            &[],
-            Some(&source),
+            &PackageTomlInput {
+                coordinate,
+                info: &info,
+                description: Some("Selected output integration fixture"),
+                homepage: None,
+                license: Some("Apache-2.0"),
+                maintainer: Some("Example Maintainer"),
+                sysroot: false,
+                previous: None,
+                image_infos: &[],
+                source_info: Some(&source),
+            },
         )
         .unwrap();
         for (output, path) in &available.outputs {
@@ -475,13 +497,13 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         for envelope in [primary.as_str(), tools_envelope] {
             publish_native_documents(
                 directory.path(),
-                &available.name,
-                &available.version,
-                "x86_64-linux",
-                &available.outputs,
-                envelope,
-                Some(documentation),
-                qualification,
+                &NativeDocumentsInput {
+                    coordinate,
+                    outputs: &available.outputs,
+                    deployment_path: envelope,
+                    documentation_path: Some(documentation),
+                    qualification_path: qualification,
+                },
                 &super::super::store_paths::StoreQueries::new(),
                 &printer,
             )
@@ -490,12 +512,12 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         let mut signer = test_provenance_signer();
         for output in ["out", "tools"] {
             publish_output_evidence(
-                directory.path(),
-                "test",
-                &available.name,
-                &available.version,
-                "x86_64-linux",
-                output,
+                &OutputEvidenceTarget {
+                    directory: directory.path(),
+                    registry: "test",
+                    coordinate,
+                    output,
+                },
                 &mut signer.signer,
                 &StoreQueries::new(),
             )
@@ -552,10 +574,8 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
             &["packages", "store", "provenance", "transparency"],
         )
         .unwrap();
-        super::super::provenance::staged::validate_staged_transparency_log(
-            directory.path(),
-        )
-        .unwrap();
+        super::super::provenance::staged::validate_staged_transparency_log(directory.path())
+            .unwrap();
 
         let original = fs::read_to_string(&catalog_path).unwrap();
         let mut document: toml::Value = toml::from_str(&original).unwrap();
@@ -564,10 +584,8 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         fs::write(&catalog_path, toml::to_string_pretty(&document).unwrap()).unwrap();
         stage_paths(directory.path(), &["packages"]).unwrap();
         assert!(
-            super::super::provenance::staged::validate_staged_transparency_log(
-                directory.path()
-            )
-            .is_err()
+            super::super::provenance::staged::validate_staged_transparency_log(directory.path())
+                .is_err()
         );
 
         fs::write(&catalog_path, &original).unwrap();
@@ -581,10 +599,8 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
         fs::write(&catalog_path, toml::to_string_pretty(&document).unwrap()).unwrap();
         stage_paths(directory.path(), &["packages"]).unwrap();
         assert!(
-            super::super::provenance::staged::validate_staged_transparency_log(
-                directory.path()
-            )
-            .is_err()
+            super::super::provenance::staged::validate_staged_transparency_log(directory.path())
+                .is_err()
         );
     }
 }

@@ -406,7 +406,7 @@ fn child_process_group(child: &Child) -> Result<rustix::process::Pid, io::Error>
 }
 
 fn terminate_and_reap(child: &mut Child, group: rustix::process::Pid) {
-    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    aos_proc::terminate_pgid_immediately(group.as_raw_nonzero().get() as u32);
     let _ = child.kill();
     let _ = child.wait();
 }

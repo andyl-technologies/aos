@@ -9,7 +9,7 @@ use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{
     Database, OciRegistryPurgeFenceAction, PlanOciGc, PlanOciRegistryPurgeFence,
 };
-use aos_hub_native::domain::{Permission, Principal, Scope};
+use aos_hub_native::domain::{Permission, Principal};
 use aos_hub_native::server::{router, AppState};
 use reqwest::StatusCode;
 
