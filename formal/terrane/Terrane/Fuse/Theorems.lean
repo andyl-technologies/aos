@@ -799,7 +799,8 @@ theorem quiet_counts (index : Index) (config : Config) (env : Env) (state : Stat
     (quiet : request.quiet = true) :
     (step index config env state request).1.conn = state.conn ∧
       (step index config env state request).1.counts = state.counts := by
-  cases request <;> simp only [Request.quiet, Bool.false_eq_true] at quiet <;> simp only [step] <;>
+  cases request <;> simp only [Request.quiet, Bool.false_eq_true] at quiet <;>
+    simp only [step, stepLive] <;>
     (repeat' split) <;> first
       | exact ⟨rfl, rfl⟩
       | exact ⟨trivial, trivial⟩
@@ -815,12 +816,6 @@ refcounted in exact lockstep with open passthrough handles. -/
 theorem step_inv {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env) {state : State}
     (inv : Inv index state) (request : Request) : Inv index (step index config env state request).1 := by
   cases request with
-  | lookup parent name =>
-    simp only [step]
-    repeat' split
-    all_goals first
-      | exact inv
-      | exact enter_inv inv (by simp) (attrAtFor_isNode valid (by assumption))
   | forget ino count =>
     exact
       { conn := inv.conn
@@ -837,60 +832,6 @@ theorem step_inv {index : Index} (valid : Format.Index.Valid index) (config : Co
         backingIdsUnique := inv.backingIdsUnique
         backingPositive := inv.backingPositive
         backingCount := inv.backingCount }
-  | getattr ino =>
-    simp only [step]; (repeat' split) <;> exact inv
-  | readlink ino =>
-    simp only [step]; (repeat' split) <;> exact inv
-  | opendir ino =>
-    simp only [step]
-    repeat' split
-    all_goals first
-      | exact inv
-      | exact allocate_nonPassthrough_inv inv (fun _ => rfl)
-  | readdir ino handle offset size =>
-    simp only [step]; (repeat' split) <;> exact inv
-  | readdirplus ino handle offset size =>
-    simp only [step]
-    repeat' split
-    all_goals first
-      | exact inv
-      | exact enterAll_inv config valid _ _ _ _ inv
-  | releasedir ino handle =>
-    simp only [step]
-    split
-    · next opened => exact close_nonPassthrough_inv inv opened (fun _ => rfl)
-    · exact inv
-  | openFile ino writing =>
-    simp only [step]
-    repeat' split
-    all_goals first
-      | exact inv
-      | exact allocate_nonPassthrough_inv inv (fun _ => rfl)
-      | exact acquire_allocate_inv inv ino _
-  | read ino handle offset size =>
-    simp only [step]; (repeat' split) <;> exact inv
-  | release ino handle =>
-    simp only [step]
-    cases opened : state.handles.lookup handle with
-    | none => exact inv
-    | some h =>
-      cases h with
-      | dir _ => exact inv
-      | emptyFile owner =>
-        dsimp only
-        split
-        · exact close_nonPassthrough_inv inv opened (fun _ => rfl)
-        · exact inv
-      | file owner descriptor passthrough =>
-        dsimp only
-        split
-        · next same =>
-          subst same
-          cases passthrough
-          · exact close_nonPassthrough_inv inv opened (fun _ => rfl)
-          · exact close_passthrough_inv inv opened
-        · exact inv
-  | statfs => exact inv
   | destroy =>
     simp only [step]
     exact
@@ -904,8 +845,72 @@ theorem step_inv {index : Index} (valid : Format.Index.Valid index) (config : Co
         backingIdsUnique := fun _ _ _ _ mem => by simp at mem
         backingPositive := fun _ _ mem => by simp at mem
         backingCount := fun _ => rfl }
-  | write _ _ => exact inv
-  | other => exact inv
+  | lookup parent name =>
+    simp only [step, stepLive]
+    repeat' split
+    all_goals first
+      | exact inv
+      | exact enter_inv inv (by simp) (attrAtFor_isNode valid (by assumption))
+  | getattr ino =>
+    simp only [step, stepLive]; (repeat' split) <;> exact inv
+  | readlink ino =>
+    simp only [step, stepLive]; (repeat' split) <;> exact inv
+  | opendir ino =>
+    simp only [step, stepLive]
+    repeat' split
+    all_goals first
+      | exact inv
+      | exact allocate_nonPassthrough_inv inv (fun _ => rfl)
+  | readdir ino handle offset size =>
+    simp only [step, stepLive]; (repeat' split) <;> exact inv
+  | readdirplus ino handle offset size =>
+    simp only [step, stepLive]
+    repeat' split
+    all_goals first
+      | exact inv
+      | exact enterAll_inv config valid _ _ _ _ inv
+  | releasedir ino handle =>
+    simp only [step, stepLive]
+    split
+    · exact inv
+    · split
+      · next opened => exact close_nonPassthrough_inv inv opened (fun _ => rfl)
+      · exact inv
+  | openFile ino writing =>
+    simp only [step, stepLive]
+    repeat' split
+    all_goals first
+      | exact inv
+      | exact allocate_nonPassthrough_inv inv (fun _ => rfl)
+      | exact acquire_allocate_inv inv ino _
+  | read ino handle offset size =>
+    simp only [step, stepLive]; (repeat' split) <;> exact inv
+  | release ino handle =>
+    simp only [step, stepLive]
+    split
+    · exact inv
+    · cases opened : state.handles.lookup handle with
+      | none => exact inv
+      | some h =>
+        cases h with
+        | dir _ => exact inv
+        | emptyFile owner =>
+          dsimp only
+          split
+          · exact close_nonPassthrough_inv inv opened (fun _ => rfl)
+          · exact inv
+        | file owner descriptor passthrough =>
+          dsimp only
+          split
+          · next same =>
+            subst same
+            cases passthrough
+            · exact close_nonPassthrough_inv inv opened (fun _ => rfl)
+            · exact close_passthrough_inv inv opened
+          · exact inv
+  | statfs => simp only [step, stepLive]; split <;> exact inv
+  | write _ _ => simp only [step, stepLive]; split <;> exact inv
+  | other => simp only [step, stepLive]; split <;> exact inv
 
 /-- The path a number names is a node of the tree, and the number is that
 path's number in the inode table. -/
@@ -964,19 +969,21 @@ theorem path_unknown {index : Index} {state : State} {ino : Nat} (inv : Inv inde
 
 /-! ## Replies -/
 
-/-- A request that needs a number the kernel does not hold is answered
-`ESTALE` and changes nothing. With `path_unknown`: a request naming a number
-the connection never gave out is refused. -/
+/-- A request on a live connection that needs a number the kernel does not hold
+is answered `ESTALE` and changes nothing. With `path_unknown`: a request naming
+a number the connection never gave out is refused. -/
 theorem unknown_refused (index : Index) (config : Config) (env : Env) {state : State} {request : Request}
-    {ino : Nat} (needs : request.node = some ino) (gone : state.path ino = none) :
+    {ino : Nat} (alive : state.destroyed = false) (needs : request.node = some ino)
+    (gone : state.path ino = none) :
     step index config env state request = (state, .error .stale) := by
   cases request <;> simp only [Request.node, Option.some.injEq, reduceCtorEq] at needs <;> subst needs <;>
-    simp [step, gone]
+    simp [step, alive, stepLive, gone]
 
-/-- A write-class request is answered `EROFS` and changes nothing. -/
-theorem write_refused (index : Index) (config : Config) (env : Env) (state : State) (op : WriteOp) (ino : Nat) :
-    step index config env state (.write op ino) = (state, .error .readOnly) :=
-  rfl
+/-- A write-class request on a live connection is answered `EROFS` and changes nothing. -/
+theorem write_refused (index : Index) (config : Config) (env : Env) {state : State}
+    (alive : state.destroyed = false) (op : WriteOp) (ino : Nat) :
+    step index config env state (.write op ino) = (state, .error .readOnly) := by
+  simp [step, alive, stepLive]
 
 /-- LOOKUP of an existing name answers the number that `Mount.stat` specifies
 for the path together with `presentAttr config node` (which equals `Mount.attr node`
@@ -984,7 +991,8 @@ when `config.forWritableLower = false`, and `Mount.fuseAttr config.uid config.gi
 when `config.forWritableLower = true`), and leaves the inode table as `stat`
 leaves it. -/
 theorem lookup_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {parent : Nat} {path : Path} {name : Bytes} {entries : List (Bytes × Node)} {node : Node}
+    {state : State} (alive : state.destroyed = false)
+    {parent : Nat} {path : Path} {name : Bytes} {entries : List (Bytes × Node)} {node : Node}
     (named : state.path parent = some path) (directory : Tree.lookup index.tree path = some (.dir entries))
     (child : Tree.lookup index.tree (path ++ [name]) = some node) :
     step index config env state (.lookup parent name) =
@@ -993,24 +1001,27 @@ theorem lookup_reply {index : Index} (valid : Format.Index.Valid index) (config 
       Mount.stat state.conn index.tree (path ++ [name]) =
         some ((enter state (path ++ [name])).1.conn,
           { ino := (state.conn.lookup (path ++ [name])).2, attr := Mount.attr node }) := by
-  simp [step, named, listAt_tree valid, attrAtFor_tree config valid, directory, child, Format.Index.listingOf,
-    enter, Mount.stat]
+  simp [step, alive, stepLive, named, listAt_tree valid, attrAtFor_tree config valid, directory, child,
+    Format.Index.listingOf, enter, Mount.stat]
 
 /-- LOOKUP of a name the directory does not have answers `ENOENT`. -/
 theorem lookup_absent {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {parent : Nat} {path : Path} {name : Bytes} {entries : List (Bytes × Node)}
+    {state : State} (alive : state.destroyed = false)
+    {parent : Nat} {path : Path} {name : Bytes} {entries : List (Bytes × Node)}
     (named : state.path parent = some path) (directory : Tree.lookup index.tree path = some (.dir entries))
     (child : Tree.lookup index.tree (path ++ [name]) = none) :
     step index config env state (.lookup parent name) = (state, .error .absent) := by
-  simp [step, named, listAt_tree valid, attrAtFor_tree config valid, directory, child, Format.Index.listingOf]
+  simp [step, alive, stepLive, named, listAt_tree valid, attrAtFor_tree config valid, directory, child,
+    Format.Index.listingOf]
 
 /-- GETATTR answers `presentAttr config` of the tree's node. -/
 theorem getattr_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {ino : Nat} {path : Path} {node : Node} (named : state.path ino = some path)
+    {state : State} (alive : state.destroyed = false)
+    {ino : Nat} {path : Path} {node : Node} (named : state.path ino = some path)
     (here : Tree.lookup index.tree path = some node) :
     step index config env state (.getattr ino) =
       (state, .attr ino (presentAttr config node) (timeout config.mode)) := by
-  simp [step, named, attrAtFor_tree config valid, here]
+  simp [step, alive, stepLive, named, attrAtFor_tree config valid, here]
 
 /-- Every `some attr` emitted by `enterAll config` equals `presentAttr config n`
 for the corresponding tree node `n`. -/
@@ -1049,7 +1060,8 @@ copy-up) together with owner-read/owner-write permission bits (`0o600`, plus
 `0o700` on directories). -/
 theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid index)
     (mode : Surface.ReaderMode) (lease : Nat) (passthrough : Bool) (buildUid buildGid : Nat)
-    (env : Env) {state : State} {parent ino handle offset size : Nat}
+    (env : Env) {state : State} (alive : state.destroyed = false)
+    {parent ino handle offset size : Nat}
     {parentPath path : Path} {name : Bytes}
     {entries : List (Bytes × Node)} {childNode node : Node}
     (namedParent : state.path parent = some parentPath)
@@ -1087,8 +1099,8 @@ theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid i
   let cfg : Config :=
     { mode := mode, lease := lease, passthrough := passthrough,
       uid := buildUid, gid := buildGid, forWritableLower := true }
-  have hLookup := (lookup_reply valid cfg env namedParent directory child).1
-  have hGetattr := getattr_reply valid cfg env named here
+  have hLookup := (lookup_reply valid cfg env alive namedParent directory child).1
+  have hGetattr := getattr_reply valid cfg env alive named here
   have hChildOwn := Mount.fuseAttr_owner_writable buildUid buildGid childNode
   have hNodeOwn := Mount.fuseAttr_owner_writable buildUid buildGid node
   refine ⟨?_, ?_, ?_⟩
@@ -1113,8 +1125,8 @@ theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid i
           .entriesPlus (enterAll cfg index parentPath state (offset + 1)
             (page direntPlusCost (Mount.listing (.dir entries)) offset size)).2
             (timeout cfg.mode)) := by
-      simp only [step, namedParent, opened, listAt_tree valid, directory, Format.Index.listingOf,
-        Option.bind_some, ↓reduceIte, room]
+      simp only [step, alive, Bool.false_eq_true, ↓reduceIte, stepLive, namedParent, opened,
+        listAt_tree valid, directory, Format.Index.listingOf, Option.bind_some, room]
     refine ⟨_, _, _, hPlus, fun d a hMem => ?_⟩
     obtain ⟨n, rfl⟩ := enterAll_attr_presentAttr cfg valid parentPath _ state (offset + 1) d a hMem
     have hOwn := Mount.fuseAttr_owner_writable buildUid buildGid n
@@ -1129,24 +1141,26 @@ theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid i
 
 /-- READLINK answers the link's target. -/
 theorem readlink_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {ino : Nat} {path : Path} {target : Bytes} (named : state.path ino = some path)
+    {state : State} (alive : state.destroyed = false)
+    {ino : Nat} {path : Path} {target : Bytes} (named : state.path ino = some path)
     (here : Tree.lookup index.tree path = some (.symlink target)) :
     step index config env state (.readlink ino) = (state, .link target) := by
-  simp [step, named, linkAt_tree valid, here, Format.Index.targetOf]
+  simp [step, alive, stepLive, named, linkAt_tree valid, here, Format.Index.targetOf]
 
 /-- READDIR answers the page of the mount's listing at the offset, each
 entry with the offset of the next, unless the buffer is too small for the
 entry at the offset. -/
 theorem readdir_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {ino handle offset size : Nat} {path : Path} {entries : List (Bytes × Node)}
+    {state : State} (alive : state.destroyed = false)
+    {ino handle offset size : Nat} {path : Path} {entries : List (Bytes × Node)}
     (named : state.path ino = some path) (opened : state.handles.lookup handle = some (.dir ino))
     (here : Tree.lookup index.tree path = some (.dir entries))
     (room : ¬(page direntCost (Mount.listing (.dir entries)) offset size = [] ∧
       offset < (Mount.listing (.dir entries)).length)) :
     step index config env state (.readdir ino handle offset size) =
       (state, .entries (dirents (offset + 1) (page direntCost (Mount.listing (.dir entries)) offset size))) := by
-  simp only [step, named, opened, listAt_tree valid, here, Format.Index.listingOf, Option.bind_some,
-    ↓reduceIte, room]
+  simp only [step, alive, Bool.false_eq_true, ↓reduceIte, stepLive, named, opened,
+    listAt_tree valid, here, Format.Index.listingOf, Option.bind_some, room]
 
 /-! ## Counts and numbers -/
 
@@ -1196,19 +1210,19 @@ theorem step_counts (index : Index) (config : Config) (env : Env) (state : State
   cases request with
   | forget number count => exact absurd rfl (notForget number count)
   | lookup parent name =>
-    simp only [step]
+    simp only [step, stepLive]
     repeat' split
     all_goals first
       | exact lookup_counts state _ ino
       | simp [Reply.issued]
   | readdirplus number handle offset size =>
-    simp only [step]
+    simp only [step, stepLive]
     repeat' split
     all_goals first
       | exact enterAll_counts config index _ ino _ state _
       | simp [Reply.issued]
   | _ =>
-    simp only [step]
+    simp only [step, stepLive]
     repeat' split
     all_goals first
       | (simp [Reply.issued]; done)
@@ -1243,14 +1257,14 @@ theorem number_kept (index : Index) (config : Config) (env : Env) (state : State
   | false =>
     cases request with
     | lookup parent name =>
-      simp only [step]
+      simp only [step, stepLive]
       repeat' split
       all_goals first
         | exact number
         | exact enter_keeps state _ number
     | forget other count => exact number
     | readdirplus other handle offset size =>
-      simp only [step]
+      simp only [step, stepLive]
       repeat' split
       all_goals first
         | exact number
@@ -1269,23 +1283,25 @@ theorem allocate_lookup (state : State) (handle : Handle) :
     (state.allocate handle).1.handles.lookup (state.allocate handle).2 = some handle := by
   simp [State.allocate]
 
-/-- Opening an empty file (`size = 0`) allocates an `emptyFile` handle with
-no backing registration and does not call `Env.obtain`. -/
+/-- Opening an empty file (`size = 0`) on a live connection allocates an
+`emptyFile` handle with no backing registration and does not call `Env.obtain`. -/
 theorem open_empty_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {ino : Nat} {path : Path} {executable : Bool} {content : ContentRef}
+    {state : State} (alive : state.destroyed = false)
+    {ino : Nat} {path : Path} {executable : Bool} {content : ContentRef}
     (named : state.path ino = some path) (here : Tree.lookup index.tree path = some (.file executable 0 content)) :
     step index config env state (.openFile ino false) =
       ((state.allocate (.emptyFile ino)).1, .opened state.nextHandle none) := by
-  simp [step, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr, Format.Index.referenceOf,
-    State.allocate]
+  simp [step, alive, stepLive, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr,
+    Format.Index.referenceOf, State.allocate]
 
-/-- Reading an empty-file handle always returns `[]`, matching
-`Content.slice offset size []`, and changes nothing. -/
+/-- Reading an empty-file handle on a live connection always returns `[]`,
+matching `Content.slice offset size []`, and changes nothing. -/
 theorem read_empty_reply (index : Index) (config : Config) (env : Env) {state : State}
+    (alive : state.destroyed = false)
     {ino handle offset size : Nat} {path : Path} (named : state.path ino = some path)
     (opened : state.handles.lookup handle = some (.emptyFile ino)) :
     step index config env state (.read ino handle offset size) = (state, .data []) := by
-  simp [step, named, opened]
+  simp [step, alive, stepLive, named, opened]
 
 /-- OPEN of a non-empty file obtains the descriptor of the sealed file the
 index records for the file's content, under the mount's lease, and opens a
@@ -1293,7 +1309,8 @@ handle on it. When passthrough is enabled, it acquires a refcounted backing
 registration (`0 -> 1` allocates a fresh backing id; `n -> n + 1` reuses the
 existing one). -/
 theorem open_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
-    {state : State} {ino descriptor : Nat} {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    {state : State} (alive : state.destroyed = false)
+    {ino descriptor : Nat} {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
     (named : state.path ino = some path) (here : Tree.lookup index.tree path = some (.file executable size content))
     (nonempty : size ≠ 0) (obtained : env.obtain config.lease (index.sealing content) = some descriptor) :
     step index config env state (.openFile ino false) =
@@ -1303,8 +1320,8 @@ theorem open_reply {index : Index} (valid : Format.Index.Valid index) (config : 
       else
         ((state.allocate (.file ino descriptor false)).1, .opened state.nextHandle none) := by
   cases pass : config.passthrough <;>
-    simp [step, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr, nonempty,
-      Format.Index.referenceOf, obtained, pass, State.allocate, State.acquireBacking]
+    simp [step, alive, stepLive, named, attrAt_tree valid, sealedAt_tree valid, here, Mount.attr,
+      nonempty, Format.Index.referenceOf, obtained, pass, State.allocate, State.acquireBacking]
   cases state.backings.lookup ino <;> rfl
 
 /-- First passthrough open on an inode (`0 -> 1`): registers a fresh backing
@@ -1335,24 +1352,26 @@ theorem open_passthrough_reuse {state : State} {ino descriptor : Nat} {backing :
 decrements `opens` and keeps the backing registration alive (no
 `FUSE_DEV_IOC_BACKING_CLOSE`). -/
 theorem release_passthrough_keep {index : Index} {state : State} (inv : Inv index state)
+    (alive : state.destroyed = false)
     (config : Config) (env : Env) {ino handle descriptor : Nat} {backing : Backing}
     (opened : state.handles.lookup handle = some (.file ino descriptor true))
     (active : state.backings.lookup ino = some backing) (shared : 1 < backing.opens) :
     (step index config env state (.release ino handle)).1.backings.lookup ino =
       some { backing with opens := backing.opens - 1 } := by
   have notDrop : ¬(backing.opens ≤ 1) := by omega
-  simp [step, opened, State.releaseBacking, State.close, lookup_decBacking ino ino inv.backingsNodup,
-    active, notDrop]
+  simp [step, alive, stepLive, opened, State.releaseBacking, State.close,
+    lookup_decBacking ino ino inv.backingsNodup, active, notDrop]
 
 /-- Releasing the last passthrough open on an inode (`1 -> 0`) removes the
 backing registration (`FUSE_DEV_IOC_BACKING_CLOSE`). -/
 theorem release_passthrough_close {index : Index} {state : State} (inv : Inv index state)
+    (alive : state.destroyed = false)
     (config : Config) (env : Env) {ino handle descriptor : Nat} {backing : Backing}
     (opened : state.handles.lookup handle = some (.file ino descriptor true))
     (active : state.backings.lookup ino = some backing) (last : backing.opens = 1) :
     (step index config env state (.release ino handle)).1.backings.lookup ino = none := by
-  simp [step, opened, State.releaseBacking, State.close, lookup_decBacking ino ino inv.backingsNodup,
-    active, last]
+  simp [step, alive, stepLive, opened, State.releaseBacking, State.close,
+    lookup_decBacking ino ino inv.backingsNodup, active, last]
 
 /-- DESTROY (`FUSE_DESTROY`) drains all open handles, closes all active
 passthrough backing registrations, marks the connection destroyed (releasing
@@ -1362,15 +1381,31 @@ theorem destroy_reply (index : Index) (config : Config) (env : Env) (state : Sta
       ({ state with handles := [], backings := [], destroyed := true }, .ok) :=
   rfl
 
+/-- **Post-Destroy Rejection (`destroyed_rejects_requests`):**
+Once `FUSE_DESTROY` has drained the connection (`state.destroyed = true`),
+every request other than `.forget` and `.destroy` is rejected with `.error .io`
+without mutating `state` (and in particular without invoking `env.obtain` on
+the released host-cache lease). -/
+theorem destroyed_rejects_requests (index : Index) (config : Config) (env : Env)
+    {state : State} (hDest : state.destroyed = true) {request : Request}
+    (notForget : ∀ ino count, request ≠ .forget ino count)
+    (notDestroy : request ≠ .destroy) :
+    step index config env state request = (state, .error .io) := by
+  cases request with
+  | forget ino count => exact absurd rfl (notForget ino count)
+  | destroy => exact absurd rfl notDestroy
+  | _ => simp [step, hDest]
+
 /-- READ on a file handle answers the requested range of what the handle's
 descriptor reads, shorter where the file ends, and changes nothing. -/
 theorem read_reply (index : Index) (config : Config) (env : Env) {state : State}
+    (alive : state.destroyed = false)
     {ino handle descriptor offset size : Nat} {passthrough : Bool} {path : Path}
     (named : state.path ino = some path)
     (opened : state.handles.lookup handle = some (.file ino descriptor passthrough)) :
     step index config env state (.read ino handle offset size) =
       (state, .data (Content.slice offset size (env.bytes descriptor))) := by
-  simp [step, named, opened, Env.read]
+  simp [step, alive, stepLive, named, opened, Env.read]
 
 /-- A descriptor the cache returned for an id reads bytes whose sealed-file
 id is that id. -/
@@ -1396,7 +1431,8 @@ theorem read_exact_of_no_pair_collision {env : Env} (sound : env.Sound) {lease d
 whether or not the OPEN reply named a backing id, whenever the opened sealed
 file's preimage does not collide with `bytes`'s preimage under `Blake3.hash256`. -/
 theorem delivered_exact_of_no_pair_collision (index : Index) (config : Config) {env : Env}
-    (sound : env.Sound) {state : State} {ino handle descriptor backingId : Nat}
+    (sound : env.Sound) {state : State} (alive : state.destroyed = false)
+    {ino handle descriptor backingId : Nat}
     {passthrough : Bool} {path : Path} {id : Digest} {bytes : Bytes} (offset size : Nat)
     (recorded : Format.Index.fileId bytes = id)
     (obtained : env.obtain config.lease id = some descriptor)
@@ -1410,7 +1446,7 @@ theorem delivered_exact_of_no_pair_collision (index : Index) (config : Config) {
       some (Content.slice offset size bytes) := by
   have same := read_exact_of_no_pair_collision sound recorded obtained noColl
   cases pass : config.passthrough
-  · simp [delivered, read_reply index config env named opened, same]
+  · simp [delivered, read_reply index config env alive named opened, same]
   · simp [delivered, backed pass, Env.read, same]
 
 /-- In READDIRPLUS, `.` and `..` are never children of a valid canonical
@@ -1446,7 +1482,8 @@ theorem enterAll_dot_dotDot (config : Config) {index : Index} (valid : Format.In
 with no backing registration and without invoking `env.obtain`, and any
 subsequent `.read` on that handle returns `.data []`. -/
 theorem openFile_empty_reads_empty {index : Index} (valid : Format.Index.Valid index)
-    (config : Config) (env : Env) {state : State} {ino offset size : Nat} {path : Path}
+    (config : Config) (env : Env) {state : State} (alive : state.destroyed = false)
+    {ino offset size : Nat} {path : Path}
     {executable : Bool} {content : ContentRef}
     (named : state.path ino = some path)
     (here : Tree.lookup index.tree path = some (.file executable 0 content)) :
@@ -1455,18 +1492,20 @@ theorem openFile_empty_reads_empty {index : Index} (valid : Format.Index.Valid i
       opened.2 = .opened state.nextHandle none ∧
       step index config env opened.1 (.read ino state.nextHandle offset size) =
         (opened.1, .data []) := by
-  have hOpen := open_empty_reply valid config env named here
+  have hOpen := open_empty_reply valid config env alive named here
   have hQuiet := quiet_counts index config env state (request := .openFile ino false) rfl
   have hPath : (step index config env state (.openFile ino false)).1.path ino = some path := by
     unfold State.path at named ⊢
     rw [hQuiet.1, hQuiet.2]
     exact named
+  have hAlive' : (step index config env state (.openFile ino false)).1.destroyed = false := by
+    rw [hOpen]; exact alive
   have hHandle : (step index config env state (.openFile ino false)).1.handles.lookup state.nextHandle =
       some (.emptyFile ino) := by
     rw [hOpen]
     exact allocate_lookup state (.emptyFile ino)
   refine ⟨hHandle, by rw [hOpen], ?_⟩
-  exact read_empty_reply index config env hPath hHandle
+  exact read_empty_reply index config env hAlive' hPath hHandle
 
 /-- Connects `Format.Index.ResidentSizeConsistent` directly to `Fuse.attrAt`:
 for any valid, resident-size-consistent index, the `size` attribute reported by
@@ -1500,7 +1539,8 @@ theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Val
     (inv : Host.Seal.Inv Format.Index.fileId env.fs)
     (consistent : Format.Index.ResidentSizeConsistent
       (fun id => (env.fs.sealed id).bind fun i => (env.fs.inode i).map (·.content)) index)
-    {state : State} {ino descriptor : Nat} {path : Path} {attr : Attr}
+    {state : State} (alive : state.destroyed = false)
+    {ino descriptor : Nat} {path : Path} {attr : Attr}
     {executable : Bool} {size : Nat} {content : ContentRef}
     (named : state.path ino = some path)
     (here : Tree.lookup index.tree path = some (.file executable size content))
@@ -1531,12 +1571,17 @@ theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Val
     attrAt_size_matches_store valid consistent here hasAttr hStore
   have hBytes : env.bytes descriptor = f.content := by
     simp [Env.bytes, hInode]
-  have hOpen := open_reply valid config env named here hNonzero obtained
+  have hOpen := open_reply valid config env alive named here hNonzero obtained
   have hQuiet := quiet_counts index config env state (request := .openFile ino false) rfl
   have hPath : (step index config env state (.openFile ino false)).1.path ino = some path := by
     unfold State.path at named ⊢
     rw [hQuiet.1, hQuiet.2]
     exact named
+  have hAlive' : (step index config env state (.openFile ino false)).1.destroyed = false := by
+    rw [hOpen]
+    cases config.passthrough <;> simp [State.allocate, State.acquireBacking]
+    · exact alive
+    · cases state.backings.lookup ino <;> exact alive
   have hReadAt : ∀ offset len,
       step index config env (step index config env state (.openFile ino false)).1
         (.read ino state.nextHandle offset len) =
@@ -1549,7 +1594,7 @@ theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Val
           some (.file ino descriptor false) := by
         rw [hOpen, hPass]
         exact allocate_lookup state (.file ino descriptor false)
-      exact read_reply index config env hPath hHandle
+      exact read_reply index config env hAlive' hPath hHandle
     · have hHandle : (step index config env state (.openFile ino false)).1.handles.lookup state.nextHandle =
           some (.file ino descriptor true) := by
         have hNext : (state.acquireBacking ino descriptor).1.nextHandle = state.nextHandle := by
@@ -1557,7 +1602,7 @@ theorem read_bytes_length_matches_attr {index : Index} (valid : Format.Index.Val
           cases state.backings.lookup ino <;> rfl
         rw [hOpen, hPass]
         simp only [↓reduceIte, State.allocate, hNext, List.lookup, beq_self_eq_true]
-      exact read_reply index config env hPath hHandle
+      exact read_reply index config env hAlive' hPath hHandle
   refine ⟨f.content, hLenEq.symm, fun len hGe => ?_, fun offset len hOff => ?_⟩
   · rw [hReadAt 0 len]
     have hSlice : Content.slice 0 len f.content = f.content := by

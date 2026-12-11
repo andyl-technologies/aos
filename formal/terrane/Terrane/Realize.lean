@@ -549,8 +549,8 @@ theorem same_order_of_layout {index : Index} (valid : Format.Index.Valid index)
 
 /-- A directory read returns the same names in the same order under both
 realizations: the tree's names, ascending by bytes. -/
-theorem same_order {index : Index} (valid : Format.Index.Valid index) {store : Digest → Option Bytes}
-    {sealedDir : Bytes → Option Bytes} (_faithful : Faithful index.sealing store sealedDir index.tree)
+theorem same_order {index : Index} (valid : Format.Index.Valid index)
+    {sealedDir : Bytes → Option Bytes}
     (verity : Digest → Bytes) {imageNames : Path → Option (List Bytes)}
     (order : ImageOrder (Composefs.lines index.sealing verity index.tree) sealedDir imageNames) (path : Path) :
     fuseNames index path = imageNames path :=

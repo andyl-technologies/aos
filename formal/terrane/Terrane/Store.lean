@@ -1,5 +1,6 @@
 import Terrane.Base
 import Terrane.Relation
+import Terrane.Domains
 
 /-!
 # The object store, packs, and the content store
@@ -16,7 +17,7 @@ it. Tags are never reused, so a swap that holds a tag from before another
 writer's swap fails (`swap_excludes`). LIST is weaker than the rest
 (`Listing`): it returns every key that has existed for at least the listing
 lag and may omit younger ones. Nothing in Terrane may rely on LIST showing a
-key it has just written; `Terrane.Collect` carries the lag in its timing.
+key it has just written; `Terrane.Collect.Catalog` carries the lag in its timing.
 
 **Key classes.** Every key belongs to one of three classes (`KeyClass`), and
 the class fixes which requests are ever sent to it (`KeyClass.permits`):
@@ -62,9 +63,9 @@ different:
 * `Resolvable`: some pack that exists *and has no tombstone* holds it. This
   is what `has` answers, and so what a writer may deduplicate against.
 
-A tombstone therefore stops new commits from coming to depend on a pack
-without taking anything away from a commit that already does. The collector's
-safety proof in `Terrane.Collect` needs exactly this split.
+A tombstone therefore stops new writes from coming to depend on a pack
+without taking anything away from a catalog entry that already does. The
+collector's safety proof in `Terrane.Collect.Catalog` needs exactly this split.
 
 **Content store.** `Content` is the pack view plus the bytes a body read
 returns. `Content.put` skips an object the store already resolves, so it is
@@ -359,8 +360,8 @@ theorem create_once {b : Bucket κ ν} {key : κ} {e : Entry ν} (value : ν)
   simp [Bucket.apply, existing]
 
 /-- Of the swaps that hold one tag, at most one succeeds: after a successful
-swap, a second swap naming the same tag is refused. This is what makes a ref
-update and a lease takeover exclusive. -/
+swap, a second swap naming the same tag is refused. This is what makes a
+compactor or collector lease takeover exclusive. -/
 theorem swap_excludes {b b' : Bucket κ ν} {key : κ} {tag tag' : Nat} {value : ν}
     (fresh : b.Fresh) (first : b.apply (.swap key tag value) = (.swapped tag', b'))
     (again : ν) : b'.apply (.swap key tag again) = (.mismatch, b') := by
@@ -442,7 +443,7 @@ theorem immutable_stable {b : Bucket κ ν} {cls : κ → KeyClass} {request : R
     · exact Option.some.inj (after.symm.trans before)
 
 /-- A `swap` key that exists keeps existing: no permitted request removes a
-ref or the lease. -/
+collector or compactor lease. -/
 theorem swap_persists {b : Bucket κ ν} {cls : κ → KeyClass} {request : Request κ ν}
     (allowed : (cls request.key).permits request = true) {key : κ} (isSwap : cls key = .swap)
     (before : (b.entries key).isSome) : ((b.apply request).2.entries key).isSome := by
@@ -469,9 +470,9 @@ theorem swap_persists {b : Bucket κ ν} {cls : κ → KeyClass} {request : Requ
 end Classes
 
 /-- A LIST answer under a listing lag: it holds every key whose entry was
-created at least `lag` ago (matching `Collect.Complete`, which checks
+created at least `lag` ago (matching `Collect.Catalog.Complete`, which checks
 `x.created + listLag ≤ now`). Updating an existing key by compare-and-swap
-preserves `created`, so active refs never vanish from LIST. It may hold or
+preserves `created`, so active leases never vanish from LIST. It may hold or
 omit anything younger. A caller that needs a key it cannot wait for reads the
 key directly. -/
 def Listing (b : Bucket κ ν) (lag : Nat) (keys : List κ) : Prop :=
@@ -716,10 +717,9 @@ end Probe
 
 /-- Abstract key algebra for a store (`Terrane.Store`). `δ` names disclosure
 domains, `π` unique non-reusable pack upload identifiers (`(id, nonce)`), and
-`ρ` abstract swap/log handles. Concrete object-store paths for the WAL/L1
-catalog live in `Terrane.Format.Keys` (`Key`, `CatalogKey`) and
-`Terrane.Wal.Keys` (`WalKey`). -/
-inductive Key (δ π ρ : Type) where
+`ω` writer identifiers. Concrete object-store paths for the WAL/L1 catalog live
+in `Terrane.Format.Keys` (`Key`, `CatalogKey`) and `Terrane.Wal.Keys` (`WalKey`). -/
+inductive Key (δ π ω : Type) where
   /-- The store descriptor: store identifier and format. -/
   | store
   /-- A per-invocation startup probe key (`PROBE/<nonce>`). Absent except
@@ -729,21 +729,23 @@ inductive Key (δ π ρ : Type) where
   | pack (domain : δ) (id : π)
   /-- A pack's index. -/
   | index (domain : δ) (id : π)
-  /-- A ref. -/
-  | ref (domain : δ) (name : ρ)
-  /-- A ref log entry. -/
-  | log (domain : δ) (name : ρ) (seq : Nat)
+  /-- A writer-scoped immutable WAL segment (`<domain>/wal/<writer>/<seq>.wal`). -/
+  | wal (domain : δ) (writer : ω) (seq : Nat)
+  /-- An immutable L1 catalog manifest (`<domain>/manifests/<epoch>/<seq>.manifest`). -/
+  | manifest (domain : δ) (epoch : Nat) (seq : Nat)
   /-- The collector's lease. -/
   | lease
+  /-- A domain's compactor lease. -/
+  | compactLease (domain : δ)
   /-- A pack's tombstone. -/
   | trash (domain : δ) (id : π)
   deriving DecidableEq, Repr
 
 /-- The class of each key. `PROBE/<nonce>` has none: the probe sends it every
 kind of request, and nothing else sends it any. -/
-def Key.cls {δ π ρ : Type} : Key δ π ρ → Option KeyClass
-  | .store | .pack _ _ | .index _ _ | .log _ _ _ => some .immutable
-  | .ref _ _ | .lease => some .swap
+def Key.cls {δ π ω : Type} : Key δ π ω → Option KeyClass
+  | .store | .pack _ _ | .index _ _ | .wal _ _ _ | .manifest _ _ _ => some .immutable
+  | .lease | .compactLease _ => some .swap
   | .trash _ _ => some .tombstone
   | .probe _ => none
 
@@ -1279,24 +1281,30 @@ def hexNonceValid (hexNonce : Bytes) : Bool :=
 (`validUtf8Name`, neither `*` nor `**`). Reuses `Terrane.validWriterName`. -/
 abbrev probeWriterNameValid : Bytes → Bool := Terrane.validWriterName
 
-/-- Whether `prefix_` is a permitted startup probe prefix: either `""` (bucket
-root `PROBE/<hex-nonce>`) or a canonical writer WAL inbox prefix
-`<domain>/wal/<writer>/` (`public/wal/<writer>/` or
-`private/<domName>/wal/<writer>/` with valid UTF-8 domain/writer names).
-Forbids arbitrary prefixes such as `public/manifests/` or `public/catalog/`
-where `<prefix_>PROBE/<hex>` could overlap non-probe areas, as well as
-traversal prefixes like `../`. -/
+/-- Whether `prefix_` is a permitted startup probe prefix: `""` (bucket root
+`PROBE/<hex-nonce>`), a domain-scoped compactor prefix `<domain>/` (`public/`
+or `private/<domName>/` with `Domains.Domain.valid`), or a canonical writer WAL
+inbox prefix `<domain>/wal/<writer>/` (`public/wal/<writer>/` or
+`private/<domName>/wal/<writer>/` with `Domains.Domain.valid` and
+`probeWriterNameValid`). Forbids arbitrary prefixes such as `public/manifests/`
+or `public/catalog/` where `<prefix_>PROBE/<hex>` could overlap non-probe areas,
+as well as traversal prefixes like `../`. -/
 def probePrefixValid (prefix_ : Bytes) : Bool :=
   prefix_.isEmpty ||
     (prefix_.getLast? == some 0x2F &&
       match splitSlash prefix_.dropLast with
+      | [d] =>
+        d == [0x70, 0x75, 0x62, 0x6C, 0x69, 0x63]
+      | [p, domName] =>
+        p == [0x70, 0x72, 0x69, 0x76, 0x61, 0x74, 0x65] &&
+          (Domains.Domain.private domName).valid
       | [d, area, writer] =>
         d == [0x70, 0x75, 0x62, 0x6C, 0x69, 0x63] &&
           area == [0x77, 0x61, 0x6C] &&
           probeWriterNameValid writer
       | [p, domName, area, writer] =>
         p == [0x70, 0x72, 0x69, 0x76, 0x61, 0x74, 0x65] &&
-          validUtf8Name domName &&
+          (Domains.Domain.private domName).valid &&
           area == [0x77, 0x61, 0x6C] &&
           probeWriterNameValid writer
       | _ => false)

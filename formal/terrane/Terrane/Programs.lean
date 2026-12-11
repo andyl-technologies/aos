@@ -21,11 +21,11 @@ The split follows what each program is trusted with:
   token and cannot make one. It sees clients' tokens and request signatures
   and never a client's holder key, so it cannot sign a request or a commit
   as a client: every commit a client publishes is signed by that client.
-  The one key the gateway signs commits with is its own. A writable
+  The one key the gateway signs WAL segments with is its own. A writable
   protocol surface (an upload to the Nix, REAPI, OCI, or Actions cache)
-  commits with the token and holder key of its exposure
+  appends WAL segments with the token and holder key of its exposure
   (`Config.Exposure.tokenFile`). That token is issued to the exposure, so
-  each such commit records the exposure's token and subject and is
+  each such WAL segment records the exposure's token and subject and is
   attributable to the exposure, never to the client that sent the upload.
 * Only the collector deletes packs, and the collector never appends WAL segments.
 
@@ -156,12 +156,14 @@ def terrane : Program where
     "delete, promote, endorse, recall, push, pull, mount, unmount, token, compact, gc, restore, job, status."
   identity := .caller
   modules :=
-    ["Terrane.Cli", "Terrane.Procedure", "Terrane.Checkout", "Terrane.Chunker", "Terrane.Content",
+    ["Terrane.Cli", "Terrane.Config", "Terrane.Procedure", "Terrane.Checkout", "Terrane.Chunker",
+     "Terrane.Content",
      "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra", "Terrane.History", "Terrane.Refs",
-     "Terrane.Store", "Terrane.Collect.Catalog",
+     "Terrane.Store", "Terrane.Collect.Catalog", "Terrane.Collect.Check",
      "Terrane.Tiers", "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
      "Terrane.Domains.CatalogPromote",
-     "Terrane.Trust", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount", "Terrane.Composefs",
+     "Terrane.Trust", "Terrane.Trust.View", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount",
+     "Terrane.Composefs",
      "Terrane.Realize", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
      "Terrane.Format.Gear", "Terrane.Format.Manifest", "Terrane.Format.Node",
      "Terrane.Format.TreeId", "Terrane.Format.TreeLoad", "Terrane.Format.Commit",
@@ -307,11 +309,12 @@ def job : Program where
     "records its cursor in the ns=jobs WAL catalog."
   identity := .caller
   modules :=
-    ["Terrane.Jobs", "Terrane.Procedure", "Terrane.Algebra", "Terrane.Tree", "Terrane.Prolly",
-     "Terrane.History", "Terrane.Refs", "Terrane.Format.Node",
-     "Terrane.Format.TreeId", "Terrane.Format.Commit",
+    ["Terrane.Jobs", "Terrane.Procedure", "Terrane.Store", "Terrane.Algebra", "Terrane.Tree",
+     "Terrane.Prolly", "Terrane.History", "Terrane.Refs", "Terrane.Wire",
+     "Terrane.Format.Node", "Terrane.Format.TreeId", "Terrane.Format.Commit",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.Keys",
-     "Terrane.Wal.Keys", "Terrane.Wal.Segment"]
+     "Terrane.Format.Records", "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
+     "Terrane.Multimap.Core"]
   vectors :=
     ["shards", "procedure", "merge", "refs", "publish", "blake3", "cbor", "ident", "node",
      "treeid", "commit", "pack", "packindex", "keys", "wal"]
@@ -327,7 +330,7 @@ def edge : Program where
     ["Terrane.Edge", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors", "Terrane.Authz",
      "Terrane.Authz.Pattern", "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Tiers",
      "Terrane.Format.Token", "Terrane.Format.PackIndex",
-     "Terrane.Format.Keys", "Terrane.Format.Records",
+     "Terrane.Format.Keys", "Terrane.Format.Records", "Terrane.Wal.Keys",
      "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
@@ -452,8 +455,10 @@ theorem one_collector :
 apart. -/
 theorem daemon_users_distinct : (programs.filterMap (·.user)).Nodup := by decide
 
-/-- The optional maintenance/compaction daemon never holds `storeDelete`,
-enforcing strict decoupling between compaction and garbage collection. -/
-theorem compactor_never_deletes : compactor.mayHold .storeDelete = false := by decide
+/-- The optional maintenance/compaction daemon never holds `storeDelete` or
+`walWrite`, enforcing strict decoupling between compaction, writer WAL appends,
+and garbage collection. -/
+theorem compactor_never_deletes :
+    compactor.mayHold .storeDelete = false ∧ compactor.mayHold .walWrite = false := by decide
 
 end Terrane.Programs

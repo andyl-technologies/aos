@@ -85,6 +85,30 @@ inductive Domain where
   | «private» (name : Bytes)
   deriving DecidableEq, Repr
 
+/-- Whether a byte is permitted inside a private disclosure domain name
+(`a-z`, `0-9`, `.`, `-`). -/
+def domainByteOk (b : UInt8) : Bool :=
+  (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) || b == 0x2E || b == 0x2D
+
+/-- Canonical disclosure-domain validity shared across the entire specification:
+`.public` is valid; `.private name` must be `1..63` bytes of `[a-z0-9.-]`,
+distinct from `"public"`, and satisfy `validUtf8Name` (excluding empty, `.`,
+`..`, `/`, and NUL). -/
+def Domain.valid : Domain → Bool
+  | .public => true
+  | .private name =>
+    decide (1 ≤ name.length) &&
+      decide (name.length ≤ 63) &&
+      name != [0x70, 0x75, 0x62, 0x6C, 0x69, 0x63] &&
+      name.all domainByteOk &&
+      validUtf8Name name
+
+/-- Every valid private disclosure domain satisfies `validUtf8Name`. -/
+theorem Domain.valid_utf8Name {name : Bytes} (h : (Domain.private name).valid = true) :
+    validUtf8Name name = true := by
+  simp only [Domain.valid, Bool.and_eq_true] at h
+  exact h.2
+
 /-- Whether a catalog root in domain `source` may use an object held by domain
 `target`: its own domain and `public`, nothing else. -/
 def mayReference (source target : Domain) : Bool :=

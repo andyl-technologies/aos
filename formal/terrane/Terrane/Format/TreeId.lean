@@ -384,8 +384,8 @@ theorem levelsWith_valid {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length 
     · intro node inAbove
       simp only [aboveWith, List.mem_map] at inAbove
       obtain ⟨group, inCut, rfl⟩ := inAbove
-      have short := Prolly.cut_bounded _ _ positive group inCut
-      refine ⟨fun levelSmall => ⟨by omega, levelSmall, lt_limit short, child group inCut⟩, ?_⟩
+      have short : group.length ≤ maxNodeItems := Prolly.cut_bounded _ _ positive group inCut
+      refine ⟨fun levelSmall => ⟨by omega, levelSmall, short, child group inCut⟩, ?_⟩
       intro n member
       simp only [Stored.names, List.mem_map] at member
       obtain ⟨c, inGroup, rfl⟩ := member
@@ -402,14 +402,14 @@ theorem levelsWith_valid {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length 
       refine ⟨fun node member => ?_, by simp [leaves, Stored.count]⟩
       simp only [leaves, List.mem_singleton] at member
       subst member
-      exact ⟨fun _ => ⟨by simp [limit], fun item inItems => nomatch inItems⟩,
+      exact ⟨fun _ => ⟨by simp [maxNodeItems], fun item inItems => nomatch inItems⟩,
         fun n inNames => nomatch inNames⟩
     | cons head rest =>
       refine ⟨fun node member => ?_, ?_⟩
       · simp only [leaves, List.mem_map] at member
         obtain ⟨group, inCut, rfl⟩ := member
-        have short := Prolly.cut_bounded _ _ positive group inCut
-        refine ⟨fun _ => ⟨lt_limit short, fun item inGroup => each item (mem_of_cut inCut inGroup)⟩,
+        have short : group.length ≤ maxNodeItems := Prolly.cut_bounded _ _ positive group inCut
+        refine ⟨fun _ => ⟨short, fun item inGroup => each item (mem_of_cut inCut inGroup)⟩,
           ?_⟩
         intro n inNames
         simp only [Stored.names, List.mem_map] at inNames

@@ -1,67 +1,71 @@
 {
   "effects": [
     {
-      "site": "home",
+      "do": "readRef",
       "ref": "heads/main",
-      "do": "readRef"
+      "site": "home"
     },
     {
-      "site": "home",
+      "do": "readRef",
       "ref": "heads/pr/7",
-      "do": "readRef"
+      "site": "home"
     },
     {
-      "site": "home",
+      "do": "fetch",
       "objects": [
         "c3",
         "c2"
       ],
-      "do": "fetch"
+      "site": "home"
     },
     {
+      "do": "prepare",
+      "objects": [
+        "m",
+        "t2",
+        "f1",
+        "f2"
+      ]
+    },
+    {
+      "commit": "m",
+      "do": "sign"
+    },
+    {
+      "do": "has",
       "objects": [
         "m",
         "t2",
         "f1",
         "f2"
       ],
-      "do": "prepare"
+      "site": "home"
     },
     {
-      "do": "sign",
-      "commit": "m"
-    },
-    {
-      "site": "home",
-      "objects": [
-        "m",
-        "t2",
-        "f1",
-        "f2"
-      ],
-      "do": "has"
-    },
-    {
-      "site": "home",
+      "do": "putDeltaPack",
       "members": [
         "m"
       ],
-      "do": "putDeltaPack"
+      "site": "home"
     },
     {
-      "site": "home",
+      "do": "putDeltaIndex",
       "members": [
         "m"
       ],
-      "do": "putDeltaIndex"
+      "site": "home"
     },
     {
-      "site": "home",
-      "ref": "heads/main",
-      "new": "m",
-      "expect": "c3",
       "do": "appendWal",
-      "descends": true
+      "op": {
+        "advance": "m",
+        "parents": [
+          "c3",
+          "c2"
+        ]
+      },
+      "ref": "heads/main",
+      "site": "home"
     }
   ]
 }

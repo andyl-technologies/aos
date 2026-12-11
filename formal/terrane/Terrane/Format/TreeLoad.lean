@@ -293,17 +293,19 @@ theorem child_some {fetch : Content.Fetch} {level : Nat} {beneath : Stored → O
       beneath found = some items :=
   childWith_some h
 
-/-- A source that holds a valid node under its identifier returns it. -/
+/-- A source that holds a valid, pack-bounded node under its identifier returns it. -/
 theorem nodeWith_of {hash : Hash} {fetch : Content.Fetch} {stored : Stored}
-    (valid : layout.Valid stored) (held : fetch (idOfWith hash stored) = some (encode stored)) :
+    (valid : layout.Valid stored) (fit : (encode stored).length ≤ Pack.maxDecompressed .node)
+    (held : fetch (idOfWith hash stored) = some (encode stored)) :
     nodeWith hash fetch (idOfWith hash stored) = some stored := by
   simp [nodeWith, idOfWith, Content.fetchVerified_of (hash := hash) (kind := .node) held,
-    decode_encode valid]
+    decode_encode valid fit]
 
-/-- A source that holds a valid node under its identifier returns it. -/
+/-- A source that holds a valid, pack-bounded node under its identifier returns it. -/
 theorem node_of {fetch : Content.Fetch} {stored : Stored} (valid : layout.Valid stored)
+    (fit : (encode stored).length ≤ Pack.maxDecompressed .node)
     (held : fetch (idOf stored) = some (encode stored)) : node fetch (idOf stored) = some stored :=
-  nodeWith_of valid held
+  nodeWith_of valid fit held
 
 /-- Under collision-freedom, whatever is fetched under a valid node's identifier
 is that node. -/
@@ -403,25 +405,29 @@ theorem itemsAtWith_sound {hash : Hash} (free : CollisionFree hash) {W : Stored 
 them back from the root identifier. -/
 theorem dirItemsWith_written {hash : Hash} {fetch : Content.Fetch} {items : List Item}
     (valid : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l, layout.Valid stored)
+    (fit : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l,
+      (encode stored).length ≤ Pack.maxDecompressed .node)
     (held : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l,
       fetch (idOfWith hash stored) = some (encode stored)) :
     dirItemsWith hash fetch (rootOfWith hash items) = some items := by
   let W (stored : Stored) : Prop :=
-    layout.Valid stored ∧ fetch (idOfWith hash stored) = some (encode stored)
+    layout.Valid stored ∧ (encode stored).length ≤ Pack.maxDecompressed .node ∧
+      fetch (idOfWith hash stored) = some (encode stored)
   have covers : CoversWith hash W (topWith hash items) items :=
     topWith_covers items fun l member stored inLevel =>
-      ⟨valid l member stored inLevel, held l member stored inLevel⟩
+      ⟨valid l member stored inLevel, fit l member stored inLevel, held l member stored inLevel⟩
   have fetchNode : ∀ stored, W stored → nodeWith hash fetch (idOfWith hash stored) = some stored :=
-    fun stored ok => nodeWith_of ok.1 ok.2
+    fun stored ok => nodeWith_of ok.1 ok.2.1 ok.2.2
   simp [dirItemsWith, rootOfWith, fetchNode _ covers.here, itemsAtWith_covers fetchNode covers]
 
 /-- A source that holds every node written for a directory's items reads
 them back from the root identifier. -/
 theorem dirItems_written {fetch : Content.Fetch} {items : List Item}
     (valid : ∀ l ∈ levels items, ∀ stored ∈ l, layout.Valid stored)
+    (fit : ∀ l ∈ levels items, ∀ stored ∈ l, (encode stored).length ≤ Pack.maxDecompressed .node)
     (held : ∀ l ∈ levels items, ∀ stored ∈ l, fetch (idOf stored) = some (encode stored)) :
     dirItems fetch (rootOf items) = some items :=
-  dirItemsWith_written valid held
+  dirItemsWith_written valid fit held
 
 /-- Under collision-freedom, reading a directory's root identifier from any
 source returns its items or nothing. -/
@@ -507,21 +513,27 @@ def load (fetch : Digest → Option Bytes) (id : Digest) (fuel : Nat) : Option T
 assembles the tree from its root identifier. -/
 theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
     (∀ stored ∈ nodesOfWith hash tree, layout.Valid stored) →
+    (∀ stored ∈ nodesOfWith hash tree, (encode stored).length ≤ Pack.maxDecompressed .node) →
     (∀ stored ∈ nodesOfWith hash tree, fetch (idOfWith hash stored) = some (encode stored)) →
     ∀ entries, tree = .dir entries → ∀ fuel, depth tree ≤ fuel →
       assembleWith hash fetch fuel (rootOfWith hash (itemsOfWith hash entries)) = some entries := by
   intro tree
   induction tree using Tree.Node.induct with
-  | file => intro _ _ entries h; cases h
-  | symlink => intro _ _ entries h; cases h
+  | file => intro _ _ _ entries h; cases h
+  | symlink => intro _ _ _ entries h; cases h
   | dir es ih =>
-    intro validNodes held entries h fuel enough
+    intro validNodes fitNodes held entries h fuel enough
     cases h
     obtain ⟨fuel, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp only [depth] at enough; omega⟩
     simp only [depth] at enough
     have ownValid : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
         layout.Valid stored := fun l member stored inLevel =>
       validNodes stored (by
+        simp only [nodesOfWith, List.mem_append]
+        exact Or.inr (List.mem_flatten.mpr ⟨l, member, inLevel⟩))
+    have ownFit : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
+        (encode stored).length ≤ Pack.maxDecompressed .node := fun l member stored inLevel =>
+      fitNodes stored (by
         simp only [nodesOfWith, List.mem_append]
         exact Or.inr (List.mem_flatten.mpr ⟨l, member, inLevel⟩))
     have ownHeld : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
@@ -542,23 +554,27 @@ theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree :
           (fun stored inChild => validNodes stored (by
             simp only [nodesOfWith, List.mem_append]
             exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
+          (fun stored inChild => fitNodes stored (by
+            simp only [nodesOfWith, List.mem_append]
+            exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
           (fun stored inChild => held stored (by
             simp only [nodesOfWith, List.mem_append]
             exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
           below rfl fuel (by omega)
         simp [entryNode, entryOfWith, read]
-    simp only [assembleWith, dirItemsWith_written ownValid ownHeld, Option.bind_some]
+    simp only [assembleWith, dirItemsWith_written ownValid ownFit ownHeld, Option.bind_some]
     rw [itemsOfWith_eq_map, traverse_map each, List.map_id]
 
-/-- A source that holds every node written for a representable tree
+/-- A source that holds every node written for a canonical, representable tree
 assembles the tree from its root identifier. -/
 theorem assemble_written {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
-    representable tree = true →
+    Tree.Canonical tree → representable tree = true →
     (∀ stored ∈ nodesOf tree, fetch (idOf stored) = some (encode stored)) →
     ∀ entries, tree = .dir entries → ∀ fuel, depth tree ≤ fuel →
       assemble fetch fuel (rootOf (itemsOf entries)) = some entries :=
-  fun tree ok held entries h fuel enough =>
-    assembleWith_written tree (nodesOf_valid_of ok) held entries h fuel enough
+  fun tree canon ok held entries h fuel enough =>
+    assembleWith_written tree (nodesOf_valid_of ok) (nodesOf_fit_pack_limit canon ok)
+      held entries h fuel enough
 
 /-- Under collision-freedom, assembling a valid-node tree's root identifier
 from any source returns its entries or nothing. -/
@@ -635,13 +651,15 @@ identifier are equal at every depth. An implementation may therefore treat equal
 identifiers as equal subtrees: diff and merge skip them without reading them. -/
 theorem rootIdWith_injective {hash : Hash} (free : CollisionFree hash) {a b : Tree.Entries}
     (validA : ∀ stored ∈ nodesOfWith hash (.dir a), layout.Valid stored)
+    (fitA : ∀ stored ∈ nodesOfWith hash (.dir a),
+      (encode stored).length ≤ Pack.maxDecompressed .node)
     (validB : ∀ stored ∈ nodesOfWith hash (.dir b), layout.Valid stored)
     (same : rootIdWith hash (.dir a) = rootIdWith hash (.dir b)) : a = b := by
   let nodes := nodesOfWith hash (.dir a)
   have hHeld : ∀ stored ∈ nodes, sourceOfWith hash nodes (idOfWith hash stored) = some (encode stored) :=
     fun _ member => sourceOfWith_holds free member
   have read := assembleWith_written (hash := hash) (fetch := sourceOfWith hash nodes)
-    (.dir a) validA hHeld a rfl _ (Nat.le_refl _)
+    (.dir a) validA fitA hHeld a rfl _ (Nat.le_refl _)
   have shared : rootOfWith hash (itemsOfWith hash a) = rootOfWith hash (itemsOfWith hash b) := same
   rw [shared] at read
   exact assembleWith_sound free (.dir b) validB b rfl _ a read
@@ -670,18 +688,24 @@ theorem rootIdWith_plain_witness :
     intro stored hMem
     rw [hNodes1, List.mem_singleton] at hMem
     subst hMem
-    exact valid_of ⟨by simp [Cbor.limit], fun _ h => nomatch h⟩
+    exact valid_of ⟨by simp [maxNodeItems], fun _ h => nomatch h⟩
+  have hFit1 : ∀ stored ∈ nodesOfWith Store.plain (.dir []),
+      (encode stored).length ≤ Pack.maxDecompressed .node := by
+    intro stored hMem
+    rw [hNodes1, List.mem_singleton] at hMem
+    subst hMem
+    exact prolly_leaf_fits_pack_limit (by simp) (fun _ h => nomatch h)
   have hValid2 : ∀ stored ∈ nodesOfWith Store.plain (.dir [([0x61], .symlink [0x62])]),
       layout.Valid stored := by
     intro stored hMem
     rw [hNodes2, List.mem_singleton] at hMem
     subst hMem
-    refine valid_of ⟨by simp [Cbor.limit], fun item h => ?_⟩
+    refine valid_of ⟨by simp [maxNodeItems], fun item h => ?_⟩
     simp only [List.mem_singleton] at h
     subst h
     exact ⟨by simp [Cbor.limit], by simp [Entry.Representable, maxSymlinkTarget]⟩
   refine ⟨hValid1, hValid2, fun hEq => ?_⟩
-  have hSame := rootIdWith_injective Store.plain_collisionFree hValid1 hValid2 hEq
+  have hSame := rootIdWith_injective Store.plain_collisionFree hValid1 hFit1 hValid2 hEq
   cases hSame
 
 /-- Reading a tree back under `hash` from a source that holds its written nodes
@@ -689,11 +713,13 @@ returns the tree. -/
 theorem loadWith_written {hash : Hash} {fetch : Digest → Option Bytes} {entries : Tree.Entries}
     (canon : Tree.Canonical (.dir entries)) (ok : representable (.dir entries) = true)
     (validNodes : ∀ stored ∈ nodesOfWith hash (.dir entries), layout.Valid stored)
+    (fitNodes : ∀ stored ∈ nodesOfWith hash (.dir entries),
+      (encode stored).length ≤ Pack.maxDecompressed .node)
     (holds : ∀ o ∈ writtenWith hash (.dir entries), fetch o.id = some o.body) {fuel : Nat}
     (enough : depth (.dir entries) ≤ fuel) :
     loadWith hash fetch (rootIdWith hash (.dir entries)) fuel = some (.dir entries) := by
   have read := assembleWith_written (hash := hash) (fetch := fetch) (.dir entries) validNodes
-    (fun stored member => holds (objectWith hash stored) (List.mem_map_of_mem member))
+    fitNodes (fun stored member => holds (objectWith hash stored) (List.mem_map_of_mem member))
     entries rfl fuel enough
   have canonical := (Tree.canonical_iff _).mpr canon
   simp only [loadWith, rootIdWith, read, Option.bind_some, canonical, ok, Bool.and_self, decide_true,
@@ -706,7 +732,7 @@ theorem load_written {fetch : Digest → Option Bytes} {entries : Tree.Entries}
     (holds : ∀ o ∈ written (.dir entries), fetch o.id = some o.body) {fuel : Nat}
     (enough : depth (.dir entries) ≤ fuel) :
     load fetch (rootId (.dir entries)) fuel = some (.dir entries) :=
-  loadWith_written canon ok (nodesOf_valid_of ok) holds enough
+  loadWith_written canon ok (nodesOf_valid_of ok) (nodesOf_fit_pack_limit canon ok) holds enough
 
 /-- Whatever `loadWith` returns is a canonical, representable directory whose
 root identifier under `hash` is the identifier asked for. -/

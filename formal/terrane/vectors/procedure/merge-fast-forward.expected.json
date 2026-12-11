@@ -1,20 +1,20 @@
 {
   "effects": [
     {
-      "site": "home",
+      "do": "readRef",
       "ref": "heads/main",
-      "do": "readRef"
+      "site": "home"
     },
     {
-      "site": "home",
+      "do": "fetch",
       "objects": [
         "c1",
         "c2"
       ],
-      "do": "fetch"
+      "site": "home"
     },
     {
-      "site": "home",
+      "do": "has",
       "objects": [
         "c2",
         "c1",
@@ -23,15 +23,18 @@
         "f1",
         "f2"
       ],
-      "do": "has"
+      "site": "home"
     },
     {
-      "site": "home",
-      "ref": "heads/main",
-      "new": "c2",
-      "expect": "c1",
       "do": "appendWal",
-      "descends": true
+      "op": {
+        "advance": "c2",
+        "parents": [
+          "c1"
+        ]
+      },
+      "ref": "heads/main",
+      "site": "home"
     }
   ]
 }

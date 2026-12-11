@@ -3,6 +3,8 @@
     "recall",
     "payload",
     "blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "--key",
+    "/etc/terrane/snapshot.key",
     "--reason",
     "unsigned-leak",
     "--store",

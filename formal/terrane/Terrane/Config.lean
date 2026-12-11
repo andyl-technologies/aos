@@ -5,11 +5,11 @@ import Terrane.Surface
 /-!
 # Configuration of the daemons
 
-The daemons (`terraned`, `terrane-gc`, `terrane-cached`, `terrane-seal`,
-`terrane-fuse`) read one configuration. This module is that configuration as
-a value (`Config`) and the check every daemon runs before it does anything
-(`problems`). A daemon given a configuration with any problem prints every
-problem and exits; it never starts with part of a configuration.
+The daemons (`terraned`, `terrane-gc`, `terrane-compact`, `terrane-cached`,
+`terrane-seal`, `terrane-fuse`) read one configuration. This module is that
+configuration as a value (`Config`) and the check every daemon runs before it
+does anything (`problems`). A daemon given a configuration with any problem
+prints every problem and exits; it never starts with part of a configuration.
 
 On disk the configuration is a TOML file whose tables and keys are the
 structures and fields below, with the same names: `[[tiers]]` with `kind`,
@@ -145,6 +145,8 @@ structure DomainCache where
   limit : Nat
   /-- Seconds an entry is kept after its last lease is released. -/
   grace : Nat
+  /-- Maximum inodes (`dqb_ihardlimit`) this domain's project quota permits (`0 < maxInodes`). -/
+  maxInodes : Nat := 1048576
   deriving DecidableEq, Repr
 
 /-- Listening configuration for the `terraned` HTTP gateway. -/
@@ -207,6 +209,14 @@ structure Exposure where
   retention : Option Nat := none
   /-- The disclosure domain this exposure serves (default `public`). -/
   domain : Domains.Domain := .public
+  /-- Optional provenance selector specification for unified catalog routing. -/
+  selector : Option Text := none
+  /-- Optional snapshot freshness mode (`monotonic` or `strict:<seconds>`),
+  bounded by `[catalog].minFreshness` when configured. -/
+  freshness : Option Text := none
+  /-- Optional byte quota (`0 < quotaBytes`, cache surfaces only), matching
+  `Multimap.Retention.RetentionPolicy.quotaBytes`. -/
+  quotaBytes : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- One quorum endorsement rule in `[catalog]`: promotes a `(labelKey, labelValue)`
@@ -383,6 +393,17 @@ inductive Problem where
   | badRoutePrefix
   /-- A route in `[catalog].routes` has an empty `cred` or `bucket` identifier. -/
   | badRouteTarget
+  /-- A per-domain cache has `maxInodes = 0`. -/
+  | zeroMaxInodes (directory : Text)
+  /-- An exposure's optional catalog selector does not parse. -/
+  | badExposureSelector (endpoint : Text)
+  /-- An exposure's optional catalog freshness does not parse or violates
+  `[catalog].minFreshness`. -/
+  | badExposureFreshness (endpoint : Text)
+  /-- A non-cache exposure sets `quotaBytes`. -/
+  | quotaNotCache (endpoint : Text)
+  /-- A cache exposure sets `quotaBytes = 0`. -/
+  | zeroQuota (endpoint : Text)
   /-- `[catalog].routes` contains duplicate route prefixes. -/
   | duplicateRoutePrefix
   deriving DecidableEq, Repr
@@ -442,6 +463,11 @@ def Problem.code : Problem → Text × List Text
   | .duplicateQuorumRule => (t!"duplicateQuorumRule", [])
   | .badRoutePrefix => (t!"badRoutePrefix", [])
   | .badRouteTarget => (t!"badRouteTarget", [])
+  | .zeroMaxInodes directory => (t!"zeroMaxInodes", [directory])
+  | .badExposureSelector endpoint => (t!"badExposureSelector", [endpoint])
+  | .badExposureFreshness endpoint => (t!"badExposureFreshness", [endpoint])
+  | .quotaNotCache endpoint => (t!"quotaNotCache", [endpoint])
+  | .zeroQuota endpoint => (t!"zeroQuota", [endpoint])
   | .duplicateRoutePrefix => (t!"duplicateRoutePrefix", [])
 
 /-- One problem for each item that fails a check, in order. -/
@@ -518,11 +544,11 @@ def dirNested (a b : Text) : Bool :=
   absolute a && absolute b &&
     (isPathPrefix (absParts a) (absParts b) || isPathPrefix (absParts b) (absParts a))
 
-/-- Unified disclosure domain validation shared with `Terrane.Cli.domainValid`:
+/-- Canonical disclosure-domain validation (`Domains.Domain.valid`):
 `public`, or a private domain of `1..63` `[a-z0-9.-]` bytes distinct from
 `"public"` and satisfying `validUtf8Name`. -/
-def domainValid : Domains.Domain → Bool :=
-  Cli.domainValid
+abbrev domainValid : Domains.Domain → Bool :=
+  Domains.Domain.valid
 
 /-- Whether a tier's location is a store URL of the form its kind requires:
 `file://` for both kinds of directory, `s3://` or `gs://` for a bucket,
@@ -578,6 +604,7 @@ def domainCachesProblems (caches : List DomainCache) : List Problem :=
   each caches (fun c => !nonRootAbsolute c.directory) (fun c => .badCacheDirectory c.directory) ++
   each caches (fun c => c.projectId == 0) (fun c => .zeroProjectId c.directory) ++
   each caches (fun c => c.limit == 0) (fun _ => .zeroCacheLimit) ++
+  each caches (fun c => c.maxInodes == 0) (fun c => .zeroMaxInodes c.directory) ++
   (if (caches.map (·.projectId)).Nodup then [] else [.duplicateProjectId]) ++
   (if (caches.map (·.domain)).Nodup then [] else [.duplicateCacheDomain]) ++
   (repeated (caches.map (·.directory))).map .duplicateCacheDirectory ++
@@ -652,13 +679,40 @@ def ipcDirProblems : Option Text → List Problem
   | none => []
   | some dir => if nonRootAbsolute dir then [] else [.badIpcDir dir]
 
+/-- Whether an exposure's optional freshness string parses and satisfies
+`[catalog].minFreshness` (when present: must be `.strict age` with
+`age ≤ floor`). -/
+def exposureFreshnessOk (catalog : Option CatalogConfig) (freshness : Option Text) : Bool :=
+  match freshness with
+  | none => true
+  | some raw =>
+    match freshness? raw with
+    | none => false
+    | some mode =>
+      match catalog.bind (·.minFreshness), mode with
+      | some _, .monotonic => false
+      | some floor, .strict age => decide (age ≤ floor)
+      | none, _ => true
+
+/-- What is wrong with exposures' optional catalog routing and quota fields. -/
+def exposureCatalogProblems (catalog : Option CatalogConfig) (exposures : List Exposure) :
+    List Problem :=
+  each exposures (fun e => match e.selector with | none => false | some s => (selector? s).isNone)
+    (fun e => .badExposureSelector e.endpoint) ++
+  each exposures (fun e => !exposureFreshnessOk catalog e.freshness)
+    (fun e => .badExposureFreshness e.endpoint) ++
+  each exposures (fun e => e.quotaBytes.isSome && !e.surface.expires)
+    (fun e => .quotaNotCache e.endpoint) ++
+  each exposures (fun e => e.quotaBytes = some 0) (fun e => .zeroQuota e.endpoint)
+
 /-- Whether one endorsement quorum rule is valid: non-empty valid UTF-8
-protocol name `labelKey`, `0x00`-free valid UTF-8 `labelValue` (matching
-`Provenance.Labels`, `Format.Token`, and `Cli.provenance?`, permitting values
-like `"ci/release"` or `"org/repo"`), distinct 32-byte Ed25519
-`authorizedEndorsers`, and `0 < threshold ≤ authorizedEndorsers.length`. -/
+protocol name `labelKey`, non-empty `0x00`-free valid UTF-8 `labelValue`
+(matching `Provenance.Labels`, `Format.Token`, and `Cli.provenance?`,
+permitting values like `"ci/release"` or `"org/repo"`), distinct 32-byte
+Ed25519 `authorizedEndorsers`, and `0 < threshold ≤ authorizedEndorsers.length`. -/
 def quorumRuleValid (r : QuorumRuleConfig) : Bool :=
-  validUtf8Name r.labelKey && validUtf8 r.labelValue && !r.labelValue.contains 0x00 &&
+  validUtf8Name r.labelKey && !r.labelValue.isEmpty && validUtf8 r.labelValue &&
+    !r.labelValue.contains 0x00 &&
     r.authorizedEndorsers.all (fun k => k.length == 32) &&
     decide r.authorizedEndorsers.Nodup &&
     decide (0 < r.threshold) &&
@@ -695,7 +749,8 @@ def problems (config : Config) : List Problem :=
     legacyCacheProblems config.cache config.caches config.exposures ++
     gatewayProblems config.gateway ++
     ipcDirProblems config.ipcDir ++
-    catalogProblems config.catalog
+    catalogProblems config.catalog ++
+    exposureCatalogProblems config.catalog config.exposures
 
 /-- A configuration a daemon will run with: one with no problem. -/
 def Valid (config : Config) : Prop := problems config = []
@@ -712,43 +767,49 @@ variable {config : Config}
 /-- A valid configuration has no tier problem. -/
 theorem Valid.tiers (valid : Valid config) : tierProblems config.tiers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.1.1
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.1
 
 /-- A valid configuration has no issuer problem. -/
 theorem Valid.issuers (valid : Valid config) : issuerProblems config.issuers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
     exposureProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no per-domain cache problem. -/
 theorem Valid.domainCaches (valid : Valid config) : domainCachesProblems config.caches = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.2
+  exact valid.1.1.1.1.1.2
 
 /-- A valid configuration has no legacy/mixed cache isolation problem. -/
 theorem Valid.legacyCache (valid : Valid config) :
     legacyCacheProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.2
+  exact valid.1.1.1.1.2
 
 /-- A valid configuration has no gateway listener problem. -/
 theorem Valid.gateway (valid : Valid config) : gatewayProblems config.gateway = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.2
+  exact valid.1.1.1.2
 
 /-- A valid configuration has no IPC directory problem. -/
 theorem Valid.ipcDir (valid : Valid config) : ipcDirProblems config.ipcDir = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.2
+  exact valid.1.1.2
 
 /-- A valid configuration has no `[catalog]` problem. -/
 theorem Valid.catalog (valid : Valid config) :
     catalogProblems config.catalog = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.2
+
+/-- A valid configuration has no exposure catalog routing or quota problem. -/
+theorem Valid.exposureCatalog (valid : Valid config) :
+    exposureCatalogProblems config.catalog config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   exact valid.2
 
@@ -946,25 +1007,26 @@ theorem valid_mount_cache_isolated (valid : Valid config) :
 
 /-- Per-domain caches satisfy `Host.System.QuotaSetup`'s invariants: valid
 domains, clean non-root absolute directories, distinct non-zero project IDs,
-distinct domains, distinct directories, no prefix-nested directories, and
-positive byte limits. -/
+distinct domains, distinct directories, no prefix-nested directories, positive
+byte limits, and positive inode limits. -/
 theorem valid_domain_caches (valid : Valid config) :
     (∀ c ∈ config.caches, domainValid c.domain = true ∧ nonRootAbsolute c.directory = true ∧
-      c.projectId ≠ 0 ∧ 0 < c.limit) ∧
+      c.projectId ≠ 0 ∧ 0 < c.limit ∧ 0 < c.maxInodes) ∧
     (config.caches.map (·.projectId)).Nodup ∧
     (config.caches.map (·.domain)).Nodup ∧
     (config.caches.map (·.directory)).Nodup ∧
     (∀ c1 ∈ config.caches, ∀ c2 ∈ config.caches, dirNested c1.directory c2.directory = false) := by
   have clean := valid.domainCaches
   simp only [domainCachesProblems, List.append_eq_nil_iff, List.map_eq_nil_iff] at clean
-  obtain ⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩ := clean
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, inodesNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩ := clean
   refine ⟨fun c mem => ?_, ?_, ?_, repeated_nil dirNodup, fun c1 m1 c2 m2 => ?_⟩
   · have hDom := each_nil doms c mem
     have hDir := each_nil dirs c mem
     have hProj := each_nil projNz c mem
     have hLim := each_nil limNz c mem
-    simp only [Bool.not_eq_false', beq_eq_false_iff_ne] at hDom hDir hProj hLim
-    exact ⟨hDom, hDir, hProj, Nat.pos_of_ne_zero hLim⟩
+    have hInodes := each_nil inodesNz c mem
+    simp only [Bool.not_eq_false', beq_eq_false_iff_ne] at hDom hDir hProj hLim hInodes
+    exact ⟨hDom, hDir, hProj, Nat.pos_of_ne_zero hLim, Nat.pos_of_ne_zero hInodes⟩
   · by_cases h : (config.caches.map (·.projectId)).Nodup
     · exact h
     · simp [h] at projNodup
@@ -1113,12 +1175,37 @@ theorem valid_catalog (valid : Valid config) :
     · assumption
     · cases hRtNd
 
+/-- Every exposure's optional catalog fields are valid: selectors parse,
+freshness parses and respects `[catalog].minFreshness`, and `quotaBytes` is set
+only on cache surfaces and is strictly positive. -/
+theorem valid_exposure_catalog (valid : Valid config) :
+    ∀ exposure ∈ config.exposures,
+      (∀ s, exposure.selector = some s → (selector? s).isSome = true) ∧
+      exposureFreshnessOk config.catalog exposure.freshness = true ∧
+      (∀ q, exposure.quotaBytes = some q → exposure.surface.expires = true ∧ 0 < q) := by
+  have clean := valid.exposureCatalog
+  simp only [exposureCatalogProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨⟨hSel, hFresh⟩, hQCache⟩, hQPos⟩ := clean
+  intro exposure mem
+  refine ⟨?_, ?_, ?_⟩
+  · intro s hs
+    have ok := each_nil hSel exposure mem
+    simp only [hs, Option.isNone_eq_false_iff, Option.isSome_iff_exists] at ok ⊢
+    exact ok
+  · have ok := each_nil hFresh exposure mem
+    simpa using ok
+  · intro q hq
+    have isCache := each_nil hQCache exposure mem
+    have pos := each_nil hQPos exposure mem
+    simp only [hq, Option.isSome_some, Bool.true_and, Bool.not_eq_false'] at isCache
+    exact ⟨isCache, Nat.pos_of_ne_zero fun z => by simp [hq, z] at pos⟩
+
 /-- Only a cache surface has a retention age, and the age is not zero. -/
 theorem valid_retention (valid : Valid config) :
     ∀ exposure ∈ config.exposures, ∀ age, exposure.retention = some age →
       exposure.surface.expires = true ∧ 0 < age := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.2
   simp only [retentionProblems, List.append_eq_nil_iff] at clean
   intro exposure mem age set
   have isCache := each_nil clean.1 exposure mem
@@ -1133,7 +1220,7 @@ theorem valid_timing (valid : Valid config) :
     0 < config.timing.writerTtl ∧ 0 < config.timing.readerTtl ∧
       0 < config.timing.variantTtl ∧ config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
   obtain ⟨⟨⟨hW, hR⟩, hV⟩, hG⟩ := clean
   have hWPos : 0 < config.timing.writerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hW

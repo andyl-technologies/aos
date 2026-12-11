@@ -1,17 +1,17 @@
 {
   "effects": [
     {
-      "site": "home",
+      "do": "readRef",
       "ref": "heads/main",
-      "do": "readRef"
+      "site": "home"
     },
     {
-      "site": "remote",
+      "do": "readRef",
       "ref": "heads/main",
-      "do": "readRef"
+      "site": "remote"
     },
     {
-      "site": "remote",
+      "do": "has",
       "objects": [
         "c2",
         "c1",
@@ -20,54 +20,57 @@
         "f1",
         "f2"
       ],
-      "do": "has"
+      "site": "remote"
     },
     {
-      "site": "home",
+      "do": "fetch",
       "objects": [
         "f2",
         "c2",
         "t2"
       ],
-      "do": "fetch"
+      "site": "home"
     },
     {
-      "site": "remote",
+      "do": "putDeltaPack",
       "members": [
         "f2"
       ],
-      "do": "putDeltaPack"
+      "site": "remote"
     },
     {
-      "site": "remote",
+      "do": "putDeltaIndex",
       "members": [
         "f2"
       ],
-      "do": "putDeltaIndex"
+      "site": "remote"
     },
     {
-      "site": "remote",
+      "do": "putDeltaPack",
       "members": [
         "c2",
         "t2"
       ],
-      "do": "putDeltaPack"
+      "site": "remote"
     },
     {
-      "site": "remote",
+      "do": "putDeltaIndex",
       "members": [
         "c2",
         "t2"
       ],
-      "do": "putDeltaIndex"
+      "site": "remote"
     },
     {
-      "site": "remote",
-      "ref": "heads/main",
-      "new": "c2",
-      "expect": "c1",
       "do": "appendWal",
-      "descends": true
+      "op": {
+        "advance": "c2",
+        "parents": [
+          "c1"
+        ]
+      },
+      "ref": "heads/main",
+      "site": "remote"
     }
   ]
 }

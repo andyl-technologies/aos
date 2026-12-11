@@ -2400,10 +2400,10 @@ private theorem domainValue_wellFormed : {d : Domain} → Format.Token.domainVal
     (Format.Token.domainValue d).wellFormed = true
   | .public, _ => by simp [Format.Token.domainValue, Cbor.Value.wellFormed, Cbor.limit]
   | .private name, hd => by
-    simp only [Format.Token.domainValid, validUtf8Name, validName, Bool.and_eq_true,
-      decide_eq_true_eq] at hd
+    have hUtf8 := Domains.Domain.valid_utf8Name hd
+    simp only [validUtf8Name, validName, Bool.and_eq_true, decide_eq_true_eq] at hUtf8
     simp only [Format.Token.domainValue, Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq]
-    exact ⟨by unfold Cbor.limit; omega, hd.1.2⟩
+    exact ⟨by unfold Cbor.limit; omega, hUtf8.1.2⟩
 
 /-- **Non-Vacuous `KeyCompatible` Under `Blake3.HashInjective h`:**
 Under any injective byte-string hash `h`, if two attributed WAL entries with
@@ -2956,7 +2956,7 @@ private theorem slash_delim_injective : ∀ {a b s t : Bytes},
 
 private theorem domain_no_slash {name : Bytes}
     (vd : Format.Keys.domainValid (.«private» name) = true) : (0x2F : UInt8) ∉ name :=
-  validUtf8Name_no_slash vd
+  validUtf8Name_no_slash (Domains.Domain.valid_utf8Name vd)
 
 /-- General domain-prefix disjointness lemma: for valid domains `d₁, d₂`, if two
 keys render as `domainPath d₁ ++ 0x2F :: b₁ :: r₁` and `domainPath d₂ ++ 0x2F :: b₂ :: r₂`

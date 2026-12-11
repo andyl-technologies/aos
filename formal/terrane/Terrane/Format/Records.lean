@@ -858,8 +858,8 @@ theorem restoreRaw_clears_main_tombstones (bucket : RawBucket) (fresh : StoreRec
 /-- `restoreRaw` leaves every raw bucket key untouched unless it is `STORE`,
 `gc/lease`, a listed tombstone (`gc/trash/` or `gc/trash-wal/`), or a listed
 per-domain compaction lease (`<domain>/leases/compact`). In particular, all
-refs, logs, packs, indexes, manifests, snapshots, WAL segments, and WAL delta
-packs survive restore unchanged. -/
+packs, indexes, L1 manifests, L1 shards, snapshots, timestamps, endorsements,
+recalls, WAL segments, and WAL delta packs survive restore unchanged. -/
 theorem restoreRaw_untouched {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
@@ -890,7 +890,7 @@ theorem restoreRaw_untouched {bucket : RawBucket} {current : Store.Entry Bytes}
 
 /-- Instantiated corollary of `restoreRaw_untouched` for main-store `Keys.Key`s:
 every valid non-`store`, non-`lease`, non-tombstone main-store key (packs,
-indexes, refs, ref logs, and probes) survives `restoreRaw` completely untouched. -/
+indexes, and probes) survives `restoreRaw` completely untouched. -/
 theorem restoreRaw_preserves_main_key {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) (fresh : StoreRecord)
     (tombstones : List (Domains.Domain × Digest × Bytes))
