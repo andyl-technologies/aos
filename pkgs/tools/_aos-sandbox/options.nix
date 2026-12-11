@@ -1,0 +1,380 @@
+##! Pure option declarations for `aos.sandbox.*` shared by `aos-sandbox` and the
+##! system compatibility shim.
+{
+  config,
+  lib,
+  options,
+  ...
+}: let
+  configModuleSubmodule = lib.types.submodule {
+    options = {
+      name = lib.mkOption {
+        type = lib.types.str;
+        description = "Host-layered module filename (`00-host-*.nix`).";
+      };
+      content = lib.mkOption {
+        type = lib.types.str;
+        description = "UTF-8 Nix module source text.";
+      };
+    };
+  };
+
+  sandboxSubmodule = lib.types.submodule {
+    options = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether to reconcile this declarative sandbox on host activation.";
+      };
+
+      autoStart = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether to start this sandbox automatically once reconciled.";
+      };
+
+      requireStatePool = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Fail host activation if the XFS sandbox state pool (`/var/lib/aos-sandbox`) is not mounted yet.";
+      };
+
+      image = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Approved base image store path for this sandbox.";
+      };
+
+      packages = lib.mkOption {
+        type = lib.types.listOf lib.types.anything;
+        default = [];
+        description = "Extra AOS packages pre-evaluated into a tailored sandbox image via `pkgs.mkSandboxImage`.";
+      };
+
+      modules = lib.mkOption {
+        type = lib.types.listOf lib.types.anything;
+        default = [];
+        description = "Extra AOS Nix configuration modules pre-evaluated at host build time via `pkgs.mkSandboxImage`.";
+      };
+
+      memory = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "Memory limit in bytes (default 512 MiB).";
+      };
+
+      cpu = lib.mkOption {
+        type = lib.types.int;
+        default = 200;
+        description = "CPU quota percentage (100 = 1 vCPU).";
+      };
+
+      tasks = lib.mkOption {
+        type = lib.types.int;
+        default = 256;
+        description = "Maximum process/thread count inside the sandbox.";
+      };
+
+      disk = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "XFS project disk quota in bytes (default 512 MiB).";
+      };
+
+      dns = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether the sandbox may query the host sandbox DNS stub resolver.";
+      };
+
+      fuse = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether to expose /dev/fuse inside the sandbox.";
+      };
+
+      allow = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Egress allow rules in `aos sandbox` syntax (`DEST[:PORT][/tcp|/udp]`).";
+      };
+
+      publish = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Published port rules (`[HOSTADDR:]HOSTPORT:SANDBOXPORT`).";
+      };
+
+      roots = lib.mkOption {
+        type = lib.types.listOf (lib.types.either lib.types.package lib.types.str);
+        default = [];
+        description = "Additional Nix store roots mounted read-only into the sandbox store.";
+      };
+
+      workdir = lib.mkOption {
+        type = lib.types.str;
+        default = "/work";
+        description = "Default working directory for commands executed in the sandbox.";
+      };
+
+      env = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        description = "Default environment variables passed into sandbox sessions.";
+      };
+
+      secretFiles = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        description = "Named host secret file paths injected into `/run/host/credentials/<name>` (and consumable by guest `aos.abilities.credential.operations.deliver` effects).";
+      };
+
+      configFiles = lib.mkOption {
+        type = lib.types.listOf (lib.types.either lib.types.path lib.types.str);
+        default = [];
+        description = "Host Nix configuration module files layered into `/run/host/config/modules` and activated via `apm config apply`.";
+      };
+
+      configuration = lib.mkOption {
+        type = lib.types.nullOr lib.types.lines;
+        default = null;
+        description = "Optional inline AOS Nix module text layered into `/run/host/config/modules` on boot.";
+      };
+
+      configModules = lib.mkOption {
+        type = lib.types.listOf configModuleSubmodule;
+        default = [];
+        description = "Resolved inline host-layered Nix config modules (total capped at 64 KiB) passed to the native sandbox ability handler.";
+      };
+    };
+  };
+in {
+  options.aos.sandbox = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Enable the AOS local sandbox daemon, CLI, ability handler, and host policy.";
+    };
+
+    usersGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "aos-sandbox-users";
+      description = "Group allowed to connect to aos-sandboxd and create sandboxes.";
+    };
+
+    usersGid = lib.mkOption {
+      type = lib.types.int;
+      default = 960;
+      description = "Numeric GID for the sandbox users group.";
+    };
+
+    adminsGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "aos-sandbox-admins";
+      description = "Group granted sandbox administrator privileges.";
+    };
+
+    adminsGid = lib.mkOption {
+      type = lib.types.int;
+      default = 961;
+      description = "Numeric GID for the sandbox administrators group.";
+    };
+
+    uidBase = lib.mkOption {
+      type = lib.types.int;
+      default = 1048576;
+      description = "Base host UID for slot user-namespace ranges (>= 1048576).";
+    };
+
+    projectBase = lib.mkOption {
+      type = lib.types.int;
+      default = 100000;
+      description = "Base XFS project ID for per-sandbox disk quotas.";
+    };
+
+    subnet = lib.mkOption {
+      type = lib.types.str;
+      default = "10.200.0.0/16";
+      description = "Private IPv4 CIDR reserved for sandbox veth links.";
+    };
+
+    capacity = lib.mkOption {
+      type = lib.types.int;
+      default = 64;
+      description = "Maximum number of live sandboxes on the host.";
+    };
+
+    pool = lib.mkOption {
+      type = lib.types.int;
+      default = 21474836480;
+      description = "Total disk quota pool in bytes across all sandboxes (default 20 GiB).";
+    };
+
+    maxPerUser = lib.mkOption {
+      type = lib.types.int;
+      default = 8;
+      description = "Maximum live sandboxes per non-admin user.";
+    };
+
+    maxDisk = lib.mkOption {
+      type = lib.types.int;
+      default = 4294967296;
+      description = "Maximum disk quota per sandbox in bytes (default 4 GiB).";
+    };
+
+    maxMemory = lib.mkOption {
+      type = lib.types.int;
+      default = 2147483648;
+      description = "Maximum memory limit per sandbox in bytes (default 2 GiB).";
+    };
+
+    maxCpu = lib.mkOption {
+      type = lib.types.int;
+      default = 400;
+      description = "Maximum CPU quota per sandbox in percent (400 = 4 vCPUs).";
+    };
+
+    maxTasks = lib.mkOption {
+      type = lib.types.int;
+      default = 512;
+      description = "Maximum task count per sandbox.";
+    };
+
+    images = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Approved read-only base image store paths permitted by host policy.";
+    };
+
+    attachRoots = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = ["~"];
+      description = "Allowed host directory roots for sandbox attachments (`~` = owner home).";
+    };
+
+    secretRoots = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = ["~"];
+      description = "Allowed host directory roots for file-sourced secrets.";
+    };
+
+    socketRoots = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = ["~"];
+      description = "Allowed host directory roots for forwarded Unix sockets.";
+    };
+
+    destinations = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Allowed external destination CIDRs for sandbox egress rules.";
+    };
+
+    internet = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether sandboxes may request general internet egress.";
+    };
+
+    publishLow = lib.mkOption {
+      type = lib.types.int;
+      default = 10000;
+      description = "Lowest loopback port non-admin users may publish.";
+    };
+
+    publishHigh = lib.mkOption {
+      type = lib.types.int;
+      default = 29999;
+      description = "Highest loopback port non-admin users may publish.";
+    };
+
+    sliceMemoryMax = lib.mkOption {
+      type = lib.types.str;
+      default = "80%";
+      description = "MemoryMax applied to aos-sandbox.slice.";
+    };
+
+    sliceCpuQuota = lib.mkOption {
+      type = lib.types.str;
+      default = "800%";
+      description = "CPUQuota applied to aos-sandbox.slice.";
+    };
+
+    dnsUseHostResolv = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether the sandbox DNS stub forwards upstream queries using the host resolver.";
+    };
+
+    dnsmasqExtraArgs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Extra arguments passed to the sandbox gateway dnsmasq stub resolver.";
+    };
+
+    terrane = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = (options.aos ? terrane) && config.aos.terrane.enable;
+        defaultText = lib.literalExpression "config.aos.terrane.enable";
+        description = "Enable native Terrane tree attachments, workspace seeding, and sandbox exports.";
+      };
+
+      storeLocation = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.storeLocation
+          else "file:///var/lib/terrane/store";
+        defaultText = lib.literalExpression "config.aos.terrane.storeLocation";
+        description = "Home Terrane store URL used by `aos-sandboxd` and `aos-sbx-bind`.";
+      };
+
+      ipcDir = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.ipcDir
+          else "/run/terrane";
+        defaultText = lib.literalExpression "config.aos.terrane.ipcDir";
+        description = "Unix-domain socket directory for host Terrane cache and sealer daemons.";
+      };
+
+      domains = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = ["public"];
+        description = "Disclosure domains sandboxes are permitted to read from and publish into.";
+      };
+
+      issuers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.issuers
+          else [];
+        defaultText = lib.literalExpression "config.aos.terrane.issuers";
+        description = "Trusted 64-hex Ed25519 issuer public keys permitted to sign Terrane commits read by sandboxes.";
+      };
+    };
+
+    sandboxes = lib.mkOption {
+      type = lib.types.attrsOf sandboxSubmodule;
+      default = {};
+      description = "Declarative host-managed sandboxes reconciled through the native `aos.abilities.sandbox.operations.ensure` ability.";
+    };
+
+    _resolvedSandboxImages = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {};
+      internal = true;
+      description = "Host-time pre-evaluated sandbox image store paths resolved from `packages`/`modules`.";
+    };
+
+    _resolvedSandboxConfigModules = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf configModuleSubmodule);
+      default = {};
+      internal = true;
+      description = "Resolved inline host-layered config modules read from `configFiles` and `configuration`.";
+    };
+  };
+}
