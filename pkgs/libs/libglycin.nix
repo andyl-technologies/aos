@@ -15,11 +15,12 @@
 }: let
   sources = callPackage ./_glycin-sources.nix {};
   glib = callPackage ./_image-glib.nix {};
+  mkCargoBuildLinker = import ../build-support/_builders/_cargo-build-linker.nix;
+  mkCrossIntrospection = import ../build-support/_builders/_cross-introspection.nix;
   rustTool =
     if stdenv.isCross
     then rust.passthru.buildTool
     else buildPackages.rust;
-  buildCargoPrefix = lib.toUpper (builtins.replaceStrings ["-"] ["_"] stdenv.buildPlatform.config);
   probeScript = ''
     import ctypes
     import sys
@@ -125,48 +126,21 @@ in
         export XDG_DATA_DIRS="${glib}/share:${buildPackages.gobject-introspection}/share:${buildPackages.vala}/share"
         export RUSTFLAGS="-C linker=$CC -L native=${glib.dev}/lib"
       ''
-      + lib.optionalString stdenv.isCross ''
-        # Build scripts and proc macros are native executables. Clear
-        # target search paths before invoking the native C linker.
-        mkdir -p native-tools
-        cat > native-tools/cc <<'EOF'
-        #!${buildPackages.bash}/bin/bash
-        unset AOS_CROSS_COMPILING AOS_GOARCH AOS_GOOS
-        unset AOS_HARDENING_DISABLE AOS_HARDENING_ENABLE
-        unset AOS_OBJECT_FORMAT AOS_RUST_TARGET AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-        unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH
-        unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-        exec ${buildPackages.cc}/bin/cc "$@"
-        EOF
-        chmod +x native-tools/cc
-        export CARGO_TARGET_${buildCargoPrefix}_LINKER="$PWD/native-tools/cc"
-        # Rust executes on the builder with the target standard library.
-        cat > rust-cross.ini <<EOF
-        [binaries]
-        rust = ['${rustTool}/bin/rustc', '--target=${stdenv.hostPlatform.config}']
-        [properties]
-        rust_target = '${stdenv.hostPlatform.config}'
-        EOF
-        mesonFlags="$mesonFlags --cross-file=$PWD/rust-cross.ini"
-        export PKG_CONFIG_ALLOW_CROSS=1
-        # Use native scanner programs while describing target GI libraries.
-        mkdir -p .aos-introspection
-        cat > .aos-introspection/ldd-target <<'EOF'
-        #!${buildPackages.bash}/bin/bash
-        exec ${stdenv.glibc}/lib/${stdenv.hostPlatform.dynamicLinker} --list "$@"
-        EOF
-        cat > .aos-introspection/g-ir-scanner <<EOF
-        #!${buildPackages.bash}/bin/bash
-        exec ${buildPackages.gobject-introspection}/bin/g-ir-scanner --use-ldd-wrapper="$PWD/.aos-introspection/ldd-target" "\$@"
-        EOF
-        chmod +x .aos-introspection/ldd-target .aos-introspection/g-ir-scanner
-        cp ${gobject-introspection}/lib/pkgconfig/gobject-introspection-1.0.pc .aos-introspection/
-        sed -i \
-          -e "s|^g_ir_scanner=.*|g_ir_scanner=$PWD/.aos-introspection/g-ir-scanner|" \
-          -e 's|^g_ir_compiler=.*|g_ir_compiler=${buildPackages.gobject-introspection}/bin/g-ir-compiler|' \
-          .aos-introspection/gobject-introspection-1.0.pc
-        export PKG_CONFIG_PATH="$PWD/.aos-introspection:$PKG_CONFIG_PATH"
-      '';
+      + lib.optionalString stdenv.isCross (
+        mkCargoBuildLinker {inherit lib stdenv buildPackages;}
+        + ''
+          # Rust executes on the builder with the target standard library.
+          cat > rust-cross.ini <<EOF
+          [binaries]
+          rust = ['${rustTool}/bin/rustc', '--target=${stdenv.hostPlatform.config}']
+          [properties]
+          rust_target = '${stdenv.hostPlatform.config}'
+          EOF
+          mesonFlags="$mesonFlags --cross-file=$PWD/rust-cross.ini"
+          export PKG_CONFIG_ALLOW_CROSS=1
+        ''
+        + mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;}
+      );
 
     # Package the base ABI separately to break the loader/GDK dependency
     # cycle. Loaders, GTK bindings, and thumbnailer are separate components.

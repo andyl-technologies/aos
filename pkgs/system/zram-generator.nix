@@ -19,8 +19,8 @@
   util-linux,
 }: let
   version = "1.2.1";
+  mkCargoBuildLinker = import ../build-support/_builders/_cargo-build-linker.nix;
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
-  nativeCargoTarget = lib.toUpper (builtins.replaceStrings ["-"] ["_"] stdenv.buildPlatform.config);
   targetCargoTarget = lib.toUpper (builtins.replaceStrings ["-"] ["_"] stdenv.hostPlatform.config);
   rustForBuild =
     if isLinuxCross
@@ -134,25 +134,14 @@ in
             directory = "${cargoDeps}"
             EOF
           ''
-          + lib.optionalString isLinuxCross ''
-            # Build scripts execute on the builder, while the generator and
-            # integration tests link for the target platform.
-            mkdir -p .aos-build-tools
-            cat > .aos-build-tools/cc-for-build <<'EOF'
-            #!${buildPackages.bash}/bin/bash
-            unset AOS_CROSS_COMPILING AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-            unset AOS_OBJECT_FORMAT AOS_RUST_TARGET AOS_GOARCH AOS_GOOS
-            unset AOS_HARDENING_DISABLE AOS_HARDENING_ENABLE
-            unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH
-            unset LIBRARY_PATH NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-            exec ${buildPackages.cc}/bin/cc "$@"
-            EOF
-            chmod +x .aos-build-tools/cc-for-build
-            export PATH="${rustForBuild}/bin:$PATH"
-            export CARGO_TARGET_${nativeCargoTarget}_LINKER="$PWD/.aos-build-tools/cc-for-build"
-            export CARGO_TARGET_${targetCargoTarget}_LINKER="${stdenv.cc}/bin/cc"
-            export CARGO_BUILD_TARGET=${stdenv.hostPlatform.config}
-          '';
+          + lib.optionalString isLinuxCross (
+            mkCargoBuildLinker {inherit lib stdenv buildPackages;}
+            + ''
+              export PATH="${rustForBuild}/bin:$PATH"
+              export CARGO_TARGET_${targetCargoTarget}_LINKER="${stdenv.cc}/bin/cc"
+              export CARGO_BUILD_TARGET=${stdenv.hostPlatform.config}
+            ''
+          );
       }
       {
         name = "build";

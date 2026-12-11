@@ -1,14 +1,12 @@
 ##! lzip — Lossless LZMA-based data compressor
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  stdenv,
 }: let
   version = "1.26";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lzip";
     smokeTest = lib.qualification.commandProbe {
@@ -84,41 +82,15 @@ in
       hash = "sha256-ZBzzCWFSXL47NAzIg0NsiFTp9QMvRZ9ETeR4K2IeZXI=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd lzip-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure --prefix="$out" CPPFLAGS=-DNDEBUG CXXFLAGS=-O3
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        # Cross-target test programs run during target qualification.
-        script =
-          if stdenv.isCross
-          then ":"
-          else ''make check'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "CPPFLAGS=-DNDEBUG"
+      "CXXFLAGS=-O3"
     ];
+    doCheck = true;
 
     checks = {
       testing,
