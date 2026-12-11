@@ -1,0 +1,7 @@
+{
+  "args": [
+    "status",
+    "--freshness",
+    "strict:0"
+  ]
+}

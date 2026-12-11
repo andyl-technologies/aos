@@ -17,20 +17,26 @@ about that data.
 Every WAL-publishing procedure has the same four phases (`Steps`):
 
 1. **Before.** Local work and reads: chunk and encode files, resolve active
-   `ns = "refs"` heads, fetch commits/trees a merge needs, build and sign the
-   new commit.
-2. **Ask.** One `has` batch for every object the new commit needs.
+   `ns = "refs"` heads (possibly multiple diverged heads), fetch commits/trees
+   a merge needs, build and sign the new commit.
+2. **Ask.** One `has` batch for every object the new commit or promotion needs.
 3. **Upload.** Missing objects are packed by `packPlan` (data pack + metadata
    pack) and uploaded into the writer's WAL inbox via `putDeltaPack` followed
    by `putDeltaIndex` (`<domain>/wal/<writer>/packs/<aa>/<id>-<nonce>.{pack,idx}`).
-4. **Finish.** One immutable create-if-absent `appendWal` (`If-None-Match: *`)
-   writing `<domain>/wal/<writer>/<seq>.wal` carrying the signed `RefOp`
-   (or provenance/promotion operation).
+4. **Finish.** One immutable create-if-absent terminal write:
+   - `appendWal` (`If-None-Match: *`) writing `<domain>/wal/<writer>/<seq>.wal`
+     carrying a multi-parent `WalOp` (`advance commitId parents` / `delete supersedes`),
+   - `appendCatalogWal` for cross-domain promotion (`promote`),
+   - `putEndorsement` for immutable provenance endorsements (`endorse`),
+   - `putSnapshot` for signed recall-set snapshots (`recall`), or
+   - `putShard`* + `putManifest` for compaction (`compact`, which never deletes
+     WALs or old packs).
 
-Because every delta pack and its index are written strictly before `appendWal`,
-crashing at any point before `appendWal` leaves only invisible orphan delta
-packs (reclaimed by `Collect.Catalog`), and once `appendWal` lands, every
-referenced delta pack and index is already durable (`walPublish_crash_safe`).
+Because every delta pack and its index are written strictly before `appendWal`
+or `appendCatalogWal`, crashing at any point before the terminal WAL append
+leaves only invisible orphan delta packs (reclaimed by `Collect.Catalog`), and
+once the WAL segment lands, every referenced delta pack and index is already
+durable (`walPublish_crash_safe`, `promote_crash_safe`).
 
 ## Direct vs gateway transport
 
@@ -43,11 +49,14 @@ and `PUT /v1/<domain>/wal/<writer>/packs/<id>`.
 Theorems:
 
 * `procedure_after_append`, `procedure_append_once`: a procedure appends at
-  most one WAL segment, and nothing follows `appendWal`.
-* `procedure_no_upload_after_append`: nothing is uploaded after `appendWal`.
-* `walPublish_crash_safe`: for every prefix of a procedure's effects, either
-  no WAL segment was appended yet or every delta pack and index was already
-  uploaded before `appendWal`.
+  most one WAL segment, and nothing follows it.
+* `procedure_no_upload_after_append`: nothing is uploaded after `appendWal` /
+  `appendCatalogWal`.
+* `walPublish_crash_safe`, `promote_crash_safe`: for every prefix of a
+  procedure's effects, either no WAL segment was appended yet or every delta
+  pack and index was already uploaded before the WAL append.
+* `compact_never_deletes`: compaction uploads L1 shards followed by one
+  manifest and never deletes WALs or packs.
 * `procedure_reads_before_has`: no ref is read after the first `has`.
 * `procedure_uploads_asked`: every uploaded object was in the `has` batch.
 * `fork_effects`, `init_effects`: exact effect lists for `fork` and `init`.
@@ -73,11 +82,22 @@ open Terrane.Refs (Name)
 inductive Site where
   /-- The store the command works on: the home store of `--store`. -/
   | home
-  /-- The other store of a push or pull. -/
+  /-- The other store of a push, pull, or cross-domain promotion. -/
   | remote
   deriving DecidableEq, Repr
 
-/-- One step of a WAL-native mutating procedure. -/
+/-- The ref transition recorded inside an immutable WAL segment, parameterized
+over object identifiers `α` and mirroring `Terrane.Refs.RefOp`. -/
+inductive WalOp (α : Type) where
+  /-- Advance the ref to `commitId`, declaring superseded parent head(s)
+  `parents` (`[]` for initial creation, `[old]` for linear advance, or multiple
+  parents when collapsing diverged heads or merging). -/
+  | advance (commitId : α) (parents : List α)
+  /-- Delete/suppress every active head in `supersedes`. -/
+  | delete (supersedes : List α)
+  deriving DecidableEq, Repr
+
+/-- One step of a WAL/L1-native mutating procedure. -/
 inductive Effect (α : Type) where
   /-- Run the conditional-write startup probe (`Store.probe`) on a fresh
   per-invocation `PROBE/<nonce>` key. -/
@@ -86,7 +106,7 @@ inductive Effect (α : Type) where
   | createStore (site : Site)
   /-- Local work, no request: chunk the files, encode manifests and nodes. -/
   | prepare (objects : List α)
-  /-- Resolve a ref's active binding from the `ns = "refs"` catalog. -/
+  /-- Resolve a ref's active heads from the `ns = "refs"` catalog. -/
   | readRef (site : Site) (ref : Name)
   /-- Read objects and verify each against its identifier. -/
   | fetch (site : Site) (objects : List α)
@@ -98,16 +118,27 @@ inductive Effect (α : Type) where
   | putDeltaPack (site : Site) (members : List α)
   /-- Upload the index of the writer-scoped delta pack holding these objects. -/
   | putDeltaIndex (site : Site) (members : List α)
-  /-- Append one immutable WAL segment (`If-None-Match: *`) committing the
-  `RefOp` transition for `ref` (`none` as `new` appends a delete op). -/
-  | appendWal (site : Site) (ref : Name) (expect : Option α) (new : Option α) (descends : Bool)
+  /-- Append one immutable WAL segment (`If-None-Match: *`) carrying `op` for `ref`. -/
+  | appendWal (site : Site) (ref : Name) (op : WalOp α)
+  /-- Append one immutable catalog WAL segment (`If-None-Match: *`) promoting
+  `target` into `(ns, key)` after its closure delta packs have been copied. -/
+  | appendCatalogWal (site : Site) (ns : Bytes) (key : Bytes) (target : α)
+  /-- Write one immutable provenance endorsement for `target`. -/
+  | putEndorsement (site : Site) (target : α) (labelKey : Bytes) (labelValue : Bytes)
+  /-- Publish one signed snapshot carrying an updated `RecallSet`. -/
+  | putSnapshot (site : Site) (target : α) (snapshotSeq : Nat)
+  /-- Upload one immutable L1 Prolly shard during compaction. -/
+  | putShard (site : Site) (members : List α)
+  /-- Upload one immutable L1 compaction manifest referencing uploaded shards. -/
+  | putManifest (site : Site) (manifestSeq : Nat)
   deriving DecidableEq, Repr
 
 variable {α : Type}
 
-/-- Whether an effect is a WAL segment append. -/
+/-- Whether an effect is a terminal WAL segment append (`appendWal` or
+`appendCatalogWal`). -/
 def Effect.isAppend : Effect α → Bool
-  | .appendWal _ _ _ _ _ => true
+  | .appendWal _ _ _ | .appendCatalogWal _ _ _ _ => true
   | _ => false
 
 /-- Whether an effect uploads a delta pack or delta index. -/
@@ -191,7 +222,24 @@ def Prep.effect : Prep α → Effect α
   | .fetch site objects => .fetch site objects
   | .sign commit => .sign commit
 
-/-- A WAL-publishing procedure, by phase. -/
+/-- The terminal phase-4 action of a procedure. -/
+inductive Finish (α : Type) where
+  /-- No terminal write (e.g. `init` or already-up-to-date merge/transfer). -/
+  | none
+  /-- One create-if-absent `appendWal` committing a `WalOp` on `ref`. -/
+  | refWal (ref : Name) (op : WalOp α)
+  /-- One create-if-absent `appendCatalogWal` promoting `target` into `(ns, key)`. -/
+  | catalogWal (ns : Bytes) (key : Bytes) (target : α)
+  /-- One immutable provenance endorsement write (`endorse`). -/
+  | endorse (target : α) (labelKey : Bytes) (labelValue : Bytes)
+  /-- One signed snapshot publish carrying an updated `RecallSet` (`recall`). -/
+  | recall (target : α) (snapshotSeq : Nat)
+  /-- Compaction: upload immutable L1 shards, then publish one immutable manifest
+  (never deleting WALs or packs). -/
+  | compact (shards : List (List α)) (manifestSeq : Nat)
+  deriving DecidableEq, Repr
+
+/-- A WAL/L1 mutating procedure, by phase. -/
 structure Steps (α : Type) where
   /-- Phase 1: local work and catalog reads. -/
   before : List (Prep α)
@@ -199,18 +247,18 @@ structure Steps (α : Type) where
   site : Site
   /-- Phase 2: the objects of the one `has` batch; empty for no batch. -/
   asked : List α
-  /-- For a push or pull, the store the uploaded objects are fetched from. -/
+  /-- For a push, pull, or promotion, the store uploaded objects are fetched from. -/
   origin : Option Site
   /-- Phase 3: the delta packs to upload. -/
   packs : List (List α)
-  /-- Phase 4: the `appendWal` commit publishing the `RefOp` transition. -/
-  walOp : Option (Name × Option α × Option α × Bool)
+  /-- Phase 4: the terminal WAL, provenance, recall, or compaction finish. -/
+  finishOp : Finish α
 
 /-- Phase 2 as effects. -/
 def Steps.ask (s : Steps α) : List (Effect α) :=
   if s.asked.isEmpty then [] else [.has s.site s.asked]
 
-/-- The fetch of a push or pull: the objects it is about to upload. -/
+/-- The fetch of a push, pull, or promotion: the objects about to be uploaded. -/
 def Steps.copy (s : Steps α) : List (Effect α) :=
   match s.origin with
   | some origin => if s.packs.isEmpty then [] else [.fetch origin s.packs.flatten]
@@ -220,12 +268,16 @@ def Steps.copy (s : Steps α) : List (Effect α) :=
 def uploads (site : Site) (packs : List (List α)) : List (Effect α) :=
   packs.flatMap fun members => [.putDeltaPack site members, .putDeltaIndex site members]
 
-/-- Phase 4 as effects: one create-if-absent `appendWal` (`If-None-Match: *`). -/
+/-- Phase 4 as effects. -/
 def Steps.finish (s : Steps α) : List (Effect α) :=
-  match s.walOp with
-  | some (ref, expect, new, descends) =>
-    [.appendWal s.site ref expect new descends]
-  | none => []
+  match s.finishOp with
+  | .none => []
+  | .refWal ref op => [.appendWal s.site ref op]
+  | .catalogWal ns key target => [.appendCatalogWal s.site ns key target]
+  | .endorse target labelKey labelValue => [.putEndorsement s.site target labelKey labelValue]
+  | .recall target snapshotSeq => [.putSnapshot s.site target snapshotSeq]
+  | .compact shards manifestSeq =>
+    shards.map (.putShard s.site) ++ [.putManifest s.site manifestSeq]
 
 /-- Phases 2 to 4. -/
 def Steps.rest (s : Steps α) : List (Effect α) :=
@@ -243,7 +295,7 @@ theorem dropWhile_skip {β : Type} {p : β → Bool} : ∀ {front back : List β
     simp only [List.cons_append, List.dropWhile_cons, pass x List.mem_cons_self, ↓reduceIte]
     exact dropWhile_skip fun y mem => pass y (List.mem_cons_of_mem _ mem)
 
-/-- Everything before the finish: no `appendWal`, and membership by phase. -/
+/-- Everything before the finish: no WAL append, and membership by phase. -/
 theorem Steps.mem_front {s : Steps α} {e : Effect α}
     (mem : e ∈ s.before.map Prep.effect ++ (s.ask ++ s.copy ++ uploads s.site s.packs)) :
     e.isAppend = false ∧
@@ -277,12 +329,28 @@ theorem Steps.effects_split (s : Steps α) :
       s.finish := by
   simp [Steps.effects, Steps.rest, List.append_assoc]
 
-/-- From the first `appendWal` on, a procedure's effects are its finish. -/
+/-- From the first WAL append on, a procedure's effects are its terminal WAL append
+(or empty when the procedure does not append a WAL segment). -/
 theorem Steps.after_append (s : Steps α) :
-    s.effects.dropWhile (fun e => !e.isAppend) = s.finish := by
+    s.effects.dropWhile (fun e => !e.isAppend) =
+      match s.finishOp with
+      | .refWal ref op => [.appendWal s.site ref op]
+      | .catalogWal ns key target => [.appendCatalogWal s.site ns key target]
+      | _ => [] := by
   rw [s.effects_split, dropWhile_skip fun e mem => by simp [(Steps.mem_front mem).1]]
   unfold Steps.finish
-  split <;> simp [Effect.isAppend]
+  cases hFin : s.finishOp with
+  | none => simp
+  | refWal ref op => simp [Effect.isAppend]
+  | catalogWal ns key target => simp [Effect.isAppend]
+  | endorse target lk lv => simp [Effect.isAppend]
+  | «recall» target seq => simp [Effect.isAppend]
+  | compact shards seq =>
+    rw [dropWhile_skip]
+    · simp [Effect.isAppend]
+    · intro e he
+      obtain ⟨_, _, rfl⟩ := List.mem_map.mp he
+      rfl
 
 /-- A procedure appends at most one WAL segment. -/
 theorem Steps.append_once (s : Steps α) : (s.effects.filter (·.isAppend)).length ≤ 1 := by
@@ -291,7 +359,18 @@ theorem Steps.append_once (s : Steps α) : (s.effects.filter (·.isAppend)).leng
     List.filter_eq_nil_iff.mpr fun e mem => by simp [(Steps.mem_front mem).1]
   rw [s.effects_split, List.filter_append, quiet]
   unfold Steps.finish
-  split <;> simp [Effect.isAppend]
+  cases s.finishOp with
+  | none => simp
+  | refWal _ _ => simp [Effect.isAppend]
+  | catalogWal _ _ _ => simp [Effect.isAppend]
+  | endorse _ _ _ => simp [Effect.isAppend]
+  | «recall» _ _ => simp [Effect.isAppend]
+  | compact shards _ =>
+    have hShards : (shards.map (Effect.putShard s.site)).filter Effect.isAppend = [] :=
+      List.filter_eq_nil_iff.mpr fun e he => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp he; simp [Effect.isAppend]
+    rw [List.filter_append, hShards]
+    simp [Effect.isAppend]
 
 /-- No ref is read after the first `has`. -/
 theorem Steps.reads_before_has (s : Steps α) :
@@ -318,10 +397,13 @@ theorem Steps.reads_before_has (s : Steps α) :
   · simp only [uploads, List.mem_flatMap, List.mem_cons, List.not_mem_nil, or_false] at inUploads
     obtain ⟨_, _, rfl | rfl⟩ := inUploads <;> rfl
   · unfold Steps.finish at inFinish
-    split at inFinish
-    · simp only [List.mem_singleton] at inFinish
-      subst inFinish; rfl
-    · simp at inFinish
+    cases hFin : s.finishOp with
+    | none => simp [hFin] at inFinish
+    | refWal _ _ | catalogWal _ _ _ | endorse _ _ _ | «recall» _ _ =>
+      simp only [hFin, List.mem_singleton] at inFinish; subst inFinish; rfl
+    | compact shards _ =>
+      simp only [hFin, List.mem_append, List.mem_map, List.mem_singleton] at inFinish
+      rcases inFinish with ⟨_, _, rfl⟩ | rfl <;> rfl
 
 /-- The objects a phase-3 list uploads are the packs' members. -/
 theorem uploaded_uploads (site : Site) : ∀ packs : List (List α),
@@ -332,7 +414,7 @@ theorem uploaded_uploads (site : Site) : ∀ packs : List (List α),
     simp only [uploaded, uploads] at rest
     simp [uploaded, uploads, Effect.members, rest]
 
-/-- A procedure uploads exactly the members of its packs. -/
+/-- A procedure uploads exactly the members of its delta packs. -/
 theorem Steps.uploaded_eq (s : Steps α) : uploaded s.effects = s.packs.flatten := by
   have prep : (s.before.map Prep.effect).flatMap Effect.members = [] :=
     List.flatMap_eq_nil_iff.mpr fun e mem => by
@@ -348,35 +430,68 @@ theorem Steps.uploaded_eq (s : Steps α) : uploaded s.effects = s.packs.flatten 
     · rfl
   have finish : s.finish.flatMap Effect.members = [] := by
     unfold Steps.finish
-    split <;> simp [Effect.members]
+    cases s.finishOp with
+    | none | refWal _ _ | catalogWal _ _ _ | endorse _ _ _ | «recall» _ _ =>
+      simp [Effect.members]
+    | compact shards _ =>
+      have hSh : (shards.map (Effect.putShard s.site)).flatMap Effect.members = [] :=
+        List.flatMap_eq_nil_iff.mpr fun e he => by
+          obtain ⟨_, _, rfl⟩ := List.mem_map.mp he; rfl
+      simp [List.flatMap_append, hSh, Effect.members]
   have packs := uploaded_uploads s.site s.packs
   simp only [uploaded] at packs
   simp [uploaded, Steps.effects, Steps.rest, List.flatMap_append, prep, ask, copy, finish, packs]
 
 /-- **WAL Publish Crash Safety (`walPublish_crash_safe`):**
 For any crash prefix `p` of a procedure `s.effects` (`p <+: s.effects`):
-1. Either `p` contains NO `appendWal` effect (so no WAL segment became visible
-   and any uploaded delta packs are unreachable orphans safely collected by
-   `Collect.Catalog`), OR
+1. Either `p` contains NO WAL append (`appendWal` or `appendCatalogWal`), so no
+   WAL segment became visible and any uploaded delta packs are unreachable
+   orphans safely collected by `Collect.Catalog`, OR
 2. `p` equals the entire `s.effects` list, so EVERY delta pack and delta index
    in `uploads s.site s.packs` was already durably uploaded strictly before
-   `appendWal`! -/
+   the WAL append! -/
 theorem walPublish_crash_safe (s : Steps α) {p : List (Effect α)} (hPref : p <+: s.effects) :
     (∀ e ∈ p, e.isAppend = false) ∨
       (p = s.effects ∧ ∀ e ∈ uploads s.site s.packs, e ∈ p) := by
   obtain ⟨tail, hSplit⟩ := hPref
   rw [s.effects_split] at hSplit
   unfold Steps.finish at hSplit
-  cases hOp : s.walOp with
+  let front := s.before.map Prep.effect ++ (s.ask ++ s.copy ++ uploads s.site s.packs)
+  have hFrontNoAppend : ∀ e ∈ front, e.isAppend = false := fun e he => (Steps.mem_front he).1
+  cases hOp : s.finishOp with
   | none =>
     simp only [hOp, List.append_nil] at hSplit
-    left
-    intro e he
-    have hIn : e ∈ s.before.map Prep.effect ++ (s.ask ++ s.copy ++ uploads s.site s.packs) := by
-      rw [← hSplit]; exact List.mem_append_left tail he
-    exact (Steps.mem_front hIn).1
-  | some quad =>
-    rcases quad with ⟨ref, expect, new, descends⟩
+    left; intro e he
+    have hIn : e ∈ front := by
+      dsimp only [front]; rw [← hSplit]; exact List.mem_append_left tail he
+    exact hFrontNoAppend e hIn
+  | endorse target lk lv =>
+    simp only [hOp] at hSplit
+    left; intro e he
+    have hIn : e ∈ front ++ [.putEndorsement s.site target lk lv] := by
+      dsimp only [front]; rw [← hSplit]; exact List.mem_append_left tail he
+    rcases List.mem_append.mp hIn with hf | hs
+    · exact hFrontNoAppend e hf
+    · rw [List.mem_singleton] at hs; subst hs; rfl
+  | «recall» target seq =>
+    simp only [hOp] at hSplit
+    left; intro e he
+    have hIn : e ∈ front ++ [.putSnapshot s.site target seq] := by
+      dsimp only [front]; rw [← hSplit]; exact List.mem_append_left tail he
+    rcases List.mem_append.mp hIn with hf | hs
+    · exact hFrontNoAppend e hf
+    · rw [List.mem_singleton] at hs; subst hs; rfl
+  | compact shards seq =>
+    simp only [hOp] at hSplit
+    left; intro e he
+    have hIn : e ∈ front ++ (shards.map (.putShard s.site) ++ [.putManifest s.site seq]) := by
+      dsimp only [front]; rw [← hSplit]; exact List.mem_append_left tail he
+    rcases List.mem_append.mp hIn with hf | hRest
+    · exact hFrontNoAppend e hf
+    · rcases List.mem_append.mp hRest with hSh | hM
+      · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hSh; rfl
+      · rw [List.mem_singleton] at hM; subst hM; rfl
+  | refWal ref op =>
     simp only [hOp] at hSplit
     cases tail with
     | nil =>
@@ -388,27 +503,46 @@ theorem walPublish_crash_safe (s : Steps α) {p : List (Effect α)} (hPref : p <
       rw [hEq, s.effects_split]
       exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ he))
     | cons t ts =>
-      left
-      intro e he
-      let front := s.before.map Prep.effect ++ (s.ask ++ s.copy ++ uploads s.site s.packs)
-      have hSplit' : p ++ t :: ts = front ++ [Effect.appendWal s.site ref expect new descends] := hSplit
+      left; intro e he
+      have hSplit' : p ++ t :: ts = front ++ [Effect.appendWal s.site ref op] := hSplit
       have hLen : p.length ≤ front.length := by
         have hEqLen := congrArg List.length hSplit'
         rw [List.length_append, List.length_cons, List.length_append, List.length_singleton] at hEqLen
         omega
       have hTake := congrArg (List.take p.length) hSplit'
       rw [List.take_left, List.take_append_of_le_length hLen] at hTake
-      have hIn : e ∈ front := List.mem_of_mem_take (hTake ▸ he)
-      exact (Steps.mem_front hIn).1
+      exact hFrontNoAppend e (List.mem_of_mem_take (hTake ▸ he))
+  | catalogWal ns key target =>
+    simp only [hOp] at hSplit
+    cases tail with
+    | nil =>
+      right
+      have hEq : p = s.effects := by
+        rw [s.effects_split, Steps.finish, hOp]
+        simpa using hSplit
+      refine ⟨hEq, fun e he => ?_⟩
+      rw [hEq, s.effects_split]
+      exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ he))
+    | cons t ts =>
+      left; intro e he
+      have hSplit' : p ++ t :: ts = front ++ [Effect.appendCatalogWal s.site ns key target] := hSplit
+      have hLen : p.length ≤ front.length := by
+        have hEqLen := congrArg List.length hSplit'
+        rw [List.length_append, List.length_cons, List.length_append, List.length_singleton] at hEqLen
+        omega
+      have hTake := congrArg (List.take p.length) hSplit'
+      rw [List.take_left, List.take_append_of_le_length hLen] at hTake
+      exact hFrontNoAppend e (List.mem_of_mem_take (hTake ▸ he))
 
 /-! ## Commands -/
 
-/-- What a procedure is computed from: the resolved refs, the stores' `has`
-answers, and the object graph as the client knows it. -/
+/-- What a procedure is computed from: the multi-head active refs of each store
+(matching `Refs.activeHeads`), the stores' `has` answers, and the object graph
+as the client knows it. -/
 structure World (α : Type) where
-  refs : Name → Option α
+  refs : Name → List α
   present : α → Bool
-  remoteRefs : Name → Option α
+  remoteRefs : Name → List α
   remotePresent : α → Bool
   closure : α → List α
   isData : α → Bool
@@ -416,33 +550,43 @@ structure World (α : Type) where
 
 /-- The world over an object graph. -/
 def World.ofGraph [DecidableEq α] (g : Store.Graph α) (fuel : Nat)
-    (refs remoteRefs : Name → Option α) (present remotePresent isData : α → Bool) : World α :=
+    (refs remoteRefs : Name → List α) (present remotePresent isData : α → Bool) : World α :=
   let closure (c : α) : List α := (Store.closure? g fuel [c]).getD [c]
   { refs, present, remoteRefs, remotePresent, closure, isData,
     ancestor := fun a b => decide (a ∈ closure b) }
 
 variable [DecidableEq α]
 
-/-- A mutating command, with what the client computed for it. -/
+/-- A mutating command over the unified WAL/L1 stack. -/
 inductive Command (α : Type) where
   /-- `init`: run the conditional-write startup probe and create `STORE`. -/
   | init
-  /-- `commit DIR`: import a directory, upload delta packs, append WAL `RefOp`. -/
+  /-- `commit DIR`: import a directory, upload delta packs, append WAL `WalOp.advance`. -/
   | commit (ref : Name) (new : α) (objects : List α)
   /-- `fork NEW --from REF`. -/
   | fork (new source : Name)
-  /-- `merge REV`: merge commit `theirs` into `ref`. -/
+  /-- `merge REV`: merge commit `theirs` into `ref` (collapsing multi-head divergence). -/
   | merge (ref : Name) (theirs : α) (merged : α) (objects : List α)
   /-- `fold REF --into REF`: merge a fork into target. -/
   | fold (source target : Name) (merged : α) (objects : List α)
-  /-- `tag NAME REV`: create an immutable tag ref via WAL `RefOp`. -/
+  /-- `tag NAME REV`: create an immutable tag ref via WAL `WalOp.advance`. -/
   | tag (name : Name) (commit : α)
-  /-- `delete REF`: append a WAL delete `RefOp` for a branch or job ref. -/
+  /-- `delete REF`: append a WAL `WalOp.delete` superseding all active heads. -/
   | delete (ref : Name)
   /-- `push REMOTE REF`. -/
   | push (ref : Name)
   /-- `pull REMOTE REF`. -/
   | pull (ref : Name)
+  /-- `promote`: copy `target`'s missing closure delta packs to destination BEFORE
+  appending the catalog WAL entry for `(ns, key)`. -/
+  | promote (ns : Bytes) (key : Bytes) (target : α)
+  /-- `endorse`: write one immutable provenance endorsement for `target`. -/
+  | endorse (target : α) (labelKey : Bytes) (labelValue : Bytes)
+  /-- `recall`: publish one signed snapshot with updated `RecallSet`. -/
+  | recall (target : α) (snapshotSeq : Nat)
+  /-- `compact`: upload L1 shards followed by one L1 manifest, never deleting
+  WALs or packs. -/
+  | compact (shards : List (List α)) (manifestSeq : Nat)
 
 /-- Why a procedure is not started. -/
 inductive Refusal where
@@ -462,97 +606,122 @@ def Refusal.failure : Refusal → Cli.Failure
   | .diverged => .conflict
 
 /-- The steps that publish a new commit on a ref via WAL: ask `has`, upload
-missing delta packs, append immutable WAL segment. -/
-def publish (w : World α) (before : List (Prep α)) (ref : Name) (expect : Option α) (new : α)
-    (objects : List α) (descends : Bool) : Steps α :=
+missing delta packs, append immutable WAL segment carrying `WalOp.advance new parents`. -/
+def publish (w : World α) (before : List (Prep α)) (ref : Name) (parents : List α) (new : α)
+    (objects : List α) : Steps α :=
   { before, site := .home, asked := objects, origin := none,
     packs := packPlan w.isData w.present objects,
-    walOp := some (ref, expect, some new, descends) }
+    finishOp := .refWal ref (.advance new parents) }
 
 /-- The steps that copy commit `c` and ref `ref` from `origin` to `site`. -/
 def transfer (w : World α) (origin site : Site) (present : α → Bool) (ref : Name)
-    (head : Option α) (c : α) : Except Refusal (Steps α) :=
-  if head = some c then
+    (heads : List α) (c : α) : Except Refusal (Steps α) :=
+  if heads = [c] then
     .ok { before := [.readRef origin ref, .readRef site ref], site, asked := [], origin := none,
-          packs := [], walOp := none }
-  else if ref.space = .tags && head.isSome then .error .tagFixed
-  else if head.any fun old => !w.ancestor old c then .error .diverged
+          packs := [], finishOp := .none }
+  else if ref.space = .tags && !heads.isEmpty then .error .tagFixed
+  else if heads.any fun old => !w.ancestor old c then .error .diverged
   else
     .ok { before := [.readRef origin ref, .readRef site ref], site, asked := w.closure c,
           origin := some origin, packs := packPlan w.isData present (w.closure c),
-          walOp := some (ref, head, some c, head.isSome) }
+          finishOp := .refWal ref (.advance c heads) }
 
 /-- The steps of a command, or why it is not started. -/
 def plan (w : World α) : Command α → Except Refusal (Steps α)
   | .init =>
     .ok { before := [.probe .home, .createStore .home], site := .home, asked := [], origin := none,
-          packs := [], walOp := none }
+          packs := [], finishOp := .none }
   | .commit ref new objects =>
     if ref.space = .tags then .error .tagFixed
     else
       .ok (publish w [.prepare objects, .readRef .home ref, .sign new] ref (w.refs ref) new
-        objects (w.refs ref).isSome)
+        objects)
   | .fork new source =>
     if new.space = .tags then .error .wrongSpace
     else
       match w.refs source with
-      | none => .error .notFound
-      | some c =>
-        if (w.refs new).isSome then .error .exists
+      | [] => .error .notFound
+      | [c] =>
+        if !(w.refs new).isEmpty then .error .exists
         else
           .ok { before := [.readRef .home source, .readRef .home new], site := .home, asked := [],
-                origin := none, packs := [], walOp := some (new, none, some c, false) }
+                origin := none, packs := [], finishOp := .refWal new (.advance c []) }
+      | _ :: _ :: _ => .error .diverged
   | .merge ref theirs merged objects =>
     if ref.space = .tags then .error .tagFixed
     else
       match w.refs ref with
-      | none => .error .notFound
-      | some ours =>
-        let reads : List (Prep α) := [.readRef .home ref, .fetch .home [ours, theirs]]
+      | [] => .error .notFound
+      | heads =>
+        let reads : List (Prep α) := [.readRef .home ref, .fetch .home (heads ++ [theirs])]
         if !w.present theirs then .error .notFound
-        else if w.ancestor theirs ours then
+        else if heads.all fun h => w.ancestor theirs h then
           .ok { before := reads, site := .home, asked := [], origin := none, packs := [],
-                walOp := none }
-        else if w.ancestor ours theirs then
+                finishOp := .none }
+        else if heads.all fun h => w.ancestor h theirs then
           if !(w.closure theirs).all w.present then .error .notFound
           else
             .ok { before := reads, site := .home, asked := w.closure theirs, origin := none,
-                  packs := [], walOp := some (ref, some ours, some theirs, true) }
+                  packs := [], finishOp := .refWal ref (.advance theirs heads) }
         else
-          .ok (publish w (reads ++ [.prepare objects, .sign merged]) ref (some ours) merged
-            objects true)
+          .ok (publish w (reads ++ [.prepare objects, .sign merged]) ref (heads ++ [theirs])
+            merged objects)
   | .fold source target merged objects =>
     if target.space = .tags then .error .tagFixed
     else
       match w.refs target, w.refs source with
-      | some onto, some fork =>
-        .ok (publish w
-          [.readRef .home target, .readRef .home source, .fetch .home [onto, fork],
-           .prepare objects, .sign merged] target (some onto) merged objects true)
-      | _, _ => .error .notFound
+      | [], _ | _, [] => .error .notFound
+      | targetHeads, sourceHeads =>
+        if !sourceHeads.all w.present then .error .notFound
+        else
+          .ok (publish w
+            [.readRef .home target, .readRef .home source,
+             .fetch .home (targetHeads ++ sourceHeads),
+             .prepare objects, .sign merged]
+            target (targetHeads ++ sourceHeads) merged objects)
   | .tag name commit =>
     if name.space ≠ .tags then .error .wrongSpace
-    else if (w.refs name).isSome then .error .tagFixed
+    else if !(w.refs name).isEmpty then .error .tagFixed
     else if !w.present commit || !(w.closure commit).all w.present then .error .notFound
     else
       .ok { before := [.readRef .home name], site := .home, asked := w.closure commit,
-            origin := none, packs := [], walOp := some (name, none, some commit, false) }
+            origin := none, packs := [], finishOp := .refWal name (.advance commit []) }
   | .delete ref =>
     if ref.space = .tags then .error .tagFixed
     else
       match w.refs ref with
-      | none => .error .notFound
-      | some c =>
+      | [] => .error .notFound
+      | heads =>
         .ok { before := [.readRef .home ref], site := .home, asked := [], origin := none,
-              packs := [], walOp := some (ref, some c, none, false) }
+              packs := [], finishOp := .refWal ref (.delete heads) }
   | .push ref =>
     match w.refs ref with
-    | none => .error .notFound
-    | some c => transfer w .home .remote w.remotePresent ref (w.remoteRefs ref) c
+    | [] => .error .notFound
+    | [c] => transfer w .home .remote w.remotePresent ref (w.remoteRefs ref) c
+    | _ :: _ :: _ => .error .diverged
   | .pull ref =>
     match w.remoteRefs ref with
-    | none => .error .notFound
-    | some c => transfer w .remote .home w.present ref (w.refs ref) c
+    | [] => .error .notFound
+    | [c] => transfer w .remote .home w.present ref (w.refs ref) c
+    | _ :: _ :: _ => .error .diverged
+  | .promote ns key target =>
+    if !w.present target || !(w.closure target).all w.present then .error .notFound
+    else
+      .ok { before := [], site := .remote, asked := w.closure target,
+            origin := some .home,
+            packs := packPlan w.isData w.remotePresent (w.closure target),
+            finishOp := .catalogWal ns key target }
+  | .endorse target labelKey labelValue =>
+    if !w.present target then .error .notFound
+    else
+      .ok { before := [], site := .home, asked := [], origin := none,
+            packs := [], finishOp := .endorse target labelKey labelValue }
+  | .recall target snapshotSeq =>
+    .ok { before := [], site := .home, asked := [], origin := none,
+          packs := [], finishOp := .recall target snapshotSeq }
+  | .compact shards manifestSeq =>
+    .ok { before := [], site := .home, asked := [], origin := none,
+          packs := [], finishOp := .compact shards manifestSeq }
 
 /-- The effects of a command, in order, or why it is not started. -/
 def procedure (w : World α) (command : Command α) : Except Refusal (List (Effect α)) :=
@@ -571,17 +740,19 @@ theorem procedure_steps {w : World α} {command : Command α} {effects : List (E
 
 variable {w : World α} {command : Command α} {effects : List (Effect α)}
 
-/-- Every procedure that mutates a ref ends with one `appendWal` and nothing else. -/
+/-- Every procedure that appends a WAL segment ends with that single WAL append
+and nothing else. -/
 theorem procedure_after_append (h : procedure w command = .ok effects) :
     effects.dropWhile (fun e => !e.isAppend) = [] ∨
-      ∃ site ref expect new descends, effects.dropWhile (fun e => !e.isAppend) =
-        [.appendWal site ref expect new descends] := by
+      (∃ site ref op, effects.dropWhile (fun e => !e.isAppend) = [.appendWal site ref op]) ∨
+      (∃ site ns key target,
+        effects.dropWhile (fun e => !e.isAppend) = [.appendCatalogWal site ns key target]) := by
   obtain ⟨s, _, rfl⟩ := procedure_steps h
   rw [s.after_append]
-  unfold Steps.finish
-  split
-  · next ref expect new descends _ => exact .inr ⟨s.site, ref, expect, new, descends, rfl⟩
-  · exact .inl rfl
+  cases s.finishOp with
+  | refWal ref op => exact .inr (.inl ⟨s.site, ref, op, rfl⟩)
+  | catalogWal ns key target => exact .inr (.inr ⟨s.site, ns, key, target, rfl⟩)
+  | none | endorse _ _ _ | «recall» _ _ | compact _ _ => exact .inl rfl
 
 /-- A procedure appends at most one WAL segment. -/
 theorem procedure_append_once (h : procedure w command = .ok effects) :
@@ -589,11 +760,15 @@ theorem procedure_append_once (h : procedure w command = .ok effects) :
   obtain ⟨s, _, rfl⟩ := procedure_steps h
   exact s.append_once
 
-/-- Nothing is uploaded after `appendWal`. -/
+/-- Nothing is uploaded after `appendWal` / `appendCatalogWal`. -/
 theorem procedure_no_upload_after_append (h : procedure w command = .ok effects) :
     ∀ e ∈ effects.dropWhile (fun e => !e.isAppend), e.isUpload = false := by
-  rcases procedure_after_append h with none | ⟨site, ref, expect, new, descends, tail⟩
+  rcases procedure_after_append h with none | ⟨_, _, _, tail⟩ | ⟨_, _, _, _, tail⟩
   · simp [none]
+  · rw [tail]
+    intro e mem
+    simp only [List.mem_singleton] at mem
+    subst mem; rfl
   · rw [tail]
     intro e mem
     simp only [List.mem_singleton] at mem
@@ -635,7 +810,7 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   have covered : ∀ o ∈ s.packs.flatten, o ∈ s.asked := by
     cases command with
-    | init =>
+    | init | «recall» _ _ | compact _ _ =>
       simp only [plan, Except.ok.injEq] at planned; subst planned; simp
     | commit ref new objects =>
       simp only [plan] at planned
@@ -689,6 +864,17 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
         | (simp at planned; done)
         | (simp only [Except.ok.injEq] at planned; subst planned
            first | (simp; done) | exact fun o mem => (mem_plan.mp mem).1)
+    | promote ns key target =>
+      simp only [plan] at planned
+      split at planned
+      · simp at planned
+      · simp only [Except.ok.injEq] at planned; subst planned
+        exact fun o mem => (mem_plan.mp mem).1
+    | endorse target lk lv =>
+      simp only [plan] at planned
+      split at planned
+      · simp at planned
+      · simp only [Except.ok.injEq] at planned; subst planned; simp
   intro o mem
   rw [s.uploaded_eq] at mem
   have inAsked := covered o mem
@@ -699,14 +885,55 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
   simp only [Steps.effects, Steps.rest, Steps.ask, nonempty, List.flatMap_append, List.mem_append]
   exact .inr (.inl (.inl (.inl (by simpa [Effect.asked] using inAsked))))
 
+/-! ## Promotion crash-safety and compaction non-deletion -/
+
+/-- **Promotion Crash-Safety (`promote_crash_safe`):**
+For any crash prefix `p` of a successful `promote ns key target` procedure,
+either `appendCatalogWal` has NOT landed yet, or EVERY closure delta pack and
+index missing from the destination was already durably uploaded before
+`appendCatalogWal`! -/
+theorem promote_crash_safe {ns key : Bytes} {target : α}
+    (h : procedure w (.promote ns key target) = .ok effects)
+    {p : List (Effect α)} (hPref : p <+: effects) :
+    (∀ e ∈ p, e.isAppend = false) ∨
+      (p = effects ∧
+        ∀ e ∈ uploads .remote (packPlan w.isData w.remotePresent (w.closure target)), e ∈ p) := by
+  obtain ⟨s, planned, rfl⟩ := procedure_steps h
+  simp only [plan] at planned
+  split at planned
+  · simp at planned
+  · simp only [Except.ok.injEq] at planned
+    subst planned
+    exact walPublish_crash_safe _ hPref
+
+/-- **Compaction Never Deletes (`compact_never_deletes`):**
+`procedure w (.compact shards manifestSeq)` emits strictly `putShard` effects
+followed by one `putManifest` effect — never appending WAL segments, never
+uploading delta packs, and never deleting any WAL segment or pack! -/
+theorem compact_never_deletes (shards : List (List α)) (manifestSeq : Nat) :
+    procedure w (.compact shards manifestSeq) =
+      .ok (shards.map (Effect.putShard .home) ++ [Effect.putManifest .home manifestSeq]) ∧
+    ∀ e ∈ shards.map (Effect.putShard .home) ++ [Effect.putManifest .home manifestSeq],
+      (∃ members ∈ shards, e = Effect.putShard .home members) ∨
+        e = Effect.putManifest .home manifestSeq := by
+  refine ⟨?_, ?_⟩
+  · simp [procedure, plan, Except.map, Steps.effects, Steps.rest, Steps.ask, Steps.copy,
+      Steps.finish, uploads]
+  · intro e he
+    rcases List.mem_append.mp he with hSh | hM
+    · obtain ⟨members, hm, rfl⟩ := List.mem_map.mp hSh
+      exact .inl ⟨members, hm, rfl⟩
+    · rw [List.mem_singleton] at hM
+      exact .inr hM
+
 /-! ## Fork and init -/
 
-/-- Fork reads source and target refs and appends one WAL `RefOp` without uploading packs. -/
+/-- Fork reads source and target refs and appends one WAL `WalOp.advance` without uploading packs. -/
 theorem fork_effects {new source : Name} {c : α} (branch : new.space ≠ .tags)
-    (found : w.refs source = some c) (free : w.refs new = none) :
+    (found : w.refs source = [c]) (free : w.refs new = []) :
     procedure w (.fork new source) =
       .ok [.readRef .home source, .readRef .home new,
-           .appendWal .home new none (some c) false] := by
+           .appendWal .home new (.advance c [])] := by
   simp [procedure, plan, branch, found, free, Except.map, Steps.effects, Steps.rest, Steps.ask,
     Steps.copy, Steps.finish, uploads, Prep.effect]
 
@@ -781,19 +1008,36 @@ theorem forTransport_no_upload_after_append (transport : Transport)
       simp [(Steps.mem_front (List.mem_filter.mp mem).1).1]
     rw [forTransport, s.effects_split, List.filter_append, dropWhile_skip front]
     unfold Steps.finish
-    split
-    · intro e mem
+    cases s.finishOp with
+    | none => simp
+    | refWal _ _ | catalogWal _ _ _ =>
+      intro e mem
       simp only [List.filter_cons, List.filter_nil, gatewayEffect, ↓reduceIte, Bool.false_eq_true,
         List.dropWhile_cons, Effect.isAppend, Bool.not_true, List.mem_singleton] at mem
       subst mem; rfl
-    · simp
+    | endorse _ _ _ | «recall» _ _ =>
+      intro e mem
+      simp only [List.filter_cons, List.filter_nil, gatewayEffect, ↓reduceIte,
+        List.dropWhile_cons, Effect.isAppend, Bool.not_false, List.dropWhile_nil,
+        List.not_mem_nil] at mem
+    | compact shards _ =>
+      have hSh : ∀ e ∈ (shards.map (Effect.putShard s.site)).filter gatewayEffect,
+          (!e.isAppend) = true := by
+        intro e he
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp (List.mem_filter.mp he).1
+        rfl
+      rw [List.filter_append, dropWhile_skip hSh]
+      intro e mem
+      simp only [List.filter_cons, List.filter_nil, gatewayEffect, ↓reduceIte,
+        List.dropWhile_cons, Effect.isAppend, Bool.not_false, List.dropWhile_nil,
+        List.not_mem_nil] at mem
 
 /-! ## Push, pull, merge, and fold -/
 
 theorem transfer_uploads {origin site : Site} {present : α → Bool} {ref : Name}
-    {head : Option α} {c : α} {s : Steps α} (moves : head ≠ some c)
-    (h : transfer w origin site present ref head c = .ok s) :
-    s.site = site ∧ s.walOp = some (ref, head, some c, head.isSome) ∧
+    {heads : List α} {c : α} {s : Steps α} (moves : heads ≠ [c])
+    (h : transfer w origin site present ref heads c = .ok s) :
+    s.site = site ∧ s.finishOp = .refWal ref (.advance c heads) ∧
       s.packs = packPlan w.isData present (w.closure c) := by
   unfold transfer at h
   simp only [moves, ↓reduceIte] at h
@@ -803,26 +1047,28 @@ theorem transfer_uploads {origin site : Site} {present : α → Bool} {ref : Nam
     | (simp only [Except.ok.injEq] at h; subst h; exact ⟨rfl, rfl, rfl⟩)
 
 theorem transfer_descends {origin site : Site} {present : α → Bool} {ref name : Name}
-    {head expect new : Option α} {c : α} {s : Steps α}
-    (h : transfer w origin site present ref head c = .ok s)
-    (appends : s.walOp = some (name, expect, new, true)) :
-    ∃ old tip, expect = some old ∧ new = some tip ∧ w.ancestor old tip = true := by
+    {heads parents : List α} {c head : α} {s : Steps α}
+    (h : transfer w origin site present ref heads c = .ok s)
+    (appends : s.finishOp = .refWal name (.advance head parents)) :
+    ∀ old ∈ parents, w.ancestor old head = true := by
   unfold transfer at h
   split at h
-  · simp only [Except.ok.injEq] at h; subst h; simp at appends
+  · simp only [Except.ok.injEq] at h; subst h; cases appends
   · split at h
     · simp at h
     · split at h
       · simp at h
       · next forward =>
         simp only [Except.ok.injEq] at h; subst h
-        simp only [Option.some.injEq, Prod.mk.injEq] at appends
-        obtain ⟨_, rfl, rfl, has⟩ := appends
-        obtain ⟨old, rfl⟩ := Option.isSome_iff_exists.mp has
-        exact ⟨old, c, rfl, rfl, by simpa using forward⟩
+        simp only [Finish.refWal.injEq, WalOp.advance.injEq] at appends
+        obtain ⟨_, rfl, rfl⟩ := appends
+        intro old hOld
+        simp only [List.any_eq_true, not_exists, not_and, Bool.not_eq_true',
+          Bool.not_eq_false] at forward
+        exact forward old hOld
 
-theorem push_transfers {ref : Name} {c : α} (found : w.refs ref = some c)
-    (moves : w.remoteRefs ref ≠ some c) (h : procedure w (.push ref) = .ok effects) :
+theorem push_transfers {ref : Name} {c : α} (found : w.refs ref = [c])
+    (moves : w.remoteRefs ref ≠ [c]) (h : procedure w (.push ref) = .ok effects) :
     ∀ o, o ∈ uploaded effects ↔ o ∈ w.closure c ∧ w.remotePresent o = false := by
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   simp only [plan, found] at planned
@@ -830,8 +1076,8 @@ theorem push_transfers {ref : Name} {c : α} (found : w.refs ref = some c)
   rw [s.uploaded_eq, (transfer_uploads moves planned).2.2]
   exact mem_plan
 
-theorem pull_transfers {ref : Name} {c : α} (found : w.remoteRefs ref = some c)
-    (moves : w.refs ref ≠ some c) (h : procedure w (.pull ref) = .ok effects) :
+theorem pull_transfers {ref : Name} {c : α} (found : w.remoteRefs ref = [c])
+    (moves : w.refs ref ≠ [c]) (h : procedure w (.pull ref) = .ok effects) :
     ∀ o, o ∈ uploaded effects ↔ o ∈ w.closure c ∧ w.present o = false := by
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   simp only [plan, found] at planned
@@ -839,23 +1085,27 @@ theorem pull_transfers {ref : Name} {c : α} (found : w.remoteRefs ref = some c)
   rw [s.uploaded_eq, (transfer_uploads moves planned).2.2]
   exact mem_plan
 
-theorem merge_no_upload {ref : Name} {ours theirs merged : α} {objects : List α}
-    (found : w.refs ref = some ours)
-    (linear : w.ancestor theirs ours = true ∨ w.ancestor ours theirs = true)
+theorem merge_no_upload {ref : Name} {heads : List α} {theirs merged : α} {objects : List α}
+    (found : w.refs ref = heads) (hNonEmpty : heads ≠ [])
+    (linear : (∀ h ∈ heads, w.ancestor theirs h = true) ∨
+      (∀ h ∈ heads, w.ancestor h theirs = true))
     (h : procedure w (.merge ref theirs merged objects) = .ok effects) : uploaded effects = [] := by
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   rw [s.uploaded_eq]
   simp only [plan, found] at planned
-  repeat' split at planned
-  all_goals first
-    | (simp at planned; done)
-    | (simp only [Except.ok.injEq] at planned; subst planned; rfl)
-    | (rcases linear with up | forward <;> simp_all)
+  cases heads with
+  | nil => exact absurd rfl hNonEmpty
+  | cons hd tl =>
+    repeat' split at planned
+    all_goals first
+      | (simp at planned; done)
+      | (simp only [Except.ok.injEq] at planned; subst planned; rfl)
+      | (rcases linear with up | forward <;> simp_all)
 
-theorem publish_commit_only {before : List (Prep α)} {ref : Name} {expect : Option α} {new : α}
-    {objects : List α} {descends : Bool}
+theorem publish_commit_only {before : List (Prep α)} {ref : Name} {parents : List α} {new : α}
+    {objects : List α}
     (held : ∀ o ∈ objects, o ≠ new → w.present o = true) :
-    ∀ o ∈ uploaded (publish w before ref expect new objects descends).effects, o = new := by
+    ∀ o ∈ uploaded (publish w before ref parents new objects).effects, o = new := by
   intro o mem
   rw [Steps.uploaded_eq] at mem
   obtain ⟨inObjects, missing⟩ := mem_plan.mp mem
@@ -864,128 +1114,157 @@ theorem publish_commit_only {before : List (Prep α)} {ref : Name} {expect : Opt
   simp [held o inObjects other] at missing
 
 theorem fold_plan {source target : Name} {onto fork merged : α} {objects : List α}
-    (branch : target.space ≠ .tags) (foundTarget : w.refs target = some onto)
-    (foundSource : w.refs source = some fork) :
+    (branch : target.space ≠ .tags) (foundTarget : w.refs target = [onto])
+    (foundSource : w.refs source = [fork]) (presentFork : w.present fork = true) :
     plan w (.fold source target merged objects) =
       .ok (publish w
         [.readRef .home target, .readRef .home source, .fetch .home [onto, fork],
-         .prepare objects, .sign merged] target (some onto) merged objects true) := by
-  simp [plan, branch, foundTarget, foundSource]
+         .prepare objects, .sign merged] target [onto, fork] merged objects) := by
+  simp [plan, branch, foundTarget, foundSource, presentFork]
 
-/-! ## The descent claim -/
+/-! ## Parent ancestry truthfulness -/
 
 def Command.Built (w : World α) : Command α → Prop
-  | .commit ref new _ => ∀ old, w.refs ref = some old → w.ancestor old new = true
-  | .merge ref _ merged _ => ∀ old, w.refs ref = some old → w.ancestor old merged = true
-  | .fold _ target merged _ => ∀ old, w.refs target = some old → w.ancestor old merged = true
+  | .commit ref new _ => ∀ old ∈ w.refs ref, w.ancestor old new = true
+  | .merge ref theirs merged _ =>
+    (∀ old ∈ w.refs ref, w.ancestor old merged = true) ∧ w.ancestor theirs merged = true
+  | .fold source target merged _ =>
+    (∀ old ∈ w.refs target, w.ancestor old merged = true) ∧
+      (∀ old ∈ w.refs source, w.ancestor old merged = true)
   | _ => True
 
-theorem plan_descends {s : Steps α} {ref : Name} {expect new : Option α}
+/-- Every declared parent in any `WalOp.advance head parents` emitted by `plan`
+is genuinely an ancestor of `head`. -/
+theorem plan_descends {s : Steps α} {ref : Name} {head : α} {parents : List α}
     (built : command.Built w) (planned : plan w command = .ok s)
-    (appends : s.walOp = some (ref, expect, new, true)) :
-    ∃ old head, expect = some old ∧ new = some head ∧ w.ancestor old head = true := by
+    (appends : s.finishOp = .refWal ref (.advance head parents)) :
+    ∀ old ∈ parents, w.ancestor old head = true := by
   cases command with
-  | init =>
-    simp only [plan, Except.ok.injEq] at planned; subst planned; simp at appends
+  | init | «recall» _ _ | compact _ _ =>
+    simp only [plan, Except.ok.injEq] at planned; subst planned; cases appends
+  | promote ns key target =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · simp only [Except.ok.injEq] at planned; subst planned; cases appends
+  | endorse target lk lv =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · simp only [Except.ok.injEq] at planned; subst planned; cases appends
   | commit target commit objects =>
     simp only [plan] at planned
     split at planned
     · simp at planned
     · simp only [Except.ok.injEq] at planned; subst planned
-      simp only [publish, Option.some.injEq, Prod.mk.injEq] at appends
-      obtain ⟨_, rfl, rfl, has⟩ := appends
-      obtain ⟨old, found⟩ := Option.isSome_iff_exists.mp has
-      exact ⟨old, commit, found, rfl, built old found⟩
+      simp only [publish, Finish.refWal.injEq, WalOp.advance.injEq] at appends
+      obtain ⟨_, rfl, rfl⟩ := appends
+      exact built
   | fork target source =>
     simp only [plan] at planned
     repeat' split at planned
     all_goals first
       | (simp at planned; done)
-      | (simp only [Except.ok.injEq] at planned; subst planned; simp at appends)
+      | (simp only [Except.ok.injEq] at planned; subst planned
+         simp only [Finish.refWal.injEq, WalOp.advance.injEq] at appends
+         obtain ⟨_, rfl, rfl⟩ := appends; intro old hOld; cases hOld)
   | merge target theirs merged objects =>
     simp only [plan] at planned
     split at planned
     · simp at planned
     · split at planned
       · simp at planned
-      · next ours found =>
-        split at planned
+      · split at planned
         · simp at planned
         · split at planned
-          · simp only [Except.ok.injEq] at planned; subst planned; simp at appends
+          · simp only [Except.ok.injEq] at planned; subst planned; cases appends
           · split at planned
             · next forward =>
               split at planned
               · simp at planned
               · simp only [Except.ok.injEq] at planned; subst planned
-                simp only [Option.some.injEq, Prod.mk.injEq] at appends
-                obtain ⟨_, rfl, rfl, _⟩ := appends
-                exact ⟨ours, theirs, rfl, rfl, forward⟩
+                simp only [Finish.refWal.injEq, WalOp.advance.injEq] at appends
+                obtain ⟨_, rfl, rfl⟩ := appends
+                exact List.all_eq_true.mp forward
             · simp only [Except.ok.injEq] at planned; subst planned
-              simp only [publish, Option.some.injEq, Prod.mk.injEq] at appends
-              obtain ⟨_, rfl, rfl, _⟩ := appends
-              exact ⟨ours, merged, rfl, rfl, built ours found⟩
+              simp only [publish, Finish.refWal.injEq, WalOp.advance.injEq] at appends
+              obtain ⟨_, rfl, rfl⟩ := appends
+              intro old hOld
+              rcases List.mem_append.mp hOld with hIn | hT
+              · exact built.1 old hIn
+              · rw [List.mem_singleton] at hT; subst hT; exact built.2
   | fold source target merged objects =>
     simp only [plan] at planned
     split at planned
     · simp at planned
     · split at planned
-      · next onto fork foundTarget _ =>
-        simp only [Except.ok.injEq] at planned; subst planned
-        simp only [publish, Option.some.injEq, Prod.mk.injEq] at appends
-        obtain ⟨_, rfl, rfl, _⟩ := appends
-        exact ⟨onto, merged, rfl, rfl, built onto foundTarget⟩
       · simp at planned
+      · simp at planned
+      · split at planned
+        · simp at planned
+        · simp only [Except.ok.injEq] at planned; subst planned
+          simp only [publish, Finish.refWal.injEq, WalOp.advance.injEq] at appends
+          obtain ⟨_, rfl, rfl⟩ := appends
+          intro old hOld
+          rcases List.mem_append.mp hOld with hT | hS
+          · exact built.1 old hT
+          · exact built.2 old hS
   | tag name commit =>
     simp only [plan] at planned
     repeat' split at planned
     all_goals first
       | (simp at planned; done)
-      | (simp only [Except.ok.injEq] at planned; subst planned; simp at appends)
+      | (simp only [Except.ok.injEq] at planned; subst planned
+         simp only [Finish.refWal.injEq, WalOp.advance.injEq] at appends
+         obtain ⟨_, rfl, rfl⟩ := appends; intro old hOld; cases hOld)
   | delete target =>
     simp only [plan] at planned
     repeat' split at planned
     all_goals first
       | (simp at planned; done)
-      | (simp only [Except.ok.injEq] at planned; subst planned; simp at appends)
+      | (simp only [Except.ok.injEq] at planned; subst planned; cases appends)
   | push target =>
     simp only [plan] at planned
     split at planned
     · simp at planned
-    · next c _ => exact transfer_descends planned appends
+    · exact transfer_descends planned appends
+    · simp at planned
   | pull target =>
     simp only [plan] at planned
     split at planned
     · simp at planned
-    · next c _ => exact transfer_descends planned appends
+    · exact transfer_descends planned appends
+    · simp at planned
 
 theorem descends_truthful {τ : Type} {h : History.History τ} (sound : History.Sound h)
     {w : World Digest} {command : Command Digest} {s : Steps Digest} {ref : Name}
-    {expect new : Option Digest} (ancestry : ∀ a b, w.ancestor a b = History.descends h a b)
+    {head : Digest} {parents : List Digest}
+    (ancestry : ∀ a b, w.ancestor a b = History.descends h a b)
     (built : command.Built w) (planned : plan w command = .ok s)
-    (appends : s.walOp = some (ref, expect, new, true)) :
-    ∃ old head, expect = some old ∧ new = some head ∧
-      (old = head ∨ History.Ancestor h.store old head) := by
-  obtain ⟨old, head, rfl, rfl, reaches⟩ := plan_descends built planned appends
-  exact ⟨old, head, rfl, rfl, (History.descends_iff sound).mp (ancestry old head ▸ reaches)⟩
+    (appends : s.finishOp = .refWal ref (.advance head parents)) :
+    ∀ old ∈ parents, old = head ∨ History.Ancestor h.store old head := by
+  intro old hOld
+  have reaches := plan_descends built planned appends old hOld
+  exact (History.descends_iff sound).mp (ancestry old head ▸ reaches)
 
 /-! ## WAL Keys -/
 
 /-- The immutable WAL keys written by a domain effect in `domain` for `writer`. -/
 def Effect.walKeys (domain : Domains.Domain) (writer : Bytes) (packId : List α → Digest)
-    (packNonce : List α → Bytes) (seq : Name → Nat) :
+    (packNonce : List α → Bytes) (seq : Name → Nat) (catSeq : Bytes → Bytes → Nat) :
     Effect α → List Wal.WalKey
   | .putDeltaPack _ members => [.deltaPack domain writer (packId members) (packNonce members)]
   | .putDeltaIndex _ members => [.deltaIndex domain writer (packId members) (packNonce members)]
-  | .appendWal _ ref _ _ _ => [.segment domain writer (seq ref)]
+  | .appendWal _ ref _ => [.segment domain writer (seq ref)]
+  | .appendCatalogWal _ ns key _ => [.segment domain writer (catSeq ns key)]
   | _ => []
 
 omit [DecidableEq α] in
 /-- Every WAL key written by a procedure's effect belongs to the command's domain. -/
 theorem Effect.walKeys_domain (domain : Domains.Domain) (writer : Bytes)
     (packId : List α → Digest) (packNonce : List α → Bytes) (seq : Name → Nat)
-    (effect : Effect α) :
-    ∀ key ∈ effect.walKeys domain writer packId packNonce seq, key.domain = domain := by
+    (catSeq : Bytes → Bytes → Nat) (effect : Effect α) :
+    ∀ key ∈ effect.walKeys domain writer packId packNonce seq catSeq, key.domain = domain := by
   cases effect <;> simp [Effect.walKeys, Wal.WalKey.domain]
 
 omit [DecidableEq α] in
@@ -993,8 +1272,8 @@ omit [DecidableEq α] in
 (create-if-absent `If-None-Match: *`). -/
 theorem Effect.walKeys_immutable (domain : Domains.Domain) (writer : Bytes)
     (packId : List α → Digest) (packNonce : List α → Bytes) (seq : Name → Nat)
-    (effect : Effect α) :
-    ∀ key ∈ effect.walKeys domain writer packId packNonce seq,
+    (catSeq : Bytes → Bytes → Nat) (effect : Effect α) :
+    ∀ key ∈ effect.walKeys domain writer packId packNonce seq catSeq,
       key.keyClass = some .immutable := by
   cases effect <;> simp [Effect.walKeys, Wal.WalKey.keyClass]
 

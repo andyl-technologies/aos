@@ -93,7 +93,8 @@ Token.id = BLAKE3("terrane-token-v1\0" ++ "terrane-token-root-v1\0" ++ CBOR(root
 ```
 
 Implementations MUST reproduce both prefixes in that exact order so token
-identifiers in commits, ref logs, and audit trails match byte for byte.
+identifiers in commits, WAL entries, catalog variants, and audit trails match
+byte for byte.
 
 The previous signature chains each block to the one before it and each
 request to the token's last block. `request` is what `Authz` decides on: the
@@ -212,11 +213,10 @@ theorem collect_map {α : Type} {write : α → Value} {one : Value → Option �
     simp [collect, inverse first List.mem_cons_self,
       ih fun a mem => inverse a (List.mem_cons_of_mem _ mem)]
 
-/-- Whether a domain is valid in a token: a private domain name is a valid
-UTF-8 protocol name (`validUtf8Name`). -/
-def domainValid : Domain → Bool
-  | .public => true
-  | .private name => validUtf8Name name
+/-- Canonical disclosure-domain validity (`Domains.Domain.valid`): `.public`, or
+a private domain of `1..63` `[a-z0-9.-]` bytes distinct from `"public"` and
+satisfying `validUtf8Name`. -/
+abbrev domainValid : Domain → Bool := Domain.valid
 
 /-- Whether a pattern segment is valid: a literal segment is a valid UTF-8
 protocol name (`validUtf8Name`) and is neither `*` (`[0x2A]`) nor `**`
@@ -378,11 +378,10 @@ def domainValue : Domain → Value
   | .public => .uint 0
   | .private name => .text name
 
-/-- Reads a domain. Refuses private domain names that are not valid UTF-8
-protocol names (`validUtf8Name`). -/
+/-- Reads a domain. Refuses private domain names that fail `Domain.valid`. -/
 def domainOf : Value → Option Domain
   | .uint 0 => some .public
-  | .text name => if validUtf8Name name then some (.private name) else none
+  | .text name => if (Domain.private name).valid then some (.private name) else none
   | _ => none
 
 /-- The number of a verb. -/

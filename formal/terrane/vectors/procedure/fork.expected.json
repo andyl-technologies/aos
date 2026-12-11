@@ -1,22 +1,23 @@
 {
   "effects": [
     {
-      "site": "home",
+      "do": "readRef",
       "ref": "heads/main",
-      "do": "readRef"
+      "site": "home"
     },
     {
-      "site": "home",
+      "do": "readRef",
       "ref": "heads/pr/7",
-      "do": "readRef"
+      "site": "home"
     },
     {
-      "site": "home",
-      "ref": "heads/pr/7",
-      "new": "c2",
-      "expect": null,
       "do": "appendWal",
-      "descends": false
+      "op": {
+        "advance": "c2",
+        "parents": []
+      },
+      "ref": "heads/pr/7",
+      "site": "home"
     }
   ]
 }

@@ -146,8 +146,6 @@ def maxStackDepth : Nat := 1
 inductive Timeout where
   /-- For the life of the mount. On the wire: `2^32` seconds (~136 years). -/
   | unlimited
-  /-- Not at all. -/
-  | zero
   deriving DecidableEq, Repr
 
 /-- The timeout of every entry and attribute reply: unlimited for both pinned
@@ -164,7 +162,6 @@ is `2^32` seconds (~136 years) rather than `2^64 - 1`, because Linux's
 `2^64 - 1` wraps to `-1`. -/
 def Timeout.seconds : Timeout → Nat
   | .unlimited => 2 ^ 32
-  | .zero => 0
 
 /-- What is fixed for one mount. -/
 structure Config where
@@ -548,8 +545,8 @@ def enterAll (config : Config) (index : Index) (path : Path) : State → Nat →
       ((enterAll config index path state (next + 1) rest).1,
         (⟨unknownIno, next, kind, name⟩, none) :: (enterAll config index path state (next + 1) rest).2)
 
-/-- Handles one request. -/
-def step (index : Index) (config : Config) (env : Env) (state : State) : Request → State × Reply
+/-- Handles one request on a live (non-destroyed) connection. -/
+def stepLive (index : Index) (config : Config) (env : Env) (state : State) : Request → State × Reply
   | .lookup parent name =>
     match state.path parent with
     | none => (state, .error .stale)
@@ -666,6 +663,20 @@ def step (index : Index) (config : Config) (env : Env) (state : State) : Request
     ({ state with handles := [], backings := [], destroyed := true }, .ok)
   | .write _ _ => (state, .error .readOnly)
   | .other => (state, .error .notImplemented)
+
+/-- Handles one request. Once `FUSE_DESTROY` has drained the connection and
+released the mount's host-cache lease (`state.destroyed = true`), every request
+other than `.forget` and `.destroy` is rejected with `.error .io` without
+mutating state or calling `env.obtain`. -/
+def step (index : Index) (config : Config) (env : Env) (state : State) : Request → State × Reply
+  | .forget ino count =>
+    ({ state with counts := fun other => if other = ino then state.counts ino - count else state.counts other },
+      .silent)
+  | .destroy =>
+    ({ state with handles := [], backings := [], destroyed := true }, .ok)
+  | request =>
+    if state.destroyed then (state, .error .io)
+    else stepLive index config env state request
 
 /-- What a process reading an open file receives. `backing` is the kernel
 backing id the OPEN reply named. With one, the kernel reads the registered

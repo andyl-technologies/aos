@@ -361,26 +361,18 @@ def storeUrl? (raw : Text) : Option StoreUrl :=
     else none
   | _, _, _, _ => none
 
-/-- Whether a byte is an ASCII character permitted in a private disclosure
-domain name (`a-z`, `0-9`, `.`, `-`). -/
-def domainByteOk (b : UInt8) : Bool :=
-  (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) || b == 0x2E || b == 0x2D
+/-- Whether a byte is permitted inside a private disclosure domain name
+(`a-z`, `0-9`, `.`, `-`). Reuses `Domains.domainByteOk`. -/
+abbrev domainByteOk : UInt8 → Bool := Domains.domainByteOk
 
-/-- Canonical disclosure-domain validation shared by both `Cli` and `Config`:
-`.public` is valid; `.private name` must be at most 63 bytes of `[a-z0-9.-]`,
-distinct from `"public"`, and satisfy `validUtf8Name` (excluding empty, `.`,
-`..`, `/`, and NUL). -/
-def domainValid : Domains.Domain → Bool
-  | .public => true
-  | .private name =>
-    decide (name.length ≤ 63) &&
-      name != bytes t!"public" &&
-      name.all domainByteOk &&
-      validUtf8Name name
+/-- Canonical disclosure-domain validation (`Domains.Domain.valid`):
+`.public` is valid; `.private name` must be `1..63` bytes of `[a-z0-9.-]`,
+distinct from `"public"`, and satisfy `validUtf8Name`. -/
+abbrev domainValid : Domains.Domain → Bool := Domains.Domain.valid
 
 /-- Reads a disclosure domain: `public`, or a private domain passing the
-unified `domainValid` rule (`1..63` bytes of `[a-z0-9.-]`, `≠ "public"`, and
-`validUtf8Name`). -/
+unified `Domains.Domain.valid` rule (`1..63` bytes of `[a-z0-9.-]`,
+`≠ "public"`, and `validUtf8Name`). -/
 def domain? (raw : Text) : Option Domains.Domain :=
   if raw = t!"public" then some .public
   else
@@ -401,9 +393,7 @@ theorem domain?_valid {raw : Text} {name : Bytes}
     · next ok =>
       simp only [Option.some.injEq, Domains.Domain.private.injEq] at h
       subst h
-      refine ⟨ok, ?_⟩
-      simp only [domainValid, Bool.and_eq_true] at ok
-      exact ok.2
+      exact ⟨ok, Domains.Domain.valid_utf8Name ok⟩
     · simp at h
 
 /-- Reads a merge policy: `ours`, `theirs`, or `fail`. -/
@@ -486,13 +476,32 @@ theorem grant?_patternValid {raw : Text} {pat : Authz.Pattern} {verbs : List Aut
         exact pattern?_valid hp
 
 /-- Reads a snapshot freshness mode for `--freshness`: `monotonic` or
-`strict:<seconds>` (where `<seconds>` is a valid decimal number). -/
+`strict:<seconds>` (where `<seconds>` is a positive decimal number, `0 < secs`,
+matching `Config`'s `.zeroMinFreshness`). -/
 def freshness? (raw : Text) : Option Provenance.FreshnessMode :=
   if raw = t!"monotonic" then some .monotonic
   else
     match after t!"strict:" raw with
-    | some secs => (number? secs).map .strict
+    | some secs =>
+      match number? secs with
+      | some n => if 0 < n then some (.strict n) else none
+      | none => none
     | none => none
+
+/-- Every strict freshness window parsed by `freshness?` is strictly positive. -/
+theorem freshness?_strict_pos {raw : Text} {n : Nat}
+    (h : freshness? raw = some (.strict n)) : 0 < n := by
+  unfold freshness? at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · split at h
+        · simp only [Option.some.injEq, Provenance.FreshnessMode.strict.injEq] at h
+          subst h; assumption
+        · cases h
+      · cases h
+    · cases h
 
 /-- Reads a provenance selector specification for `--selector`: non-empty,
 NUL-free valid UTF-8. -/
@@ -666,6 +675,8 @@ structure Flag where
   value : Option Kind
   /-- Whether it may be given more than once. -/
   many : Bool
+  /-- Whether the command requires this flag to be present. -/
+  required : Bool := false
 
 /-- One command. -/
 structure Command where
@@ -680,13 +691,16 @@ structure Command where
 def arg (field : Text) (kind : Kind) : Arg := ⟨field, kind, .one⟩
 
 /-- A flag with a value, given once. -/
-def one (long : Text) (kind : Kind) : Flag := ⟨long, some kind, false⟩
+def one (long : Text) (kind : Kind) : Flag := ⟨long, some kind, false, false⟩
+
+/-- A required flag with a value, given once. -/
+def req (long : Text) (kind : Kind) : Flag := ⟨long, some kind, false, true⟩
 
 /-- A flag with a value, repeatable. -/
-def many (long : Text) (kind : Kind) : Flag := ⟨long, some kind, true⟩
+def many (long : Text) (kind : Kind) : Flag := ⟨long, some kind, true, false⟩
 
 /-- A flag without a value. -/
-def switch (long : Text) : Flag := ⟨long, none, false⟩
+def switch (long : Text) : Flag := ⟨long, none, false, false⟩
 
 /-- The flags every command accepts. -/
 def globalFlags : List Flag :=
@@ -747,12 +761,17 @@ def commands : List Command :=
    ⟨[t!"tag"], [arg t!"name" .refPath, ⟨t!"rev", .rev, .optional⟩], []⟩,
    ⟨[t!"delete"], [arg t!"name" .ref], []⟩,
    ⟨[t!"promote"], [arg t!"rev" .rev], [one t!"into" .domain, one t!"target" .ref]⟩,
-   ⟨[t!"endorse"], [arg t!"target" .rev],
-      [one t!"label" .claim, one t!"key" .path, one t!"expires" .number]⟩,
-   ⟨[t!"recall", t!"content"], [arg t!"digest" .digest], [one t!"reason" .text]⟩,
-   ⟨[t!"recall", t!"payload"], [arg t!"digest" .digest], [one t!"reason" .text]⟩,
+   ⟨[t!"endorse"], [⟨t!"target", .rev, .optional⟩],
+      [one t!"ns" .text, one t!"catalog-key" .text, one t!"target" .digest,
+       one t!"closure" .digest, one t!"label" .claim, one t!"key" .path,
+       one t!"expires" .number]⟩,
+   ⟨[t!"recall", t!"content"], [arg t!"digest" .digest],
+      [req t!"key" .path, one t!"reason" .text]⟩,
+   ⟨[t!"recall", t!"payload"], [arg t!"digest" .digest],
+      [req t!"key" .path, one t!"reason" .text]⟩,
    ⟨[t!"recall", t!"token"], [arg t!"tokenId" .digest],
-      [one t!"expires" .number, one t!"reason" .text]⟩,
+      [req t!"key" .path, one t!"root-token" .digest, one t!"expires" .number,
+       one t!"reason" .text]⟩,
    ⟨[t!"push"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"pull"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"mount"], [arg t!"view" .view, arg t!"dir" .path],
@@ -805,6 +824,8 @@ inductive Error where
   | badValue (field : Text) (raw : Text)
   /-- A required positional argument is missing. -/
   | missingArgument (field : Text)
+  /-- A required flag is missing. -/
+  | missingFlag (flag : Text)
   /-- There are more positional arguments than the command takes. -/
   | extraArgument (raw : Text)
   deriving Repr, DecidableEq
@@ -819,6 +840,7 @@ def Error.code : Error → Text × List Text
   | .repeated flag => (t!"repeated", [flag])
   | .badValue field raw => (t!"badValue", [field, raw])
   | .missingArgument field => (t!"missingArgument", [field])
+  | .missingFlag flag => (t!"missingFlag", [flag])
   | .extraArgument raw => (t!"extraArgument", [raw])
 
 /-- Chooses the command the leading words name, and returns the remaining
@@ -985,6 +1007,12 @@ structure Invocation where
   /-- The flags, in order, each with its value if it takes one. -/
   flags : List (Text × Option Text)
 
+/-- Checks that every required flag of the command was provided. -/
+def checkRequiredFlags (flags : List Flag) (used : List (Text × Option Text)) : Except Error Unit :=
+  match flags.find? fun f => f.required && !(used.any fun u => u.1 == f.long) with
+  | some missing => .error (.missingFlag missing.long)
+  | none => .ok ()
+
 /-- Parses a command line, without the program name. -/
 def parse (tokens : List Text) : Except Error Invocation :=
   match choose tokens with
@@ -995,7 +1023,10 @@ def parse (tokens : List Text) : Except Error Invocation :=
     | .ok scanned =>
       match checkArgs command.args scanned.args with
       | .error error => .error error
-      | .ok _ => .ok ⟨command, scanned.args, scanned.flags⟩
+      | .ok _ =>
+        match checkRequiredFlags command.flags scanned.flags with
+        | .error error => .error error
+        | .ok _ => .ok ⟨command, scanned.args, scanned.flags⟩
 
 /-- Every flag in `used` is one of `flags`, with a value exactly when it
 takes one, and that value is acceptable for its kind. -/
@@ -1357,16 +1388,18 @@ theorem parse_flag_limits {tokens : List Text} {invocation : Invocation}
     · next scanned ran =>
       split at h
       · simp at h
-      · simp only [Except.ok.injEq] at h
-        subst h
-        have hNodup := flags_distinct command (choose_exact chosen).1
-        have hEmpty : FlagLimits command.allFlags [] := by
-          intro f _
-          cases f.value with
-          | none => trivial
-          | some kind =>
-            cases kind <;> simp [Format.Token.maxClaims, Format.Token.maxGrantsPerBlock]
-        exact scan_limits hNodup rest none _ scanned (by simp) hEmpty ran
+      · split at h
+        · simp at h
+        · simp only [Except.ok.injEq] at h
+          subst h
+          have hNodup := flags_distinct command (choose_exact chosen).1
+          have hEmpty : FlagLimits command.allFlags [] := by
+            intro f _
+            cases f.value with
+            | none => trivial
+            | some kind =>
+              cases kind <;> simp [Format.Token.maxClaims, Format.Token.maxGrantsPerBlock]
+          exact scan_limits hNodup rest none _ scanned (by simp) hEmpty ran
 
 /-- A parsed command line uses only flags its command accepts, each with a
 value exactly when it takes one, and that value acceptable for its kind. An
@@ -1383,9 +1416,11 @@ theorem parse_declared {tokens : List Text} {invocation : Invocation}
     · next scanned ran =>
       split at h
       · simp at h
-      · simp only [Except.ok.injEq] at h
-        subst h
-        exact (scan_sound rest none _ scanned (by simp) (by simp [Declared]) ran).1
+      · split at h
+        · simp at h
+        · simp only [Except.ok.injEq] at h
+          subst h
+          exact (scan_sound rest none _ scanned (by simp) (by simp [Declared]) ran).1
 
 /-- Unless the command line contains a bare `--`, no positional argument
 begins with `-`. A token that begins with `-` is a flag or an error. -/
@@ -1401,12 +1436,14 @@ theorem parse_no_dash {tokens : List Text} {invocation : Invocation}
     · next scanned ran =>
       split at h
       · simp at h
-      · simp only [Except.ok.injEq] at h
-        subst h
-        have whole := (choose_exact chosen).2
-        refine (scan_sound rest none _ scanned (by simp) (by simp [Declared]) ran).2 ?_ (by simp)
-        intro inRest
-        exact noEnd (whole ▸ List.mem_append_right _ inRest)
+      · split at h
+        · simp at h
+        · simp only [Except.ok.injEq] at h
+          subst h
+          have whole := (choose_exact chosen).2
+          refine (scan_sound rest none _ scanned (by simp) (by simp [Declared]) ran).2 ?_ (by simp)
+          intro inRest
+          exact noEnd (whole ▸ List.mem_append_right _ inRest)
 
 /-! ## Exit status -/
 

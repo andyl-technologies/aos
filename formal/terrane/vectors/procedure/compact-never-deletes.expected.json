@@ -1,0 +1,24 @@
+{
+  "effects": [
+    {
+      "do": "putShard",
+      "members": [
+        "s1",
+        "s2"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "putShard",
+      "members": [
+        "s3"
+      ],
+      "site": "home"
+    },
+    {
+      "do": "putManifest",
+      "manifestSeq": 42,
+      "site": "home"
+    }
+  ]
+}

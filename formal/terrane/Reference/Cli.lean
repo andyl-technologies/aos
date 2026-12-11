@@ -180,9 +180,11 @@ def configAllowedKeys : List String :=
 
 def tierAllowedKeys : List String := ["kind", "location", "home"]
 def cacheAllowedKeys : List String := ["directory", "limit", "grace"]
-def domainCacheAllowedKeys : List String := ["domain", "directory", "projectId", "limit", "grace"]
+def domainCacheAllowedKeys : List String :=
+  ["domain", "directory", "projectId", "limit", "grace", "maxInodes"]
 def exposureAllowedKeys : List String :=
-  ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention"]
+  ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention",
+    "selector", "freshness", "quotaBytes"]
 def timingAllowedKeys : List String := ["writerTtl", "readerTtl", "listLag", "grace", "variantTtl"]
 def catalogAllowedKeys : List String :=
   ["catalogId", "snapshotKeys", "tsKeys", "compactLeaseTerm", "compactLeaseMargin",
@@ -243,12 +245,16 @@ def tierFromJson (j : Json) : Except String Config.Tier := do
 /-- Reads one per-domain cache. -/
 def domainCacheFromJson (j : Json) : Except String Config.DomainCache := do
   checkKnownKeys domainCacheAllowedKeys j
+  let maxInodes ← match j.getObjVal? "maxInodes" with
+    | .ok .null | .error _ => pure 1048576
+    | .ok v => v.getNat?
   return {
     domain := configDomainFromJson (← j.getObjValAs? String "domain")
     directory := (← j.getObjValAs? String "directory").toList
     projectId := ← j.getObjValAs? Nat "projectId"
     limit := ← j.getObjValAs? Nat "limit"
     grace := ← j.getObjValAs? Nat "grace"
+    maxInodes
   }
 
 /-- Reads the optional gateway listener block. -/
@@ -291,6 +297,10 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
   let domain ← match j.getObjVal? "domain" with
     | .ok .null | .error _ => pure Domains.Domain.public
     | .ok v => pure (configDomainFromJson (← v.getStr?))
+  let optText (field : String) : Except String (Option Cli.Text) :=
+    match j.getObjVal? field with
+    | .ok .null | .error _ => pure none
+    | .ok v => return some (← v.getStr?).toList
   return {
     view := (← j.getObjValAs? String "view").toList
     surface
@@ -302,6 +312,11 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
       | .ok .null | .error _ => pure none
       | .ok age => some <$> age.getNat?
     domain
+    selector := ← optText "selector"
+    freshness := ← optText "freshness"
+    quotaBytes := ← match j.getObjVal? "quotaBytes" with
+      | .ok .null | .error _ => pure none
+      | .ok q => some <$> q.getNat?
   }
 
 /-- Decodes a lowercase hexadecimal byte string. -/
@@ -498,6 +513,13 @@ def siteToJson : Procedure.Site → Json
   | .home => "home"
   | .remote => "remote"
 
+/-- A `WalOp` as JSON. -/
+def walOpToJson : Procedure.WalOp String → Json
+  | .advance commitId parents =>
+    Json.mkObj [("advance", commitId), ("parents", toJson parents)]
+  | .delete supersedes =>
+    Json.mkObj [("delete", toJson supersedes)]
+
 /-- An effect as JSON. -/
 def effectToJson : Procedure.Effect String → Json
   | .probe site => Json.mkObj [("do", "probe"), ("site", siteToJson site)]
@@ -514,9 +536,22 @@ def effectToJson : Procedure.Effect String → Json
     Json.mkObj [("do", "putDeltaPack"), ("site", siteToJson site), ("members", toJson members)]
   | .putDeltaIndex site members =>
     Json.mkObj [("do", "putDeltaIndex"), ("site", siteToJson site), ("members", toJson members)]
-  | .appendWal site ref expect new descends =>
+  | .appendWal site ref op =>
     Json.mkObj [("do", "appendWal"), ("site", siteToJson site), ("ref", refToJson ref),
-      ("expect", optionToJson expect), ("new", optionToJson new), ("descends", descends)]
+      ("op", walOpToJson op)]
+  | .appendCatalogWal site ns key target =>
+    Json.mkObj [("do", "appendCatalogWal"), ("site", siteToJson site),
+      ("ns", nameToJson ns), ("key", nameToJson key), ("target", target)]
+  | .putEndorsement site target labelKey labelValue =>
+    Json.mkObj [("do", "putEndorsement"), ("site", siteToJson site), ("target", target),
+      ("labelKey", nameToJson labelKey), ("labelValue", nameToJson labelValue)]
+  | .putSnapshot site target snapshotSeq =>
+    Json.mkObj [("do", "putSnapshot"), ("site", siteToJson site), ("target", target),
+      ("snapshotSeq", snapshotSeq)]
+  | .putShard site members =>
+    Json.mkObj [("do", "putShard"), ("site", siteToJson site), ("members", toJson members)]
+  | .putManifest site manifestSeq =>
+    Json.mkObj [("do", "putManifest"), ("site", siteToJson site), ("manifestSeq", manifestSeq)]
 
 /-- Reads a field that may be omitted when empty. -/
 def listField (j : Json) (field : String) : Except String (List Json) :=
@@ -524,11 +559,16 @@ def listField (j : Json) (field : String) : Except String (List Json) :=
   | .ok value => do return (← value.getArr?).toList
   | .error _ => pure []
 
-/-- Reads the heads of a store's refs. -/
-def headsFromJson (j : Json) (field : String) : Except String (Refs.Name → Option String) := do
+/-- Reads the active heads of a store's refs (supporting both `"head": O` and
+multi-head `"heads": [O, ...]`). -/
+def headsFromJson (j : Json) (field : String) : Except String (Refs.Name → List String) := do
   let heads ← (← listField j field).mapM fun item => do
-    return (← refFromJson (← item.getObjVal? "name"), ← item.getObjValAs? String "head")
-  return fun name => heads.lookup name
+    let name ← refFromJson (← item.getObjVal? "name")
+    let hs ← match item.getObjVal? "heads" with
+      | .ok v => v.getArr? >>= fun a => a.toList.mapM (·.getStr?)
+      | .error _ => do pure [← item.getObjValAs? String "head"]
+    return (name, hs)
+  return fun name => (heads.lookup name).getD []
 
 /-- Reads a mutating command. -/
 def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
@@ -545,6 +585,18 @@ def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
   | "delete" => return .delete (← ref "ref")
   | "push" => return .push (← ref "ref")
   | "pull" => return .pull (← ref "ref")
+  | "promote" =>
+    return .promote (Reference.Tree.utf8 (← j.getObjValAs? String "ns"))
+      (Reference.Tree.utf8 (← j.getObjValAs? String "key")) (← object "target")
+  | "endorse" =>
+    return .endorse (← object "target")
+      (Reference.Tree.utf8 (← j.getObjValAs? String "labelKey"))
+      (Reference.Tree.utf8 (← j.getObjValAs? String "labelValue"))
+  | "recall" =>
+    return .recall (← object "target") (← j.getObjValAs? Nat "snapshotSeq")
+  | "compact" =>
+    return .compact (← j.getObjValAs? (List (List String)) "shards")
+      (← j.getObjValAs? Nat "manifestSeq")
   | other => throw s!"unknown command {other}"
 
 /-- A refusal's name. -/

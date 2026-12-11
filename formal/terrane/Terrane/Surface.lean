@@ -409,13 +409,11 @@ inductive ReaderMode where
   | following
   deriving DecidableEq, Repr
 
-/-- A reader: its mode, optional followed ref name (`Refs.Name`), current
-catalog cursor `(manifestSeq, watermarks)`, and shown commit. -/
+/-- A reader: its mode, current catalog cursor `(manifestSeq, watermarks)`, and
+shown commit. -/
 structure Reader (Commit : Type) where
   /-- The reader's mode. It never changes. -/
   mode : ReaderMode
-  /-- The ref name being followed (present in `.following` mode). -/
-  refName : Option Refs.Name := none
   /-- The catalog cursor `(manifestSeq, watermarks)` the shown commit came from. -/
   cursor : CatalogCursor := {}
   /-- The commit whose tree the reader shows. -/

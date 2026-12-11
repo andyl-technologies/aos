@@ -1,0 +1,44 @@
+{
+  "command": {
+    "op": "promote",
+    "ns": "nix",
+    "key": "abc-pkg",
+    "target": "c2"
+  },
+  "present": [
+    "c2",
+    "t2",
+    "f1",
+    "f2"
+  ],
+  "remotePresent": [
+    "f1"
+  ],
+  "graph": [
+    {
+      "object": "c2",
+      "refs": [
+        "t2"
+      ],
+      "data": false
+    },
+    {
+      "object": "t2",
+      "refs": [
+        "f1",
+        "f2"
+      ],
+      "data": false
+    },
+    {
+      "object": "f1",
+      "refs": [],
+      "data": true
+    },
+    {
+      "object": "f2",
+      "refs": [],
+      "data": true
+    }
+  ]
+}

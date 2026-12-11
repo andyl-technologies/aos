@@ -22,9 +22,11 @@ acknowledged and nothing is cached. A cache tier is therefore never the only
 holder of data a writer was told is stored: losing every cache tier loses no
 acknowledged write.
 
-**Refs.** Refs are resolved and appended via the WAL/L1 catalog at the home
-store only. A cache tier holds no catalog metadata, so no tier can serve a
-stale or forged ref.
+**WAL & L1 catalog.** WAL segment appends (create-if-absent per `(writer, seq)`)
+and L1 catalog resolution happen at the home store only. Cache tiers never
+mutate catalog state and only cache verified immutable packs and L1 shards
+(`catalog_home_only`), so no cache tier can serve a stale or forged catalog
+decision.
 
 **Shared directories.** A tier may be read-only: a directory another
 instance owns, mounted so a nested instance reuses the host's bytes without
@@ -45,7 +47,8 @@ one more reason every answer is verified.
 * `ack_means_home`: an acknowledged write is in the home store.
 * `Durable.step`, `Durable.reach`: every acknowledged write stays in the home store.
 * `cache_never_sole_holder`: an acknowledged write reads back exactly, whatever the cache tiers have become, including nothing.
-* `ref_home_only`: tiers play no part in reading or swapping a ref.
+* `appendWal_create_once`: a home-store WAL slot `(writer, seq)` is strictly create-if-absent.
+* `catalog_home_only`: cache tiers never mutate catalog state and play no part in WAL appends or L1 catalog resolution.
 -/
 
 namespace Terrane.Tiers
@@ -70,18 +73,21 @@ def Tier.fill (t : Tier) (id : Digest) : Option Bytes → Tier
   | some bytes => t.store id bytes
   | none => t
 
-/-- A stack of tiers. -/
-structure State (ρ ν : Type) where
-  /-- The cache tiers, in the order a read asks them. -/
+/-- A stack of tiers over a home WAL/L1 store. -/
+structure State (ω ν : Type) where
+  /-- The cache tiers, in the order a read asks them. They cache only
+  verified immutable packs and L1 shards. -/
   caches : List Tier
-  /-- The home store's bodies. -/
+  /-- The home store's immutable bodies (packs and L1 shards). -/
   home : Digest → Option Bytes
-  /-- The refs. They exist at the home store only. -/
-  refs : ρ → Option ν
-  /-- The writes that were acknowledged, as kind and bytes. -/
+  /-- Home-store writer-scoped immutable WAL segments keyed by `(writer, seq)`. -/
+  wals : ω × Nat → Option ν
+  /-- Home-store L1 catalog resolution state (derived strictly at home). -/
+  catalog : List ν
+  /-- The immutable body writes that were acknowledged, as kind and bytes. -/
   acked : List (Kind × Bytes)
 
-variable {ρ ν : Type} {hash : Hash}
+variable {ω ν : Type} {hash : Hash}
 
 /-- Reads `id` through the tiers and then the home store. Returns the first
 verified answer and the tiers after the tiers above the hit are filled with
@@ -97,11 +103,11 @@ def readThrough (hash : Hash) (kind : Kind) (id : Digest) (home : Digest → Opt
         t.fill id (readThrough hash kind id home rest).1 :: (readThrough hash kind id home rest).2)
 
 /-- What a read returns. -/
-def read (hash : Hash) (s : State ρ ν) (kind : Kind) (id : Digest) : Option Bytes :=
+def read (hash : Hash) (s : State ω ν) (kind : Kind) (id : Digest) : Option Bytes :=
   (readThrough hash kind id s.home s.caches).1
 
 /-- The stack after a read has filled the tiers it passed. -/
-def readFill (hash : Hash) (s : State ρ ν) (kind : Kind) (id : Digest) : State ρ ν :=
+def readFill (hash : Hash) (s : State ω ν) (kind : Kind) (id : Digest) : State ω ν :=
   { s with caches := (readThrough hash kind id s.home s.caches).2 }
 
 /-- The home store after a put. Bytes it already holds under the identifier
@@ -114,8 +120,8 @@ def homePut (hash : Hash) (home : Digest → Option Bytes) (kind : Kind) (bytes 
 /-- A write. `homeAccepts` is whether the home store took the put. The
 answer is whether the write is acknowledged. The home store is written
 first; the cache tiers are filled only after it has the bytes. -/
-def write (hash : Hash) (s : State ρ ν) (kind : Kind) (bytes : Bytes) (homeAccepts : Bool) :
-    Bool × State ρ ν :=
+def write (hash : Hash) (s : State ω ν) (kind : Kind) (bytes : Bytes) (homeAccepts : Bool) :
+    Bool × State ω ν :=
   if homeAccepts then
     (true,
       { s with
@@ -124,15 +130,25 @@ def write (hash : Hash) (s : State ρ ν) (kind : Kind) (bytes : Bytes) (homeAcc
         acked := (kind, bytes) :: s.acked })
   else (false, s)
 
-/-- Reads a ref: the home store's value. -/
-def readRef (s : State ρ ν) (r : ρ) : Option ν :=
-  s.refs r
+/-- Reads a home-store WAL segment `(writer, seq)`. -/
+def readWal (s : State ω ν) (writer : ω) (seq : Nat) : Option ν :=
+  s.wals (writer, seq)
 
-/-- Compare-and-swaps a ref at the home store. -/
-def swapRef [DecidableEq ρ] [DecidableEq ν] (s : State ρ ν) (r : ρ) (expect : Option ν) (value : ν) :
-    State ρ ν :=
-  if s.refs r = expect then { s with refs := fun x => if x = r then some value else s.refs x }
-  else s
+/-- Resolves the L1 catalog at the home store. -/
+def resolveCatalog (s : State ω ν) : List ν :=
+  s.catalog
+
+/-- Appends an immutable WAL segment at the home store with create-if-absent
+semantics on `(writer, seq)`. Fails without mutating anything when the home
+store refuses the write or `(writer, seq)` already exists. -/
+def appendWal [DecidableEq ω] (s : State ω ν) (writer : ω) (seq : Nat) (segment : ν)
+    (homeAccepts : Bool) : Bool × State ω ν :=
+  if homeAccepts && (s.wals (writer, seq)).isNone then
+    (true,
+      { s with
+        wals := fun k => if k = (writer, seq) then some segment else s.wals k
+        catalog := segment :: s.catalog })
+  else (false, s)
 
 /-! ## Reads -/
 
@@ -169,13 +185,13 @@ theorem readThrough_verified {kind : Kind} {id : Digest} {home : Digest → Opti
       exact readThrough_verified h
 
 /-- A read returns only bytes with the identifier asked for. -/
-theorem read_verified {s : State ρ ν} {kind : Kind} {id : Digest} {bytes : Bytes}
+theorem read_verified {s : State ω ν} {kind : Kind} {id : Digest} {bytes : Bytes}
     (h : read hash s kind id = some bytes) : hash kind bytes = id :=
   readThrough_verified h
 
 /-- Whatever any tier does, a read of an object's identifier returns nothing
 or exactly the object's bytes. -/
-theorem read_exact (free : CollisionFree hash) {s : State ρ ν} {kind : Kind} {bytes found : Bytes}
+theorem read_exact (free : CollisionFree hash) {s : State ω ν} {kind : Kind} {bytes found : Bytes}
     (h : read hash s kind (hash kind bytes) = some found) : found = bytes :=
   (free _ _ _ _ (read_verified h)).2
 
@@ -245,7 +261,7 @@ theorem fill_read (free : CollisionFree hash) (kind kind' : Kind) (id id' : Dige
         rw [readThrough_miss old, readThrough_hit (new.trans found), found]
 
 /-- Filling during a read changes the result of no later read. -/
-theorem readFill_read (free : CollisionFree hash) (s : State ρ ν) (kind kind' : Kind)
+theorem readFill_read (free : CollisionFree hash) (s : State ω ν) (kind kind' : Kind)
     (id id' : Digest) : read hash (readFill hash s kind id) kind' id' = read hash s kind' id' :=
   fill_read free kind kind' id id' s.home s.caches
 
@@ -278,7 +294,7 @@ theorem readThrough_readOnly {kind : Kind} {id : Digest} {home : Digest → Opti
         exact readThrough_readOnly rest i t h readOnly
 
 /-- A write leaves every read-only tier as it was. -/
-theorem write_readOnly (s : State ρ ν) (kind : Kind) (bytes : Bytes) (homeAccepts : Bool)
+theorem write_readOnly (s : State ω ν) (kind : Kind) (bytes : Bytes) (homeAccepts : Bool)
     (i : Nat) (t : Tier) (h : s.caches[i]? = some t) (readOnly : t.writable = false) :
     (write hash s kind bytes homeAccepts).2.caches[i]? = some t := by
   cases homeAccepts with
@@ -289,7 +305,7 @@ theorem write_readOnly (s : State ρ ν) (kind : Kind) (bytes : Bytes) (homeAcce
 
 /-- A write the home store did not take is not acknowledged and changes
 nothing, in any tier. -/
-theorem write_refused (s : State ρ ν) (kind : Kind) (bytes : Bytes) :
+theorem write_refused (s : State ω ν) (kind : Kind) (bytes : Bytes) :
     write hash s kind bytes false = (false, s) := rfl
 
 /-- After a put the home store holds the bytes. -/
@@ -316,7 +332,7 @@ theorem homePut_keeps (free : CollisionFree hash) (home : Digest → Option Byte
     · simp [same, held]
 
 /-- An acknowledged write is in the home store. -/
-theorem ack_means_home (free : CollisionFree hash) (s : State ρ ν) (kind : Kind) (bytes : Bytes)
+theorem ack_means_home (free : CollisionFree hash) (s : State ω ν) (kind : Kind) (bytes : Bytes)
     (homeAccepts : Bool) (acked : (write hash s kind bytes homeAccepts).1 = true) :
     (write hash s kind bytes homeAccepts).2.home (hash kind bytes) = some bytes := by
   cases homeAccepts with
@@ -324,29 +340,29 @@ theorem ack_means_home (free : CollisionFree hash) (s : State ρ ν) (kind : Kin
   | true => exact homePut_holds free s.home kind bytes
 
 /-- Every acknowledged write is in the home store. -/
-def Durable (hash : Hash) (s : State ρ ν) : Prop :=
+def Durable (hash : Hash) (s : State ω ν) : Prop :=
   ∀ entry ∈ s.acked, s.home (hash entry.1 entry.2) = some entry.2
 
 section Steps
 
-variable [DecidableEq ρ] [DecidableEq ν]
+variable [DecidableEq ω]
 
 /-- One step of a stack of tiers. -/
-inductive Step (hash : Hash) : State ρ ν → State ρ ν → Prop where
-  /-- A write, whether or not the home store takes it. -/
-  | write (s : State ρ ν) (kind : Kind) (bytes : Bytes) (homeAccepts : Bool) :
+inductive Step (hash : Hash) : State ω ν → State ω ν → Prop where
+  /-- A write of an immutable pack or L1 shard, whether or not the home store takes it. -/
+  | write (s : State ω ν) (kind : Kind) (bytes : Bytes) (homeAccepts : Bool) :
     Step hash s (write hash s kind bytes homeAccepts).2
-  /-- A read, with its fill. -/
-  | read (s : State ρ ν) (kind : Kind) (id : Digest) : Step hash s (readFill hash s kind id)
-  /-- A ref swap at the home store. -/
-  | swapRef (s : State ρ ν) (r : ρ) (expect : Option ν) (value : ν) :
-    Step hash s (swapRef s r expect value)
+  /-- A read of an immutable pack or L1 shard, with its fill. -/
+  | read (s : State ω ν) (kind : Kind) (id : Digest) : Step hash s (readFill hash s kind id)
+  /-- A create-if-absent WAL segment append at the home store. -/
+  | appendWal (s : State ω ν) (writer : ω) (seq : Nat) (segment : ν) (homeAccepts : Bool) :
+    Step hash s (appendWal s writer seq segment homeAccepts).2
   /-- The cache tiers become anything at all: eviction, corruption, a tier
   added or removed, another instance changing a shared directory. -/
-  | meddle (s : State ρ ν) (caches : List Tier) : Step hash s { s with caches := caches }
+  | meddle (s : State ω ν) (caches : List Tier) : Step hash s { s with caches := caches }
 
 /-- Every step keeps acknowledged writes in the home store. -/
-theorem Durable.step (free : CollisionFree hash) {s t : State ρ ν} (durable : Durable hash s)
+theorem Durable.step (free : CollisionFree hash) {s t : State ω ν} (durable : Durable hash s)
     (step : Step hash s t) : Durable hash t := by
   cases step with
   | write kind bytes homeAccepts =>
@@ -358,21 +374,21 @@ theorem Durable.step (free : CollisionFree hash) {s t : State ρ ν} (durable : 
       · exact homePut_holds free s.home kind bytes
       · exact homePut_keeps free s.home kind entry.1 bytes entry.2 (durable entry member)
   | read kind id => exact durable
-  | swapRef r expect value =>
-    unfold Tiers.swapRef
+  | appendWal writer seq segment homeAccepts =>
+    unfold Tiers.appendWal
     split <;> exact durable
   | meddle caches => exact durable
 
 /-- In every reachable state every acknowledged write is in the home
 store. -/
-theorem Durable.reach (free : CollisionFree hash) {s t : State ρ ν} (run : Star (Step hash) s t)
+theorem Durable.reach (free : CollisionFree hash) {s t : State ω ν} (run : Star (Step hash) s t)
     (init : Durable hash s) : Durable hash t :=
   Star.invariant (fun _ _ durable step => durable.step free step) run init
 
 /-- A cache tier is never the only holder of acknowledged data. In every
 reachable state, replace the cache tiers by anything, including nothing: a
 read of an acknowledged write still returns exactly the bytes written. -/
-theorem cache_never_sole_holder (free : CollisionFree hash) {s t : State ρ ν}
+theorem cache_never_sole_holder (free : CollisionFree hash) {s t : State ω ν}
     (run : Star (Step hash) s t) (init : Durable hash s) {kind : Kind} {bytes : Bytes}
     (acked : (kind, bytes) ∈ t.acked) (caches : List Tier) :
     read hash { t with caches := caches } kind (hash kind bytes) = some bytes := by
@@ -383,14 +399,29 @@ theorem cache_never_sole_holder (free : CollisionFree hash) {s t : State ρ ν}
   have exact : found = bytes := (free _ _ _ _ (readThrough_verified hfound)).2
   exact exact ▸ hfound
 
-/-- Refs live at the home store only: no change to the cache tiers changes
-what a ref reads as, and a ref swap touches no tier. -/
-theorem ref_home_only (s : State ρ ν) (caches : List Tier) (r : ρ) (expect : Option ν)
-    (value : ν) :
-    readRef { s with caches := caches } r = readRef s r ∧
-      (swapRef s r expect value).caches = s.caches ∧
-      (swapRef s r expect value).home = s.home := by
-  refine ⟨rfl, ?_, ?_⟩ <;> (unfold swapRef; split <;> rfl)
+/-- Home-store WAL slots are strictly create-if-absent: once `(writer, seq)`
+holds a segment, any subsequent `appendWal` for `(writer, seq)` is refused
+without mutating state. -/
+theorem appendWal_create_once {s : State ω ν} {writer : ω} {seq : Nat} {existing : ν}
+    (hExist : s.wals (writer, seq) = some existing) (segment : ν) (homeAccepts : Bool) :
+    appendWal s writer seq segment homeAccepts = (false, s) := by
+  simp [appendWal, hExist]
+
+/-- **WAL/L1 Catalog Home-Only Isolation (`catalog_home_only`):**
+WAL appends and L1 catalog resolution live strictly at the home store:
+1. Arbitrary cache-tier changes (`caches`) change neither `readWal` nor
+   `resolveCatalog`.
+2. A home-store `appendWal` leaves `caches` and `home` untouched.
+3. Cache-tier reads (`readFill`) leave `wals` and `catalog` untouched. -/
+theorem catalog_home_only (s : State ω ν) (caches : List Tier) (writer : ω) (seq : Nat)
+    (segment : ν) (homeAccepts : Bool) (kind : Kind) (id : Digest) :
+    readWal { s with caches := caches } writer seq = readWal s writer seq ∧
+      resolveCatalog { s with caches := caches } = resolveCatalog s ∧
+      (appendWal s writer seq segment homeAccepts).2.caches = s.caches ∧
+      (appendWal s writer seq segment homeAccepts).2.home = s.home ∧
+      (readFill hash s kind id).wals = s.wals ∧
+      (readFill hash s kind id).catalog = s.catalog := by
+  refine ⟨rfl, rfl, ?_, ?_, rfl, rfl⟩ <;> (unfold appendWal; split <;> rfl)
 
 end Steps
 

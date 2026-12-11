@@ -542,19 +542,24 @@ def run (j : Json) : Except String Json := do
   let caches ← (listed Json j "caches").mapM fun tier => do
     return ((optional Bool tier "writable").getD true, ← parseBlobs tier "blobs")
   let home ← parseBlobs j "home"
-  let initial : State Unit Unit :=
+  let initialWals ← (listed Json j "wals").mapM fun w => do
+    return ((← w.getObjValAs? String "writer", ← w.getObjValAs? Nat "seq"),
+      ← w.getObjValAs? String "segment")
+  let initialCatalog ← (listed String j "catalog").mapM fun s => .ok s
+  let initial : State String String :=
     { caches := caches.map fun tier => { blobs := fun id => tier.2.lookup id, writable := tier.1 }
       home := fun id => home.lookup id
-      refs := fun _ => none
+      wals := fun k => initialWals.lookup k
+      catalog := initialCatalog
       acked := [] }
   let op ← j.getObjVal? "op"
   let mentioned := (caches.flatMap fun tier => tier.2.map Prod.fst) ++ home.map Prod.fst
-  let show_ := fun (ids : List Digest) (final : State Unit Unit) =>
+  let show_ := fun (ids : List Digest) (final : State String String) =>
     [("caches", Json.arr (final.caches.map fun tier =>
         Json.mkObj [("writable", tier.writable), ("blobs", blobsJson ids tier.blobs)]).toArray),
      ("home", blobsJson ids final.home)]
-  match op.getObjVal? "read", op.getObjVal? "write" with
-  | .ok request, _ =>
+  match op.getObjVal? "read", op.getObjVal? "write", op.getObjVal? "appendWal" with
+  | .ok request, _, _ =>
     let kind ← parseKind (← request.getObjValAs? String "kind")
     let id : Digest := ⟨← unhex (← request.getObjValAs? String "id")⟩
     let result := read plain initial kind id
@@ -562,7 +567,7 @@ def run (j : Json) : Except String Json := do
     return Json.mkObj
       (("result", match result with | some bytes => Json.str (hex bytes) | none => Json.null) ::
         show_ (mentioned ++ [id]).eraseDups final)
-  | _, .ok request =>
+  | _, .ok request, _ =>
     let kind ← parseKind (← request.getObjValAs? String "kind")
     let bytes ← unhex (← request.getObjValAs? String "bytes")
     let (acknowledged, final) :=
@@ -570,7 +575,18 @@ def run (j : Json) : Except String Json := do
     return Json.mkObj
       (("acknowledged", acknowledged) :: ("id", hex (plain kind bytes).bytes) ::
         show_ (mentioned ++ [plain kind bytes]).eraseDups final)
-  | _, _ => throw "op must be a read or a write"
+  | _, _, .ok request =>
+    let writer ← request.getObjValAs? String "writer"
+    let seq ← request.getObjValAs? Nat "seq"
+    let segment ← request.getObjValAs? String "segment"
+    let homeAccepts := (optional Bool request "homeAccepts").getD true
+    let (acknowledged, final) := appendWal initial writer seq segment homeAccepts
+    return Json.mkObj
+      ([("acknowledged", Json.bool acknowledged),
+        ("wal", match readWal final writer seq with | some s => Json.str s | none => Json.null),
+        ("catalog", Json.arr ((resolveCatalog final).map Json.str).toArray)] ++
+        show_ mentioned.eraseDups final)
+  | _, _, _ => throw "op must be a read, write, or appendWal"
 
 end Tiers
 

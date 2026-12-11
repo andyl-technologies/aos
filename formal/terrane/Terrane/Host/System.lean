@@ -403,8 +403,6 @@ structure State (ι : Type) where
   fs : Seal.Fs ι
   /-- The cache's entries, reservations, leases, and counters. -/
   cache : Cache.State ι
-  /-- `pending/`: content id to inode. -/
-  pending : ι → Option Nat
   /-- The descriptors readers hold. -/
   handles : List (Handle ι)
   /-- Files unlinked while a descriptor was open: inode and bytes. -/
@@ -428,7 +426,7 @@ def State.charge {ι : Type} (s : State ι) : Nat :=
 /-- The empty system with configurable byte limit, grace period, and on-disk
 charge function (defaulting to `id`). -/
 def State.empty {ι : Type} (limit grace : Nat) (diskCharge : Nat → Nat := id) : State ι :=
-  ⟨Seal.Fs.empty, Cache.State.empty limit grace diskCharge, fun _ => none, [], [], [], []⟩
+  ⟨Seal.Fs.empty, Cache.State.empty limit grace diskCharge, [], [], [], []⟩
 
 /-- The empty system configured directly from a `QuotaSetup` for disclosure
 domain `domain`: binds `QuotaSetup.cacheLimit` to `Cache.State.limit` and
@@ -594,28 +592,26 @@ def apply (measure : Bytes → ι) (s : State ι) (op : Op ι)
   | .retire name =>
     (Cache.apply measure s.cache (.retire name)).map fun c => { s with cache := c }
   | .restore name =>
-    if s.pending name = none then
+    if s.fs.pending name = none then
       (Cache.apply measure s.cache (.restore name)).map fun c => { s with cache := c }
     else none
   | .rename name =>
     match s.fs.sealed name, Cache.find name s.cache.entries with
     | some i, some e =>
-      if e.place = .pending ∧ s.pending name = none then
+      if e.place = .pending ∧ s.fs.pending name = none then
         some { s with
           fs := { s.fs with
             sealed := fun n => if n = name then none else s.fs.sealed n
-            pending := fun n => if n = name then some i else s.fs.pending n }
-          pending := fun n => if n = name then some i else s.pending n }
+            pending := fun n => if n = name then some i else s.fs.pending n } }
       else none
     | _, _ => none
   | .unlink name =>
-    match s.pending name, Cache.find name s.cache.entries with
+    match s.fs.pending name, Cache.find name s.cache.entries with
     | some i, some e =>
       (Cache.apply measure s.cache (.unlink name)).map fun c =>
         { s with
           fs := { s.fs with pending := fun n => if n = name then none else s.fs.pending n }
           cache := c
-          pending := fun n => if n = name then none else s.pending n
           draining :=
             if s.handles.any fun h => h.inode == i then
               (i, e.charge s.cache.diskCharge) :: s.draining
@@ -638,7 +634,6 @@ def recover (validName : ι → Bool) (names : List ι) (s : State ι)
       entries := entries
       reservations := []
       ledger := Cache.measured entries s.cache.quarantined [] s.cache.diskCharge }
-    pending := fun _ => none
     handles := []
     draining := []
     stagingRes := []
@@ -681,10 +676,10 @@ structure Inv (measure : Bytes → ι) (s : State ι) : Prop where
   /-- An entry that is resident, or marked for delete and not yet renamed,
   has its file in `sealed/`, and its bytes are that file's. -/
   backed : ∀ e ∈ s.cache.entries,
-    (e.place = .resident ∨ (e.place = .pending ∧ s.pending e.key = none)) →
+    (e.place = .resident ∨ (e.place = .pending ∧ s.fs.pending e.key = none)) →
       ∃ i f, s.fs.sealed e.key = some i ∧ s.fs.inode i = some f ∧ e.body = f.content
   /-- Every name in `pending/` corresponds to a pending cache entry. -/
-  pendingBacked : ∀ n i, s.pending n = some i →
+  pendingBacked : ∀ n i, s.fs.pending n = some i →
     ∃ e ∈ s.cache.entries, e.key = n ∧ e.place = .pending
   /-- Every descriptor refers to a good file for its id. -/
   handles : ∀ h ∈ s.handles, ∃ f, s.fs.inode h.inode = some f ∧ Seal.Good measure h.name f
@@ -706,11 +701,11 @@ structure Inv (measure : Bytes → ι) (s : State ι) : Prop where
   cache entry: if `cache.entries` still carries that key, it must be renamed
   into `pending/` awaiting `Op.unlink`. -/
   unrecordedNoLiveEntry : ∀ p ∈ s.unrecordedRes, ∀ e ∈ s.cache.entries,
-    e.key = p.1 → s.pending p.1 ≠ none
+    e.key = p.1 → s.fs.pending p.1 ≠ none
   /-- If a name is simultaneously in `pending/` (renamed away by eviction) and
   present in `sealed/` (concurrently re-sealed before `Op.unlink`), its new
   sealed copy is backed by an active reservation in `unrecordedRes`. -/
-  pendingSealedUnrecorded : ∀ n i j, s.pending n = some i → s.fs.sealed n = some j →
+  pendingSealedUnrecorded : ∀ n i j, s.fs.pending n = some i → s.fs.sealed n = some j →
     ∃ r, (n, r) ∈ s.unrecordedRes
   /-- Every file in `sealed/` is either recorded in `cache.entries` or backed
   by an active reservation in `unrecordedRes`. -/
@@ -866,8 +861,19 @@ theorem drainingBytes_filter (keep : Nat × Nat → Bool) :
 
 /-! ## The invariant holds -/
 
-/-- Helper: preserving `backed`, `handles`, and sealed-file content stability
-across any non-crash `Seal.apply` step. -/
+/-- No `Seal.apply` operation modifies `fs.pending`. -/
+private theorem seal_apply_pending {measure : Bytes → ι} {fanoutOf : ι → String}
+    {verityMeasure : Bytes → Digest} {fs fs' : Seal.Fs ι} {sealOp : Seal.Op ι}
+    (step : Seal.apply measure fs sealOp fanoutOf verityMeasure = some fs') :
+    fs'.pending = fs.pending := by
+  cases sealOp <;> simp only [Seal.apply] at step <;>
+    (repeat' split at step) <;>
+    all_goals first
+      | cases step
+      | (simp only [Option.some.injEq] at step; subst step; rfl)
+  all_goals rfl
+
+/-- Core sealer preservation shared across all non-crash `Seal.apply` steps. -/
 theorem sealer_step_core {measure : Bytes → ι} {fanoutOf : ι → String}
     {verityMeasure : Bytes → Digest} {s : State ι}
     {fs : Seal.Fs ι} {sealOp : Seal.Op ι} (inv : Inv measure s)
@@ -875,13 +881,16 @@ theorem sealer_step_core {measure : Bytes → ι} {fanoutOf : ι → String}
     (step : Seal.apply measure s.fs sealOp fanoutOf verityMeasure = some fs) :
     Seal.Inv measure fs ∧
       (∀ e ∈ s.cache.entries,
-        (e.place = .resident ∨ (e.place = .pending ∧ s.pending e.key = none)) →
+        (e.place = .resident ∨ (e.place = .pending ∧ fs.pending e.key = none)) →
           ∃ i f, fs.sealed e.key = some i ∧ fs.inode i = some f ∧ e.body = f.content) ∧
       (∀ h ∈ s.handles, ∃ f, fs.inode h.inode = some f ∧ Seal.Good measure h.name f) ∧
       (∀ n i f, s.fs.sealed n = some i → fs.inode i = some f →
-        ∃ f₀, s.fs.inode i = some f₀ ∧ f.content = f₀.content) := by
-  refine ⟨Seal.inv_step inv.sealer step, fun e mem place => ?_, fun x mem => ?_, fun n i f hsn hfi => ?_⟩
-  · obtain ⟨i, f, name, file, body⟩ := inv.backed e mem place
+        ∃ f₀, s.fs.inode i = some f₀ ∧ f.content = f₀.content) ∧
+      fs.pending = s.fs.pending := by
+  have hPendEq := seal_apply_pending step
+  refine ⟨Seal.inv_step inv.sealer step, fun e mem place => ?_, fun x mem => ?_,
+    fun n i f hsn hfi => ?_, hPendEq⟩
+  · obtain ⟨i, f, name, file, body⟩ := inv.backed e mem (hPendEq ▸ place)
     obtain ⟨f', file', good⟩ := inv.sealer _ _ name
     rw [file] at file'
     cases file'
@@ -936,16 +945,16 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
             dsimp only at h
             split at h
             · obtain ⟨fs, step, rfl⟩ := Option.map_eq_some_iff.mp h
-              have ⟨hS, hB, hH, hStable⟩ := sealer_step_core invFull notCrash step
+              have ⟨hS, hB, hH, hStable, hPendEq⟩ := sealer_step_core invFull notCrash step
               have hSealedEq : fs.sealed = s.fs.sealed := by
                 simp only [Seal.apply] at step
                 split at step
                 · cases step; rfl
                 · simp at step
-              refine ⟨hS, cache, hB, pendingBacked, hH, handlesDistinct, fun p hp => ?_,
+              refine ⟨hS, cache, hB, hPendEq ▸ pendingBacked, hH, handlesDistinct, fun p hp => ?_,
                 fun p hp => ?_, unrecordedResUnique,
-                fun p hp => hSealedEq ▸ unrecordedSealed p hp, unrecordedNoLiveEntry,
-                fun n i j pn hsn => pendingSealedUnrecorded n i j pn (hSealedEq ▸ hsn),
+                fun p hp => hSealedEq ▸ unrecordedSealed p hp, hPendEq ▸ unrecordedNoLiveEntry,
+                fun n i j pn hsn => pendingSealedUnrecorded n i j (hPendEq ▸ pn) (hSealedEq ▸ hsn),
                 fun n i hsn => sealedAccounted n i (hSealedEq ▸ hsn), within⟩
               · cases List.mem_cons.mp hp with
                 | inl head => subst head; exact ⟨amt, hres⟩
@@ -965,7 +974,7 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
           · next amt _ =>
             split at h
             · obtain ⟨fs, step, rfl⟩ := Option.map_eq_some_iff.mp h
-              have ⟨hS, hB, hH, hStable⟩ := sealer_step_core invFull notCrash step
+              have ⟨hS, hB, hH, hStable, hPendEq⟩ := sealer_step_core invFull notCrash step
               have hSealedEq : fs.sealed = s.fs.sealed := by
                 simp only [Seal.apply] at step
                 split at step
@@ -973,10 +982,10 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
                   · cases step; rfl
                   · simp at step
                 · simp at step
-              refine ⟨hS, cache, hB, pendingBacked, hH, handlesDistinct, stagingCoupled,
+              refine ⟨hS, cache, hB, hPendEq ▸ pendingBacked, hH, handlesDistinct, stagingCoupled,
                 fun p hp => ?_, unrecordedResUnique,
-                fun p hp => hSealedEq ▸ unrecordedSealed p hp, unrecordedNoLiveEntry,
-                fun n i j pn hsn => pendingSealedUnrecorded n i j pn (hSealedEq ▸ hsn),
+                fun p hp => hSealedEq ▸ unrecordedSealed p hp, hPendEq ▸ unrecordedNoLiveEntry,
+                fun n i j pn hsn => pendingSealedUnrecorded n i j (hPendEq ▸ pn) (hSealedEq ▸ hsn),
                 fun n i hsn => sealedAccounted n i (hSealedEq ▸ hsn), within⟩
               obtain ⟨a, ha, hbound⟩ := unrecordedCoupled p hp
               refine ⟨a, ha, fun i f' hsn hfi => ?_⟩
@@ -996,7 +1005,7 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
             split at h
             · next ok =>
               obtain ⟨fs, step, rfl⟩ := Option.map_eq_some_iff.mp h
-              have ⟨hS, hB, hH, hStable⟩ := sealer_step_core invFull notCrash step
+              have ⟨hS, hB, hH, _, hPendEq⟩ := sealer_step_core invFull notCrash step
               have hNotInUnrec : r ∉ s.unrecordedRes.map (·.2) := by
                 intro mem
                 obtain ⟨⟨p1, p2⟩, hp, rfl⟩ := List.mem_map.mp mem
@@ -1054,7 +1063,7 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
                   obtain ⟨j, hj⟩ := unrecordedSealed p hp
                   rw [eq, hPrev] at hj
                   cases hj
-                refine ⟨hS, cache, hB, pendingBacked, hH, handlesDistinct, stagingCoupled,
+                refine ⟨hS, cache, hB, hPendEq ▸ pendingBacked, hH, handlesDistinct, stagingCoupled,
                   fun p hp => ?_, List.nodup_cons.mpr ⟨hNotInUnrec, unrecordedResUnique⟩,
                   fun p hp => ?_, fun p hp e he hkey => ?_, fun n i j pn hsn => ?_,
                   fun n i hsn => ?_, within⟩
@@ -1089,21 +1098,22 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
                   | inl head =>
                     subst head
                     intro hnone
-                    have hplace : e.place = .resident ∨ (e.place = .pending ∧ s.pending e.key = none) := by
+                    have hplace : e.place = .resident ∨ (e.place = .pending ∧ s.fs.pending e.key = none) := by
                       cases hp' : e.place with
                       | resident => exact .inl rfl
-                      | pending => exact .inr ⟨rfl, by rw [hkey]; exact hnone⟩
+                      | pending => exact .inr ⟨rfl, by rw [hkey, ← hPendEq]; exact hnone⟩
                     obtain ⟨j, _, hsn, _, _⟩ := backed e he hplace
                     rw [hkey, hPrev] at hsn
                     cases hsn
                   | inr tail =>
+                    rw [hPendEq]
                     exact unrecordedNoLiveEntry p tail e he hkey
                 · rw [hSealedEq] at hsn
                   by_cases hn : n = claim.id
                   · subst hn
                     exact ⟨r, List.mem_cons_self ..⟩
                   · simp only [hn, ↓reduceIte] at hsn
-                    obtain ⟨r', hr'⟩ := pendingSealedUnrecorded n i j pn hsn
+                    obtain ⟨r', hr'⟩ := pendingSealedUnrecorded n i j (hPendEq ▸ pn) hsn
                     exact ⟨r', List.mem_cons_of_mem _ hr'⟩
                 · rw [hSealedEq] at hsn
                   by_cases hn : n = claim.id
@@ -1121,17 +1131,17 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
       | unlink name =>
         dsimp only at h
         obtain ⟨fs, step, rfl⟩ := Option.map_eq_some_iff.mp h
-        have ⟨hS, hB, hH, hStable⟩ := sealer_step_core invFull notCrash step
+        have ⟨hS, hB, hH, hStable, hPendEq⟩ := sealer_step_core invFull notCrash step
         have hSealedEq : fs.sealed = s.fs.sealed := by
           simp only [Seal.apply] at step
           split at step
           · cases step; rfl
           · simp at step
-        refine ⟨hS, cache, hB, pendingBacked, hH, handlesDistinct,
+        refine ⟨hS, cache, hB, hPendEq ▸ pendingBacked, hH, handlesDistinct,
           fun p hp => stagingCoupled p (List.mem_filter.mp hp).1,
           fun p hp => ?_, unrecordedResUnique,
-          fun p hp => hSealedEq ▸ unrecordedSealed p hp, unrecordedNoLiveEntry,
-          fun n i j pn hsn => pendingSealedUnrecorded n i j pn (hSealedEq ▸ hsn),
+          fun p hp => hSealedEq ▸ unrecordedSealed p hp, hPendEq ▸ unrecordedNoLiveEntry,
+          fun n i j pn hsn => pendingSealedUnrecorded n i j (hPendEq ▸ pn) (hSealedEq ▸ hsn),
           fun n i hsn => sealedAccounted n i (hSealedEq ▸ hsn), within⟩
         obtain ⟨a, ha, hbound⟩ := unrecordedCoupled p hp
         refine ⟨a, ha, fun i f hsn hfi => ?_⟩
@@ -1142,15 +1152,15 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
       | close name | enableVerity name | chmod name | fsync name | fsyncDir fan =>
         dsimp only at h
         obtain ⟨fs, step, rfl⟩ := Option.map_eq_some_iff.mp h
-        have ⟨hS, hB, hH, hStable⟩ := sealer_step_core invFull notCrash step
+        have ⟨hS, hB, hH, hStable, hPendEq⟩ := sealer_step_core invFull notCrash step
         have hSealedEq : fs.sealed = s.fs.sealed := by
           simp only [Seal.apply] at step
           repeat' split at step
           all_goals first | (cases step; rfl) | simp at step
-        refine ⟨hS, cache, hB, pendingBacked, hH, handlesDistinct, stagingCoupled,
+        refine ⟨hS, cache, hB, hPendEq ▸ pendingBacked, hH, handlesDistinct, stagingCoupled,
           fun p hp => ?_, unrecordedResUnique,
-          fun p hp => hSealedEq ▸ unrecordedSealed p hp, unrecordedNoLiveEntry,
-          fun n i j pn hsn => pendingSealedUnrecorded n i j pn (hSealedEq ▸ hsn),
+          fun p hp => hSealedEq ▸ unrecordedSealed p hp, hPendEq ▸ unrecordedNoLiveEntry,
+          fun n i j pn hsn => pendingSealedUnrecorded n i j (hPendEq ▸ pn) (hSealedEq ▸ hsn),
           fun n i hsn => sealedAccounted n i (hSealedEq ▸ hsn), within⟩
         obtain ⟨a, ha, hbound⟩ := unrecordedCoupled p hp
         refine ⟨a, ha, fun i f hsn hfi => ?_⟩
@@ -1237,8 +1247,8 @@ theorem inv_step {measure : Bytes → ι} {fanoutOf : ι → String}
             simp only [Bool.and_eq_true, beq_iff_eq] at hpCond
             obtain ⟨rfl, rfl⟩ := hpCond
             exact hp
-          have hNotPendingName : s.pending name = none := by
-            cases hpn : s.pending name with
+          have hNotPendingName : s.fs.pending name = none := by
+            cases hpn : s.fs.pending name with
             | none => rfl
             | some j =>
               obtain ⟨e, emem, ekey, _⟩ := pendingBacked name j hpn
@@ -1562,7 +1572,7 @@ theorem recover_inv {measure : Bytes → ι} (validName : ι → Bool) (names : 
     List.nodup_nil,
     fun _ mem => by simp [recover] at mem,
     fun _ mem => by simp [recover] at mem,
-    fun _ _ _ pn => by simp [recover] at pn,
+    fun _ _ _ pn => by simp [recover, Recover.recoverFs_pending] at pn,
     fun n i hsn => ?_, ?_⟩
   · have keys := rebuilt_keys
       (fun n => ((Recover.recoverFs validName s.fs).sealed n).bind fun i =>
@@ -1578,7 +1588,7 @@ theorem recover_inv {measure : Bytes → ι} (validName : ι → Bool) (names : 
     obtain ⟨n, _, i, named, f, file, rfl⟩ := mem
     exact ⟨i, f, named, file, rfl⟩
   · intro _ _ pn
-    simp [recover] at pn
+    simp [recover, Recover.recoverFs_pending] at pn
   · exact fun _ mem => by simp [recover] at mem
   · have hListed : n ∈ names := complete n i hsn
     have hSealer := Recover.recoverFs_inv (validName := validName) (expectedVerity := none) veritySound
@@ -1612,7 +1622,7 @@ theorem recover_inv_of_verityDigest {measure : Bytes → ι} {verityMeasure : By
     List.nodup_nil,
     fun _ mem => by simp [recover] at mem,
     fun _ mem => by simp [recover] at mem,
-    fun _ _ _ pn => by simp [recover] at pn,
+    fun _ _ _ pn => by simp [recover, Recover.recoverFs_pending] at pn,
     fun n i hsn => ?_, ?_⟩, hBound⟩
   · have keys := rebuilt_keys
       (fun n => ((Recover.recoverFs validName s.fs (some lookup)).sealed n).bind fun i =>
@@ -1628,7 +1638,7 @@ theorem recover_inv_of_verityDigest {measure : Bytes → ι} {verityMeasure : By
     obtain ⟨n, _, i, named, f, file, rfl⟩ := mem
     exact ⟨i, f, named, file, rfl⟩
   · intro _ _ pn
-    simp [recover] at pn
+    simp [recover, Recover.recoverFs_pending] at pn
   · exact fun _ mem => by simp [recover] at mem
   · have hListed : n ∈ names := complete n i hsn
     obtain ⟨f, hf, _⟩ := hSealer n i hsn
@@ -1869,8 +1879,8 @@ theorem recover_quota_bound {measure : Bytes → ι} {fanoutOf : ι → String}
           List.any_eq_true.mpr ⟨(e.key, r), hr, beq_self_eq_true e.key⟩
         simp [hAny] at hF
       obtain ⟨i, f₀, hs, hf₀, hbody⟩ := hEsSurvive e (List.mem_filter.mp he).1
-      have hNotPend : s.pending e.key = none := by
-        cases hpn : s.pending e.key with
+      have hNotPend : s.fs.pending e.key = none := by
+        cases hpn : s.fs.pending e.key with
         | none => rfl
         | some j =>
           obtain ⟨r, hr⟩ := inv.pendingSealedUnrecorded e.key j i hpn hs
@@ -1883,7 +1893,7 @@ theorem recover_quota_bound {measure : Bytes → ι} {fanoutOf : ι → String}
         obtain ⟨e', he', hk'⟩ := rec
         have hfind := Cache.find_mem inv.cache.distinct he'
         rw [hk'] at hfind
-        have hplace : e'.place = .resident ∨ (e'.place = .pending ∧ s.pending e'.key = none) := by
+        have hplace : e'.place = .resident ∨ (e'.place = .pending ∧ s.fs.pending e'.key = none) := by
           cases hp : e'.place with
           | resident => exact .inl rfl
           | pending => exact .inr ⟨rfl, hk' ▸ hNotPend⟩
@@ -1989,7 +1999,7 @@ theorem empty_inv (measure : Bytes → ι) (limit grace : Nat) (diskCharge : Nat
     Inv measure (State.empty limit grace diskCharge : State ι) :=
   ⟨Seal.empty_inv measure, Cache.empty_inv limit grace diskCharge,
     fun _ mem => by simp [State.empty, Cache.State.empty] at mem,
-    fun _ _ pn => by simp [State.empty] at pn,
+    fun _ _ pn => by simp [State.empty, Seal.Fs.empty] at pn,
     fun _ mem => by simp [State.empty] at mem,
     List.nodup_nil,
     fun _ mem => by simp [State.empty] at mem,
@@ -1997,7 +2007,7 @@ theorem empty_inv (measure : Bytes → ι) (limit grace : Nat) (diskCharge : Nat
     List.nodup_nil,
     fun _ mem => by simp [State.empty] at mem,
     fun _ mem => by simp [State.empty] at mem,
-    fun _ _ _ pn => by simp [State.empty] at pn,
+    fun _ _ _ pn => by simp [State.empty, Seal.Fs.empty] at pn,
     fun _ _ hsn => by simp [State.empty, Seal.Fs.empty] at hsn,
     Nat.zero_le _⟩
 
@@ -2189,7 +2199,7 @@ theorem unrecorded_has_active_reservation {measure : Bytes → ι} {s : State ι
     exact ⟨r, amt, hr, hamt⟩
 
 /-- Concurrent re-seal does not deadlock eviction or recording: when a pending
-eviction (`s.pending name = some oldI`) races with a concurrent re-seal of the
+eviction (`s.fs.pending name = some oldI`) races with a concurrent re-seal of the
 same `name` (`s.fs.sealed name = some newI`, `(name, res) ∈ s.unrecordedRes`,
 staging cleaned up, durable), `Op.unlink name` succeeds immediately and removes
 the old pending entry, and `Op.record res name` then succeeds and admits the
@@ -2198,7 +2208,7 @@ theorem concurrent_reseal_no_deadlock {measure : Bytes → ι} {fanoutOf : ι �
     {verityMeasure : Bytes → Digest}
     {s : State ι} {name : ι} {oldI newI res : Nat} {f : Seal.File}
     (inv : Inv measure s)
-    (hPend : s.pending name = some oldI)
+    (hPend : s.fs.pending name = some oldI)
     (hSealed : s.fs.sealed name = some newI)
     (hInode : s.fs.inode newI = some f)
     (hDurable : s.fs.durable name = true)
@@ -2220,7 +2230,6 @@ theorem concurrent_reseal_no_deadlock {measure : Bytes → ι} {fanoutOf : ι �
     { s with
       fs := { s.fs with pending := fun n => if n = name then none else s.fs.pending n }
       cache := c₁
-      pending := fun n => if n = name then none else s.pending n
       draining :=
         if s.handles.any fun h => h.inode == oldI then
           (oldI, eOld.charge s.cache.diskCharge) :: s.draining
@@ -2416,8 +2425,8 @@ theorem no_open_handle_no_inode_match {measure : Bytes → ι} {s : State ι} (i
 `pending/`. -/
 theorem resident_not_in_pending {measure : Bytes → ι} {s : State ι} (inv : Inv measure s)
     {e : Cache.Entry ι} (mem : e ∈ s.cache.entries) (resident : e.place = .resident) :
-    s.pending e.key = none := by
-  cases hp : s.pending e.key with
+    s.fs.pending e.key = none := by
+  cases hp : s.fs.pending e.key with
   | none => rfl
   | some i =>
     obtain ⟨x, xmem, xkey, xplace⟩ := inv.pendingBacked e.key i hp
@@ -2514,8 +2523,7 @@ theorem evictOne_frees {measure : Bytes → ι} {s : State ι} {e : Cache.Entry 
       fs := { s.fs with
         sealed := fun n => if n = e.key then none else s.fs.sealed n
         pending := fun n => if n = e.key then some i else s.fs.pending n }
-      cache := c₁
-      pending := fun n => if n = e.key then some i else s.pending n }
+      cache := c₁ }
   have hren : apply measure { s with cache := c₁ } (.rename e.key) = some s₂ := by
     simp [apply, sealed, found₁, notPend, s₂]
   have inv₂ := inv_step inv₁ hren
@@ -2532,7 +2540,6 @@ theorem evictOne_frees {measure : Bytes → ι} {s : State ι} {e : Cache.Entry 
     { s₂ with
       fs := { s₂.fs with pending := fun n => if n = e.key then none else s₂.fs.pending n }
       cache := c₃
-      pending := fun n => if n = e.key then none else s₂.pending n
       draining := s.draining }
   have hunk : apply measure s₂ (.unlink e.key) = some s₃ := by
     simp [apply, s₂, found₁, hunkC, noIno, s₃]

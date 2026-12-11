@@ -1,0 +1,26 @@
+{
+  "problems": [
+    {
+      "about": [
+        "/var/cache/terrane/public"
+      ],
+      "problem": "zeroMaxInodes"
+    },
+    {
+      "about": [],
+      "problem": "badQuorumRule"
+    },
+    {
+      "about": [
+        "127.0.0.1:8080"
+      ],
+      "problem": "badExposureFreshness"
+    },
+    {
+      "about": [
+        "127.0.0.1:8080"
+      ],
+      "problem": "zeroQuota"
+    }
+  ]
+}

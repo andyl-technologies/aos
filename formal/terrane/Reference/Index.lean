@@ -280,7 +280,6 @@ def requestFromJson (j : Json) : Except String Fuse.Request := do
 /-- A timeout's name. -/
 def timeoutName : Fuse.Timeout → String
   | .unlimited => "unlimited"
-  | .zero => "zero"
 
 /-- The fields of a `DIRENT`. -/
 def direntFields (entry : Fuse.Dirent) : List (String × Json) :=

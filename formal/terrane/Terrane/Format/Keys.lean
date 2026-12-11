@@ -140,11 +140,10 @@ theorem NoSlash.append {front back : List Bytes} (first : NoSlash front) (second
 
 /-! ## Domains -/
 
-/-- Whether a domain can be named in a key: a private domain's name is one
-valid UTF-8 protocol name (`validUtf8Name`). -/
-def domainValid : Domain → Bool
-  | .public => true
-  | .private name => validUtf8Name name
+/-- Canonical disclosure-domain validity (`Domains.Domain.valid`): `.public`, or
+a private domain of `1..63` `[a-z0-9.-]` bytes distinct from `"public"` and
+satisfying `validUtf8Name`. -/
+abbrev domainValid : Domain → Bool := Domain.valid
 
 /-- A domain's path: `public`, or `private` then the domain's name. -/
 def domainParts : Domain → List Bytes
@@ -160,7 +159,8 @@ theorem domainParts_noSlash {d : Domain} (valid : domainValid d = true) :
     NoSlash (domainParts d) := by
   cases d with
   | «public» => exact .cons (by decide) .nil
-  | «private» name => exact .cons (by decide) (.cons (validUtf8Name_no_slash valid) .nil)
+  | «private» name =>
+    exact .cons (by decide) (.cons (validUtf8Name_no_slash (Domain.valid_utf8Name valid)) .nil)
 
 /-- Two paths that begin with a domain's path agree only for the same domain
 and the same remainder: no domain's path is the beginning of another's. -/
@@ -1329,17 +1329,46 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
         · exact absurd h1 (by decide)
         · exact absurd h2 (by decide)
   · have hPrefixDecomp := split_append_slash_last hLast
-    have hArea : ∃ d w, domainValid d = true ∧ validUtf8Name w = true ∧
-        SlashPath.split (scopedProbe prefix_ nonce) =
-          domainParts d ++ [walPart, w, probePart, hexNonce nonce] := by
+    have hArea : ∃ d head tail, domainValid d = true ∧
+        (head = probePart ∨ head = walPart) ∧
+        SlashPath.split (scopedProbe prefix_ nonce) = domainParts d ++ head :: tail := by
       cases hParts : Store.splitSlash prefix_.dropLast with
       | nil => simp [hParts] at hMatch
       | cons a rest =>
         cases rest with
-        | nil => simp [hParts] at hMatch
+        | nil =>
+          simp only [hParts, beq_iff_eq] at hMatch
+          have hPub : a = publicPart := hMatch
+          have hJoinDrop : SlashPath.join [publicPart] = prefix_.dropLast := by
+            rw [← hPub, ← hParts, splitSlash_eq_split]
+            exact SlashPath.join_split prefix_.dropLast
+          have hNoSlash : NoSlash [publicPart] := .cons (by decide) .nil
+          refine ⟨.public, probePart, [hexNonce nonce], rfl, .inl rfl, ?_⟩
+          unfold scopedProbe Store.ScopedStore.prefixProbeKey
+          rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
+            split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
+          unfold hexNonce
+          rw [SlashPath.split_of_no_slash (hexEncode_no_slash nonce)]
+          rfl
         | cons b rest2 =>
           cases rest2 with
-          | nil => simp [hParts] at hMatch
+          | nil =>
+            simp only [hParts, Bool.and_eq_true, beq_iff_eq] at hMatch
+            obtain ⟨ha, hDom⟩ := hMatch
+            have hPriv : a = privatePart := ha
+            have hDomUtf8 : validUtf8Name b = true := Domain.valid_utf8Name hDom
+            have hJoinDrop : SlashPath.join [privatePart, b] = prefix_.dropLast := by
+              rw [← hPriv, ← hParts, splitSlash_eq_split]
+              exact SlashPath.join_split prefix_.dropLast
+            have hNoSlash : NoSlash [privatePart, b] :=
+              .cons (by decide) (.cons (validUtf8Name_no_slash hDomUtf8) .nil)
+            refine ⟨.private b, probePart, [hexNonce nonce], hDom, .inl rfl, ?_⟩
+            unfold scopedProbe Store.ScopedStore.prefixProbeKey
+            rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
+              split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
+            unfold hexNonce
+            rw [SlashPath.split_of_no_slash (hexEncode_no_slash nonce)]
+            rfl
           | cons c rest3 =>
             cases rest3 with
             | nil =>
@@ -1353,7 +1382,7 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
                 exact SlashPath.join_split prefix_.dropLast
               have hNoSlash : NoSlash [publicPart, walPart, c] :=
                 .cons (by decide) (.cons (by decide) (.cons (validUtf8Name_no_slash hWU) .nil))
-              refine ⟨.public, c, rfl, hWU, ?_⟩
+              refine ⟨.public, walPart, [c, probePart, hexNonce nonce], rfl, .inr rfl, ?_⟩
               unfold scopedProbe Store.ScopedStore.prefixProbeKey
               rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
                 split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
@@ -1367,14 +1396,15 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
                 obtain ⟨⟨⟨ha, hDom⟩, hc⟩, hd⟩ := hMatch
                 have hPriv : a = privatePart := ha
                 have hWal : c = walPart := hc
+                have hDomUtf8 : validUtf8Name b = true := Domain.valid_utf8Name hDom
                 have hWU : validUtf8Name d = true := validWriterName_utf8 hd
                 have hJoinDrop : SlashPath.join [privatePart, b, walPart, d] = prefix_.dropLast := by
                   rw [← hPriv, ← hWal, ← hParts, splitSlash_eq_split]
                   exact SlashPath.join_split prefix_.dropLast
                 have hNoSlash : NoSlash [privatePart, b, walPart, d] :=
-                  .cons (by decide) (.cons (validUtf8Name_no_slash hDom)
+                  .cons (by decide) (.cons (validUtf8Name_no_slash hDomUtf8)
                     (.cons (by decide) (.cons (validUtf8Name_no_slash hWU) .nil)))
-                refine ⟨.private b, d, hDom, hWU, ?_⟩
+                refine ⟨.private b, walPart, [d, probePart, hexNonce nonce], hDom, .inr rfl, ?_⟩
                 unfold scopedProbe Store.ScopedStore.prefixProbeKey
                 rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
                   split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
@@ -1382,7 +1412,7 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
                 rw [SlashPath.split_of_no_slash (hexEncode_no_slash nonce)]
                 rfl
               | cons _ _ => simp [hParts] at hMatch
-    obtain ⟨d, w, _, _, hSplitProbe⟩ := hArea
+    obtain ⟨d, head, tail, _, hHead, hSplitProbe⟩ := hArea
     constructor
     · intro k hk
       obtain ⟨hKRender, hKValid⟩ := render_of_parse hk
@@ -1412,11 +1442,15 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
       | pack _ _ _ =>
         have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
         simp only [List.cons.injEq] at hTailEq
-        exact absurd hTailEq.1 (by decide)
+        rcases hHead with rfl | rfl
+        · exact absurd hTailEq.1 (by decide)
+        · exact absurd hTailEq.1 (by decide)
       | index _ _ _ =>
         have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
         simp only [List.cons.injEq] at hTailEq
-        exact absurd hTailEq.1 (by decide)
+        rcases hHead with rfl | rfl
+        · exact absurd hTailEq.1 (by decide)
+        · exact absurd hTailEq.1 (by decide)
     · cases hCk : CatalogKey.parse (scopedProbe prefix_ nonce) with
       | none => rfl
       | some ck =>
@@ -1424,7 +1458,8 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
         have hEqParts := congrArg SlashPath.split hCkRender
         rw [CatalogKey.split_render hCkValid, hSplitProbe] at hEqParts
         have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
-        cases ck <;> simp only [CatalogKey.relParts, List.cons.injEq] at hTailEq <;>
-          exact absurd hTailEq.1 (by decide)
+        rcases hHead with rfl | rfl <;>
+          cases ck <;> simp only [CatalogKey.relParts, List.cons.injEq] at hTailEq <;>
+            exact absurd hTailEq.1 (by decide)
 
 end Terrane.Format.Keys
