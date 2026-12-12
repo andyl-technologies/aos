@@ -4,10 +4,6 @@ import json
 import shlex
 
 
-def read_json(path):
-    return json.loads(target.succeed(f"{COREUTILS}/cat {shlex.quote(path)}"))
-
-
 def read_identity(path, projection):
     return json.loads(
         target.succeed(
@@ -35,8 +31,8 @@ target.wait_for_unit("aos-activate.service", timeout=300)
 target.wait_for_unit("aos-image-boot-commit.service", timeout=300)
 target.succeed("systemctl is-active multi-user.target")
 
-held = read_json(f"{INTERRUPTION_STATE}/held-event.json")
-resumed = read_json(f"{INTERRUPTION_STATE}/resumed-event.json")
+held = guest_read_json(target, f"{INTERRUPTION_STATE}/held-event.json", coreutils=COREUTILS)
+resumed = guest_read_json(target, f"{INTERRUPTION_STATE}/resumed-event.json", coreutils=COREUTILS)
 assert held["sequence"] == "initrd-first-effect", held
 assert resumed["sequence"] == held["sequence"], resumed
 assert held["event"]["schema"] == "aos.activation.boundary", held

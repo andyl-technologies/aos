@@ -63,6 +63,8 @@ in {
       SETPRIV = ${builtins.toJSON "${pkgs.util-linux}/bin/setpriv"}
       HOST_ACTIVATOR = ${builtins.toJSON hostActivatorUnit}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_nix-daemon-helpers.py
     + "\n";
 }

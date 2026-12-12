@@ -1,7 +1,6 @@
 # Fleet test script extracted from tests/fleet/config-image-generation-axes.nix.
-# Embedded via builtins.readFile after fixture and tool path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and tool path exports.
 
-import base64
 import json
 import re
 import textwrap
@@ -11,7 +10,7 @@ IMAGE_STATE = "/var/lib/profiles/image/state.json"
 
 
 def image_state(machine):
-    return json.loads(machine.succeed(f"cat {IMAGE_STATE}"))
+    return guest_read_json(machine, IMAGE_STATE)
 
 
 def current_config(machine):
@@ -19,8 +18,8 @@ def current_config(machine):
         f"{RUNTIME} deployment-current --profile {PROFILE} --committed-during-recovery"
     ))["generation"]
     assert isinstance(number, int) and number > 0, number
-    marker = json.loads(machine.succeed(f"cat {PROFILE}/gen-{number}/native-deployment.json"))
-    descriptor = json.loads(machine.succeed(f"cat {PROFILE}/gen-{number}/evaluation.json"))
+    marker = guest_read_json(machine, f"{PROFILE}/gen-{number}/native-deployment.json")
+    descriptor = guest_read_json(machine, f"{PROFILE}/gen-{number}/evaluation.json")
     assert marker["profile_generation"] == number, marker
     assert descriptor["schema"] == "aos.package.evaluation-input", descriptor
     return {"current": number, "marker": marker, "descriptor": descriptor}, {"number": number, **marker, **descriptor}
@@ -28,10 +27,8 @@ def current_config(machine):
 
 def generation_attestation(machine, number):
     machine.succeed("systemctl restart aos-image-boot-commit.service", timeout=300)
-    record = json.loads(machine.succeed(
-        f"cat {PROFILE}/gen-{number}/gen-attestation.json"
-    ))
-    marker = json.loads(machine.succeed(f"cat {PROFILE}/gen-{number}/native-deployment.json"))
+    record = guest_read_json(machine, f"{PROFILE}/gen-{number}/gen-attestation.json")
+    marker = guest_read_json(machine, f"{PROFILE}/gen-{number}/native-deployment.json")
     assert record["schema"] == "aos.package.generation-attestation", record
     assert record["profile_generation"] == number, record
     assert record["sequence"] == marker["sequence"] and record["content"] == marker["content"], record
@@ -91,9 +88,8 @@ initial_attestation = generation_attestation(target, initial["number"])
 running_initial = next(record for record in image_state(target)["generations"] if record["number"] == 1)
 assert initial["library"].startswith(running_initial["module_library"]["store_path"] + "/"), (initial, running_initial)
 
-encoded = base64.b64encode(SECOND_SOURCE.encode()).decode()
 target.succeed("mkdir -p /run/config-axis-two")
-target.succeed(f"printf '%s' {encoded} | base64 -d > /run/config-axis-two/host.nix")
+guest_write_file(target, "/run/config-axis-two/host.nix", SECOND_SOURCE)
 image_before_switch = image_state(target)
 boot_before_switch = target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
 target.succeed(
@@ -191,15 +187,14 @@ registry.succeed(textwrap.dedent(f"""
     echo "$PUBKEY" > /tmp/sysreg-pubkey
 """), timeout=1200)
 
-publication = json.loads(registry.succeed("cat /tmp/publish.json"))
+publication = guest_read_json(registry, "/tmp/publish.json")
 images = publication.get("images", [])
 assert len(images) == 1, images
 contract = images[0]["delivery"]["artifact_contract"]
 assert contract["schema"] == "aos.image.metadata/v1", contract
 assert contract["document"]["store_path"] == CANDIDATE_IMAGE_INFO, contract
 assert contract["artifacts"]["store_path"] == CANDIDATE_IMAGE, contract
-metadata_bytes = registry.succeed(f"cat '{CANDIDATE_IMAGE_INFO}'")
-metadata = json.loads(metadata_bytes)
+metadata = guest_read_json(registry, CANDIDATE_IMAGE_INFO)
 assert metadata["schema_version"] == contract["schema"], metadata
 digest = registry.succeed(f"{COREUTILS_PKG}/bin/sha256sum '{CANDIDATE_IMAGE_INFO}'").split()[0]
 assert digest == contract["document"]["sha256"], contract

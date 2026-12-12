@@ -1,7 +1,6 @@
 # Fleet test script extracted from tests/fleet/runtime-module-composition.nix.
 # Embedded via builtins.readFile after transport helpers and tool path exports.
 
-import base64
 import hashlib
 import json
 import shlex
@@ -19,14 +18,10 @@ RECOVERY_FINDINGS = {}
 NATIVE_IDENTITY_FIELDS = ("transaction", "effect", "revision", "action", "journal_sequence")
 
 
+# Bound to `runtime` because tests/fleet/ability-crucible-baseline.nix appends
+# assertions that call `read_json(...)` directly.
 def read_json(path):
-    return json.loads(runtime.succeed(f"{COREUTILS}/cat {shlex.quote(path)}"))
-
-
-def write_file(path, content):
-    encoded = base64.b64encode(content.encode()).decode()
-    runtime.succeed(f"printf '%s' {shlex.quote(encoded)} | {COREUTILS}/base64 -d > {shlex.quote(path)}")
-    runtime.succeed(f"{COREUTILS}/chmod 0600 {shlex.quote(path)}")
+    return guest_read_json(runtime, path, coreutils=COREUTILS)
 
 
 def write_canonical(path, value):
@@ -268,10 +263,16 @@ services_source = """{
   k3s.enable = false;
   aos.tests.advisoryReport = {enable = true; label = "initial";};
 }"""
-write_file(f"{WORKTREE}/10-packages.nix", packages_source)
-write_file(f"{WORKTREE}/20-services.nix", services_source)
+guest_write_file(runtime, f"{WORKTREE}/10-packages.nix", packages_source, coreutils=COREUTILS, mode="0600")
+guest_write_file(runtime, f"{WORKTREE}/20-services.nix", services_source, coreutils=COREUTILS, mode="0600")
 if EXTRA_MODULE:
-    write_file(f"{WORKTREE}/30-instrumentation.nix", "{lib, ...}: {" + EXTRA_MODULE + "}")
+    guest_write_file(
+        runtime,
+        f"{WORKTREE}/30-instrumentation.nix",
+        "{lib, ...}: {" + EXTRA_MODULE + "}",
+        coreutils=COREUTILS,
+        mode="0600",
+    )
 initial_generation = current_generation()
 apply("preview", dry_run=True)
 assert current_generation() == initial_generation
@@ -307,7 +308,13 @@ assert len(advisory_dispatches(report_effect, initial_dispatch_revision)) == 1
 
 def select_response(response):
     source = services_source.replace('body = "nginx-runtime";', 'body = ' + json.dumps(response) + ';')
-    write_file(f"{WORKTREE}/20-services.nix", source.replace('label = "initial";', 'label = "updated";'))
+    guest_write_file(
+        runtime,
+        f"{WORKTREE}/20-services.nix",
+        source.replace('label = "initial";', 'label = "updated";'),
+        coreutils=COREUTILS,
+        mode="0600",
+    )
 
 
 process_id = runtime.succeed(f"{SYSTEMCTL} show --property=MainPID --value nginx.service").strip()
@@ -342,7 +349,13 @@ assert len(advisory_dispatches(report_effect, initial_dispatch_revision)) == 1
 # Admission rejects an invalid ordinary module before publishing a new
 # generation or mutating the running service and its configuration.
 prior_generation = current_generation()
-write_file(f"{WORKTREE}/99-invalid.nix", '{ aos.services.nginx.virtualHosts.runtime.listen = [70000]; }')
+guest_write_file(
+    runtime,
+    f"{WORKTREE}/99-invalid.nix",
+    '{ aos.services.nginx.virtualHosts.runtime.listen = [70000]; }',
+    coreutils=COREUTILS,
+    mode="0600",
+)
 runtime.fail(f"{APM} switch --worktree {WORKTREE} --eval-root /var/lib/aos/runtime-evaluations/rejected", timeout=600)
 assert current_generation() == prior_generation
 check_services("nginx-runtime-reloaded")
@@ -367,7 +380,13 @@ assert_payloads_immutable()
 # identity alone, so clearing the fault still leaves this intent unknown.
 prior_generation = current_generation()
 runtime.succeed(f"{COREUTILS}/install -d -m 0755 /run/systemd/system/nginx.service.d")
-write_file("/run/systemd/system/nginx.service.d/99-fail-reload.conf", f"[Service]\nExecReload=\nExecReload={COREUTILS}/false\n")
+guest_write_file(
+    runtime,
+    "/run/systemd/system/nginx.service.d/99-fail-reload.conf",
+    f"[Service]\nExecReload=\nExecReload={COREUTILS}/false\n",
+    coreutils=COREUTILS,
+    mode="0600",
+)
 runtime.succeed(f"{SYSTEMCTL} daemon-reload")
 select_response("nginx-runtime-failed-reload")
 runtime.fail(f"{APM} switch --worktree {WORKTREE} --eval-root /var/lib/aos/runtime-evaluations/failed-reload", timeout=1200)

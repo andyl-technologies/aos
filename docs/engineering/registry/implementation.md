@@ -47,7 +47,7 @@ All handlers live under `crates/registry/aos-registry-authoring/src/registry_ops
 |---|---|
 | `apr create` | `lifecycle.rs` |
 | `apr keys ...`, `apr trust ...` | `trust.rs` |
-| `apr publish` | `publish.rs` |
+| `apr publish` | `publish/` |
 | `apr commit`, `apr push` | `workflow/` |
 | `apr store ...` | `store_commands.rs` |
 | `apr tag`, `apr sign` | `tags.rs` |

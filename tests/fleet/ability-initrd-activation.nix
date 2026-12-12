@@ -135,6 +135,8 @@ in {
         initrd = selectedInitrd.scope;
       }}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_ability-initrd-activation.py
     + import ./_bootcommit-retry-check.nix {
       inherit lib pkgs;

@@ -1,8 +1,5 @@
 # Fleet test script extracted from tests/fleet/kubelet-runtime-config.nix.
-# Embedded via builtins.readFile after tool and store path exports.
-
-import base64
-import json
+# Embedded via builtins.readFile after _guest_fs_common.py and tool path exports.
 
 CACHE = "/var/cache/aos-kubelet-runtime-test"
 
@@ -11,11 +8,6 @@ def generation():
     return int(node.succeed(
         f"{JQ} -er '.current' /var/lib/profiles/system/state.json"
     ).strip())
-
-
-def write_file(path, contents):
-    encoded = base64.b64encode(contents.encode()).decode()
-    node.succeed(f"printf '%s' '{encoded}' | base64 -d > '{path}'")
 
 
 def apply(root):
@@ -44,9 +36,7 @@ def assert_running(node_name, max_pods):
         f"{GREP} -qx 'KUBELET_NODE_NAME={node_name}' "
         "/etc/aos/packages/kubelet/runtime.env"
     )
-    config = json.loads(node.succeed(
-        "cat /etc/aos/packages/kubelet/config.json"
-    ))
+    config = guest_read_json(node, "/etc/aos/packages/kubelet/config.json")
     assert config["maxPods"] == max_pods, config
     assert config["registerNode"] is False, config
     assert config["authentication"]["webhook"]["enabled"] is False, config
@@ -77,7 +67,7 @@ module = """{
   };
 }
 """
-write_file("/run/kubelet-runtime/10-runtime.nix", module)
+guest_write_file(node, "/run/kubelet-runtime/10-runtime.nix", module)
 node.succeed(f"{APM} config add /run/kubelet-runtime/10-runtime.nix")
 
 node.succeed(
@@ -111,7 +101,7 @@ node.succeed(
 assert_running("standalone-a", 42)
 
 invalid = module.replace("maxPods = 42;", "maxPods = 0;")
-write_file("/run/kubelet-runtime/invalid.nix", invalid)
+guest_write_file(node, "/run/kubelet-runtime/invalid.nix", invalid)
 node.succeed(
     f"{APM} config replace 10-runtime.nix /run/kubelet-runtime/invalid.nix"
 )
@@ -127,7 +117,7 @@ node.succeed(f"{APM} config discard")
 replacement = module.replace("standalone-a", "standalone-b").replace(
     "maxPods = 42;", "maxPods = 64;"
 )
-write_file("/run/kubelet-runtime/replacement.nix", replacement)
+guest_write_file(node, "/run/kubelet-runtime/replacement.nix", replacement)
 node.succeed(
     f"{APM} config replace 10-runtime.nix "
     "/run/kubelet-runtime/replacement.nix"

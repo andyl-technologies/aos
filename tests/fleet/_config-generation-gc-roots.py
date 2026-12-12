@@ -4,7 +4,6 @@ Tool path constants (`APM`, `AOS`, `CORE`, `FIND`, `MOUNTPOINT`, `NIX_STORE`)
 and the `target` VM handle are bound by the Nix preamble and test driver.
 """
 
-import base64
 import json
 import shlex
 
@@ -14,10 +13,6 @@ PROFILE = "/var/lib/profiles/system"
 def current_generation():
     link = target.succeed(f"{CORE}/readlink {PROFILE}/current").strip()
     return int(link.rsplit("gen-", 1)[1])
-
-
-def read_json(path):
-    return json.loads(target.succeed(f"{CORE}/cat {shlex.quote(path)}"))
 
 
 def diagnostic(number):
@@ -31,7 +26,9 @@ def diagnostic(number):
 
 
 def descriptor(number):
-    document = read_json(f"{PROFILE}/gen-{number}/evaluation.json")
+    document = guest_read_json(
+        target, f"{PROFILE}/gen-{number}/evaluation.json", coreutils=CORE
+    )
     assert document["schema"] == "aos.package.evaluation-input", document
     return document
 
@@ -56,11 +53,8 @@ def switch(value):
         + json.dumps(value + "\n")
         + "; }; }\n"
     )
-    payload = base64.b64encode(module.encode()).decode()
-    target.succeed(
-        f"{CORE}/mkdir -m 0700 {worktree}; "
-        f"printf '%s' {payload} | {CORE}/base64 -d > {worktree}/configuration.nix"
-    )
+    target.succeed(f"{CORE}/mkdir -m 0700 {worktree}")
+    guest_write_file(target, f"{worktree}/configuration.nix", module, coreutils=CORE)
     target.succeed(
         f"{APM} switch --worktree {worktree} --eval-root {worktree}-evaluation",
         timeout=300,
@@ -135,7 +129,9 @@ assert_retained_inputs(fourth)
 target.succeed(f"test ! -e {shlex.quote(pruned_source)}")
 target.fail(f"{NIX_STORE} --query --hash {shlex.quote(pruned_source)}")
 
-image_state = read_json("/var/lib/profiles/image/state.json")
+image_state = guest_read_json(
+    target, "/var/lib/profiles/image/state.json", coreutils=CORE
+)
 running = next(
     image for image in image_state["generations"] if image["number"] == image_state["running"]
 )

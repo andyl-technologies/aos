@@ -1,7 +1,6 @@
 # Fleet helper functions extracted from tests/fleet/_nix-daemon-test.nix.
-# Embedded via builtins.readFile after tool and store path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and tool path exports.
 
-import base64
 import json
 import shlex
 
@@ -43,9 +42,10 @@ def report_failure():
             print(f"Lifecycle diagnostic failed: {error}")
 
 
+# Bound to `builder` because tests/fleet/_nix-daemon-lifecycle.py calls
+# `write_file(...)` directly.
 def write_file(path, text):
-    encoded = base64.b64encode(text.encode()).decode()
-    builder.succeed(f"printf '%s' '{encoded}' | base64 -d > '{path}'")
+    guest_write_file(builder, path, text)
 
 
 JOURNAL_PROJECTION = """{

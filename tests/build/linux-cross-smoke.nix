@@ -83,66 +83,21 @@ in
       phases = [
         {
           name = "build-and-verify";
-          script = ''
-            mkdir -p "$out/bin"
-
-            printf '%s\n' \
-              '#include <stdio.h>' \
-              'int main(void) { return puts("aos Linux C cross smoke") < 0; }' \
-              > smoke.c
-            "$CC" smoke.c -o "$out/bin/aos-linux-c-smoke"
-
-            printf '%s\n' \
-              '#include <iostream>' \
-              'int main() { std::cout << "aos Linux C++ cross smoke\\n"; return 0; }' \
-              > smoke.cc
-            "$CXX" smoke.cc -o "$out/bin/aos-linux-cxx-smoke"
-            "$CC" -fuse-ld=gold smoke.c -o "$out/bin/aos-linux-gold-smoke"
-
-            for executable in \
-              "$out/bin/aos-linux-c-smoke" \
-              "$out/bin/aos-linux-cxx-smoke" \
-              "$out/bin/aos-linux-gold-smoke"; do
-              ${cross.stdenv.binutils}/bin/readelf -h "$executable" | grep -Fq 'Machine:                           AArch64'
-              ${cross.stdenv.binutils}/bin/readelf -l "$executable" | grep -Fq '${cross.stdenv.glibc}/lib/${cross.stdenv.hostPlatform.dynamicLinker}'
-            done
-
-            ${cross.stdenv.binutils}/bin/${cross.stdenv.hostPlatform.config}-ld.gold --version | grep -Fq 'GNU gold'
-
-            ${cross.stdenv.binutils}/bin/readelf -d "$out/bin/aos-linux-cxx-smoke" | grep -Fq 'Shared library: [libstdc++.so.6]'
-            ${cross.stdenv.binutils}/bin/readelf -d "$out/bin/aos-linux-cxx-smoke" | grep -Fq '${compilerRuntimeDirectory}'
-
-            for package in ${targetBash} ${targetCoreutils}; do
-              grep -Fx '${targetSystem}' "$package/nix-support/aos-target-platform"
-            done
-            for executable in ${targetBash}/bin/bash ${targetCoreutils}/bin/coreutils; do
-              ${cross.stdenv.binutils}/bin/readelf -h "$executable" | grep -Fq 'Machine:                           AArch64'
-            done
-
-            grep -Fx 'package fixup preserved' ${customFixup}/custom-fixup
-            shared_sections=$(${cross.stdenv.binutils}/bin/readelf -S ${sharedFixup}/bin/shared-fixup)
-            case "$shared_sections" in
-              *.debug_info*)
-                echo 'shared cross fixup retained debug sections' >&2
-                exit 1
-                ;;
-            esac
-            for archive in \
-              ${defaultFixup}/libdefault-fixup.a \
-              ${sharedFixup}/libshared-fixup.a; do
-              archive_sections=$(${cross.stdenv.binutils}/bin/readelf -S "$archive")
-              case "$archive_sections" in
-                *.debug_info*)
-                  echo "cross fixup retained debug sections in $archive" >&2
-                  exit 1
-                  ;;
-              esac
-              if grep -aFq '${cross.stdenv.gcc}' "$archive"; then
-                echo "cross fixup retained compiler reference in $archive" >&2
-                exit 1
-              fi
-            done
-          '';
+          script =
+            ''
+              READELF=${pkgs.lib.escapeShellArg "${cross.stdenv.binutils}/bin/readelf"}
+              DYNAMIC_LINKER=${pkgs.lib.escapeShellArg "${cross.stdenv.glibc}/lib/${cross.stdenv.hostPlatform.dynamicLinker}"}
+              LD_GOLD=${pkgs.lib.escapeShellArg "${cross.stdenv.binutils}/bin/${cross.stdenv.hostPlatform.config}-ld.gold"}
+              COMPILER_RUNTIME_DIR=${pkgs.lib.escapeShellArg compilerRuntimeDirectory}
+              TARGET_BASH=${pkgs.lib.escapeShellArg "${targetBash}"}
+              TARGET_COREUTILS=${pkgs.lib.escapeShellArg "${targetCoreutils}"}
+              TARGET_SYSTEM=${pkgs.lib.escapeShellArg targetSystem}
+              CUSTOM_FIXUP=${pkgs.lib.escapeShellArg "${customFixup}"}
+              SHARED_FIXUP=${pkgs.lib.escapeShellArg "${sharedFixup}"}
+              DEFAULT_FIXUP=${pkgs.lib.escapeShellArg "${defaultFixup}"}
+              CROSS_GCC=${pkgs.lib.escapeShellArg "${cross.stdenv.gcc}"}
+            ''
+            + builtins.readFile ./_linux-cross-smoke.sh;
         }
       ];
     }

@@ -32,5 +32,7 @@
       MOUNTPOINT = ${builtins.toJSON "${pkgs.util-linux}/bin/mountpoint"}
       NIX_STORE = ${builtins.toJSON "${pkgs.nix}/bin/nix-store"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_config-generation-gc-roots.py;
 }

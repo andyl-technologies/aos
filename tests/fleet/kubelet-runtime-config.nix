@@ -42,5 +42,7 @@ in {
       GREP = ${builtins.toJSON "${pkgs.grep}/bin/grep"}
       JQ = ${builtins.toJSON "${pkgs.jq}/bin/jq"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_kubelet-runtime-config.py;
 }
