@@ -61,14 +61,15 @@ pub async fn finalize_image_set(
     mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
 ) -> Result<FinalizedImageOutputV1> {
     assembly.validate()?;
-    if !work.is_absolute() || work.symlink_metadata().is_ok() {
+    if !work.is_absolute() || tokio::fs::symlink_metadata(work).await.is_ok() {
         bail!("finalizer work path must be a new absolute path");
     }
-    fs::create_dir(work)
+    tokio::fs::create_dir(work)
+        .await
         .with_context(|| format!("creating private finalizer work path {}", work.display()))?;
-    fs::set_permissions(work, fs::Permissions::from_mode(0o700))?;
+    tokio::fs::set_permissions(work, fs::Permissions::from_mode(0o700)).await?;
 
-    let prepared_work = create_stage(work, "filesystem-stage")?;
+    let prepared_work = create_stage(work, "filesystem-stage").await?;
     let prepared = prepare_filesystems(
         assembly_root,
         assembly,
@@ -79,7 +80,7 @@ pub async fn finalize_image_set(
     )
     .await?;
 
-    let efi_work = create_stage(work, "efi-stage")?;
+    let efi_work = create_stage(work, "efi-stage").await?;
     let efi = build_signed_efi_artifacts(
         assembly_root,
         assembly,
@@ -91,7 +92,7 @@ pub async fn finalize_image_set(
     )
     .await?;
 
-    let disk_work = create_stage(work, "disk-stage")?;
+    let disk_work = create_stage(work, "disk-stage").await?;
     let mkfs_vfat = pin_tool(
         assembly,
         "mkfs_vfat",
@@ -105,7 +106,7 @@ pub async fn finalize_image_set(
     )
     .await?;
 
-    let format_work = create_stage(work, "format-stage")?;
+    let format_work = create_stage(work, "format-stage").await?;
     let zstd = pin_tool(assembly, "zstd", &format_work, &mut resolve_owner_nar_hash)?;
     let qemu_img = pin_tool(
         assembly,
@@ -124,7 +125,7 @@ pub async fn finalize_image_set(
     )
     .await?;
 
-    let bundle_work = create_stage(work, "bundle-stage")?;
+    let bundle_work = create_stage(work, "bundle-stage").await?;
     let tar = pin_tool(assembly, "tar", &bundle_work, &mut resolve_owner_nar_hash)?;
     let bundle_zstd = pin_tool(assembly, "zstd", &bundle_work, &mut resolve_owner_nar_hash)?;
     let openssl = pin_tool(
@@ -134,14 +135,21 @@ pub async fn finalize_image_set(
         &mut resolve_owner_nar_hash,
     )?;
     let bundle_inputs = bundle_work.join("inputs");
-    fs::create_dir(&bundle_inputs)?;
+    tokio::fs::create_dir(&bundle_inputs).await?;
     let secure_boot_certificate = bundle_inputs.join("secure-boot-db.crt");
-    VerifiedInput::open(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::SecureBootCertificate,
-    )?
-    .copy_new(&secure_boot_certificate)?;
+    let cert_assembly_root = assembly_root.to_path_buf();
+    let cert_assembly = assembly.clone();
+    let cert_dest = secure_boot_certificate.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        VerifiedInput::open(
+            &cert_assembly_root,
+            &cert_assembly,
+            AssemblyFileKind::SecureBootCertificate,
+        )?
+        .copy_new(&cert_dest)
+    })
+    .await
+    .context("joining secure-boot certificate copy task")??;
     let sealed = seal_image_artifacts(&SealImageRequest {
         assembly_root,
         assembly,
@@ -161,8 +169,8 @@ pub async fn finalize_image_set(
 
     let final_root = work.join("finalized");
     let artifacts_root = final_root.join("artifacts");
-    fs::create_dir(&final_root)?;
-    fs::create_dir(&artifacts_root)?;
+    tokio::fs::create_dir(&final_root).await?;
+    tokio::fs::create_dir(&artifacts_root).await?;
     // Both slot identities need their authenticated PCR evidence during OTA
     // staging, even though the initial disk boots only slot A.
     for (name, source) in [
@@ -171,7 +179,7 @@ pub async fn finalize_image_set(
         ("uki-b.efi.measurement", &efi.measurement_b.measurement),
         ("uki-b.efi.measurement.sig", &efi.measurement_b.signature),
     ] {
-        fs::copy(source, artifacts_root.join(name))?;
+        tokio::fs::copy(source, artifacts_root.join(name)).await?;
     }
     let logical_digest = formats.logical_disk_sha256;
     let mut artifacts = Vec::new();
@@ -256,9 +264,14 @@ pub async fn finalize_image_set(
     ] {
         let relative = BundlePath::parse(format!("artifacts/{name}"))?;
         let destination = final_root.join(relative.as_str());
-        fs::rename(source, &destination)
+        tokio::fs::rename(source, &destination)
+            .await
             .with_context(|| format!("installing finalized artifact {}", destination.display()))?;
-        let (size_bytes, sha256) = digest_regular_file(&destination)?;
+        let digest_path = destination.clone();
+        let (size_bytes, sha256) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&digest_path))
+                .await
+                .context("joining finalized artifact digest task")??;
         artifacts.push(FinalizedImageArtifactV1 {
             id: id.to_owned(),
             kind,
@@ -286,10 +299,11 @@ pub async fn finalize_image_set(
     write_new_synced(
         &final_root.join("unsigned-image-assembly.json"),
         &canonical::to_vec(assembly)?,
-    )?;
+    )
+    .await?;
     let manifest = final_root.join("finalized-image-set.json");
-    write_new_synced(&manifest, &canonical::to_vec(&image_set)?)?;
-    fs::File::open(&final_root)?.sync_all()?;
+    write_new_synced(&manifest, &canonical::to_vec(&image_set)?).await?;
+    tokio::fs::File::open(&final_root).await?.sync_all().await?;
 
     Ok(FinalizedImageOutputV1 {
         root: final_root,
@@ -298,9 +312,9 @@ pub async fn finalize_image_set(
     })
 }
 
-fn create_stage(work: &Path, name: &str) -> Result<PathBuf> {
+async fn create_stage(work: &Path, name: &str) -> Result<PathBuf> {
     let stage = work.join(name);
-    fs::create_dir(&stage)?;
+    tokio::fs::create_dir(&stage).await?;
     Ok(stage)
 }
 
@@ -317,15 +331,16 @@ fn pin_tool(
     )
 }
 
-fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
+async fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
 
-    let mut file = fs::OpenOptions::new()
+    let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+        .open(path)
+        .await?;
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
     Ok(())
 }
 

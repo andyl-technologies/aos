@@ -118,15 +118,24 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         materialize_container_stage(args, projected.root(), &projection, &bundle)?;
     }
     let _stage_lock = if args.stage_only || args.staged_upload.is_some() {
-        let output = args.staged_upload.as_deref().unwrap_or(&args.output);
-        std::fs::create_dir_all(output)?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(output.join(".stage.lock"))?;
-        lock.try_lock()
-            .context("another process is updating or finalizing this candidate")?;
+        let output = args
+            .staged_upload
+            .as_deref()
+            .unwrap_or(&args.output)
+            .to_path_buf();
+        let lock = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+            std::fs::create_dir_all(&output)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(output.join(".stage.lock"))?;
+            lock.try_lock()
+                .context("another process is updating or finalizing this candidate")?;
+            Ok(lock)
+        })
+        .await
+        .context("joining stage lock task")??;
         Some(lock)
     } else {
         None
@@ -151,14 +160,15 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
     }
 
     if let (Some(revision), Some(output)) = (&stage, args.staged_upload.as_deref()) {
-        persist_stage_record(
-            output,
-            &StageRecord {
+        persist_stage_record_async(
+            output.to_path_buf(),
+            StageRecord {
                 revision: revision.clone(),
                 state: StageState::Releasing,
                 released_version: None,
             },
-        )?;
+        )
+        .await?;
     }
     let receipt = if reused {
         verify_existing_publication(client.as_ref(), &projected, &bundle).await?
@@ -176,14 +186,15 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
     };
     client.verify_identity().await?;
     if let (Some(revision), Some(output)) = (&stage, args.staged_upload.as_deref()) {
-        persist_stage_record(
-            output,
-            &StageRecord {
+        persist_stage_record_async(
+            output.to_path_buf(),
+            StageRecord {
                 revision: revision.clone(),
                 state: StageState::Released,
                 released_version: Some(revision.release_id.clone()),
             },
-        )?;
+        )
+        .await?;
     }
 
     let view = verify_publication_receipt(plan, destination, &receipt, &receipt_keys)?;
@@ -212,14 +223,20 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
             },
         },
     )?;
-    journal::persist_tree(
-        &args.output,
-        &[
-            ("receipt.json", &receipt.bytes),
-            ("release-journal.jsonl", &successor),
-        ],
-        "publication",
-    )?;
+    let output_dir = args.output.clone();
+    let receipt_bytes = receipt.bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        journal::persist_tree(
+            &output_dir,
+            &[
+                ("receipt.json", &receipt_bytes),
+                ("release-journal.jsonl", &successor),
+            ],
+            "publication",
+        )
+    })
+    .await
+    .context("joining publication persistence task")??;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.publish-result/v1",
@@ -258,20 +275,21 @@ async fn run_stage_only(
     revision: &StageRevision,
     printer: &Printer,
 ) -> Result<()> {
-    persist_stage_record(
-        &args.output,
-        &StageRecord {
+    persist_stage_record_async(
+        args.output.clone(),
+        StageRecord {
             revision: revision.clone(),
             state: StageState::Draft,
             released_version: None,
         },
-    )?;
+    )
+    .await?;
     let staged = client
         .stage_surface(projected.root(), revision, printer)
         .await?;
     client.read_back(&staged.publication.objects).await?;
     client.verify_identity().await?;
-    persist_stage_record(&args.output, &staged.record)?;
+    persist_stage_record_async(args.output.clone(), staged.record.clone()).await?;
     let result = serde_json::json!({
         "schema_version": "aos.registry-staged-upload/v1",
         "destination": destination.name,
@@ -281,12 +299,16 @@ async fn run_stage_only(
         "operation_id": staged.publication.operation_id,
         "stage": staged.record,
     });
-    persist_stage_file(
-        &args.output.join("staged-upload.json"),
-        &canonical::to_vec(&result)?,
-    )?;
-    let prior_journal = capture::control_file(&args.journal, "release journal")?;
-    persist_stage_file(&args.output.join("release-journal.jsonl"), &prior_journal)?;
+    let output_dir = args.output.clone();
+    let journal_path = args.journal.clone();
+    let result_bytes = canonical::to_vec(&result)?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        persist_stage_file(&output_dir.join("staged-upload.json"), &result_bytes)?;
+        let prior_journal = capture::control_file(&journal_path, "release journal")?;
+        persist_stage_file(&output_dir.join("release-journal.jsonl"), &prior_journal)
+    })
+    .await
+    .context("joining staged upload persistence task")??;
     if !printer.json_if_active(&result) {
         printer.success(&format!(
             "Uploaded and verified candidate {} revision {} to {}",
@@ -294,6 +316,12 @@ async fn run_stage_only(
         ));
     }
     Ok(())
+}
+
+async fn persist_stage_record_async(output: std::path::PathBuf, record: StageRecord) -> Result<()> {
+    tokio::task::spawn_blocking(move || persist_stage_record(&output, &record))
+        .await
+        .context("joining stage record persistence task")?
 }
 
 /// Uploads a new publication, reads it back, and obtains its receipt.
@@ -368,7 +396,12 @@ async fn verify_existing_publication(
     projected: &ProjectedSurface,
     bundle: &VerifiedBundle,
 ) -> Result<SignedReceipt> {
-    let pinned = publication_from_root(projected.root(), &bundle.plan.registry)?;
+    let projected_root = projected.root().to_path_buf();
+    let registry = bundle.plan.registry.clone();
+    let pinned =
+        tokio::task::spawn_blocking(move || publication_from_root(&projected_root, &registry))
+            .await
+            .context("joining existing publication inventory task")??;
     let objects = pinned
         .request
         .objects

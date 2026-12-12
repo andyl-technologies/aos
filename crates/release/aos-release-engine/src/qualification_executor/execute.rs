@@ -5,9 +5,8 @@
 //! retained predecessor bundle.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -16,44 +15,70 @@ use aos_release_format::canonical;
 use aos_release_format::evidence::QualificationExecutorRequest;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
 
 use super::super::{capture, qualification_run};
 use super::registry::{ScenarioRegistry, select};
 use crate::options::ReleaseQualificationExecuteArgs;
 
+const MAX_QUALIFICATION_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()> {
     if !(1..=21_600).contains(&args.timeout_seconds) {
         bail!("scenario timeout must be between one second and six hours");
     }
-    let mut input = Vec::new();
-    std::io::stdin()
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_end(&mut input)?;
-    if input.len() > 16 * 1024 * 1024 {
-        bail!("qualification request exceeds its byte limit");
-    }
+    let input = tokio::task::spawn_blocking(|| {
+        aos_core::io::read_bounded(std::io::stdin(), MAX_QUALIFICATION_REQUEST_BYTES).map_err(
+            |error| match error {
+                aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("qualification request exceeds its byte limit")
+                }
+                aos_core::io::BoundedReadError::Io(source) => anyhow::Error::new(source),
+            },
+        )
+    })
+    .await
+    .context("joining qualification request reader task")??;
     canonical::require_canonical(&input, "qualification request")?;
     let request: QualificationExecutorRequest =
         canonical::from_slice(&input, "qualification request")?;
     request.validate()?;
     let case = &request.qualification_case;
-    let registry_bytes = capture::control_file(&args.scenarios, "scenario registry")?;
+    let scenarios_path = args.scenarios.clone();
+    let registry_bytes = tokio::task::spawn_blocking(move || {
+        capture::control_file(&scenarios_path, "scenario registry")
+    })
+    .await
+    .context("joining scenario registry reader task")??;
     let registry: ScenarioRegistry = canonical::from_slice(&registry_bytes, "scenario registry")?;
     let executable = select(&registry, &request)?;
-    aos_release_coordinator::signer::validate_signer_executable(Path::new(executable))?;
+    let executable_path = PathBuf::from(executable);
+    tokio::task::spawn_blocking(move || {
+        aos_release_coordinator::signer::validate_signer_executable(&executable_path)
+    })
+    .await
+    .context("joining scenario executable validation task")??;
 
-    fs::create_dir_all(&args.work_root)?;
+    tokio::fs::create_dir_all(&args.work_root).await?;
     // Keep the directory before starting any effects so errors never erase an
     // attempt. tempfile creates it with mode 0700 on Unix.
-    let directory = tempfile::Builder::new()
-        .prefix("attempt-")
-        .tempdir_in(&args.work_root)?
-        .keep();
-    fs::write(directory.join("request.json"), &input)?;
-    fs::write(directory.join("scenario-registry.json"), &registry_bytes)?;
+    let work_root = args.work_root.clone();
+    let directory = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        Ok(tempfile::Builder::new()
+            .prefix("attempt-")
+            .tempdir_in(&work_root)?
+            .keep())
+    })
+    .await
+    .context("joining attempt directory creation task")??;
+    tokio::fs::write(directory.join("request.json"), &input).await?;
+    tokio::fs::write(directory.join("scenario-registry.json"), &registry_bytes).await?;
     let attempt = async {
         if let Some(retained) = &request.retained_predecessor {
-            let captured = capture::bundle(Path::new(&retained.bundle_path))?;
+            let bundle_path = PathBuf::from(&retained.bundle_path);
+            let captured = tokio::task::spawn_blocking(move || capture::bundle(&bundle_path))
+                .await
+                .context("joining retained predecessor capture task")??;
             let trusted_keys = retained
                 .trusted_keys
                 .iter()
@@ -82,10 +107,11 @@ pub(super) async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()
             {
                 bail!("retained predecessor verification differs from the execution case");
             }
-            fs::write(
+            tokio::fs::write(
                 directory.join("predecessor-verification.json"),
                 canonical::to_vec(&summary)?,
-            )?;
+            )
+            .await?;
         }
 
         let client = aos_http::client::build_client(
@@ -110,19 +136,25 @@ pub(super) async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()
             .await?;
             objects.insert(object.artifact_id.clone(), path);
         }
-        fs::write(directory.join("objects.json"), canonical::to_vec(&objects)?)?;
+        tokio::fs::write(directory.join("objects.json"), canonical::to_vec(&objects)?).await?;
 
         let predecessor_directory = directory.join("predecessor");
         let mut predecessor_objects = BTreeMap::new();
         if request.retained_predecessor.is_some() {
-            fs::create_dir(&predecessor_directory)?;
+            tokio::fs::create_dir(&predecessor_directory).await?;
         }
         if let Some(retained) = &request.retained_predecessor {
             for object in &retained.objects {
                 let filename = Sha256Digest::of_bytes(object.artifact_id.as_bytes()).hex();
                 let path = predecessor_directory.join(&filename);
-                let captured =
-                    capture::copy_payload_file(Path::new(&object.source_path), &path, &filename)?;
+                let source_path = PathBuf::from(&object.source_path);
+                let dest_path = path.clone();
+                let relative = filename.clone();
+                let captured = tokio::task::spawn_blocking(move || {
+                    capture::copy_payload_file(&source_path, &dest_path, &relative)
+                })
+                .await
+                .context("joining predecessor payload copy task")??;
                 if captured.size_bytes != object.size_bytes || captured.sha256 != object.sha256 {
                     bail!(
                         "retained predecessor differs from the exact verified object {}",
@@ -132,10 +164,11 @@ pub(super) async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()
                 predecessor_objects.insert(object.artifact_id.clone(), path);
             }
         }
-        fs::write(
+        tokio::fs::write(
             directory.join("predecessor-objects.json"),
             canonical::to_vec(&predecessor_objects)?,
-        )?;
+        )
+        .await?;
         let response = qualification_run::invoke_scenario(
             Path::new(executable),
             Duration::from_secs(args.timeout_seconds),
@@ -144,7 +177,7 @@ pub(super) async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()
         )
         .await?;
         let bytes = canonical::to_vec(&response)?;
-        fs::write(directory.join("response.json"), &bytes)?;
+        tokio::fs::write(directory.join("response.json"), &bytes).await?;
         qualification_run::verify_executor_response(&request, &args.identity, &response)?;
         let observation = response
             .evidence
@@ -196,12 +229,12 @@ pub(super) async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()
         .and_then(|result| result);
     match result {
         Ok(bytes) => {
-            fs::write(directory.join("result"), b"passed\n")?;
+            tokio::fs::write(directory.join("result"), b"passed\n").await?;
             std::io::stdout().write_all(&bytes)?;
             Ok(())
         }
         Err(error) => {
-            fs::write(directory.join("failure.txt"), format!("{error:#}\n"))?;
+            tokio::fs::write(directory.join("failure.txt"), format!("{error:#}\n")).await?;
             Err(error).with_context(|| {
                 format!("qualification attempt retained at {}", directory.display())
             })
@@ -239,7 +272,11 @@ async fn download_object(
     path: &Path,
     resume: bool,
 ) -> Result<()> {
-    let mut file = File::options().create_new(true).write(true).open(path)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .await?;
     let mut size = 0_u64;
     let mut hash = Sha256::new();
 
@@ -305,13 +342,13 @@ async fn download_object(
             object.artifact_id
         );
     }
-    file.sync_all()?;
+    file.sync_all().await?;
     Ok(())
 }
 
 async fn write_response(
     mut response: reqwest::Response,
-    file: &mut File,
+    file: &mut tokio::fs::File,
     hash: &mut Sha256,
     total_size: &mut u64,
     expected_size: u64,
@@ -330,7 +367,7 @@ async fn write_response(
             bail!("download exceeds planned object size");
         }
         hash.update(&chunk);
-        file.write_all(&chunk)?;
+        file.write_all(&chunk).await?;
     }
     if response_size != expected_size {
         bail!("download response differs from its requested byte range");

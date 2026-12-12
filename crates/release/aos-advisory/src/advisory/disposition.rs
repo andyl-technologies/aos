@@ -19,11 +19,12 @@ use crate::scan::{
 };
 
 use super::inventory::{load_native_inventory, verify_component_integrity};
-use super::snapshot::{atomic_write_file, load_exceptions, load_snapshot, parse_osv_report};
+use super::snapshot::{
+    atomic_write_file, load_exceptions, load_snapshot, parse_osv_report, read_osv_report,
+};
 use super::{ADVISORY_DISPOSITION_V1, CalendarDate, MAX_EXCEPTION_DAYS};
 
 pub use aos_release_format::advisory::{AdvisoryDispositionV1, AdvisorySource};
-
 
 /// Summary emitted after generating a release advisory disposition artifact.
 #[derive(Clone, Debug, Serialize)]
@@ -196,8 +197,7 @@ pub async fn generate_disposition(
     ];
 
     if let Some(osv_path) = osv_report_path {
-        let osv_bytes = fs::read(osv_path)
-            .with_context(|| format!("reading OSV report {}", osv_path.display()))?;
+        let osv_bytes = read_osv_report(osv_path).await?;
         let osv_digest = Sha256Digest::of_bytes(&osv_bytes);
         let osv_findings = parse_osv_report(&osv_bytes)?;
         for finding in osv_findings {
@@ -445,4 +445,3 @@ fn load_canonical_sbom(path: &Path) -> Result<(SpdxDocument, Sha256Digest)> {
 fn require_utc(value: &str, label: &str) -> Result<SystemTime> {
     aos_release_format::validation::parse_utc_rfc3339(value, label)
 }
-

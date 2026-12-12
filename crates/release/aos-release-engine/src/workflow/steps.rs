@@ -132,7 +132,7 @@ impl Driver<'_> {
         let work = &self.session.work;
         let output = work.image_work(platform, system_variant);
         if let Some(parent) = output.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
         let signer_keys = [
             ("secure-boot-db", SignerRole::SecureBootDb),
@@ -373,7 +373,10 @@ impl Driver<'_> {
     async fn finalize(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;
-        let (signers, signature_shares) = if work.finalized_signing_request().is_file() {
+        let has_signing_request = tokio::fs::metadata(work.finalized_signing_request())
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        let (signers, signature_shares) = if has_signing_request {
             let tally = super::sign::observe_request_dir(
                 config,
                 &work.finalized_signing(),
@@ -388,7 +391,10 @@ impl Driver<'_> {
                 .collect();
             (signers, shares)
         } else {
-            (keys::threshold(config, SignerRole::ReleaseEvidence)?, Vec::new())
+            (
+                keys::threshold(config, SignerRole::ReleaseEvidence)?,
+                Vec::new(),
+            )
         };
 
         finalize::run(
@@ -475,7 +481,7 @@ impl Driver<'_> {
         let work = &session.work;
         let name = destination.name.as_str();
         let directory = work.phase(name, phase);
-        std::fs::create_dir_all(&directory)?;
+        tokio::fs::create_dir_all(&directory).await?;
 
         // The staging phase observes the staging surface; later phases the
         // destination's own publication.
@@ -660,12 +666,13 @@ impl Driver<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let signed = work.phase(name, Phase::Complete).join("signed");
+        let has_signed_qualification =
+            tokio::fs::metadata(signed.join("signed-qualification.json"))
+                .await
+                .is_ok_and(|metadata| metadata.is_file());
         let args = ReleaseChannelCompleteArgs {
             to: name.to_owned(),
-            qualification: signed
-                .join("signed-qualification.json")
-                .is_file()
-                .then_some(signed),
+            qualification: has_signed_qualification.then_some(signed),
             qualification_keys: keys::role_specs(config, SignerRole::Qualification)?,
             bundle: work.bundle(),
             journal: journal_path.clone(),

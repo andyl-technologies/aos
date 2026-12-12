@@ -140,7 +140,6 @@ pub fn load_exceptions_from_path(path: &Path) -> Result<AdvisoryExceptionsFile> 
     Ok(file)
 }
 
-
 pub(crate) fn is_lower_hex_sha1(value: &str) -> bool {
     aos_core::digest::is_lower_hex_len(value, 40)
 }
@@ -292,7 +291,6 @@ pub fn refresh_snapshot(
     })
 }
 
-
 /// Normalized vulnerability finding parsed from an external OSV JSON report.
 pub struct OsvFinding {
     pub ecosystem: String,
@@ -435,6 +433,23 @@ pub fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
     bail!("unrecognized OSV report structure: expected top-level `results` or `vulnerabilities`");
 }
 
+/// Upper bound for external OSV JSON report files loaded into memory.
+pub(crate) const MAX_OSV_REPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads an external OSV report off the async runtime with a strict regular-file cap.
+pub(crate) async fn read_osv_report(path: &Path) -> Result<Vec<u8>> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular(
+            &owned,
+            aos_fs::RegularReadOptions::nofollow(MAX_OSV_REPORT_BYTES),
+        )
+        .with_context(|| format!("reading OSV report {}", owned.display()))
+    })
+    .await
+    .context("joining OSV report reader task")?
+}
+
 /// Atomically writes `bytes` to `destination` with `0o644` permissions, creating parent directories.
 ///
 /// # Errors
@@ -455,4 +470,3 @@ pub fn atomic_write_file(destination: &Path, bytes: &[u8]) -> Result<()> {
     .with_context(|| format!("persisting {}", destination.display()))?;
     Ok(())
 }
-

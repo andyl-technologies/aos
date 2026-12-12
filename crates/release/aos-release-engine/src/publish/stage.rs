@@ -5,7 +5,6 @@
 //! paths, and verifies that resumed or finalized candidates match the exact
 //! signed release bundle and overlay.
 
-use std::io::Read as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -25,6 +24,9 @@ use crate::capture;
 use crate::options::ReleasePublishArgs;
 use crate::surface::SurfaceClient;
 use crate::verify::{VerifiedBundle, verified_bundle};
+
+/// Upper bound for a prepared mutable surface pointer loaded into a stage revision.
+const MAX_MUTABLE_POINTER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Builds or resumes the exact shared candidate revision from captured registry evidence.
 pub(super) async fn candidate_revision(
@@ -197,8 +199,8 @@ fn build_candidate_revision(
         .filter(|object| object.kind == "mutable_pointer")
     {
         let mut snapshot = snapshot_publication_object(&pinned.root, object)?;
-        let mut bytes = Vec::new();
-        snapshot.read_to_end(&mut bytes)?;
+        let bytes = aos_core::io::read_bounded(&mut snapshot, MAX_MUTABLE_POINTER_BYTES)
+            .with_context(|| format!("reading mutable pointer {}", object.path))?;
         publication.push(StagePointer {
             path: object.path.clone(),
             bytes,
@@ -304,7 +306,7 @@ pub(super) fn materialize_container_stage(
 }
 
 /// Verifies local candidate upload evidence against the current signed bundle and overlay.
-pub(in crate) fn inspect_staged_upload(args: &ReleasePublishArgs) -> Result<StageRecord> {
+pub(crate) fn inspect_staged_upload(args: &ReleasePublishArgs) -> Result<StageRecord> {
     let bundle = verified_bundle(&args.bundle, &args.trusted_keys)?;
     let additions = args
         .surface

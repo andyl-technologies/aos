@@ -34,13 +34,17 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::signing::exchange;
 use clap::{Parser, Subcommand};
+use rustix::fs::{Mode, OFlags, openat};
 
 use crate::config::SignerConfigV1;
 use crate::keys::LoadedKey;
+
+/// Upper bound for canonical JSON evidence payloads accepted by `sign-evidence`.
+const MAX_EVIDENCE_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(name = "aos-release-signer", version, about = None, long_about = None)]
@@ -132,16 +136,51 @@ fn sign_ed25519_batch(config: &SignerConfigV1) -> Result<()> {
     exchange::write_batch_response(&mut stdout, &responses)
 }
 
+fn read_evidence_payload(payload: &Path) -> Result<Vec<u8>> {
+    let descriptor = openat(
+        rustix::fs::CWD,
+        payload,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening payload {}", payload.display()))?;
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspecting payload {}", payload.display()))?;
+    if !metadata.is_file() {
+        bail!(
+            "evidence payload {} is not a regular file",
+            payload.display()
+        );
+    }
+    if metadata.len() > MAX_EVIDENCE_PAYLOAD_BYTES {
+        bail!(
+            "evidence payload {} exceeds the {MAX_EVIDENCE_PAYLOAD_BYTES}-byte limit",
+            payload.display()
+        );
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_EVIDENCE_PAYLOAD_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading payload {}", payload.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_EVIDENCE_PAYLOAD_BYTES {
+        bail!(
+            "evidence payload {} exceeds the {MAX_EVIDENCE_PAYLOAD_BYTES}-byte limit",
+            payload.display()
+        );
+    }
+    Ok(bytes)
+}
+
 fn sign_evidence(
     config: &SignerConfigV1,
     key_id: &str,
     payload: &Path,
     output: &Path,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
-    File::open(payload)
-        .with_context(|| format!("opening payload {}", payload.display()))?
-        .read_to_end(&mut bytes)?;
+    let bytes = read_evidence_payload(payload)?;
     let envelope = envelope::sign_evidence(config, key_id, &bytes)?;
 
     let mut file = File::options()
@@ -172,4 +211,37 @@ fn show(config: &SignerConfigV1) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn read_evidence_payload_accepts_regular_and_rejects_oversized_or_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let valid = dir.path().join("payload.json");
+        fs::write(&valid, br#"{"ok":true}"#)?;
+        assert_eq!(read_evidence_payload(&valid)?, br#"{"ok":true}"#);
+
+        let link = dir.path().join("payload-link.json");
+        symlink(&valid, &link)?;
+        assert!(read_evidence_payload(&link).is_err());
+
+        let oversized = dir.path().join("oversized.json");
+        let file = File::create(&oversized)?;
+        file.set_len(MAX_EVIDENCE_PAYLOAD_BYTES + 1)?;
+        let err = read_evidence_payload(&oversized)
+            .err()
+            .context("expected oversized payload to be rejected")?;
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected oversized payload error: {err:#}"
+        );
+        Ok(())
+    }
 }

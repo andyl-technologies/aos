@@ -5,10 +5,10 @@
 //! normal UKIs, recovery UKIs, and Authenticode-signed PE binaries.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use aos_release_format::digest::Sha256Digest;
 use aos_release_format::platform::Platform;
 use aos_release_format::signing::{
     SignatureAlgorithm, SignatureResponse, SignerRole, SigningContext, SigningOperation,
@@ -89,7 +89,7 @@ pub(super) async fn build_normal_uki(
     Vec<SignatureResponse>,
 )> {
     let operation = ctx.scratch.join(slot.name);
-    fs::create_dir(&operation)?;
+    tokio::fs::create_dir(&operation).await?;
 
     // ukify detects the kernel release and adds .uname even without an explicit
     // --uname argument. Measure those exact bytes alongside the supplied inputs;
@@ -113,7 +113,7 @@ pub(super) async fn build_normal_uki(
     .await?;
     let uname = operation.join("uname");
     extract_section(ctx.objcopy, &measurement_input, "uname", &uname).await?;
-    let uname = (uname.metadata()?.len() != 0).then_some(uname);
+    let uname = (tokio::fs::metadata(&uname).await?.len() != 0).then_some(uname);
 
     let pcr = sign_pcr_policy(
         ctx.assembly,
@@ -196,7 +196,7 @@ pub(super) async fn build_recovery_uki(
     slot: &UkiSlotInputs<'_>,
 ) -> Result<(PathBuf, SignatureResponse)> {
     let operation = ctx.scratch.join(slot.name);
-    fs::create_dir(&operation)?;
+    tokio::fs::create_dir(&operation).await?;
     let unsigned = operation.join("unsigned.efi");
     build_uki(
         ctx.ukify,
@@ -247,7 +247,11 @@ async fn build_uki(ukify: &PinnedTool, spec: &UkiBuildSpec<'_>) -> Result<()> {
     }
     command.push(option_path("--output=", spec.output));
     let _ = ukify.run(command, MAX_TOOL_STDOUT_BYTES).await?;
-    require_bounded_file(spec.output, spec.maximum_bytes)?;
+    let output_path = spec.output.to_path_buf();
+    let max_bytes = spec.maximum_bytes;
+    tokio::task::spawn_blocking(move || require_bounded_file(&output_path, max_bytes))
+        .await
+        .context("joining EFI size check task")??;
     Ok(())
 }
 
@@ -255,7 +259,7 @@ pub(super) async fn sign_pe(
     ctx: &UkiBuildContext<'_>,
     spec: &PeSignSpec<'_>,
 ) -> Result<SignatureResponse> {
-    let (_, payload_digest) = digest_regular_file(spec.unsigned)?;
+    let (_, payload_digest) = digest_regular_file_async(spec.unsigned).await?;
     let intent = ImageSigningIntent {
         assembly_policy_id: &ctx.assembly.signer_roles.secure_boot,
         role: SignerRole::SecureBootDb,
@@ -277,14 +281,18 @@ pub(super) async fn sign_pe(
         .transform(&request, spec.unsigned, spec.signed, ctx.maximum_bytes)
         .await?;
     verify_response_binding(&request, &response)?;
-    let (_, output_digest) = digest_regular_file(spec.signed)?;
-    let (_, certificate_digest) = digest_regular_file(ctx.certificate)?;
+    let (_, output_digest) = digest_regular_file_async(spec.signed).await?;
+    let (_, certificate_digest) = digest_regular_file_async(ctx.certificate).await?;
     if response.output_digest != Some(output_digest)
         || response.verification_material_digest != certificate_digest
     {
         bail!("Authenticode signer response differs from signed bytes or db certificate");
     }
-    verify_pe_machine(spec.signed, pe_machine(ctx.assembly.platform)?)?;
+    let signed_path = spec.signed.to_path_buf();
+    let expected_machine = pe_machine(ctx.assembly.platform)?;
+    tokio::task::spawn_blocking(move || verify_pe_machine(&signed_path, expected_machine))
+        .await
+        .context("joining PE machine verification task")??;
     let _ = ctx
         .sbverify
         .run(
@@ -297,6 +305,13 @@ pub(super) async fn sign_pe(
         )
         .await?;
     Ok(response)
+}
+
+async fn digest_regular_file_async(path: &Path) -> Result<(u64, Sha256Digest)> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || digest_regular_file(&owned))
+        .await
+        .context("joining file digest task")?
 }
 
 pub(super) fn pe_machine(platform: Platform) -> Result<&'static str> {
