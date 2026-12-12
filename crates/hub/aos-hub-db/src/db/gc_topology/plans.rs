@@ -12,10 +12,10 @@ use super::types::{
     ApplyCacheGcPlan, BeginCacheGcGeneration, CacheGcActionDependencyInput, CacheGcCoverageError,
     CacheGcPlanActionInput, CacheGcPlanActionView, CacheGcPlanObjectActionInput,
     CacheGcPlanObjectInput, CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord,
-    CreateCacheGcPlan, DELETE_CAPABILITY_MAX_AGE_SECS, cache_gc_manifest_digest, digest_text,
-    epoch_assertion_statement, epoch_update_statement, staged_cache_seeds, staged_store_closure,
-    validate_gc_policy, validate_optional_provider_version, validate_stable_key,
-    validate_store_hash,
+    CreateCacheGcPlan, DELETE_CAPABILITY_MAX_AGE_SECS, cache_gc_gen_staged_roots_config_key,
+    cache_gc_manifest_digest, digest_text, epoch_assertion_statement, epoch_update_statement,
+    staged_cache_seeds, staged_store_closure, validate_gc_policy,
+    validate_optional_provider_version, validate_stable_key, validate_store_hash,
 };
 
 impl Database {
@@ -1579,6 +1579,29 @@ impl Database {
         if input.cache_id <= 0 || input.expected_epoch < 0 {
             bail!("cache GC generation has invalid cache or epoch");
         }
+        // CACHE-6: freeze staged-release store roots at mark begin (under the
+        // expected epoch) so completion checks begin-time roots rather than
+        // querying live staged tables.
+        let staged_seed_rows = self
+            .backend
+            .query(
+                &format!(
+                    "SELECT DISTINCT staged_seed.cache_object_id
+                     FROM ({staged_seeds}) staged_seed
+                     ORDER BY staged_seed.cache_object_id",
+                    staged_seeds = staged_cache_seeds("?1", "?2"),
+                ),
+                &vals![input.cache_id, input.cutoff_at],
+            )
+            .await?;
+        let mut frozen_staged_roots = Vec::with_capacity(staged_seed_rows.len());
+        for row in staged_seed_rows {
+            frozen_staged_roots.push(row.get::<i64>(0)?);
+        }
+        let frozen_staged_roots_json = serde_json::to_string(&frozen_staged_roots)
+            .context("encoding frozen staged roots for cache GC generation")?;
+        let staged_roots_key =
+            cache_gc_gen_staged_roots_config_key(input.cache_id, &input.generation_id);
         let statements = vec![
             Statement::new(
                 "INSERT INTO cache_gc_generations
@@ -1692,6 +1715,12 @@ impl Database {
                 vals![input.cache_id, input.generation_id],
             )
             .unchecked(),
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                vals![staged_roots_key, frozen_staged_roots_json],
+            )
+            .unchecked(),
         ];
         self.backend.checked_batch(&statements).await
     }
@@ -1775,14 +1804,19 @@ impl Database {
 
     /// Publishes a mark generation if its captured cache inputs remain current.
     ///
-    /// Coverage failures remain attached and make destructive plan apply
-    /// impossible. Unmarked objects receive their first-unreferenced time once;
-    /// marked objects clear it.
+    /// Clean marks verify the frozen begin-time roots (including frozen staged
+    /// roots) and reference closure, stamp `unreferenced_since` on unmarked
+    /// objects, clear it on marked objects, and advance `cache_gc_heads`.
+    ///
+    /// Marks with recorded coverage errors (`cache_gc_generation_coverage_errors`)
+    /// complete in an unclean state under the same epoch guard without stamping
+    /// `unreferenced_since` or advancing `cache_gc_heads`, so they can never
+    /// support a GC plan or apply (`CACHE-6`).
     ///
     /// # Errors
     ///
-    /// Returns an error for a stale epoch/input generation, a terminal mark, or
-    /// database failure.
+    /// Returns an error for a stale epoch/input generation, missing marks when
+    /// no coverage errors are recorded, a terminal mark, or database failure.
     pub async fn complete_cache_gc_generation(
         &self,
         cache_id: i64,
@@ -1793,7 +1827,11 @@ impl Database {
         let Some(row) = self
             .backend
             .query_opt(
-                "SELECT cutoff_at FROM cache_gc_generations
+                "SELECT cutoff_at,
+                        (SELECT COUNT(*) FROM cache_gc_generation_coverage_errors coverage
+                         WHERE coverage.cache_id = cache_gc_generations.cache_id
+                           AND coverage.generation_id = cache_gc_generations.generation_id)
+                 FROM cache_gc_generations
                  WHERE cache_id = ?1 AND generation_id = ?2",
                 &vals![cache_id, generation_id],
             )
@@ -1802,15 +1840,65 @@ impl Database {
             bail!("cache GC generation not found");
         };
         let cutoff_at: i64 = row.get(0)?;
-        let statements = vec![
-            Statement::new(
-                format!(
-                    "UPDATE cache_gc_generations SET state = 'complete',
+        let staged_coverage_errors: i64 = row.get(1)?;
+        let frozen_staged_roots = self
+            .frozen_cache_gc_generation_staged_roots(cache_id, generation_id)
+            .await?;
+        let frozen_staged_count = i64::try_from(frozen_staged_roots.len())?;
+
+        // CACHE-6: when coverage errors were recorded on this mark generation,
+        // allow unclean completion under the begin-time epoch guard, but stamp
+        // nothing on `cache_objects` and do NOT advance `cache_gc_heads` so no
+        // plan or apply may consume this mark.
+        if staged_coverage_errors > 0 {
+            let unclean_statement = Statement::new(
+                "UPDATE cache_gc_generations SET state = 'complete',
                    scanned_object_count = (SELECT COUNT(*) FROM cache_objects
                      WHERE cache_id = ?1 AND lifecycle_state = 'active'),
                    root_count = (SELECT COUNT(*) FROM cache_gc_generation_roots
-                     WHERE cache_id = ?1 AND generation_id = ?2)
-                     + (SELECT COUNT(*) FROM ({staged_seeds}) staged_seed),
+                     WHERE cache_id = ?1 AND generation_id = ?2) + ?5,
+                   marked_object_count = (SELECT COUNT(*) FROM cache_gc_marks
+                     WHERE cache_id = ?1 AND generation_id = ?2),
+                   coverage_error_count = (SELECT COUNT(*)
+                     FROM cache_gc_generation_coverage_errors
+                     WHERE cache_id = ?1 AND generation_id = ?2),
+                   completed_at = ?3
+                 WHERE cache_id = ?1 AND generation_id = ?2 AND state = 'building'
+                   AND cutoff_at = ?4
+                   AND EXISTS (SELECT 1 FROM cache_gc_state state
+                     JOIN cache_gc_policies policy ON policy.cache_id = state.cache_id
+                     WHERE state.cache_id = ?1
+                       AND state.epoch = expected_epoch
+                       AND state.root_generation = root_generation
+                       AND state.object_graph_generation = object_graph_generation
+                       AND state.inventory_generation = inventory_generation
+                       AND state.topology_generation = topology_version
+                       AND policy.resource_version = gc_policy_version)
+                   AND EXISTS (SELECT 1
+                     FROM cache_gc_generation_coverage_errors coverage
+                     WHERE coverage.cache_id = ?1
+                       AND coverage.generation_id = ?2)
+                   AND NOT EXISTS (SELECT 1
+                     FROM cache_object_mutation_fences fence
+                     WHERE fence.cache_id = ?1 AND fence.state = 'active')",
+                vals![
+                    cache_id,
+                    generation_id,
+                    completed_at,
+                    cutoff_at,
+                    frozen_staged_count
+                ],
+            )
+            .expecting(1);
+            return self.backend.checked_batch(&[unclean_statement]).await;
+        }
+
+        let mut complete_sql = String::from(
+            "UPDATE cache_gc_generations SET state = 'complete',
+                   scanned_object_count = (SELECT COUNT(*) FROM cache_objects
+                     WHERE cache_id = ?1 AND lifecycle_state = 'active'),
+                   root_count = (SELECT COUNT(*) FROM cache_gc_generation_roots
+                     WHERE cache_id = ?1 AND generation_id = ?2) + ?5,
                    marked_object_count = (SELECT COUNT(*) FROM cache_gc_marks
                      WHERE cache_id = ?1 AND generation_id = ?2),
                    coverage_error_count = (SELECT COUNT(*)
@@ -1904,11 +1992,6 @@ impl Database {
                       AND mark.cache_object_id = object.id
                      WHERE root.cache_id = ?1 AND root.generation_id = ?2
                        AND (object.id IS NULL OR mark.cache_object_id IS NULL))
-                   AND NOT EXISTS ({staged_closure}
-                     SELECT 1 FROM retained
-                     WHERE NOT EXISTS (SELECT 1 FROM cache_gc_marks staged_mark
-                       WHERE staged_mark.cache_id = ?1 AND staged_mark.generation_id = ?2
-                         AND staged_mark.cache_object_id = retained.cache_object_id))
                    AND NOT EXISTS (
                      SELECT 1 FROM cache_gc_marks mark
                      JOIN cache_objects object ON object.id = mark.cache_object_id
@@ -1934,12 +2017,33 @@ impl Database {
                      WHERE mark.cache_id = ?1 AND mark.generation_id = ?2
                        AND (referenced.id IS NULL
                          OR referenced_mark.cache_object_id IS NULL))",
-                    staged_seeds = staged_cache_seeds("?1", "?4"),
-                    staged_closure = staged_store_closure("?1", "?4"),
-                ),
-                vals![cache_id, generation_id, completed_at, cutoff_at],
-            )
-            .expecting(1),
+        );
+        let mut complete_values = vals![
+            cache_id,
+            generation_id,
+            completed_at,
+            cutoff_at,
+            frozen_staged_count
+        ];
+        // Verify every begin-time frozen staged root is active and marked
+        // (reference closure over all marks is already verified above).
+        for (offset, staged_object_id) in frozen_staged_roots.iter().enumerate() {
+            let param = 6 + offset;
+            complete_sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM cache_objects staged_obj
+                    JOIN cache_gc_marks staged_mark
+                      ON staged_mark.cache_id = staged_obj.cache_id
+                     AND staged_mark.generation_id = ?2
+                     AND staged_mark.cache_object_id = staged_obj.id
+                    WHERE staged_obj.cache_id = ?1
+                      AND staged_obj.id = ?{param}
+                      AND staged_obj.lifecycle_state = 'active')"
+            ));
+            complete_values.push(crate::value::Value::Int(*staged_object_id));
+        }
+
+        let statements = vec![
+            Statement::new(complete_sql, complete_values).expecting(1),
             Statement::new(
                 "UPDATE cache_objects SET unreferenced_since = COALESCE(
                      unreferenced_since, (SELECT cutoff_at FROM cache_gc_generations
@@ -1979,12 +2083,29 @@ impl Database {
                        ON generation.cache_id = state.cache_id
                       AND generation.generation_id = ?2
                      WHERE state.cache_id = ?1 AND generation.state = 'complete'
+                       AND generation.coverage_error_count = 0
                        AND state.epoch = generation.expected_epoch)",
                 vals![cache_id, generation_id],
             )
             .expecting(1),
         ];
         self.backend.checked_batch(&statements).await
+    }
+
+    /// Reads the frozen begin-time staged-release root object IDs captured by
+    /// [`Self::begin_cache_gc_generation`] (`CACHE-6`).
+    async fn frozen_cache_gc_generation_staged_roots(
+        &self,
+        cache_id: i64,
+        generation_id: &str,
+    ) -> Result<Vec<i64>> {
+        let key = cache_gc_gen_staged_roots_config_key(cache_id, generation_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<i64> = serde_json::from_str(&raw)
+            .context("decoding frozen staged roots for cache GC generation")?;
+        Ok(ids)
     }
 
     /// Terminates an incomplete mark generation without publishing eligibility.
@@ -2939,6 +3060,20 @@ impl Database {
             bail!("idempotent cache GC mark generation previously failed");
         }
         if generation_state.as_deref() != Some("complete") {
+            let frozen_staged_roots = self
+                .frozen_cache_gc_generation_staged_roots(cache_id, &generation_id)
+                .await?;
+            let mut closure_values = vals![cache_id, generation_id];
+            let mut staged_seed_union = String::new();
+            for (offset, staged_object_id) in frozen_staged_roots.iter().enumerate() {
+                let param = 3 + offset;
+                staged_seed_union.push_str(&format!(
+                    " UNION SELECT object.id FROM cache_objects object \
+                      WHERE object.cache_id = ?1 AND object.id = ?{param} \
+                        AND object.lifecycle_state = 'active'"
+                ));
+                closure_values.push(crate::value::Value::Int(*staged_object_id));
+            }
             let closure = Statement::new(
                 format!(
                     "INSERT INTO cache_gc_marks
@@ -2950,8 +3085,7 @@ impl Database {
                  AND object.store_hash = root.store_hash
                  AND object.lifecycle_state = 'active'
                WHERE root.cache_id = ?1 AND root.generation_id = ?2
-               UNION
-               {staged_seeds}
+               {staged_seed_union}
                UNION
                SELECT edge.referenced_cache_object_id
                FROM closure reachable
@@ -2966,13 +3100,9 @@ impl Database {
              SELECT ?1, ?2, closure.cache_object_id FROM closure
              WHERE NOT EXISTS (SELECT 1 FROM cache_gc_marks existing
                WHERE existing.cache_id = ?1 AND existing.generation_id = ?2
-                 AND existing.cache_object_id = closure.cache_object_id)",
-                    staged_seeds = staged_cache_seeds(
-                        "?1",
-                        "(SELECT cutoff_at FROM cache_gc_generations WHERE cache_id = ?1 AND generation_id = ?2)",
-                    ),
+                 AND existing.cache_object_id = closure.cache_object_id)"
                 ),
-                vals![cache_id, generation_id],
+                closure_values,
             )
             .unchecked();
             self.backend.checked_batch(&[closure]).await?;

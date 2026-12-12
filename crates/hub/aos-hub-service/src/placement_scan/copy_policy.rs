@@ -18,6 +18,7 @@ impl PlacementScanController {
         source: &SurfacePlacementRecord,
         destination: &SurfacePlacementRecord,
         fetch: &dyn SurfaceFetch,
+        destination_fetch: &dyn SurfaceFetch,
         writes: &dyn SurfaceWriteProvider,
         surface: SurfaceTarget,
         catalogue: Vec<SurfaceObjectRecord>,
@@ -96,12 +97,34 @@ impl PlacementScanController {
         let mut copied_bytes = 0_u64;
         for object in ordered_catalogue {
             let declared_size = object.size.context("trusted size disappeared")?;
+            let intended_hash = object
+                .content_hash
+                .as_deref()
+                .and_then(normalize_sha256_hex);
+            let (nar_dep_key, ref_narinfo_keys) = self
+                .resolve_replication_narinfo_dependencies(
+                    cache_quota_target,
+                    fetch,
+                    &object.object_key,
+                )
+                .await?;
+            let copy_context = aos_hub_db::db::CacheReplicationCopyContext {
+                operation_id: operation.operation_id.clone(),
+                source_placement_id: source.id,
+                source_expected_etag: evidence
+                    .get(&object.object_key)
+                    .map(|item| item.strong_etag.clone()),
+            };
             let ticket = self
                 .begin_replication_cache_ticket(
                     cache_quota_target,
                     destination,
                     &object.object_key,
                     declared_size,
+                    intended_hash.as_deref(),
+                    nar_dep_key.as_deref(),
+                    &ref_narinfo_keys,
+                    Some(&copy_context),
                 )
                 .await?;
             // The adapter checks the pinned installed profile in its existing
@@ -127,7 +150,7 @@ impl PlacementScanController {
             }
             .await;
             let size = self
-                .finish_replication_cache_ticket(ticket, copy_result)
+                .finish_replication_cache_ticket(ticket, destination_fetch, copy_result)
                 .await?;
             copied_bytes = copied_bytes
                 .checked_add(size)

@@ -159,6 +159,13 @@ impl Database {
                  JOIN cache_objects staged_object ON staged_object.id = retained.cache_object_id
                  WHERE staged_object.narinfo_surface_object_id = object_deletion_jobs.surface_object_id
                     OR staged_object.nar_surface_object_id = object_deletion_jobs.surface_object_id)
+               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                 JOIN surface_objects target_obj
+                   ON target_obj.id = object_deletion_jobs.surface_object_id
+                  AND target_obj.cache_id = object_deletion_jobs.cache_id
+                 WHERE ticket.cache_id = object_deletion_jobs.cache_id
+                   AND ticket.object_key = target_obj.object_key
+                   AND ticket.active_cache_slot = 1)
                AND (phase <> 'nar' OR NOT EXISTS (
                  SELECT 1 FROM cache_objects object
                  JOIN object_placements narinfo_presence
@@ -746,7 +753,14 @@ impl Database {
                      WHERE link.cache_id = ?1
                        AND link.job_id = object_deletion_jobs.job_id
                        AND prior.state <> 'succeeded')
-                   AND (phase <> 'nar' OR NOT EXISTS (
+                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                  JOIN surface_objects target_obj
+                    ON target_obj.id = object_deletion_jobs.surface_object_id
+                   AND target_obj.cache_id = object_deletion_jobs.cache_id
+                  WHERE ticket.cache_id = object_deletion_jobs.cache_id
+                    AND ticket.object_key = target_obj.object_key
+                    AND ticket.active_cache_slot = 1)
+                AND (phase <> 'nar' OR NOT EXISTS (
                      SELECT 1 FROM cache_objects object
                      JOIN object_placements narinfo_presence
                        ON narinfo_presence.surface_object_id
@@ -1659,7 +1673,14 @@ impl Database {
                        WHERE link.cache_id = object_deletion_jobs.cache_id
                          AND link.job_id = object_deletion_jobs.job_id
                          AND prior.state <> 'succeeded')
-                     AND (phase <> 'nar' OR NOT EXISTS (
+                     AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                  JOIN surface_objects target_obj
+                    ON target_obj.id = object_deletion_jobs.surface_object_id
+                   AND target_obj.cache_id = object_deletion_jobs.cache_id
+                  WHERE ticket.cache_id = object_deletion_jobs.cache_id
+                    AND ticket.object_key = target_obj.object_key
+                    AND ticket.active_cache_slot = 1)
+                AND (phase <> 'nar' OR NOT EXISTS (
                        SELECT 1 FROM cache_objects object
                        JOIN object_placements narinfo_presence
                          ON narinfo_presence.surface_object_id
@@ -2690,6 +2711,252 @@ impl Database {
             }
         }
         Ok(abandoned)
+    }
+
+    /// Enqueues standard `phase = 'nar'` [`object_deletion_jobs`] rows for
+    /// tracked orphan archives past their orphan grace period (`CACHE-25`).
+    ///
+    /// Enforces in SQL that each enqueued orphan archive has no active
+    /// `.narinfo` sharer in `cache_objects`, no active or uncovered
+    /// `cache_write_tickets` row on the key, no existing active deletion job on
+    /// the location, and a valid delete credential revision on its binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identity, missing GC state/policy, or
+    /// database failure.
+    pub async fn enqueue_cache_orphan_archive_deletion_jobs(
+        &self,
+        cache_id: i64,
+        operation_id: &str,
+        now: i64,
+        grace_secs: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        validate_stable_key(operation_id, "cache orphan sweep operation id")?;
+        if cache_id <= 0 || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(state) = self.cache_gc_topology_state(cache_id).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(policy) = self.cache_gc_policy_topology(cache_id).await? else {
+            return Ok(Vec::new());
+        };
+        let eligible = self
+            .list_eligible_cache_orphan_archives(cache_id, now, grace_secs)
+            .await?;
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut created_job_ids = Vec::new();
+        let partition_key = vec![0_u8; 32];
+        for orphan in eligible.into_iter().take(limit) {
+            let job_id = format!(
+                "orphan-{}",
+                super::types::digest_text(&format!(
+                    "cache-orphan-job:{cache_id}:{}:{}:{}",
+                    orphan.placement_id, orphan.object_key, state.inventory_generation
+                ))
+            );
+            let expected_hash =
+                (!orphan.observed_sha256.is_empty()).then_some(orphan.observed_sha256.as_str());
+            let mut statements = vec![
+                Statement::new(
+                    "INSERT INTO topology_operations
+                       (operation_id, operation_kind, authorization_scope_key,
+                        control_permission, primary_target_kind, primary_target_stable_id,
+                        primary_target_generation_key, primary_target_configuration_digest,
+                        state, progress_current, progress_total, detail_json,
+                        created_at, started_at, finished_at, resource_version)
+                     SELECT ?1, 'cache_gc_orphan_sweep', COALESCE(cache.scope_key, 'instance'),
+                            'cache.gc.execute', 'binary_cache', cache.stable_id,
+                            cache.resource_version, '', 'running', 0, NULL, '{}',
+                            ?3, ?3, NULL, 1
+                     FROM binary_caches cache
+                     WHERE cache.id = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM topology_operations existing
+                         WHERE existing.operation_id = ?1
+                       )",
+                    vals![operation_id, cache_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO surface_objects
+                       (cache_id, object_key, object_kind, partition_key,
+                        content_hash, size, lifecycle_state, created_at, updated_at)
+                     SELECT ?1, ?2, 'immutable', ?3, ?4, ?5, 'active', ?6, ?6
+                     FROM binary_caches cache
+                     WHERE cache.id = ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_objects existing
+                         WHERE existing.cache_id = ?1 AND existing.object_key = ?2
+                       )",
+                    vals![
+                        cache_id,
+                        orphan.object_key.as_str(),
+                        partition_key.clone(),
+                        expected_hash,
+                        orphan.observed_size,
+                        now
+                    ],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO object_deletion_jobs
+                       (job_id, cache_id, originating_operation_id,
+                        operation_target_kind, operation_target_stable_id,
+                        surface_object_id, placement_id, phase,
+                        expected_etag, expected_hash, expected_size,
+                        expected_inventory_generation, binding_id,
+                        binding_resource_version, delete_credential_purpose,
+                        delete_credential_generation, state, active_slot,
+                        attempt_count, max_attempts, next_attempt_at,
+                        expected_provider_version, created_at)
+                     SELECT ?1, ?2, ?3, 'binary_cache', cache.stable_id,
+                            obj.id, placement.id, 'nar',
+                            ?6, ?7, ?8, ?9, binding.id, binding.resource_version,
+                            'delete', cred.generation, 'pending', 1,
+                            0, ?10, ?11, ?12, ?11
+                     FROM binary_caches cache
+                     JOIN surface_objects obj
+                       ON obj.cache_id = cache.id AND obj.object_key = ?4
+                     JOIN surface_placements placement
+                       ON placement.id = ?5 AND placement.cache_id = cache.id
+                     JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     JOIN binding_credential_heads cred_head
+                       ON cred_head.binding_id = binding.id
+                      AND cred_head.purpose = 'delete'
+                     JOIN binding_credential_revisions cred
+                       ON cred.binding_id = binding.id
+                      AND cred.purpose = 'delete'
+                      AND cred.generation = cred_head.current_generation
+                      AND cred.validation_state = 'valid'
+                     WHERE cache.id = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_objects sharer
+                         WHERE sharer.cache_id = ?2
+                           AND sharer.nar_surface_object_id = obj.id
+                           AND sharer.lifecycle_state = 'active'
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_tickets ticket
+                         WHERE ticket.cache_id = ?2
+                           AND ticket.object_key = ?4
+                           AND (ticket.active_cache_slot = 1
+                             OR (ticket.state = 'completed'
+                               AND ticket.covered_inventory_generation IS NULL))
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM object_deletion_jobs active_job
+                         WHERE active_job.surface_object_id = obj.id
+                           AND active_job.placement_id = placement.id
+                           AND active_job.active_slot = 1
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM object_deletion_jobs same_id
+                         WHERE same_id.job_id = ?1
+                       )",
+                    vals![
+                        job_id.as_str(),
+                        cache_id,
+                        operation_id,
+                        orphan.object_key.as_str(),
+                        orphan.placement_id,
+                        orphan.etag.as_deref(),
+                        expected_hash,
+                        orphan.observed_size,
+                        state.inventory_generation,
+                        policy.retry_max_attempts,
+                        now,
+                        orphan.provider_version.as_deref()
+                    ],
+                )
+                .expecting(1),
+            ];
+            // Also ensure `object_placements` records present evidence for the
+            // orphan location if none exists yet so deletion completion can
+            // transition presence to `missing` cleanly.
+            statements.insert(
+                2,
+                Statement::new(
+                    "INSERT INTO object_placements
+                       (surface_object_id, cache_id, registry_id, placement_id,
+                        state, observed_hash, observed_size, etag,
+                        observed_inventory_generation, observed_at,
+                        catalog_object_resource_version, provider_version)
+                     SELECT obj.id, ?1, NULL, ?3, 'present', ?4, ?5, ?6, ?7, ?8,
+                            obj.resource_version, ?9
+                     FROM surface_objects obj
+                     WHERE obj.cache_id = ?1 AND obj.object_key = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM object_placements existing
+                         WHERE existing.surface_object_id = obj.id
+                           AND existing.placement_id = ?3
+                       )",
+                    vals![
+                        cache_id,
+                        orphan.object_key.as_str(),
+                        orphan.placement_id,
+                        expected_hash,
+                        orphan.observed_size,
+                        orphan.etag.as_deref(),
+                        state.inventory_generation,
+                        now,
+                        orphan.provider_version.as_deref()
+                    ],
+                )
+                .unchecked(),
+            );
+            if self.backend.checked_batch(&statements).await.is_ok() {
+                created_job_ids.push(job_id);
+            }
+        }
+        Ok(created_job_ids)
+    }
+
+    /// Enqueues orphan-archive deletion jobs for every cache with destructive GC
+    /// enabled (`CACHE-25`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn enqueue_due_cache_orphan_archive_sweeps(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<u64> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let cache_rows = self
+            .backend
+            .query(
+                "SELECT cache_id FROM cache_gc_state
+                 WHERE destructive_enabled = 1
+                 ORDER BY cache_id",
+                &[],
+            )
+            .await?;
+        let mut remaining = limit;
+        let mut enqueued = 0_u64;
+        for row in cache_rows {
+            if remaining == 0 {
+                break;
+            }
+            let cache_id: i64 = row.get(0)?;
+            let op_id = format!("orphan-sweep-{cache_id}");
+            let created = self
+                .enqueue_cache_orphan_archive_deletion_jobs(cache_id, &op_id, now, None, remaining)
+                .await?;
+            let count = created.len();
+            remaining = remaining.saturating_sub(count);
+            enqueued = enqueued.saturating_add(u64::try_from(count).unwrap_or(0));
+        }
+        Ok(enqueued)
     }
 }
 

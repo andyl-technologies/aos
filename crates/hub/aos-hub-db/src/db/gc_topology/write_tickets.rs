@@ -10,9 +10,50 @@ use crate::value::Row;
 
 use super::deletion_jobs::CACHE_GC_CLOCK_SKEW_SECS;
 use super::types::{
-    CacheMultipartUploadRecord, CacheWriteTicketRecord, WriteObjectIdentity, WriteTicketPartRecord,
+    CacheMultipartUploadRecord, CacheReplicationCopyContext, CacheReplicationCopyRecord,
+    CacheWriteTicketRecord, WriteObjectIdentity, WriteTicketPartRecord,
+    cache_replication_copy_config_key, cache_ticket_completed_attempt_config_key,
     quota_reservation_statements, validate_stable_key,
 };
+
+/// `instance_config` key holding the monotone 20-digit zero-padded cache
+/// inventory attempt counter (`CACHE-3`).
+pub(super) const CACHE_INVENTORY_ATTEMPT_COUNTER_KEY: &str = "cache_inventory_attempt_counter";
+
+/// Initial zero value for the 20-digit zero-padded inventory attempt counter.
+pub(super) const CACHE_INVENTORY_ATTEMPT_ZERO: &str = "00000000000000000000";
+
+/// Returns a statement recording the active inventory attempt counter at the
+/// moment `ticket_id` transitioned to `completed` (`CACHE-3`).
+pub(super) fn record_ticket_completed_attempt_statement(ticket_id: &str) -> CheckedStatement {
+    Statement::new(
+        "INSERT INTO instance_config (config_key, value)
+         VALUES (
+           ?1,
+           COALESCE(
+             (SELECT value FROM instance_config WHERE config_key = ?2),
+             ?3
+           )
+         )
+         ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+        vals![
+            cache_ticket_completed_attempt_config_key(ticket_id),
+            CACHE_INVENTORY_ATTEMPT_COUNTER_KEY,
+            CACHE_INVENTORY_ATTEMPT_ZERO
+        ],
+    )
+    .unchecked()
+}
+
+/// Returns a statement deleting any coupled replication copy record when a
+/// ticket leaves the `active` state (`CACHE-31`, `CACHE-36`).
+pub(super) fn delete_replication_copy_record_statement(ticket_id: &str) -> CheckedStatement {
+    Statement::new(
+        "DELETE FROM instance_config WHERE config_key = ?1",
+        vals![cache_replication_copy_config_key(ticket_id)],
+    )
+    .unchecked()
+}
 
 /// Signed provider request lifetime for cache multipart create/complete calls
 /// (1 hour, matching `Hub.Cache.Multipart.Timing.standard.requestLifetime`).
@@ -1005,6 +1046,8 @@ impl Database {
                     vals![ticket_id, now],
                 )
                 .expecting(1),
+                record_ticket_completed_attempt_statement(ticket_id),
+                delete_replication_copy_record_statement(ticket_id),
             ])
             .await
     }
@@ -1072,6 +1115,8 @@ impl Database {
                     vals![ticket_id, now],
                 )
                 .expecting(1),
+                record_ticket_completed_attempt_statement(ticket_id),
+                delete_replication_copy_record_statement(ticket_id),
             ])
             .await
     }
@@ -1902,6 +1947,8 @@ impl Database {
                 vals![ticket_id, now],
             )
             .expecting(1),
+            record_ticket_completed_attempt_statement(ticket_id),
+            delete_replication_copy_record_statement(ticket_id),
         ])
     }
 
@@ -2038,6 +2085,7 @@ impl Database {
                 vals![ticket_id, expected_version, state],
             )
             .expecting(1),
+            delete_replication_copy_record_statement(ticket_id),
         ])
     }
 
@@ -2095,6 +2143,7 @@ impl Database {
                 vals![ticket_id, expected_version],
             )
             .expecting(1),
+            delete_replication_copy_record_statement(ticket_id),
         ]
     }
 
@@ -2136,19 +2185,139 @@ impl Database {
         Ok(edges)
     }
 
-    /// Creates one active replication write ticket on a destination placement
-    /// while fencing against active deletion jobs and reserving org quota.
-    ///
-    /// Fails closed when the destination placement lacks a valid write revision,
-    /// valid credential, or GC state. When the destination placement already has
-    /// a `present` copy of `object_key`, only the positive byte delta above the
-    /// existing present size is reserved so overwrites are never double-charged.
+    /// Returns active catalogued `(nar_object_key, referenced_narinfo_keys)`
+    /// dependencies for `store_hash` in `cache_id`, when the store path is
+    /// already catalogued in `cache_objects`.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid identity, an active deletion job overlapping
-    /// the key, missing destination write revision or GC state, quota
-    /// exhaustion, stale placement topology, or database failure.
+    /// Returns an error on database failure.
+    pub async fn cache_narinfo_dependencies(
+        &self,
+        cache_id: i64,
+        store_hash: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let Some(nar_row) = self
+            .backend
+            .query_opt(
+                "SELECT object.id, nar.object_key
+                 FROM cache_objects object
+                 JOIN surface_objects nar
+                   ON nar.id = object.nar_surface_object_id
+                  AND nar.cache_id = object.cache_id
+                 WHERE object.cache_id = ?1
+                   AND object.store_hash = ?2
+                   AND object.lifecycle_state = 'active'",
+                &vals![cache_id, store_hash],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let cache_object_id: i64 = nar_row.get(0)?;
+        let nar_key: String = nar_row.get(1)?;
+        let ref_rows = self
+            .backend
+            .query(
+                "SELECT referenced_store_hash
+                 FROM cache_object_references
+                 WHERE cache_id = ?1 AND cache_object_id = ?2
+                 ORDER BY referenced_store_hash",
+                &vals![cache_id, cache_object_id],
+            )
+            .await?;
+        let mut refs = Vec::with_capacity(ref_rows.len());
+        for row in ref_rows {
+            let referenced_hash: String = row.get(0)?;
+            if referenced_hash != store_hash {
+                refs.push(format!("{referenced_hash}.narinfo"));
+            }
+        }
+        Ok(Some((nar_key, refs)))
+    }
+
+    /// Returns object keys already known present in SQL on `placement_id` for
+    /// `cache_id` (either `object_placements.state = 'present'` or an uncovered
+    /// completed write ticket on the same placement).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn cache_placement_known_present_keys(
+        &self,
+        cache_id: i64,
+        placement_id: i64,
+    ) -> Result<BTreeSet<String>> {
+        let rows = self
+            .backend
+            .query(
+                "SELECT object.object_key
+                 FROM object_placements presence
+                 JOIN surface_objects object
+                   ON object.id = presence.surface_object_id
+                  AND object.cache_id = presence.cache_id
+                 WHERE presence.cache_id = ?1
+                   AND presence.placement_id = ?2
+                   AND presence.state = 'present'
+                 UNION
+                 SELECT ticket.object_key
+                 FROM cache_write_tickets ticket
+                 WHERE ticket.cache_id = ?1
+                   AND ticket.placement_id = ?2
+                   AND ((ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL)
+                     OR (ticket.upload_kind = 'presigned'
+                         AND ticket.state = 'active'
+                         AND ticket.direct_upload_acknowledged_at IS NOT NULL))",
+                &vals![cache_id, placement_id],
+            )
+            .await?;
+        let mut keys = BTreeSet::new();
+        for row in rows {
+            keys.insert(row.get::<String>(0)?);
+        }
+        Ok(keys)
+    }
+
+    /// Reads the active replication-copy record coupled to `ticket_id`, if any
+    /// (`CACHE-31`, `CACHE-36`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted JSON.
+    pub async fn cache_replication_copy_record(
+        &self,
+        ticket_id: &str,
+    ) -> Result<Option<CacheReplicationCopyRecord>> {
+        let key = cache_replication_copy_config_key(ticket_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(None);
+        };
+        let record: CacheReplicationCopyRecord =
+            serde_json::from_str(&raw).context("decoding cache replication copy record")?;
+        Ok(Some(record))
+    }
+
+    /// Creates one active replication write ticket on a destination placement
+    /// while fencing against active deletion jobs, enforcing `.narinfo`
+    /// destination dependency presence (`CACHE-32`), reserving org quota, and
+    /// optionally persisting a coupled active copy record (`CACHE-31`, `CACHE-36`).
+    ///
+    /// Fails closed when the destination placement lacks a valid write revision,
+    /// valid credential, or GC state, or when any required `.narinfo` NAR
+    /// archive or referenced `.narinfo` dependency is missing or actively
+    /// deleting on the destination placement. When the destination placement
+    /// already has a `present` copy of `object_key`, only the positive byte
+    /// delta above the existing present size is reserved so overwrites are
+    /// never double-charged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identity, an active deletion job or
+    /// unsettled deletion receipt overlapping the key or its dependencies,
+    /// missing destination `.narinfo` dependencies, missing destination write
+    /// revision or GC state, quota exhaustion, stale placement topology, or
+    /// database failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_cache_replication_write_ticket(
         &self,
@@ -2163,6 +2332,10 @@ impl Database {
         quota_delta_objects: i64,
         expires_at: i64,
         now: i64,
+        intended_object_hash: Option<&str>,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
+        copy_context: Option<&CacheReplicationCopyContext>,
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache replication write ticket id")?;
         if !is_replication_cache_write_ticket_id(ticket_id) {
@@ -2170,6 +2343,7 @@ impl Database {
                 "cache replication write ticket id must use the '{CACHE_REPLICATION_WRITE_TICKET_PREFIX}' prefix"
             );
         }
+        validate_write_identities(None, intended_object_hash)?;
         if cache_id <= 0
             || placement_id <= 0
             || expected_placement_resource_version <= 0
@@ -2182,6 +2356,41 @@ impl Database {
         {
             bail!("cache replication write ticket input is invalid");
         }
+        if let Some(ctx) = copy_context
+            && (ctx.operation_id.trim().is_empty() || ctx.source_placement_id <= 0)
+        {
+            bail!("cache replication copy context is invalid");
+        }
+
+        let mut required_keys = BTreeSet::<String>::new();
+        if let Some(nar_key) = nar_object_key {
+            if nar_key.is_empty() {
+                bail!("cache replication write ticket NAR dependency key is empty");
+            }
+            required_keys.insert(nar_key.to_string());
+        }
+        for ref_key in referenced_narinfo_keys {
+            if ref_key.is_empty() {
+                bail!("cache replication write ticket referenced narinfo key is empty");
+            }
+            if ref_key.as_str() != object_key {
+                required_keys.insert(ref_key.clone());
+            }
+        }
+        if let Some(store_hash) = object_key.strip_suffix(".narinfo")
+            && !store_hash.contains('/')
+            && let Some((catalog_nar_key, catalog_refs)) = self
+                .cache_narinfo_dependencies(cache_id, store_hash)
+                .await?
+        {
+            required_keys.insert(catalog_nar_key);
+            for ref_key in catalog_refs {
+                if ref_key.as_str() != object_key {
+                    required_keys.insert(ref_key);
+                }
+            }
+        }
+
         let deletion_active = self
             .backend
             .query_opt(
@@ -2285,18 +2494,18 @@ impl Database {
             vals![cache_id, ticket_id],
             1,
         ));
-        statements.push(
-            Statement::new(
-                "INSERT INTO cache_write_tickets
+
+        let mut insert_sql = String::from(
+            "INSERT INTO cache_write_tickets
                  (ticket_id, cache_id, object_key, declared_size, upload_kind, placement_id,
-                  prior_object_size, prior_object_hash, prior_object_etag,
+                  prior_object_size, prior_object_hash, prior_object_etag, intended_object_hash,
                   placement_resource_version, placement_write_spec_version,
                   binding_id, binding_resource_version,
                   binding_write_revision, write_credential_purpose,
                   write_credential_generation, starting_inventory_generation,
                   quota_org_id, quota_delta_bytes, quota_delta_objects, quota_state,
                   state, active_cache_slot, expires_at, created_at)
-                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id, ?15, ?16, ?17,
+                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id, ?15, ?16, ?17, ?18,
                         placement.resource_version, placement.write_spec_version,
                         binding.id, binding.resource_version, revision.revision,
                         revision.write_credential_purpose,
@@ -2341,28 +2550,94 @@ impl Database {
                          OR (receipt.settled_at IS NULL
                            AND receipt.settlement_expires_at IS NOT NULL
                            AND receipt.settlement_expires_at > ?10)))",
-                vals![
-                    ticket_id,
-                    cache_id,
-                    placement_id,
-                    object_key,
-                    "single",
-                    quota_org_id,
-                    net_quota_delta_bytes,
-                    quota_delta_objects,
-                    expires_at,
-                    now,
-                    declared_size,
-                    expected_placement_resource_version,
-                    binding_write_revision,
-                    write_credential_generation,
-                    prior_object_size,
-                    prior_object_hash,
-                    prior_object_etag
-                ],
-            )
-            .expecting(1),
         );
+        let mut insert_values = vals![
+            ticket_id,
+            cache_id,
+            placement_id,
+            object_key,
+            "single",
+            quota_org_id,
+            net_quota_delta_bytes,
+            quota_delta_objects,
+            expires_at,
+            now,
+            declared_size,
+            expected_placement_resource_version,
+            binding_write_revision,
+            write_credential_generation,
+            prior_object_size,
+            prior_object_hash,
+            prior_object_etag,
+            intended_object_hash
+        ];
+        // CACHE-32: enforce destination NAR archive and declared/catalogued
+        // `References` presence (and absence of active/unsettled deletions) in
+        // SQL before admitting a replicated `.narinfo` write ticket.
+        for (offset, dep_key) in required_keys.into_iter().enumerate() {
+            let param = 19 + offset;
+            insert_sql.push_str(&format!(
+                " AND (
+                     EXISTS (SELECT 1 FROM object_placements presence
+                       JOIN surface_objects dep_object
+                         ON dep_object.id = presence.surface_object_id
+                        AND dep_object.cache_id = presence.cache_id
+                       WHERE presence.cache_id = ?2
+                         AND presence.placement_id = ?3
+                         AND dep_object.object_key = ?{param}
+                         AND presence.state = 'present')
+                     OR EXISTS (SELECT 1 FROM cache_write_tickets completed_ticket
+                       WHERE completed_ticket.cache_id = ?2
+                         AND completed_ticket.placement_id = ?3
+                         AND completed_ticket.object_key = ?{param}
+                         AND ((completed_ticket.state = 'completed'
+                               AND completed_ticket.covered_inventory_generation IS NULL)
+                           OR (completed_ticket.upload_kind = 'presigned'
+                               AND completed_ticket.state = 'active'
+                               AND completed_ticket.direct_upload_acknowledged_at IS NOT NULL)))
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs dep_job
+                     JOIN surface_objects dep_object
+                       ON dep_object.id = dep_job.surface_object_id
+                      AND dep_object.cache_id = dep_job.cache_id
+                     WHERE dep_job.cache_id = ?2 AND dep_job.active_slot = 1
+                       AND dep_object.object_key = ?{param})
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts dep_receipt
+                     WHERE dep_receipt.cache_id = ?2
+                       AND dep_receipt.object_key = ?{param}
+                       AND (dep_receipt.state IN ('requested', 'responded')
+                         OR (dep_receipt.settled_at IS NULL
+                           AND dep_receipt.settlement_expires_at IS NOT NULL
+                           AND dep_receipt.settlement_expires_at > ?10)))"
+            ));
+            insert_values.push(crate::value::Value::Text(dep_key));
+        }
+
+        statements.push(Statement::new(insert_sql, insert_values).expecting(1));
+        if let Some(ctx) = copy_context {
+            let copy_record = CacheReplicationCopyRecord {
+                ticket_id: ticket_id.to_string(),
+                cache_id,
+                source_placement_id: ctx.source_placement_id,
+                destination_placement_id: placement_id,
+                object_key: object_key.to_string(),
+                operation_id: ctx.operation_id.clone(),
+                declared_size,
+                intended_object_hash: intended_object_hash.map(ToString::to_string),
+                source_expected_etag: ctx.source_expected_etag.clone(),
+                started_at: now,
+            };
+            let encoded = serde_json::to_string(&copy_record)
+                .context("encoding cache replication copy record")?;
+            statements.push(
+                Statement::new(
+                    "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                     ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                    vals![cache_replication_copy_config_key(ticket_id), encoded],
+                )
+                .unchecked(),
+            );
+        }
         self.backend.checked_batch(&statements).await?;
         self.cache_write_ticket(ticket_id)
             .await?
@@ -2476,6 +2751,8 @@ impl Database {
             )
             .expecting(1),
         );
+        statements.push(record_ticket_completed_attempt_statement(ticket_id));
+        statements.push(delete_replication_copy_record_statement(ticket_id));
         self.backend.checked_batch(&statements).await
     }
 
@@ -2839,6 +3116,7 @@ impl Database {
                 vals![ticket_id, now],
             )
             .expecting(1),
+            record_ticket_completed_attempt_statement(ticket_id),
         ];
         self.backend.checked_batch(&statements).await?;
         self.cache_multipart_upload(ticket_id)
