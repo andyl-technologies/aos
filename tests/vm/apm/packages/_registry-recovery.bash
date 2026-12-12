@@ -6,6 +6,7 @@ echo "==> Test: registry re-add heals orphaned installed packages"
 TOOL_HASH=$(basename "$TOOL_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/readduser"
 TOOL_BIN="$PROFILE/current/bin/install-basic-tool"
+APM_STORE_LOG_PREFIX="readd"
 
 assert_dir_not_exists() {
   if [ ! -d "$1" ]; then
@@ -13,51 +14,6 @@ assert_dir_not_exists() {
   else
     fail "$2 (directory should not exist: $1)"
   fi
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/readd-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/readd-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/readd-missing-$label.out" 2>&1; then
-    cat "/tmp/readd-missing-$label.out"
-    fail "$label should be missing from store"
-  else
-    pass "$label missing from store"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  if nix-store --delete --ignore-liveness "$path" > "/tmp/readd-delete-$label.out" 2>&1; then
-    pass "$label deleted before apm download"
-  else
-    cat "/tmp/readd-delete-$label.out"
-    fail "$label should be deletable before apm download"
-    return 1
-  fi
-  assert_store_missing "$path" "$label"
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18124/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
 }
 
 run_ok() {
@@ -111,7 +67,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18124 --bind 127.0.0.1 \
   --directory /tmp/readd-cache > /tmp/readd-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18124; then
   pass "static cache HTTP server started"
 else
   cat /tmp/readd-cache-http.log || true

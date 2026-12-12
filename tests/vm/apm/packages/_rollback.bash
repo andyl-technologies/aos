@@ -11,15 +11,6 @@ ROLLBACK_V3_HASH=$(basename "$ROLLBACK_V3_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/rollbackuser"
 PROFILE_BIN="$PROFILE/current/bin/rollback-tool"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
 assert_current_generation() {
   expected="$1"
   label="$2"
@@ -67,16 +58,6 @@ assert_list_marks_current() {
     cat "$file"
     fail "rollback list should mark generation $generation current"
   fi
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18104/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
 }
 
 publish_rollback_tool() {
@@ -135,7 +116,7 @@ commit_and_push "release: rollback-tool 1.0.0"
 PYTHONUNBUFFERED=1 python3 -m http.server 18104 --bind 127.0.0.1 \
   --directory /tmp/rollback-cache > /tmp/rollback-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18104; then
   pass "static cache HTTP server started"
 else
   cat /tmp/rollback-cache-http.log || true

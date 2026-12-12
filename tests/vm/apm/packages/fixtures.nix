@@ -35,59 +35,21 @@
     pname = "install-libfoo";
     version = "1.0.0";
   };
-  installWithDepsTool = pkgs.mkDerivation {
+  installWithDepsTool = fixtures.mkDummyPkg {
     pname = "install-with-deps";
     version = "2.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      installDepTool
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            '${installDepTool}/bin/install-libfoo' \
-            > "$out/bin/install-with-deps"
-          chmod +x "$out/bin/install-with-deps"
-        '';
-      }
-    ];
+    runtimeDeps = [installDepTool];
+    body = "${installDepTool}/bin/install-libfoo";
   };
   mkIdempotentWrapper = {
     pname,
     program ? pname,
   }:
-    pkgs.mkDerivation {
-      inherit pname;
+    fixtures.mkDummyPkg {
+      inherit pname program;
       version = "1.0.0";
-      src = null;
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.bash
-      ];
-      runtimeDeps = [
-        idempotentTool
-      ];
-      phases = [
-        {
-          name = "build";
-          script = ''
-            mkdir -p "$out/bin"
-            printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
-              '${idempotentTool}/bin/idempkg' \
-              > "$out/bin/${program}"
-            chmod +x "$out/bin/${program}"
-          '';
-        }
-      ];
+      runtimeDeps = [idempotentTool];
+      body = "${idempotentTool}/bin/idempkg";
     };
   idempotentWrapper = mkIdempotentWrapper {
     pname = "idemp-wrapper";
@@ -153,31 +115,14 @@
     pname = "surface-leaf";
     version = "1.0.0";
   };
-  surfaceTool = pkgs.mkDerivation {
+  surfaceTool = fixtures.mkDummyPkg {
     pname = "surfacepkg";
     version = "1.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      surfaceLeafTool
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'leaf_output="$(${surfaceLeafTool}/bin/surface-leaf)"' \
-            'printf "surfacepkg 1.0.0 via %s\n" "$leaf_output"' \
-            > "$out/bin/surfacepkg"
-          chmod +x "$out/bin/surfacepkg"
-        '';
-      }
-    ];
+    runtimeDeps = [surfaceLeafTool];
+    body = ''
+      leaf_output="$(${surfaceLeafTool}/bin/surface-leaf)"
+      printf "surfacepkg 1.0.0 via %s\n" "$leaf_output"
+    '';
   };
   surfaceUpgradeV1 = mkProfileTool {
     pname = "upgradeface";
@@ -201,26 +146,9 @@
     program,
     outputName,
   }:
-    pkgs.mkDerivation {
-      inherit pname version;
-      src = null;
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.bash
-      ];
-      phases = [
-        {
-          name = "build";
-          script = ''
-            mkdir -p "$out/bin"
-            printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
-              "printf '${outputName} ${version}\\n'" \
-              > "$out/bin/${program}"
-            chmod +x "$out/bin/${program}"
-          '';
-        }
-      ];
+    fixtures.mkDummyPkg {
+      inherit pname version program;
+      body = "printf '${outputName} ${version}\\n'";
     };
   sourcefulSourceV1 = mkSourceFixture {
     pname = "sourceful-source";
@@ -243,31 +171,14 @@
     version = "1.0.0";
     program = "source-helper";
   };
-  sourceClosureSourceRoot = pkgs.mkDerivation {
+  sourceClosureSourceRoot = fixtures.mkDummyPkg {
     pname = "sourceclosure-source";
     version = "1.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      sourceClosureSourceDep
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'helper_output="$(${sourceClosureSourceDep}/bin/source-helper)"' \
-            'printf "sourceclosure source 1.0.0 via %s\n" "$helper_output"' \
-            > "$out/bin/sourceclosure-source"
-          chmod +x "$out/bin/sourceclosure-source"
-        '';
-      }
-    ];
+    runtimeDeps = [sourceClosureSourceDep];
+    body = ''
+      helper_output="$(${sourceClosureSourceDep}/bin/source-helper)"
+      printf "sourceclosure source 1.0.0 via %s\n" "$helper_output"
+    '';
   };
   realIdempotentDeps =
     fixtures.commonDeps

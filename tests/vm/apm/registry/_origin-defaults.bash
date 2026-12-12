@@ -7,6 +7,8 @@ ROOT_HASH=$(basename "$ROOT_STORE" | cut -d- -f1)
 LEAF_HASH=$(basename "$LEAF_STORE" | cut -d- -f1)
 ORIGIN_UPLOAD_URL="file:///tmp/origin-default-upload"
 HTTP_ORIGIN_URL="http://127.0.0.1:18132"
+APM_STORE_LOG_PREFIX="origin-default"
+APM_CACHE_HTTP_LOG="/tmp/origin-default-http.log"
 
 set_isolated_home() {
   export HOME="$1"
@@ -15,49 +17,6 @@ set_isolated_home() {
   export XDG_DATA_HOME="$HOME/.local/share"
   export XDG_CACHE_HOME="$HOME/.cache"
   mkdir -p "$HOME"
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/origin-default-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/origin-default-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/origin-default-missing-$label.out" 2>&1; then
-    cat "/tmp/origin-default-missing-$label.out"
-    fail "$label should be missing from store"
-  else
-    pass "$label missing from store"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  if nix-store --delete --ignore-liveness "$path" > "/tmp/origin-default-delete-$label.out" 2>&1; then
-    pass "$label deleted from store"
-  else
-    cat "/tmp/origin-default-delete-$label.out"
-    fail "$label should be deletable from store"
-    return 1
-  fi
-  assert_store_missing "$path" "$label"
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-cache_nar_http_get_count() {
-  grep -E 'GET /nar/.*\.nar\.zst HTTP/' /tmp/origin-default-http.log 2>/dev/null | wc -l | tr -d ' '
 }
 
 wait_for_origin_default_http() {

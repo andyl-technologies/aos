@@ -3,22 +3,6 @@
 
 echo "==> Test: real package closure install, upgrade, rollback, remove"
 
-delete_store_path() {
-  path="$1"
-  label="$2"
-  nix-store --delete --ignore-liveness "$path" > "/tmp/delete-$label.out" 2>&1 || {
-    cat "/tmp/delete-$label.out"
-    fail "deleted $label before apm download"
-    return
-  }
-  if nix-store --check-validity "$path" > "/tmp/valid-$label.out" 2>&1; then
-    cat "/tmp/valid-$label.out"
-    fail "$label should be missing before apm download"
-  else
-    pass "$label missing before apm download"
-  fi
-}
-
 try_delete_store_path() {
   path="$1"
   label="$2"
@@ -35,17 +19,6 @@ try_delete_store_path() {
   cat "/tmp/delete-$label.out"
   pass "$label remains live; upgrade will reuse existing store path"
   return 1
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/valid-after-$label.out" 2>&1; then
-    pass "$label valid after apm import"
-  else
-    cat "/tmp/valid-after-$label.out"
-    fail "$label should be valid after apm import"
-  fi
 }
 
 publish_version() {

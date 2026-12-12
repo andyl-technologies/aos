@@ -17,47 +17,7 @@ SURFACE_BIN="$PROFILE/current/bin/surfacepkg"
 LEAF_BIN="$PROFILE/current/bin/surface-leaf"
 UPGRADE_BIN="$PROFILE/current/bin/upgradeface"
 SOURCE_BIN="$PROFILE/current/bin/sourceful"
-
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-assert_symlink_exists() {
-  if [ -L "$1" ]; then
-    pass "$2"
-  else
-    fail "$2 (symlink not found: $1)"
-  fi
-}
-
-assert_symlink_not_exists() {
-  if [ -L "$1" ]; then
-    fail "$2 (symlink should not exist: $1)"
-  else
-    pass "$2"
-  fi
-}
-
 APM_STORE_LOG_PREFIX="surface"
-
-generation_count() {
-  find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18105/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
 
 publish_surface_package() {
   publish_vm_package "$SURFACE_STORE" \
@@ -272,7 +232,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18105 --bind 127.0.0.1 \
   --directory /tmp/surface-cache > /tmp/surface-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18105; then
   pass "static cache HTTP server started"
 else
   cat /tmp/surface-cache-http.log || true

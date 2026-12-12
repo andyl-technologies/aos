@@ -7,51 +7,8 @@ echo "==> Test: apm source and verify honor alternate Nix state DB"
 SOURCE_HASH=$(basename "$SOURCE_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/sourcealt"
 SOURCE_BIN="$PROFILE/current/bin/sourceful"
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if alt_nix_store --check-validity "$path" > "/tmp/source-alt-valid-$label.out" 2>&1; then
-    pass "$label valid in alternate Nix state"
-  else
-    cat "/tmp/source-alt-valid-$label.out"
-    fail "$label should be valid in alternate Nix state"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if alt_nix_store --check-validity "$path" > "/tmp/source-alt-missing-$label.out" 2>&1; then
-    cat "/tmp/source-alt-missing-$label.out"
-    fail "$label should be missing from alternate Nix state"
-  else
-    pass "$label missing from alternate Nix state"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  if alt_nix_store --delete --ignore-liveness "$path" > "/tmp/source-alt-delete-$label.out" 2>&1; then
-    pass "$label deleted before apm download"
-  else
-    cat "/tmp/source-alt-delete-$label.out"
-    fail "$label should be deletable before apm download"
-    return 1
-  fi
-  assert_store_missing "$path" "$label"
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18123/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
+APM_NIX_STORE_CMD="alt_nix_store"
+APM_STORE_LOG_PREFIX="source-alt"
 
 run_ok() {
   label="$1"
@@ -117,7 +74,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18123 --bind 127.0.0.1 \
   --directory /tmp/source-alt-cache > /tmp/source-alt-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18123; then
   pass "static cache HTTP server started"
 else
   cat /tmp/source-alt-cache-http.log || true

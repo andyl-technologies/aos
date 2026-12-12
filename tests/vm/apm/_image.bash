@@ -31,46 +31,7 @@ setup_image_registry_workflow() {
   QCOW2_FILE="$IMAGE_QCOW2_STORE/aos-test.qcow2"
   RAW_EXPECTED=$(sha256sum "$RAW_FILE" | cut -d' ' -f1)
   QCOW2_EXPECTED=$(sha256sum "$QCOW2_FILE" | cut -d' ' -f1)
-
-  assert_store_valid() {
-    path="$1"
-    label="$2"
-    if nix-store --check-validity "$path" > "/tmp/valid-$label.out" 2>&1; then
-      pass "$label valid in store"
-    else
-      cat "/tmp/valid-$label.out"
-      fail "$label should be valid in store"
-    fi
-  }
-
-  delete_store_path() {
-    path="$1"
-    label="$2"
-    if nix-store --delete --ignore-liveness "$path" > "/tmp/delete-$label.out" 2>&1; then
-      pass "$label deleted before apm download"
-    else
-      cat "/tmp/delete-$label.out"
-      fail "$label should be deletable before apm download"
-      return 1
-    fi
-
-    if nix-store --check-validity "$path" > "/tmp/valid-after-delete-$label.out" 2>&1; then
-      cat "/tmp/valid-after-delete-$label.out"
-      fail "$label should be missing after delete"
-    else
-      pass "$label missing before apm download"
-    fi
-  }
-
-  wait_for_cache_server() {
-    for _i in 1 2 3 4 5 6 7 8 9 10; do
-      if curl -sf http://127.0.0.1:18084/nix-cache-info >/dev/null; then
-        return 0
-      fi
-      sleep 1
-    done
-    return 1
-  }
+  APM_STORE_LOG_PREFIX="image"
 
   echo "==> Maintainer: publish sysroot package and image artifacts"
   create_publish_registry image-reg
@@ -198,7 +159,7 @@ setup_image_registry_workflow() {
   PYTHONUNBUFFERED=1 python3 -m http.server 18084 --bind 127.0.0.1 \
     --directory /tmp/image-cache > /tmp/image-cache-http.log 2>&1 &
   CACHE_PID=$!
-  if wait_for_cache_server; then
+  if wait_for_cache_server 18084; then
     pass "static cache HTTP server started"
   else
     cat /tmp/image-cache-http.log || true
@@ -339,15 +300,6 @@ run_image_pull_qcow2() {
 
 run_image_list() {
   setup_image_registry_workflow raw qcow2
-
-  assert_file_not_contains() {
-    if grep -q "$2" "$1" 2>/dev/null; then
-      fail "$3 (pattern '$2' unexpectedly found in $1)"
-      cat "$1" 2>/dev/null || true
-    else
-      pass "$3"
-    fi
-  }
 
   echo "==> Test: unavailable image format fails after package resolution"
   if $APM image download server --system --registry image-reg --format vmdk \

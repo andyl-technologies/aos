@@ -10,24 +10,6 @@ BASIC_HASH=$(basename "$BASIC_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/basicuser"
 BASIC_BIN="$PROFILE/current/bin/install-basic-tool"
 
-generation_count() {
-  if [ -d "$PROFILE" ]; then
-    find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-  else
-    printf '0'
-  fi
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18093/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 mount -o remount,rw / || true
 assert_store_valid "$BASIC_STORE" "install-basic-tool"
 
@@ -68,7 +50,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18093 --bind 127.0.0.1 \
   --directory /tmp/install-basic-cache > /tmp/install-basic-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18093; then
   pass "static cache HTTP server started"
 else
   cat /tmp/install-basic-cache-http.log || true
@@ -132,43 +114,12 @@ BASIC_BIN="$PROFILE/current/bin/install-basic-tool"
 DEP_BIN="$PROFILE/current/bin/install-libfoo"
 WRAPPER_BIN="$PROFILE/current/bin/install-with-deps"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  if [ -d "$PROFILE" ]; then
-    find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-  else
-    printf '0'
-  fi
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18094/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 start_cache_server() {
   label="$1"
   PYTHONUNBUFFERED=1 python3 -m http.server 18094 --bind 127.0.0.1 \
     --directory /tmp/install-deps-cache > /tmp/install-deps-cache-http.log 2>&1 &
   CACHE_PID=$!
-  if wait_for_cache_server; then
+  if wait_for_cache_server 18094; then
     pass "$label"
   else
     cat /tmp/install-deps-cache-http.log || true

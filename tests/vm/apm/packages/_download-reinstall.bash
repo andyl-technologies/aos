@@ -9,41 +9,7 @@ echo "==> Test: real apm install --download-only downloads without activation"
 DEP_HASH=$(basename "$DEP_STORE" | cut -d- -f1)
 WRAPPER_HASH=$(basename "$WRAPPER_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/downloaduser"
-
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  if [ -d "$PROFILE" ]; then
-    find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-  else
-    printf '0'
-  fi
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-cache_nar_http_get_count() {
-  grep -E 'GET /nar/.*\.nar\.zst HTTP/' /tmp/download-cache-http.log 2>/dev/null | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18089/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
+APM_CACHE_HTTP_LOG="/tmp/download-cache-http.log"
 
 mount -o remount,rw / || true
 assert_store_valid "$DEP_STORE" "download-only dependency"
@@ -99,7 +65,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18089 --bind 127.0.0.1 \
   --directory /tmp/download-cache > /tmp/download-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18089; then
   pass "static cache HTTP server started"
 else
   cat /tmp/download-cache-http.log || true
@@ -276,33 +242,6 @@ TOOL_HASH=$(basename "$TOOL_STORE" | cut -d- -f1)
 PEER_HASH=$(basename "$PEER_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/reinstalluser"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18088/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 mount -o remount,rw / || true
 assert_store_valid "$TOOL_STORE" "reinstall-tool"
 assert_store_valid "$PEER_STORE" "reinstall-peer"
@@ -354,7 +293,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18088 --bind 127.0.0.1 \
   --directory /tmp/reinstall-cache > /tmp/reinstall-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18088; then
   pass "static cache HTTP server started"
 else
   cat /tmp/reinstall-cache-http.log || true
