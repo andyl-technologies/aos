@@ -6,12 +6,13 @@
 //! These fields feed the eviction scoring in [`crate::evict`], so frequently
 //! and recently used paths survive GC longer.
 
-use std::fs;
-
 use anyhow::{Context, Result};
 use aos_nix::StoreHash;
 
 use crate::views::ViewManager;
+
+/// Maximum size in bytes for a per-path metadata JSON file (`meta/{view}/{ns}/{hash}.json`).
+const MAX_METADATA_FILE_BYTES: usize = 1024 * 1024;
 
 /// Updates access metadata for a path when it is served via narinfo.
 ///
@@ -45,8 +46,11 @@ pub fn update_access(views: &ViewManager, view: &str, hash: &StoreHash) -> Resul
             continue;
         }
 
-        let meta_str = fs::read_to_string(&meta_path)
-            .with_context(|| format!("reading {}", meta_path.display()))?;
+        let meta_str = aos_fs::read_regular_to_string(
+            &meta_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_METADATA_FILE_BYTES),
+        )
+        .with_context(|| format!("reading {}", meta_path.display()))?;
         let mut meta: serde_json::Value = serde_json::from_str(&meta_str)
             .with_context(|| format!("parsing {}", meta_path.display()))?;
 

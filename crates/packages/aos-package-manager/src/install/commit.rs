@@ -89,7 +89,7 @@ pub(super) async fn commit_install(
         let selected = native.selected_paths();
         for (hash, path) in new_gen.roots()? {
             if !selected.contains(path.to_str().context("profile root is not UTF-8")?) {
-                std::fs::remove_file(new_gen.path.join("usr").join(hash))?;
+                tokio::fs::remove_file(new_gen.path.join("usr").join(hash)).await?;
             }
         }
         let staged = Profile {

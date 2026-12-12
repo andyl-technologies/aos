@@ -58,7 +58,8 @@ pub async fn run(printer: &Printer, config_path: &Path) -> Result<()> {
 
     // Initialize the token database.
     let meta_dir = root.join("meta");
-    std::fs::create_dir_all(&meta_dir)
+    tokio::fs::create_dir_all(&meta_dir)
+        .await
         .with_context(|| format!("creating {}", meta_dir.display()))?;
     let token_db_path = meta_dir.join("tokens.db");
     printer.info(&format!("Opening token DB at {}", token_db_path.display()));

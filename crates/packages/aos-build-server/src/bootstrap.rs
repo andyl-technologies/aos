@@ -113,11 +113,12 @@ impl BootstrapResponse {
 /// socket cannot be bound, or `accept` fails.
 pub async fn run_bootstrap_listener(state: Arc<AppState>, socket_path: &Path) -> Result<()> {
     // Remove stale socket file if it exists.
-    let _ = std::fs::remove_file(socket_path);
+    let _ = tokio::fs::remove_file(socket_path).await;
 
     // Ensure parent directory exists.
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
+        tokio::fs::create_dir_all(parent)
+            .await
             .with_context(|| format!("creating {}", parent.display()))?;
     }
 

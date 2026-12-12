@@ -114,6 +114,90 @@ pub async fn run(
         || config::ApmConfig::load(runtime_boundary::profile_scope(command.is_system()));
 
     match command {
+        PackageCommand::ContainerStartup(_)
+        | PackageCommand::ApplyDeployment(_)
+        | PackageCommand::VerifyDeployment(_)
+        | PackageCommand::DeploymentCurrent { .. }
+        | PackageCommand::DeploymentRetainedEffects { .. }
+        | PackageCommand::DeploymentResult { .. } => dispatch_deployment_command(command),
+
+        PackageCommand::Config { command } => {
+            run_runtime_config_command(command, dry_run, printer).await
+        }
+        PackageCommand::Switch {
+            worktree,
+            eval_root,
+            dry_run: switch_dry_run,
+        } => {
+            apply_runtime_worktree(
+                worktree,
+                eval_root,
+                false,
+                dry_run || *switch_dry_run,
+                printer,
+            )
+            .await
+        }
+
+        // Documentation commands are owned by `aos-package-docs-lsp` so this
+        // crate stays free of Hub API/client dependencies.
+        PackageCommand::Docs { .. }
+        | PackageCommand::Options { .. }
+        | PackageCommand::Schema { .. } => {
+            bail!("documentation commands must be dispatched through aos-package-docs-lsp")
+        }
+        PackageCommand::Image { .. } => {
+            validate_system_transition_options(command)?;
+            bail!("image rollout commands must be dispatched through aos-image-rollout")
+        }
+
+        PackageCommand::Attest { command } => {
+            dispatch_attestation_command(command, &load_config, printer)
+        }
+        PackageCommand::Credential(command) => credential::run(command, printer),
+
+        PackageCommand::Install { .. }
+        | PackageCommand::Apply { .. }
+        | PackageCommand::Remove { .. }
+        | PackageCommand::Autoremove { .. }
+        | PackageCommand::Reinstall { .. }
+        | PackageCommand::Update { .. }
+        | PackageCommand::Upgrade { .. }
+        | PackageCommand::FullUpgrade { .. }
+        | PackageCommand::Clean { .. }
+        | PackageCommand::Gc { .. }
+        | PackageCommand::Rollback { .. } => {
+            let config = load_config()?;
+            dispatch_lifecycle_command(&config, command, dry_run, yes, printer).await
+        }
+
+        PackageCommand::Search { .. }
+        | PackageCommand::Show { .. }
+        | PackageCommand::List { .. }
+        | PackageCommand::Depends { .. }
+        | PackageCommand::Rdepends { .. }
+        | PackageCommand::Policy { .. }
+        | PackageCommand::Files { .. }
+        | PackageCommand::Hold { .. }
+        | PackageCommand::Unhold { .. }
+        | PackageCommand::Held { .. }
+        | PackageCommand::Orphans { .. }
+        | PackageCommand::Verify { .. }
+        | PackageCommand::Source { .. } => {
+            let config = load_config()?;
+            dispatch_inspection_command(&config, command, printer).await
+        }
+
+        PackageCommand::Registry { command, .. } => {
+            let config = load_config()?;
+            run_apm_registry(&config, command, printer).await
+        }
+    }
+}
+
+/// Dispatches private runtime and native deployment inspection commands.
+fn dispatch_deployment_command(command: &PackageCommand) -> Result<()> {
+    match command {
         PackageCommand::ContainerStartup(arguments) => {
             let cancellation = cancellation::AbilityCancellationGuard::install()?;
             container_runtime::run(arguments, cancellation.token())
@@ -159,113 +243,106 @@ pub async fn run(
             println!("{}", serde_json::to_string(&result)?);
             Ok(())
         }
-        PackageCommand::Config { command } => {
-            run_runtime_config_command(command, dry_run, printer).await
-        }
-        PackageCommand::Switch {
-            worktree,
-            eval_root,
-            dry_run: switch_dry_run,
+        _ => unreachable!("dispatch_deployment_command only handles deployment variants"),
+    }
+}
+
+/// Dispatches `apm attest` quote, enrollment, verification, and catalog commands.
+fn dispatch_attestation_command(
+    command: &AttestCommand,
+    load_config: &impl Fn() -> Result<config::ApmConfig>,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
+        // TPM quoting and verifier enrollment use explicit inputs. Neither
+        // needs mutable registry state, which may not exist on a
+        // verifier-only machine.
+        AttestCommand::Quote {
+            nonce,
+            nonce_file,
+            output_dir,
         } => {
-            apply_runtime_worktree(
-                worktree,
-                eval_root,
-                false,
-                dry_run || *switch_dry_run,
-                printer,
-            )
-            .await
+            let nonce = read_attestation_nonce(nonce, nonce_file)?;
+            run_produce_package_attestation_quote(&nonce, output_dir, printer)
         }
-        // Documentation commands are owned by `aos-package-docs-lsp` so this
-        // crate stays free of Hub API/client dependencies.
-        PackageCommand::Docs { .. }
-        | PackageCommand::Options { .. }
-        | PackageCommand::Schema { .. } => {
-            bail!("documentation commands must be dispatched through aos-package-docs-lsp")
-        }
-        PackageCommand::Image { .. } => {
-            validate_system_transition_options(command)?;
-            bail!("image rollout commands must be dispatched through aos-image-rollout")
-        }
-        PackageCommand::Attest { command } => match command {
-            // TPM quoting and verifier enrollment use explicit inputs. Neither
-            // needs mutable registry state, which may not exist on a
-            // verifier-only machine.
-            AttestCommand::Quote {
-                nonce,
-                nonce_file,
-                output_dir,
-            } => {
-                let nonce = read_attestation_nonce(nonce, nonce_file)?;
-                run_produce_package_attestation_quote(&nonce, output_dir, printer)
+        AttestCommand::Enroll {
+            quote_dir,
+            label,
+            method,
+            evidence_file,
+            catalog_file,
+        } => run_enroll_package_attestation_quote(
+            quote_dir,
+            catalog_file,
+            label,
+            *method,
+            evidence_file,
+            printer,
+        ),
+        AttestCommand::Verify {
+            event_log,
+            pcr15,
+            quote_dir,
+            nonce,
+            nonce_file,
+            quote_identity_files,
+            catalog_files,
+            pcr15_baseline,
+            pcr15_baseline_file,
+            result_file,
+            generation_attestation,
+            generation_policy_file,
+            ..
+        } => {
+            let config = load_config()?;
+            if let Some(path) = result_file.as_deref() {
+                clear_attestation_result(path)?;
             }
-            AttestCommand::Enroll {
-                quote_dir,
-                label,
-                method,
-                evidence_file,
-                catalog_file,
-            } => run_enroll_package_attestation_quote(
-                quote_dir,
-                catalog_file,
-                label,
-                *method,
-                evidence_file,
-                printer,
-            ),
-            AttestCommand::Verify {
-                event_log,
+            let pcr15_baseline = match (pcr15_baseline, pcr15_baseline_file) {
+                (Some(value), None) => Some(value.clone()),
+                (None, Some(path)) => Some(read_attestation_baseline(path)?),
+                (None, None) => None,
+                (Some(_), Some(_)) => {
+                    bail!("inline and file-backed PCR 15 baselines are mutually exclusive")
+                }
+            };
+            let measurement = read_attestation_measurement(
                 pcr15,
                 quote_dir,
                 nonce,
                 nonce_file,
                 quote_identity_files,
-                catalog_files,
-                pcr15_baseline,
-                pcr15_baseline_file,
-                result_file,
-                generation_attestation,
-                generation_policy_file,
-                ..
-            } => {
-                let config = load_config()?;
-                if let Some(path) = result_file.as_deref() {
-                    clear_attestation_result(path)?;
-                }
-                let pcr15_baseline = match (pcr15_baseline, pcr15_baseline_file) {
-                    (Some(value), None) => Some(value.clone()),
-                    (None, Some(path)) => Some(read_attestation_baseline(path)?),
-                    (None, None) => None,
-                    (Some(_), Some(_)) => {
-                        bail!("inline and file-backed PCR 15 baselines are mutually exclusive")
-                    }
-                };
-                let measurement = read_attestation_measurement(
-                    pcr15,
-                    quote_dir,
-                    nonce,
-                    nonce_file,
-                    quote_identity_files,
-                )?;
-                run_verify_package_attestation(
-                    &config,
-                    crate::attestation_cli::VerifyPackageAttestationRequest {
-                        event_log,
-                        measurement,
-                        catalog_files,
-                        pcr15_baseline: &pcr15_baseline,
-                        generation_attestation: generation_attestation.as_deref(),
-                        generation_policy_file: generation_policy_file.as_deref(),
-                        result_file: result_file.as_deref(),
-                    },
-                    printer,
-                )
-            }
-            AttestCommand::Catalog { catalog_files, .. } => {
-                let config = load_config()?;
-                run_package_attestation_catalog(&config, catalog_files, printer)
-            }
-        },
+            )?;
+            run_verify_package_attestation(
+                &config,
+                crate::attestation_cli::VerifyPackageAttestationRequest {
+                    event_log,
+                    measurement,
+                    catalog_files,
+                    pcr15_baseline: &pcr15_baseline,
+                    generation_attestation: generation_attestation.as_deref(),
+                    generation_policy_file: generation_policy_file.as_deref(),
+                    result_file: result_file.as_deref(),
+                },
+                printer,
+            )
+        }
+        AttestCommand::Catalog { catalog_files, .. } => {
+            let config = load_config()?;
+            run_package_attestation_catalog(&config, catalog_files, printer)
+        }
+    }
+}
+
+/// Dispatches profile-mutating package lifecycle, cleanup, and rollback commands.
+async fn dispatch_lifecycle_command(
+    config: &config::ApmConfig,
+    command: &PackageCommand,
+    dry_run: bool,
+    yes: bool,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
         PackageCommand::Install {
             packages,
             registry,
@@ -275,10 +352,9 @@ pub async fn run(
             ignore_sysroot_lock,
             ..
         } => {
-            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::parse(ignore_sysroot_lock.as_deref());
             install::run(
-                &config,
+                config,
                 packages,
                 &install::InstallOptions {
                     registry_filter: registry.as_deref(),
@@ -295,26 +371,22 @@ pub async fn run(
             .await
         }
         PackageCommand::Apply { from, .. } => {
-            let config = load_config()?;
-            desired::reconcile_from_file(&config, from, dry_run, yes, printer).await
+            desired::reconcile_from_file(config, from, dry_run, yes, printer).await
         }
         PackageCommand::Remove {
             packages,
             autoremove,
             ..
         } => {
-            let config = load_config()?;
             let auto_remove = *autoremove || config.settings.auto_autoremove;
-            let outcome =
-                remove::run(&config, packages, auto_remove, dry_run, yes, printer).await?;
+            let outcome = remove::run(config, packages, auto_remove, dry_run, yes, printer).await?;
             if config.settings.auto_gc && auto_remove && !dry_run && outcome.orphan_count > 0 {
                 clean::run_gc_after_mutation(config.scope, printer).await?;
             }
             Ok(())
         }
         PackageCommand::Autoremove { .. } => {
-            let config = load_config()?;
-            let outcome = remove::run_autoremove(&config, dry_run, yes, printer).await?;
+            let outcome = remove::run_autoremove(config, dry_run, yes, printer).await?;
             if config.settings.auto_gc && !dry_run && outcome.orphan_count > 0 {
                 clean::run_gc_after_mutation(config.scope, printer).await?;
             }
@@ -325,10 +397,9 @@ pub async fn run(
             ignore_sysroot_lock,
             ..
         } => {
-            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::parse(ignore_sysroot_lock.as_deref());
             install::run(
-                &config,
+                config,
                 packages,
                 &install::InstallOptions {
                     reinstall: true,
@@ -343,8 +414,7 @@ pub async fn run(
             .await
         }
         PackageCommand::Update { registry, .. } => {
-            let config = load_config()?;
-            update::run(&config, registry.as_deref(), printer).await
+            update::run(config, registry.as_deref(), printer).await
         }
         PackageCommand::Upgrade {
             packages,
@@ -352,15 +422,37 @@ pub async fn run(
             ignore_sysroot_lock,
             ..
         } => {
-            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::parse(ignore_sysroot_lock.as_deref());
-            upgrade::run(&config, packages, exclude, dry_run, yes, &ignore, printer).await
+            upgrade::run(config, packages, exclude, dry_run, yes, &ignore, printer).await
         }
         PackageCommand::FullUpgrade { .. } => {
-            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::Enforce;
-            upgrade::run(&config, &[], &[], dry_run, yes, &ignore, printer).await
+            upgrade::run(config, &[], &[], dry_run, yes, &ignore, printer).await
         }
+        PackageCommand::Clean {
+            generations, keep, ..
+        } => clean::run(config, *generations, *keep, printer).await,
+        PackageCommand::Gc { .. } => clean::run_gc(config.scope, printer).await,
+        PackageCommand::Rollback {
+            generation, list, ..
+        } => {
+            if *list {
+                rollback::list(config, printer).await
+            } else {
+                rollback::run(config, *generation, dry_run, printer).await
+            }
+        }
+        _ => unreachable!("dispatch_lifecycle_command only handles lifecycle variants"),
+    }
+}
+
+/// Dispatches read-only package query, dependency, hold, verify, and source commands.
+async fn dispatch_inspection_command(
+    config: &config::ApmConfig,
+    command: &PackageCommand,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
         PackageCommand::Search {
             pattern,
             names_only,
@@ -368,9 +460,8 @@ pub async fn run(
             registry,
             ..
         } => {
-            let config = load_config()?;
             query::search(
-                &config,
+                config,
                 pattern,
                 *names_only,
                 *installed,
@@ -381,10 +472,7 @@ pub async fn run(
         }
         PackageCommand::Show {
             package, registry, ..
-        } => {
-            let config = load_config()?;
-            query::show(&config, package, registry.as_deref(), printer).await
-        }
+        } => query::show(config, package, registry.as_deref(), printer).await,
         PackageCommand::List {
             installed,
             upgradable,
@@ -392,9 +480,8 @@ pub async fn run(
             registry,
             ..
         } => {
-            let config = load_config()?;
             query::list(
-                &config,
+                config,
                 *installed,
                 *upgradable,
                 *held,
@@ -403,51 +490,16 @@ pub async fn run(
             )
             .await
         }
-        PackageCommand::Depends { package, .. } => {
-            let config = load_config()?;
-            deps::depends(&config, package, printer).await
-        }
-        PackageCommand::Rdepends { package, .. } => {
-            let config = load_config()?;
-            deps::rdepends(&config, package, printer).await
-        }
-        PackageCommand::Policy { package, .. } => {
-            let config = load_config()?;
-            deps::policy(&config, package, printer).await
-        }
-        PackageCommand::Files { package, .. } => {
-            let config = load_config()?;
-            deps::files(&config, package, printer).await
-        }
-        PackageCommand::Hold { package, .. } => {
-            let config = load_config()?;
-            hold::run_hold(&config, package, printer).await
-        }
-        PackageCommand::Unhold { package, .. } => {
-            let config = load_config()?;
-            hold::run_unhold(&config, package, printer).await
-        }
-        PackageCommand::Held { .. } => {
-            let config = load_config()?;
-            hold::run_held(&config, printer).await
-        }
-        PackageCommand::Orphans { .. } => {
-            let config = load_config()?;
-            query::orphans(&config, printer).await
-        }
-        PackageCommand::Clean {
-            generations, keep, ..
-        } => {
-            let config = load_config()?;
-            clean::run(&config, *generations, *keep, printer).await
-        }
-        PackageCommand::Gc { .. } => {
-            let config = load_config()?;
-            clean::run_gc(config.scope, printer).await
-        }
+        PackageCommand::Depends { package, .. } => deps::depends(config, package, printer).await,
+        PackageCommand::Rdepends { package, .. } => deps::rdepends(config, package, printer).await,
+        PackageCommand::Policy { package, .. } => deps::policy(config, package, printer).await,
+        PackageCommand::Files { package, .. } => deps::files(config, package, printer).await,
+        PackageCommand::Hold { package, .. } => hold::run_hold(config, package, printer).await,
+        PackageCommand::Unhold { package, .. } => hold::run_unhold(config, package, printer).await,
+        PackageCommand::Held { .. } => hold::run_held(config, printer).await,
+        PackageCommand::Orphans { .. } => query::orphans(config, printer).await,
         PackageCommand::Verify { package, .. } => {
-            let config = load_config()?;
-            source::run_verify(&config, package, printer).await
+            source::run_verify(config, package, printer).await
         }
         PackageCommand::Source {
             package,
@@ -455,25 +507,8 @@ pub async fn run(
             fetch,
             verify,
             ..
-        } => {
-            let config = load_config()?;
-            source::run_source(&config, package, *show_drv, *fetch, *verify, printer).await
-        }
-        PackageCommand::Credential(command) => credential::run(command, printer),
-        PackageCommand::Rollback {
-            generation, list, ..
-        } => {
-            let config = load_config()?;
-            if *list {
-                rollback::list(&config, printer).await
-            } else {
-                rollback::run(&config, *generation, dry_run, printer).await
-            }
-        }
-        PackageCommand::Registry { command, .. } => {
-            let config = load_config()?;
-            run_apm_registry(&config, command, printer).await
-        }
+        } => source::run_source(config, package, *show_drv, *fetch, *verify, printer).await,
+        _ => unreachable!("dispatch_inspection_command only handles inspection variants"),
     }
 }
 

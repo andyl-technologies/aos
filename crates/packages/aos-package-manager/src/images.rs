@@ -136,7 +136,9 @@ pub async fn list(
         .cache_path()
         .join("image-catalog-v1")
         .join(&registry.name);
-    fs::create_dir_all(&root).context("creating image catalog cache")?;
+    tokio::fs::create_dir_all(&root)
+        .await
+        .context("creating image catalog cache")?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)

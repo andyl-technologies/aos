@@ -1,10 +1,11 @@
 //! `google.bytestream.ByteStream` RPC handlers (`Read`, `Write`, `QueryWriteStatus`).
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::SeekFrom;
 
 use bytes::Bytes;
 use h2::server::SendResponse;
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use crate::grpc::{
     GrpcCode, GrpcError, GrpcFrameReader, finish_server_stream, open_server_stream, send_error,
@@ -50,23 +51,38 @@ impl ReapiService {
             );
             return;
         }
-        let mut opened = match self.store.open_blob(&digest) {
-            Ok(Some(opened)) => opened,
-            Ok(None) => {
-                send_error(
-                    respond,
-                    GrpcError::new(
-                        GrpcCode::NotFound,
-                        format!("blob not found: {}", digest.hash),
-                    ),
-                );
-                return;
-            }
-            Err(err) => {
-                send_error(respond, map_store_error(err));
-                return;
-            }
-        };
+        let store = self.store.clone();
+        let open_digest = digest.clone();
+        let mut opened =
+            match tokio::task::spawn_blocking(move || store.open_blob(&open_digest)).await {
+                Ok(Ok(Some(opened))) => opened,
+                Ok(Ok(None)) => {
+                    send_error(
+                        respond,
+                        GrpcError::new(
+                            GrpcCode::NotFound,
+                            format!("blob not found: {}", digest.hash),
+                        ),
+                    );
+                    return;
+                }
+                Ok(Err(err)) => {
+                    send_error(respond, map_store_error(err));
+                    return;
+                }
+                Err(err) => {
+                    send_error(
+                        respond,
+                        GrpcError::new(
+                            GrpcCode::Internal,
+                            format!("opening blob task failed: {err}"),
+                        ),
+                    );
+                    return;
+                }
+            };
+
+        let mut async_file = opened.file.take().map(tokio::fs::File::from_std);
 
         let offset = u64::try_from(req.read_offset).unwrap_or(u64::MAX);
         if offset > opened.size_bytes {
@@ -84,9 +100,9 @@ impl ReapiService {
             available
         };
 
-        if let Some(file) = opened.file.as_mut()
+        if let Some(file) = async_file.as_mut()
             && offset > 0
-            && let Err(err) = file.seek(SeekFrom::Start(offset))
+            && let Err(err) = file.seek(SeekFrom::Start(offset)).await
         {
             send_error(
                 respond,
@@ -110,15 +126,15 @@ impl ReapiService {
         let mut hasher = verify_full_hash.then(Sha256::new);
         let mut buf = vec![0u8; READ_CHUNK_BYTES];
 
-        if let Some(file) = opened.file.as_mut() {
+        if let Some(file) = async_file.as_mut() {
             while remaining > 0 {
                 let to_read = usize::try_from(remaining)
                     .unwrap_or(READ_CHUNK_BYTES)
                     .min(READ_CHUNK_BYTES);
-                match file.read(&mut buf[..to_read]) {
+                match file.read(&mut buf[..to_read]).await {
                     Ok(0) => {
                         if let Some(path) = &opened.path {
-                            let _ = std::fs::remove_file(path);
+                            let _ = tokio::fs::remove_file(path).await;
                         }
                         finish_server_stream(
                             &mut stream,
@@ -156,7 +172,7 @@ impl ReapiService {
             let actual_hash = hex::encode(h.finalize());
             if actual_hash != digest.hash {
                 if let Some(path) = &opened.path {
-                    let _ = std::fs::remove_file(path);
+                    let _ = tokio::fs::remove_file(path).await;
                 }
                 finish_server_stream(
                     &mut stream,
