@@ -251,7 +251,12 @@ impl CanonicalRegistryEntryAuthor<'_> {
             &entry.output,
             &entry.store_path,
         )?;
-        tokio::fs::write(&path, content).await?;
+        crate::fs_io::write_atomic_async(
+            &path,
+            content.into_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .await?;
         Ok(())
     }
 }

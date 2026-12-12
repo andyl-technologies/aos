@@ -134,17 +134,26 @@ struct ImagePublicationReceiptObject {
     sha256: String,
 }
 
+const MAX_IMAGE_RECEIPT_BYTES: usize = 1024 * 1024;
+
 fn add_receipt_image_objects(
     files: &mut Vec<StaticOriginFile>,
     git_dir: &Path,
     commit: git2::Oid,
     receipt_file: &StaticOriginFile,
 ) -> Result<()> {
-    let bytes =
-        std::fs::read(&receipt_file.source).context("reading current image publication receipt")?;
-    if bytes.len() > 1024 * 1024 {
-        bail!("image publication receipt exceeds the 1 MiB producer limit");
-    }
+    let bytes = match aos_fs::read_regular(
+        &receipt_file.source,
+        aos_fs::RegularReadOptions::nofollow(MAX_IMAGE_RECEIPT_BYTES),
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_exceeds_limit() => {
+            bail!("image publication receipt exceeds the 1 MiB producer limit");
+        }
+        Err(error) => {
+            return Err(error).context("reading current image publication receipt");
+        }
+    };
     let receipt: ImagePublicationReceipt =
         serde_json::from_slice(&bytes).context("parsing current image publication receipt")?;
     if receipt.schema_version != 1 || receipt.commit != commit.to_string() {
@@ -361,17 +370,21 @@ fn validate_pack_index(relative_path: &str, source: &Path) -> Result<()> {
     if !aos_registry_format::keymap::is_git_pack_index_path(relative_path) {
         return Ok(());
     }
-    let metadata = std::fs::metadata(source)
-        .with_context(|| format!("reading pack index metadata {}", source.display()))?;
-    if metadata.len() > aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES {
-        bail!(
-            "pack index '{}' exceeds the {}-byte publication limit",
-            relative_path,
-            aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES
-        );
-    }
-    let bytes = std::fs::read(source)
-        .with_context(|| format!("reading pack index {}", source.display()))?;
+    let limit = usize::try_from(aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES)
+        .context("pack index limit exceeds platform usize")?;
+    let bytes = match aos_fs::read_regular(source, aos_fs::RegularReadOptions::nofollow(limit)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_exceeds_limit() => {
+            bail!(
+                "pack index '{}' exceeds the {}-byte publication limit",
+                relative_path,
+                aos_registry_format::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading pack index {}", source.display()));
+        }
+    };
     aos_registry_format::pack_index::validate(relative_path, &bytes)
         .with_context(|| format!("validating pack index {relative_path}"))
 }
@@ -427,7 +440,7 @@ fn static_sha256(relative_path: &str, source: &Path) -> Result<Option<String>> {
         return Ok(Some(digest));
     }
     if relative_path.starts_with("publication-receipts/") {
-        let bytes = std::fs::read(source)
+        let bytes = crate::fs_io::read_bounded_bytes(source, MAX_IMAGE_RECEIPT_BYTES)
             .with_context(|| format!("reading publication receipt {}", source.display()))?;
         return Ok(Some(hex::encode(Sha256::digest(bytes))));
     }

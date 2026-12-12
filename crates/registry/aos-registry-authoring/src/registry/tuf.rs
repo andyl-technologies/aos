@@ -86,6 +86,73 @@ pub async fn write_release_metadata_worktree_with_signer(
     write_tuf_files_async(&repo_dir.join(TUF_DIR), &prepared).await
 }
 
+struct ExistingMetadataHistory {
+    existing_root: Option<Envelope<RootSigned>>,
+    existing_targets: Option<Envelope<TargetsSigned>>,
+    existing_snapshot: Option<Envelope<SnapshotSigned>>,
+    existing_timestamp: Option<Envelope<TimestampSigned>>,
+    published_root: Option<Envelope<RootSigned>>,
+    published_targets: Option<Envelope<TargetsSigned>>,
+    published_snapshot: Option<Envelope<SnapshotSigned>>,
+    published_timestamp: Option<Envelope<TimestampSigned>>,
+}
+
+impl ExistingMetadataHistory {
+    fn load(repo_dir: &Path, release: &semver::Version) -> Result<Self> {
+        let tuf_dir = repo_dir.join(TUF_DIR);
+        let existing_root = read_worktree_envelope::<RootSigned>(&tuf_dir.join("root.json"))?;
+        let existing_targets =
+            read_worktree_envelope::<TargetsSigned>(&tuf_dir.join("targets.json"))?;
+        let existing_snapshot =
+            read_worktree_envelope::<SnapshotSigned>(&tuf_dir.join("snapshot.json"))?;
+        let existing_timestamp =
+            read_worktree_envelope::<TimestampSigned>(&tuf_dir.join("timestamp.json"))?;
+
+        // A maintainer workspace may still descend from an older release. Local
+        // publication history supplies the root authority and version floors, so
+        // a later candidate cannot restart metadata counters from that workspace.
+        let published = published_metadata_history(repo_dir, Some(release))?;
+        let published_root = published
+            .as_ref()
+            .map(|(_, files)| parse_envelope::<RootSigned>(&files.root, ROOT_JSON))
+            .transpose()?;
+        let published_targets = published
+            .as_ref()
+            .map(|(_, files)| parse_envelope::<TargetsSigned>(&files.targets, TARGETS_JSON))
+            .transpose()?;
+        let published_snapshot = published
+            .as_ref()
+            .map(|(_, files)| parse_envelope::<SnapshotSigned>(&files.snapshot, SNAPSHOT_JSON))
+            .transpose()?;
+        let published_timestamp = published
+            .as_ref()
+            .map(|(_, files)| parse_envelope::<TimestampSigned>(&files.timestamp, TIMESTAMP_JSON))
+            .transpose()?;
+
+        Ok(Self {
+            existing_root,
+            existing_targets,
+            existing_snapshot,
+            existing_timestamp,
+            published_root,
+            published_targets,
+            published_snapshot,
+            published_timestamp,
+        })
+    }
+
+    fn previous_root(&self) -> Option<&Envelope<RootSigned>> {
+        self.published_root.as_ref().or(self.existing_root.as_ref())
+    }
+}
+
+struct RoleSigningContext<'a> {
+    history: &'a ExistingMetadataHistory,
+    signing_keys: &'a [MetadataSigningIdentity],
+    metadata: &'a MetadataContext<'a>,
+    now: u64,
+}
+
 async fn sign_metadata_with_signer(
     repo_dir: &Path,
     registry: &str,
@@ -94,65 +161,84 @@ async fn sign_metadata_with_signer(
     current_worktree: bool,
 ) -> Result<PreparedTufMetadata> {
     let signing_keys = signer.signing_identities();
-    let context = MetadataContext { registry, release };
     if signing_keys.is_empty() {
         bail!("at least one TUF metadata signing key is required");
     }
     if !signing_keys.iter().any(|signer| signer.role_key) {
         bail!("at least one TUF metadata role key is required");
     }
-    let tuf_dir = repo_dir.join(TUF_DIR);
-    let existing_root = read_worktree_envelope::<RootSigned>(&tuf_dir.join("root.json"))?;
-    let existing_targets = read_worktree_envelope::<TargetsSigned>(&tuf_dir.join("targets.json"))?;
-    let existing_snapshot =
-        read_worktree_envelope::<SnapshotSigned>(&tuf_dir.join("snapshot.json"))?;
-    let existing_timestamp =
-        read_worktree_envelope::<TimestampSigned>(&tuf_dir.join("timestamp.json"))?;
-    // A maintainer workspace may still descend from an older release. Local
-    // publication history supplies the root authority and version floors, so
-    // a later candidate cannot restart metadata counters from that workspace.
-    let published = published_metadata_history(repo_dir, Some(release))?;
-    let published_root = published
-        .as_ref()
-        .map(|(_, files)| parse_envelope::<RootSigned>(&files.root, ROOT_JSON))
-        .transpose()?;
-    let published_targets = published
-        .as_ref()
-        .map(|(_, files)| parse_envelope::<TargetsSigned>(&files.targets, TARGETS_JSON))
-        .transpose()?;
-    let published_snapshot = published
-        .as_ref()
-        .map(|(_, files)| parse_envelope::<SnapshotSigned>(&files.snapshot, SNAPSHOT_JSON))
-        .transpose()?;
-    let published_timestamp = published
-        .as_ref()
-        .map(|(_, files)| parse_envelope::<TimestampSigned>(&files.timestamp, TIMESTAMP_JSON))
-        .transpose()?;
-    let previous_root = published_root.as_ref().or(existing_root.as_ref());
 
-    let (keys, roles) = root_policy_for_signers(previous_root, &signing_keys);
-    validate_root_policy_for_registry(&keys, &roles, registry)?;
+    let metadata = MetadataContext { registry, release };
+    let history = ExistingMetadataHistory::load(repo_dir, release)?;
+    let ctx = RoleSigningContext {
+        history: &history,
+        signing_keys: &signing_keys,
+        metadata: &metadata,
+        now: unix_now_secs(),
+    };
 
-    let now = unix_now_secs();
+    let (root, root_bytes) = sign_and_verify_root(&ctx, signer).await?;
+    let (targets, targets_bytes) =
+        sign_and_verify_targets(repo_dir, current_worktree, &ctx, &root, signer).await?;
+    let (snapshot, snapshot_bytes) = sign_and_verify_snapshot(
+        &ctx,
+        &root,
+        &root_bytes,
+        targets.signed.version,
+        &targets_bytes,
+        signer,
+    )
+    .await?;
+    let timestamp_bytes = sign_and_verify_timestamp(
+        &ctx,
+        &root,
+        snapshot.signed.version,
+        &snapshot_bytes,
+        signer,
+    )
+    .await?;
+
+    Ok(PreparedTufMetadata {
+        root: root_bytes,
+        targets: targets_bytes,
+        snapshot: snapshot_bytes,
+        timestamp: timestamp_bytes,
+    })
+}
+
+async fn sign_and_verify_root(
+    ctx: &RoleSigningContext<'_>,
+    signer: &mut dyn RegistryMetadataSigner,
+) -> Result<(Envelope<RootSigned>, Vec<u8>)> {
+    let previous_root = ctx.history.previous_root();
+    let (keys, roles) = root_policy_for_signers(previous_root, ctx.signing_keys);
+    validate_root_policy_for_registry(&keys, &roles, ctx.metadata.registry)?;
+
     let root_signed = RootSigned {
         schema: SCHEMA_ROOT.to_string(),
         spec_version: SPEC_VERSION.to_string(),
-        registry: registry.to_string(),
+        registry: ctx.metadata.registry.to_string(),
         version: next_version(version_floor(
-            existing_root.as_ref().map(|root| root.signed.version),
-            published_root.as_ref().map(|root| root.signed.version),
+            ctx.history
+                .existing_root
+                .as_ref()
+                .map(|root| root.signed.version),
+            ctx.history
+                .published_root
+                .as_ref()
+                .map(|root| root.signed.version),
         )),
-        expires: format_iso8601_utc(now.saturating_add(ROOT_EXPIRES_SECONDS)),
+        expires: format_iso8601_utc(ctx.now.saturating_add(ROOT_EXPIRES_SECONDS)),
         keys: keys.clone(),
         roles: roles.clone(),
     };
     let root = sign_root_envelope(
         root_signed,
-        &signing_keys,
+        ctx.signing_keys,
         &keys,
         &roles,
         previous_root,
-        &context,
+        ctx.metadata,
         signer,
     )
     .await?;
@@ -174,6 +260,17 @@ async fn sign_metadata_with_signer(
         None,
     )?;
 
+    let root_bytes = envelope_bytes(&root)?;
+    Ok((root, root_bytes))
+}
+
+async fn sign_and_verify_targets(
+    repo_dir: &Path,
+    current_worktree: bool,
+    ctx: &RoleSigningContext<'_>,
+    root: &Envelope<RootSigned>,
+    signer: &mut dyn RegistryMetadataSigner,
+) -> Result<(Envelope<TargetsSigned>, Vec<u8>)> {
     let catalog_commit = if current_worktree {
         snapshot_worktree(repo_dir)?.to_string()
     } else {
@@ -183,27 +280,29 @@ async fn sign_metadata_with_signer(
     let targets_signed = TargetsSigned {
         schema: SCHEMA_TARGETS.to_string(),
         spec_version: SPEC_VERSION.to_string(),
-        registry: registry.to_string(),
+        registry: ctx.metadata.registry.to_string(),
         version: next_version(version_floor(
-            existing_targets
+            ctx.history
+                .existing_targets
                 .as_ref()
                 .map(|targets| targets.signed.version),
-            published_targets
+            ctx.history
+                .published_targets
                 .as_ref()
                 .map(|targets| targets.signed.version),
         )),
-        expires: format_iso8601_utc(now.saturating_add(TARGETS_EXPIRES_SECONDS)),
-        release: release.to_string(),
+        expires: format_iso8601_utc(ctx.now.saturating_add(TARGETS_EXPIRES_SECONDS)),
+        release: ctx.metadata.release.to_string(),
         catalog_hash: catalog_hash(&targets_map)?,
         targets: targets_map,
     };
     let targets = sign_envelope(
         targets_signed,
         ROLE_TARGETS,
-        &signing_keys,
+        ctx.signing_keys,
         &root.signed.keys,
         &root.signed.roles,
-        &context,
+        ctx.metadata,
         signer,
     )
     .await?;
@@ -215,39 +314,51 @@ async fn sign_metadata_with_signer(
         None,
     )?;
 
-    let root_bytes = envelope_bytes(&root)?;
     let targets_bytes = envelope_bytes(&targets)?;
+    Ok((targets, targets_bytes))
+}
+
+async fn sign_and_verify_snapshot(
+    ctx: &RoleSigningContext<'_>,
+    root: &Envelope<RootSigned>,
+    root_bytes: &[u8],
+    targets_version: u64,
+    targets_bytes: &[u8],
+    signer: &mut dyn RegistryMetadataSigner,
+) -> Result<(Envelope<SnapshotSigned>, Vec<u8>)> {
     let mut snapshot_meta = BTreeMap::new();
     snapshot_meta.insert(
         ROOT_JSON.to_string(),
-        versioned_meta(root.signed.version, &root_bytes),
+        versioned_meta(root.signed.version, root_bytes),
     );
     snapshot_meta.insert(
         TARGETS_JSON.to_string(),
-        versioned_meta(targets.signed.version, &targets_bytes),
+        versioned_meta(targets_version, targets_bytes),
     );
     let snapshot_signed = SnapshotSigned {
         schema: SCHEMA_SNAPSHOT.to_string(),
         spec_version: SPEC_VERSION.to_string(),
-        registry: registry.to_string(),
+        registry: ctx.metadata.registry.to_string(),
         version: next_version(version_floor(
-            existing_snapshot
+            ctx.history
+                .existing_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.signed.version),
-            published_snapshot
+            ctx.history
+                .published_snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.signed.version),
         )),
-        expires: format_iso8601_utc(now.saturating_add(SNAPSHOT_EXPIRES_SECONDS)),
+        expires: format_iso8601_utc(ctx.now.saturating_add(SNAPSHOT_EXPIRES_SECONDS)),
         meta: snapshot_meta,
     };
     let snapshot = sign_envelope(
         snapshot_signed,
         ROLE_SNAPSHOT,
-        &signing_keys,
+        ctx.signing_keys,
         &root.signed.keys,
         &root.signed.roles,
-        &context,
+        ctx.metadata,
         signer,
     )
     .await?;
@@ -260,28 +371,40 @@ async fn sign_metadata_with_signer(
     )?;
 
     let snapshot_bytes = envelope_bytes(&snapshot)?;
+    Ok((snapshot, snapshot_bytes))
+}
+
+async fn sign_and_verify_timestamp(
+    ctx: &RoleSigningContext<'_>,
+    root: &Envelope<RootSigned>,
+    snapshot_version: u64,
+    snapshot_bytes: &[u8],
+    signer: &mut dyn RegistryMetadataSigner,
+) -> Result<Vec<u8>> {
     let timestamp_signed = TimestampSigned {
         schema: SCHEMA_TIMESTAMP.to_string(),
         spec_version: SPEC_VERSION.to_string(),
-        registry: registry.to_string(),
+        registry: ctx.metadata.registry.to_string(),
         version: next_version(version_floor(
-            existing_timestamp
+            ctx.history
+                .existing_timestamp
                 .as_ref()
                 .map(|timestamp| timestamp.signed.version),
-            published_timestamp
+            ctx.history
+                .published_timestamp
                 .as_ref()
                 .map(|timestamp| timestamp.signed.version),
         )),
-        expires: format_iso8601_utc(now.saturating_add(TIMESTAMP_EXPIRES_SECONDS)),
-        snapshot: versioned_meta(snapshot.signed.version, &snapshot_bytes),
+        expires: format_iso8601_utc(ctx.now.saturating_add(TIMESTAMP_EXPIRES_SECONDS)),
+        snapshot: versioned_meta(snapshot_version, snapshot_bytes),
     };
     let timestamp = sign_envelope(
         timestamp_signed,
         ROLE_TIMESTAMP,
-        &signing_keys,
+        ctx.signing_keys,
         &root.signed.keys,
         &root.signed.roles,
-        &context,
+        ctx.metadata,
         signer,
     )
     .await?;
@@ -293,13 +416,7 @@ async fn sign_metadata_with_signer(
         None,
     )?;
 
-    let timestamp_bytes = envelope_bytes(&timestamp)?;
-    Ok(PreparedTufMetadata {
-        root: root_bytes,
-        targets: targets_bytes,
-        snapshot: snapshot_bytes,
-        timestamp: timestamp_bytes,
-    })
+    envelope_bytes(&timestamp)
 }
 
 fn write_tuf_files_sync(tuf_dir: &Path, prepared: &PreparedTufMetadata) -> Result<bool> {
@@ -486,30 +603,29 @@ fn metadata_signing_request<T: Serialize>(
     })
 }
 
+const MAX_TUF_METADATA_BYTES: usize = 4 * 1024 * 1024;
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
-    if path.exists() {
-        let existing = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        if existing == bytes {
-            return Ok(false);
-        }
+    if let Some(existing) = aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_TUF_METADATA_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+        && existing == bytes
+    {
+        return Ok(false);
     }
-    fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
 
 async fn write_if_changed_async(path: &Path, bytes: &[u8]) -> Result<bool> {
-    if tokio::fs::try_exists(path).await? {
-        let existing = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("reading {}", path.display()))?;
-        if existing == bytes {
-            return Ok(false);
-        }
-    }
-    tokio::fs::write(path, bytes)
+    let target = path.to_path_buf();
+    let payload = bytes.to_vec();
+    tokio::task::spawn_blocking(move || write_if_changed(&target, &payload))
         .await
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(true)
+        .context("joining TUF metadata write task")?
 }
 
 #[cfg(test)]

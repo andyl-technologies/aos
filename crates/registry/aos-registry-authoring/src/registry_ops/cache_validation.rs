@@ -356,7 +356,8 @@ fn collect_cache_validation_entries_from_package(
     store_graph: &StoreMap,
     entries: &mut Vec<CacheValidationEntry>,
 ) -> Result<()> {
-    let content = std::fs::read_to_string(path)
+    const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+    let content = crate::fs_io::read_bounded_utf8(path, MAX_PACKAGE_TOML_BYTES)
         .with_context(|| format!("reading package metadata {}", path.display()))?;
     let toml_val: toml::Value =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;

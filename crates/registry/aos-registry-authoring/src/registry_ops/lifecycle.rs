@@ -355,7 +355,12 @@ name = "{name}"
 description = ""
 "#
     );
-    tokio::fs::write(dir.join("registry.toml"), &registry_toml).await?;
+    crate::fs_io::write_atomic_async(
+        &dir.join("registry.toml"),
+        registry_toml.into_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .await?;
     keys::write_keys_toml(&dir, &keys_toml)?;
 
     let signing_key = if key.is_some() || key_id.is_some() {

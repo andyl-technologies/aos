@@ -150,11 +150,20 @@ fn push_if_published(
     }
 }
 
+/// Upper bound for a single `zstd` pack compression subprocess.
+const PACK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Run a command and fail with its stderr if it exits non-zero.
 async fn run_status(mut cmd: Command, label: &str) -> Result<()> {
-    let output = cmd
-        .output()
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(PACK_COMMAND_TIMEOUT, cmd.output())
         .await
+        .with_context(|| {
+            format!(
+                "{label} timed out after {}s",
+                PACK_COMMAND_TIMEOUT.as_secs()
+            )
+        })?
         .with_context(|| format!("running {label}"))?;
     if !output.status.success() {
         bail!(

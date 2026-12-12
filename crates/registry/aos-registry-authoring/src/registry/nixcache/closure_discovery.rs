@@ -39,7 +39,9 @@ pub fn collect_static_cache_roots(registry_dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Collects cache roots and semantic companions requiring plain NAR transport.
-pub(super) fn collect_static_cache_root_inventory(registry_dir: &Path) -> Result<CacheRootInventory> {
+pub(super) fn collect_static_cache_root_inventory(
+    registry_dir: &Path,
+) -> Result<CacheRootInventory> {
     let packages = registry_dir.join("packages");
     if !packages.exists() {
         return Ok(CacheRootInventory::default());
@@ -92,7 +94,10 @@ pub(super) fn store_dir_of(store_path: &str) -> Result<String> {
 /// Expand a root path to its runtime closure via `nix-store -qR`, re-rooting
 /// every member onto the root's store directory. Falls back to the root
 /// alone if the query returns nothing.
-pub(super) fn collect_store_path_closure(store_path: &str, paths: &mut BTreeSet<String>) -> Result<()> {
+pub(super) fn collect_store_path_closure(
+    store_path: &str,
+    paths: &mut BTreeSet<String>,
+) -> Result<()> {
     let store_dir = store_dir_of(store_path)?;
     let output = Command::new("nix-store")
         .envs(aos_nix_env())
@@ -125,7 +130,10 @@ pub(super) fn collect_store_path_closure(store_path: &str, paths: &mut BTreeSet<
 
 /// Recursively scan a packages directory for TOML files and harvest their
 /// store paths.
-pub(super) fn collect_store_paths_from_dir(dir: &Path, inventory: &mut CacheRootInventory) -> Result<()> {
+pub(super) fn collect_store_paths_from_dir(
+    dir: &Path,
+    inventory: &mut CacheRootInventory,
+) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -136,8 +144,8 @@ pub(super) fn collect_store_paths_from_dir(dir: &Path, inventory: &mut CacheRoot
         if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
             continue;
         }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+        let content = crate::fs_io::read_bounded_utf8(&path, MAX_PACKAGE_TOML_BYTES)?;
         let value: TomlValue =
             toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
         collect_store_paths_from_package(&value, inventory);
@@ -146,7 +154,10 @@ pub(super) fn collect_store_paths_from_dir(dir: &Path, inventory: &mut CacheRoot
 }
 
 /// Harvest every cacheable store root from one parsed package TOML document.
-pub(super) fn collect_store_paths_from_package(value: &TomlValue, inventory: &mut CacheRootInventory) {
+pub(super) fn collect_store_paths_from_package(
+    value: &TomlValue,
+    inventory: &mut CacheRootInventory,
+) {
     let Some(versions) = value.get("versions").and_then(TomlValue::as_array) else {
         return;
     };
@@ -205,7 +216,10 @@ pub(super) fn collect_store_paths_from_package(value: &TomlValue, inventory: &mu
 
 // Native companions are independently authenticated roots, including named
 // output envelopes. Keep their bounded source documents directly readable.
-pub(super) fn collect_native_companion_roots(value: &TomlValue, inventory: &mut CacheRootInventory) {
+pub(super) fn collect_native_companion_roots(
+    value: &TomlValue,
+    inventory: &mut CacheRootInventory,
+) {
     for key in ["deployment", "module_documentation", "qualification"] {
         if let Some(path) = value
             .get(key)
@@ -339,4 +353,3 @@ pub(super) fn select_path_info(json: &JsonValue) -> JsonValue {
     }
     json.clone()
 }
-

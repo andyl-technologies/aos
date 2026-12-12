@@ -181,13 +181,21 @@ pub fn write_index_bundles_for_surface(surface: &Path) -> Result<()> {
                 }
                 let oid =
                     aos_registry_format::object::Oid::from_hex(&format!("{shard}{filename}"))?;
-                let loose = fs::read(entry.path())
-                    .with_context(|| format!("reading loose object {oid}"))?;
-                if loose.len() as u64
-                    > aos_registry_format::object::MAX_PUBLISHED_LOOSE_OBJECT_BYTES
-                {
-                    bail!("object {oid} exceeds the published loose-object size cap");
-                }
+                let loose_limit =
+                    usize::try_from(aos_registry_format::object::MAX_PUBLISHED_LOOSE_OBJECT_BYTES)
+                        .context("loose object limit exceeds platform usize")?;
+                let loose = match aos_fs::read_regular(
+                    &entry.path(),
+                    aos_fs::RegularReadOptions::nofollow(loose_limit),
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.is_exceeds_limit() => {
+                        bail!("object {oid} exceeds the published loose-object size cap");
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("reading loose object {oid}"));
+                    }
+                };
                 entries.push((oid, loose));
             }
         }
@@ -250,7 +258,14 @@ fn write_loose_object_file(path: &Path, kind: git2::ObjectType, data: &[u8]) -> 
         );
     }
 
-    if fs::read(path).is_ok_and(|existing| existing == compressed) {
+    let loose_limit =
+        usize::try_from(aos_registry_format::object::MAX_PUBLISHED_LOOSE_OBJECT_BYTES)
+            .context("loose object limit exceeds platform usize")?;
+    if aos_fs::read_regular_optional(path, aos_fs::RegularReadOptions::nofollow(loose_limit))
+        .ok()
+        .flatten()
+        .is_some_and(|existing| existing == compressed)
+    {
         return Ok(());
     }
 
@@ -512,8 +527,13 @@ pub fn write_alternates(repo: &Path, releases: &[semver::Version]) -> Result<()>
         out.push_str("/\n");
     }
 
-    fs::write(info_dir.join("alternates"), out)
-        .with_context(|| format!("writing {}", info_dir.join("alternates").display()))?;
+    let alternates_path = info_dir.join("alternates");
+    aos_fs::write_atomic(
+        &alternates_path,
+        out.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", alternates_path.display()))?;
     Ok(())
 }
 

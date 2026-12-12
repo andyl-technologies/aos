@@ -160,8 +160,12 @@ fn parse_registry_selection(
             let toml_entry = toml_entry?;
             let toml_path = toml_entry.path();
             if toml_path.extension().is_some_and(|e| e == "toml") {
-                let content = std::fs::read_to_string(&toml_path)
-                    .with_context(|| format!("reading {}", toml_path.display()))?;
+                const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+                let content = aos_fs::read_regular_to_string(
+                    &toml_path,
+                    aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+                )
+                .with_context(|| format!("reading {}", toml_path.display()))?;
                 let toml = parse_package_toml_document(&content)
                     .with_context(|| format!("parsing {}", toml_path.display()))?;
                 validate_package_layout(&toml_path, &toml.package.name).with_context(|| {

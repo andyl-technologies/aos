@@ -232,7 +232,10 @@ impl LocalStageStore {
 
     fn collect_inventory_sync(&self, input: &CollectInventoryInput) -> Result<CollectedInventory> {
         let git_dir = crate::registry::objectstore::repo_git_dir(&input.workspace)?;
-        let prepared_refs = fs::read(git_dir.join("info/refs"))?;
+        let prepared_refs = crate::fs_io::read_bounded_bytes(
+            &git_dir.join("info/refs"),
+            MAX_POINTER_BYTES as usize,
+        )?;
         let merged_refs = merge_release_advertisement(
             &input.advertisement,
             &prepared_refs,
@@ -260,7 +263,9 @@ impl LocalStageStore {
                 let bytes = match path.as_str() {
                     "HEAD" => input.head.clone(),
                     "info/refs" => merged_refs.clone(),
-                    _ => fs::read(&file.source)?,
+                    _ => {
+                        crate::fs_io::read_bounded_bytes(&file.source, MAX_POINTER_BYTES as usize)?
+                    }
                 };
                 pointers.insert(path, bytes);
             }
@@ -277,7 +282,10 @@ impl LocalStageStore {
         {
             for (path, source) in regular_files(cache)? {
                 if keymap::is_mutable_path(&path) {
-                    pointers.insert(path, fs::read(source)?);
+                    pointers.insert(
+                        path,
+                        crate::fs_io::read_bounded_bytes(&source, MAX_POINTER_BYTES as usize)?,
+                    );
                 } else {
                     let object =
                         self.capture_object(&path, &source, "cache", keymap::content_type(&path))?;

@@ -64,9 +64,13 @@ pub(crate) async fn write_release_artifacts(
 
     if let Some(full_pack) = &full_pack {
         let packs_path = info_dir.join("packs");
-        tokio::fs::write(&packs_path, format!("P {full_pack}\n"))
-            .await
-            .with_context(|| format!("writing {}", packs_path.display()))?;
+        crate::fs_io::write_atomic_async(
+            &packs_path,
+            format!("P {full_pack}\n").into_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .await
+        .with_context(|| format!("writing {}", packs_path.display()))?;
     }
 
     let mut deltas = Vec::new();

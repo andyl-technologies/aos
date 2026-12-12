@@ -98,17 +98,17 @@ pub(super) struct MergedPackage {
 /// Falls back to the directory's basename as the name and `None` as the
 /// description when the file is absent.
 pub(super) fn read_registry_meta(registry_dir: &Path) -> Result<(String, Option<String>)> {
+    const MAX_REGISTRY_TOML_BYTES: usize = 4 * 1024 * 1024;
     let path = registry_dir.join("registry.toml");
-    if !path.exists() {
+    let Some(content) = crate::fs_io::read_bounded_utf8_optional(&path, MAX_REGISTRY_TOML_BYTES)?
+    else {
         let name = registry_dir
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("registry")
             .to_string();
         return Ok((name, None));
-    }
-    let content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    };
     let value: toml::Value =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
     let registry = value.get("registry");

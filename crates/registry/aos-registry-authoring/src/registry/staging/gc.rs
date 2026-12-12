@@ -203,10 +203,12 @@ impl LocalStageStore {
                 {
                     continue;
                 }
-                let bytes = match fs::read(self.revision_path(id, revision)) {
-                    Ok(bytes) => bytes,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
+                let Some(bytes) = crate::fs_io::read_bounded_bytes_optional(
+                    &self.revision_path(id, revision),
+                    aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES,
+                )?
+                else {
+                    continue;
                 };
                 let candidate: StageRevision = serde_json::from_slice(&bytes)?;
                 candidate.validate()?;

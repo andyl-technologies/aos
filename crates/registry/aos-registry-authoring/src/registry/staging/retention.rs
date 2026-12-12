@@ -59,7 +59,11 @@ impl LocalStageStore {
             if relative.ends_with(".targets.json") {
                 continue;
             }
-            let revision: StageRevision = serde_json::from_slice(&fs::read(&path)?)?;
+            let revision_bytes = crate::fs_io::read_bounded_bytes(
+                &path,
+                aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES,
+            )?;
+            let revision: StageRevision = serde_json::from_slice(&revision_bytes)?;
             revision.validate()?;
             if path != self.revision_path(&revision.id, revision.revision) {
                 bail!("retained candidate revision filename differs from its identity");
@@ -69,8 +73,12 @@ impl LocalStageStore {
                     && record.state != StageState::Discarded
             });
             let retirement = self.retirement_path(&revision.id, revision.revision);
-            let retired_at = if retirement.exists() {
-                serde_json::from_slice::<Retirement>(&fs::read(retirement)?)?.retired_at
+            let retired_at = if let Some(retirement_bytes) =
+                crate::fs_io::read_bounded_bytes_optional(
+                    &retirement,
+                    aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES,
+                )? {
+                serde_json::from_slice::<Retirement>(&retirement_bytes)?.retired_at
             } else {
                 // Immutable orphan records can survive interruption before the
                 // mutable selector is replaced. Protect them for a full day.

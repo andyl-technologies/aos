@@ -329,8 +329,6 @@ pub(super) async fn write_required_registry_blob(
 
 /// Compares an ordinary cached artifact without following symlinks or opening FIFOs.
 pub(super) fn cached_artifact_matches(path: &Path, content: &[u8]) -> Result<bool> {
-    use std::io::Read;
-
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -344,11 +342,13 @@ pub(super) fn cached_artifact_matches(path: &Path, content: &[u8]) -> Result<boo
     if !metadata.is_file() || metadata.len() != content.len() as u64 {
         return Ok(false);
     }
-    let mut cached = Vec::new();
-    file.take(content.len() as u64 + 1)
-        .read_to_end(&mut cached)
-        .with_context(|| format!("reading {}", path.display()))?;
-    Ok(cached == content)
+    match aos_core::io::read_bounded(file, content.len()) {
+        Ok(cached) => Ok(cached == content),
+        Err(aos_core::io::BoundedReadError::ExceedsLimit { .. }) => Ok(false),
+        Err(aos_core::io::BoundedReadError::Io(err)) => {
+            Err(err).with_context(|| format!("reading {}", path.display()))
+        }
+    }
 }
 
 pub(super) fn validate_extractable_registry_blob_ref(tree_path: &str) -> Result<()> {

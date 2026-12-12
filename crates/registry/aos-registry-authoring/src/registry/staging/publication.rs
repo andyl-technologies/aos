@@ -358,12 +358,18 @@ impl LocalStageStore {
             Ok(())
         };
 
+        let loose_limit = usize::try_from(object::MAX_PUBLISHED_LOOSE_OBJECT_BYTES)
+            .context("loose object limit exceeds platform usize")?;
         for entry in &candidate.inventory {
             if keymap::is_loose_git_object_path(&entry.path) {
-                import_loose(&entry.path, &fs::read(self.object_path(&entry.sha256)?)?)?;
+                let object_path = self.object_path(&entry.sha256)?;
+                let bytes = crate::fs_io::read_bounded_bytes(&object_path, loose_limit)?;
+                import_loose(&entry.path, &bytes)?;
             } else if entry.path.starts_with("releases/") {
                 let path = git_dir.join(&entry.path);
-                self.write_new(&path, &fs::read(self.object_path(&entry.sha256)?)?)?;
+                let object_path = self.object_path(&entry.sha256)?;
+                let bytes = crate::fs_io::read_bounded_bytes(&object_path, MAX_POINTER_BYTES)?;
+                self.write_new(&path, &bytes)?;
             }
         }
 

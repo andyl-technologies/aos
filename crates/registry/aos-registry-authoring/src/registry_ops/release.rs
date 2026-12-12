@@ -284,212 +284,78 @@ pub struct ReleaseRequest<'a> {
 /// an aggregate root does not directly retain its required corresponding
 /// source, the publish step fails, or any delegated release step fails (see
 /// [`release_registry_tree`]).
+enum ExistingStageOutcome {
+    Handled,
+    Continue {
+        expected_stage_revision: Option<u64>,
+    },
+}
+
 pub async fn release(
     config: &ApmConfig,
     request: &ReleaseRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let ReleaseRequest {
-        semver,
-        container_release,
-        container_signature_input,
-        store_path,
-        name,
-        version_override,
-        platform,
-        description,
-        homepage,
-        license,
-        maintainer,
-        sysroot,
-        previous,
-        source_drv,
-        image_payload_paths,
-        image_disk_paths,
-        image_info_paths,
-        image_formats,
-        image_contract_schemas,
-        bless,
-        message,
-        channel,
-        init_channel,
-        count,
-        partitions,
-        key,
-        key_id,
-        rotate_from,
-        cache_key,
-        cache_url,
-        cache_priority,
-        no_skip,
-        upload_urls,
-        auth,
-        dry_run,
-        resume,
-        registry,
-        jobs,
-        container_layout,
-        container_repository,
-        stage,
-        stage_revision,
-        from_stage,
-    } = *request;
-    let mut expected_stage_revision = stage_revision;
-    if stage.is_some() && from_stage.is_some() {
-        bail!("--stage and --from-stage cannot be combined");
-    }
-    if (stage.is_some() || from_stage.is_some())
-        && (channel.is_some() || init_channel || count.is_some() || partitions.is_some())
-    {
-        bail!(
-            "staged releases preserve channel assignments; publish the candidate, then use apr channel init or apr channel advance"
-        );
-    }
-    if stage_revision.is_some() && stage.is_none() && from_stage.is_none() {
-        bail!("--stage-revision requires --stage or --from-stage");
-    }
-    if let Some(id) = from_stage.or(stage.filter(|_| resume)) {
-        let registry_name = resolve_registry_name(config, registry)?;
-        let dir = config.scope.registries_path().join(&registry_name);
-        let stages = if dry_run {
-            crate::registry::staging::LocalStageStore::open_read_only(&dir)?
-        } else {
-            crate::registry::staging::LocalStageStore::open(&dir)?
-        };
-        let revision = stage_revision.context("an exact --stage-revision is required")?;
-        let candidate = stages.find(id)?;
-        if candidate
-            .as_ref()
-            .is_none_or(|candidate| candidate.revision.revision != revision)
-        {
-            if from_stage.is_some() {
-                bail!("the exact requested stage revision is not available for publication");
-            }
-            let workspace = stages.workspace(id, revision)?;
-            if !preparation_checkpoint_path(&workspace)?.is_file() {
-                bail!("the requested stage revision has no preparation checkpoint");
-            }
-            expected_stage_revision = revision.checked_sub(1).filter(|value| *value > 0);
-        } else {
-            let candidate = candidate.context("stage disappeared while selecting its revision")?;
-            if candidate.revision.release_id != semver {
-                bail!("requested release version differs from the staged candidate");
-            }
-            let destinations = resolve_upload_urls(config, &registry_name, upload_urls);
-            let auth =
-                auth.auth_options_with_config(registry_upload_auth_config(config, &registry_name));
-            if dry_run {
-                printer.json(&serde_json::to_value(candidate)?);
-                return Ok(());
-            }
-            let record = if from_stage.is_some() {
-                if store_path.is_some() || container_release.is_some() || channel.is_some() {
-                    bail!(
-                        "candidate publication uses its exact prepared catalog and channel pointers"
-                    );
-                }
-                stages.publish(id, revision, &destinations, &auth).await?
-            } else {
-                stages.upload(id, revision, &destinations, &auth).await?
-            };
-            print_stage_record(&record, printer)?;
-            return Ok(());
-        }
-    }
-    validate_release_publish_metadata(store_path, description, license, maintainer)?;
-    validate_release_publish_signing_identity(store_path, key_id)?;
-
-    let version = semver::Version::parse(semver)
-        .with_context(|| format!("parsing release semver '{semver}'"))?;
-    let container_release =
-        load_container_release_attachment(&version, container_release, container_signature_input)?;
-    let container_graph = match (&container_release, container_layout) {
-        (Some(attachment), Some(layout)) => {
-            Some(crate::registry::container_stage::prepare_container_stage(
-                layout,
-                container_repository.unwrap_or(&attachment.release.identity.image),
-                &attachment.release,
-            )?)
-        }
-        (None, Some(_)) => bail!("--container-layout requires a validated container release"),
-        (Some(_), None) if stage.is_some() => {
-            bail!("container staging requires --container-layout")
-        }
-        _ => None,
+    validate_stage_flags(request)?;
+    let expected_stage_revision = match try_handle_existing_stage(config, request, printer).await? {
+        ExistingStageOutcome::Handled => return Ok(()),
+        ExistingStageOutcome::Continue {
+            expected_stage_revision,
+        } => expected_stage_revision,
     };
-    if let Some(store_path) = store_path {
+
+    validate_release_publish_metadata(
+        request.store_path,
+        request.description,
+        request.license,
+        request.maintainer,
+    )?;
+    validate_release_publish_signing_identity(request.store_path, request.key_id)?;
+
+    let version = semver::Version::parse(request.semver)
+        .with_context(|| format!("parsing release semver '{}'", request.semver))?;
+    let container_release = load_container_release_attachment(
+        &version,
+        request.container_release,
+        request.container_signature_input,
+    )?;
+    let container_graph = prepare_release_container_graph(&container_release, request)?;
+
+    if let Some(store_path) = request.store_path {
         let store = StoreQueries::new();
         let info = store.introspect(store_path)?;
         validate_store_path_release_policy(&store, &info)?;
     }
-    let registry_name = resolve_registry_name(config, registry)?;
+
+    let registry_name = resolve_registry_name(config, request.registry)?;
     let dir = config.scope.registries_path().join(&registry_name);
     if !dir.exists() {
         bail!("registry directory does not exist: {}", dir.display());
     }
-    let signing_key = resolve_producer_signing_key(config, &dir, &registry_name, key, key_id)?;
-    let (_tuf_key_owners, tuf_signing_keys) =
-        resolve_tuf_metadata_signing_keys(config, &dir, &registry_name, &signing_key, rotate_from)?;
+    let signing_key =
+        resolve_producer_signing_key(config, &dir, &registry_name, request.key, request.key_id)?;
+    let (_tuf_key_owners, tuf_signing_keys) = resolve_tuf_metadata_signing_keys(
+        config,
+        &dir,
+        &registry_name,
+        &signing_key,
+        request.rotate_from,
+    )?;
 
-    let upload_auth =
-        auth.auth_options_with_config(registry_upload_auth_config(config, &registry_name));
-    let resolved_upload_urls = resolve_upload_urls(config, &registry_name, upload_urls);
-    let has_store_roots = store_path.is_some() || nixcache::registry_has_store_roots(&dir)?;
-    let cache_url_explicit = cache_url.is_some();
-    // The preceding published catalog is composed in the isolated workspace.
-    // Resolve implicit cache policy there, where inherited roots are visible.
-    let effective_cache_url =
-        resolve_effective_release_cache_url(cache_url, &resolved_upload_urls, false)?;
-    let store_publish = store_path.map(|store_path| ReleaseStorePublish {
-        config: config.clone(),
-        store_path: store_path.to_string(),
-        name: name.map(ToString::to_string),
-        version: version_override.map(ToString::to_string),
-        platform: platform.map(ToString::to_string),
-        description: description.map(ToString::to_string),
-        homepage: homepage.map(ToString::to_string),
-        license: license.map(ToString::to_string),
-        maintainer: maintainer.map(ToString::to_string),
-        sysroot,
-        previous: previous.map(ToString::to_string),
-        source_drv: source_drv.map(ToString::to_string),
-        image_payload_paths: image_payload_paths.to_vec(),
-        image_disk_paths: image_disk_paths.to_vec(),
-        image_info_paths: image_info_paths.to_vec(),
-        image_formats: image_formats.to_vec(),
-        image_contract_schemas: image_contract_schemas.to_vec(),
-        bless,
-        message: message.map(ToString::to_string),
-        registry: registry_name.clone(),
-        signing_key_id: key_id.map(ToString::to_string),
-    });
-    let options = ReleaseTreeOptions {
-        version,
-        signing_key: signing_key.path().to_string(),
-        tuf_signing_keys,
-        channel: channel.map(ToString::to_string),
-        init_channel,
-        count,
-        partitions: partitions.map(ToString::to_string),
-        cache_dir: config.registry_cache_path(&registry_name),
-        cache_key: cache_key.map(Path::to_path_buf),
-        cache_url: effective_cache_url,
-        cache_url_explicit,
-        cache_priority: cache_priority.unwrap_or(40),
-        cache_priority_explicit: cache_priority.is_some(),
-        has_store_roots,
-        no_skip,
-        upload_urls: resolved_upload_urls,
-        upload_auth,
-        dry_run,
-        resume,
-        jobs,
-        store_publish,
-        container_release,
-        cache_max_age_days: registry_cache_max_age_days(config, &registry_name),
-    };
+    let options = build_release_tree_options(
+        config,
+        &dir,
+        &registry_name,
+        request,
+        ResolvedReleaseInputs {
+            version,
+            signing_key: &signing_key,
+            tuf_signing_keys,
+            container_release,
+        },
+    )?;
 
-    if let Some(id) = stage {
+    if let Some(id) = request.stage {
         stage_registry_release(
             stage::StageReleaseRequest {
                 dir: &dir,
@@ -497,7 +363,7 @@ pub async fn release(
                 id,
                 expected_revision: expected_stage_revision,
                 options: &options,
-                container_layout,
+                container_layout: request.container_layout,
                 container_graph: container_graph.as_ref(),
             },
             printer,
@@ -507,6 +373,198 @@ pub async fn release(
         release_registry_tree(&dir, &registry_name, &options, printer).await?;
     }
     Ok(())
+}
+
+fn validate_stage_flags(request: &ReleaseRequest<'_>) -> Result<()> {
+    if request.stage.is_some() && request.from_stage.is_some() {
+        bail!("--stage and --from-stage cannot be combined");
+    }
+    if (request.stage.is_some() || request.from_stage.is_some())
+        && (request.channel.is_some()
+            || request.init_channel
+            || request.count.is_some()
+            || request.partitions.is_some())
+    {
+        bail!(
+            "staged releases preserve channel assignments; publish the candidate, then use apr channel init or apr channel advance"
+        );
+    }
+    if request.stage_revision.is_some() && request.stage.is_none() && request.from_stage.is_none() {
+        bail!("--stage-revision requires --stage or --from-stage");
+    }
+    Ok(())
+}
+
+async fn try_handle_existing_stage(
+    config: &ApmConfig,
+    request: &ReleaseRequest<'_>,
+    printer: &Printer,
+) -> Result<ExistingStageOutcome> {
+    let Some(id) = request
+        .from_stage
+        .or(request.stage.filter(|_| request.resume))
+    else {
+        return Ok(ExistingStageOutcome::Continue {
+            expected_stage_revision: request.stage_revision,
+        });
+    };
+
+    let registry_name = resolve_registry_name(config, request.registry)?;
+    let dir = config.scope.registries_path().join(&registry_name);
+    let stages = if request.dry_run {
+        crate::registry::staging::LocalStageStore::open_read_only(&dir)?
+    } else {
+        crate::registry::staging::LocalStageStore::open(&dir)?
+    };
+    let revision = request
+        .stage_revision
+        .context("an exact --stage-revision is required")?;
+    let candidate = stages.find(id)?;
+    if candidate
+        .as_ref()
+        .is_none_or(|candidate| candidate.revision.revision != revision)
+    {
+        if request.from_stage.is_some() {
+            bail!("the exact requested stage revision is not available for publication");
+        }
+        let workspace = stages.workspace(id, revision)?;
+        if !preparation_checkpoint_path(&workspace)?.is_file() {
+            bail!("the requested stage revision has no preparation checkpoint");
+        }
+        let expected_stage_revision = revision.checked_sub(1).filter(|value| *value > 0);
+        return Ok(ExistingStageOutcome::Continue {
+            expected_stage_revision,
+        });
+    }
+
+    let candidate = candidate.context("stage disappeared while selecting its revision")?;
+    if candidate.revision.release_id != request.semver {
+        bail!("requested release version differs from the staged candidate");
+    }
+    let destinations = resolve_upload_urls(config, &registry_name, request.upload_urls);
+    let auth = request
+        .auth
+        .auth_options_with_config(registry_upload_auth_config(config, &registry_name));
+    if request.dry_run {
+        printer.json(&serde_json::to_value(candidate)?);
+        return Ok(ExistingStageOutcome::Handled);
+    }
+    let record = if request.from_stage.is_some() {
+        if request.store_path.is_some()
+            || request.container_release.is_some()
+            || request.channel.is_some()
+        {
+            bail!("candidate publication uses its exact prepared catalog and channel pointers");
+        }
+        stages.publish(id, revision, &destinations, &auth).await?
+    } else {
+        stages.upload(id, revision, &destinations, &auth).await?
+    };
+    print_stage_record(&record, printer)?;
+    Ok(ExistingStageOutcome::Handled)
+}
+
+fn prepare_release_container_graph(
+    container_release: &Option<ContainerReleaseAttachment>,
+    request: &ReleaseRequest<'_>,
+) -> Result<Option<aos_registry_format::staging::StageContainerGraph>> {
+    match (container_release, request.container_layout) {
+        (Some(attachment), Some(layout)) => Ok(Some(
+            crate::registry::container_stage::prepare_container_stage(
+                layout,
+                request
+                    .container_repository
+                    .unwrap_or(&attachment.release.identity.image),
+                &attachment.release,
+            )?,
+        )),
+        (None, Some(_)) => bail!("--container-layout requires a validated container release"),
+        (Some(_), None) if request.stage.is_some() => {
+            bail!("container staging requires --container-layout")
+        }
+        _ => Ok(None),
+    }
+}
+
+struct ResolvedReleaseInputs<'a> {
+    version: semver::Version,
+    signing_key: &'a ResolvedSigningKey,
+    tuf_signing_keys: Vec<tuf::MetadataSigningKey>,
+    container_release: Option<ContainerReleaseAttachment>,
+}
+
+fn build_release_tree_options(
+    config: &ApmConfig,
+    dir: &Path,
+    registry_name: &str,
+    request: &ReleaseRequest<'_>,
+    resolved: ResolvedReleaseInputs<'_>,
+) -> Result<ReleaseTreeOptions> {
+    let ResolvedReleaseInputs {
+        version,
+        signing_key,
+        tuf_signing_keys,
+        container_release,
+    } = resolved;
+    let upload_auth = request
+        .auth
+        .auth_options_with_config(registry_upload_auth_config(config, registry_name));
+    let resolved_upload_urls = resolve_upload_urls(config, registry_name, request.upload_urls);
+    let has_store_roots = request.store_path.is_some() || nixcache::registry_has_store_roots(dir)?;
+    let cache_url_explicit = request.cache_url.is_some();
+    // The preceding published catalog is composed in the isolated workspace.
+    // Resolve implicit cache policy there, where inherited roots are visible.
+    let effective_cache_url =
+        resolve_effective_release_cache_url(request.cache_url, &resolved_upload_urls, false)?;
+    let store_publish = request.store_path.map(|store_path| ReleaseStorePublish {
+        config: config.clone(),
+        store_path: store_path.to_string(),
+        name: request.name.map(ToString::to_string),
+        version: request.version_override.map(ToString::to_string),
+        platform: request.platform.map(ToString::to_string),
+        description: request.description.map(ToString::to_string),
+        homepage: request.homepage.map(ToString::to_string),
+        license: request.license.map(ToString::to_string),
+        maintainer: request.maintainer.map(ToString::to_string),
+        sysroot: request.sysroot,
+        previous: request.previous.map(ToString::to_string),
+        source_drv: request.source_drv.map(ToString::to_string),
+        image_payload_paths: request.image_payload_paths.to_vec(),
+        image_disk_paths: request.image_disk_paths.to_vec(),
+        image_info_paths: request.image_info_paths.to_vec(),
+        image_formats: request.image_formats.to_vec(),
+        image_contract_schemas: request.image_contract_schemas.to_vec(),
+        bless: request.bless,
+        message: request.message.map(ToString::to_string),
+        registry: registry_name.to_string(),
+        signing_key_id: request.key_id.map(ToString::to_string),
+    });
+
+    Ok(ReleaseTreeOptions {
+        version,
+        signing_key: signing_key.path().to_string(),
+        tuf_signing_keys,
+        channel: request.channel.map(ToString::to_string),
+        init_channel: request.init_channel,
+        count: request.count,
+        partitions: request.partitions.map(ToString::to_string),
+        cache_dir: config.registry_cache_path(registry_name),
+        cache_key: request.cache_key.map(Path::to_path_buf),
+        cache_url: effective_cache_url,
+        cache_url_explicit,
+        cache_priority: request.cache_priority.unwrap_or(40),
+        cache_priority_explicit: request.cache_priority.is_some(),
+        has_store_roots,
+        no_skip: request.no_skip,
+        upload_urls: resolved_upload_urls,
+        upload_auth,
+        dry_run: request.dry_run,
+        resume: request.resume,
+        jobs: request.jobs,
+        store_publish,
+        container_release,
+        cache_max_age_days: registry_cache_max_age_days(config, registry_name),
+    })
 }
 
 mod helpers;
