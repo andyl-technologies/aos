@@ -12,7 +12,6 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 
 use aos_cli_ui::output::Printer;
 use aos_registry_authoring::ChangeCommand;
@@ -20,7 +19,7 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::types::ProfileScope;
 
 /// Serializes the env-var mutation across tests in this binary.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Build a stock tool command with only the Nix check's build-only identity
 /// shim. Runtime packages never set this environment variable.
@@ -84,14 +83,9 @@ fn host_supports(probe: &Path) -> bool {
     git_ok && keygen_ok
 }
 
-// The test holds a std Mutex across `.await` points solely to serialize the
-// process-wide env mutation it performs; there is no real cross-task contention
-// (each call completes before the next), so the async-Mutex advice does not
-// apply here.
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn change_list_show_and_merge() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = ENV_LOCK.lock().await;
     let root = tempfile::tempdir().unwrap();
 
     if !host_supports(root.path()) {

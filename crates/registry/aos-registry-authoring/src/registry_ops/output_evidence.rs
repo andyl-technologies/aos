@@ -3,7 +3,6 @@
 //! Every selectable payload receives its own root digest, native companion
 //! commitment, DSSE statement, and entry in the existing provenance hash chain.
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
@@ -17,6 +16,8 @@ use super::provenance::{
 use super::store_paths::{StoreQueries, first_letter};
 use crate::provenance::{ProvenanceSigner, sign_statement_dsse_jsonl_external};
 use aos_registry_format::consumer::{AttestationMeta, NativeArtifactMeta};
+
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
 
 /// Updates exact output facts without copying another output's authority.
 ///
@@ -140,7 +141,16 @@ pub(crate) async fn publish_output_evidence(
         .join("packages")
         .join(first_letter(name))
         .join(format!("{name}.toml"));
-    let content = fs::read_to_string(&catalog_path)?;
+    let read_path = catalog_path.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular_to_string(
+            &read_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+        )
+        .with_context(|| format!("reading {}", read_path.display()))
+    })
+    .await
+    .context("catalog reader worker panicked")??;
     let package = parse_package_file(&content)?;
     let entry = package
         .versions
@@ -217,12 +227,13 @@ pub(crate) async fn publish_output_evidence(
         attestation: attestation.clone(),
     };
     let statement_path = directory.join(&provenance);
-    fs::create_dir_all(
+    tokio::fs::create_dir_all(
         statement_path
             .parent()
             .context("provenance path lacks parent")?,
-    )?;
-    fs::write(&statement_path, &artifact.jsonl)?;
+    )
+    .await?;
+    tokio::fs::write(&statement_path, &artifact.jsonl).await?;
     append_package_provenance_transparency_log(
         directory,
         target.coordinate,
@@ -231,24 +242,23 @@ pub(crate) async fn publish_output_evidence(
         &artifact,
         &statement_path,
     )?;
-    fs::write(
-        catalog_path,
-        record_output_facts(
-            &content,
-            name,
-            version,
-            platform,
-            output,
-            None,
-            Some(&attestation),
-        )?,
+    let updated_catalog = record_output_facts(
+        &content,
+        name,
+        version,
+        platform,
+        output,
+        None,
+        Some(&attestation),
     )?;
+    tokio::fs::write(&catalog_path, updated_catalog).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn catalog() -> &'static str {
         r#"

@@ -53,6 +53,7 @@ mod git;
 mod images;
 mod inventory_publish;
 mod lifecycle;
+mod lock;
 mod metadata;
 mod native_artifacts;
 mod output_evidence;

@@ -1,7 +1,6 @@
 //! Intent and transaction validation and isolated release-clone preparation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -338,7 +337,7 @@ async fn prepare_registry(
         expected_predecessor,
     } = request;
 
-    if output.exists() {
+    if tokio::fs::try_exists(output).await? {
         bail!(
             "isolated registry output already exists: {}",
             output.display()
@@ -347,7 +346,8 @@ async fn prepare_registry(
     let output_parent = output
         .parent()
         .context("isolated registry output has no parent")?;
-    fs::create_dir_all(output_parent)
+    tokio::fs::create_dir_all(output_parent)
+        .await
         .with_context(|| format!("creating {}", output_parent.display()))?;
 
     let _lock = AuthoringLock::acquire(source_registry)?;
@@ -468,26 +468,36 @@ async fn prepare_registry(
         );
     }
 
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &isolated,
-        rustix::fs::CWD,
-        output,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .with_context(|| {
-        format!(
-            "publishing prepared isolated registry {} to {} without replacement",
-            isolated.display(),
-            output.display()
+    let isolated_publish = isolated.clone();
+    let output_publish = output.to_path_buf();
+    let output_parent_sync = output_parent.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &isolated_publish,
+            rustix::fs::CWD,
+            &output_publish,
+            rustix::fs::RenameFlags::NOREPLACE,
         )
-    })?;
-    File::open(output_parent)?.sync_all().with_context(|| {
-        format!(
-            "syncing prepared registry parent {}",
-            output_parent.display()
-        )
-    })?;
+        .with_context(|| {
+            format!(
+                "publishing prepared isolated registry {} to {} without replacement",
+                isolated_publish.display(),
+                output_publish.display()
+            )
+        })?;
+        std::fs::File::open(&output_parent_sync)?
+            .sync_all()
+            .with_context(|| {
+                format!(
+                    "syncing prepared registry parent {}",
+                    output_parent_sync.display()
+                )
+            })?;
+        Ok(())
+    })
+    .await
+    .context("isolated registry publish worker panicked")??;
 
     Ok(PreparedRegistryRelease {
         schema: PREPARED_SCHEMA.to_string(),

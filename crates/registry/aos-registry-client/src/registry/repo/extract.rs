@@ -41,46 +41,61 @@ pub async fn extract_tree_dir(
     let tree_path = tree_path.to_string();
     let output_dir = output_dir.to_path_buf();
     blocking(repo_dir, move |dir| {
-        let repo = open(dir)?;
-        let tree = commit_tree(&repo, &commit)?;
-        let entry = match tree.get_path(Path::new(&tree_path)) {
-            Ok(entry) => entry,
-            Err(e) if e.code() == git2::ErrorCode::NotFound => {
-                clear_extracted_tree(&output_dir)?;
-                if create_empty_when_absent {
-                    std::fs::create_dir_all(&output_dir)
-                        .with_context(|| format!("creating {}", output_dir.display()))?;
-                }
-                return Ok(());
-            }
-            Err(e) => return Err(e).with_context(|| format!("looking up {commit}:{tree_path}")),
-        };
-        let object = entry
-            .to_object(&repo)
-            .with_context(|| format!("reading {commit}:{tree_path}"))?;
-        let subtree = object
-            .as_tree()
-            .with_context(|| format!("{commit}:{tree_path} is not a directory"))?;
-        if cached_tree_matches(&repo, subtree, &output_dir)? {
-            return Ok(());
-        }
-        // Stage extraction into a sibling temp directory before swapping into
-        // place so a mid-extraction failure never leaves a partial cache tree.
-        let parent = output_dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        let staged = tempfile::Builder::new()
-            .prefix(".extract-")
-            .tempdir_in(parent)
-            .with_context(|| format!("creating staging directory in {}", parent.display()))?;
-        write_tree_recursive(&repo, subtree, staged.path(), staged.path())?;
-        swap_extracted_tree(staged, &output_dir)?;
-        Ok(())
+        extract_tree_dir_blocking(
+            dir,
+            &commit,
+            &tree_path,
+            &output_dir,
+            create_empty_when_absent,
+        )
     })
     .await
+}
+
+fn extract_tree_dir_blocking(
+    dir: &Path,
+    commit: &str,
+    tree_path: &str,
+    output_dir: &Path,
+    create_empty_when_absent: bool,
+) -> Result<()> {
+    let repo = open(dir)?;
+    let tree = commit_tree(&repo, commit)?;
+    let entry = match tree.get_path(Path::new(tree_path)) {
+        Ok(entry) => entry,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => {
+            clear_extracted_tree(output_dir)?;
+            if create_empty_when_absent {
+                std::fs::create_dir_all(output_dir)
+                    .with_context(|| format!("creating {}", output_dir.display()))?;
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("looking up {commit}:{tree_path}")),
+    };
+    let object = entry
+        .to_object(&repo)
+        .with_context(|| format!("reading {commit}:{tree_path}"))?;
+    let subtree = object
+        .as_tree()
+        .with_context(|| format!("{commit}:{tree_path} is not a directory"))?;
+    if cached_tree_matches(&repo, subtree, output_dir)? {
+        return Ok(());
+    }
+    // Stage extraction into a sibling temp directory before swapping into
+    // place so a mid-extraction failure never leaves a partial cache tree.
+    let parent = output_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let staged = tempfile::Builder::new()
+        .prefix(".extract-")
+        .tempdir_in(parent)
+        .with_context(|| format!("creating staging directory in {}", parent.display()))?;
+    write_tree_recursive(&repo, subtree, staged.path(), staged.path())?;
+    swap_extracted_tree(staged, output_dir)?;
+    Ok(())
 }
 
 /// Atomically replaces `output_dir` with `staged` using a sibling backup so

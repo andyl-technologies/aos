@@ -1,7 +1,7 @@
 //! Package publication orchestration and its exclusive authoring-clone lock.
 
 use crate::provenance::ProvenanceSigner;
-use crate::registry::{objectstore, store};
+use crate::registry::store;
 use crate::registry_ops::PackageCoordinate;
 use crate::registry_ops::config::{format_size, registry_content_addressed, resolve_registry_name};
 use crate::registry_ops::git::{
@@ -10,6 +10,7 @@ use crate::registry_ops::git::{
 use crate::registry_ops::images::{
     PublishedImage, PublishedImageStorePaths, inspect_published_image,
 };
+pub(in crate::registry_ops) use crate::registry_ops::lock::RegistryPublishLock;
 use crate::registry_ops::metadata::{PackageTomlInput, build_package_toml, record_named_output};
 use crate::registry_ops::provenance::validate_external_provenance_signer;
 use crate::registry_ops::signing::resolve_producer_signing_key;
@@ -24,9 +25,9 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_format::consumer::{validate_package_name, validate_registry_name};
 use std::collections::BTreeSet;
 use std::fs;
-use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
 
 /// Inputs describing one store-path publication into a local registry clone.
 #[derive(Debug, Clone)]
@@ -305,6 +306,7 @@ pub(crate) async fn publish_to_registry_directory(
     // taking the publication lock or writing any registry state.
     if aos_registry_client::dry_run::active() {
         let toml_path = pkg_dir.join(format!("{pkg_name}.toml"));
+        let toml_exists = tokio::fs::try_exists(&toml_path).await?;
         printer.info(&format!(
             "Would publish {pkg_name} {pkg_version} ({platform}) to registry '{}'",
             dir.display()
@@ -312,7 +314,7 @@ pub(crate) async fn publish_to_registry_directory(
         printer.kv("Would write", &toml_path.display().to_string());
         printer.kv(
             "Entry",
-            if toml_path.exists() {
+            if toml_exists {
                 "added to the existing package TOML"
             } else {
                 "a new package TOML"
@@ -325,13 +327,22 @@ pub(crate) async fn publish_to_registry_directory(
     let _publish_lock = RegistryPublishLock::acquire_or_join_current_process(dir)?;
 
     printer.step(2, 4, "Writing package TOML...");
-    std::fs::create_dir_all(&pkg_dir)?;
+    tokio::fs::create_dir_all(&pkg_dir).await?;
 
     let toml_path = pkg_dir.join(format!("{pkg_name}.toml"));
 
     // Read existing TOML if it exists, or create a new one.
-    let content = if toml_path.exists() {
-        std::fs::read_to_string(&toml_path)?
+    let content = if tokio::fs::try_exists(&toml_path).await? {
+        let path = toml_path.clone();
+        tokio::task::spawn_blocking(move || {
+            aos_fs::read_regular_to_string(
+                &path,
+                aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+            )
+            .with_context(|| format!("reading package metadata {}", path.display()))
+        })
+        .await
+        .context("package TOML reader worker panicked")??
     } else {
         String::new()
     };
@@ -356,7 +367,7 @@ pub(crate) async fn publish_to_registry_directory(
         },
     )?;
 
-    std::fs::write(&toml_path, &new_content)?;
+    tokio::fs::write(&toml_path, &new_content).await?;
 
     printer.step(3, 4, "Computing realisation graph...");
     let content_addressed = registry_content_addressed(dir) && !no_ca;
@@ -735,71 +746,6 @@ pub(in crate::registry_ops) fn ensure_writable_registry_clone(
         reg = aos_cli_ui::invocation::package_registry_command(),
         pkg = aos_cli_ui::invocation::package_manager_command(),
     );
-}
-
-/// Exclusive on-disk lock (`.git/apr-publish.lock`) serializing publication
-/// critical sections that update append-only registry state.
-pub(in crate::registry_ops) struct RegistryPublishLock {
-    pub(in crate::registry_ops) path: PathBuf,
-    pub(in crate::registry_ops) owned: bool,
-}
-
-impl RegistryPublishLock {
-    pub(in crate::registry_ops) fn acquire(dir: &Path) -> Result<Self> {
-        Self::acquire_inner(dir, false)
-    }
-
-    pub(in crate::registry_ops) fn acquire_or_join_current_process(dir: &Path) -> Result<Self> {
-        Self::acquire_inner(dir, true)
-    }
-
-    pub(in crate::registry_ops) fn acquire_inner(
-        dir: &Path,
-        join_current_process: bool,
-    ) -> Result<Self> {
-        let git_dir = objectstore::repo_git_dir(dir)?;
-        let path = git_dir.join("apr-publish.lock");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .or_else(|err| {
-                if join_current_process && err.kind() == std::io::ErrorKind::AlreadyExists {
-                    let content = fs::read_to_string(&path)?;
-                    if content
-                        .lines()
-                        .any(|line| line.trim() == format!("pid={}", std::process::id()))
-                    {
-                        return OpenOptions::new().read(true).open(&path);
-                    }
-                }
-                Err(err)
-            })
-            .with_context(|| {
-                format!(
-                    "acquiring publish lock {}; another publisher may be running",
-                    path.display()
-                )
-            })?;
-        let owned = file
-            .metadata()
-            .map(|metadata| metadata.len() == 0)
-            .unwrap_or(false);
-        if !owned {
-            return Ok(Self { path, owned });
-        }
-        writeln!(file, "pid={}", std::process::id())
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(Self { path, owned })
-    }
-}
-
-impl Drop for RegistryPublishLock {
-    fn drop(&mut self) {
-        if self.owned {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
 }
 
 #[cfg(test)]

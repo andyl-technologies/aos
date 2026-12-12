@@ -1,7 +1,6 @@
 //! Canonical entry authoring through externally backed provenance and native companions.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -12,6 +11,8 @@ use async_trait::async_trait;
 use crate::provenance::ProvenanceSigner;
 
 use super::{RegistryEntryAuthor, RegistryPackagePublication, is_native_companion};
+
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
 
 /// Authors planned package entries through externally backed provenance.
 pub struct CanonicalRegistryEntryAuthor<'a> {
@@ -196,7 +197,16 @@ impl CanonicalRegistryEntryAuthor<'_> {
                 &entry.name,
             ))
             .join(format!("{}.toml", entry.name));
-        let content = fs::read_to_string(&path)?;
+        let read_path = path.clone();
+        let content = tokio::task::spawn_blocking(move || {
+            aos_fs::read_regular_to_string(
+                &read_path,
+                aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+            )
+            .with_context(|| format!("reading {}", read_path.display()))
+        })
+        .await
+        .context("package TOML reader worker panicked")??;
         let package = aos_registry_format::manifest::parse_package_file(&content)?;
         if let Some(metadata) = package
             .versions
@@ -241,7 +251,7 @@ impl CanonicalRegistryEntryAuthor<'_> {
             &entry.output,
             &entry.store_path,
         )?;
-        fs::write(&path, content)?;
+        tokio::fs::write(&path, content).await?;
         Ok(())
     }
 }

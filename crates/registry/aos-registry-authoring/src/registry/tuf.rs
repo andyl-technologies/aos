@@ -32,6 +32,13 @@ struct MetadataContext<'a> {
     release: &'a semver::Version,
 }
 
+struct PreparedTufMetadata {
+    root: Vec<u8>,
+    targets: Vec<u8>,
+    snapshot: Vec<u8>,
+    timestamp: Vec<u8>,
+}
+
 /// Generate and write release TUF metadata in a registry authoring clone.
 ///
 /// The catalog covers every file in the current worktree except `tuf/`.
@@ -53,9 +60,10 @@ pub fn write_release_metadata_worktree(
     // The file adapter performs synchronous signing and cannot yield. Keeping
     // this wrapper synchronous preserves APR's existing producer API without
     // starting or nesting an async runtime.
-    write_metadata_with_signer(repo_dir, registry, release, &mut signer, true)
+    let prepared = sign_metadata_with_signer(repo_dir, registry, release, &mut signer, true)
         .now_or_never()
-        .context("synchronous catalog metadata signer unexpectedly yielded")?
+        .context("synchronous catalog metadata signer unexpectedly yielded")??;
+    write_tuf_files_sync(&repo_dir.join(TUF_DIR), &prepared)
 }
 
 /// Regenerates catalog metadata over an isolated candidate's current files.
@@ -74,16 +82,17 @@ pub async fn write_release_metadata_worktree_with_signer(
     release: &semver::Version,
     signer: &mut dyn RegistryMetadataSigner,
 ) -> Result<bool> {
-    write_metadata_with_signer(repo_dir, registry, release, signer, true).await
+    let prepared = sign_metadata_with_signer(repo_dir, registry, release, signer, true).await?;
+    write_tuf_files_async(&repo_dir.join(TUF_DIR), &prepared).await
 }
 
-async fn write_metadata_with_signer(
+async fn sign_metadata_with_signer(
     repo_dir: &Path,
     registry: &str,
     release: &semver::Version,
     signer: &mut dyn RegistryMetadataSigner,
     current_worktree: bool,
-) -> Result<bool> {
+) -> Result<PreparedTufMetadata> {
     let signing_keys = signer.signing_identities();
     let context = MetadataContext { registry, release };
     if signing_keys.is_empty() {
@@ -285,12 +294,33 @@ async fn write_metadata_with_signer(
     )?;
 
     let timestamp_bytes = envelope_bytes(&timestamp)?;
-    fs::create_dir_all(&tuf_dir).with_context(|| format!("creating {}", tuf_dir.display()))?;
+    Ok(PreparedTufMetadata {
+        root: root_bytes,
+        targets: targets_bytes,
+        snapshot: snapshot_bytes,
+        timestamp: timestamp_bytes,
+    })
+}
+
+fn write_tuf_files_sync(tuf_dir: &Path, prepared: &PreparedTufMetadata) -> Result<bool> {
+    fs::create_dir_all(tuf_dir).with_context(|| format!("creating {}", tuf_dir.display()))?;
     let mut changed = false;
-    changed |= write_if_changed(&tuf_dir.join("root.json"), &root_bytes)?;
-    changed |= write_if_changed(&tuf_dir.join("targets.json"), &targets_bytes)?;
-    changed |= write_if_changed(&tuf_dir.join("snapshot.json"), &snapshot_bytes)?;
-    changed |= write_if_changed(&tuf_dir.join("timestamp.json"), &timestamp_bytes)?;
+    changed |= write_if_changed(&tuf_dir.join("root.json"), &prepared.root)?;
+    changed |= write_if_changed(&tuf_dir.join("targets.json"), &prepared.targets)?;
+    changed |= write_if_changed(&tuf_dir.join("snapshot.json"), &prepared.snapshot)?;
+    changed |= write_if_changed(&tuf_dir.join("timestamp.json"), &prepared.timestamp)?;
+    Ok(changed)
+}
+
+async fn write_tuf_files_async(tuf_dir: &Path, prepared: &PreparedTufMetadata) -> Result<bool> {
+    tokio::fs::create_dir_all(tuf_dir)
+        .await
+        .with_context(|| format!("creating {}", tuf_dir.display()))?;
+    let mut changed = false;
+    changed |= write_if_changed_async(&tuf_dir.join("root.json"), &prepared.root).await?;
+    changed |= write_if_changed_async(&tuf_dir.join("targets.json"), &prepared.targets).await?;
+    changed |= write_if_changed_async(&tuf_dir.join("snapshot.json"), &prepared.snapshot).await?;
+    changed |= write_if_changed_async(&tuf_dir.join("timestamp.json"), &prepared.timestamp).await?;
     Ok(changed)
 }
 
@@ -464,6 +494,21 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
         }
     }
     fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
+async fn write_if_changed_async(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if tokio::fs::try_exists(path).await? {
+        let existing = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("reading {}", path.display()))?;
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    tokio::fs::write(path, bytes)
+        .await
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
 
