@@ -9,6 +9,7 @@
 }: let
   version = "1.8.1";
   mkCcForBuild = import ../build-support/_builders/_cc-for-build.nix;
+  mkGpgrtConfig = import ../build-support/_builders/_gpgrt-config.nix;
 in
   mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
@@ -152,15 +153,8 @@ in
 
           # gpgrt-config is a target shell script. Execute it with the native
           # configure shell while making it resolve the target .pc metadata.
-          cat > .aos-build-tools/gpgrt-config <<EOF
-          #!$CONFIG_SHELL
-          exec "$CONFIG_SHELL" ${libgpg-error}/bin/gpgrt-config "\$@"
-          EOF
-          chmod +x .aos-build-tools/gpgrt-config
-          export GPGRT_CONFIG="$PWD/.aos-build-tools/gpgrt-config"
-          export PKG_CONFIG_LIBDIR=
-          export PKG_CONFIG_PATH="${libgpg-error}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         ''
+        + mkGpgrtConfig {inherit libgpg-error;}
       else ''
         # Recent libgpg-error releases provide gpgrt-config instead of
         # gpg-error-config; runtime dependencies are not on the build PATH.

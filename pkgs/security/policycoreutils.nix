@@ -12,10 +12,11 @@
   libxcrypt,
   audit,
 }: let
-  version = "3.11";
+  mkSelinuxComponent = import ./_selinux-component.nix {
+    inherit lib mkDerivation fetchurl gnumake;
+  };
 in
-  mkDerivation {
-    platformSupport = lib.packagePlatform.presets.linuxPublic;
+  mkSelinuxComponent {
     pname = "policycoreutils";
     smokeTest = lib.qualification.singleCommandProbe {
       primary = {
@@ -36,17 +37,7 @@ in
       };
     };
 
-    inherit version;
-
-    src = fetchurl {
-      urls = [
-        "https://github.com/SELinuxProject/selinux/releases/download/${version}/selinux-${version}.tar.gz"
-      ];
-      hash = "sha256-a21Hqw81/hwJvaDGKCHI2XoMvn9ulASzON973gGCxPQ=";
-    };
-
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
       gettext
     ];
@@ -57,39 +48,25 @@ in
       libxcrypt
       audit
     ];
-    propagatedDeps = [];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd selinux-${version}/policycoreutils
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make PREFIX=$out SBINDIR=$out/sbin \
-            CFLAGS="-I${libsepol}/include -I${libselinux}/include -I${libsemanage}/include -I${audit}/include -I${libxcrypt}/include" \
-            LDFLAGS="-L${libsepol}/lib -L${libselinux}/lib -L${libsemanage}/lib -L${audit}/lib -L${libxcrypt}/lib" \
-            -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          # Fix po/Makefile: replace hardcoded /usr/bin/install with install
-          sed -i 's|/usr/bin/install|install|g' po/Makefile
-          make install PREFIX=$out SBINDIR=$out/sbin ETCDIR=$out/etc \
-            DESTDIR=""
-        '';
-      }
+    cflagsDeps = [
+      libsepol
+      libselinux
+      libsemanage
+      audit
+      libxcrypt
+    ];
+    makeFlags = ["SBINDIR=$out/sbin"];
+    preInstall = ''
+      # Fix po/Makefile: replace hardcoded /usr/bin/install with install
+      sed -i 's|/usr/bin/install|install|g' po/Makefile
+    '';
+    installFlags = [
+      "ETCDIR=$out/etc"
+      ''DESTDIR=""''
     ];
 
     meta = {
       description = "policycoreutils — SELinux core policy management utilities";
-      homepage = "https://github.com/SELinuxProject/selinux";
       license = "GPL-2.0-or-later";
     };
   }

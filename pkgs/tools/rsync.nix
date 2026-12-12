@@ -1,9 +1,8 @@
 ##! rsync — Fast incremental file transfer
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkUpstream,
-  gnumake,
   zlib,
   openssl,
   zstd,
@@ -85,7 +84,7 @@
   };
   version = upstream.version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "rsync";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -121,7 +120,6 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.forPackage {member = "rsync";};
 
-    buildDeps = [gnumake];
     runtimeDeps =
       [
         zlib
@@ -139,49 +137,22 @@ in
     module = ./_rsyncd;
     moduleDeps = [service-management aos-filesystem-provider];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd rsync-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --with-included-popt \
-            --with-included-zlib=no \
-            --disable-xxhash \
-            --enable-zstd \
-            --enable-lz4 \
-            --disable-md2man
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            if [ -f "$out/bin/rsync-ssl" ]; then
-              sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/rsync-ssl"
-            fi
-          ''
-          else ''
-            make install
-          '';
-      }
+    dontDisableStatic = true;
+
+    configureFlags = [
+      "--with-included-popt"
+      "--with-included-zlib=no"
+      "--disable-xxhash"
+      "--enable-zstd"
+      "--enable-lz4"
+      "--disable-md2man"
     ];
+
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      if [ -f "$out/bin/rsync-ssl" ]; then
+        sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/rsync-ssl"
+      fi
+    '';
 
     meta = {
       description = "rsync — fast incremental file transfer";
