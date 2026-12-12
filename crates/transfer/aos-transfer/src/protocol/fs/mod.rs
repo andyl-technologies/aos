@@ -71,6 +71,148 @@ impl FsProtocol {
             anyhow::anyhow!("invalid file URL path: {}", aos_http::url::redact_url(url))
         })
     }
+
+    /// Reads `local_path` into the requested [`TransferOutput`] destination.
+    async fn execute_get(local_path: &Path, request: &TransferRequest) -> Result<TransferResult> {
+        match &request.output {
+            TransferOutput::Memory => {
+                let limit = request.maximum_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
+                let data = read_memory_file_bounded(local_path, limit).await?;
+                let bytes_transferred = data.len() as u64;
+                Ok(ok_result(bytes_transferred, Some(data)))
+            }
+            TransferOutput::File(dest) => {
+                let (bytes_transferred, _) = atomic_copy_file(local_path, dest, false).await?;
+                Ok(ok_result(bytes_transferred, None))
+            }
+            TransferOutput::Callback(cb) => {
+                let bytes_transferred =
+                    stream_file_chunks(local_path, "filesystem callback", |chunk| cb(chunk))
+                        .await?;
+                Ok(ok_result(bytes_transferred, None))
+            }
+            TransferOutput::Sink(sink) => {
+                let bytes_transferred =
+                    stream_file_chunks(local_path, "filesystem sink", |chunk| sink.write(chunk))
+                        .await?;
+                sink.flush()?;
+                Ok(ok_result(bytes_transferred, None))
+            }
+        }
+    }
+
+    /// Writes `request.body` to `local_path` atomically, honouring conditional preconditions.
+    async fn execute_put(local_path: &Path, request: &TransferRequest) -> Result<TransferResult> {
+        let source = match &request.body {
+            Some(TransferBody::Bytes(b)) => PutSource::Bytes(b.as_slice()),
+            Some(TransferBody::File(path)) => PutSource::File(path.as_path()),
+            Some(TransferBody::Stream(_)) => {
+                anyhow::bail!("stream body not supported for file:// protocol");
+            }
+            None => PutSource::Bytes(&[]),
+        };
+
+        if let Some(precondition) = WritePrecondition::from_headers(&request.headers)? {
+            return conditional_write(local_path, source, &precondition, LOCK_WAIT).await;
+        }
+
+        let data_len = match source {
+            PutSource::Bytes(data) => {
+                atomic_write(local_path, data).await?;
+                data.len() as u64
+            }
+            PutSource::File(source_path) => {
+                let (bytes_written, _) = atomic_copy_file(source_path, local_path, false).await?;
+                bytes_written
+            }
+        };
+
+        Ok(ok_result(data_len, None))
+    }
+
+    /// Stats `local_path`, translating `NotFound` into a 404 [`TransferResult`].
+    async fn execute_head(local_path: &Path) -> Result<TransferResult> {
+        match tokio::fs::metadata(local_path).await {
+            Ok(metadata) => Ok(TransferResult {
+                status: 200,
+                headers: Vec::new(),
+                bytes_transferred: 0,
+                content_length: Some(metadata.len()),
+                body: None,
+                hash: None,
+                resumed: false,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TransferResult {
+                status: 404,
+                headers: Vec::new(),
+                bytes_transferred: 0,
+                content_length: None,
+                body: None,
+                hash: None,
+                resumed: false,
+            }),
+            Err(e) => Err(anyhow::anyhow!("stat {} failed: {e}", local_path.display())),
+        }
+    }
+
+    /// Removes `local_path` and returns a 204 [`TransferResult`].
+    async fn execute_delete(local_path: &Path) -> Result<TransferResult> {
+        tokio::fs::remove_file(local_path)
+            .await
+            .with_context(|| format!("deleting {}", local_path.display()))?;
+
+        Ok(TransferResult {
+            status: 204,
+            headers: Vec::new(),
+            bytes_transferred: 0,
+            content_length: None,
+            body: None,
+            hash: None,
+            resumed: false,
+        })
+    }
+}
+
+/// Builds a successful 200 [`TransferResult`] for a completed local read or write.
+fn ok_result(bytes_transferred: u64, body: Option<Vec<u8>>) -> TransferResult {
+    TransferResult {
+        status: 200,
+        headers: Vec::new(),
+        bytes_transferred,
+        content_length: Some(bytes_transferred),
+        body,
+        hash: None,
+        resumed: false,
+    }
+}
+
+/// Streams `local_path` in `FS_CHUNK_SIZE` chunks into `consume`, checking for byte-count overflow.
+async fn stream_file_chunks(
+    local_path: &Path,
+    label: &str,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
+    let mut file = tokio::fs::File::open(local_path)
+        .await
+        .with_context(|| format!("opening {}", local_path.display()))?;
+    let mut buf = vec![0u8; FS_CHUNK_SIZE];
+    let mut bytes_transferred: u64 = 0;
+
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .with_context(|| format!("reading {}", local_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        consume(&buf[..n])?;
+        bytes_transferred = bytes_transferred
+            .checked_add(n as u64)
+            .with_context(|| format!("{label} byte count overflow"))?;
+    }
+
+    Ok(bytes_transferred)
 }
 
 impl Default for FsProtocol {
@@ -89,174 +231,11 @@ impl Protocol for FsProtocol {
         let local_path = Self::parse_url(&request.url)?;
 
         match request.method {
-            Method::Get => match &request.output {
-                TransferOutput::Memory => {
-                    let limit = request.maximum_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
-                    let data = read_memory_file_bounded(&local_path, limit).await?;
-                    let bytes_transferred = data.len() as u64;
-
-                    Ok(TransferResult {
-                        status: 200,
-                        headers: Vec::new(),
-                        bytes_transferred,
-                        content_length: Some(bytes_transferred),
-                        body: Some(data),
-                        hash: None,
-                        resumed: false,
-                    })
-                }
-                TransferOutput::File(dest) => {
-                    let (bytes_transferred, _) = atomic_copy_file(&local_path, dest, false).await?;
-
-                    Ok(TransferResult {
-                        status: 200,
-                        headers: Vec::new(),
-                        bytes_transferred,
-                        content_length: Some(bytes_transferred),
-                        body: None,
-                        hash: None,
-                        resumed: false,
-                    })
-                }
-                TransferOutput::Callback(cb) => {
-                    let mut file = tokio::fs::File::open(&local_path)
-                        .await
-                        .with_context(|| format!("opening {}", local_path.display()))?;
-                    let mut buf = vec![0u8; FS_CHUNK_SIZE];
-                    let mut bytes_transferred: u64 = 0;
-
-                    loop {
-                        let n = file
-                            .read(&mut buf)
-                            .await
-                            .with_context(|| format!("reading {}", local_path.display()))?;
-                        if n == 0 {
-                            break;
-                        }
-                        cb(&buf[..n])?;
-                        bytes_transferred = bytes_transferred
-                            .checked_add(n as u64)
-                            .context("filesystem callback byte count overflow")?;
-                    }
-
-                    Ok(TransferResult {
-                        status: 200,
-                        headers: Vec::new(),
-                        bytes_transferred,
-                        content_length: Some(bytes_transferred),
-                        body: None,
-                        hash: None,
-                        resumed: false,
-                    })
-                }
-                TransferOutput::Sink(sink) => {
-                    let mut file = tokio::fs::File::open(&local_path)
-                        .await
-                        .with_context(|| format!("opening {}", local_path.display()))?;
-                    let mut buf = vec![0u8; FS_CHUNK_SIZE];
-                    let mut bytes_transferred: u64 = 0;
-
-                    loop {
-                        let n = file
-                            .read(&mut buf)
-                            .await
-                            .with_context(|| format!("reading {}", local_path.display()))?;
-                        if n == 0 {
-                            break;
-                        }
-                        sink.write(&buf[..n])?;
-                        bytes_transferred = bytes_transferred
-                            .checked_add(n as u64)
-                            .context("filesystem sink byte count overflow")?;
-                    }
-                    sink.flush()?;
-
-                    Ok(TransferResult {
-                        status: 200,
-                        headers: Vec::new(),
-                        bytes_transferred,
-                        content_length: Some(bytes_transferred),
-                        body: None,
-                        hash: None,
-                        resumed: false,
-                    })
-                }
-            },
-            Method::Put => {
-                let source = match &request.body {
-                    Some(TransferBody::Bytes(b)) => PutSource::Bytes(b.as_slice()),
-                    Some(TransferBody::File(path)) => PutSource::File(path.as_path()),
-                    Some(TransferBody::Stream(_)) => {
-                        anyhow::bail!("stream body not supported for file:// protocol");
-                    }
-                    None => PutSource::Bytes(&[]),
-                };
-
-                if let Some(precondition) = WritePrecondition::from_headers(&request.headers)? {
-                    return conditional_write(&local_path, source, &precondition, LOCK_WAIT).await;
-                }
-
-                let data_len = match source {
-                    PutSource::Bytes(data) => {
-                        atomic_write(&local_path, data).await?;
-                        data.len() as u64
-                    }
-                    PutSource::File(source_path) => {
-                        let (bytes_written, _) =
-                            atomic_copy_file(source_path, &local_path, false).await?;
-                        bytes_written
-                    }
-                };
-
-                Ok(TransferResult {
-                    status: 200,
-                    headers: Vec::new(),
-                    bytes_transferred: data_len,
-                    content_length: Some(data_len),
-                    body: None,
-                    hash: None,
-                    resumed: false,
-                })
-            }
-            Method::Head => match tokio::fs::metadata(&local_path).await {
-                Ok(metadata) => Ok(TransferResult {
-                    status: 200,
-                    headers: Vec::new(),
-                    bytes_transferred: 0,
-                    content_length: Some(metadata.len()),
-                    body: None,
-                    hash: None,
-                    resumed: false,
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TransferResult {
-                    status: 404,
-                    headers: Vec::new(),
-                    bytes_transferred: 0,
-                    content_length: None,
-                    body: None,
-                    hash: None,
-                    resumed: false,
-                }),
-                Err(e) => Err(anyhow::anyhow!("stat {} failed: {e}", local_path.display())),
-            },
-            Method::Delete => {
-                tokio::fs::remove_file(&local_path)
-                    .await
-                    .with_context(|| format!("deleting {}", local_path.display()))?;
-
-                Ok(TransferResult {
-                    status: 204,
-                    headers: Vec::new(),
-                    bytes_transferred: 0,
-                    content_length: None,
-                    body: None,
-                    hash: None,
-                    resumed: false,
-                })
-            }
-            Method::Post => {
-                anyhow::bail!("POST is not supported by the file:// protocol");
-            }
+            Method::Get => Self::execute_get(&local_path, request).await,
+            Method::Put => Self::execute_put(&local_path, request).await,
+            Method::Head => Self::execute_head(&local_path).await,
+            Method::Delete => Self::execute_delete(&local_path).await,
+            Method::Post => anyhow::bail!("POST is not supported by the file:// protocol"),
         }
     }
 

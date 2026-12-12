@@ -125,7 +125,7 @@ impl TokenStore {
             .context("generating provisioning token randomness")?;
         let plaintext = format!("aos_{view_tag}_{random_hex}");
 
-        let hash = sha256_hex(&plaintext);
+        let hash = aos_core::digest::sha256_hex(plaintext.as_bytes());
 
         let views_json = serde_json::to_string(views).context("serializing views")?;
         let permissions_json =
@@ -187,7 +187,7 @@ impl TokenStore {
     /// connection lock is poisoned, the query fails, or a stored row is
     /// malformed.
     pub fn validate_token(&self, plaintext: &str) -> Result<Option<TokenRecord>> {
-        let hash = sha256_hex(plaintext);
+        let hash = aos_core::digest::sha256_hex(plaintext.as_bytes());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock error")?
@@ -397,7 +397,7 @@ impl TokenStore {
         let random_hex = aos_crypto::nonce::try_random_hex_fixed::<16>()
             .context("generating provisioning token randomness")?;
         let plaintext = format!("aos_{view_tag}_{random_hex}");
-        let hash = sha256_hex(&plaintext);
+        let hash = aos_core::digest::sha256_hex(plaintext.as_bytes());
 
         let views_json = serde_json::to_string(&old_record.views).context("serializing views")?;
         let permissions_json =
@@ -469,11 +469,6 @@ impl RawRow {
             comment: self.comment,
         })
     }
-}
-
-/// Compute the lowercase hex SHA-256 digest of a string.
-fn sha256_hex(input: &str) -> String {
-    aos_core::digest::sha256_hex(input.as_bytes())
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@ use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryD
 use aos_registry_format::consumer::{
     AttestationMeta, NativeArtifactMeta, PACKAGE_META_FORMAT, PackageMeta,
 };
-use tempfile::TempDir;
 use fixtures::*;
+use tempfile::TempDir;
 
 mod event_log;
 mod fixtures;

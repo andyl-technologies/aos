@@ -16,6 +16,7 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+mod helpers;
 mod parser;
 mod response_file;
 #[cfg(test)]

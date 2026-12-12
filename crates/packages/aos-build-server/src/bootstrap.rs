@@ -313,7 +313,13 @@ async fn handle_request(
 ///
 /// Returns `None` if the file cannot be read or the group is not listed.
 fn resolve_group_gid(group_name: &str) -> Option<u32> {
-    let contents = std::fs::read_to_string("/etc/group").ok()?;
+    const MAX_ETC_GROUP_BYTES: usize = 1024 * 1024;
+    let bytes = aos_fs::read_regular(
+        Path::new("/etc/group"),
+        aos_fs::RegularReadOptions::follow(MAX_ETC_GROUP_BYTES),
+    )
+    .ok()?;
+    let contents = String::from_utf8(bytes).ok()?;
     for line in contents.lines() {
         // Format: group_name:password:GID:user_list
         let fields: Vec<&str> = line.splitn(4, ':').collect();

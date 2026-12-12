@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 
+use crate::progress::{TransferEvent, TransferObserver};
+use crate::types::{TransferOutput, TransferRequest};
+
 use super::*;
 
 #[derive(Default)]

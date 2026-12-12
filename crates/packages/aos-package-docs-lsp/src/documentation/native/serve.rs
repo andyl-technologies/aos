@@ -96,9 +96,9 @@ pub(super) fn http_response(documents: &[InstalledReference], request: &[u8]) ->
         for (index, document) in documents.iter().enumerate() {
             body.push_str(&format!(
                 "<li><a href=\"/documents/{index}\">{} {}</a> ({})</li>",
-                crate::documentation::html_escape(&document.name),
-                crate::documentation::html_escape(&document.version),
-                crate::documentation::html_escape(&document.registry)
+                aos_core::text::escape_html(&document.name),
+                aos_core::text::escape_html(&document.version),
+                aos_core::text::escape_html(&document.registry)
             ));
         }
         body.push_str("</ul>");

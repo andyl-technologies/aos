@@ -11,20 +11,21 @@
 //! The implementation uses a stable length-prefixed text encoding for the
 //! tuple so a verifier can replay the event log without guessing separators.
 //!
-//! This module owns the shared event record types, generation measurement,
-//! and trusted TPM tool invocation. Its submodules hold the rest:
+//! This module owns the shared event record types and generation measurement.
+//! Its submodules hold the rest:
 //!
 //! - `event_log` writes, decodes, replays, and verifies the package event log.
 //! - `quote` produces TPM quotes and verifies quote bundles.
 //! - `enrollment` maintains the catalog of enrolled quote identities.
+//! - `tpm` owns trusted TPM2 tool discovery, TCTI resolution, and bounded
+//!   subprocess execution.
+//! - `paths` holds rooted-path, temporary-directory, and digest helpers.
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -40,15 +41,6 @@ use aos_registry_format::measurement::package_manifest_digest_bytes;
 use aos_registry_format::measurement::package_measurement_digest;
 
 const AOS_PACKAGE_CEL_REL: &str = "run/log/aos-packages.cel";
-const TPM2_PCREXTEND_ENV: &str = "AOS_TPM2_PCREXTEND";
-const TPM2_CREATEEK_ENV: &str = "AOS_TPM2_CREATEEK";
-const TPM2_CREATEAK_ENV: &str = "AOS_TPM2_CREATEAK";
-const TPM2_READPUBLIC_ENV: &str = "AOS_TPM2_READPUBLIC";
-const TPM2_QUOTE_ENV: &str = "AOS_TPM2_QUOTE";
-const TPM2_PCRREAD_ENV: &str = "AOS_TPM2_PCRREAD";
-const TPM2_CHECKQUOTE_ENV: &str = "AOS_TPM2_CHECKQUOTE";
-const TPM2_FLUSHCONTEXT_ENV: &str = "AOS_TPM2_FLUSHCONTEXT";
-const TPM2_TCTI_ENV: &str = "AOS_TPM2_TCTI";
 const EVENT_LOG_FORMAT: &str = "aos-package-cel-v1";
 const SHA256_DIGEST_SIZE: usize = 32;
 const PCR_INDEX: u8 = 15;
@@ -65,10 +57,12 @@ const GENERATION_EVENT_TYPE: &str = "aos-generation-attestation";
 
 mod enrollment;
 mod event_log;
+mod paths;
 pub mod primitives;
 mod quote;
 #[cfg(test)]
 mod tests;
+mod tpm;
 
 pub use enrollment::enroll_quote_identity;
 pub use event_log::{
@@ -84,7 +78,9 @@ pub use quote::{current_pcr11, produce_package_quote, verify_attestation_quote_b
 // other's `pub(super)` helpers in return.
 use enrollment::*;
 use event_log::*;
+use paths::*;
 use quote::*;
+use tpm::*;
 
 /// Measures a canonical generation-attestation record into the shared AOS
 /// application-PCR event stream.
@@ -571,181 +567,4 @@ struct PendingPackageSet {
     remaining: usize,
     expected_digests: Vec<String>,
     next_digest: usize,
-}
-
-fn extend_pcr15(pcrextend: &Path, events: &[MeasurementEvent]) -> Result<()> {
-    let tcti = tpm2_tcti()?;
-    for event in events {
-        if !event.extends_pcr {
-            continue;
-        }
-        let digest = digest_for_word(&event.word);
-        if event.digest != format!("sha256:{digest}") {
-            bail!("PCR {PCR_INDEX} event digest differs from its exact recorded bytes");
-        }
-        // Hash the same bytes retained in the AOS CEL, then submit the digest.
-        // Passing the full record as one argument exceeds exec's per-argument
-        // limit for realistic generation graphs. This retains the same TPM
-        // transition and keeps the complete event in AOS's authoritative log.
-        let argument = OsString::from(format!("{PCR_INDEX}:{PCR_BANK}={digest}"));
-        run_tpm2_tool(pcrextend, &[argument], tcti.as_deref())?;
-    }
-    Ok(())
-}
-
-fn run_tpm2_tool(tool: &Path, args: &[OsString], tcti: Option<&str>) -> Result<()> {
-    let mut command = Command::new(tool);
-    command.args(args);
-    if let Some(tcti) = tcti {
-        command.env("TPM2TOOLS_TCTI", tcti);
-    }
-    let output = command
-        .output()
-        .with_context(|| format!("running {}", tool.display()))?;
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let args = args
-        .iter()
-        .map(|arg| arg.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    bail!(
-        "{} {} failed: {}\nstdout:\n{}\nstderr:\n{}",
-        tool.display(),
-        args,
-        output.status,
-        stdout.trim_end(),
-        stderr.trim_end()
-    );
-}
-
-fn trusted_tpm2_tool_path(env_name: &str, bin_name: &str) -> Result<PathBuf> {
-    let path = std::env::var(env_name)
-        .ok()
-        .or_else(|| compiled_tpm2_tool_path(env_name).map(str::to_owned))
-        .with_context(|| {
-            format!("{env_name} is not configured for package attestation quote production")
-        })?;
-    validate_trusted_tpm2_tool_path(env_name, bin_name, &path)
-}
-
-fn compiled_tpm2_tool_path(env_name: &str) -> Option<&'static str> {
-    match env_name {
-        TPM2_CREATEEK_ENV => option_env!("AOS_TPM2_CREATEEK"),
-        TPM2_CREATEAK_ENV => option_env!("AOS_TPM2_CREATEAK"),
-        TPM2_READPUBLIC_ENV => option_env!("AOS_TPM2_READPUBLIC"),
-        TPM2_QUOTE_ENV => option_env!("AOS_TPM2_QUOTE"),
-        TPM2_PCRREAD_ENV => option_env!("AOS_TPM2_PCRREAD"),
-        TPM2_PCREXTEND_ENV => option_env!("AOS_TPM2_PCREXTEND"),
-        TPM2_CHECKQUOTE_ENV => option_env!("AOS_TPM2_CHECKQUOTE"),
-        TPM2_FLUSHCONTEXT_ENV => option_env!("AOS_TPM2_FLUSHCONTEXT"),
-        _ => None,
-    }
-}
-
-fn tpm2_tcti() -> Result<Option<String>> {
-    match std::env::var(TPM2_TCTI_ENV) {
-        Ok(value) if value.is_empty() => bail!("{TPM2_TCTI_ENV} must not be empty"),
-        Ok(value) => return Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => {}
-        Err(err) => return Err(err).context("reading TPM2 TCTI override"),
-    }
-
-    for device in ["/dev/tpmrm0", "/dev/tpm0"] {
-        if Path::new(device).exists() {
-            return Ok(Some(format!("device:{device}")));
-        }
-    }
-
-    Ok(None)
-}
-
-fn validate_trusted_tpm2_tool_path(env_name: &str, bin_name: &str, path: &str) -> Result<PathBuf> {
-    if path.is_empty() {
-        bail!("{env_name} must not be empty");
-    }
-    let expected_suffix = format!("/bin/{bin_name}");
-    if !path.starts_with('/') || !path.ends_with(&expected_suffix) {
-        bail!("{env_name} must point to an absolute {bin_name} binary");
-    }
-    Ok(PathBuf::from(path))
-}
-
-fn unique_temp_dir(prefix: &str) -> Result<PathBuf> {
-    unique_dir_in(&std::env::temp_dir(), prefix)
-}
-
-fn unique_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf> {
-    let dir = tempfile::Builder::new()
-        .prefix(&format!("{prefix}-"))
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)
-        .with_context(|| format!("creating unique directory under {}", parent.display()))?;
-    Ok(dir.keep())
-}
-
-fn os_arg<T: AsRef<OsStr>>(value: T) -> OsString {
-    value.as_ref().to_os_string()
-}
-
-fn display_path(path: &Path) -> String {
-    path.display().to_string()
-}
-
-fn rooted_absolute_path(root: &Path, path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute() {
-        bail!("path must be absolute: {}", path.display());
-    }
-    Ok(root.join(path.strip_prefix("/").unwrap_or(path)))
-}
-
-fn canonical_digest(value: &str) -> String {
-    let value = value.trim();
-    let digest = value
-        .strip_prefix("sha256:")
-        .or_else(|| value.strip_prefix("sha256-"));
-    if let Some(digest) = digest {
-        let normalized = digest.to_ascii_lowercase();
-        if aos_core::digest::is_lower_hex_len(&normalized, 64) {
-            return format!("sha256:{normalized}");
-        }
-    }
-    value.to_string()
-}
-
-fn parse_sha256_hex(kind: &str, value: &str) -> Result<String> {
-    let value = value.trim();
-    let hex = value
-        .strip_prefix("sha256:")
-        .or_else(|| value.strip_prefix("sha256-"))
-        .unwrap_or(value);
-    let normalized = hex.to_ascii_lowercase();
-    if aos_core::digest::is_lower_hex_len(&normalized, 64) {
-        return Ok(normalized);
-    }
-    bail!("{kind} must be a 64-character SHA-256 hex digest");
-}
-
-fn parse_prefixed_sha256_hex(kind: &str, value: &str) -> Result<String> {
-    let value = value.trim();
-    let Some(hex) = value.strip_prefix("sha256:") else {
-        bail!("{kind} must start with sha256:");
-    };
-    let normalized = hex.to_ascii_lowercase();
-    if aos_core::digest::is_lower_hex_len(&normalized, 64) {
-        return Ok(normalized);
-    }
-    bail!("{kind} must be a 64-character SHA-256 hex digest");
-}
-
-fn digest_for_word(word: &str) -> String {
-    digest_hex(word.as_bytes())
-}
-
-fn digest_hex(bytes: &[u8]) -> String {
-    aos_core::digest::sha256_hex(bytes)
 }

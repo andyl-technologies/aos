@@ -169,6 +169,28 @@ pub fn verify(
     nonce: &[u8],
     rederive: &dyn Fn(&GenerationRecord) -> Result<String>,
 ) -> Result<()> {
+    verify_quote_and_pcrs(record, checker, policy, nonce)?;
+
+    let (descriptor_root, _) =
+        aos_deployment::nix::store_root_and_suffix(&record.evaluation_input)?;
+    let (library_root, _) = aos_deployment::nix::store_root_and_suffix(&record.evaluation.library)?;
+    verify_admitted_inputs(record, policy, &descriptor_root, &library_root)?;
+    verify_source_admissions(record, &descriptor_root)?;
+
+    ensure!(
+        rederive(record)? == record.content,
+        "native source re-derivation differs from committed content"
+    );
+    Ok(())
+}
+
+/// Checks record metadata, image physical pins, TPM quote PCR bindings, and library hash.
+fn verify_quote_and_pcrs(
+    record: &GenerationRecord,
+    checker: &dyn attestation::QuoteChecker,
+    policy: &VerifierPolicy,
+    nonce: &[u8],
+) -> Result<()> {
     ensure!(
         record.schema == GENERATION_SCHEMA
             && record.sequence > 0
@@ -193,6 +215,7 @@ pub fn verify(
         attestation::is_verity_roothash(expected_root),
         "invalid authenticated root verity hash"
     );
+
     let quote = hex::decode(&record.quote)?;
     let pcrs = checker.check(&quote, nonce)?;
     ensure!(
@@ -210,6 +233,7 @@ pub fn verify(
         ),
         "authorized PCR 12 binding failed"
     );
+
     let digest = record_hash(record)?;
     let expected_pcr15 = attestation::expected_app_pcr_after(
         policy.pcr15_baseline.as_deref(),
@@ -224,101 +248,151 @@ pub fn verify(
         record.evaluation.library_nar_hash == policy.library_nar_hash,
         "native library differs from its authorized identity"
     );
-    let (descriptor_root, _) =
-        aos_deployment::nix::store_root_and_suffix(&record.evaluation_input)?;
-    let (library_root, _) = aos_deployment::nix::store_root_and_suffix(&record.evaluation.library)?;
+    Ok(())
+}
+
+/// Validates canonical shape and independent authority for every input in `record.inputs`.
+fn verify_admitted_inputs(
+    record: &GenerationRecord,
+    policy: &VerifierPolicy,
+    descriptor_root: &Path,
+    library_root: &Path,
+) -> Result<()> {
     let runtime_roots = record
         .evaluation
         .runtime_configuration
         .iter()
         .map(|source| aos_deployment::nix::store_root_and_suffix(source).map(|(root, _)| root))
         .collect::<Result<Vec<_>>>()?;
+
     for (root, evidence) in &record.inputs {
-        let (canonical, suffix) = aos_deployment::nix::store_root_and_suffix(Path::new(root))?;
+        validate_input_identity_shape(root, evidence)?;
         ensure!(
-            canonical == Path::new(root) && suffix.as_os_str().is_empty(),
-            "native input is not a canonical store root"
-        );
-        ensure!(
-            root == &evidence.store_path && evidence.nar_size > 0,
-            "native input identity is malformed"
-        );
-        let mut references = evidence.references.clone();
-        references.sort();
-        references.dedup();
-        ensure!(
-            references == evidence.references,
-            "native input references are not canonical"
-        );
-        let registry_trusted = evidence.release.as_ref().is_some_and(|release| {
-            release.schema == "aos.registry-release-trust/v1"
-                && policy.roster_fingerprints.contains(&release.tag_signer_key)
-                && !policy
-                    .revoked_roster_fingerprints
-                    .contains(&release.tag_signer_key)
-                && policy.releases.iter().any(|verified| {
-                    &verified.receipt == release
-                        && verified
-                            .roots
-                            .get(root)
-                            .is_some_and(|expected| same_nar(expected, evidence))
-                })
-        });
-        let image_trusted = evidence.image.as_ref().is_some_and(|receipt| {
-            policy.image_roots.iter().any(|(expected_receipt, roots)| {
-                expected_receipt == receipt
-                    && roots
-                        .get(root)
-                        .is_some_and(|expected| same_nar(expected, evidence))
-            })
-        });
-        let receipt_trusted = trusted_receipt_root(root, evidence, policy)?;
-        let generated_descriptor = evidence.release.is_none()
-            && evidence.image.is_none()
-            && Path::new(root) == descriptor_root;
-        let pinned_library =
-            Path::new(root) == library_root && evidence.nar_hash == policy.library_nar_hash;
-        let source_trusted = if let Some(authority) = &evidence.source_authority {
-            ensure!(
-                policy.source_authorities.iter().any(|verified| {
-                    &verified.authority == authority
-                        && verified
-                            .roots
-                            .get(root)
-                            .is_some_and(|expected| same_nar(expected, evidence))
-                }),
-                "native source authority is unpinned or unknown"
-            );
-            authority.verify_integrity()?;
-            let (proof_root, _) = aos_deployment::nix::store_root_and_suffix(&authority.proof)?;
-            ensure!(
-                record
-                    .deployment_inputs
-                    .iter()
-                    .any(|input| Path::new(input) == proof_root),
-                "native source omitted its original authority proof"
-            );
-            true
-        } else {
-            false
-        };
-        let authorized_operator = policy.allow_local_root_runtime_modules
-            && evidence.release.is_none()
-            && evidence.image.is_none()
-            && runtime_roots
-                .iter()
-                .any(|expected| Path::new(root) == expected);
-        ensure!(
-            registry_trusted
-                || image_trusted
-                || receipt_trusted
-                || generated_descriptor
-                || pinned_library
-                || authorized_operator
-                || source_trusted,
+            input_has_independent_authority(
+                root,
+                evidence,
+                record,
+                policy,
+                descriptor_root,
+                library_root,
+                &runtime_roots,
+            )?,
             "native input lacks independent authority: {root}"
         );
     }
+    Ok(())
+}
+
+/// Checks canonical store-root form, positive NAR size, and sorted unique references.
+fn validate_input_identity_shape(root: &str, evidence: &InputIdentity) -> Result<()> {
+    let (canonical, suffix) = aos_deployment::nix::store_root_and_suffix(Path::new(root))?;
+    ensure!(
+        canonical == Path::new(root) && suffix.as_os_str().is_empty(),
+        "native input is not a canonical store root"
+    );
+    ensure!(
+        root == evidence.store_path && evidence.nar_size > 0,
+        "native input identity is malformed"
+    );
+    let mut references = evidence.references.clone();
+    references.sort();
+    references.dedup();
+    ensure!(
+        references == evidence.references,
+        "native input references are not canonical"
+    );
+    Ok(())
+}
+
+/// Evaluates whether a single admitted store root is backed by an authorized trust source.
+fn input_has_independent_authority(
+    root: &str,
+    evidence: &InputIdentity,
+    record: &GenerationRecord,
+    policy: &VerifierPolicy,
+    descriptor_root: &Path,
+    library_root: &Path,
+    runtime_roots: &[PathBuf],
+) -> Result<bool> {
+    let registry_trusted = evidence.release.as_ref().is_some_and(|release| {
+        release.schema == "aos.registry-release-trust/v1"
+            && policy.roster_fingerprints.contains(&release.tag_signer_key)
+            && !policy
+                .revoked_roster_fingerprints
+                .contains(&release.tag_signer_key)
+            && policy.releases.iter().any(|verified| {
+                &verified.receipt == release
+                    && verified
+                        .roots
+                        .get(root)
+                        .is_some_and(|expected| same_nar(expected, evidence))
+            })
+    });
+    let image_trusted = evidence.image.as_ref().is_some_and(|receipt| {
+        policy.image_roots.iter().any(|(expected_receipt, roots)| {
+            expected_receipt == receipt
+                && roots
+                    .get(root)
+                    .is_some_and(|expected| same_nar(expected, evidence))
+        })
+    });
+    let receipt_trusted = trusted_receipt_root(root, evidence, policy)?;
+    let generated_descriptor = evidence.release.is_none()
+        && evidence.image.is_none()
+        && Path::new(root) == descriptor_root;
+    let pinned_library =
+        Path::new(root) == library_root && evidence.nar_hash == policy.library_nar_hash;
+    let source_trusted = verify_input_source_authority(root, evidence, record, policy)?;
+    let authorized_operator = policy.allow_local_root_runtime_modules
+        && evidence.release.is_none()
+        && evidence.image.is_none()
+        && runtime_roots
+            .iter()
+            .any(|expected| Path::new(root) == expected);
+
+    Ok(registry_trusted
+        || image_trusted
+        || receipt_trusted
+        || generated_descriptor
+        || pinned_library
+        || authorized_operator
+        || source_trusted)
+}
+
+/// Validates an optional domain-proof source authority and its retained proof input.
+fn verify_input_source_authority(
+    root: &str,
+    evidence: &InputIdentity,
+    record: &GenerationRecord,
+    policy: &VerifierPolicy,
+) -> Result<bool> {
+    let Some(authority) = &evidence.source_authority else {
+        return Ok(false);
+    };
+    ensure!(
+        policy.source_authorities.iter().any(|verified| {
+            &verified.authority == authority
+                && verified
+                    .roots
+                    .get(root)
+                    .is_some_and(|expected| same_nar(expected, evidence))
+        }),
+        "native source authority is unpinned or unknown"
+    );
+    authority.verify_integrity()?;
+    let (proof_root, _) = aos_deployment::nix::store_root_and_suffix(&authority.proof)?;
+    ensure!(
+        record
+            .deployment_inputs
+            .iter()
+            .any(|input| Path::new(input) == proof_root),
+        "native source omitted its original authority proof"
+    );
+    Ok(true)
+}
+
+/// Verifies every evaluation source path and the descriptor root have an admitted NAR identity.
+fn verify_source_admissions(record: &GenerationRecord, descriptor_root: &Path) -> Result<()> {
     for source in std::iter::once(&record.evaluation.library)
         .chain(&record.evaluation.configuration)
         .chain(&record.evaluation.runtime_configuration)
@@ -340,10 +414,6 @@ pub fn verify(
                 .context("descriptor root is not UTF-8")?
         ),
         "native descriptor omitted its NAR identity"
-    );
-    ensure!(
-        rederive(record)? == record.content,
-        "native source re-derivation differs from committed content"
     );
     Ok(())
 }

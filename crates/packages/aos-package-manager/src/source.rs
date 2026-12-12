@@ -271,169 +271,197 @@ pub async fn run_source(
         &native_platform(),
     )?;
 
-    let mut installed_store_path = None;
-    let (registry_name, source_drv, source_nar_hash, expected_hash) = if verify_source {
-        let profile = Profile::open_readonly(config.scope);
-        let all_meta = meta::list_meta(&profile)?;
-        let installed = all_meta
-            .iter()
-            .find(|m| m.apm.as_ref().is_some_and(|a| a.name == package))
-            .ok_or_else(|| PackageError::PackageNotFound {
-                name: package.to_string(),
-            })?;
-        let source_meta = resolve_installed_source_metadata(&reg_set, package, installed)?;
-        installed_store_path = Some(installed.store_path.clone());
+    let target = resolve_source_target(config, &reg_set, package, verify_source)?;
 
-        (
-            source_meta.registry_name,
-            source_meta.source_drv,
-            source_meta.source_nar_hash,
-            String::new(),
-        )
-    } else {
-        let profile = Profile::open_readonly(config.scope);
-        let all_meta = meta::list_meta(&profile)?;
-
-        if let Some(installed) = find_installed_package(&all_meta, package) {
-            let source_meta = resolve_installed_source_metadata(&reg_set, package, installed)?;
-            installed_store_path = Some(installed.store_path.clone());
-            (
-                source_meta.registry_name,
-                source_meta.source_drv,
-                source_meta.source_nar_hash,
-                String::new(),
-            )
-        } else {
-            let (reg, pkg_meta) =
-                reg_set
-                    .resolve(package)
-                    .ok_or_else(|| PackageError::PackageNotFound {
-                        name: package.to_string(),
-                    })?;
-
-            (
-                reg.config.name.clone(),
-                pkg_meta.source_drv.clone(),
-                pkg_meta.source_nar_hash.clone(),
-                pkg_meta.nar_hash.clone(),
-            )
-        }
-    };
-
-    if source_drv.is_empty() {
+    if target.source_drv.is_empty() {
         bail!(
             "package '{package}' has no source derivation recorded in registry '{}'",
-            registry_name
+            target.registry_name
         );
     }
-    let expected_hash = if verify_source {
-        let store_path = installed_store_path.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("missing installed store path for source verification")
-        })?;
-        hash_verify::store_path_nar_hash(store_path)
-            .await
-            .with_context(|| format!("hashing installed package {store_path}"))?
-    } else {
-        expected_hash
-    };
 
     // Default or --show-drv: just print the source derivation path.
     if show_drv || (!fetch && !verify_source) {
+        print_source_drv(package, &target, printer);
+        return Ok(());
+    }
+
+    let realised_path = if fetch {
+        Some(fetch_source_target(config, package, &target, verify_source, printer).await?)
+    } else {
+        None
+    };
+
+    if verify_source {
+        verify_source_rebuild(config, package, &target, realised_path, printer).await?;
+    }
+
+    Ok(())
+}
+
+/// Resolved package source provenance used across `--show-drv`, `--fetch`, and `--verify`.
+struct ResolvedSourceTarget {
+    registry_name: String,
+    source_drv: String,
+    source_nar_hash: String,
+    installed_store_path: Option<String>,
+}
+
+/// Resolves source metadata for `package` from the active profile (required for
+/// `--verify`) or falls back to the enabled registry catalog.
+fn resolve_source_target(
+    config: &ApmConfig,
+    reg_set: &RegistrySet,
+    package: &str,
+    require_installed: bool,
+) -> Result<ResolvedSourceTarget> {
+    let profile = Profile::open_readonly(config.scope);
+    let all_meta = meta::list_meta(&profile)?;
+
+    if let Some(installed) = find_installed_package(&all_meta, package) {
+        let source_meta = resolve_installed_source_metadata(reg_set, package, installed)?;
+        return Ok(ResolvedSourceTarget {
+            registry_name: source_meta.registry_name,
+            source_drv: source_meta.source_drv,
+            source_nar_hash: source_meta.source_nar_hash,
+            installed_store_path: Some(installed.store_path.clone()),
+        });
+    }
+
+    if require_installed {
+        return Err(PackageError::PackageNotFound {
+            name: package.to_string(),
+        }
+        .into());
+    }
+
+    let (reg, pkg_meta) =
+        reg_set
+            .resolve(package)
+            .ok_or_else(|| PackageError::PackageNotFound {
+                name: package.to_string(),
+            })?;
+
+    Ok(ResolvedSourceTarget {
+        registry_name: reg.config.name.clone(),
+        source_drv: pkg_meta.source_drv.clone(),
+        source_nar_hash: pkg_meta.source_nar_hash.clone(),
+        installed_store_path: None,
+    })
+}
+
+/// Renders the package's source derivation metadata to JSON or terminal output.
+fn print_source_drv(package: &str, target: &ResolvedSourceTarget, printer: &Printer) {
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "package": package,
+            "registry": &target.registry_name,
+            "source_drv": &target.source_drv,
+            "source_nar_hash": &target.source_nar_hash,
+            "installed": target.installed_store_path.is_some(),
+            "installed_store_path": target.installed_store_path.as_deref(),
+        }));
+    } else {
+        printer.header(&format!("Source derivation for '{package}':"));
+        printer.kv("Source drv", &target.source_drv);
+        printer.kv("Source NAR hash", &target.source_nar_hash);
+        printer.kv("Registry", &target.registry_name);
+    }
+}
+
+/// Realises the source derivation locally (fetching from the registry cache if needed).
+async fn fetch_source_target(
+    config: &ApmConfig,
+    package: &str,
+    target: &ResolvedSourceTarget,
+    verify_follows: bool,
+    printer: &Printer,
+) -> Result<String> {
+    printer.header(&format!("Fetching source derivation for '{package}'..."));
+    printer.kv("Source drv", &target.source_drv);
+
+    let path =
+        realise_source_path(config, &target.registry_name, &target.source_drv, printer).await?;
+    if printer.mode() == OutputMode::Json && !verify_follows {
+        printer.json(&serde_json::json!({
+            "package": package,
+            "registry": &target.registry_name,
+            "source_drv": &target.source_drv,
+            "source_nar_hash": &target.source_nar_hash,
+            "installed": target.installed_store_path.is_some(),
+            "installed_store_path": target.installed_store_path.as_deref(),
+            "realised_path": &path,
+        }));
+    } else {
+        printer.success(&format!("Source realised: {path}"));
+    }
+    Ok(path)
+}
+
+/// Rebuilds the package from its source derivation and compares its NAR hash
+/// against the installed store path.
+async fn verify_source_rebuild(
+    config: &ApmConfig,
+    package: &str,
+    target: &ResolvedSourceTarget,
+    realised_path: Option<String>,
+    printer: &Printer,
+) -> Result<()> {
+    let store_path = target
+        .installed_store_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("missing installed store path for source verification"))?;
+    let expected_hash = hash_verify::store_path_nar_hash(store_path)
+        .await
+        .with_context(|| format!("hashing installed package {store_path}"))?;
+
+    printer.header(&format!("Rebuilding '{package}' from source..."));
+    printer.kv("Source drv", &target.source_drv);
+
+    let built_path = match realised_path {
+        Some(path) => path,
+        None => {
+            realise_source_path(config, &target.registry_name, &target.source_drv, printer).await?
+        }
+    };
+
+    printer.info("Hashing rebuilt output...");
+    let owned_path = built_path.clone();
+    let (actual_hash, _) = tokio::task::spawn_blocking(move || {
+        aos_nix::NarDumpPipeline::new(owned_path).dump_and_hash()
+    })
+    .await
+    .context("nix-store --dump hashing task panicked")??;
+
+    printer.kv("Expected NAR hash", &expected_hash);
+    printer.kv("Rebuilt NAR hash", &actual_hash);
+
+    if aos_nar::verify::sha256_hashes_equal(&actual_hash, &expected_hash)? {
         if printer.mode() == OutputMode::Json {
             printer.json(&serde_json::json!({
                 "package": package,
-                "registry": &registry_name,
-                "source_drv": &source_drv,
-                "source_nar_hash": &source_nar_hash,
-                "installed": installed_store_path.is_some(),
-                "installed_store_path": installed_store_path.as_deref(),
+                "registry": &target.registry_name,
+                "source_drv": &target.source_drv,
+                "source_nar_hash": &target.source_nar_hash,
+                "installed": target.installed_store_path.is_some(),
+                "installed_store_path": target.installed_store_path.as_deref(),
+                "built_path": &built_path,
+                "expected_nar_hash": &expected_hash,
+                "actual_nar_hash": &actual_hash,
+                "verified": true,
             }));
         } else {
-            printer.header(&format!("Source derivation for '{package}':"));
-            printer.kv("Source drv", &source_drv);
-            printer.kv("Source NAR hash", &source_nar_hash);
-            printer.kv("Registry", &registry_name);
+            printer.success(&format!(
+                "OK: source rebuild of '{package}' matches installed binary"
+            ));
         }
         return Ok(());
     }
 
-    let mut realised_path = None;
-
-    // --fetch: realise the source derivation, using the registry cache if
-    // the source path is not already available locally.
-    if fetch {
-        printer.header(&format!("Fetching source derivation for '{package}'..."));
-        printer.kv("Source drv", &source_drv);
-
-        let path = realise_source_path(config, &registry_name, &source_drv, printer).await?;
-        if printer.mode() == OutputMode::Json && !verify_source {
-            printer.json(&serde_json::json!({
-                "package": package,
-                "registry": &registry_name,
-                "source_drv": &source_drv,
-                "source_nar_hash": &source_nar_hash,
-                "installed": installed_store_path.is_some(),
-                "installed_store_path": installed_store_path.as_deref(),
-                "realised_path": &path,
-            }));
-        } else {
-            printer.success(&format!("Source realised: {path}"));
-        }
-        realised_path = Some(path);
-    }
-
-    // --verify: rebuild from source and compare hash.
-    if verify_source {
-        printer.header(&format!("Rebuilding '{package}' from source..."));
-        printer.kv("Source drv", &source_drv);
-
-        let built_path = if let Some(path) = realised_path {
-            path
-        } else {
-            realise_source_path(config, &registry_name, &source_drv, printer).await?
-        };
-
-        // Now dump and hash the built output.
-        printer.info("Hashing rebuilt output...");
-
-        let owned_path = built_path.clone();
-        let (actual_hash, _) = tokio::task::spawn_blocking(move || {
-            aos_nix::NarDumpPipeline::new(owned_path).dump_and_hash()
-        })
-        .await
-        .context("nix-store --dump hashing task panicked")??;
-
-        printer.kv("Expected NAR hash", &expected_hash);
-        printer.kv("Rebuilt NAR hash", &actual_hash);
-
-        if aos_nar::verify::sha256_hashes_equal(&actual_hash, &expected_hash)? {
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "package": package,
-                    "registry": &registry_name,
-                    "source_drv": &source_drv,
-                    "source_nar_hash": &source_nar_hash,
-                    "installed": installed_store_path.is_some(),
-                    "installed_store_path": installed_store_path.as_deref(),
-                    "built_path": &built_path,
-                    "expected_nar_hash": &expected_hash,
-                    "actual_nar_hash": &actual_hash,
-                    "verified": true,
-                }));
-            } else {
-                printer.success(&format!(
-                    "OK: source rebuild of '{package}' matches installed binary"
-                ));
-            }
-        } else {
-            printer.error(&format!(
-                "MISMATCH: source rebuild of '{package}' differs from installed binary"
-            ));
-            bail!("source verification failed: expected {expected_hash}, got {actual_hash}");
-        }
-    }
-
-    Ok(())
+    printer.error(&format!(
+        "MISMATCH: source rebuild of '{package}' differs from installed binary"
+    ));
+    bail!("source verification failed: expected {expected_hash}, got {actual_hash}")
 }
 
 /// Realise a source path locally, importing it from the registry cache when

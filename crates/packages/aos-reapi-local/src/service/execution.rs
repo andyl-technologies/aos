@@ -12,63 +12,19 @@ use crate::grpc::{
     send_stream_message,
 };
 use crate::proto::{
-    Action, Any, EXECUTION_STAGE_COMPLETED, ExecuteOperationMetadata, ExecuteRequest,
-    ExecuteResponse, Operation, OperationResult, RpcStatus, validate_digest_function,
+    Action, ActionResult, Any, Digest, EXECUTION_STAGE_COMPLETED, ExecuteOperationMetadata,
+    ExecuteRequest, ExecuteResponse, Operation, OperationResult, RpcStatus,
+    validate_digest_function,
 };
 
 use super::{ReapiService, map_store_error};
 
 impl ReapiService {
     pub(super) async fn execute(&self, reader: &mut GrpcFrameReader, respond: SendResponse<Bytes>) {
-        if !self.enable_execution {
-            send_error(
-                respond,
-                GrpcError::new(
-                    GrpcCode::Unimplemented,
-                    "local execution is disabled; restart aos-reapi-local with --enable-execution",
-                ),
-            );
-            return;
-        }
-        let req: ExecuteRequest = match reader.read_unary().await {
-            Ok(req) => req,
+        let (req, action_digest, action) = match self.validate_execute_request(reader).await {
+            Ok(validated) => validated,
             Err(err) => {
                 send_error(respond, err);
-                return;
-            }
-        };
-        if let Err(err) = validate_digest_function(req.digest_function) {
-            send_error(
-                respond,
-                GrpcError::new(GrpcCode::InvalidArgument, err.to_string()),
-            );
-            return;
-        }
-        let Some(action_digest) = req.action_digest else {
-            send_error(
-                respond,
-                GrpcError::new(
-                    GrpcCode::InvalidArgument,
-                    "missing ExecuteRequest.action_digest",
-                ),
-            );
-            return;
-        };
-
-        let action = match self.store.get_message::<Action>(&action_digest) {
-            Ok(Some(action)) => action,
-            Ok(None) => {
-                send_error(
-                    respond,
-                    GrpcError::new(
-                        GrpcCode::FailedPrecondition,
-                        format!("missing Action blob: {}", action_digest.hash),
-                    ),
-                );
-                return;
-            }
-            Err(err) => {
-                send_error(respond, map_store_error(err));
                 return;
             }
         };
@@ -76,39 +32,15 @@ impl ReapiService {
         let op_id = self.next_operation_id.fetch_add(1, Ordering::Relaxed);
         let op_name = format!("aos-reapi-local/operations/{op_id}");
 
-        let (result, cached_result) = if !req.skip_cache_lookup && !action.do_not_cache {
-            match self.store.get_action_result(&action_digest) {
-                Ok(Some(cached)) => (Ok(cached), true),
-                Ok(None) => {
-                    let _permit = match self.exec_permits.acquire().await {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            send_error(
-                                respond,
-                                GrpcError::new(GrpcCode::Internal, "worker semaphore closed"),
-                            );
-                            return;
-                        }
-                    };
-                    (execute_action(&self.store, &action).await, false)
-                }
-                Err(err) => {
-                    send_error(respond, map_store_error(err));
-                    return;
-                }
+        let outcome = match self
+            .lookup_or_run_action(&action_digest, &action, req.skip_cache_lookup)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                send_error(respond, err);
+                return;
             }
-        } else {
-            let _permit = match self.exec_permits.acquire().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    send_error(
-                        respond,
-                        GrpcError::new(GrpcCode::Internal, "worker semaphore closed"),
-                    );
-                    return;
-                }
-            };
-            (execute_action(&self.store, &action).await, false)
         };
 
         let mut stream = match open_server_stream(respond) {
@@ -116,7 +48,88 @@ impl ReapiService {
             Err(_) => return,
         };
 
-        let operation = match result {
+        let operation = self.finalize_execute_operation(op_name, action_digest, &action, outcome);
+
+        if let Err(err) = send_stream_message(&mut stream, &operation).await {
+            finish_server_stream(&mut stream, err.code, Some(&err.message));
+            return;
+        }
+        finish_server_stream(&mut stream, GrpcCode::Ok, None);
+    }
+
+    /// Reads and validates an `ExecuteRequest` and loads its `Action` from CAS.
+    async fn validate_execute_request(
+        &self,
+        reader: &mut GrpcFrameReader,
+    ) -> Result<(ExecuteRequest, Digest, Action), GrpcError> {
+        if !self.enable_execution {
+            return Err(GrpcError::new(
+                GrpcCode::Unimplemented,
+                "local execution is disabled; restart aos-reapi-local with --enable-execution",
+            ));
+        }
+
+        let req: ExecuteRequest = reader.read_unary().await?;
+        validate_digest_function(req.digest_function)
+            .map_err(|err| GrpcError::new(GrpcCode::InvalidArgument, err.to_string()))?;
+
+        let action_digest = req.action_digest.clone().ok_or_else(|| {
+            GrpcError::new(
+                GrpcCode::InvalidArgument,
+                "missing ExecuteRequest.action_digest",
+            )
+        })?;
+
+        let action = self
+            .store
+            .get_message::<Action>(&action_digest)
+            .map_err(map_store_error)?
+            .ok_or_else(|| {
+                GrpcError::new(
+                    GrpcCode::FailedPrecondition,
+                    format!("missing Action blob: {}", action_digest.hash),
+                )
+            })?;
+
+        Ok((req, action_digest, action))
+    }
+
+    /// Checks the action cache when permitted, otherwise executes the action
+    /// under a worker permit.
+    async fn lookup_or_run_action(
+        &self,
+        action_digest: &Digest,
+        action: &Action,
+        skip_cache_lookup: bool,
+    ) -> Result<(Result<ActionResult, ExecError>, bool), GrpcError> {
+        if !skip_cache_lookup
+            && !action.do_not_cache
+            && let Some(cached) = self
+                .store
+                .get_action_result(action_digest)
+                .map_err(map_store_error)?
+        {
+            return Ok((Ok(cached), true));
+        }
+
+        let _permit = self
+            .exec_permits
+            .acquire()
+            .await
+            .map_err(|_| GrpcError::new(GrpcCode::Internal, "worker semaphore closed"))?;
+        Ok((execute_action(&self.store, action).await, false))
+    }
+
+    /// Persists cacheable successful results and builds the completed REAPI `Operation`.
+    fn finalize_execute_operation(
+        &self,
+        op_name: String,
+        action_digest: Digest,
+        action: &Action,
+        outcome: (Result<ActionResult, ExecError>, bool),
+    ) -> Operation {
+        let (result, cached_result) = outcome;
+        let operation_result = match result {
             Ok(action_result) => {
                 if !cached_result
                     && !action.do_not_cache
@@ -134,60 +147,52 @@ impl ReapiService {
                     status: Some(RpcStatus::ok()),
                     message: String::new(),
                 };
-                Operation {
-                    name: op_name,
-                    metadata: Some(Any {
-                        type_url: "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata".to_owned(),
-                        value: ExecuteOperationMetadata {
-                            stage: EXECUTION_STAGE_COMPLETED,
-                            action_digest: Some(action_digest),
-                        }
-                        .encode_to_vec(),
-                    }),
-                    done: true,
-                    result: Some(OperationResult::Response(Any {
-                        type_url: "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse".to_owned(),
-                        value: exec_response.encode_to_vec(),
-                    })),
-                }
+                OperationResult::Response(Any {
+                    type_url: "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse"
+                        .to_owned(),
+                    value: exec_response.encode_to_vec(),
+                })
             }
             Err(exec_err) => {
-                let (code, msg) = match exec_err {
-                    ExecError::MissingBlob(hash) => (
-                        GrpcCode::FailedPrecondition,
-                        format!("missing input blob: {hash}"),
-                    ),
-                    ExecError::InvalidInput(msg) => (GrpcCode::InvalidArgument, msg),
-                    ExecError::Timeout(dur) => (
-                        GrpcCode::DeadlineExceeded,
-                        format!("action timed out after {dur:?}"),
-                    ),
-                    ExecError::Store(err) => {
-                        let mapped = map_store_error(err);
-                        (mapped.code, mapped.message)
-                    }
-                    ExecError::Io(err) => (GrpcCode::Internal, format!("worker I/O error: {err}")),
-                };
-                Operation {
-                    name: op_name,
-                    metadata: Some(Any {
-                        type_url: "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata".to_owned(),
-                        value: ExecuteOperationMetadata {
-                            stage: EXECUTION_STAGE_COMPLETED,
-                            action_digest: Some(action_digest),
-                        }
-                        .encode_to_vec(),
-                    }),
-                    done: true,
-                    result: Some(OperationResult::Error(RpcStatus::error(code as i32, msg))),
-                }
+                let (code, msg) = map_exec_error(exec_err);
+                OperationResult::Error(RpcStatus::error(code as i32, msg))
             }
         };
 
-        if let Err(err) = send_stream_message(&mut stream, &operation).await {
-            finish_server_stream(&mut stream, err.code, Some(&err.message));
-            return;
+        Operation {
+            name: op_name,
+            metadata: Some(Any {
+                type_url:
+                    "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteOperationMetadata"
+                        .to_owned(),
+                value: ExecuteOperationMetadata {
+                    stage: EXECUTION_STAGE_COMPLETED,
+                    action_digest: Some(action_digest),
+                }
+                .encode_to_vec(),
+            }),
+            done: true,
+            result: Some(operation_result),
         }
-        finish_server_stream(&mut stream, GrpcCode::Ok, None);
+    }
+}
+
+/// Maps local sandbox execution failures to REAPI gRPC status codes and messages.
+fn map_exec_error(exec_err: ExecError) -> (GrpcCode, String) {
+    match exec_err {
+        ExecError::MissingBlob(hash) => (
+            GrpcCode::FailedPrecondition,
+            format!("missing input blob: {hash}"),
+        ),
+        ExecError::InvalidInput(msg) => (GrpcCode::InvalidArgument, msg),
+        ExecError::Timeout(dur) => (
+            GrpcCode::DeadlineExceeded,
+            format!("action timed out after {dur:?}"),
+        ),
+        ExecError::Store(err) => {
+            let mapped = map_store_error(err);
+            (mapped.code, mapped.message)
+        }
+        ExecError::Io(err) => (GrpcCode::Internal, format!("worker I/O error: {err}")),
     }
 }

@@ -109,11 +109,15 @@ async fn run_nix_bounded(
 
 /// Isolates the verified payload while retaining its signed path metadata.
 async fn stage_import_cache(nar_path: &Path, info: &NarInfo) -> Result<tempfile::TempDir> {
-    let cache = tempfile::Builder::new()
-        .prefix("apm-import-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .context("creating private NAR import cache")?;
+    let cache = tokio::task::spawn_blocking(|| {
+        tempfile::Builder::new()
+            .prefix("apm-import-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .context("creating private NAR import cache")
+    })
+    .await
+    .context("NAR import cache staging task panicked")??;
     let payload_url = "payload.nar";
     tokio::fs::copy(nar_path, cache.path().join(payload_url))
         .await
@@ -188,6 +192,118 @@ fn stream_privileged_nar_export(
     Ok(())
 }
 
+/// Maximum wall-clock duration for a single privileged `nix-store --import`.
+const PRIVILEGED_IMPORT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Maximum stdout bytes accepted from `nix-store --import` (one store path per line).
+const MAX_PRIVILEGED_IMPORT_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Maximum stderr bytes retained from `nix-store --import` diagnostics.
+const MAX_PRIVILEGED_IMPORT_STDERR_BYTES: usize = 256 * 1024;
+
+/// Polling cadence while waiting on a guarded `nix-store --import` child.
+const PRIVILEGED_IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Runs a spawned `nix-store --import` command with bounded stdout/stderr
+/// draining, process-group cleanup, and a wall-clock timeout while streaming
+/// the NAR export into stdin.
+fn run_bounded_streaming_import(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    write_stdin: impl FnOnce(&mut std::process::ChildStdin) -> Result<()> + Send,
+) -> Result<std::process::Output> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut guard =
+        aos_proc::ProcessGroupGuard::spawn(&mut command).context("spawning nix-store --import")?;
+    let mut stdin = guard
+        .take_stdin()
+        .context("no stdin for nix-store --import")?;
+    let stdout_pipe = guard
+        .take_stdout()
+        .context("no stdout for nix-store --import")?;
+    let mut stderr_pipe = guard
+        .take_stderr()
+        .context("no stderr for nix-store --import")?;
+
+    let stdout_overflowed = AtomicBool::new(false);
+
+    // Feed bounded chunks while concurrently draining bounded stdout/stderr
+    // pipes. An importer refusal must not deadlock diagnostics behind a blocked
+    // writer, and a runaway or hung importer is killed via its process group.
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let result = write_stdin(&mut stdin);
+            drop(stdin);
+            result
+        });
+        let stdout_reader = scope.spawn(|| {
+            let result = aos_core::io::read_bounded(stdout_pipe, max_stdout_bytes);
+            if result.is_err() {
+                stdout_overflowed.store(true, Ordering::Release);
+            }
+            result
+        });
+        let stderr_reader = scope
+            .spawn(move || aos_core::io::read_bounded_draining(&mut stderr_pipe, max_stderr_bytes));
+
+        let start = Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = guard.try_wait().context("waiting for nix-store --import")? {
+                break Some(status);
+            }
+            if stdout_overflowed.load(Ordering::Acquire) {
+                let _ = guard.terminate(Duration::from_secs(1));
+                break None;
+            }
+            if start.elapsed() >= timeout {
+                timed_out = true;
+                let _ = guard.terminate(Duration::from_secs(1));
+                break None;
+            }
+            std::thread::sleep(PRIVILEGED_IMPORT_POLL_INTERVAL);
+        };
+
+        let stdout_result = stdout_reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("NAR import stdout reader panicked"))?;
+        let stderr_result = stderr_reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("NAR import stderr reader panicked"))?;
+        let write_result = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("NAR import writer panicked"))?;
+
+        if timed_out {
+            bail!("nix-store --import timed out after {}s", timeout.as_secs());
+        }
+
+        let stdout = stdout_result.context("reading nix-store --import stdout")?;
+        let (stderr, _stderr_truncated) =
+            stderr_result.context("reading nix-store --import stderr")?;
+
+        let status = status.context("nix-store --import terminated after output limit exceeded")?;
+        if status.success() {
+            write_result.context("writing export stream")?;
+        }
+
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
 /// Keeps privileged local management compatible with registry-authenticated NARs.
 async fn import_privileged_nar(
     nar_path: &Path,
@@ -215,43 +331,23 @@ async fn import_privileged_nar(
     // Stream decompressed NAR + trailer directly into `nix-store --import`.
     // aos_management_nix_env() routes the import at AOS_ROOT's store when set.
     let import_output = tokio::task::spawn_blocking(move || -> Result<std::process::Output> {
-        let mut child = std::process::Command::new("nix-store")
-            .envs(aos_management_nix_env())
-            .arg("--import")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("spawning nix-store --import")?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("no stdin for nix-store --import")?;
-
-        // Feed bounded chunks while draining both output pipes. An importer
-        // refusal must not deadlock its diagnostics behind a blocked writer.
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(move || {
+        let mut command = std::process::Command::new("nix-store");
+        command.envs(aos_management_nix_env()).arg("--import");
+        run_bounded_streaming_import(
+            command,
+            PRIVILEGED_IMPORT_TIMEOUT,
+            MAX_PRIVILEGED_IMPORT_STDOUT_BYTES,
+            MAX_PRIVILEGED_IMPORT_STDERR_BYTES,
+            move |stdin| {
                 stream_privileged_nar_export(
                     &nar_path_owned,
                     &compression_owned,
                     expected_nar_size,
                     &trailer,
-                    &mut stdin,
+                    stdin,
                 )
-            });
-            let output = child
-                .wait_with_output()
-                .context("waiting for nix-store --import");
-            let write_result = writer
-                .join()
-                .map_err(|_| anyhow::anyhow!("NAR import writer panicked"))?;
-            let output = output?;
-            if output.status.success() {
-                write_result.context("writing export stream")?;
-            }
-            Ok(output)
-        })
+            },
+        )
     })
     .await
     .context("import task panicked")??;

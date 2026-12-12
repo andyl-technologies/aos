@@ -262,14 +262,11 @@ pub fn current_pcr11() -> Result<String> {
 pub(super) fn current_pcr_value(index: u8) -> Result<String> {
     let pcrread = trusted_tpm2_tool_path(TPM2_PCRREAD_ENV, "tpm2_pcrread")?;
     let tcti = tpm2_tcti()?;
-    let mut command = Command::new(&pcrread);
-    command.arg(format!("{PCR_BANK}:{index}"));
-    if let Some(tcti) = tcti {
-        command.env("TPM2TOOLS_TCTI", tcti);
-    }
-    let output = command
-        .output()
-        .with_context(|| format!("running {}", pcrread.display()))?;
+    let output = run_tpm2_tool_output(
+        &pcrread,
+        &[os_arg(format!("{PCR_BANK}:{index}"))],
+        tcti.as_deref(),
+    )?;
     if !output.status.success() {
         bail!(
             "{} failed: {}\nstdout:\n{}\nstderr:\n{}",
