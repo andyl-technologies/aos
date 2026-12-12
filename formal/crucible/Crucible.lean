@@ -16,9 +16,12 @@ import Crucible.Crypto.Blake3
 import Crucible.Crypto.StableHasher
 import Crucible.DebugGateway
 import Crucible.Device.Block
+import Crucible.Device.BlockExec
 import Crucible.Device.IoCore
 import Crucible.Device.NetLink
+import Crucible.Device.NetLinkExec
 import Crucible.Device.Ninep
+import Crucible.Device.NinepExec
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Evaluator
 import Crucible.Engine.FaultSignal.MirroredSink
@@ -140,11 +143,25 @@ privilege and license boundaries.
   counterexample.
 * `Crucible.Device.Block` — deterministic block queue, flush-barrier durability,
   uncommitted power-loss discard, and weakened counterexample.
+* `Crucible.Device.BlockExec` — byte-exact 4 KiB `BaseImage` + `CowOverlay`
+  sparse page map, binary request/response wire codec, `BlockDurabilityConfig`,
+  `BlockFaultState` (volatile cache, torn writes, duplicate completions,
+  `loseStorageVolatile`), `BlockServiceState` (FIFO / StrictPriority / WRR),
+  and `BlockMediaState`/`BlockFlashState`.
 * `Crucible.Device.Ninep` — `NinepVisibilityState::compact()` lookup
   bisimulation and weakened `compactPastFrontier` counterexample.
+* `Crucible.Device.NinepExec` — byte-exact 9P2000.L binary wire codec,
+  `FsTree` + BLAKE3 `qidPath`, `NinepServer` fid table, and concrete-byte
+  `NinepVisibilityState` with `compact()` bisimulation
+  (`compact_preserves_visible_bytes`) and `ResolvedNinepRequestDirective`.
 * `Crucible.Device.NetLink` — `MIN_LINK_LATENCY > 0` strictly advancing
   delivery, direction-independent `LinkFrameDrawSite` addressing, and
   `zeroLatency_allows_same_tick_loop` counterexample.
+* `Crucible.Device.NetLinkExec` — byte-exact `NetLink` reference engine driven
+  by `Crucible.Core.RngExec` (`LinkFrameDrawKey` 9-byte encoding, `Probability`,
+  `LinkFaults`, `u128` bandwidth serialization delay, `FrameDraws`,
+  `LinkCorruptionStrategy::{BitFlip, FieldMutation, Truncation}`,
+  `PastDeliveryPolicy`, and canonical `InflightQueue` `FrameDeliveryKey` order).
 * `Crucible.Ram` — 4-consumer `DirtyTracker` `PageVersion` receipt fencing,
   fork incarnation isolation (`fork_incarnation_isolates_receipts`), opaque
   Merkle hydration (`hydration_preserves_updated_leaf`), and

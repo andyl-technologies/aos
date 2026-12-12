@@ -3,6 +3,7 @@ import Reference.Campaign
 import Reference.Control
 import Reference.Core
 import Reference.CryptoCodecs
+import Reference.DeviceExec
 import Reference.Devices
 import Reference.FaultSignal
 import Reference.NodeContract
@@ -38,6 +39,7 @@ Lean theorems are proved about.
 | `Reference.VmLifecycle` | Registration, IdlePlan, Checkpoint, HotFork, Guest, `"hot-fork"` oracle | `Crucible.Vm.*` |
 | `Reference.RamPaging` | Paused-only RAM paging & `MemoryBudgetPermit`, `"ram-paging"` oracle | `Crucible.Vm.RamPaging` |
 | `Reference.Devices` | Deterministic `IoCore`, `Block`, `Ninep`, `NetLink` | `Crucible.Device.*` |
+| `Reference.DeviceExec` | Byte-exact `NetLinkExec`, `BlockExec`, `NinepExec` device reference engines | `Crucible.Device.*Exec` |
 | `Reference.ProtocolRam` | `FaultArena`, CNP/1 & `PeerCredPolicy`, RAM `DirtyTracker`/Merkle, `"cnp-session"` oracle | `Crucible.Protocol.*`, `Crucible.Ram` |
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Topology` | Dynamic `TopologyEpoch` transitions, route validity, frame queueing | `Crucible.Engine.Topology` |
@@ -59,7 +61,7 @@ open Reference
 def commands : List Command :=
   Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
     RrBoundary.commands ++ VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
-    ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
+    DeviceExec.commands ++ ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
     FaultSignal.commands ++ Triggers.commands ++ TemporalGraph.commands ++
     Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++
     Workload.commands ++ Programs.commands

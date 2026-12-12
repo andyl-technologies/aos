@@ -1,14 +1,25 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/devices.json` against the Rust `crucible-device`
-//! `IoCore`, `BlockFaultState` / `CowOverlay`, `NinepVisibilityState::compact`,
-//! and `NetLink` / `LinkFrameDrawKey` implementations.
+//! `formal/crucible/vectors/devices.json` and `formal/crucible/vectors/device-exec.json`
+//! against the Rust `crucible-device` `IoCore`, `BlockDevice` / `BlockFaultState` /
+//! `BlockServiceState` / `CowOverlay`, `NinepDevice` / `NinepServer` / `FsTree` /
+//! `NinepVisibilityState`, and `NetLink` / `LinkFrameDrawKey` implementations, plus
+//! live differential testing against `crucible-model device-exec`.
 
 #![forbid(unsafe_code)]
 
+#[path = "formal_conformance_vectors/block_exec.rs"]
+mod block_exec;
+#[path = "formal_conformance_vectors/live_diff.rs"]
+mod live_diff;
+#[path = "formal_conformance_vectors/netlink_exec.rs"]
+mod netlink_exec;
+#[path = "formal_conformance_vectors/ninep_exec.rs"]
+mod ninep_exec;
+#[path = "formal_conformance_vectors/support.rs"]
+mod support;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use crucible_device::block::{
     BlockCompletionDurability, BlockDiscardSemantics, BlockDurabilityConfig,
@@ -23,32 +34,9 @@ use crucible_device::{
 };
 use crucible_qemu_shmem::{FrameEntry, KIND_VM, NodeSlot, RingHeader, TICKS_PER_NS};
 use serde_json::{Value, json};
-
-type TestResult = Result<(), Box<dyn Error>>;
+use support::{TestResult, find_crucible_model_bin, load_vectors};
 
 const MIN_LINK_LATENCY_TICKS: u64 = TICKS_PER_NS;
-
-fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is `<repo>/crates/crucible/crucible-device`.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest)
-}
-
-fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
-    let path = repo_root().join("formal/crucible/vectors").join(file_name);
-    let raw = fs::read_to_string(&path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let parsed: Value = serde_json::from_str(&raw)?;
-    let arr = parsed
-        .as_array()
-        .ok_or_else(|| format!("{} must be a JSON array", path.display()))?;
-    Ok(arr.clone())
-}
 
 fn is_weakened_devices_vector(input: &Value) -> bool {
     input
@@ -877,4 +865,72 @@ fn devices_vectors_match_rust_device_models() -> TestResult {
     assert_eq!(skipped_counterexamples, 4);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
+}
+
+#[test]
+fn device_exec_netlink_vectors_match_rust_netlink_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("device-exec.json")?;
+    let mut replayed = 0usize;
+
+    for case in &vectors {
+        let input = &case["input"];
+        if input["op"].as_str() != Some("netlink_exec") {
+            continue;
+        }
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let expected = &case["expected"];
+        netlink_exec::replay_netlink_exec(name, input, expected)?;
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 7);
+    Ok(())
+}
+
+#[test]
+fn device_exec_block_vectors_match_rust_block_device_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("device-exec.json")?;
+    let mut replayed = 0usize;
+
+    for case in &vectors {
+        let input = &case["input"];
+        if input["op"].as_str() != Some("block_exec") {
+            continue;
+        }
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let expected = &case["expected"];
+        block_exec::replay_block_exec(name, input, expected)?;
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 7);
+    Ok(())
+}
+
+#[test]
+fn device_exec_ninep_vectors_match_rust_ninep_device_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("device-exec.json")?;
+    let mut replayed = 0usize;
+
+    for case in &vectors {
+        let input = &case["input"];
+        if input["op"].as_str() != Some("ninep_exec") {
+            continue;
+        }
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let expected = &case["expected"];
+        ninep_exec::replay_ninep_exec(name, input, expected)?;
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 6);
+    Ok(())
+}
+
+#[test]
+fn live_differential_device_exec_matches_crucible_model() -> TestResult {
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+    live_diff::run_live_differential_corpus(&model_bin)
 }
