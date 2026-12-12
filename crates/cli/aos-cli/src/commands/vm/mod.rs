@@ -38,6 +38,7 @@ use crate::error::CliError;
 
 pub(super) const GIB: u64 = 1024 * 1024 * 1024;
 pub(super) const COPY_BUFFER_SIZE: usize = 1024 * 1024;
+pub(super) const MAX_VM_STATE_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub(super) const PID_FILE_NAME: &str = "qemu.pid";
 pub(super) const MANIFEST_FILE_NAME: &str = "vm-state.json";
 
@@ -165,8 +166,12 @@ pub(super) fn set_private_file_permissions(path: &Path) -> Result<()> {
 
 pub(super) fn write_manifest(path: &Path, manifest: &VmStateManifest) -> Result<()> {
     let encoded = serde_json::to_vec_pretty(manifest).context("encoding VM state metadata")?;
-    aos_fs::write_atomic(path, &encoded, aos_fs::AtomicWriteOptions::new().mode(0o600))
-        .with_context(|| format!("installing VM state metadata {}", path.display()))
+    aos_fs::write_atomic(
+        path,
+        &encoded,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .with_context(|| format!("installing VM state metadata {}", path.display()))
 }
 
 pub(super) fn validate_existing_state(
@@ -176,7 +181,12 @@ pub(super) fn validate_existing_state(
     disk_size_bytes: u64,
     architecture: VmArchitecture,
 ) -> Result<()> {
-    let encoded = fs::read(manifest_path).with_context(|| {
+    let encoded = crate::commands::input::read_bounded_file(
+        manifest_path,
+        MAX_VM_STATE_MANIFEST_BYTES,
+        "VM state metadata",
+    )
+    .with_context(|| {
         format!(
             "reading {}; existing VM disks without identity metadata are not reused",
             manifest_path.display()
@@ -555,7 +565,8 @@ mod tests {
 
     #[test]
     fn pid_record_parses_stat_and_rejects_recycled_start_time() {
-        let stat = "1234 (qemu (with parens)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
+        let stat =
+            "1234 (qemu (with parens)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
         assert_eq!(parse_proc_stat_start_time(stat), Some(987654));
 
         let dir = tempfile::tempdir().unwrap();

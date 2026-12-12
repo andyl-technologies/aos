@@ -20,6 +20,9 @@ use crate::commands::hub::output::print_hub_json;
 
 const PIN_RESOLUTION_DOCUMENT_SCHEMA: &str = "aos.hub.pin-resolutions.v1";
 
+/// Maximum accepted size for a pin-resolution JSON document (16 MiB).
+const MAX_PIN_RESOLUTION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PinResolutionDocument {
@@ -71,8 +74,11 @@ pub(super) fn read_pin_resolutions_file(
     let Some(path) = path else {
         return Ok(Vec::new());
     };
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("reading pin resolutions from {}", path.display()))?;
+    let bytes = crate::commands::input::read_bounded_file(
+        path,
+        MAX_PIN_RESOLUTION_FILE_BYTES,
+        "pin resolutions",
+    )?;
     parse_pin_resolution_document(&bytes)
         .with_context(|| format!("decoding pin resolutions from {}", path.display()))
 }

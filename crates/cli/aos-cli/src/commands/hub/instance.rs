@@ -81,178 +81,208 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             )
             .await
         }
-        HubInstanceOciRouteCmd::Add { command } => match command {
-            HubInstanceOciRouteAddCmd::Plan(crate::cli::HubInstanceOciRouteAddPlanArgs {
-                request,
-                stable_id,
-                endpoint,
-                endpoint_generation,
-                default_registry,
-                enabled,
-                bind_existing_reservation,
-                policy,
-            }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let access_policy = build_access_policy(policy, true)?
-                    .context("instance OCI route creation requires --access public or hub-auth")?;
-                let endpoint_generation = match endpoint_generation {
-                    Some(generation) => i64::try_from(*generation)
-                        .context("--endpoint-generation is out of range")?,
-                    None => current_endpoint_generation(&client, endpoint).await?,
-                };
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanCreateInstanceOciRoute,
-                    &hub_types::PlanInstanceOciRouteMutationRequest {
-                        stable_id: topology_stable_id(stable_id.as_deref(), "instance-oci-route"),
-                        spec: Some(hub_types::InstanceOciRouteSpec {
-                            endpoint_id: endpoint.clone(),
-                            endpoint_generation,
-                            access_policy: Some(access_policy),
-                            default_registry: default_registry.clone().unwrap_or_default(),
-                            enabled: *enabled,
-                        }),
-                        bind_existing_reservation: *bind_existing_reservation,
-                        idempotency_key: request.idempotency_key.clone(),
-                        ..Default::default()
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubInstanceOciRouteAddCmd::Apply(apply) => {
-                apply_instance_oci_route(printer, apply, HubTopologyMethod::CreateInstanceOciRoute)
-                    .await
-            }
-        },
-        HubInstanceOciRouteCmd::Update { command } => match command {
-            HubInstanceOciRouteUpdateCmd::Plan(crate::cli::HubInstanceOciRouteUpdatePlanArgs {
-                request,
-                route,
-                endpoint_generation,
-                default_registry,
-                clear_default_registry,
-                enable,
-                disable,
-                policy,
-                if_version,
-            }) => {
-                anyhow::ensure!(
-                    !if_version.is_empty(),
-                    "instance OCI route update requires a non-empty --if-version"
-                );
-                let mut update_mask = Vec::new();
-                let mut spec = hub_types::InstanceOciRouteSpec::default();
-                if let Some(generation) = endpoint_generation {
-                    spec.endpoint_generation = i64::try_from(*generation)
-                        .context("--endpoint-generation is out of range")?;
-                    update_mask.push("spec.endpoint_generation".to_string());
+        HubInstanceOciRouteCmd::Add { command } => instance_oci_route_add(printer, command).await,
+        HubInstanceOciRouteCmd::Update { command } => {
+            instance_oci_route_update(printer, command).await
+        }
+        HubInstanceOciRouteCmd::Remove { command } => {
+            instance_oci_route_remove(printer, command).await
+        }
+        HubInstanceOciRouteCmd::Convert { command } => {
+            instance_oci_route_convert(printer, command).await
+        }
+    }
+}
+
+async fn instance_oci_route_add(
+    printer: &Printer,
+    command: &HubInstanceOciRouteAddCmd,
+) -> Result<()> {
+    match command {
+        HubInstanceOciRouteAddCmd::Plan(crate::cli::HubInstanceOciRouteAddPlanArgs {
+            request,
+            stable_id,
+            endpoint,
+            endpoint_generation,
+            default_registry,
+            enabled,
+            bind_existing_reservation,
+            policy,
+        }) => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let access_policy = build_access_policy(policy, true)?
+                .context("instance OCI route creation requires --access public or hub-auth")?;
+            let endpoint_generation = match endpoint_generation {
+                Some(generation) => {
+                    i64::try_from(*generation).context("--endpoint-generation is out of range")?
                 }
-                if access_policy_args_present(policy) {
-                    spec.access_policy = build_access_policy(policy, true)?;
-                    update_mask.push("spec.access_policy".to_string());
-                }
-                if let Some(registry) = default_registry {
-                    spec.default_registry = registry.clone();
-                    update_mask.push("spec.default_registry".to_string());
-                } else if *clear_default_registry {
-                    update_mask.push("spec.default_registry".to_string());
-                }
-                if *enable || *disable {
-                    spec.enabled = *enable;
-                    update_mask.push("spec.enabled".to_string());
-                }
-                anyhow::ensure!(
-                    !update_mask.is_empty(),
-                    "instance OCI route update requires at least one changed field"
-                );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanUpdateInstanceOciRoute,
-                    &hub_types::PlanInstanceOciRouteMutationRequest {
-                        stable_id: route.clone(),
-                        spec: Some(spec),
-                        expected_resource_version: if_version.clone(),
-                        update_mask,
-                        idempotency_key: request.idempotency_key.clone(),
-                        bind_existing_reservation: false,
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubInstanceOciRouteUpdateCmd::Apply(apply) => {
-                apply_instance_oci_route(printer, apply, HubTopologyMethod::UpdateInstanceOciRoute)
-                    .await
-            }
-        },
-        HubInstanceOciRouteCmd::Remove { command } => match command {
-            HubInstanceOciRouteRemoveCmd::Plan(crate::cli::HubInstanceOciRouteRemovePlanArgs {
-                request,
-                route,
-                if_version,
-            }) => {
-                plan_delete_topology_resource(
-                    printer,
-                    request,
-                    route,
-                    if_version,
-                    HubTopologyMethod::PlanDeleteInstanceOciRoute,
-                )
-                .await
-            }
-            HubInstanceOciRouteRemoveCmd::Apply(apply) => {
-                apply_delete_topology_resource(
-                    printer,
-                    apply,
-                    HubTopologyMethod::DeleteInstanceOciRoute,
-                )
-                .await
-            }
-        },
-        HubInstanceOciRouteCmd::Convert { command } => match command {
-            HubInstanceOciRouteConvertCmd::Plan(
-                crate::cli::HubInstanceOciRouteConvertPlanArgs {
-                    request,
-                    route,
-                    stable_id,
-                    if_version,
+                None => current_endpoint_generation(&client, endpoint).await?,
+            };
+            topology_plan(
+                printer,
+                &client,
+                HubTopologyMethod::PlanCreateInstanceOciRoute,
+                &hub_types::PlanInstanceOciRouteMutationRequest {
+                    stable_id: topology_stable_id(stable_id.as_deref(), "instance-oci-route"),
+                    spec: Some(hub_types::InstanceOciRouteSpec {
+                        endpoint_id: endpoint.clone(),
+                        endpoint_generation,
+                        access_policy: Some(access_policy),
+                        default_registry: default_registry.clone().unwrap_or_default(),
+                        enabled: *enabled,
+                    }),
+                    bind_existing_reservation: *bind_existing_reservation,
+                    idempotency_key: request.idempotency_key.clone(),
+                    ..Default::default()
                 },
-            ) => {
-                anyhow::ensure!(
-                    !if_version.is_empty(),
-                    "route conversion requires a non-empty --if-version"
-                );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanConvertRouteToInstanceOciRoute,
-                    &hub_types::PlanConvertRouteToInstanceOciRouteRequest {
-                        route_id: route.clone(),
-                        expected_resource_version: if_version.clone(),
-                        stable_id: stable_id.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &request.idempotency_key,
-                )
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubInstanceOciRouteAddCmd::Apply(apply) => {
+            apply_instance_oci_route(printer, apply, HubTopologyMethod::CreateInstanceOciRoute)
                 .await
+        }
+    }
+}
+
+async fn instance_oci_route_update(
+    printer: &Printer,
+    command: &HubInstanceOciRouteUpdateCmd,
+) -> Result<()> {
+    match command {
+        HubInstanceOciRouteUpdateCmd::Plan(crate::cli::HubInstanceOciRouteUpdatePlanArgs {
+            request,
+            route,
+            endpoint_generation,
+            default_registry,
+            clear_default_registry,
+            enable,
+            disable,
+            policy,
+            if_version,
+        }) => {
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "instance OCI route update requires a non-empty --if-version"
+            );
+            let mut update_mask = Vec::new();
+            let mut spec = hub_types::InstanceOciRouteSpec::default();
+            if let Some(generation) = endpoint_generation {
+                spec.endpoint_generation =
+                    i64::try_from(*generation).context("--endpoint-generation is out of range")?;
+                update_mask.push("spec.endpoint_generation".to_string());
             }
-            HubInstanceOciRouteConvertCmd::Apply(apply) => {
-                apply_instance_oci_route(
-                    printer,
-                    apply,
-                    HubTopologyMethod::ConvertRouteToInstanceOciRoute,
-                )
+            if access_policy_args_present(policy) {
+                spec.access_policy = build_access_policy(policy, true)?;
+                update_mask.push("spec.access_policy".to_string());
+            }
+            if let Some(registry) = default_registry {
+                spec.default_registry = registry.clone();
+                update_mask.push("spec.default_registry".to_string());
+            } else if *clear_default_registry {
+                update_mask.push("spec.default_registry".to_string());
+            }
+            if *enable || *disable {
+                spec.enabled = *enable;
+                update_mask.push("spec.enabled".to_string());
+            }
+            anyhow::ensure!(
+                !update_mask.is_empty(),
+                "instance OCI route update requires at least one changed field"
+            );
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
+                printer,
+                &client,
+                HubTopologyMethod::PlanUpdateInstanceOciRoute,
+                &hub_types::PlanInstanceOciRouteMutationRequest {
+                    stable_id: route.clone(),
+                    spec: Some(spec),
+                    expected_resource_version: if_version.clone(),
+                    update_mask,
+                    idempotency_key: request.idempotency_key.clone(),
+                    bind_existing_reservation: false,
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubInstanceOciRouteUpdateCmd::Apply(apply) => {
+            apply_instance_oci_route(printer, apply, HubTopologyMethod::UpdateInstanceOciRoute)
                 .await
-            }
-        },
+        }
+    }
+}
+
+async fn instance_oci_route_remove(
+    printer: &Printer,
+    command: &HubInstanceOciRouteRemoveCmd,
+) -> Result<()> {
+    match command {
+        HubInstanceOciRouteRemoveCmd::Plan(crate::cli::HubInstanceOciRouteRemovePlanArgs {
+            request,
+            route,
+            if_version,
+        }) => {
+            plan_delete_topology_resource(
+                printer,
+                request,
+                route,
+                if_version,
+                HubTopologyMethod::PlanDeleteInstanceOciRoute,
+            )
+            .await
+        }
+        HubInstanceOciRouteRemoveCmd::Apply(apply) => {
+            apply_delete_topology_resource(
+                printer,
+                apply,
+                HubTopologyMethod::DeleteInstanceOciRoute,
+            )
+            .await
+        }
+    }
+}
+
+async fn instance_oci_route_convert(
+    printer: &Printer,
+    command: &HubInstanceOciRouteConvertCmd,
+) -> Result<()> {
+    match command {
+        HubInstanceOciRouteConvertCmd::Plan(crate::cli::HubInstanceOciRouteConvertPlanArgs {
+            request,
+            route,
+            stable_id,
+            if_version,
+        }) => {
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "route conversion requires a non-empty --if-version"
+            );
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
+                printer,
+                &client,
+                HubTopologyMethod::PlanConvertRouteToInstanceOciRoute,
+                &hub_types::PlanConvertRouteToInstanceOciRouteRequest {
+                    route_id: route.clone(),
+                    expected_resource_version: if_version.clone(),
+                    stable_id: stable_id.clone().unwrap_or_default(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubInstanceOciRouteConvertCmd::Apply(apply) => {
+            apply_instance_oci_route(
+                printer,
+                apply,
+                HubTopologyMethod::ConvertRouteToInstanceOciRoute,
+            )
+            .await
+        }
     }
 }
 

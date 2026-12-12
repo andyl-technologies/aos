@@ -197,10 +197,18 @@ fn update_package_hash(
     };
     let replacement = format!(r#"hash = "{new_hash}""#);
 
+    /// Maximum accepted size for a package `.nix` file rewritten by `--update` (16 MiB).
+    const MAX_PACKAGE_NIX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
     let mut updated_any = false;
     for path in &matches {
-        let content =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let bytes = crate::commands::input::read_bounded_file(
+            path,
+            MAX_PACKAGE_NIX_FILE_BYTES,
+            "package expression",
+        )?;
+        let content = String::from_utf8(bytes)
+            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
 
         let new_content = if re.is_match(&content) {
             re.replace(&content, replacement.as_str()).to_string()

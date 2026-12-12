@@ -8,14 +8,17 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use aos_core::io::read_bounded;
 
 use aos_nix::executable::validate_store_executable;
 
 const DEFAULT_PCR_PUBLIC_KEY: &str = "/etc/aos/pcr-sign.pem";
 const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+const MAX_CREDENTIAL_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CREDENTIAL_STDERR_BYTES: usize = 64 * 1024;
 
 /// Encrypts one named credential using its pinned backend and PCR policy.
 ///
@@ -26,15 +29,60 @@ pub fn run(arguments: &[OsString]) -> Result<()> {
     let request = EncryptionRequest::parse(arguments)?;
     request.validate()?;
 
-    let output = Command::new(&request.systemd_creds)
+    let stdout = run_systemd_creds(&request)?;
+    let pretty =
+        String::from_utf8(stdout).context("systemd credential encryption output is not UTF-8")?;
+    let ciphertext = parse_pretty_ciphertext(&pretty, request.name.as_str())?;
+    std::io::stdout()
+        .write_all(format!("{ciphertext}\n").as_bytes())
+        .context("writing encrypted credential output")
+}
+
+/// Executes `systemd-creds` while capturing stdout and stderr concurrently
+/// within strict byte bounds.
+fn run_systemd_creds(request: &EncryptionRequest) -> Result<Vec<u8>> {
+    let mut child = Command::new(&request.systemd_creds)
         .args(request.systemd_creds_arguments())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("running the systemd credential encryption backend")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .context("capturing systemd-creds stdout")?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .context("capturing systemd-creds stderr")?;
+
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(move || read_bounded(stdout_pipe, MAX_CREDENTIAL_STDOUT_BYTES));
+        let stderr_handle =
+            scope.spawn(move || read_bounded(stderr_pipe, MAX_CREDENTIAL_STDERR_BYTES));
+        (stdout_handle.join(), stderr_handle.join())
+    });
+
+    let stdout_res =
+        stdout_res.map_err(|_| anyhow::anyhow!("systemd-creds stdout reader panicked"))?;
+    let stderr_res =
+        stderr_res.map_err(|_| anyhow::anyhow!("systemd-creds stderr reader panicked"))?;
+
+    if stdout_res.is_err() || stderr_res.is_err() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .context("waiting for the systemd credential encryption backend")?;
+
+    let stderr_bytes = stderr_res.context("reading systemd-creds stderr")?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         bail!(
             "systemd credential encryption failed with {}{}",
-            output.status,
+            status,
             if stderr.trim().is_empty() {
                 String::new()
             } else {
@@ -43,12 +91,7 @@ pub fn run(arguments: &[OsString]) -> Result<()> {
         );
     }
 
-    let pretty = String::from_utf8(output.stdout)
-        .context("systemd credential encryption output is not UTF-8")?;
-    let ciphertext = parse_pretty_ciphertext(&pretty, request.name.as_str())?;
-    std::io::stdout()
-        .write_all(format!("{ciphertext}\n").as_bytes())
-        .context("writing encrypted credential output")
+    stdout_res.context("reading systemd-creds stdout")
 }
 
 struct EncryptionRequest {

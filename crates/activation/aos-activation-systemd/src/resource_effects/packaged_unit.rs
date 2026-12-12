@@ -69,9 +69,21 @@ async fn definition(invocation: &Invocation) -> Result<Definition> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@:".contains(&byte)),
         "invalid packaged service basename"
     );
-    let contents = fs::read(source).await?;
+    let source_path = source.to_path_buf();
+    let max_bytes = usize::try_from(LIMIT).unwrap_or(usize::MAX);
+    let contents = tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular(&source_path, aos_fs::RegularReadOptions::follow(max_bytes))
+    })
+    .await
+    .context("joining packaged unit source read task")?
+    .map_err(|error| match error {
+        aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("unit source is oversized or contains NUL")
+        }
+        other => anyhow::Error::new(other).context("reading packaged unit source"),
+    })?;
     ensure!(
-        contents.len() as u64 <= LIMIT && !contents.contains(&0),
+        !contents.contains(&0),
         "unit source is oversized or contains NUL"
     );
     std::str::from_utf8(&contents)?;
