@@ -20,7 +20,7 @@ use terrane_core::ident::object_id;
 
 use crate::pack::{
     FRAME_HEADER_SIZE, PACK_HEADER_SIZE, PACK_SIZE_LIMIT, PackBody, PackCodec, PackFlag,
-    PackRefusal, PackScanner, kind_byte, kind_from_byte, storable,
+    PackRefusal, PackScanner, kind_byte, kind_from_byte, max_stored, storable,
 };
 
 /// Eight-byte ASCII magic prefix at the start of every pack index (`"TRNPKIDX"`).
@@ -65,11 +65,14 @@ impl IndexRow {
             .checked_add(self.length)
     }
 
-    /// Returns whether this row satisfies `Row.wellFormed`: storable kind and
-    /// non-overflowing frame bounds strictly below `2^32`.
+    /// Returns whether this row satisfies `Row.wellFormed`: storable kind,
+    /// stored length within `max_stored(codec, kind)`, and non-overflowing
+    /// frame bounds strictly below `2^32`.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        storable(self.kind) && self.frame_end().is_some_and(|end| end < PACK_SIZE_LIMIT)
+        storable(self.kind)
+            && self.length <= max_stored(self.codec, self.kind)
+            && self.frame_end().is_some_and(|end| end < PACK_SIZE_LIMIT)
     }
 }
 

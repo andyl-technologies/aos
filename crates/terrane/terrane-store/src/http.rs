@@ -40,7 +40,6 @@ use terrane_authz::{
 use terrane_catalog::{Endorsement, RecallEntry, Selector};
 use terrane_core::base::Digest;
 use terrane_core::ident::sha256_hash;
-use terrane_core::refs::{RefName, RefRecord};
 use terrane_format::domain::Domain;
 use terrane_format::keys::NONCE_BYTES;
 use terrane_format::records::StoreRecord;
@@ -85,51 +84,6 @@ const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Maximum body size accepted for full pack gateway downloads (256 MiB).
 const MAX_PACK_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
-
-/// Legacy ref GET response (retired during WAL/catalog migration).
-#[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefGetResponse {
-    /// The ref exists and its record was returned.
-    Found {
-        /// Decoded ref record.
-        record: RefRecord,
-        /// Sequence entity tag.
-        etag: u64,
-        /// Store clock parsed from the HTTP `Date` header.
-        store_now: u64,
-    },
-    /// The ref was unchanged.
-    NotModified {
-        /// Store clock parsed from the HTTP `Date` header.
-        store_now: u64,
-    },
-    /// No ref record exists.
-    NotFound {
-        /// Store clock parsed from the HTTP `Date` header.
-        store_now: u64,
-    },
-}
-
-/// Legacy ref PUT outcome (retired during WAL/catalog migration).
-#[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefPutOutcome {
-    /// The conditional ref create or swap succeeded.
-    Accepted {
-        /// New sequence entity tag.
-        etag: u64,
-        /// Store clock parsed from the HTTP `Date` header.
-        store_now: u64,
-    },
-    /// Precondition failed.
-    Conflict {
-        /// Current ref record if readable.
-        current: Option<RefRecord>,
-        /// Store clock parsed from the HTTP `Date` header.
-        store_now: u64,
-    },
-}
 
 /// Outcome of `POST /v1/<domain>/wal/<writer>` (`If-None-Match: *`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1457,80 +1411,6 @@ impl HttpGatewayClient {
             return Err(self.map_error_response(&resp, "POST global recall"));
         }
         Ok(resp.store_now)
-    }
-
-    /// Legacy ref GET stub (deleted when `terrane-cli` migrates to WAL/catalog).
-    ///
-    /// # Errors
-    ///
-    /// Always returns HTTP 410 because legacy ref routes are retired.
-    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-    #[allow(deprecated)]
-    pub async fn get_ref(
-        &self,
-        _domain: &Domain,
-        _name: &RefName,
-        _if_none_match: Option<u64>,
-    ) -> Result<RefGetResponse, StoreError> {
-        Err(StoreError::Http {
-            status: Some(410),
-            message: "legacy GET /refs route retired; use catalog_get/catalog_get_all".to_owned(),
-        })
-    }
-
-    /// Legacy ref PUT stub (deleted when `terrane-cli` migrates to WAL/catalog).
-    ///
-    /// # Errors
-    ///
-    /// Always returns HTTP 410 because legacy ref routes are retired.
-    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-    #[allow(deprecated)]
-    pub async fn put_ref(
-        &self,
-        _domain: &Domain,
-        _name: &RefName,
-        _expected_seq: Option<u64>,
-        _record: &RefRecord,
-    ) -> Result<RefPutOutcome, StoreError> {
-        Err(StoreError::Http {
-            status: Some(410),
-            message: "legacy PUT /refs route retired; use append_wal".to_owned(),
-        })
-    }
-
-    /// Legacy ref list stub (deleted when `terrane-cli` migrates to WAL/catalog).
-    ///
-    /// # Errors
-    ///
-    /// Always returns HTTP 410 because legacy ref routes are retired.
-    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-    pub async fn list_refs(
-        &self,
-        _domain: &Domain,
-        _prefix: Vec<Vec<u8>>,
-    ) -> Result<(Vec<(Vec<Vec<u8>>, Digest)>, u64), StoreError> {
-        Err(StoreError::Http {
-            status: Some(410),
-            message: "legacy GET /refs listing retired; use catalog_scan".to_owned(),
-        })
-    }
-
-    /// Legacy ref log stub (deleted when `terrane-cli` migrates to WAL/catalog).
-    ///
-    /// # Errors
-    ///
-    /// Always returns HTTP 410 because legacy log routes are retired.
-    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-    pub async fn get_log(
-        &self,
-        _domain: &Domain,
-        _name: &RefName,
-        _from: u64,
-    ) -> Result<(Vec<RefRecord>, u64), StoreError> {
-        Err(StoreError::Http {
-            status: Some(410),
-            message: "legacy GET /logs route retired; use catalog/WAL routes".to_owned(),
-        })
     }
 }
 

@@ -87,6 +87,17 @@ pub const fn max_decompressed(kind: Kind) -> usize {
     }
 }
 
+/// Maximum permitted stored frame payload length for `(codec, kind)`
+/// (`Terrane.Format.Pack.maxStored`).
+#[must_use]
+pub const fn max_stored(codec: PackCodec, kind: Kind) -> u64 {
+    let base = max_decompressed(kind) as u64;
+    match codec {
+        PackCodec::Raw => base,
+        PackCodec::Zstd => base + 65_536,
+    }
+}
+
 /// Partition flag carried in a pack's 8-byte header (`Terrane.Format.Pack.Flag`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PackFlag {

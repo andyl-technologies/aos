@@ -305,6 +305,76 @@ impl<T, D: Clone + Ord> History<T, D> {
         }
     }
 
+    fn blame_from<V, F>(
+        &self,
+        entry_at: &F,
+        path: &[Vec<u8>],
+        target_value: &V,
+        fuel: usize,
+        c: &D,
+    ) -> Blame<D>
+    where
+        V: PartialEq,
+        F: Fn(&T, &[Vec<u8>]) -> Option<V>,
+    {
+        if fuel == 0 {
+            return Blame {
+                introduced: c.clone(),
+                carried_by: Vec::new(),
+            };
+        }
+        let Some(commit) = self.commits.get(c) else {
+            return Blame {
+                introduced: c.clone(),
+                carried_by: Vec::new(),
+            };
+        };
+        let Some((first, others)) = commit.parents.split_first() else {
+            return Blame {
+                introduced: c.clone(),
+                carried_by: Vec::new(),
+            };
+        };
+
+        let holds = |id: &D| -> bool {
+            self.commits
+                .get(id)
+                .and_then(|parent| entry_at(&parent.tree, path))
+                .is_some_and(|value| value == *target_value)
+        };
+
+        if holds(first) {
+            let earlier = self.blame_from(entry_at, path, target_value, fuel - 1, first);
+            if others.iter().all(|q| {
+                holds(q) && self.blame_from(entry_at, path, target_value, fuel - 1, q) == earlier
+            }) {
+                earlier
+            } else {
+                let mut carried_by = Vec::with_capacity(earlier.carried_by.len() + 1);
+                carried_by.push(c.clone());
+                carried_by.extend(earlier.carried_by);
+                Blame {
+                    introduced: earlier.introduced,
+                    carried_by,
+                }
+            }
+        } else if let Some(parent) = others.iter().find(|p| holds(p)) {
+            let earlier = self.blame_from(entry_at, path, target_value, fuel - 1, parent);
+            let mut carried_by = Vec::with_capacity(earlier.carried_by.len() + 1);
+            carried_by.push(c.clone());
+            carried_by.extend(earlier.carried_by);
+            Blame {
+                introduced: earlier.introduced,
+                carried_by,
+            }
+        } else {
+            Blame {
+                introduced: c.clone(),
+                carried_by: Vec::new(),
+            }
+        }
+    }
+
     /// Computes blame for `path` starting at `head` (`Terrane.History.blame`).
     ///
     /// Returns `None` if `head` is absent or `entry_at` returns `None` at `head`.
@@ -322,43 +392,7 @@ impl<T, D: Clone + Ord> History<T, D> {
             .get(head)
             .and_then(|commit| entry_at(&commit.tree, path))?;
 
-        let mut current = head.clone();
-        let mut carried_by = Vec::new();
-        let mut visited = BTreeSet::new();
-        visited.insert(current.clone());
-
-        while let Some(commit) = self.commits.get(&current) {
-            let Some((first, others)) = commit.parents.split_first() else {
-                break;
-            };
-
-            let holds = |id: &D| -> bool {
-                self.commits
-                    .get(id)
-                    .and_then(|c| entry_at(&c.tree, path))
-                    .is_some_and(|value| value == target_value)
-            };
-
-            if holds(first) && visited.insert(first.clone()) {
-                current = first.clone();
-                continue;
-            }
-
-            if let Some(parent) = others.iter().find(|p| holds(p))
-                && visited.insert(parent.clone())
-            {
-                carried_by.push(current);
-                current = parent.clone();
-                continue;
-            }
-
-            break;
-        }
-
-        Some(Blame {
-            introduced: current,
-            carried_by,
-        })
+        Some(self.blame_from(&entry_at, path, &target_value, self.commits.len(), head))
     }
 }
 

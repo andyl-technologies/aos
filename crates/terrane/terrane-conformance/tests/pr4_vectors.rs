@@ -887,17 +887,6 @@ fn render_store_key(key: &StoreKey) -> Value {
             "writer": String::from_utf8_lossy(writer),
             "seq": seq,
         }),
-        StoreKey::Ref { domain, name } => json!({
-            "type": "ref",
-            "domain": render_domain(domain),
-            "name": name.render(),
-        }),
-        StoreKey::Log { domain, name, seq } => json!({
-            "type": "log",
-            "domain": render_domain(domain),
-            "name": name.render(),
-            "seq": seq,
-        }),
     }
 }
 
@@ -1073,8 +1062,8 @@ fn vectors_records() {
                 .and_then(Value::as_array)
                 .ok_or_else(|| err_msg("restore.bucket", "missing `bucket`"))?;
 
-            let mut items: Vec<(String, Option<StoreKey>, Option<CatalogKey>, Vec<u8>)> =
-                Vec::with_capacity(raw_bucket.len());
+            type RestoreBucketItem = (String, Option<StoreKey>, Option<CatalogKey>, Vec<u8>);
+            let mut items: Vec<RestoreBucketItem> = Vec::with_capacity(raw_bucket.len());
             let mut bucket: BTreeMap<String, (u64, Vec<u8>)> = BTreeMap::new();
             let mut next_tag = 0u64;
 
@@ -1708,7 +1697,7 @@ fn vectors_packindex() {
             }
         }
     });
-    assert_eq!(count, 13);
+    assert_eq!(count, 14);
 }
 
 // ---------------------------------------------------------------------------

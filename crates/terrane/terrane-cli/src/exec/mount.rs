@@ -36,7 +36,7 @@ use terrane_mount::overlay;
 use terrane_pack::{PackBody, PackCodec};
 
 use super::store::{AuthCreds, StoreHandle, resolve_view_tree};
-use super::{CliError, render_path_bytes, require_store_raw, selected_domain};
+use super::{CliError, render_path_bytes, require_store_raw, selected_domain, selected_selector};
 use crate::parser::{Failure, Invocation, Rev, parse_view};
 
 fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -537,10 +537,12 @@ pub(super) async fn cmd_mount(
     let view = parse_view(view_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {view_raw}")))?;
 
+    let selector = selected_selector(inv)?;
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let objects = store.load_all_objects(&domain).await?;
-    let (cid, tree) = resolve_view_tree(&store, &domain, &objects, &view).await?;
+    let (cid, tree) =
+        resolve_view_tree(&store, &domain, &objects, &view, selector.as_ref()).await?;
 
     // Compute real BLAKE3 file_id (`terrane-file-v1\0 || bytes`) for every
     // regular file so `terrane-seal` verifies each file's exact claim_id.

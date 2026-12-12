@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use terrane_core::algebra::{Change, diff as diff_trees};
 use terrane_core::base::Digest;
 use terrane_core::ident::format_digest;
-use terrane_core::refs::RefTarget;
 use terrane_format::commit::StoredCommit;
 use terrane_jobs::pack_cache::GatewayPackCache;
 
@@ -15,7 +14,10 @@ use super::store::{
     AuthCreds, StoreHandle, build_commit_history_trees, load_commit_obj, resolve_rev_commit,
     resolve_view_tree,
 };
-use super::{CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref};
+use super::{
+    CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
+    selected_selector,
+};
 use crate::parser::{Failure, Invocation, Rev, parse_rev, parse_tree_path, parse_view};
 
 pub(super) async fn cmd_diff(
@@ -24,6 +26,7 @@ pub(super) async fn cmd_diff(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let old_raw = inv
         .args
         .first()
@@ -40,8 +43,10 @@ pub(super) async fn cmd_diff(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let objects = store.load_all_objects(&domain).await?;
-    let (_, old_tree) = resolve_view_tree(&store, &domain, &objects, &old_view).await?;
-    let (_, new_tree) = resolve_view_tree(&store, &domain, &objects, &new_view).await?;
+    let (_, old_tree) =
+        resolve_view_tree(&store, &domain, &objects, &old_view, selector.as_ref()).await?;
+    let (_, new_tree) =
+        resolve_view_tree(&store, &domain, &objects, &new_view, selector.as_ref()).await?;
 
     let changes = diff_trees(&old_tree, &new_tree);
     let mut added = 0usize;
@@ -109,6 +114,7 @@ pub(super) async fn cmd_log(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let rev = match inv.args.first() {
         Some(raw) => parse_rev(raw)
             .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {raw}")))?,
@@ -117,47 +123,8 @@ pub(super) async fn cmd_log(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-
-    if let StoreHandle::Gateway { client, .. } = &store {
-        let Rev::Ref(ref_name) = &rev else {
-            return Err(CliError::new(
-                Failure::Usage,
-                "`terrane log` against an HTTP gateway requires a ref name",
-            ));
-        };
-        let (mut records, _now) = client
-            .get_log(&domain, ref_name, 1)
-            .await
-            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-        records.sort_by_key(|rec| std::cmp::Reverse(rec.seq));
-
-        if inv.has_flag("json") {
-            let rows: Vec<Value> = records
-                .iter()
-                .filter_map(|rec| match rec.target {
-                    RefTarget::Commit(cid) => Some(json!({
-                        "seq": rec.seq,
-                        "epoch": rec.epoch,
-                        "commit": format_digest(&cid),
-                    })),
-                    RefTarget::Deleted => None,
-                })
-                .collect();
-            return Ok(json!({ "commits": rows }).to_string());
-        }
-
-        let lines: Vec<String> = records
-            .iter()
-            .filter_map(|rec| match rec.target {
-                RefTarget::Commit(cid) => Some(format!("seq={} {}", rec.seq, format_digest(&cid))),
-                RefTarget::Deleted => None,
-            })
-            .collect();
-        return Ok(lines.join("\n"));
-    }
-
     let objects = store.load_all_objects(&domain).await?;
-    let head = resolve_rev_commit(&store, &domain, &rev).await?;
+    let head = resolve_rev_commit(&store, &domain, &rev, Some(&objects), selector.as_ref()).await?;
 
     let mut entries: Vec<(Digest, StoredCommit)> = Vec::new();
     let mut visited = BTreeSet::new();
@@ -214,6 +181,7 @@ pub(super) async fn cmd_blame(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let view_raw = inv
         .args
         .first()
@@ -233,7 +201,14 @@ pub(super) async fn cmd_blame(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let objects = store.load_all_objects(&domain).await?;
-    let head_cid = resolve_rev_commit(&store, &domain, &view.rev).await?;
+    let head_cid = resolve_rev_commit(
+        &store,
+        &domain,
+        &view.rev,
+        Some(&objects),
+        selector.as_ref(),
+    )
+    .await?;
     let history = build_commit_history_trees(&objects, &head_cid)?;
 
     let blame_res = history

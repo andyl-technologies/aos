@@ -5,7 +5,6 @@
 
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_encode;
-use terrane_core::refs::RefName;
 
 use crate::domain::Domain;
 use crate::error::FormatError;
@@ -16,9 +15,6 @@ use crate::keys::render_writer_name;
 pub enum ListPrefix {
     /// Everything one domain owns: `public/` or `private/<name>/`.
     Domain(Domain),
-    /// Legacy ref prefix: `<domain>/refs/` (retired).
-    #[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
-    Refs(Domain),
     /// Every pack and index of a domain: `<domain>/packs/`.
     Packs(Domain),
     /// Every main-store collector tombstone: `gc/trash/`.
@@ -60,14 +56,6 @@ pub enum ListPrefix {
     GlobalRecalls,
     /// Every per-domain maintenance lease of a domain: `<domain>/leases/`.
     Leases(Domain),
-    /// Legacy ref log prefix: `<domain>/logs/<ref>/` (retired).
-    #[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
-    Logs {
-        /// Owning disclosure domain.
-        domain: Domain,
-        /// Validated ref name whose log entries are requested.
-        name: RefName,
-    },
 }
 
 impl ListPrefix {
@@ -76,11 +64,9 @@ impl ListPrefix {
     /// # Errors
     ///
     /// Returns [`FormatError::InvalidKey`] if the domain or writer name is invalid.
-    #[allow(deprecated)]
     pub fn prefix(&self) -> Result<String, FormatError> {
         match self {
             Self::Domain(domain) => Ok(format!("{}/", domain.render()?)),
-            Self::Refs(domain) => Ok(format!("{}/refs/", domain.render()?)),
             Self::Packs(domain) => Ok(format!("{}/packs/", domain.render()?)),
             Self::Trash => Ok("gc/trash/".to_owned()),
             Self::WalTrash => Ok("gc/trash-wal/".to_owned()),
@@ -104,16 +90,14 @@ impl ListPrefix {
             Self::Recalls(domain) => Ok(format!("{}/provenance/recalls/", domain.render()?)),
             Self::GlobalRecalls => Ok("provenance/recalls/".to_owned()),
             Self::Leases(domain) => Ok(format!("{}/leases/", domain.render()?)),
-            Self::Logs { domain, name } => Ok(format!("{}/logs/{name}/", domain.render()?)),
         }
     }
 
     /// Returns whether listing results must exclude keys whose remainder after
-    /// [`Self::prefix`] contains `/` (`true` for legacy `Logs`, `false` otherwise).
+    /// [`Self::prefix`] contains `/` (always `false` under the unified layout).
     #[must_use]
-    #[allow(deprecated)]
     pub const fn requires_delimiter_filter(&self) -> bool {
-        matches!(self, Self::Logs { .. })
+        false
     }
 
     /// Returns whether `key_text` is matched by this listing prefix.

@@ -76,6 +76,12 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
         "tags/*=read,commit,tag",
         "--grant",
         "jobs/*=read,commit",
+        "--grant",
+        "wal/alice=commit",
+        "--claim",
+        "env=ci",
+        "--claim",
+        "writer_id=alice",
         "--expires",
         "4000000000",
         "--key",
@@ -85,7 +91,10 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
         "--json",
     ])
     .await?;
-    assert!(issue_json["id"].as_str().is_some());
+    let main_token_id = issue_json["id"]
+        .as_str()
+        .ok_or("missing issued token id")?
+        .to_owned();
 
     // Verify public-key holder issuance works without needing holder private key.
     let pub_token_path = tmp.path().join("pub-holder.tok");
@@ -107,14 +116,18 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
         "--json",
     ])
     .await?;
-    assert!(pub_issue["id"].as_str().is_some());
+    let pub_token_id = pub_issue["id"]
+        .as_str()
+        .ok_or("missing bob token id")?
+        .to_owned();
+    assert_ne!(pub_token_id, main_token_id);
     let pub_bundle = read_token_bundle(&pub_token_path)?;
     assert_eq!(
         pub_bundle.token.root.holder.as_slice(),
         holder_sk.verifying_key().as_bytes()
     );
 
-    // 3. token attenuate (with public key holder + caveats) & token show (grants/holder/caveats)
+    // 3. token attenuate (with public key holder + provenance caveats) & token show
     let atten_path = tmp.path().join("atten.tok");
     let _ = run_cli_json(&[
         "token",
@@ -126,8 +139,8 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
         "3999999999",
         "--within",
         "heads/*",
-        "--epoch",
-        "heads/main=1",
+        "--provenance",
+        "origin.env=ci",
         "--holder",
         &holder_pub_path.display().to_string(),
         "--output",
@@ -138,11 +151,17 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
 
     let show_json =
         run_cli_json(&["token", "show", &atten_path.display().to_string(), "--json"]).await?;
+    assert_eq!(show_json["id"], Value::String(main_token_id));
     assert_eq!(show_json["subject"], Value::String("alice".to_owned()));
     assert_eq!(show_json["links"], Value::from(1));
     assert_eq!(
         show_json["holder"],
         Value::String(hex_encode(holder_sk.verifying_key().as_bytes()))
+    );
+    assert!(
+        show_json["claims"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 2)
     );
     assert!(
         show_json["grants"]
@@ -156,6 +175,7 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
     );
     let show_text = run_cli(&["token", "show", &atten_path.display().to_string()]).await?;
     assert!(show_text.contains("holder:"));
+    assert!(show_text.contains("claims:"));
     assert!(show_text.contains("grants:"));
     assert!(show_text.contains("caveats:"));
 
@@ -198,10 +218,7 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
         "--json",
     ])
     .await?;
-    assert_eq!(
-        status_json["record"]["target"],
-        Value::String(c1_id.clone())
-    );
+    assert_eq!(status_json["target"], Value::String(c1_id.clone()));
 
     // 6. fork heads/feat from heads/main
     let fork_json = run_cli_json(&[
@@ -416,64 +433,143 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
     assert_eq!(fs::read(out_dir.join("feat.txt"))?, b"feature payload\n");
     assert_eq!(fs::read(out_dir.join("fold.txt"))?, b"folded payload\n");
 
-    // 15. fence heads/feat -> epoch increments
-    let fence_json = run_cli_json(&[
-        "fence",
+    // 15. endorse heads/main + recall content/payload/token + promote private -> public
+    let endorser_key_path = tmp.path().join("endorser.key");
+    fs::write(&endorser_key_path, [0x77u8; 32])?;
+    let endorse_json = run_cli_json(&[
+        "endorse",
+        "heads/main",
+        "--label",
+        "qa=passed",
+        "--key",
+        &endorser_key_path.display().to_string(),
+        "--expires",
+        "4000000000",
         "--store",
         &store_url,
-        "--ref",
-        "heads/feat",
-        "--token",
-        &tok_arg,
         "--json",
     ])
     .await?;
-    assert!(fence_json["epoch"].as_u64().unwrap_or(0) >= 1);
+    assert!(endorse_json["id"].as_str().is_some());
+
+    let recall_content = run_cli_json(&[
+        "recall",
+        "content",
+        &c1_id,
+        "--reason",
+        "superseded-test",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(recall_content["kind"], Value::String("content".to_owned()));
+
+    let recall_payload = run_cli_json(&[
+        "recall",
+        "payload",
+        &c2_id,
+        "--reason",
+        "payload-test",
+        "--global",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(recall_payload["global"], Value::Bool(true));
+
+    let recall_tok = run_cli_json(&[
+        "recall",
+        "token",
+        &pub_token_id,
+        "--root-token",
+        &pub_token_path.display().to_string(),
+        "--reason",
+        "audit-revoke-test",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(recall_tok["kind"], Value::String("token".to_owned()));
+
+    // Commit in private domain `team-a` and promote into `public` under `heads/promoted`.
+    let _ = run_cli_json(&[
+        "commit",
+        &work_v1.display().to_string(),
+        "--message",
+        "private build",
+        "--store",
+        &store_url,
+        "--domain",
+        "team-a",
+        "--ref",
+        "heads/stage",
+        "--json",
+    ])
+    .await?;
+    let promote_json = run_cli_json(&[
+        "promote",
+        "heads/stage",
+        "--domain",
+        "team-a",
+        "--into",
+        "public",
+        "--target",
+        "heads/promoted",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(promote_json["into"], Value::String("public".to_owned()));
+    assert_eq!(
+        promote_json["target"],
+        Value::String("heads/promoted".to_owned())
+    );
 
     // 16. delete heads/feat
-    let del_json = run_cli_json(&[
-        "delete",
-        "heads/feat",
-        "--store",
-        &store_url,
-        "--token",
-        &tok_arg,
-        "--json",
-    ])
-    .await?;
+    let del_json = run_cli_json(&["delete", "heads/feat", "--store", &store_url, "--json"]).await?;
     assert_eq!(del_json["deleted"], Value::String("heads/feat".to_owned()));
 
-    // 17. gc --dry-run
-    let gc_dry = run_cli_json(&[
-        "gc",
+    // 16b. compact (L0 WAL -> L1 manifest) + verify status reports manifest!
+    let compact_dry = run_cli_json(&[
+        "compact",
         "--dry-run",
+        "--age",
+        "86400",
         "--store",
         &store_url,
-        "--token",
-        &tok_arg,
         "--json",
     ])
     .await?;
+    assert_eq!(compact_dry["dryRun"], Value::Bool(true));
+
+    let compact_real = run_cli_json(&["compact", "--store", &store_url, "--json"]).await?;
+    assert_eq!(compact_real["compacted"], Value::Bool(true));
+    assert_eq!(compact_real["manifestSeq"], Value::from(1));
+
+    // 17. gc --dry-run
+    let gc_dry = run_cli_json(&["gc", "--dry-run", "--store", &store_url, "--json"]).await?;
     assert_eq!(gc_dry["dryRun"], Value::Bool(true));
 
-    // 18. restore (rotates STORE uuid and clears gc/lease + tombstones)
+    // 18. restore (rotates STORE uuid, preserves catalogId, clears gc/lease + tombstones + compact leases)
     let restore_json = run_cli_json(&[
         "restore",
         "--store",
         &store_url,
         "--ref",
         "heads/main",
-        "--token",
-        &tok_arg,
         "--json",
     ])
     .await?;
     assert_eq!(restore_json["restored"], Value::Bool(true));
     assert!(restore_json["newUuid"].as_str().is_some());
+    assert!(restore_json["catalogId"].as_str().is_some());
 
     // 19. real gc cycle after restore cleared the lease
-    let gc_real =
-        run_cli_json(&["gc", "--store", &store_url, "--token", &tok_arg, "--json"]).await?;
+    let gc_real = run_cli_json(&["gc", "--store", &store_url, "--json"]).await?;
     assert_eq!(gc_real["dryRun"], Value::Bool(false));
 
     Ok(())
@@ -562,10 +658,7 @@ async fn push_pull_retain_and_jobs_against_real_fs_stores() -> Result<(), Box<dy
         "--json",
     ])
     .await?;
-    assert_eq!(
-        remote_status["record"]["target"],
-        Value::String(cid.clone())
-    );
+    assert_eq!(remote_status["target"], Value::String(cid.clone()));
 
     // Pull heads/main from remote -> a fresh third store.
     let mirror_dir = tmp.path().join("mirror-store");
@@ -585,25 +678,18 @@ async fn push_pull_retain_and_jobs_against_real_fs_stores() -> Result<(), Box<dy
     assert_eq!(pull_json["action"], Value::String("pull".to_owned()));
     assert_eq!(pull_json["refsUpdated"], Value::from(1));
 
-    // Retain dry-run on actions & reapi caches.
-    let retain_actions = run_cli_json(&[
-        "retain",
-        "actions",
+    // Compact dry-run with retention age on local store.
+    let compact_dry = run_cli_json(&[
+        "compact",
         "--age",
         "86400",
         "--dry-run",
         "--store",
         &local_url,
-        "--token",
-        &tok_arg,
         "--json",
     ])
     .await?;
-    assert_eq!(
-        retain_actions["surface"],
-        Value::String("actions".to_owned())
-    );
-    assert_eq!(retain_actions["dryRun"], Value::Bool(true));
+    assert_eq!(compact_dry["dryRun"], Value::Bool(true));
 
     // Run a sharded job and check `job status`.
     let job_run = run_cli_json(&[
@@ -973,9 +1059,15 @@ async fn writable_overlay_commit_merges_upper_and_refuses_special_nodes()
     Ok(())
 }
 
+use terrane_catalog::wal::{GENESIS_HASH, WalSegment, segment_hash};
+use terrane_format::records::StoreRecord;
+use terrane_wire::{CatalogVariantRow, encode_catalog_variants, encode_wal_head};
+
 struct MockGatewayState {
+    store_bytes: Vec<u8>,
     packs: Mutex<BTreeMap<String, Vec<u8>>>,
-    refs: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
+    wal_heads: Mutex<BTreeMap<String, (u64, Digest)>>,
+    catalog_refs: Mutex<BTreeMap<String, Vec<CatalogVariantRow>>>,
     get_pack_count: AtomicUsize,
 }
 
@@ -983,9 +1075,12 @@ async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn
 {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let store_bytes = StoreRecord::new([0x77; 16]).encode()?;
     let state = Arc::new(MockGatewayState {
+        store_bytes,
         packs: Mutex::new(BTreeMap::new()),
-        refs: Mutex::new(BTreeMap::new()),
+        wal_heads: Mutex::new(BTreeMap::new()),
+        catalog_refs: Mutex::new(BTreeMap::new()),
         get_pack_count: AtomicUsize::new(0),
     });
     let server_state = Arc::clone(&state);
@@ -1044,7 +1139,14 @@ async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn
                 let body = raw[header_end..raw.len().min(header_end + content_len)].to_vec();
 
                 let date_hdr = "Date: Thu, 01 Jan 2026 00:00:00 GMT";
-                if let Some(pack_id) = target.strip_prefix("/v1/public/packs/") {
+                if target == "/v1/store" && method == "GET" {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        st.store_bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&st.store_bytes).await;
+                } else if let Some(pack_id) = target.strip_prefix("/v1/public/packs/") {
                     match method.as_str() {
                         "PUT" => {
                             if let Ok(mut map) = st.packs.lock() {
@@ -1078,42 +1180,72 @@ async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn
                         }
                         _ => {}
                     }
-                } else if let Some(ref_name) = target.strip_prefix("/v1/public/refs/") {
+                } else if let Some(writer) = target.strip_prefix("/v1/public/wal/") {
                     match method.as_str() {
-                        "PUT" => {
-                            let seq = if let Ok(mut map) = st.refs.lock() {
-                                let next = map.get(ref_name).map_or(1, |(_, s)| s + 1);
-                                map.insert(ref_name.to_owned(), (body, next));
-                                next
-                            } else {
-                                1
-                            };
+                        "GET" => {
+                            let (next_seq, prev_hash) = st
+                                .wal_heads
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(writer).copied())
+                                .unwrap_or((1, GENESIS_HASH));
+                            let payload = encode_wal_head(next_seq, prev_hash).unwrap_or_default();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&payload).await;
+                        }
+                        "POST" => {
+                            if let Ok(seg) = WalSegment::decode(&body)
+                                && let Ok(sh) = segment_hash(&seg)
+                            {
+                                if let Ok(mut wh) = st.wal_heads.lock() {
+                                    wh.insert(writer.to_owned(), (seg.header.seq + 1, sh));
+                                }
+                                if let Ok(mut cat) = st.catalog_refs.lock() {
+                                    for e in &seg.entries {
+                                        let key_str = String::from_utf8_lossy(&e.key).into_owned();
+                                        cat.entry(key_str).or_default().push(CatalogVariantRow {
+                                            variant_id: sh,
+                                            content_id: e.content_id,
+                                            kind: e.kind,
+                                            attested_at: e.attested_at,
+                                            metadata: e.metadata.clone(),
+                                            labels: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\n{date_hdr}\r\nETag: \"{seq}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
                         }
-                        "GET" => {
-                            let found = st
-                                .refs
-                                .lock()
-                                .ok()
-                                .and_then(|map| map.get(ref_name).cloned());
-                            if let Some((bytes, seq)) = found {
-                                let head = format!(
-                                    "HTTP/1.1 200 OK\r\n{date_hdr}\r\nETag: \"{seq}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                    bytes.len()
-                                );
-                                let _ = stream.write_all(head.as_bytes()).await;
-                                let _ = stream.write_all(&bytes).await;
-                            } else {
-                                let resp = format!(
-                                    "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                );
-                                let _ = stream.write_all(resp.as_bytes()).await;
-                            }
-                        }
                         _ => {}
+                    }
+                } else if let Some(rest) = target.strip_prefix("/v1/public/catalog/refs/") {
+                    let key_encoded = rest.split('?').next().unwrap_or(rest);
+                    let key_decoded = key_encoded.replace("%2F", "/").replace("%2f", "/");
+                    let found = st
+                        .catalog_refs
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&key_decoded).cloned());
+                    if let Some(rows) = found {
+                        let bytes = encode_catalog_variants(&rows).unwrap_or_default();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&bytes).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     }
                 } else {
                     let resp = format!(

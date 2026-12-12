@@ -23,8 +23,7 @@
 //!   (`Terrane.Algebra`).
 //! - [`history`]: acyclic commit graphs, O(V + E) ancestry/merge-base
 //!   computation, folding, and blame (`Terrane.History`).
-//! - [`refs`]: ref names, compare-and-swap validation, retirement tracking,
-//!   and lost-reply reconciliation (`Terrane.Refs`).
+//! - [`refs`]: ref names and immutable WAL ref operations (`Terrane.Refs`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
