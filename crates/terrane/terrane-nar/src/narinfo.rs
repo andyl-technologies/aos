@@ -125,24 +125,48 @@ pub enum Problem {
     Reference(Vec<u8>),
 }
 
+/// Returns whether `b` is a valid narinfo field key byte: visible ASCII
+/// (`0x21..=0x7E`) excluding `:` (`0x3A`) (`Terrane.Nix.Narinfo.validKeyByte`).
+#[must_use]
+pub const fn valid_key_byte(b: u8) -> bool {
+    0x21 <= b && b <= 0x7E && b != b':'
+}
+
+/// Returns whether `b` is allowed inside a narinfo field value: rejects NUL
+/// (`0x00`), CR (`0x0D`), and LF (`0x0A`) (`Terrane.Nix.Narinfo.validValueByte`).
+#[must_use]
+pub const fn valid_value_byte(b: u8) -> bool {
+    b != 0x00 && b != 0x0D && b != b'\n'
+}
+
 /// Splits one narinfo line (without trailing `\n`) at its first `:`
 /// (`Terrane.Nix.Narinfo.splitField`).
 ///
-/// Accepts both `Key: value` (including `Key: `) and empty `Key:` with no
-/// trailing space.
+/// Rejects empty keys, control/whitespace/non-ASCII bytes in keys, and
+/// NUL/CR/LF bytes in values. Accepts both `Key: value` (including `Key: `)
+/// and empty `Key:` with no trailing space.
 #[must_use]
 pub fn split_field(line: &[u8]) -> Option<Line> {
     let colon_pos = line.iter().position(|&b| b == b':')?;
-    let key = line[..colon_pos].to_vec();
+    let key = &line[..colon_pos];
+    if key.is_empty() || !key.iter().copied().all(valid_key_byte) {
+        return None;
+    }
     let rest = &line[colon_pos + 1..];
 
-    if rest.is_empty() {
-        Some((key, Vec::new()))
+    let value = if rest.is_empty() {
+        &[][..]
     } else if rest[0] == b' ' {
-        Some((key, rest[1..].to_vec()))
+        &rest[1..]
     } else {
-        None
+        return None;
+    };
+
+    if !value.iter().copied().all(valid_value_byte) {
+        return None;
     }
+
+    Some((key.to_vec(), value.to_vec()))
 }
 
 /// Parses raw narinfo bytes into a [`Narinfo`] (`Terrane.Nix.Narinfo.parse`).
@@ -391,12 +415,64 @@ pub fn serve(info: &Narinfo) -> Vec<u8> {
     render(&rewrite(&info.lines))
 }
 
+const fn base64_data_value(b: u8) -> Option<u8> {
+    if b'A' <= b && b <= b'Z' {
+        Some(b - b'A')
+    } else if b'a' <= b && b <= b'z' {
+        Some(b - b'a' + 26)
+    } else if b'0' <= b && b <= b'9' {
+        Some(b - b'0' + 52)
+    } else if b == b'+' {
+        Some(62)
+    } else if b == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// Returns whether `bytes` is a non-empty canonical RFC 4648 §3.5 standard
+/// base64 string (`Terrane.Nix.Narinfo.validBase64`).
+#[must_use]
+pub fn valid_base64(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let split = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
+    let (data, pad) = bytes.split_at(split);
+    if data.is_empty()
+        || !data.iter().all(|&b| base64_data_value(b).is_some())
+        || pad.len() > 2
+        || !pad.iter().all(|&b| b == b'=')
+    {
+        return false;
+    }
+    let Some(last_val) = data.last().copied().and_then(base64_data_value) else {
+        return false;
+    };
+    match pad.len() {
+        0 => true,
+        1 => last_val.is_multiple_of(4),
+        2 => last_val.is_multiple_of(16),
+        _ => false,
+    }
+}
+
 /// Returns whether a signature value is syntactically acceptable to append:
-/// non-empty, contains no `\n`, and contains `:`
+/// printable non-whitespace ASCII (`0x21..=0x7E`), non-empty key name before
+/// the single `:`, and canonical RFC 4648 §3.5 base64 body after `:`
 /// (`Terrane.Nix.Narinfo.validSignature`).
 #[must_use]
 pub fn valid_signature(signature: &[u8]) -> bool {
-    !signature.is_empty() && !signature.contains(&b'\n') && signature.contains(&b':')
+    if !signature.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
+        return false;
+    }
+    let Some(colon_pos) = signature.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    let key_name = &signature[..colon_pos];
+    let sig_body = &signature[colon_pos + 1..];
+    !key_name.is_empty() && valid_base64(sig_body)
 }
 
 /// Appends one `Sig` line to `info`, keeping all prior bytes intact

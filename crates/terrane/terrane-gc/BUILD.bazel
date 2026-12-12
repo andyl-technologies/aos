@@ -26,6 +26,7 @@ GC_DEPS = [
     "//crates/terrane/terrane-format:terrane_format",
     "//crates/terrane/terrane-pack:terrane_pack",
     "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
 ] + aos_crates_deps([
     "blake3",
     "bytes",

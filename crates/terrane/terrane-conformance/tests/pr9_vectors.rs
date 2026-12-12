@@ -4,17 +4,22 @@
 //! `oci`, `actions`, and `retention` (`Reference/Surface.lean`,
 //! `Reference/Protocols.lean`, `Reference/Caches.lean`).
 
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value, json};
 use terrane_authz::Verb;
-use terrane_cache_core::layout::{CacheContents, InMemoryContents};
-use terrane_cache_core::side::{EntryPath, Row, record_use, side_of};
+use terrane_cache_core::layout::{CacheContents, InMemoryContents, sha256_hex, valid_hash};
+use terrane_catalog::{AccessTouch, EntryKind, GENESIS_HASH, NsRetention, RecallSet, Variant};
 use terrane_conformance::tree_json::{parse_name, parse_path, render_name, render_path};
 use terrane_conformance::{
     ConformanceError, VectorPair, assert_json_eq, discover_vectors, vectors_root,
 };
-use terrane_core::base::valid_name;
-use terrane_core::ident::{hex_decode, hex_encode};
+use terrane_core::base::{Digest, valid_name};
+use terrane_core::ident::{blake3_hash, hex_decode, hex_encode};
 use terrane_core::tree::Node;
+use terrane_format::manifest::store_file;
 use terrane_nar::base32;
 use terrane_nar::nar::{self, Lit};
 use terrane_nar::narinfo::{self, KEY_SIG, Problem as NarinfoProblem};
@@ -283,6 +288,309 @@ fn option_bytes_to_json(opt: Option<&[u8]>) -> Value {
 }
 
 // ---------------------------------------------------------------------------
+// Test-local `FixtureSide` matching `Reference/Caches.lean::FixtureSide`
+// ---------------------------------------------------------------------------
+
+mod fixture_side {
+    use terrane_cache_core::layout::{CacheContents, InMemoryContents};
+    use terrane_core::tree::Node;
+
+    pub type EntryPath = Vec<Vec<u8>>;
+
+    pub const SIDE_DIR: &[u8] = b".terrane";
+    pub const USED_FILE: &[u8] = b"used";
+
+    pub fn dir_at(tree: &Node, path: &[&[u8]]) -> Vec<(Vec<u8>, Node)> {
+        match tree.lookup(path) {
+            Some(Node::Dir(entries)) => entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn find_entry<'a>(name: &[u8], entries: &'a [(Vec<u8>, Node)]) -> Option<&'a Node> {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_slice() == name)
+            .map(|(_, v)| v)
+    }
+
+    pub fn insert_entry(
+        name: Vec<u8>,
+        node: Node,
+        entries: &[(Vec<u8>, Node)],
+    ) -> Vec<(Vec<u8>, Node)> {
+        let mut out: Vec<(Vec<u8>, Node)> = entries
+            .iter()
+            .filter(|(k, _)| k != &name)
+            .cloned()
+            .collect();
+        out.push((name, node));
+        out.sort_by(|(a, _), (b, _)| a.cmp(b));
+        out
+    }
+
+    pub fn erase_entry(name: &[u8], entries: &[(Vec<u8>, Node)]) -> Vec<(Vec<u8>, Node)> {
+        entries
+            .iter()
+            .filter(|(k, _)| k.as_slice() != name)
+            .cloned()
+            .collect()
+    }
+
+    pub fn set_entry(tree: &Node, dir_name: &[u8], entry_name: &[u8], value: Node) -> Node {
+        let top = match tree {
+            Node::Dir(entries) => entries.as_slice(),
+            _ => &[],
+        };
+        let sub = dir_at(tree, &[dir_name]);
+        let next_sub = insert_entry(entry_name.to_vec(), value, &sub);
+        Node::Dir(insert_entry(dir_name.to_vec(), Node::Dir(next_sub), top))
+    }
+
+    pub fn bytes_of(contents: &InMemoryContents, node: Option<&Node>) -> Option<Vec<u8>> {
+        match node {
+            Some(Node::File { content, .. }) => contents.read(content),
+            _ => None,
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Row {
+        pub carried: bool,
+        pub path: EntryPath,
+        pub time: u64,
+    }
+
+    pub fn split_lines_strict(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+        if bytes.is_empty() {
+            return Some(Vec::new());
+        }
+        if bytes.last().copied() != Some(0x0A) {
+            return None;
+        }
+        let mut lines = Vec::new();
+        let mut cur = Vec::new();
+        for &b in bytes {
+            if b == 0x0A {
+                lines.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(b);
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        Some(lines)
+    }
+
+    pub fn split_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut lines = Vec::new();
+        let mut cur = Vec::new();
+        for &b in bytes {
+            if b == 0x0A {
+                lines.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(b);
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        lines
+    }
+
+    pub fn unlines(lines: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for line in lines {
+            out.extend_from_slice(line);
+            out.push(0x0A);
+        }
+        out
+    }
+
+    fn parse_u64(bs: &[u8]) -> Option<u64> {
+        if bs.is_empty() {
+            return None;
+        }
+        let mut acc = 0u64;
+        for &b in bs {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        }
+        Some(acc)
+    }
+
+    fn split_slash(bs: &[u8]) -> Option<EntryPath> {
+        if bs.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut cur = Vec::new();
+        for &b in bs {
+            if b == b'/' {
+                if cur.is_empty() {
+                    return None;
+                }
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(b);
+            }
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        out.push(cur);
+        Some(out)
+    }
+
+    fn join_slash(path: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (idx, seg) in path.iter().enumerate() {
+            if idx > 0 {
+                out.push(b'/');
+            }
+            out.extend_from_slice(seg);
+        }
+        out
+    }
+
+    fn parse_row(line: &[u8]) -> Option<Row> {
+        if line.len() < 4 || line[1] != b' ' {
+            return None;
+        }
+        let carried = match line[0] {
+            b'c' => true,
+            b'u' => false,
+            _ => return None,
+        };
+        let rest = &line[2..];
+        let sp = rest.iter().position(|&b| b == b' ')?;
+        let time = parse_u64(&rest[..sp])?;
+        let path = split_slash(&rest[sp + 1..])?;
+        Some(Row {
+            carried,
+            path,
+            time,
+        })
+    }
+
+    pub fn side_of(contents: &InMemoryContents, tree: &Node) -> Option<Vec<Row>> {
+        match tree.lookup(&[SIDE_DIR, USED_FILE]) {
+            None => Some(Vec::new()),
+            Some(node) => {
+                let bs = bytes_of(contents, Some(node))?;
+                let ls = split_lines_strict(&bs)?;
+                ls.iter().map(|l| parse_row(l)).collect()
+            }
+        }
+    }
+
+    pub fn time_of(carried: bool, side: &[Row], path: &[Vec<u8>]) -> u64 {
+        side.iter()
+            .filter(|r| r.carried == carried && r.path.as_slice() == path)
+            .map(|r| r.time)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn format_row(r: &Row) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(if r.carried { b'c' } else { b'u' });
+        out.push(b' ');
+        out.extend_from_slice(r.time.to_string().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(&join_slash(&r.path));
+        out
+    }
+
+    fn row_lt(a: &Row, b: &Row) -> bool {
+        if a.path != b.path {
+            a.path < b.path
+        } else {
+            a.carried && !b.carried
+        }
+    }
+
+    fn insert_row(rows: &mut Vec<Row>, r: Row) {
+        if let Some(existing) = rows
+            .iter_mut()
+            .find(|hd| hd.path == r.path && hd.carried == r.carried)
+        {
+            existing.time = existing.time.max(r.time);
+            return;
+        }
+        let pos = rows
+            .iter()
+            .position(|hd| row_lt(&r, hd))
+            .unwrap_or(rows.len());
+        rows.insert(pos, r);
+    }
+
+    pub fn normalize_rows(rows: Vec<Row>) -> Vec<Row> {
+        let mut acc = Vec::new();
+        for r in rows {
+            insert_row(&mut acc, r);
+        }
+        acc
+    }
+
+    pub fn write_side(contents: &mut InMemoryContents, tree: &Node, rows: Vec<Row>) -> Node {
+        let norm = normalize_rows(rows);
+        let lines: Vec<Vec<u8>> = norm.iter().map(format_row).collect();
+        let file = contents.file(&unlines(&lines));
+        set_entry(tree, SIDE_DIR, USED_FILE, file)
+    }
+
+    pub fn record_use(
+        contents: &mut InMemoryContents,
+        tree: &Node,
+        batch: &[(EntryPath, u64)],
+    ) -> Option<Node> {
+        let mut rows = side_of(contents, tree)?;
+        for (p, t) in batch {
+            rows.push(Row {
+                carried: false,
+                path: p.clone(),
+                time: *t,
+            });
+        }
+        Some(write_side(contents, tree, rows))
+    }
+
+    pub fn squash_tree<F>(
+        contents: &mut InMemoryContents,
+        side: &[Row],
+        added_fn: &F,
+        surv_paths: &[EntryPath],
+        tree: &Node,
+    ) -> Node
+    where
+        F: Fn(&[Vec<u8>]) -> Option<u64>,
+    {
+        let mut rows = Vec::with_capacity(surv_paths.len() * 2);
+        for p in surv_paths {
+            let carried = added_fn(p).unwrap_or_else(|| time_of(true, side, p));
+            let used = time_of(false, side, p);
+            rows.push(Row {
+                carried: true,
+                path: p.clone(),
+                time: carried,
+            });
+            rows.push(Row {
+                carried: false,
+                path: p.clone(),
+                time: used,
+            });
+        }
+        write_side(contents, tree, rows)
+    }
+}
+
+use fixture_side::{EntryPath, Row, dir_at, erase_entry, find_entry, insert_entry, set_entry};
+
+// ---------------------------------------------------------------------------
 // Suite 1: `nar`
 // ---------------------------------------------------------------------------
 
@@ -443,6 +751,8 @@ fn nix_error_to_json(err: &nix::NixError) -> Value {
         nix::NixError::Referenced => json!("referenced"),
         nix::NixError::BadSignature => json!("badSignature"),
         nix::NixError::SignaturePresent => json!("signaturePresent"),
+        nix::NixError::StagingFull => json!("stagingFull"),
+        nix::NixError::Recalled => json!("recalled"),
     }
 }
 
@@ -454,23 +764,63 @@ fn nix_body_to_json(body: &[u8]) -> Value {
     }
 }
 
+fn opt_usize_strict(value: &Value, key: &str, default: usize) -> Result<usize, ConformanceError> {
+    match value.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                err_msg(key, format!("expected non-negative integer for `{key}`"))
+            })?;
+            usize::try_from(n).map_err(|_| err_msg(key, format!("`{key}` exceeds usize")))
+        }
+    }
+}
+
 fn eval_nixcache(input: &Value) -> Result<Value, ConformanceError> {
     let empty_obj = Value::Object(Map::new());
-    let config_val = input.get("config").unwrap_or(&empty_obj);
+    let config_val = match input.get("config") {
+        None => &empty_obj,
+        Some(v) if v.is_object() => v,
+        Some(_) => return Err(err_msg("config", "`config` must be a JSON object")),
+    };
+    let priority = match config_val.get("priority") {
+        None => 40,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| err_msg("priority", "expected u64 for `priority`"))?,
+    };
+    let allow_dangling = match config_val.get("allowDangling") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err_msg("allowDangling", "expected bool for `allowDangling`"))?,
+    };
     let cfg = nix::Config {
         store_dir: bytes_or(config_val, "storeDir", DEFAULT_STORE_DIR)?,
-        priority: config_val
-            .get("priority")
-            .and_then(Value::as_u64)
-            .unwrap_or(40),
-        allow_dangling: config_val
-            .get("allowDangling")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        priority,
+        allow_dangling,
+        max_staged_per_key: opt_usize_strict(
+            config_val,
+            "maxStagedPerKey",
+            nix::DEFAULT_MAX_STAGED_PER_KEY,
+        )?,
+        max_staged_infos: opt_usize_strict(
+            config_val,
+            "maxStagedInfos",
+            nix::DEFAULT_MAX_STAGED_INFOS,
+        )?,
+        max_staged_nars: opt_usize_strict(
+            config_val,
+            "maxStagedNars",
+            nix::DEFAULT_MAX_STAGED_NARS,
+        )?,
     };
 
     let mut decomp = nix::TableDecompressor::new();
-    if let Some(entries) = input.get("decompress").and_then(Value::as_array) {
+    if let Some(entries_val) = input.get("decompress") {
+        let entries = entries_val
+            .as_array()
+            .ok_or_else(|| err_msg("decompress", "`decompress` must be an array"))?;
         for entry in entries {
             let comp = match req_str(entry, "compression")? {
                 "none" => nix::Compression::None,
@@ -493,13 +843,17 @@ fn eval_nixcache(input: &Value) -> Result<Value, ConformanceError> {
     }
 
     let mut contents = InMemoryContents::new();
-    let tree = surface_node_from_json(
+    let init_tree = surface_node_from_json(
         &mut contents,
         input
             .get("tree")
             .ok_or_else(|| err_msg("tree", "missing `tree`"))?,
     )?;
-    let mut state = nix::NixState::new(&cfg, &contents, tree, 0);
+    if init_tree != Node::Dir(Vec::new()) {
+        return Err(err_msg("tree", "nixcache initial tree must be empty"));
+    }
+
+    let mut state = nix::ServeState::default();
     let mut responses = Vec::new();
 
     for req_val in req_array(input, "requests")? {
@@ -517,16 +871,19 @@ fn eval_nixcache(input: &Value) -> Result<Value, ConformanceError> {
         )?;
         let body = bytes_or(req_val, "body", b"")?;
 
-        if let Some(now) = req_val.get("at").and_then(Value::as_u64) {
+        if let Some(at_val) = req_val.get("at") {
+            let now = at_val
+                .as_u64()
+                .ok_or_else(|| err_msg("at", "expected u64 for `at`"))?;
             state = nix::tick(now, state);
         }
 
-        let verb_json = match nix::route(method, &path, &body) {
+        let verb_json = match nix::route(method, &path, &body, GENESIS_HASH) {
             Some(routed) => json!(verb_name(routed.verb())),
             None => Value::Null,
         };
 
-        let (resp, next) = nix::request(&cfg, &mut contents, &decomp, method, &path, &body, state);
+        let (resp, next) = nix::request(&cfg, &decomp, method, &path, &body, state, GENESIS_HASH);
         state = next;
 
         let mut obj = Map::new();
@@ -557,16 +914,21 @@ fn eval_nixcache(input: &Value) -> Result<Value, ConformanceError> {
         responses.push(Value::Object(obj));
     }
 
-    let staged_nars: Vec<Value> = state.nars.iter().map(|(h, _, _)| render_name(h)).collect();
+    let projected_tree = nix::project_tree(&cfg, &mut contents, &state);
+    let staged_nars: Vec<Value> = state
+        .nars
+        .iter()
+        .map(|(h, _, _, _)| render_name(h))
+        .collect();
     let staged_infos: Vec<Value> = state
         .infos
         .iter()
-        .map(|(text, _)| render_name(text))
+        .map(|(text, _, _, _)| render_name(text))
         .collect();
 
     Ok(json!({
         "responses": responses,
-        "tree": surface_node_to_json(&contents, &state.tree)?,
+        "tree": surface_node_to_json(&contents, &projected_tree)?,
         "staged": {
             "nars": staged_nars,
             "narinfos": staged_infos,
@@ -575,26 +937,49 @@ fn eval_nixcache(input: &Value) -> Result<Value, ConformanceError> {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 6: `reapi`
+// Suite 6: `reapi` (`Reference/Caches.lean::ReapiCommand`)
 // ---------------------------------------------------------------------------
 
+const REAPI_CAS_DIR: &[u8] = b"cas";
+const REAPI_AC_DIR: &[u8] = b"ac";
+
 fn reapi_alg_from_json(value: &Value) -> Result<reapi::DigestAlg, ConformanceError> {
-    match value.get("alg").and_then(Value::as_str) {
-        None | Some("sha256") => Ok(reapi::DigestAlg::Sha256),
-        Some("blake3") => Ok(reapi::DigestAlg::Blake3),
-        Some(other) => Err(err_msg(
-            "alg",
-            format!("unknown digest algorithm `{other}`"),
-        )),
+    match value.get("alg") {
+        None => Ok(reapi::DigestAlg::Sha256),
+        Some(v) => match v.as_str() {
+            Some("sha256") => Ok(reapi::DigestAlg::Sha256),
+            Some("blake3") => Ok(reapi::DigestAlg::Blake3),
+            Some(other) => Err(err_msg(
+                "alg",
+                format!("unknown digest algorithm `{other}`"),
+            )),
+            None => Err(err_msg("alg", "`alg` must be a string")),
+        },
     }
 }
 
+fn reapi_digest_from_json_checked(
+    value: &Value,
+) -> Result<Option<reapi::BlobDigest>, ConformanceError> {
+    let alg = reapi_alg_from_json(value)?;
+    let hash = req_str(value, "hash")?.as_bytes().to_vec();
+    let size_val = value
+        .get("size")
+        .ok_or_else(|| err_msg("size", "missing `size`"))?;
+    let Some(size) = size_val.as_u64() else {
+        if size_val.is_number() {
+            // Non-negative integer exceeding `u64::MAX` (e.g. `2^64`) represents an
+            // out-of-range digest size refused with `InvalidDigest`.
+            return Ok(None);
+        }
+        return Err(err_msg("size", "missing u64 `size`"));
+    };
+    Ok(Some(reapi::BlobDigest { alg, hash, size }))
+}
+
 fn reapi_digest_from_json(value: &Value) -> Result<reapi::BlobDigest, ConformanceError> {
-    Ok(reapi::BlobDigest {
-        alg: reapi_alg_from_json(value)?,
-        hash: req_str(value, "hash")?.as_bytes().to_vec(),
-        size: req_u64(value, "size")?,
-    })
+    reapi_digest_from_json_checked(value)?
+        .ok_or_else(|| err_msg("size", "digest size exceeds u64::MAX"))
 }
 
 fn reapi_digest_to_json(digest: &reapi::BlobDigest) -> Value {
@@ -611,19 +996,146 @@ fn reapi_digest_to_json(digest: &reapi::BlobDigest) -> Value {
     }
 }
 
+fn reapi_alg_of_dir(name: &[u8]) -> Option<reapi::DigestAlg> {
+    if name == reapi::DigestAlg::Sha256.dir() {
+        Some(reapi::DigestAlg::Sha256)
+    } else if name == reapi::DigestAlg::Blake3.dir() {
+        Some(reapi::DigestAlg::Blake3)
+    } else {
+        None
+    }
+}
+
+fn reapi_parse_tree_to_catalog(
+    contents: &InMemoryContents,
+    tree: &Node,
+) -> Option<reapi::CatalogState> {
+    if !tree.is_canonical() {
+        return None;
+    }
+    let Node::Dir(root) = tree else {
+        return None;
+    };
+    let mut st = reapi::CatalogState::default();
+    for (top_name, top_node) in root {
+        if top_name.as_slice() == REAPI_CAS_DIR {
+            let Node::Dir(alg_dirs) = top_node else {
+                return None;
+            };
+            for (alg_bytes, alg_node) in alg_dirs {
+                let alg = reapi_alg_of_dir(alg_bytes)?;
+                let Node::Dir(files) = alg_node else {
+                    return None;
+                };
+                for (hash_bytes, file_node) in files {
+                    if !valid_hash(hash_bytes) {
+                        return None;
+                    }
+                    let Node::File {
+                        executable: false,
+                        content,
+                        ..
+                    } = file_node
+                    else {
+                        return None;
+                    };
+                    let bs = contents.read(content)?;
+                    if bs.is_empty() || reapi::digest_of(alg, &bs).hash != *hash_bytes {
+                        return None;
+                    }
+                    st.cas_blobs.insert((alg, hash_bytes.clone()), bs);
+                }
+            }
+        } else if top_name.as_slice() == REAPI_AC_DIR {
+            let Node::Dir(alg_dirs) = top_node else {
+                return None;
+            };
+            for (alg_bytes, alg_node) in alg_dirs {
+                let alg = reapi_alg_of_dir(alg_bytes)?;
+                let Node::Dir(files) = alg_node else {
+                    return None;
+                };
+                for (hash_bytes, file_node) in files {
+                    if !valid_hash(hash_bytes) {
+                        return None;
+                    }
+                    let Node::File {
+                        executable: false,
+                        content,
+                        ..
+                    } = file_node
+                    else {
+                        return None;
+                    };
+                    let bs = contents.read(content)?;
+                    let sz = bs.len() as u64;
+                    st.ac_results.insert((alg, hash_bytes.clone(), sz), bs);
+                }
+            }
+        } else if top_name.as_slice() == fixture_side::SIDE_DIR {
+            // Fixture side directory is allowed and preserved.
+        } else {
+            return None;
+        }
+    }
+    Some(st)
+}
+
+fn reapi_set_alg_node(
+    tree: &Node,
+    top: &[u8],
+    alg: reapi::DigestAlg,
+    hash: &[u8],
+    node: Node,
+) -> Node {
+    let entries = dir_at(tree, &[top, alg.dir()]);
+    let updated = insert_entry(hash.to_vec(), node, &entries);
+    set_entry(tree, top, alg.dir(), Node::Dir(updated))
+}
+
+fn reapi_drop_alg_node(tree: &Node, top: &[u8], alg: reapi::DigestAlg, hash: &[u8]) -> Node {
+    let entries = dir_at(tree, &[top, alg.dir()]);
+    let updated = erase_entry(hash, &entries);
+    set_entry(tree, top, alg.dir(), Node::Dir(updated))
+}
+
+fn reapi_project_catalog(
+    contents: &mut InMemoryContents,
+    base: &Node,
+    st: &reapi::CatalogState,
+) -> Node {
+    let mut tree = base.clone();
+    for ((alg, hash), bs) in &st.cas_blobs {
+        let f = contents.file(bs);
+        tree = reapi_set_alg_node(&tree, REAPI_CAS_DIR, *alg, hash, f);
+    }
+    for ((alg, hash, _), res) in &st.ac_results {
+        let f = contents.file(res);
+        tree = reapi_set_alg_node(&tree, REAPI_AC_DIR, *alg, hash, f);
+    }
+    tree
+}
+
 fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
     let empty_obj = Value::Object(Map::new());
-    let config_val = input.get("config").unwrap_or(&empty_obj);
+    let config_val = match input.get("config") {
+        None => &empty_obj,
+        Some(v) if v.is_object() => v,
+        Some(_) => return Err(err_msg("config", "`config` must be an object")),
+    };
+    let action_cache_update_enabled = match config_val.get("actionCacheUpdateEnabled") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err_msg("actionCacheUpdateEnabled", "expected bool"))?,
+    };
     let cfg = reapi::Config {
         instance_name: bytes_or(config_val, "instanceName", b"")?,
-        action_cache_update_enabled: config_val
-            .get("actionCacheUpdateEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        action_cache_update_enabled,
     };
 
     let mut contents = InMemoryContents::new();
-    let mut tree = caches_lit_from_json(
+    let tree = caches_lit_from_json(
         &mut contents,
         input
             .get("tree")
@@ -684,6 +1196,22 @@ fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
         }
     }
 
+    let mut file_table: Vec<(Vec<u8>, Vec<reapi::BlobDigest>)> = Vec::new();
+    if let Some(entries) = input.get("treeFiles").and_then(Value::as_array) {
+        for entry in entries {
+            let bytes = parse_name(
+                entry
+                    .get("bytes")
+                    .ok_or_else(|| err_msg("treeFiles[].bytes", "missing `bytes`"))?,
+            )?;
+            let digests = req_array(entry, "digests")?
+                .iter()
+                .map(reapi_digest_from_json)
+                .collect::<Result<Vec<_>, _>>()?;
+            file_table.push((bytes, digests));
+        }
+    }
+
     let mut child_table: Vec<(Vec<u8>, Vec<reapi::BlobDigest>)> = Vec::new();
     if let Some(entries) = input.get("treeChildren").and_then(Value::as_array) {
         for entry in entries {
@@ -700,15 +1228,64 @@ fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
         }
     }
 
-    let depth = input
-        .get("treeDepth")
-        .and_then(Value::as_u64)
-        .and_then(|d| usize::try_from(d).ok())
-        .unwrap_or(4);
+    let corrupt_results: Vec<Vec<u8>> = match input.get("corruptResults").and_then(Value::as_array)
+    {
+        Some(arr) => arr.iter().map(parse_name).collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    let corrupt_trees: Vec<Vec<u8>> = match input.get("corruptTrees").and_then(Value::as_array) {
+        Some(arr) => arr.iter().map(parse_name).collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
 
-    if !reapi::check(&contents, &tree) {
+    let depth = match input.get("treeDepth") {
+        None => 4usize,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| err_msg("treeDepth", "expected u64"))?;
+            usize::try_from(n).map_err(|_| err_msg("treeDepth", "exceeds usize"))?
+        }
+    };
+
+    let Some(mut st) = reapi_parse_tree_to_catalog(&contents, &tree) else {
         return Ok(json!({ "error": "notWellFormed" }));
-    }
+    };
+
+    let direct_fn = |result: &[u8]| -> Option<reapi::ActionOutputs> {
+        if corrupt_results.iter().any(|r| r.as_slice() == result) {
+            return None;
+        }
+        if let Some((_, ao)) = tree_out_table.iter().find(|(k, _)| k.as_slice() == result) {
+            return Some(ao.clone());
+        }
+        let direct_blobs = outputs_table
+            .iter()
+            .find(|(k, _)| k.as_slice() == result)
+            .map(|(_, ds)| ds.clone())
+            .unwrap_or_default();
+        Some(reapi::ActionOutputs {
+            direct_blobs,
+            output_trees: Vec::new(),
+        })
+    };
+
+    let parse_dir_fn = |bytes: &[u8]| -> Option<(Vec<reapi::BlobDigest>, Vec<reapi::BlobDigest>)> {
+        if corrupt_trees.iter().any(|t| t.as_slice() == bytes) {
+            return None;
+        }
+        let files = file_table
+            .iter()
+            .find(|(k, _)| k.as_slice() == bytes)
+            .map(|(_, ds)| ds.clone())
+            .unwrap_or_default();
+        let children = child_table
+            .iter()
+            .find(|(k, _)| k.as_slice() == bytes)
+            .map(|(_, ds)| ds.clone())
+            .unwrap_or_default();
+        Some((files, children))
+    };
 
     let mut responses = Vec::new();
     for req_val in req_array(input, "requests")? {
@@ -738,15 +1315,15 @@ fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
                         .get("bytes")
                         .ok_or_else(|| err_msg("bytes", "missing `bytes`"))?,
                 )?;
-                reapi::Call::Write(reapi::Op::WriteBlob { digest, bytes })
+                reapi::Call::WriteBlob { digest, bytes }
             }
             "getActionResult" => reapi::Call::GetActionResult(reapi_digest_from_json(
                 req_val
                     .get("action")
                     .ok_or_else(|| err_msg("action", "missing `action`"))?,
             )?),
-            "updateActionResult" => {
-                let action = reapi_digest_from_json(
+            "updateActionResult" | "updateActionResultChecked" => {
+                let action_opt = reapi_digest_from_json_checked(
                     req_val
                         .get("action")
                         .ok_or_else(|| err_msg("action", "missing `action`"))?,
@@ -756,7 +1333,25 @@ fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
                         .get("result")
                         .ok_or_else(|| err_msg("result", "missing `result`"))?,
                 )?;
-                reapi::Call::Write(reapi::Op::UpdateActionResult { action, result })
+                match action_opt {
+                    Some(action) => reapi::Call::UpdateActionResult { action, result },
+                    None => {
+                        let resp = if instance_name != cfg.instance_name {
+                            reapi::Response::Refused(reapi::ReapiError::InvalidInstance)
+                        } else if !cfg.action_cache_update_enabled {
+                            reapi::Response::Refused(reapi::ReapiError::PermissionDenied)
+                        } else {
+                            reapi::Response::Refused(reapi::ReapiError::InvalidDigest)
+                        };
+                        let mut obj = Map::new();
+                        obj.insert("verb".to_owned(), json!(verb_name(Verb::Commit)));
+                        if let reapi::Response::Refused(err) = resp {
+                            obj.insert("refused".to_owned(), json!(err.as_str()));
+                        }
+                        responses.push(Value::Object(obj));
+                        continue;
+                    }
+                }
             }
             other => return Err(err_msg("call", format!("unknown call `{other}`"))),
         };
@@ -766,70 +1361,8 @@ fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
             instance_name,
             call,
         };
-
-        let (resp, next) = if tree_out_table.is_empty() {
-            let outputs_fn = |result: &[u8]| -> Vec<reapi::BlobDigest> {
-                outputs_table
-                    .iter()
-                    .find(|(k, _)| k.as_slice() == result)
-                    .map(|(_, ds)| ds.clone())
-                    .unwrap_or_default()
-            };
-            reapi::serve(&cfg, &mut contents, &outputs_fn, &req, &tree)
-        } else {
-            let current_snapshot = tree.clone();
-            let direct_fn = |result: &[u8]| -> reapi::ActionOutputs {
-                tree_out_table
-                    .iter()
-                    .find(|(k, _)| k.as_slice() == result)
-                    .map(|(_, out)| out.clone())
-                    .unwrap_or_default()
-            };
-            let children_fn = |bytes: &[u8]| -> Vec<reapi::BlobDigest> {
-                child_table
-                    .iter()
-                    .find(|(k, _)| k.as_slice() == bytes)
-                    .map(|(_, ds)| ds.clone())
-                    .unwrap_or_default()
-            };
-            let precomputed = match &req.call {
-                reapi::Call::GetActionResult(action) => {
-                    // `GetActionResult` is read-only, so compute transitive outputs against
-                    // the current immutable tree and content store.
-                    let outputs_fn = |result: &[u8]| -> Vec<reapi::BlobDigest> {
-                        reapi::transitive_outputs(
-                            &contents,
-                            &current_snapshot,
-                            &direct_fn,
-                            &children_fn,
-                            depth,
-                            result,
-                        )
-                    };
-                    Some(reapi::get_action_result(
-                        &contents,
-                        &current_snapshot,
-                        &outputs_fn,
-                        action,
-                    ))
-                }
-                _ => None,
-            };
-            if let Some(ar_opt) = precomputed {
-                if req.instance_name != cfg.instance_name {
-                    (
-                        reapi::Response::Refused(reapi::ReapiError::InvalidInstance),
-                        tree.clone(),
-                    )
-                } else {
-                    (reapi::Response::ActionResult(ar_opt), tree.clone())
-                }
-            } else {
-                let noop = |_: &[u8]| Vec::new();
-                reapi::serve(&cfg, &mut contents, &noop, &req, &tree)
-            }
-        };
-        tree = next;
+        let (resp, next) = reapi::serve(&cfg, &direct_fn, &parse_dir_fn, depth, &req, &st);
+        st = next;
 
         let mut obj = Map::new();
         obj.insert("verb".to_owned(), json!(verb));
@@ -875,18 +1408,352 @@ fn eval_reapi(input: &Value) -> Result<Value, ConformanceError> {
         responses.push(Value::Object(obj));
     }
 
+    let projected = reapi_project_catalog(&mut contents, &tree, &st);
     Ok(json!({
         "responses": responses,
-        "tree": caches_lit_to_json(&contents, &tree),
+        "tree": caches_lit_to_json(&contents, &projected),
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Suite 7: `oci`
+// Suite 7: `oci` (`Reference/Caches.lean::OciCommand`)
 // ---------------------------------------------------------------------------
 
+const OCI_BLOBS_DIR: &[u8] = b"blobs";
+const OCI_SHA256_DIR: &[u8] = b"sha256";
+const OCI_REPOS_DIR: &[u8] = b"repos";
+const OCI_MANIFEST_REFS_DIR: &[u8] = b"manifest-refs";
+const OCI_MANIFESTS_DIR: &[u8] = b"manifests";
+const OCI_MEDIA_TYPES_DIR: &[u8] = b"media-types";
+const OCI_REFS_DIR: &[u8] = b"refs";
+const OCI_SUBJECTS_DIR: &[u8] = b"subjects";
+const OCI_TAGS_DIR: &[u8] = b"tags";
+const OCI_TARGET_PREFIX: &[u8] = b"../manifests/";
+
+fn oci_repo_to_dir_key(repo: &[u8]) -> Vec<u8> {
+    repo.iter()
+        .map(|&b| if b == b'/' { b':' } else { b })
+        .collect()
+}
+
+fn oci_dir_key_to_repo(key: &[u8]) -> Vec<u8> {
+    key.iter()
+        .map(|&b| if b == b':' { b'/' } else { b })
+        .collect()
+}
+
+fn oci_parse_tag_target(link: &[u8]) -> Option<Vec<u8>> {
+    link.strip_prefix(OCI_TARGET_PREFIX).map(<[u8]>::to_vec)
+}
+
+fn oci_parse_tree_to_catalog(
+    contents: &InMemoryContents,
+    tree: &Node,
+) -> Option<(oci::CatalogState, Vec<Vec<u8>>)> {
+    if !tree.is_canonical() {
+        return None;
+    }
+    let Node::Dir(root) = tree else {
+        return None;
+    };
+    let mut st = oci::CatalogState::empty();
+    let mut repo_names: Vec<Vec<u8>> = Vec::new();
+
+    for (top_name, top_node) in root {
+        if top_name.as_slice() == OCI_BLOBS_DIR {
+            let Node::Dir(sub) = top_node else {
+                return None;
+            };
+            for (alg_name, alg_node) in sub {
+                if alg_name.as_slice() != OCI_SHA256_DIR {
+                    return None;
+                }
+                let Node::Dir(files) = alg_node else {
+                    return None;
+                };
+                for (h, fnode) in files {
+                    if !valid_hash(h) {
+                        return None;
+                    }
+                    let Node::File {
+                        executable: false,
+                        content,
+                        ..
+                    } = fnode
+                    else {
+                        return None;
+                    };
+                    let bs = contents.read(content)?;
+                    if sha256_hex(&bs) != *h {
+                        return None;
+                    }
+                    st.blobs.insert(h.clone(), bs);
+                }
+            }
+        } else if top_name.as_slice() == OCI_REPOS_DIR
+            || top_name.as_slice() == fixture_side::SIDE_DIR
+        {
+            // Handled below or preserved.
+        } else {
+            return None;
+        }
+    }
+
+    for (repo_dir_key, repo_node) in dir_at(tree, &[OCI_REPOS_DIR]) {
+        let repo = oci_dir_key_to_repo(&repo_dir_key);
+        if !oci::valid_repo(&repo) {
+            return None;
+        }
+        repo_names.push(repo.clone());
+        let Node::Dir(subdirs) = &repo_node else {
+            return None;
+        };
+        for (sd_name, sd_node) in subdirs {
+            if ![
+                OCI_MANIFEST_REFS_DIR,
+                OCI_MANIFESTS_DIR,
+                OCI_MEDIA_TYPES_DIR,
+                OCI_REFS_DIR,
+                OCI_SUBJECTS_DIR,
+                OCI_TAGS_DIR,
+            ]
+            .contains(&sd_name.as_slice())
+            {
+                return None;
+            }
+            if !matches!(sd_node, Node::Dir(_)) {
+                return None;
+            }
+        }
+
+        let man_entries = dir_at(&repo_node, &[OCI_MANIFESTS_DIR]);
+        let mt_entries = dir_at(&repo_node, &[OCI_MEDIA_TYPES_DIR]);
+        let ref_entries = dir_at(&repo_node, &[OCI_REFS_DIR]);
+        let mref_entries = dir_at(&repo_node, &[OCI_MANIFEST_REFS_DIR]);
+        let subj_entries = dir_at(&repo_node, &[OCI_SUBJECTS_DIR]);
+        let tag_entries = dir_at(&repo_node, &[OCI_TAGS_DIR]);
+
+        let mut present_digests: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for (d, mnode) in &man_entries {
+            let Node::File {
+                executable: false,
+                content,
+                ..
+            } = mnode
+            else {
+                return None;
+            };
+            let bs = contents.read(content)?;
+            if oci::digest_of(&bs) != *d {
+                return None;
+            }
+            present_digests.insert(d.clone());
+
+            let media_type = match find_entry(d, &mt_entries) {
+                Some(Node::File {
+                    executable: false,
+                    content: mref,
+                    ..
+                }) => contents
+                    .read(mref)
+                    .unwrap_or_else(|| oci::DEFAULT_MEDIA_TYPE.to_vec()),
+                _ => oci::DEFAULT_MEDIA_TYPE.to_vec(),
+            };
+            let blob_refs = match find_entry(d, &ref_entries) {
+                Some(Node::File {
+                    executable: false,
+                    content: rref,
+                    ..
+                }) => fixture_side::split_lines(&contents.read(rref).unwrap_or_default()),
+                _ => Vec::new(),
+            };
+            for bh in &blob_refs {
+                if !valid_hash(bh) || !st.blobs.contains_key(bh) {
+                    return None;
+                }
+            }
+            let manifest_refs = match find_entry(d, &mref_entries) {
+                Some(Node::File {
+                    executable: false,
+                    content: mrref,
+                    ..
+                }) => fixture_side::split_lines(&contents.read(mrref).unwrap_or_default()),
+                _ => Vec::new(),
+            };
+            let subject = match find_entry(d, &subj_entries) {
+                Some(Node::File {
+                    executable: false,
+                    content: sref,
+                    ..
+                }) => contents.read(sref),
+                _ => None,
+            };
+            if let Some(s) = &subject {
+                if oci::parse_digest(s).is_none() || s == d {
+                    return None;
+                }
+                st.referrers.insert(
+                    (repo.clone(), s.clone(), d.clone()),
+                    oci::ReferrerMeta {
+                        size: bs.len() as u64,
+                        media_type: media_type.clone(),
+                    },
+                );
+            }
+            let (content_ref, _) = store_file(&bs).ok()?;
+            st.manifests.insert(
+                (repo.clone(), d.clone()),
+                (
+                    bs,
+                    oci::ManifestMeta {
+                        media_type,
+                        blob_refs,
+                        manifest_refs,
+                        subject,
+                        content_ref,
+                    },
+                ),
+            );
+        }
+
+        for (d, _) in &ref_entries {
+            if !present_digests.contains(d) {
+                return None;
+            }
+        }
+        for (d, _) in &mref_entries {
+            if !present_digests.contains(d) {
+                return None;
+            }
+        }
+        for (d, _) in &mt_entries {
+            if !present_digests.contains(d) {
+                return None;
+            }
+        }
+        for (d, _) in &subj_entries {
+            if !present_digests.contains(d) {
+                return None;
+            }
+        }
+
+        for ((r, _), (_, mmeta)) in &st.manifests {
+            if r == &repo {
+                for child in &mmeta.manifest_refs {
+                    if oci::parse_digest(child).is_none() {
+                        return None;
+                    }
+                    let Some((_, cmeta)) = st.manifests.get(&(repo.clone(), child.clone())) else {
+                        return None;
+                    };
+                    if !cmeta.manifest_refs.is_empty() {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        for (tname, tnode) in &tag_entries {
+            if !oci::valid_tag(tname) {
+                return None;
+            }
+            let Node::Symlink(link) = tnode else {
+                return None;
+            };
+            let target = oci_parse_tag_target(link)?;
+            if !present_digests.contains(&target) {
+                return None;
+            }
+            st.tags.insert((repo.clone(), tname.clone()), target);
+        }
+    }
+
+    Some((st, repo_names))
+}
+
+fn oci_build_repo_node(
+    contents: &mut InMemoryContents,
+    st: &oci::CatalogState,
+    repo: &[u8],
+) -> Node {
+    let mut man_refs = Vec::new();
+    let mut mans = Vec::new();
+    let mut mts = Vec::new();
+    let mut refs = Vec::new();
+    let mut subjs = Vec::new();
+    for ((r, d), (bs, mmeta)) in &st.manifests {
+        if r.as_slice() != repo {
+            continue;
+        }
+        if !mmeta.manifest_refs.is_empty() {
+            let f = contents.file(&fixture_side::unlines(&mmeta.manifest_refs));
+            man_refs = insert_entry(d.clone(), f, &man_refs);
+        }
+        let mf = contents.file(bs);
+        mans = insert_entry(d.clone(), mf, &mans);
+        let mtf = contents.file(&mmeta.media_type);
+        mts = insert_entry(d.clone(), mtf, &mts);
+        let rf = contents.file(&fixture_side::unlines(&mmeta.blob_refs));
+        refs = insert_entry(d.clone(), rf, &refs);
+        if let Some(s) = &mmeta.subject {
+            let sf = contents.file(s);
+            subjs = insert_entry(d.clone(), sf, &subjs);
+        }
+    }
+    let mut tag_es = Vec::new();
+    for ((r, t), d) in &st.tags {
+        if r.as_slice() == repo {
+            let mut link = OCI_TARGET_PREFIX.to_vec();
+            link.extend_from_slice(d);
+            tag_es = insert_entry(t.clone(), Node::Symlink(link), &tag_es);
+        }
+    }
+    Node::Dir(vec![
+        (OCI_MANIFEST_REFS_DIR.to_vec(), Node::Dir(man_refs)),
+        (OCI_MANIFESTS_DIR.to_vec(), Node::Dir(mans)),
+        (OCI_MEDIA_TYPES_DIR.to_vec(), Node::Dir(mts)),
+        (OCI_REFS_DIR.to_vec(), Node::Dir(refs)),
+        (OCI_SUBJECTS_DIR.to_vec(), Node::Dir(subjs)),
+        (OCI_TAGS_DIR.to_vec(), Node::Dir(tag_es)),
+    ])
+}
+
+fn oci_project_catalog(
+    contents: &mut InMemoryContents,
+    base: &Node,
+    touched_repos: &[Vec<u8>],
+    blobs_touched: bool,
+    st: &oci::CatalogState,
+) -> Node {
+    let mut tree = if blobs_touched || !st.blobs.is_empty() {
+        let mut entries = Vec::new();
+        for (h, bs) in &st.blobs {
+            let f = contents.file(bs);
+            entries = insert_entry(h.clone(), f, &entries);
+        }
+        set_entry(base, OCI_BLOBS_DIR, OCI_SHA256_DIR, Node::Dir(entries))
+    } else {
+        base.clone()
+    };
+
+    let mut all_repos: Vec<Vec<u8>> = Vec::new();
+    for r in touched_repos {
+        if !all_repos.contains(r) {
+            all_repos.push(r.clone());
+        }
+    }
+    for repo in all_repos {
+        let rnode = oci_build_repo_node(contents, st, &repo);
+        tree = set_entry(&tree, OCI_REPOS_DIR, &oci_repo_to_dir_key(&repo), rnode);
+    }
+    tree
+}
+
 fn oci_ref_from_json(value: &Value) -> Result<oci::Reference, ConformanceError> {
-    if let Some(tag) = value.get("tag").and_then(Value::as_str) {
+    if let Some(tag_val) = value.get("tag") {
+        let tag = tag_val
+            .as_str()
+            .ok_or_else(|| err_msg("reference.tag", "`tag` must be a string"))?;
         return Ok(oci::Reference::Tag(tag.as_bytes().to_vec()));
     }
     Ok(oci::Reference::Digest(
@@ -896,17 +1763,18 @@ fn oci_ref_from_json(value: &Value) -> Result<oci::Reference, ConformanceError> 
 
 fn eval_oci(input: &Value) -> Result<Value, ConformanceError> {
     let mut contents = InMemoryContents::new();
-    let mut tree = caches_lit_from_json(
+    let tree = caches_lit_from_json(
         &mut contents,
         input
             .get("tree")
             .ok_or_else(|| err_msg("tree", "missing `tree`"))?,
     )?;
 
-    if !oci::check(&contents, &tree) {
+    let Some((mut st, mut touched_repos)) = oci_parse_tree_to_catalog(&contents, &tree) else {
         return Ok(json!({ "error": "notWellFormed" }));
-    }
+    };
 
+    let mut blobs_touched = false;
     let mut responses = Vec::new();
     for call_val in req_array(input, "requests")? {
         let repo = req_str(call_val, "repo")?.as_bytes().to_vec();
@@ -1013,8 +1881,25 @@ fn eval_oci(input: &Value) -> Result<Value, ConformanceError> {
 
         let verb = verb_name(request.verb());
         let call = oci::Call { repo, request };
-        let (resp, next) = oci::serve(&mut contents, &call, &tree);
-        tree = next;
+        let (resp, next) = oci::serve(&call, &st, GENESIS_HASH, &[]);
+        st = next;
+
+        let accepted = !matches!(resp, oci::Response::Refused(_));
+        if accepted {
+            match &call.request {
+                oci::Request::PutManifest { .. }
+                | oci::Request::DeleteManifest { .. }
+                | oci::Request::DeleteTag { .. } => {
+                    if !touched_repos.contains(&call.repo) {
+                        touched_repos.push(call.repo.clone());
+                    }
+                }
+                oci::Request::PutBlob { .. } | oci::Request::DeleteBlob { .. } => {
+                    blobs_touched = true;
+                }
+                _ => {}
+            }
+        }
 
         let mut obj = Map::new();
         obj.insert("verb".to_owned(), json!(verb));
@@ -1081,41 +1966,182 @@ fn eval_oci(input: &Value) -> Result<Value, ConformanceError> {
         responses.push(Value::Object(obj));
     }
 
+    let projected = oci_project_catalog(&mut contents, &tree, &touched_repos, blobs_touched, &st);
     Ok(json!({
         "responses": responses,
-        "tree": caches_lit_to_json(&contents, &tree),
+        "tree": caches_lit_to_json(&contents, &projected),
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Suite 8: `actions`
+// Suite 8: `actions` (`Reference/Caches.lean::ActionsCommand`)
 // ---------------------------------------------------------------------------
+
+fn unescape_legacy_actions(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let decoded = match (bytes[i + 1], bytes[i + 2]) {
+                (b'2', b'f') => b'/',
+                (b'2', b'5') => b'%',
+                (b'0', b'0') => 0x00,
+                (b'2', b'e') => b'.',
+                (b'0', b'a') => b'\n',
+                (b'0', b'd') => b'\r',
+                _ => return None,
+            };
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn decode_fixture_actions_key(rel: &[Vec<u8>]) -> Option<Vec<u8>> {
+    match rel {
+        [] => None,
+        [single] => {
+            if let Some(stem) = single.strip_suffix(b".") {
+                unescape_legacy_actions(stem)
+            } else {
+                actions::unesc_nul(single)
+            }
+        }
+        _ => {
+            let last = rel.last()?;
+            let stem = last.strip_suffix(b".")?;
+            let mut joined = Vec::new();
+            for seg in &rel[..rel.len() - 1] {
+                joined.extend_from_slice(seg);
+            }
+            joined.extend_from_slice(stem);
+            unescape_legacy_actions(&joined)
+        }
+    }
+}
+
+fn collect_fixture_files(
+    contents: &InMemoryContents,
+    node: &Node,
+    pfx: &mut Vec<Vec<u8>>,
+    out: &mut Vec<(EntryPath, Vec<u8>)>,
+) {
+    match node {
+        Node::File { content, .. } => {
+            if let Some(bs) = contents.read(content) {
+                out.push((pfx.clone(), bs));
+            }
+        }
+        Node::Symlink(_) => {}
+        Node::Dir(entries) => {
+            for (name, child) in entries {
+                pfx.push(name.clone());
+                collect_fixture_files(contents, child, pfx, out);
+                pfx.pop();
+            }
+        }
+    }
+}
+
+type FixtureActionsEntry = (Vec<u8>, Vec<u8>, Vec<u8>, EntryPath, u64);
+
+fn extract_fixture_actions_entries(
+    contents: &InMemoryContents,
+    tree: &Node,
+    side: &[Row],
+    added: &[(Vec<u8>, Vec<u8>, u64)],
+) -> Vec<FixtureActionsEntry> {
+    let Node::Dir(top) = tree else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (ver, vnode) in top {
+        if !valid_hash(ver) {
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut pfx = Vec::new();
+        collect_fixture_files(contents, vnode, &mut pfx, &mut files);
+        for (rel, arch) in files {
+            let Some(k) = decode_fixture_actions_key(&rel) else {
+                continue;
+            };
+            if actions::valid_key(&k) && actions::normalize_key(&k) == k {
+                let mut full_path = Vec::with_capacity(1 + rel.len());
+                full_path.push(ver.clone());
+                full_path.extend(rel);
+                let add_t = added
+                    .iter()
+                    .find(|(av, ak, _)| av == ver && actions::normalize_key(ak) == k)
+                    .map(|(_, _, t)| *t);
+                let ts = add_t.unwrap_or_else(|| fixture_side::time_of(true, side, &full_path));
+                out.push((ver.clone(), k, arch, full_path, ts));
+            }
+        }
+    }
+    out
+}
+
+fn actions_project_catalog(
+    contents: &mut InMemoryContents,
+    base: &Node,
+    st: &actions::CatalogState,
+) -> Node {
+    let mut tree = match base.lookup(&[fixture_side::SIDE_DIR]) {
+        Some(side_node) => Node::Dir(vec![(fixture_side::SIDE_DIR.to_vec(), side_node.clone())]),
+        None => Node::Dir(Vec::new()),
+    };
+    for ((ver, norm_k), (arch, _)) in &st.entries {
+        let f = contents.file(arch);
+        tree = set_entry(&tree, ver, &actions::esc_nul(norm_k), f);
+    }
+    tree
+}
 
 fn eval_actions(input: &Value) -> Result<Value, ConformanceError> {
     let mut contents = InMemoryContents::new();
-    let mut tree = caches_lit_from_json(
+    let tree = caches_lit_from_json(
         &mut contents,
         input
             .get("tree")
             .ok_or_else(|| err_msg("tree", "missing `tree`"))?,
     )?;
 
-    let mut added: Vec<(EntryPath, u64)> = Vec::new();
+    let mut added: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
     if let Some(entries) = input.get("added").and_then(Value::as_array) {
         for entry in entries {
-            let version = req_str(entry, "version")?.as_bytes();
+            let version = req_str(entry, "version")?.as_bytes().to_vec();
             let key = parse_name(
                 entry
                     .get("key")
                     .ok_or_else(|| err_msg("added[].key", "missing `key`"))?,
             )?;
             let time = req_u64(entry, "time")?;
-            added.push((actions::entry_path(version, &key), time));
+            added.push((version, key, time));
         }
     }
 
     if !tree.is_canonical() {
         return Ok(json!({ "error": "notWellFormed" }));
+    }
+
+    let (corrupt_fixture_side, side_rows) = match fixture_side::side_of(&contents, &tree) {
+        Some(rows) => (false, rows),
+        None => (true, Vec::new()),
+    };
+
+    let mut st = actions::CatalogState::empty();
+    for (ver, k, arch, _, ts) in
+        extract_fixture_actions_entries(&contents, &tree, &side_rows, &added)
+    {
+        st.entries.insert((ver, k), (arch, ts));
     }
 
     let mut responses = Vec::new();
@@ -1146,40 +2172,39 @@ fn eval_actions(input: &Value) -> Result<Value, ConformanceError> {
                         .iter()
                         .map(parse_name)
                         .collect::<Result<Vec<_>, _>>()?;
-                    let size = req_val
-                        .get("size")
-                        .and_then(Value::as_u64)
-                        .map(usize::try_from)
-                        .transpose()
-                        .map_err(|_| err_msg("size", "size exceeds usize"))?;
+                    let size = match req_val.get("size") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_u64()
+                                .ok_or_else(|| err_msg("size", "expected u64 for `size`"))?,
+                        ),
+                    };
                     let time = req_u64(req_val, "time")?;
 
-                    match actions::reserve(&contents, &tree, &version, &key) {
+                    match actions::reserve(&st, &version, &key) {
                         Err(err) => json!({ "refused": err.as_str() }),
-                        Ok(mut upload) => {
-                            upload.stage_all(blocks);
-                            if upload.assemble(&block_list).is_none() {
+                        Ok(upload) => {
+                            let staged = upload.stage_all(blocks);
+                            if staged.assemble(&block_list).is_none() {
                                 json!({ "refused": "missingBlock" })
                             } else {
                                 let commit_op = match size {
                                     Some(declared) => {
-                                        upload.commit_blocks_sized(&block_list, declared)
+                                        staged.commit_blocks_sized(&block_list, declared)
                                     }
-                                    None => upload.commit_blocks(&block_list),
+                                    None => staged.commit_blocks(&block_list),
                                 };
                                 match commit_op {
                                     None => json!({ "refused": "sizeMismatch" }),
-                                    Some(op) => match actions::apply(&mut contents, &op, &tree) {
-                                        Ok(next) => {
-                                            added.insert(
-                                                0,
-                                                (actions::entry_path(&version, &key), time),
-                                            );
-                                            tree = next;
-                                            json!({ "saved": true })
+                                    Some(op) => {
+                                        match actions::apply(&op, time, &st, GENESIS_HASH, &[]) {
+                                            Ok(next) => {
+                                                st = next;
+                                                json!({ "saved": true })
+                                            }
+                                            Err(err) => json!({ "refused": err.as_str() }),
                                         }
-                                        Err(err) => json!({ "refused": err.as_str() }),
-                                    },
+                                    }
                                 }
                             }
                         }
@@ -1189,26 +2214,24 @@ fn eval_actions(input: &Value) -> Result<Value, ConformanceError> {
                         .iter()
                         .map(parse_name)
                         .collect::<Result<Vec<_>, _>>()?;
-                    let size = usize::try_from(req_u64(req_val, "size")?)
-                        .map_err(|_| err_msg("size", "size exceeds usize"))?;
+                    let size = req_u64(req_val, "size")?;
                     let time = req_u64(req_val, "time")?;
 
-                    match actions::reserve(&contents, &tree, &version, &key) {
+                    match actions::reserve(&st, &version, &key) {
                         Err(err) => json!({ "refused": err.as_str() }),
                         Ok(mut upload) => {
                             let mut block_list = Vec::with_capacity(chunks.len());
                             for (idx, chunk) in chunks.into_iter().enumerate() {
                                 let bid = format!("b{idx}").into_bytes();
                                 block_list.push(bid.clone());
-                                upload.stage_block(bid, chunk);
+                                upload = upload.stage_block(bid, chunk);
                             }
                             match upload.commit_blocks_sized(&block_list, size) {
                                 None => json!({ "refused": "sizeMismatch" }),
-                                Some(op) => match actions::apply(&mut contents, &op, &tree) {
+                                Some(op) => match actions::apply(&op, time, &st, GENESIS_HASH, &[])
+                                {
                                     Ok(next) => {
-                                        added
-                                            .insert(0, (actions::entry_path(&version, &key), time));
-                                        tree = next;
+                                        st = next;
                                         json!({ "saved": true })
                                     }
                                     Err(err) => json!({ "refused": err.as_str() }),
@@ -1223,41 +2246,33 @@ fn eval_actions(input: &Value) -> Result<Value, ConformanceError> {
                     .iter()
                     .map(parse_name)
                     .collect::<Result<Vec<_>, _>>()?;
-                let added_fn = |path: &[Vec<u8>]| -> Option<u64> {
-                    added
-                        .iter()
-                        .find(|(p, _)| p.as_slice() == path)
-                        .map(|(_, t)| *t)
-                };
-                let stamp_fn = |k: &[u8]| -> u64 {
-                    actions::stamp_of(&contents, &tree, &added_fn, &version, k)
-                };
-                match actions::lookup(&contents, &tree, &stamp_fn, &version, &key, &restore_keys) {
-                    Some((found, archive)) => json!({
-                        "hit": {
-                            "key": render_name(&found),
-                            "archive": render_name(&archive),
-                        }
-                    }),
-                    None => json!({ "miss": true }),
-                }
-            }
-            "evict" => {
-                match actions::apply(&mut contents, &actions::Op::Evict { version, key }, &tree) {
-                    Ok(next) => {
-                        tree = next;
-                        json!({ "evicted": true })
+                if corrupt_fixture_side {
+                    json!({ "refused": "corruptSide" })
+                } else {
+                    match actions::lookup(&st, &version, &key, &restore_keys) {
+                        Some((found, archive)) => json!({
+                            "hit": {
+                                "key": render_name(&found),
+                                "archive": render_name(&archive),
+                            }
+                        }),
+                        None => json!({ "miss": true }),
                     }
-                    Err(err) => json!({ "refused": err.as_str() }),
                 }
             }
+            "evict" => match actions::evict(&version, &key, &st, 0) {
+                Ok(next) => {
+                    st = next;
+                    json!({ "evicted": true })
+                }
+                Err(err) => json!({ "refused": err.as_str() }),
+            },
             "path" => {
-                let ep = actions::entry_path(&version, &key);
-                let decoded =
-                    actions::decode_key(&actions::key_path(&actions::normalize_key(&key)));
+                let mk = actions::actions_key(&version, &key);
+                let dec = actions::decode_actions_key(&mk).map(|(_, k)| k);
                 json!({
-                    "path": render_path(&ep),
-                    "decoded": option_bytes_to_json(decoded.as_deref()),
+                    "key": render_name(&mk),
+                    "decoded": option_bytes_to_json(dec.as_deref()),
                 })
             }
             other => return Err(err_msg("call", format!("unknown call `{other}`"))),
@@ -1266,15 +2281,32 @@ fn eval_actions(input: &Value) -> Result<Value, ConformanceError> {
         responses.push(answer);
     }
 
+    let projected = actions_project_catalog(&mut contents, &tree, &st);
     Ok(json!({
         "responses": responses,
-        "tree": caches_lit_to_json(&contents, &tree),
+        "tree": caches_lit_to_json(&contents, &projected),
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Suite 9: `retention`
+// Suite 9: `retention` (`Reference/Caches.lean::RetentionCommand`)
 // ---------------------------------------------------------------------------
+
+fn mk_var_id(tag: &[u8]) -> Digest {
+    Digest::new(blake3_hash(tag))
+}
+
+fn remove_path(path: &[Vec<u8>], tree: &Node) -> Node {
+    match (path, tree) {
+        ([], t) => t.clone(),
+        ([name], Node::Dir(es)) => Node::Dir(erase_entry(name, es)),
+        ([name, rest @ ..], Node::Dir(es)) => match find_entry(name, es) {
+            Some(child) => Node::Dir(insert_entry(name.clone(), remove_path(rest, child), es)),
+            None => Node::Dir(es.clone()),
+        },
+        (_, t) => t.clone(),
+    }
+}
 
 fn parse_timed_list(value: &Value, key: &str) -> Result<Vec<(EntryPath, u64)>, ConformanceError> {
     let Some(arr) = value.get(key).and_then(Value::as_array) else {
@@ -1302,7 +2334,7 @@ fn row_to_json(row: &Row) -> Value {
 }
 
 fn retention_answer(contents: &InMemoryContents, removed: &[EntryPath], tree: &Node) -> Value {
-    let side = side_of(contents, tree).unwrap_or_default();
+    let side = fixture_side::side_of(contents, tree).unwrap_or_default();
     json!({
         "removed": removed.iter().map(|p| render_path(p)).collect::<Vec<_>>(),
         "tree": caches_lit_to_json(contents, tree),
@@ -1326,7 +2358,7 @@ fn eval_retention(input: &Value) -> Result<Value, ConformanceError> {
     let tree = if batch.is_empty() {
         given
     } else {
-        match record_use(&mut contents, &given, &batch) {
+        match fixture_side::record_use(&mut contents, &given, &batch) {
             Some(next) => next,
             None => return Ok(json!({ "error": "corruptSide" })),
         }
@@ -1338,45 +2370,590 @@ fn eval_retention(input: &Value) -> Result<Value, ConformanceError> {
             .find(|(p, _)| p.as_slice() == path)
             .map(|(_, t)| *t)
     };
+    let ns_ret = NsRetention {
+        idle_ttl: Some(age.saturating_add(1)),
+        quota_bytes: None,
+    };
+    let empty_recalls = RecallSet::empty();
 
     match req_str(input, "surface")? {
         "reapi" => {
-            if !reapi::check(&contents, &tree) {
+            let Some(st) = reapi_parse_tree_to_catalog(&contents, &tree) else {
                 return Ok(json!({ "error": "notWellFormed" }));
-            }
-            match reapi::reapi_commit(&mut contents, age, now, &added_fn, &tree) {
-                Some((removed, final_tree)) => {
-                    let paths: Vec<EntryPath> =
-                        removed.iter().map(reapi::ReapiEntry::path).collect();
-                    Ok(retention_answer(&contents, &paths, &final_tree))
+            };
+            let Some(side) = fixture_side::side_of(&contents, &tree) else {
+                return Ok(json!({ "error": "corruptSide" }));
+            };
+
+            let mut outputs_table: Vec<(Vec<u8>, Vec<reapi::BlobDigest>)> = Vec::new();
+            if let Some(entries) = input.get("outputs").and_then(Value::as_array) {
+                for entry in entries {
+                    let res = parse_name(
+                        entry
+                            .get("result")
+                            .ok_or_else(|| err_msg("outputs[].result", "missing `result`"))?,
+                    )?;
+                    let digests = req_array(entry, "digests")?
+                        .iter()
+                        .map(reapi_digest_from_json)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    outputs_table.push((res, digests));
                 }
-                None => Ok(json!({ "error": "corruptSide" })),
             }
+            let mut tree_out_table: Vec<(Vec<u8>, reapi::ActionOutputs)> = Vec::new();
+            if let Some(entries) = input.get("treeOutputs").and_then(Value::as_array) {
+                for entry in entries {
+                    let res = parse_name(
+                        entry
+                            .get("result")
+                            .ok_or_else(|| err_msg("treeOutputs[].result", "missing `result`"))?,
+                    )?;
+                    let direct_blobs = entry
+                        .get("directBlobs")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .map(reapi_digest_from_json)
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let output_trees = entry
+                        .get("outputTrees")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .map(reapi_digest_from_json)
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    tree_out_table.push((
+                        res,
+                        reapi::ActionOutputs {
+                            direct_blobs,
+                            output_trees,
+                        },
+                    ));
+                }
+            }
+            let mut file_table: Vec<(Vec<u8>, Vec<reapi::BlobDigest>)> = Vec::new();
+            if let Some(entries) = input.get("treeFiles").and_then(Value::as_array) {
+                for entry in entries {
+                    let bytes = parse_name(
+                        entry
+                            .get("bytes")
+                            .ok_or_else(|| err_msg("treeFiles[].bytes", "missing `bytes`"))?,
+                    )?;
+                    let digests = req_array(entry, "digests")?
+                        .iter()
+                        .map(reapi_digest_from_json)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    file_table.push((bytes, digests));
+                }
+            }
+            let mut child_table: Vec<(Vec<u8>, Vec<reapi::BlobDigest>)> = Vec::new();
+            if let Some(entries) = input.get("treeChildren").and_then(Value::as_array) {
+                for entry in entries {
+                    let bytes = parse_name(
+                        entry
+                            .get("bytes")
+                            .ok_or_else(|| err_msg("treeChildren[].bytes", "missing `bytes`"))?,
+                    )?;
+                    let digests = req_array(entry, "digests")?
+                        .iter()
+                        .map(reapi_digest_from_json)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    child_table.push((bytes, digests));
+                }
+            }
+            let corrupt_results: Vec<Vec<u8>> =
+                match input.get("corruptResults").and_then(Value::as_array) {
+                    Some(arr) => arr.iter().map(parse_name).collect::<Result<Vec<_>, _>>()?,
+                    None => Vec::new(),
+                };
+            let corrupt_trees: Vec<Vec<u8>> =
+                match input.get("corruptTrees").and_then(Value::as_array) {
+                    Some(arr) => arr.iter().map(parse_name).collect::<Result<Vec<_>, _>>()?,
+                    None => Vec::new(),
+                };
+            let depth = match input.get("treeDepth") {
+                None => 4usize,
+                Some(v) => usize::try_from(
+                    v.as_u64()
+                        .ok_or_else(|| err_msg("treeDepth", "expected u64"))?,
+                )
+                .map_err(|_| err_msg("treeDepth", "exceeds usize"))?,
+            };
+
+            let direct_fn = |result: &[u8]| -> Option<reapi::ActionOutputs> {
+                if corrupt_results.iter().any(|r| r.as_slice() == result) {
+                    return None;
+                }
+                if let Some((_, ao)) = tree_out_table.iter().find(|(k, _)| k.as_slice() == result) {
+                    return Some(ao.clone());
+                }
+                let direct_blobs = outputs_table
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == result)
+                    .map(|(_, ds)| ds.clone())
+                    .unwrap_or_default();
+                Some(reapi::ActionOutputs {
+                    direct_blobs,
+                    output_trees: Vec::new(),
+                })
+            };
+            let parse_dir_fn =
+                |bytes: &[u8]| -> Option<(Vec<reapi::BlobDigest>, Vec<reapi::BlobDigest>)> {
+                    if corrupt_trees.iter().any(|t| t.as_slice() == bytes) {
+                        return None;
+                    }
+                    let files = file_table
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == bytes)
+                        .map(|(_, ds)| ds.clone())
+                        .unwrap_or_default();
+                    let children = child_table
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == bytes)
+                        .map(|(_, ds)| ds.clone())
+                        .unwrap_or_default();
+                    Some((files, children))
+                };
+
+            let mut ac_entries = Vec::new();
+            for ((alg, h, sz), res) in &st.ac_results {
+                let path = vec![REAPI_AC_DIR.to_vec(), alg.dir().to_vec(), h.clone()];
+                let carried =
+                    added_fn(&path).unwrap_or_else(|| fixture_side::time_of(true, &side, &path));
+                let used = fixture_side::time_of(false, &side, &path);
+                let d = reapi::BlobDigest {
+                    alg: *alg,
+                    hash: h.clone(),
+                    size: *sz,
+                };
+                let key = reapi::action_key(&d);
+                let mut tag = reapi::REAPI_AC_NAMESPACE.to_vec();
+                tag.push(0x00);
+                tag.extend_from_slice(&key);
+                let cid = reapi::action_result_content_id(res);
+                let v = Variant {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key,
+                    variant_id: mk_var_id(&tag),
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_var_id(b"reapi-ac-writer"),
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: carried,
+                    metadata: res.clone(),
+                    kind: EntryKind::Live,
+                };
+                let touch = (used != 0).then(|| AccessTouch {
+                    target_ns: v.ns.clone(),
+                    target_key: v.key.clone(),
+                    target_variant_id: v.variant_id,
+                    last_used: used,
+                });
+                ac_entries.push((v, path, *alg, h.clone(), touch));
+            }
+
+            let mut cas_entries = Vec::new();
+            for ((alg, h), bs) in &st.cas_blobs {
+                let path = vec![REAPI_CAS_DIR.to_vec(), alg.dir().to_vec(), h.clone()];
+                let carried =
+                    added_fn(&path).unwrap_or_else(|| fixture_side::time_of(true, &side, &path));
+                let used = fixture_side::time_of(false, &side, &path);
+                let d = reapi::BlobDigest {
+                    alg: *alg,
+                    hash: h.clone(),
+                    size: bs.len() as u64,
+                };
+                let key = reapi::action_key(&d);
+                let mut tag = reapi::REAPI_CAS_NAMESPACE.to_vec();
+                tag.push(0x00);
+                tag.extend_from_slice(&key);
+                let cid = reapi::cas_blob_content_id(bs);
+                let v = Variant {
+                    ns: reapi::REAPI_CAS_NAMESPACE.to_vec(),
+                    key,
+                    variant_id: mk_var_id(&tag),
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_var_id(b"reapi-cas-writer"),
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: carried,
+                    metadata: bs.clone(),
+                    kind: EntryKind::Live,
+                };
+                let touch = (used != 0).then(|| AccessTouch {
+                    target_ns: v.ns.clone(),
+                    target_key: v.key.clone(),
+                    target_variant_id: v.variant_id,
+                    last_used: used,
+                });
+                cas_entries.push((v, path, *alg, h.clone(), d, touch));
+            }
+
+            let mut all_variants: Vec<Variant> = ac_entries.iter().map(|e| e.0.clone()).collect();
+            all_variants.extend(cas_entries.iter().map(|e| e.0.clone()));
+            let mut touches: Vec<AccessTouch> =
+                ac_entries.iter().filter_map(|e| e.4.clone()).collect();
+            touches.extend(cas_entries.iter().filter_map(|e| e.5.clone()));
+
+            let store = st.to_store();
+            let result_bytes_of =
+                |v: &Variant| (v.ns == reapi::REAPI_AC_NAMESPACE).then(|| v.metadata.clone());
+            let blob_digest_of = |v: &Variant| {
+                cas_entries
+                    .iter()
+                    .find(|e| e.0.variant_id == v.variant_id)
+                    .map(|e| e.4.clone())
+            };
+            let plan = reapi::plan_reapi_retention(
+                &store,
+                &direct_fn,
+                &parse_dir_fn,
+                depth,
+                &result_bytes_of,
+                &blob_digest_of,
+                ns_ret,
+                ns_ret,
+                &|_| 0,
+                &|_| true,
+                &empty_recalls,
+                &touches,
+                now,
+                &all_variants,
+            );
+            let survived = |v: &Variant| plan.surviving_variants.contains(v);
+
+            let mut removed_paths = Vec::new();
+            let mut surv_paths = Vec::new();
+            let mut swept = tree;
+            for (v, path, alg, h, _) in &ac_entries {
+                if survived(v) {
+                    surv_paths.push(path.clone());
+                } else {
+                    removed_paths.push(path.clone());
+                    swept = reapi_drop_alg_node(&swept, REAPI_AC_DIR, *alg, h);
+                }
+            }
+            for (v, path, alg, h, _, _) in &cas_entries {
+                if survived(v) {
+                    surv_paths.push(path.clone());
+                } else {
+                    removed_paths.push(path.clone());
+                    swept = reapi_drop_alg_node(&swept, REAPI_CAS_DIR, *alg, h);
+                }
+            }
+            let final_tree =
+                fixture_side::squash_tree(&mut contents, &side, &added_fn, &surv_paths, &swept);
+            Ok(retention_answer(&contents, &removed_paths, &final_tree))
         }
         "oci" => {
-            if !oci::check(&contents, &tree) {
+            let Some((st, _)) = oci_parse_tree_to_catalog(&contents, &tree) else {
                 return Ok(json!({ "error": "notWellFormed" }));
+            };
+            let Some(side) = fixture_side::side_of(&contents, &tree) else {
+                return Ok(json!({ "error": "corruptSide" }));
+            };
+
+            let mut man_entries = Vec::new();
+            for ((repo, d), (bs, mmeta)) in &st.manifests {
+                let path = vec![
+                    OCI_REPOS_DIR.to_vec(),
+                    oci_repo_to_dir_key(repo),
+                    OCI_MANIFESTS_DIR.to_vec(),
+                    d.clone(),
+                ];
+                let carried =
+                    added_fn(&path).unwrap_or_else(|| fixture_side::time_of(true, &side, &path));
+                let used = fixture_side::time_of(false, &side, &path);
+                let k = oci::manifest_key(repo, d);
+                let mut tag = oci::OCI_NAMESPACE.to_vec();
+                tag.push(0x00);
+                tag.extend_from_slice(&k);
+                let cid = oci::oci_manifest_content_id(bs);
+                let meta_bytes = oci::encode_manifest_meta(mmeta).unwrap_or_default();
+                let v = Variant {
+                    ns: oci::OCI_NAMESPACE.to_vec(),
+                    key: k,
+                    variant_id: mk_var_id(&tag),
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_var_id(b"oci-writer"),
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: carried,
+                    metadata: meta_bytes,
+                    kind: EntryKind::Live,
+                };
+                let touch = (used != 0).then(|| AccessTouch {
+                    target_ns: v.ns.clone(),
+                    target_key: v.key.clone(),
+                    target_variant_id: v.variant_id,
+                    last_used: used,
+                });
+                man_entries.push((v, path, repo.clone(), d.clone(), touch));
             }
-            match oci::oci_commit(&mut contents, age, now, &added_fn, &tree) {
-                Some((removed, final_tree)) => {
-                    let paths: Vec<EntryPath> = removed.iter().map(oci::OciEntry::path).collect();
-                    Ok(retention_answer(&contents, &paths, &final_tree))
+
+            let mut tag_entries = Vec::new();
+            for ((repo, tname), target) in &st.tags {
+                let mpath = vec![
+                    OCI_REPOS_DIR.to_vec(),
+                    oci_repo_to_dir_key(repo),
+                    OCI_MANIFESTS_DIR.to_vec(),
+                    target.clone(),
+                ];
+                let carried =
+                    added_fn(&mpath).unwrap_or_else(|| fixture_side::time_of(true, &side, &mpath));
+                let used = fixture_side::time_of(false, &side, &mpath);
+                let k = oci::tag_key(repo, tname);
+                let mut tag = oci::OCI_NAMESPACE.to_vec();
+                tag.push(0x00);
+                tag.extend_from_slice(&k);
+                let payload = oci::encode_tag_meta(target);
+                let cid = oci::oci_tag_content_id(&payload);
+                let v = Variant {
+                    ns: oci::OCI_NAMESPACE.to_vec(),
+                    key: k,
+                    variant_id: mk_var_id(&tag),
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_var_id(b"oci-writer"),
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: carried,
+                    metadata: payload,
+                    kind: EntryKind::Live,
+                };
+                let touch = (used != 0).then(|| AccessTouch {
+                    target_ns: v.ns.clone(),
+                    target_key: v.key.clone(),
+                    target_variant_id: v.variant_id,
+                    last_used: used,
+                });
+                tag_entries.push((v, touch));
+            }
+
+            let mut blob_entries = Vec::new();
+            for (h, bs) in &st.blobs {
+                let path = vec![OCI_BLOBS_DIR.to_vec(), OCI_SHA256_DIR.to_vec(), h.clone()];
+                let carried =
+                    added_fn(&path).unwrap_or_else(|| fixture_side::time_of(true, &side, &path));
+                let used = fixture_side::time_of(false, &side, &path);
+                let k = oci::blob_key(h);
+                let mut tag = oci::OCI_NAMESPACE.to_vec();
+                tag.push(0x00);
+                tag.extend_from_slice(&k);
+                let cid = oci::oci_blob_content_id(bs);
+                let meta_bytes = oci::inline_blob_meta(bs)
+                    .and_then(|bm| oci::encode_blob_meta(&bm))
+                    .unwrap_or_default();
+                let v = Variant {
+                    ns: oci::OCI_NAMESPACE.to_vec(),
+                    key: k,
+                    variant_id: mk_var_id(&tag),
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_var_id(b"oci-writer"),
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: carried,
+                    metadata: meta_bytes,
+                    kind: EntryKind::Live,
+                };
+                let touch = (used != 0).then(|| AccessTouch {
+                    target_ns: v.ns.clone(),
+                    target_key: v.key.clone(),
+                    target_variant_id: v.variant_id,
+                    last_used: used,
+                });
+                blob_entries.push((v, path, h.clone(), touch));
+            }
+
+            let mut all_variants: Vec<Variant> = tag_entries.iter().map(|e| e.0.clone()).collect();
+            all_variants.extend(man_entries.iter().map(|e| e.0.clone()));
+            all_variants.extend(blob_entries.iter().map(|e| e.0.clone()));
+            let mut touches: Vec<AccessTouch> =
+                tag_entries.iter().filter_map(|e| e.1.clone()).collect();
+            touches.extend(man_entries.iter().filter_map(|e| e.4.clone()));
+            touches.extend(blob_entries.iter().filter_map(|e| e.3.clone()));
+
+            let plan = oci::plan_oci_retention_fixpoint(
+                ns_ret,
+                &|_| 0,
+                &|_| true,
+                &empty_recalls,
+                &touches,
+                now,
+                &all_variants,
+            );
+            let survived = |v: &Variant| plan.surviving_variants.contains(v);
+
+            let mut removed_mans = Vec::new();
+            let mut surv_paths = Vec::new();
+            for (v, path, repo, d, _) in &man_entries {
+                if survived(v) {
+                    surv_paths.push(path.clone());
+                } else {
+                    removed_mans.push((path.clone(), repo.clone(), d.clone()));
                 }
-                None => Ok(json!({ "error": "corruptSide" })),
             }
+            let mut removed_blobs = Vec::new();
+            for (v, path, h, _) in &blob_entries {
+                if survived(v) {
+                    surv_paths.push(path.clone());
+                } else {
+                    removed_blobs.push((path.clone(), h.clone()));
+                }
+            }
+
+            let mut removed_paths: Vec<EntryPath> =
+                removed_mans.iter().map(|(p, _, _)| p.clone()).collect();
+            removed_paths.extend(removed_blobs.iter().map(|(p, _)| p.clone()));
+
+            let is_idx = |repo: &[u8], d: &[u8]| -> bool {
+                st.manifests
+                    .get(&(repo.to_vec(), d.to_vec()))
+                    .is_some_and(|(_, mmeta)| !mmeta.manifest_refs.is_empty())
+            };
+            let mut ordered_rem: Vec<_> = removed_mans
+                .iter()
+                .filter(|(_, r, d)| is_idx(r, d))
+                .cloned()
+                .collect();
+            ordered_rem.extend(
+                removed_mans
+                    .iter()
+                    .filter(|(_, r, d)| !is_idx(r, d))
+                    .cloned(),
+            );
+
+            let mut swept = tree;
+            for (_, repo, d) in &ordered_rem {
+                let rkey = oci_repo_to_dir_key(repo);
+                let rnode = swept
+                    .lookup(&[OCI_REPOS_DIR, &rkey])
+                    .cloned()
+                    .unwrap_or_else(|| Node::Dir(Vec::new()));
+                let tags_kept: Vec<(Vec<u8>, Node)> = dir_at(&rnode, &[OCI_TAGS_DIR])
+                    .into_iter()
+                    .filter(|(_, tn)| match tn {
+                        Node::Symlink(link) => oci_parse_tag_target(&link).as_deref() != Some(d),
+                        _ => true,
+                    })
+                    .collect();
+                let updated_repo = Node::Dir(vec![
+                    (
+                        OCI_MANIFEST_REFS_DIR.to_vec(),
+                        Node::Dir(erase_entry(d, &dir_at(&rnode, &[OCI_MANIFEST_REFS_DIR]))),
+                    ),
+                    (
+                        OCI_MANIFESTS_DIR.to_vec(),
+                        Node::Dir(erase_entry(d, &dir_at(&rnode, &[OCI_MANIFESTS_DIR]))),
+                    ),
+                    (
+                        OCI_MEDIA_TYPES_DIR.to_vec(),
+                        Node::Dir(erase_entry(d, &dir_at(&rnode, &[OCI_MEDIA_TYPES_DIR]))),
+                    ),
+                    (
+                        OCI_REFS_DIR.to_vec(),
+                        Node::Dir(erase_entry(d, &dir_at(&rnode, &[OCI_REFS_DIR]))),
+                    ),
+                    (
+                        OCI_SUBJECTS_DIR.to_vec(),
+                        Node::Dir(erase_entry(d, &dir_at(&rnode, &[OCI_SUBJECTS_DIR]))),
+                    ),
+                    (OCI_TAGS_DIR.to_vec(), Node::Dir(tags_kept)),
+                ]);
+                swept = set_entry(&swept, OCI_REPOS_DIR, &rkey, updated_repo);
+            }
+            for (_, h) in &removed_blobs {
+                let cur = dir_at(&swept, &[OCI_BLOBS_DIR, OCI_SHA256_DIR]);
+                swept = set_entry(
+                    &swept,
+                    OCI_BLOBS_DIR,
+                    OCI_SHA256_DIR,
+                    Node::Dir(erase_entry(h, &cur)),
+                );
+            }
+            let final_tree =
+                fixture_side::squash_tree(&mut contents, &side, &added_fn, &surv_paths, &swept);
+            Ok(retention_answer(&contents, &removed_paths, &final_tree))
         }
         "actions" => {
             if !tree.is_canonical() {
                 return Ok(json!({ "error": "notWellFormed" }));
             }
-            match actions::actions_commit(&mut contents, age, now, &added_fn, &tree) {
-                Some((removed, final_tree)) => {
-                    let paths: Vec<EntryPath> =
-                        removed.iter().map(actions::ActionsEntry::path).collect();
-                    Ok(retention_answer(&contents, &paths, &final_tree))
-                }
-                None => Ok(json!({ "error": "corruptSide" })),
+            let Some(side) = fixture_side::side_of(&contents, &tree) else {
+                return Ok(json!({ "error": "corruptSide" }));
+            };
+
+            let raw_entries = extract_fixture_actions_entries(&contents, &tree, &side, &[]);
+            let mut act_entries = Vec::with_capacity(raw_entries.len());
+            for (ver, k, arch, path, _) in raw_entries {
+                let carried =
+                    added_fn(&path).unwrap_or_else(|| fixture_side::time_of(true, &side, &path));
+                let used = fixture_side::time_of(false, &side, &path);
+                let mk = actions::actions_key(&ver, &k);
+                let mut tag = actions::ACTIONS_NAMESPACE.to_vec();
+                tag.push(0x00);
+                tag.extend_from_slice(&mk);
+                let cid = actions::actions_archive_content_id(&arch);
+                let v = Variant {
+                    ns: actions::ACTIONS_NAMESPACE.to_vec(),
+                    key: mk,
+                    variant_id: mk_var_id(&tag),
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_var_id(b"actions-writer"),
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: carried,
+                    metadata: Vec::new(),
+                    kind: EntryKind::Live,
+                };
+                let touch = (used != 0).then(|| AccessTouch {
+                    target_ns: v.ns.clone(),
+                    target_key: v.key.clone(),
+                    target_variant_id: v.variant_id,
+                    last_used: used,
+                });
+                act_entries.push((v, path, touch));
             }
+
+            let all_variants: Vec<Variant> = act_entries.iter().map(|e| e.0.clone()).collect();
+            let touches: Vec<AccessTouch> =
+                act_entries.iter().filter_map(|e| e.2.clone()).collect();
+            let plan = actions::plan_actions_retention(
+                ns_ret,
+                &|_| 0,
+                None,
+                &empty_recalls,
+                &touches,
+                now,
+                &all_variants,
+            );
+            let survived = |v: &Variant| plan.surviving_variants.contains(v);
+
+            let mut removed_paths = Vec::new();
+            let mut surv_paths = Vec::new();
+            let mut swept = tree;
+            for (v, path, _) in &act_entries {
+                if survived(v) {
+                    surv_paths.push(path.clone());
+                } else {
+                    removed_paths.push(path.clone());
+                    swept = remove_path(path, &swept);
+                }
+            }
+            let final_tree =
+                fixture_side::squash_tree(&mut contents, &side, &added_fn, &surv_paths, &swept);
+            Ok(retention_answer(&contents, &removed_paths, &final_tree))
         }
         other => Err(err_msg("surface", format!("unknown surface `{other}`"))),
     }
@@ -1452,5 +3029,5 @@ fn pr9_all_suites_covered() {
         assert!(!pairs.is_empty(), "suite `{suite}` must have vectors");
         total += pairs.len();
     }
-    assert_eq!(total, 95);
+    assert_eq!(total, 121);
 }

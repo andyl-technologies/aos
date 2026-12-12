@@ -1,45 +1,70 @@
-//! GitHub Actions Cache v2 surface, prefix-free key path encoding, restore-key
-//! ordering, block-addressed upload staging, and retention
-//! (`Terrane.Cache.Actions.{Key,Order}`, `Terrane.Cache.Actions`,
-//! `Terrane.Cache.Retention.Actions`).
+//! Unified GitHub Actions Cache v2 surface over the WAL, L1 labeled multimap
+//! (`ns = "actions"`), provenance-based branch isolation, and compaction
+//! retention (`Terrane.Cache.Actions`, `Terrane.Cache.Actions.Key`,
+//! `Terrane.Cache.Actions.Order`).
 //!
-//! # Tree layout
+//! # Multimap key layout (`ns = "actions"`)
 //!
 //! ```text
-//! <version>/<piece_1>/.../<piece_k>.    one saved cache archive
+//! <64-hex-version>/<escNul(normalizeKey key)>   metadata = [contentRef]
 //! ```
-//!
-//! Keys are case-folded across ASCII `A`-`Z` ([`normalize_key`]), escaped
-//! (`/`, `%`, NUL, `.`, `\n` -> `%2f`, `%25`, `%00`, `%2e`, `%0a`), and split
-//! into 200-byte pieces with a trailing `.` on the final piece so no key's path
-//! is ever a prefix of another key's path.
 
 use std::collections::BTreeMap;
 
-use terrane_cache_core::layout::{
-    CacheContents, dir_at, file_at, files_metadata, place, unplace, valid_hash,
+use terrane_cache_core::layout::valid_hash;
+use terrane_catalog::multimap::{
+    EntryValue, Record, RecordKey, normalize_records, prefix_scan, sort_labels,
 };
-use terrane_cache_core::retention::{Forgets, retain};
-use terrane_cache_core::side::{EntryPath, Side, expired, side_of, squash_tree, stamp};
-use terrane_core::tree::Node;
+use terrane_catalog::provenance::{ScopedLabel, Selector, Tier, TrustScope, Variant};
+use terrane_catalog::recall::{FreshnessMode, RecallSet, is_recalled};
+use terrane_catalog::retention::{
+    AccessTouch, NsRetention, RetentionPlan, RetentionPolicy, plan_compaction_retention,
+};
+use terrane_catalog::wal::{
+    EntryKind, GENESIS_HASH, MicroBatch, WalEntry, compute_unsigned_payload_hash,
+    compute_variant_id,
+};
+use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_core::base::{ContentRef, Digest};
+use terrane_core::ident::blake3_hash;
+use terrane_format::domain::Domain;
+use terrane_format::manifest::store_file;
+use terrane_format::node::{content_from_cbor, content_to_cbor};
 use thiserror::Error;
 
-/// Number of escaped bytes per non-final path component (`Terrane.Cache.Actions.pieceSize`).
-pub const PIECE_SIZE: usize = 200;
+/// Multimap namespace for the unified GitHub Actions cache
+/// (`Terrane.Cache.Actions.actionsNamespace`).
+pub const ACTIONS_NAMESPACE: &[u8] = b"actions";
+
+/// Domain separation tag for GitHub Actions archive `contentId` digests
+/// (`Terrane.Cache.Actions.actionsArchiveDomain`).
+pub const ACTIONS_ARCHIVE_DOMAIN: &[u8] = b"terrane-actions-archive-v1";
 
 /// Maximum unescaped cache key length in bytes.
 pub const MAX_KEY_LEN: usize = 512;
 
-/// Maximum path depth below `<version>/` for any valid key (`Terrane.Cache.Actions.maxNames`).
-pub const MAX_NAMES: usize = 8;
+/// Issuer-signed origin label key identifying the source Git branch
+/// (`Terrane.Cache.Actions.originBranchKey`).
+pub const ORIGIN_BRANCH_KEY: &[u8] = b"origin.branch";
 
-/// Namespace wrapper for GitHub Actions key normalization and path codecs
-/// (`Terrane.Cache.Actions.Key`).
+/// Computes the domain-separated BLAKE3 `contentId` for a GitHub Actions cache
+/// archive (`Terrane.Cache.Actions.actionsArchiveContentId`).
+#[must_use]
+pub fn actions_archive_content_id(archive: &[u8]) -> Digest {
+    let mut preimage = Vec::with_capacity(ACTIONS_ARCHIVE_DOMAIN.len() + 1 + archive.len());
+    preimage.extend_from_slice(ACTIONS_ARCHIVE_DOMAIN);
+    preimage.push(0x00);
+    preimage.extend_from_slice(archive);
+    Digest::new(blake3_hash(&preimage))
+}
+
+/// Namespace wrapper for GitHub Actions key normalization and flat multimap key
+/// codecs (`Terrane.Cache.Actions.Key`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ActionsKey;
 
 impl ActionsKey {
-    /// Normalizes a key by lowercasing ASCII `A`-`Z`.
+    /// Lowercases ASCII `A`-`Z`.
     #[must_use]
     pub fn normalize_key(key: &[u8]) -> Vec<u8> {
         normalize_key(key)
@@ -51,22 +76,28 @@ impl ActionsKey {
         valid_key(key)
     }
 
-    /// Computes the prefix-free path components below `<version>/`.
+    /// Escapes `0x00`, `%`, and `/` (`%00`, `%25`, `%2F`).
     #[must_use]
-    pub fn key_path(key: &[u8]) -> EntryPath {
-        key_path(key)
+    pub fn esc_nul(bytes: &[u8]) -> Vec<u8> {
+        esc_nul(bytes)
     }
 
-    /// Recovers a key from its path components below `<version>/`.
+    /// Strictly unescapes [`esc_nul`] bytes.
     #[must_use]
-    pub fn decode_key(path: &[Vec<u8>]) -> Option<Vec<u8>> {
-        decode_key(path)
+    pub fn unesc_nul(bytes: &[u8]) -> Option<Vec<u8>> {
+        unesc_nul(bytes)
     }
 
-    /// Computes the full entry path `[version, ...key_path(normalize_key(key))]`.
+    /// Encodes `(version, key)` as `<version>/<esc_nul(normalize_key(key))>`.
     #[must_use]
-    pub fn entry_path(version: &[u8], key: &[u8]) -> EntryPath {
-        entry_path(version, key)
+    pub fn actions_key(version: &[u8], key: &[u8]) -> Vec<u8> {
+        actions_key(version, key)
+    }
+
+    /// Decodes a flat `ns = "actions"` multimap key into `(version, norm_key)`.
+    #[must_use]
+    pub fn decode_actions_key(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        decode_actions_key(raw)
     }
 }
 
@@ -105,6 +136,79 @@ impl ActionsOrder {
     }
 }
 
+/// Escapes `0x00 -> "%00"`, `0x25 ('%') -> "%25"`, and `0x2F ('/') -> "%2F"`
+/// (uppercase hex per `Terrane.Cache.Actions.escNul`).
+#[must_use]
+pub fn esc_nul(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            0x00 => out.extend_from_slice(b"%00"),
+            b'%' => out.extend_from_slice(b"%25"),
+            b'/' => out.extend_from_slice(b"%2F"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Strictly decodes [`esc_nul`]-escaped bytes, failing closed on raw `0x00`,
+/// raw `/`, truncated escapes, or unknown `%XX` sequences
+/// (`Terrane.Cache.Actions.unescNul`).
+#[must_use]
+pub fn unesc_nul(bytes: &[u8]) -> Option<Vec<u8>> {
+    enum State {
+        Plain,
+        Pct,
+        Pct0,
+        Pct2,
+    }
+    let mut state = State::Plain;
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match state {
+            State::Plain => {
+                if b == 0x00 || b == b'/' {
+                    return None;
+                } else if b == b'%' {
+                    state = State::Pct;
+                } else {
+                    out.push(b);
+                }
+            }
+            State::Pct => match b {
+                b'0' => state = State::Pct0,
+                b'2' => state = State::Pct2,
+                _ => return None,
+            },
+            State::Pct0 => {
+                if b == b'0' {
+                    out.push(0x00);
+                    state = State::Plain;
+                } else {
+                    return None;
+                }
+            }
+            State::Pct2 => match b {
+                b'5' => {
+                    out.push(b'%');
+                    state = State::Plain;
+                }
+                b'F' => {
+                    out.push(b'/');
+                    state = State::Plain;
+                }
+                _ => return None,
+            },
+        }
+    }
+    if matches!(state, State::Plain) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Lowercases an ASCII uppercase byte (`A`-`Z` -> `a`-`z`)
 /// (`Terrane.Cache.Actions.lowerAscii`).
 #[must_use]
@@ -126,126 +230,63 @@ pub fn valid_key(key: &[u8]) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_LEN && !key.contains(&b',')
 }
 
-/// Escapes `/`, `%`, NUL, `.`, and `\n` into lowercase `%xx` sequences
-/// (`Terrane.Cache.Actions.escape`).
+/// Encodes `(version, key)` as `<version>/<esc_nul(normalize_key(key))>`
+/// (`Terrane.Cache.Actions.actionsKey`).
 #[must_use]
-pub fn escape(key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(key.len());
-    for &b in key {
-        match b {
-            b'/' => out.extend_from_slice(b"%2f"),
-            b'%' => out.extend_from_slice(b"%25"),
-            0x00 => out.extend_from_slice(b"%00"),
-            b'.' => out.extend_from_slice(b"%2e"),
-            b'\n' => out.extend_from_slice(b"%0a"),
-            other => out.push(other),
-        }
-    }
+pub fn actions_key(version: &[u8], key: &[u8]) -> Vec<u8> {
+    let escaped = esc_nul(&normalize_key(key));
+    let mut out = Vec::with_capacity(version.len() + 1 + escaped.len());
+    out.extend_from_slice(version);
+    out.push(b'/');
+    out.extend_from_slice(&escaped);
     out
 }
 
-/// Strictly unescapes text produced by [`escape`]
-/// (`Terrane.Cache.Actions.unescape`).
+/// Prefix for native [`prefix_scan`] matching restore-key `stem` under
+/// `version` (`Terrane.Cache.Actions.actionsRestorePrefix`).
 #[must_use]
-pub fn unescape(text: &[u8]) -> Option<Vec<u8>> {
-    enum Reading {
-        Plain,
-        Percent,
-        Digit(u8),
+pub fn actions_restore_prefix(version: &[u8], stem: &[u8]) -> Vec<u8> {
+    actions_key(version, stem)
+}
+
+/// Decodes a flat `ns = "actions"` multimap key into `(version, norm_key)`,
+/// failing closed on invalid version, missing `/`, or corrupt escape
+/// (`Terrane.Cache.Actions.decodeActionsKey`).
+#[must_use]
+pub fn decode_actions_key(raw: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if raw.len() < 65 || raw[64] != b'/' {
+        return None;
     }
-
-    let mut state = Reading::Plain;
-    let mut out = Vec::with_capacity(text.len());
-
-    for &b in text {
-        match state {
-            Reading::Plain => {
-                if b == b'%' {
-                    state = Reading::Percent;
-                } else if matches!(b, b'/' | 0x00 | b'.' | b'\n') {
-                    return None;
-                } else {
-                    out.push(b);
-                }
-            }
-            Reading::Percent => {
-                state = Reading::Digit(b);
-            }
-            Reading::Digit(high) => {
-                let decoded = match (high, b) {
-                    (b'2', b'f') => b'/',
-                    (b'2', b'5') => b'%',
-                    (b'0', b'0') => 0x00,
-                    (b'2', b'e') => b'.',
-                    (b'0', b'a') => b'\n',
-                    _ => return None,
-                };
-                out.push(decoded);
-                state = Reading::Plain;
-            }
-        }
+    let version = &raw[..64];
+    let rest = &raw[65..];
+    if !valid_hash(version) {
+        return None;
     }
-
-    if matches!(state, Reading::Plain) {
-        Some(out)
+    let key = unesc_nul(rest)?;
+    if valid_key(&key) && normalize_key(&key) == key {
+        Some((version.to_vec(), key))
     } else {
         None
     }
 }
 
-/// Splits escaped text into 200-byte pieces, appending `.` to the final piece
-/// (`Terrane.Cache.Actions.keyNames`).
+/// Encodes `ns = "actions"` archive `metadata` (`[contentValue(ref)]`)
+/// (`Terrane.Cache.Actions.actionsMetaLayout`).
 #[must_use]
-pub fn key_names(mut text: &[u8]) -> EntryPath {
-    let mut names = Vec::new();
-    while text.len() > PIECE_SIZE {
-        names.push(text[..PIECE_SIZE].to_vec());
-        text = &text[PIECE_SIZE..];
+pub fn encode_actions_meta(content_ref: &ContentRef) -> Option<Vec<u8>> {
+    cbor_encode(&CborValue::Array(vec![content_to_cbor(content_ref)])).ok()
+}
+
+/// Decodes `ns = "actions"` archive `metadata` (`[contentValue(ref)]`)
+/// (`Terrane.Cache.Actions.actionsMetaLayout`).
+#[must_use]
+pub fn decode_actions_meta(bytes: &[u8]) -> Option<ContentRef> {
+    let val = cbor_decode(bytes).ok()?;
+    let items = val.as_array()?;
+    if items.len() != 1 {
+        return None;
     }
-    let mut last = Vec::with_capacity(text.len() + 1);
-    last.extend_from_slice(text);
-    last.push(b'.');
-    names.push(last);
-    names
-}
-
-/// Rejoins path pieces into escaped text, stripping the final component's
-/// trailing `.` (`Terrane.Cache.Actions.readNames`).
-#[must_use]
-pub fn read_names(path: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let (last, init) = path.split_last()?;
-    let trimmed = last.strip_suffix(b".")?;
-    let mut out = Vec::new();
-    for piece in init {
-        out.extend_from_slice(piece);
-    }
-    out.extend_from_slice(trimmed);
-    Some(out)
-}
-
-/// Computes the path below `<version>/` for `key` (`Terrane.Cache.Actions.keyPath`).
-#[must_use]
-pub fn key_path(key: &[u8]) -> EntryPath {
-    key_names(&escape(key))
-}
-
-/// Recovers a key from its path below `<version>/` (`Terrane.Cache.Actions.decodeKey`).
-#[must_use]
-pub fn decode_key(path: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let escaped = read_names(path)?;
-    unescape(&escaped)
-}
-
-/// Computes the full canonical tree path `[version, ...key_path(normalize_key(key))]`
-/// (`Terrane.Cache.Actions.entryPath`).
-#[must_use]
-pub fn entry_path(version: &[u8], key: &[u8]) -> EntryPath {
-    let normalized = normalize_key(key);
-    let mut parts = key_path(&normalized);
-    let mut full = Vec::with_capacity(parts.len() + 1);
-    full.push(version.to_vec());
-    full.append(&mut parts);
-    full
+    content_from_cbor(&items[0]).ok()
 }
 
 /// Returns whether candidate `a` beats candidate `b`: strictly newer stamp, or
@@ -304,29 +345,28 @@ pub fn restore<F: Fn(&[u8]) -> u64>(
     None
 }
 
-/// Surface write operation for GitHub Actions Cache (`Terrane.Cache.Actions.Op`).
+/// One GitHub Actions cache write operation (`Terrane.Cache.Actions.Op`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    /// Write-once commit of a completed upload archive under `(version, key)`.
+    /// Bind a completed upload to `(version, key)`.
     Commit {
-        /// 64-char lowercase hex version digest.
+        /// 64-hex version string.
         version: Vec<u8>,
-        /// Cache key (normalized via [`normalize_key`] on storage).
+        /// Unnormalized cache key.
         key: Vec<u8>,
-        /// Complete archive bytes.
+        /// Raw archive bytes.
         archive: Vec<u8>,
     },
-    /// Evict `(version, key)`.
+    /// Remove an existing entry.
     Evict {
-        /// 64-char lowercase hex version digest.
+        /// 64-hex version string.
         version: Vec<u8>,
-        /// Cache key (normalized via [`normalize_key`]).
+        /// Unnormalized cache key.
         key: Vec<u8>,
     },
 }
 
-/// Reason a GitHub Actions Cache operation was refused
-/// (`Terrane.Cache.Actions.Error`).
+/// Reason a GitHub Actions cache write was refused (`Terrane.Cache.Actions.Error`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ActionsError {
     /// Version was not 64 lowercase hexadecimal digits.
@@ -337,11 +377,11 @@ pub enum ActionsError {
     #[error("invalid cache key")]
     InvalidKey,
 
-    /// An entry for `(version, normalize_key(key))` already exists.
+    /// Entry for `(version, normalize_key(key))` already exists.
     #[error("cache entry already exists")]
     AlreadyExists,
 
-    /// Target entry to evict does not exist.
+    /// Entry to evict was not present.
     #[error("cache entry not found")]
     NotFound,
 }
@@ -359,115 +399,239 @@ impl ActionsError {
     }
 }
 
-fn entry_exists<C: CacheContents + ?Sized>(
-    contents: &C,
-    tree: &Node,
-    version: &[u8],
-    normalized_key: &[u8],
-) -> bool {
-    if !(valid_hash(version)
-        && valid_key(normalized_key)
-        && normalize_key(normalized_key) == normalized_key)
-    {
-        return false;
-    }
-    let path = entry_path(version, normalized_key);
-    match tree.lookup(&path) {
-        Some(Node::File { content, .. }) => contents.exists(content),
-        _ => false,
-    }
-}
+/// Key-value label pair used in origin claims.
+pub type Label = (Vec<u8>, Vec<u8>);
 
-/// Projects one `(version, normalized_key)` entry from `tree`
-/// (`Terrane.Cache.Actions.project`).
-#[must_use]
-pub fn project_entry<C: CacheContents + ?Sized>(
-    contents: &C,
-    tree: &Node,
-    version: &[u8],
-    key: &[u8],
-) -> Option<Vec<u8>> {
-    if valid_hash(version) && valid_key(key) && normalize_key(key) == key {
-        file_at(contents, tree, &entry_path(version, key))
-    } else {
-        None
-    }
-}
-
-/// Applies one GitHub Actions Cache write to `tree`
-/// (`Terrane.Cache.Actions.apply`).
-///
-/// # Errors
-///
-/// Returns [`ActionsError`] on invalid version/key, write-once collision, or
-/// missing eviction target.
-pub fn apply<C: CacheContents + ?Sized>(
-    contents: &mut C,
-    op: &Op,
-    tree: &Node,
-) -> Result<Node, ActionsError> {
-    match op {
-        Op::Commit {
-            version,
-            key,
-            archive,
-        } => {
-            if !valid_hash(version) {
-                return Err(ActionsError::InvalidVersion);
-            }
-            if !valid_key(key) {
-                return Err(ActionsError::InvalidKey);
-            }
-            let norm = normalize_key(key);
-            if entry_exists(contents, tree, version, &norm) {
-                return Err(ActionsError::AlreadyExists);
-            }
-            let path = entry_path(version, &norm);
-            let file_node = contents.file(archive);
-            Ok(place(&path, file_node, tree))
-        }
-        Op::Evict { version, key } => {
-            let norm = normalize_key(key);
-            if entry_exists(contents, tree, version, &norm) {
-                Ok(unplace(&entry_path(version, &norm), tree))
-            } else {
-                Err(ActionsError::NotFound)
-            }
-        }
-    }
-}
-
-/// In-progress Actions Cache v2 block-addressed upload
-/// (`Terrane.Cache.Actions.Upload`).
-///
-/// Blocks may be staged in any order via [`Self::stage_block`] or
-/// [`Self::stage_all`] with Azure BlockBlob last-write-wins semantics per
-/// `block_id`, then assembled in caller-specified `block_list` order via
-/// [`Self::commit_blocks`] or [`Self::commit_blocks_sized`].
+/// Per-entry provenance attribution for a GitHub Actions cache record in
+/// `ns = "actions"` (`Terrane.Cache.Actions.ActionsAttribution`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Upload {
-    /// The 64-char hex version this upload was reserved under.
-    pub version: Vec<u8>,
-    /// The cache key this upload was reserved for.
-    pub key: Vec<u8>,
-    /// Staged blocks keyed by `block_id` for `O(log N)` overwrite with zero leaks.
-    blocks: BTreeMap<Vec<u8>, Vec<u8>>,
+pub struct ActionsAttribution {
+    /// Writer token identifier.
+    pub writer_token_id: Digest,
+    /// Origin claims from the writer's issuer-signed root token.
+    pub origin_claims: Vec<Label>,
 }
 
-/// Reserves a new block-addressed upload if `version` and `key` are valid and
-/// `(version, normalize_key(key))` does not already exist
-/// (`Terrane.Cache.Actions.reserve`).
+impl Default for ActionsAttribution {
+    fn default() -> Self {
+        Self {
+            writer_token_id: GENESIS_HASH,
+            origin_claims: Vec::new(),
+        }
+    }
+}
+
+/// Composite key `(version, normalized_key)` for Actions cache entries.
+pub type ActionsEntryKey = (Vec<u8>, Vec<u8>);
+
+/// Committed Actions cache entry value `(archive_bytes, attested_at)`.
+pub type ActionsEntryValue = (Vec<u8>, u64);
+
+/// Unified GitHub Actions cache state over `ns = "actions"` + [`MicroBatch`]
+/// (`Terrane.Cache.Actions.CatalogState`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogState {
+    /// Disclosure domain governing canonical WAL hashing and `variantId` derivation.
+    pub domain: Domain,
+    /// Committed entries keyed by `(version, normalized_key)` with `(archive, attested_at)`.
+    pub entries: BTreeMap<ActionsEntryKey, ActionsEntryValue>,
+    /// Per-`(version, normalized_key)` provenance attribution.
+    pub attributions: BTreeMap<ActionsEntryKey, ActionsAttribution>,
+    /// Active recall/quarantine set enforced fail-closed across all Actions read endpoints.
+    pub recalls: RecallSet,
+    /// Pending WAL micro-batch staging `ns = "actions"` entries.
+    pub batch: MicroBatch,
+}
+
+impl Default for CatalogState {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl CatalogState {
+    /// Creates an empty GitHub Actions [`CatalogState`]
+    /// (`Terrane.Cache.Actions.CatalogState.empty`).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            domain: Domain::Public,
+            entries: BTreeMap::new(),
+            attributions: BTreeMap::new(),
+            recalls: RecallSet::default(),
+            batch: MicroBatch::empty(256, 65_536, 16),
+        }
+    }
+
+    /// Looks up the per-key provenance attribution for `(version, norm_key)`.
+    #[must_use]
+    pub fn attr_of(&self, version: &[u8], norm_key: &[u8]) -> ActionsAttribution {
+        self.attributions
+            .get(&(version.to_vec(), norm_key.to_vec()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Projects this catalog state to its canonical L1+L0 multimap in `ns = "actions"`
+    /// (`Terrane.Cache.Actions.CatalogState.toMultimap`).
+    #[must_use]
+    pub fn to_multimap(&self) -> Vec<Record> {
+        let recs: Vec<Record> = self
+            .entries
+            .iter()
+            .map(|((v, k), (arch, ts))| {
+                mk_actions_record(&self.domain, v, k, arch, *ts, &self.attr_of(v, k))
+            })
+            .collect();
+        normalize_records(&recs)
+    }
+
+    /// Reads `(archive, attested_at)` for `(version, normalize_key(key))`
+    /// (`CatalogState.getEntry`).
+    #[must_use]
+    pub fn get_entry(&self, version: &[u8], key: &[u8]) -> Option<(Vec<u8>, u64)> {
+        self.entries
+            .get(&(version.to_vec(), normalize_key(key)))
+            .cloned()
+    }
+
+    /// Reads archive bytes for `(version, normalize_key(key))`
+    /// (`CatalogState.getArchive`).
+    #[must_use]
+    pub fn get_archive(&self, version: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        self.get_entry(version, key).map(|(arch, _)| arch)
+    }
+
+    /// Reads the native `attested_at` stamp for `(version, norm_key)` (`0` when absent).
+    #[must_use]
+    pub fn stamp_of(&self, version: &[u8], norm_key: &[u8]) -> u64 {
+        self.entries
+            .get(&(version.to_vec(), norm_key.to_vec()))
+            .map_or(0, |(_, ts)| *ts)
+    }
+}
+
+/// Builds one live [`WalEntry`] in `ns = "actions"` encoding the archive's
+/// `TRNPACK` [`ContentRef`] via [`encode_actions_meta`]
+/// (`Terrane.Cache.Actions.mkActionsWalEntry`).
+#[must_use]
+pub fn mk_actions_wal_entry(
+    version: &[u8],
+    norm_key: &[u8],
+    archive: &[u8],
+    attested_at: u64,
+) -> WalEntry {
+    let metadata = store_file(archive)
+        .ok()
+        .and_then(|(cref, _)| encode_actions_meta(&cref))
+        .unwrap_or_default();
+    WalEntry {
+        ns: ACTIONS_NAMESPACE.to_vec(),
+        key: actions_key(version, norm_key),
+        content_id: actions_archive_content_id(archive),
+        metadata,
+        attested_at,
+        kind: EntryKind::Live,
+    }
+}
+
+/// Builds one tombstone [`WalEntry`] in `ns = "actions"`
+/// (`Terrane.Cache.Actions.mkActionsTombstoneEntry`).
+#[must_use]
+pub fn mk_actions_tombstone_entry(version: &[u8], norm_key: &[u8], attested_at: u64) -> WalEntry {
+    WalEntry {
+        ns: ACTIONS_NAMESPACE.to_vec(),
+        key: actions_key(version, norm_key),
+        content_id: GENESIS_HASH,
+        metadata: Vec::new(),
+        attested_at,
+        kind: EntryKind::Tombstone,
+    }
+}
+
+/// Builds one canonical [`Record`] in `ns = "actions"`
+/// (`Terrane.Cache.Actions.mkActionsRecord`).
+#[must_use]
+pub fn mk_actions_record(
+    domain: &Domain,
+    version: &[u8],
+    norm_key: &[u8],
+    archive: &[u8],
+    attested_at: u64,
+    attr: &ActionsAttribution,
+) -> Record {
+    let e = mk_actions_wal_entry(version, norm_key, archive, attested_at);
+    let vid = compute_variant_id(domain, attr.writer_token_id, &e).unwrap_or(GENESIS_HASH);
+    let uph = compute_unsigned_payload_hash(domain, &e).unwrap_or(GENESIS_HASH);
+    Record {
+        rkey: RecordKey {
+            ns: ACTIONS_NAMESPACE.to_vec(),
+            key: e.key,
+            variant_id: vid,
+        },
+        val: EntryValue {
+            content_id: e.content_id,
+            unsigned_payload_hash: uph,
+            writer_token_id: attr.writer_token_id,
+            metadata: e.metadata,
+            origin_claims: sort_labels(&attr.origin_claims),
+            attested_at,
+            kind: EntryKind::Live,
+        },
+    }
+}
+
+/// Projects a canonical `ns = "actions"` [`Record`] to its [`Variant`]
+/// (`Terrane.Cache.Actions.actionsRecordToVariant`).
+#[must_use]
+pub fn actions_record_to_variant(rec: &Record) -> Variant {
+    Variant {
+        ns: rec.rkey.ns.clone(),
+        key: rec.rkey.key.clone(),
+        variant_id: rec.rkey.variant_id,
+        content_id: rec.val.content_id,
+        unsigned_payload_hash: rec.val.unsigned_payload_hash,
+        writer_token_id: rec.val.writer_token_id,
+        raw_signature: Vec::new(),
+        labels: rec
+            .val
+            .origin_claims
+            .iter()
+            .map(|(k, v)| ScopedLabel {
+                scope: TrustScope::Origin,
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect(),
+        attested_at: rec.val.attested_at,
+        metadata: rec.val.metadata.clone(),
+        kind: rec.val.kind,
+    }
+}
+
+/// Returns whether an Actions multimap record is recalled under `st.recalls`
+/// (`Terrane.Cache.Actions.isActionsRecordRecalled`).
+#[must_use]
+pub fn is_actions_record_recalled(st: &CatalogState, rec: &Record) -> bool {
+    is_recalled(&st.recalls, &actions_record_to_variant(rec))
+}
+
+/// Write-once commit of `(version, key, archive)` at `attested_at`
+/// (`Terrane.Cache.Actions.commit`).
 ///
 /// # Errors
 ///
 /// Returns [`ActionsError::InvalidVersion`], [`ActionsError::InvalidKey`], or
 /// [`ActionsError::AlreadyExists`].
-pub fn reserve<C: CacheContents + ?Sized>(
-    contents: &C,
-    tree: &Node,
+pub fn commit(
     version: &[u8],
     key: &[u8],
-) -> Result<Upload, ActionsError> {
+    archive: &[u8],
+    attested_at: u64,
+    st: &CatalogState,
+    writer_token_id: Digest,
+    origin_claims: &[Label],
+) -> Result<CatalogState, ActionsError> {
     if !valid_hash(version) {
         return Err(ActionsError::InvalidVersion);
     }
@@ -475,77 +639,165 @@ pub fn reserve<C: CacheContents + ?Sized>(
         return Err(ActionsError::InvalidKey);
     }
     let norm = normalize_key(key);
-    if entry_exists(contents, tree, version, &norm) {
+    let pair = (version.to_vec(), norm.clone());
+    if st.entries.contains_key(&pair) {
+        return Err(ActionsError::AlreadyExists);
+    }
+    let entry = mk_actions_wal_entry(version, &norm, archive, attested_at);
+    let attr = ActionsAttribution {
+        writer_token_id,
+        origin_claims: sort_labels(origin_claims),
+    };
+    let mut next = st.clone();
+    next.entries
+        .insert(pair.clone(), (archive.to_vec(), attested_at));
+    next.attributions.insert(pair, attr);
+    next.batch.stage_entry(entry, &[]);
+    Ok(next)
+}
+
+/// Removes an existing entry `(version, normalize_key(key))` and stages a
+/// tombstone WAL entry (`Terrane.Cache.Actions.evict`).
+///
+/// # Errors
+///
+/// Returns [`ActionsError::NotFound`] if the entry does not exist.
+pub fn evict(
+    version: &[u8],
+    key: &[u8],
+    st: &CatalogState,
+    attested_at: u64,
+) -> Result<CatalogState, ActionsError> {
+    let norm = normalize_key(key);
+    let pair = (version.to_vec(), norm.clone());
+    if !st.entries.contains_key(&pair) {
+        return Err(ActionsError::NotFound);
+    }
+    let tomb = mk_actions_tombstone_entry(version, &norm, attested_at);
+    let mut next = st.clone();
+    next.entries.remove(&pair);
+    next.attributions.remove(&pair);
+    next.batch.stage_entry(tomb, &[]);
+    Ok(next)
+}
+
+/// Applies an [`Op`] at timestamp `attested_at` (`Terrane.Cache.Actions.apply`).
+///
+/// # Errors
+///
+/// Propagates errors from [`commit`] or [`evict`].
+pub fn apply(
+    op: &Op,
+    attested_at: u64,
+    st: &CatalogState,
+    writer_token_id: Digest,
+    origin_claims: &[Label],
+) -> Result<CatalogState, ActionsError> {
+    match op {
+        Op::Commit {
+            version,
+            key,
+            archive,
+        } => commit(
+            version,
+            key,
+            archive,
+            attested_at,
+            st,
+            writer_token_id,
+            origin_claims,
+        ),
+        Op::Evict { version, key } => evict(version, key, st, attested_at),
+    }
+}
+
+/// An upload in progress (Actions Cache v2 / Azure BlockBlob model)
+/// (`Terrane.Cache.Actions.Upload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    /// The version the upload was reserved under.
+    pub version: Vec<u8>,
+    /// The key the upload was reserved for.
+    pub key: Vec<u8>,
+    /// Staged blocks as `(block_id, data)` pairs, newest write first.
+    pub blocks: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Opens a new block-staged upload (`Terrane.Cache.Actions.reserve`).
+///
+/// # Errors
+///
+/// Returns [`ActionsError::InvalidVersion`], [`ActionsError::InvalidKey`], or
+/// [`ActionsError::AlreadyExists`].
+pub fn reserve(st: &CatalogState, version: &[u8], key: &[u8]) -> Result<Upload, ActionsError> {
+    if !valid_hash(version) {
+        return Err(ActionsError::InvalidVersion);
+    }
+    if !valid_key(key) {
+        return Err(ActionsError::InvalidKey);
+    }
+    let norm = normalize_key(key);
+    if st.entries.contains_key(&(version.to_vec(), norm)) {
         return Err(ActionsError::AlreadyExists);
     }
     Ok(Upload {
         version: version.to_vec(),
         key: key.to_vec(),
-        blocks: BTreeMap::new(),
+        blocks: Vec::new(),
     })
 }
 
+/// Assembles blocks in `block_list` order, using the newest staged data for
+/// each `block_id` (`Terrane.Cache.Actions.assembleBlocks`).
+#[must_use]
+pub fn assemble_blocks(blocks: &[(Vec<u8>, Vec<u8>)], block_list: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for block_id in block_list {
+        let (_, data) = blocks.iter().find(|(id, _)| id == block_id)?;
+        out.extend_from_slice(data);
+    }
+    Some(out)
+}
+
 impl Upload {
-    /// Stages a block under `block_id` (`comp=block`). Re-staging the same
-    /// `block_id` overwrites its previous bytes in `O(log N)` time
-    /// (`Terrane.Cache.Actions.Upload.stageBlock`).
-    pub fn stage_block(&mut self, block_id: Vec<u8>, data: Vec<u8>) {
-        self.blocks.insert(block_id, data);
+    /// Stages a block under `block_id` (last write wins) (`Upload.stageBlock`).
+    #[must_use]
+    pub fn stage_block(mut self, block_id: Vec<u8>, data: Vec<u8>) -> Self {
+        self.blocks.insert(0, (block_id, data));
+        self
     }
 
-    /// Stages a sequence of `(block_id, data)` pairs in order
-    /// (`Terrane.Cache.Actions.Upload.stageAll`).
-    pub fn stage_all(&mut self, staged: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) {
+    /// Stages a sequence of `(block_id, data)` pairs in order (`Upload.stageAll`).
+    #[must_use]
+    pub fn stage_all(mut self, staged: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
         for (block_id, data) in staged {
-            self.stage_block(block_id, data);
+            self = self.stage_block(block_id, data);
         }
+        self
     }
 
-    /// Looks up the latest staged bytes for `block_id`.
-    #[must_use]
-    pub fn block(&self, block_id: &[u8]) -> Option<&[u8]> {
-        self.blocks.get(block_id).map(Vec::as_slice)
-    }
-
-    /// Returns the number of distinct staged block IDs.
-    #[must_use]
-    pub fn block_count(&self) -> usize {
-        self.blocks.len()
-    }
-
-    /// Assembles staged blocks in `block_list` order (`comp=blocklist`),
-    /// returning `None` if any listed `block_id` was not staged
-    /// (`Terrane.Cache.Actions.Upload.assemble`).
+    /// Assembles staged blocks in `block_list` order (`Upload.assemble`).
     #[must_use]
     pub fn assemble(&self, block_list: &[Vec<u8>]) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        for block_id in block_list {
-            let chunk = self.block(block_id)?;
-            out.extend_from_slice(chunk);
-        }
-        Some(out)
+        assemble_blocks(&self.blocks, block_list)
     }
 
-    /// Assembles blocks in `block_list` order and produces the write-once
-    /// [`Op::Commit`], or `None` if any listed `block_id` is missing
-    /// (`Terrane.Cache.Actions.Upload.commitBlocks`).
+    /// Completes a block-staged upload (`Upload.commitBlocks`).
     #[must_use]
     pub fn commit_blocks(&self, block_list: &[Vec<u8>]) -> Option<Op> {
-        let archive = self.assemble(block_list)?;
-        Some(Op::Commit {
+        self.assemble(block_list).map(|archive| Op::Commit {
             version: self.version.clone(),
             key: self.key.clone(),
             archive,
         })
     }
 
-    /// Assembles blocks in `block_list` order, checks that the total byte
-    /// length equals `size`, and produces [`Op::Commit`]
-    /// (`Terrane.Cache.Actions.Upload.commitBlocksSized`).
+    /// Completes a block-staged upload and verifies declared byte size
+    /// (`Upload.commitBlocksSized`).
     #[must_use]
-    pub fn commit_blocks_sized(&self, block_list: &[Vec<u8>], size: usize) -> Option<Op> {
+    pub fn commit_blocks_sized(&self, block_list: &[Vec<u8>], size: u64) -> Option<Op> {
         let archive = self.assemble(block_list)?;
-        if archive.len() == size {
+        if archive.len() as u64 == size {
             Some(Op::Commit {
                 version: self.version.clone(),
                 key: self.key.clone(),
@@ -557,21 +809,53 @@ impl Upload {
     }
 }
 
-/// Enumerates all valid normalized keys stored under `version` without reading
-/// full archive payloads (`Terrane.Cache.Actions.keys`).
+/// Looks up a non-recalled entry `(version, norm_key)`
+/// (`Terrane.Cache.Actions.liveEntry`).
 #[must_use]
-pub fn keys<C: CacheContents + ?Sized>(contents: &C, tree: &Node, version: &[u8]) -> Vec<Vec<u8>> {
-    if !valid_hash(version) {
+pub fn live_entry(st: &CatalogState, version: &[u8], norm_key: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let (arch, ts) = st.entries.get(&(version.to_vec(), norm_key.to_vec()))?;
+    let rec = mk_actions_record(
+        &st.domain,
+        version,
+        norm_key,
+        arch,
+        *ts,
+        &st.attr_of(version, norm_key),
+    );
+    if is_actions_record_recalled(st, &rec) {
+        None
+    } else {
+        Some((arch.clone(), *ts))
+    }
+}
+
+/// Scans all non-recalled normalized keys under `version` matching non-empty
+/// restore prefix `stem` via native [`prefix_scan`]
+/// (`Terrane.Cache.Actions.scanRestoreCandidates`).
+#[must_use]
+pub fn scan_restore_candidates(
+    st: &CatalogState,
+    version: &[u8],
+    stem: &[u8],
+) -> Vec<(Vec<u8>, u64)> {
+    if !valid_hash(version) || stem.is_empty() {
         return Vec::new();
     }
-    let version_dir = Node::Dir(dir_at(tree, &[version]).to_vec());
-    files_metadata(MAX_NAMES, &version_dir)
+    let mm = st.to_multimap();
+    let scanned = prefix_scan(
+        &mm,
+        ACTIONS_NAMESPACE,
+        &actions_restore_prefix(version, stem),
+    );
+    scanned
         .into_iter()
-        .filter(|meta| contents.exists(&meta.content))
-        .filter_map(|meta| {
-            let key = decode_key(&meta.path)?;
-            if valid_key(&key) && normalize_key(&key) == key && key_path(&key) == meta.path {
-                Some(key)
+        .filter_map(|rec| {
+            if rec.val.kind != EntryKind::Live || is_actions_record_recalled(st, &rec) {
+                return None;
+            }
+            let (v, k) = decode_actions_key(&rec.rkey.key)?;
+            if v == version {
+                Some((k, rec.val.attested_at))
             } else {
                 None
             }
@@ -579,176 +863,220 @@ pub fn keys<C: CacheContents + ?Sized>(contents: &C, tree: &Node, version: &[u8]
         .collect()
 }
 
-/// Selects the matching normalized key for `(version, key, restore_keys)`
-/// (`Terrane.Cache.Actions.matchKey`).
+/// Selects the winning non-recalled candidate for a single restore-key stem
+/// (`Terrane.Cache.Actions.restoreOne`).
 #[must_use]
-pub fn match_key<C, F>(
-    contents: &C,
-    tree: &Node,
-    stamp_fn: &F,
+pub fn restore_one(st: &CatalogState, version: &[u8], stem: &[u8]) -> Option<Vec<u8>> {
+    let cands = scan_restore_candidates(st, version, stem);
+    let keys: Vec<Vec<u8>> = cands.iter().map(|(k, _)| k.clone()).collect();
+    let stamp_fn = |k: &[u8]| {
+        cands
+            .iter()
+            .find(|(ck, _)| ck.as_slice() == k)
+            .map_or(0, |(_, ts)| *ts)
+    };
+    best(&stamp_fn, &keys)
+}
+
+/// Selects the matched non-recalled normalized key for
+/// `(version, key, restore_keys)` (`Terrane.Cache.Actions.matchKey`).
+#[must_use]
+pub fn match_key(
+    st: &CatalogState,
     version: &[u8],
     key: &[u8],
     restore_keys: &[Vec<u8>],
-) -> Option<Vec<u8>>
-where
-    C: CacheContents + ?Sized,
-    F: Fn(&[u8]) -> u64,
-{
+) -> Option<Vec<u8>> {
+    if !valid_hash(version) || !valid_key(key) {
+        return None;
+    }
     let norm = normalize_key(key);
-    if entry_exists(contents, tree, version, &norm) {
+    if live_entry(st, version, &norm).is_some() {
         return Some(norm);
     }
-    let version_keys = keys(contents, tree, version);
-    restore(stamp_fn, &version_keys, restore_keys)
+    for stem in restore_keys {
+        if let Some(found) = restore_one(st, version, stem) {
+            return Some(found);
+        }
+    }
+    None
 }
 
-/// Looks up `(version, key, restore_keys)` case-insensitively, returning
-/// `(matched_normalized_key, archive_bytes)` (`Terrane.Cache.Actions.lookup`).
+/// Full Actions cache lookup returning `(matched_normalized_key, archive)`,
+/// enforcing `st.recalls` fail-closed across exact and restore-key hits
+/// (`Terrane.Cache.Actions.lookup`).
 #[must_use]
-pub fn lookup<C, F>(
-    contents: &C,
-    tree: &Node,
-    stamp_fn: &F,
+pub fn lookup(
+    st: &CatalogState,
     version: &[u8],
     key: &[u8],
     restore_keys: &[Vec<u8>],
-) -> Option<(Vec<u8>, Vec<u8>)>
-where
-    C: CacheContents + ?Sized,
-    F: Fn(&[u8]) -> u64,
-{
-    let found = match_key(contents, tree, stamp_fn, version, key, restore_keys)?;
-    let archive = project_entry(contents, tree, version, &found)?;
-    Some((found, archive))
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let found = match_key(st, version, key, restore_keys)?;
+    let (arch, _) = live_entry(st, version, &found)?;
+    Some((found, arch))
 }
 
-/// An Actions cache entry subject to retention (`Terrane.Cache.Retention.ActionsEntry`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ActionsEntry {
-    /// 64-char hex version hash.
-    pub version: Vec<u8>,
-    /// Normalized (lowercase ASCII) cache key.
-    pub key: Vec<u8>,
-}
-
-impl ActionsEntry {
-    /// Returns this entry's canonical tree path (`Terrane.Cache.Retention.actionsPath`).
-    #[must_use]
-    pub fn path(&self) -> EntryPath {
-        entry_path(&self.version, &self.key)
-    }
-
-    /// Returns the eviction operation that removes this entry.
-    #[must_use]
-    pub fn delete_op(&self) -> Op {
-        Op::Evict {
-            version: self.version.clone(),
-            key: self.key.clone(),
-        }
-    }
-}
-
-/// Enumerates all Actions cache entries across every top-level version
-/// directory (`Terrane.Cache.Retention.actionsEntries`).
+/// Selector for a baseline branch job (e.g. `main`)
+/// (`Terrane.Cache.Actions.baselineSelector`).
 #[must_use]
-pub fn actions_entries<C: CacheContents + ?Sized>(contents: &C, tree: &Node) -> Vec<ActionsEntry> {
-    let mut out = Vec::new();
-    for (version, _) in dir_at::<&[u8]>(tree, &[]) {
-        for key in keys(contents, tree, version) {
-            if normalize_key(&key) == key {
-                out.push(ActionsEntry {
-                    version: version.clone(),
-                    key,
-                });
-            }
+pub fn baseline_selector(baseline_branch: &[u8]) -> Selector {
+    Selector {
+        tiers: vec![Tier {
+            name: b"baseline".to_vec(),
+            priority: 10,
+            required_labels: vec![ScopedLabel {
+                scope: TrustScope::Origin,
+                key: ORIGIN_BRANCH_KEY.to_vec(),
+                value: baseline_branch.to_vec(),
+            }],
+            allow_fallback_on_miss: false,
+            allow_fallback_on_recall: false,
+        }],
+        required_local: Vec::new(),
+        freshness: FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    }
+}
+
+/// Selector for a PR / feature branch job falling back on miss to
+/// `baseline_branch` (`Terrane.Cache.Actions.prSelector`).
+#[must_use]
+pub fn pr_selector(pr_branch: &[u8], baseline_branch: &[u8]) -> Selector {
+    Selector {
+        tiers: vec![
+            Tier {
+                name: b"pr-branch".to_vec(),
+                priority: 20,
+                required_labels: vec![ScopedLabel {
+                    scope: TrustScope::Origin,
+                    key: ORIGIN_BRANCH_KEY.to_vec(),
+                    value: pr_branch.to_vec(),
+                }],
+                allow_fallback_on_miss: true,
+                allow_fallback_on_recall: false,
+            },
+            Tier {
+                name: b"baseline".to_vec(),
+                priority: 10,
+                required_labels: vec![ScopedLabel {
+                    scope: TrustScope::Origin,
+                    key: ORIGIN_BRANCH_KEY.to_vec(),
+                    value: baseline_branch.to_vec(),
+                }],
+                allow_fallback_on_miss: false,
+                allow_fallback_on_recall: false,
+            },
+        ],
+        required_local: Vec::new(),
+        freshness: FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    }
+}
+
+/// Returns whether variant `v` carries issuer-signed
+/// `origin.branch = baseline_branch` (`Terrane.Cache.Actions.isBaselineVariant`).
+#[must_use]
+pub fn is_baseline_variant(baseline_branch: &[u8], v: &Variant) -> bool {
+    let target = ScopedLabel {
+        scope: TrustScope::Origin,
+        key: ORIGIN_BRANCH_KEY.to_vec(),
+        value: baseline_branch.to_vec(),
+    };
+    v.labels.contains(&target)
+}
+
+/// Evaluates [`plan_compaction_retention`] under Actions' compaction retention
+/// policy (`Terrane.Cache.Actions.actionsRetentionPolicy`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_actions_retention<S>(
+    ret: NsRetention,
+    size_of: &S,
+    baseline_branch: Option<&[u8]>,
+    recalls: &RecallSet,
+    touches: &[AccessTouch],
+    now: u64,
+    variants: &[Variant],
+) -> RetentionPlan
+where
+    S: Fn(&Variant) -> u64,
+{
+    let by_ns = |ns: &[u8]| {
+        if ns == ACTIONS_NAMESPACE {
+            ret
+        } else {
+            NsRetention::default()
         }
-    }
-    out
+    };
+    let ns_rank = |ns: &[u8]| u64::from(ns != ACTIONS_NAMESPACE);
+    let eff_size = |v: &Variant| {
+        if v.kind == EntryKind::Tombstone {
+            0
+        } else {
+            size_of(v)
+        }
+    };
+    let protected = |_live: &[Variant], _v: &Variant| false;
+    let prio = |v: &Variant| match baseline_branch {
+        None => 0,
+        Some(b) => u64::from(is_baseline_variant(b, v)),
+    };
+
+    let pol = RetentionPolicy {
+        by_ns: &by_ns,
+        ns_rank: &ns_rank,
+        size_of: &eff_size,
+        protected_by_live: &protected,
+        eviction_priority: &prio,
+    };
+    plan_compaction_retention(&pol, recalls, touches, now, variants)
 }
 
-/// Computes the stamp function for `version` combining `.terrane/used` and
-/// history `added` (`Terrane.Cache.Retention.stampOf`).
-pub fn stamp_of<C, F>(contents: &C, tree: &Node, added: &F, version: &[u8], key: &[u8]) -> u64
-where
-    C: CacheContents + ?Sized,
-    F: Fn(&[Vec<u8>]) -> Option<u64>,
-{
-    let side = side_of(contents, tree).unwrap_or_default();
-    stamp(&side, added, &entry_path(version, key))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Retention adapter for the GitHub Actions cache surface implementing [`Forgets`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ActionsRetention;
-
-impl<C: CacheContents + ?Sized> Forgets<C> for ActionsRetention {
-    type Key = ActionsEntry;
-    type Op = Op;
-    type Error = ActionsError;
-
-    fn delete_op(&self, key: &Self::Key) -> Self::Op {
-        key.delete_op()
+    #[test]
+    fn esc_nul_and_actions_key_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let ver = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let raw_key = b"Linux/Cargo%25\x00v1";
+        let encoded = actions_key(ver, raw_key);
+        assert!(!encoded.contains(&0x00));
+        assert_eq!(
+            decode_actions_key(&encoded),
+            Some((ver.to_vec(), normalize_key(raw_key)))
+        );
+        assert!(unesc_nul(b"bad%2f").is_none());
+        assert!(unesc_nul(b"raw/slash").is_none());
+        Ok(())
     }
 
-    fn rank(&self, _contents: &C, _tree: &Node, _key: &Self::Key) -> usize {
-        0
+    #[test]
+    fn commit_lookup_restore_and_evict_stage_wal() -> Result<(), Box<dyn std::error::Error>> {
+        let ver = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let st = CatalogState::empty();
+        let st = commit(ver, b"Linux-v1", b"arch1", 10, &st, GENESIS_HASH, &[])?;
+        let st = commit(ver, b"Linux-v2", b"arch2", 20, &st, GENESIS_HASH, &[])?;
+        assert_eq!(st.batch.entries.len(), 2);
+        assert!(decode_actions_meta(&st.batch.entries[0].metadata).is_some());
+
+        assert_eq!(
+            lookup(&st, ver, b"linux-v1", &[]),
+            Some((b"linux-v1".to_vec(), b"arch1".to_vec()))
+        );
+        assert_eq!(
+            lookup(&st, ver, b"linux-v3", &[b"Linux-".to_vec()]),
+            Some((b"linux-v2".to_vec(), b"arch2".to_vec()))
+        );
+
+        let st = evict(ver, b"Linux-v2", &st, 30)?;
+        assert_eq!(st.batch.entries.len(), 3);
+        assert_eq!(st.batch.entries[2].kind, EntryKind::Tombstone);
+        assert_eq!(
+            lookup(&st, ver, b"linux-v3", &[b"Linux-".to_vec()]),
+            Some((b"linux-v1".to_vec(), b"arch1".to_vec()))
+        );
+        Ok(())
     }
-
-    fn candidates(&self, contents: &C, tree: &Node) -> Vec<Self::Key> {
-        actions_entries(contents, tree)
-    }
-
-    fn entry_path(&self, key: &Self::Key) -> EntryPath {
-        key.path()
-    }
-
-    fn apply(&self, contents: &mut C, op: Self::Op, tree: &Node) -> Result<Node, Self::Error> {
-        apply(contents, &op, tree)
-    }
-}
-
-/// Sweeps expired Actions cache entries (`Terrane.Cache.Retention.actionsRetain`).
-pub fn actions_retain<C, F>(
-    contents: &mut C,
-    age: u64,
-    now: u64,
-    side: &Side,
-    added: &F,
-    tree: &Node,
-) -> (Vec<ActionsEntry>, Node)
-where
-    C: CacheContents + ?Sized,
-    F: Fn(&[Vec<u8>]) -> Option<u64>,
-{
-    let candidates = actions_entries(contents, tree);
-    retain(
-        |op, current| apply(contents, &op, current),
-        ActionsEntry::delete_op,
-        |entry| expired(age, now, side, added, &entry.path()),
-        &candidates,
-        tree,
-    )
-}
-
-/// Runs a complete Actions cache retention commit, failing closed (`None`) if
-/// `.terrane/used` is corrupt (`Terrane.Cache.Retention.actionsCommit`).
-pub fn actions_commit<C, F>(
-    contents: &mut C,
-    age: u64,
-    now: u64,
-    added: &F,
-    tree: &Node,
-) -> Option<(Vec<ActionsEntry>, Node)>
-where
-    C: CacheContents + ?Sized,
-    F: Fn(&[Vec<u8>]) -> Option<u64>,
-{
-    let side = side_of(contents, tree)?;
-    let (removed, swept) = actions_retain(contents, age, now, &side, added, tree);
-    let survivor_paths: Vec<EntryPath> = actions_entries(contents, &swept)
-        .into_iter()
-        .map(|entry| entry.path())
-        .collect();
-    let published = squash_tree(contents, &side, added, &survivor_paths, &swept);
-    Some((removed, published))
 }

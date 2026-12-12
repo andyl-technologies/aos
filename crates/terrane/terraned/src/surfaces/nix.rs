@@ -1,12 +1,9 @@
 //! Nix binary-cache HTTP surface adapter for `terraned`.
-//!
-//! Routes `/nix-cache-info`, `/<hash>.narinfo`, and `/nar/<hash>.nar[.zst|.xz]`
-//! requests into [`terrane_surfaces::nix::request`], enforcing per-surface
-//! authorization and configured upload staging retention.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use terrane_authz::Verb;
+use terrane_catalog::GENESIS_HASH;
 use terrane_format::domain::Domain;
 use terrane_surfaces::nix::{self, ProductionDecompressor};
 
@@ -63,19 +60,20 @@ impl SurfaceRegistry {
         let now_u128 = u128::from(auth.now);
         ticked
             .nars
-            .retain(|(_, _, at)| now_u128 < u128::from(*at) + age);
+            .retain(|(_, _, staged_at, _)| now_u128 < u128::from(*staged_at) + age);
         ticked
             .infos
-            .retain(|(_, at)| now_u128 < u128::from(*at) + age);
+            .retain(|(_, staged_at, _, _)| now_u128 < u128::from(*staged_at) + age);
 
+        let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
         let (resp, next_state) = nix::request(
             &self.nix_config,
-            &mut self.nix_contents,
             &decompressor,
             nix_method,
             raw_path.as_bytes(),
             body,
             ticked,
+            writer_token_id,
         );
         self.nix_state = next_state;
 
@@ -95,15 +93,11 @@ impl SurfaceRegistry {
                     Some(nix::cache_info(&self.nix_config).len() as u64)
                 }
                 Some(nix::Target::Narinfo(hash)) => {
-                    nix::get_narinfo(&self.nix_contents, &self.nix_state.tree, &hash)
-                        .map(|b| b.len() as u64)
+                    nix::find_live(&self.nix_state, &hash).map(|e| e.narinfo.len() as u64)
                 }
-                Some(nix::Target::Nar { nar_hash, .. }) => self.nix_state.nar_index.nar_size(
-                    &self.nix_config,
-                    &self.nix_contents,
-                    &self.nix_state.tree,
-                    &nar_hash,
-                ),
+                Some(nix::Target::Nar { nar_hash, .. }) => {
+                    nix::serve_nar(&self.nix_state, &nar_hash).map(|b| b.len() as u64)
+                }
                 None => None,
             }
         } else {

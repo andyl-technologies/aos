@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 terrane-authz.workspace = true
 terrane-cache-core.workspace = true
+terrane-catalog.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-edge.workspace = true
