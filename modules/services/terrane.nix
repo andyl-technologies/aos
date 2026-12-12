@@ -282,10 +282,161 @@
       "m terrane-cache terraned"
     ];
 
+  domainCacheNames = builtins.attrNames cfg.cache.domains;
+
+  isValidDomainCacheSlug = slug:
+    builtins.stringLength slug
+    >= 1
+    && builtins.stringLength slug <= 63
+    && builtins.match "[a-z0-9-]+" slug != null;
+
+  isValidCacheDomainName = domain:
+    domain
+    == "public"
+    || (
+      lib.hasPrefix "private/" domain
+      && isValidDomain (lib.removePrefix "private/" domain)
+      && (lib.removePrefix "private/" domain) != "public"
+    );
+
+  domainCacheProjectIds =
+    lib.optionals cfg.cache.enable [cfg.cache.projectId]
+    ++ map (slug: cfg.cache.domains.${slug}.projectId) domainCacheNames;
+
+  domainCacheAllTiers =
+    lib.concatMap (slug: cfg.cache.domains.${slug}.extraTiers) domainCacheNames;
+
+  mkDomainCacheServices = slug: domCfg: let
+    domRoot = "${cfg.cache.directory}/domains/${slug}";
+    domIpc = "${cfg.ipcDir}/domains/${slug}";
+    domTierArgs =
+      lib.concatMapStrings (
+        path: " \\\n  --tier ${lib.escapeShellArg path}"
+      )
+      domCfg.extraTiers;
+    setupCmd =
+      "+${pkgs.terrane}/bin/terrane-cached --setup-root"
+      + " --root ${lib.escapeShellArg domRoot}"
+      + " --project-id ${toString domCfg.projectId}"
+      + " --limit-bytes ${toString domCfg.limit}"
+      + " --seal-uid 423"
+      + " --cache-uid 422"
+      + " --cache-gid 422";
+    setupDomIpcCmd = "+${pkgs.coreutils}/bin/install -d -m 3770 -o 422 -g 422 ${lib.escapeShellArg domIpc}";
+    setupUnit = "terrane-cache-setup-${slug}";
+    sealUnit = "terrane-seal-${slug}";
+    cacheUnit = "terrane-cached-${slug}";
+  in {
+    ${setupUnit} = {
+      description = "Terrane domain cache (${domCfg.domain}) quota and layout initialization";
+      wantedBy = ["multi-user.target"];
+      after = ["local-fs.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
+      requires = ["terrane-accounts.service"];
+      before = ["${sealUnit}.service" "${cacheUnit}.service"];
+      serviceConfig =
+        setupHardening
+        // {
+          Type = "oneshot";
+          RemainAfterExit = "yes";
+          RestrictAddressFamilies = ["AF_UNIX"];
+          ReadWritePaths = [
+            "-${domRoot}"
+            "-${domIpc}"
+          ];
+          ExecStartPre = [setupDomIpcCmd];
+          ExecStart = setupCmd;
+        };
+    };
+
+    ${sealUnit} = {
+      description = "Terrane network-less fs-verity sealer (${domCfg.domain})";
+      wantedBy = ["multi-user.target"];
+      after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service"];
+      requires = ["terrane-accounts.service" "${setupUnit}.service"];
+      partOf = ["${cacheUnit}.service"];
+      serviceConfig =
+        commonHardening
+        // {
+          Type = "simple";
+          User = "terrane-seal";
+          Group = "terrane-seal";
+          SupplementaryGroups = ["terrane-cache"];
+          PrivateNetwork = "yes";
+          RestrictAddressFamilies = ["AF_UNIX"];
+          ReadWritePaths = [
+            domRoot
+            domIpc
+          ];
+          Restart = "on-failure";
+          RestartSec = 2;
+        };
+      script = ''
+        exec ${pkgs.terrane}/bin/terrane-seal \
+          --socket ${lib.escapeShellArg "${domIpc}/seal.sock"} \
+          --root ${lib.escapeShellArg domRoot} \
+          --cache-uid 422
+      '';
+    };
+
+    ${cacheUnit} = {
+      description = "Terrane host content cache daemon (${domCfg.domain})";
+      wantedBy = ["multi-user.target"];
+      after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service" "${sealUnit}.service"];
+      requires = ["terrane-accounts.service" "${setupUnit}.service"];
+      bindsTo = ["${sealUnit}.service"];
+      partOf = ["${sealUnit}.service"];
+      serviceConfig =
+        commonHardening
+        // environmentFileConfig
+        // {
+          Type = "simple";
+          User = "terrane-cache";
+          Group = "terrane-cache";
+          UMask = "0007";
+          RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+          ReadWritePaths =
+            [
+              domRoot
+              domIpc
+            ]
+            ++ lib.optionals (cfg.storeKind == "directory") [localStorePath];
+          Restart = "on-failure";
+          RestartSec = 2;
+        }
+        // lib.optionalAttrs (domCfg.extraTiers != []) {
+          ReadOnlyPaths = domCfg.extraTiers;
+        }
+        // lib.optionalAttrs (cfg.storeKind == "directory") {
+          SupplementaryGroups = ["terraned"];
+        };
+      script = ''
+        exec ${pkgs.terrane}/bin/terrane-cached \
+          --socket ${lib.escapeShellArg "${domIpc}/cache.sock"} \
+          --sealer-socket ${lib.escapeShellArg "${domIpc}/seal.sock"} \
+          --root ${lib.escapeShellArg domRoot} \
+          --domain ${lib.escapeShellArg domCfg.domain} \
+          --limit-bytes ${toString domCfg.limit} \
+          --grace-secs ${toString domCfg.grace} \
+          --store ${lib.escapeShellArg cfg.storeLocation} \
+          --sealer-uid 423 \
+          --reader-uid 424${lib.optionalString ((options.aos ? sandbox) && config.aos.sandbox.enable) " \\\n          --reader-uid 0"}${domTierArgs}
+      '';
+    };
+  };
+
   tmpfilesLines =
     [
       "d ${cfg.ipcDir} 3770 terrane-cache terrane-cache - -"
     ]
+    ++ lib.optionals (domainCacheNames != []) [
+      "d ${cfg.ipcDir}/domains 3770 terrane-cache terrane-cache - -"
+      "d ${cfg.cache.directory}/domains 0750 terrane-cache terrane-cache - -"
+    ]
+    ++ lib.concatMap (slug: [
+      "d ${cfg.ipcDir}/domains/${slug} 3770 terrane-cache terrane-cache - -"
+      "d ${cfg.cache.directory}/domains/${slug} 0750 terrane-cache terrane-cache - -"
+    ])
+    domainCacheNames
     ++ lib.optionals (cfg.storeKind == "directory") [
       "d ${localStorePath} 2770 terraned terraned - -"
     ]
@@ -483,6 +634,42 @@ in {
         default = 422;
         description = "Nonzero ext4 project quota identifier bound to `cache.directory` during root pre-start setup.";
       };
+
+      domains = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.submodule {
+          options = {
+            domain = lib.mkOption {
+              type = lib.types.str;
+              description = "Disclosure domain name (`public` or `private/<name>`) served by this isolated `(terrane-cached, terrane-seal)` pair.";
+            };
+
+            limit = lib.mkOption {
+              type = lib.types.int;
+              default = 68719476736;
+              description = "Maximum domain host cache size in bytes.";
+            };
+
+            grace = lib.mkOption {
+              type = lib.types.int;
+              default = 600;
+              description = "Seconds an unleased domain cache entry is retained before eviction.";
+            };
+
+            projectId = lib.mkOption {
+              type = lib.types.int;
+              description = "Nonzero ext4 project quota identifier unique to this disclosure domain cache root.";
+            };
+
+            extraTiers = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [];
+              description = "Read-only local `--tier` directories dedicated exclusively to this domain (must never be shared across distinct domains).";
+            };
+          };
+        });
+        default = {};
+        description = "Per-domain isolated `(terrane-cached, terrane-seal)` daemon pairs keyed by slug (e.g. `public`, `private-team-a`), placing sockets under `<ipcDir>/domains/<slug>/{cache,seal}.sock` and roots under `<cache.directory>/domains/<slug>`.";
+      };
     };
 
     fuseMount = {
@@ -675,6 +862,38 @@ in {
       {
         assertion = !cfg.fuseMount.enable || cfg.fuseMount.leaseId == null || cfg.fuseMount.leaseId > 0;
         message = "aos.terrane.fuseMount.leaseId must be null or positive when fuseMount is enabled";
+      }
+      {
+        assertion = builtins.all isValidDomainCacheSlug domainCacheNames;
+        message = "every key in aos.terrane.cache.domains must be 1-63 lowercase ASCII letters, digits, or hyphens";
+      }
+      {
+        assertion = builtins.all (slug: isValidCacheDomainName cfg.cache.domains.${slug}.domain) domainCacheNames;
+        message = "every entry in aos.terrane.cache.domains must specify domain `public` or `private/<name>`";
+      }
+      {
+        assertion =
+          builtins.all (
+            slug:
+              cfg.cache.domains.${slug}.limit
+              > 0
+              && cfg.cache.domains.${slug}.grace >= 0
+              && cfg.cache.domains.${slug}.projectId > 0
+          )
+          domainCacheNames;
+        message = "every entry in aos.terrane.cache.domains requires positive limit, non-negative grace, and positive projectId";
+      }
+      {
+        assertion = builtins.length (lib.unique domainCacheProjectIds) == builtins.length domainCacheProjectIds;
+        message = "every domain cache in aos.terrane.cache.domains must use a distinct ext4 projectId";
+      }
+      {
+        assertion = builtins.all isCleanAbsolutePath domainCacheAllTiers;
+        message = "every extraTier path in aos.terrane.cache.domains must be a clean absolute path";
+      }
+      {
+        assertion = builtins.length (lib.unique domainCacheAllTiers) == builtins.length domainCacheAllTiers;
+        message = "distinct domains in aos.terrane.cache.domains must never share --tier directories";
       }
     ];
 
@@ -941,6 +1160,9 @@ in {
           '';
         };
       })
+      (lib.mkIf (domainCacheNames != []) (
+        lib.mkMerge (map (slug: mkDomainCacheServices slug cfg.cache.domains.${slug}) domainCacheNames)
+      ))
       (lib.mkIf cfg.fuseMount.enable {
         terrane-fuse = {
           description = "Terrane read-only FUSE server";

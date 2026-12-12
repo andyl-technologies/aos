@@ -1,0 +1,25 @@
+[package]
+name = "terrane-catalog"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Terrane WAL, L1 labeled multimap, provenance router, Nix and REAPI catalogs, and cross-domain promotion"
+
+[dependencies]
+blake3.workspace = true
+serde.workspace = true
+sha2.workspace = true
+terrane-authz.workspace = true
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-nar.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
