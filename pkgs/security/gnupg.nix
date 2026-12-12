@@ -22,6 +22,7 @@
 }: let
   version = "2.5.22";
   mkCcForBuild = import ../build-support/_builders/_cc-for-build.nix;
+  mkGpgrtConfig = import ../build-support/_builders/_gpgrt-config.nix;
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 in
   mkAutotoolsPackage {
@@ -187,15 +188,11 @@ in
           # The installed config helpers are target shell scripts. Run the
           # common gpgrt-config entry point with the native configure shell
           # and resolve every target library through its .pc metadata.
-          cat > .aos-build-tools/gpgrt-config <<EOF
-          #!$CONFIG_SHELL
-          exec "$CONFIG_SHELL" ${libgpg-error}/bin/gpgrt-config "\$@"
-          EOF
-          chmod +x .aos-build-tools/gpgrt-config
-          export GPGRT_CONFIG="$PWD/.aos-build-tools/gpgrt-config"
-          export PKG_CONFIG_LIBDIR=
-          export PKG_CONFIG_PATH="${libgpg-error}/lib/pkgconfig:${libgcrypt}/lib/pkgconfig:${libassuan}/lib/pkgconfig:${libksba}/lib/pkgconfig:${npth}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        '')
+        ''
+        + mkGpgrtConfig {
+          inherit libgpg-error;
+          pkgConfigDeps = [libgpg-error libgcrypt libassuan libksba npth];
+        })
       + ''
         export CPPFLAGS="-I${libusb1}/include/libusb-1.0 ''${CPPFLAGS:-}"
       '';

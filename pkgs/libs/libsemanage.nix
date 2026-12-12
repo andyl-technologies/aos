@@ -12,10 +12,11 @@
   libselinux,
   audit,
 }: let
-  version = "3.11";
+  mkSelinuxComponent = import ../security/_selinux-component.nix {
+    inherit lib mkDerivation fetchurl gnumake;
+  };
 in
-  mkDerivation {
-    platformSupport = lib.packagePlatform.presets.linuxPublic;
+  mkSelinuxComponent {
     pname = "libsemanage";
     smokeTest = lib.qualification.commandProbe {
       "primary" = {
@@ -95,17 +96,7 @@ in
       };
     };
 
-    inherit version;
-
-    src = fetchurl {
-      urls = [
-        "https://github.com/SELinuxProject/selinux/releases/download/${version}/selinux-${version}.tar.gz"
-      ];
-      hash = "sha256-a21Hqw81/hwJvaDGKCHI2XoMvn9ulASzON973gGCxPQ=";
-    };
-
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
       bison
       flex
@@ -116,36 +107,17 @@ in
       libselinux
       audit
     ];
-    propagatedDeps = [];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd selinux-${version}/libsemanage
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make PREFIX=$out SHLIBDIR=$out/lib \
-            CFLAGS="-I${libsepol}/include -I${libselinux}/include -I${audit}/include -I${bzip2}/include" \
-            LDFLAGS="-L${libsepol}/lib -L${libselinux}/lib -L${audit}/lib -L${bzip2}/lib" \
-            -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install PREFIX=$out SHLIBDIR=$out/lib SYSCONFDIR=$out/etc
-        '';
-      }
+    cflagsDeps = [
+      libsepol
+      libselinux
+      audit
+      bzip2
     ];
+    makeFlags = ["SHLIBDIR=$out/lib"];
+    installFlags = ["SYSCONFDIR=$out/etc"];
 
     meta = {
       description = "libsemanage — SELinux policy management library";
-      homepage = "https://github.com/SELinuxProject/selinux";
       license = "LGPL-2.1-or-later";
     };
   }

@@ -1,11 +1,10 @@
 ##! ruby — Ruby programming language
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
   buildPackages,
-  gnumake,
   pkg-config,
   rust,
   openssl,
@@ -35,7 +34,7 @@
     + " tool/runruby.rb --extout=.ext --\""
   );
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "ruby";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -71,7 +70,7 @@ in
     };
 
     buildDeps =
-      [gnumake pkg-config rustForBuild buildPackages.glibc-locales]
+      [pkg-config rustForBuild buildPackages.glibc-locales]
       ++ lib.optionals isSupportedCross [buildPackages.ruby]
       ++ lib.optionals isDarwinCross [buildPackages.gawk buildPackages.darwinCctoolsLinker];
     runtimeDeps = [
@@ -87,111 +86,91 @@ in
     ];
     propagatedDeps = [openssl zlib libyaml gdbm libffi readline];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd ruby-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString isSupportedCross ''
-            # Ruby executes its source generators on the build machine. YJIT
-            # still needs Rust to emit the target architecture's static library.
-            export BASERUBY=${buildPackages.ruby}/bin/ruby
-            mkdir -p .aos-build-tools
-            cat > .aos-build-tools/rustc-for-target <<'EOF'
-            #!${buildPackages.bash}/bin/bash
-            exec ${rustForBuild}/bin/rustc --target=${stdenv.hostPlatform.config} "$@"
-            EOF
-            chmod +x .aos-build-tools/rustc-for-target
-            export RUSTC="$PWD/.aos-build-tools/rustc-for-target"
-          ''
-          + lib.optionalString isDarwinCross ''
-            # The archive filter executes on Linux. YJIT also needs Mach-O
-            # relocatable linking, which ld64.lld does not implement.
-            sed -i '1c\#!${buildPackages.bash}/bin/bash' tool/darwin-ar
-            grep -Fq '$(CC) -nodefaultlibs -r -o $@' defs/jit.mk
-            sed -i \
-              's|$(CC) -nodefaultlibs -r -o $@|${buildPackages.darwinCctoolsLinker}/bin/aarch64-apple-darwin-ld -arch ${darwinArchitecture} -r -o $@|' \
-              defs/jit.mk
+    dontDisableStatic = true;
 
-            # Runtime and propagated dependencies share runpaths. Ruby's
-            # configure treats linker diagnostics as a failed probe, so emit
-            # each runpath once while retaining every distinct dependency.
-            NIX_LDFLAGS=$(printf '%s\n' "$NIX_LDFLAGS" | ${buildPackages.gawk}/bin/awk '{
-              for (i = 1; i <= NF; i++) {
-                if ($i ~ /^-Wl,-rpath,/ && seen[$i]++) continue
-                printf "%s ", $i
-              }
-            }')
-            export NIX_LDFLAGS
-          ''
-          + ''
-            ./configure $configureFlags \
-              --prefix="$out" \
-              --enable-shared \
-              --enable-yjit \
-              --with-openssl-dir=${openssl} \
-              --with-gdbm-dir=${gdbm} \
-              --with-libyaml-dir=${libyaml} \
-              --with-libffi-dir=${libffi} \
-              --with-readline-dir=${readline}
-          '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        # Darwin execution qualification is deferred; a Linux builder cannot
-        # run its interpreter or extension suite. Retain Linux runtime checks.
-        script = lib.optionalString (!isDarwinCross) ''
-          export LOCPATH=${buildPackages.glibc-locales}/lib/locale
-          export LC_ALL=C.UTF-8
-          check_cores=$NIX_BUILD_CORES
-          if [ "$check_cores" -gt 16 ]; then check_cores=16; fi
-          # The full test-all target requires mutable ownership, set-id mode,
-          # and network-service behavior that the Nix build sandbox forbids.
-          # Ruby's core test target exercises the interpreter and native
-          # extensions without those host integration assumptions.
-          ${lib.optionalString isLinuxCross ''
-            # Cross builds use BASERUBY for generators, but the basic suite
-            # also invokes the target miniruby executable directly.
-            make -j"$check_cores" miniruby
-          ''}make -j"$check_cores" test${crossTestFlags}
-        '';
-      }
-      {
-        name = "install";
-        script =
-          ''
-            make install
-          ''
-          + lib.optionalString (!isDarwinCross) ''
-            "$out/bin/ruby" -ropenssl -rzlib -rpsych -e \
-              'abort unless RUBY_VERSION == "${version}"'
-          ''
-          + ''
-            # Bundled gems leave build logs and objects that retain compiler
-            # paths even though Ruby never needs them at runtime.
-            find "$out/lib/ruby/gems" -type f \
-              \( -name '*.o' -o -name 'mkmf.log' \) -delete
+    preConfigure =
+      lib.optionalString isSupportedCross ''
+        # Ruby executes its source generators on the build machine. YJIT
+        # still needs Rust to emit the target architecture's static library.
+        export BASERUBY=${buildPackages.ruby}/bin/ruby
+        mkdir -p .aos-build-tools
+        cat > .aos-build-tools/rustc-for-target <<'EOF'
+        #!${buildPackages.bash}/bin/bash
+        exec ${rustForBuild}/bin/rustc --target=${stdenv.hostPlatform.config} "$@"
+        EOF
+        chmod +x .aos-build-tools/rustc-for-target
+        export RUSTC="$PWD/.aos-build-tools/rustc-for-target"
+      ''
+      + lib.optionalString isDarwinCross ''
+        # The archive filter executes on Linux. YJIT also needs Mach-O
+        # relocatable linking, which ld64.lld does not implement.
+        sed -i '1c\#!${buildPackages.bash}/bin/bash' tool/darwin-ar
+        grep -Fq '$(CC) -nodefaultlibs -r -o $@' defs/jit.mk
+        sed -i \
+          's|$(CC) -nodefaultlibs -r -o $@|${buildPackages.darwinCctoolsLinker}/bin/aarch64-apple-darwin-ld -arch ${darwinArchitecture} -r -o $@|' \
+          defs/jit.mk
 
-            # RbConfig describes the compiler for future gem builds. Resolve it
-            # from the caller's PATH instead of pinning this build's toolchain.
-            compiler_bin_dir=''${CC%/*}
-            if [ "$compiler_bin_dir" != "$CC" ]; then
-              find "$out/lib/ruby" -type f -name rbconfig.rb \
-                -exec sed -i "s|$compiler_bin_dir/||g" {} +
-            fi
-          '';
-      }
+        # Runtime and propagated dependencies share runpaths. Ruby's
+        # configure treats linker diagnostics as a failed probe, so emit
+        # each runpath once while retaining every distinct dependency.
+        NIX_LDFLAGS=$(printf '%s\n' "$NIX_LDFLAGS" | ${buildPackages.gawk}/bin/awk '{
+          for (i = 1; i <= NF; i++) {
+            if ($i ~ /^-Wl,-rpath,/ && seen[$i]++) continue
+            printf "%s ", $i
+          }
+        }')
+        export NIX_LDFLAGS
+      '';
+
+    configureFlags = [
+      "--enable-shared"
+      "--enable-yjit"
+      "--with-openssl-dir=${openssl}"
+      "--with-gdbm-dir=${gdbm}"
+      "--with-libyaml-dir=${libyaml}"
+      "--with-libffi-dir=${libffi}"
+      "--with-readline-dir=${readline}"
     ];
+
+    # Darwin execution qualification is deferred; a Linux builder cannot
+    # run its interpreter or extension suite. Retain Linux runtime checks.
+    doCheck = !isDarwinCross;
+    doCrossCheck = !isDarwinCross;
+    checkPhase = ''
+      export LOCPATH=${buildPackages.glibc-locales}/lib/locale
+      export LC_ALL=C.UTF-8
+      check_cores=$NIX_BUILD_CORES
+      if [ "$check_cores" -gt 16 ]; then check_cores=16; fi
+      # The full test-all target requires mutable ownership, set-id mode,
+      # and network-service behavior that the Nix build sandbox forbids.
+      # Ruby's core test target exercises the interpreter and native
+      # extensions without those host integration assumptions.
+      ${lib.optionalString isLinuxCross ''
+        # Cross builds use BASERUBY for generators, but the basic suite
+        # also invokes the target miniruby executable directly.
+        make -j"$check_cores" miniruby
+      ''}make -j"$check_cores" test${crossTestFlags}
+    '';
+
+    postInstall =
+      lib.optionalString (!isDarwinCross) ''
+        "$out/bin/ruby" -ropenssl -rzlib -rpsych -e \
+          'abort unless RUBY_VERSION == "${version}"'
+      ''
+      + ''
+        # Bundled gems leave build logs and objects that retain compiler
+        # paths even though Ruby never needs them at runtime.
+        find "$out/lib/ruby/gems" -type f \
+          \( -name '*.o' -o -name 'mkmf.log' \) -delete
+
+        # RbConfig describes the compiler for future gem builds. Resolve it
+        # from the caller's PATH instead of pinning this build's toolchain.
+        compiler_bin_dir=''${CC%/*}
+        if [ "$compiler_bin_dir" != "$CC" ]; then
+          find "$out/lib/ruby" -type f -name rbconfig.rb \
+            -exec sed -i "s|$compiler_bin_dir/||g" {} +
+        fi
+      '';
 
     checks = {
       testing,

@@ -49,33 +49,7 @@
     sourceRoot = args.sourceRoot or null;
     postUnpack = args.postUnpack or "";
 
-    autotoolsUnpackPhase =
-      if unpackCmd == null
-      then mkUnpackPhase {inherit sourceRoot postUnpack;}
-      else {
-        name = "unpack";
-        script =
-          ''
-            ${unpackCmd}
-          ''
-          + (
-            if sourceRoot != null
-            then ''
-              cd ${sourceRoot}
-            ''
-            else ''
-              if [ -d source ]; then
-                cd source
-              else
-                ndirs=$(ls -d */ 2>/dev/null | wc -l)
-                if [ "$ndirs" -eq 1 ]; then
-                  cd "$(ls -d */)"
-                fi
-              fi
-            ''
-          )
-          + lib.optionalString (postUnpack != "") "\n${postUnpack}\n";
-      };
+    autotoolsUnpackPhase = mkUnpackPhase {inherit sourceRoot postUnpack unpackCmd;};
 
     configureCommand = builtins.concatStringsSep " " (
       [

@@ -9,10 +9,11 @@
   libsepol,
   libselinux,
 }: let
-  version = "3.11";
+  mkSelinuxComponent = import ./_selinux-component.nix {
+    inherit lib mkDerivation fetchurl gnumake;
+  };
 in
-  mkDerivation {
-    platformSupport = lib.packagePlatform.presets.linuxPublic;
+  mkSelinuxComponent {
     pname = "checkpolicy";
     smokeTest = lib.qualification.singleCommandProbe {
       primary = {
@@ -38,17 +39,7 @@ in
       };
     };
 
-    inherit version;
-
-    src = fetchurl {
-      urls = [
-        "https://github.com/SELinuxProject/selinux/releases/download/${version}/selinux-${version}.tar.gz"
-      ];
-      hash = "sha256-a21Hqw81/hwJvaDGKCHI2XoMvn9ulASzON973gGCxPQ=";
-    };
-
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       flex
       bison
     ];
@@ -56,30 +47,7 @@ in
       libsepol
       libselinux
     ];
-    propagatedDeps = [];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd selinux-${version}/checkpolicy
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make PREFIX=$out BINDIR=$out/bin \
-            -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install PREFIX=$out BINDIR=$out/bin
-        '';
-      }
-    ];
+    makeFlags = ["BINDIR=$out/bin"];
 
     checks = {
       testing,
@@ -122,7 +90,6 @@ in
 
     meta = {
       description = "checkpolicy — SELinux policy compiler (checkpolicy, checkmodule)";
-      homepage = "https://github.com/SELinuxProject/selinux";
       license = "GPL-2.0-or-later";
     };
   }
