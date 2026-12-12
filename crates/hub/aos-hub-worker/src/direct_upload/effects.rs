@@ -761,6 +761,81 @@ pub(super) async fn abort_one_with_signal(
     })
 }
 
+/// Inspects the `HybridDirectUpload` DO journal for any unknown `create-stage`
+/// outcome before SQL reaping claims or aborts the session (`UP-18`).
+///
+/// When an unknown `create-stage` effect has passed its arrival window on the
+/// journal clock and positive absence is confirmed on `DeploymentR2`, this
+/// settles the unknown create in the journal and returns
+/// [`DirectUploadReapFenceStatus::Allowed`]. Otherwise it fails closed with
+/// [`DirectUploadReapFenceStatus::FencedUnknownCreate`].
+///
+/// # Errors
+///
+/// Returns an error if the admission is invalid or if storage/journal reads fail.
+pub(crate) async fn inspect_reap_fence(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+) -> Result<aos_hub_db::storage_work::DirectUploadReapFenceStatus> {
+    let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+    admission.validate(&deployment)?;
+
+    let statuses = match storage::call(env, admission, Operation::InspectCreateStages).await {
+        Ok(Reply::CreateStages { statuses }) => statuses,
+        Ok(_) => anyhow::bail!("direct reap fence inspection reply invalid"),
+        Err(_) => {
+            // Journal was never admitted for this session: no create-stage
+            // attempt exists to fence SQL reaping.
+            return Ok(aos_hub_db::storage_work::DirectUploadReapFenceStatus::Allowed);
+        }
+    };
+
+    for status in statuses {
+        match journal::evaluate_create_stage_fence(&status) {
+            journal::CreateStageFenceDecision::SettledOrAbsent => {}
+            journal::CreateStageFenceDecision::Fenced { retry_after_unix } => {
+                return Ok(
+                    aos_hub_db::storage_work::DirectUploadReapFenceStatus::FencedUnknownCreate {
+                        retry_after_unix,
+                    },
+                );
+            }
+            journal::CreateStageFenceDecision::WindowElapsedNeedsAbsenceCheck {
+                operation_id,
+                nonce,
+            } => {
+                let placement = storage::placement(admission, status.placement_id)?;
+                let confirmed_absent = match &placement.physical {
+                    DirectPhysicalContext::DeploymentR2 { .. } => {
+                        let key = direct_staging_key(&admission.session_id, placement)?;
+                        managed::head(env, &key).await?.is_none()
+                    }
+                    DirectPhysicalContext::External { .. } => false,
+                };
+                if !confirmed_absent {
+                    return Ok(
+                        aos_hub_db::storage_work::DirectUploadReapFenceStatus::FencedUnknownCreate {
+                            retry_after_unix: None,
+                        },
+                    );
+                }
+                storage::call(
+                    env,
+                    admission,
+                    Operation::SettleUnknownCreateStage {
+                        placement_id: status.placement_id,
+                        operation_id,
+                        nonce,
+                    },
+                )
+                .await?;
+            }
+        }
+    }
+
+    Ok(aos_hub_db::storage_work::DirectUploadReapFenceStatus::Allowed)
+}
+
 /// Reaps an expired direct-upload session on the Worker side: retains abort in
 /// the DO journal, aborts open R2 multipart uploads, deletes materialized R2
 /// staging objects, releases `direct_guard` reservations, settles the DO journal,
@@ -769,9 +844,10 @@ pub(super) async fn abort_one_with_signal(
 ///
 /// # Errors
 ///
-/// Fails closed if the session is already committed, if a provider abort or
-/// staging deletion fails, if a `direct_guard` release fails, or if the journal
-/// cannot be marked settled.
+/// Fails closed if any placement's `create-stage` outcome remains unknown, if
+/// the session is already committed, if a provider abort or staging deletion
+/// fails, if a `direct_guard` release fails, or if the journal cannot be marked
+/// settled.
 pub(crate) async fn reap_expired_session(
     env: &Env,
     admission: &DirectUploadAdmission,
@@ -780,6 +856,14 @@ pub(crate) async fn reap_expired_session(
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let origin = env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string();
     admission.validate(&deployment)?;
+
+    ensure!(
+        matches!(
+            inspect_reap_fence(env, admission).await?,
+            aos_hub_db::storage_work::DirectUploadReapFenceStatus::Allowed
+        ),
+        "direct stage create outcome unknown"
+    );
 
     let original = storage::call(env, admission, Operation::ReadOriginal).await;
     let complete = match original {

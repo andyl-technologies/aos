@@ -76,7 +76,11 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
     );
     if matches!(
         turn.operation,
-        Operation::ReadPublication | Operation::NativeCommit { .. } | Operation::ReleaseAborted
+        Operation::ReadPublication
+            | Operation::NativeCommit { .. }
+            | Operation::ReleaseAborted
+            | Operation::CloseOrphan
+            | Operation::ReadClosure
     ) {
         return historical_metadata(env, state, &turn).await;
     }
@@ -131,6 +135,15 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
             native_reply_body,
             native_reply_signature,
         } => {
+            if let Some(closed) = read::<super::state::StoredClosureRecord>(
+                &storage,
+                &closed_session_key(&turn.admission.session_id)?,
+            )
+            .await?
+                && closed.is_closed()
+            {
+                anyhow::bail!("direct guard session reservation already closed");
+            }
             let owner = retained(&storage).await?;
             check_originals(&owner, &turn, &selected)?;
             ensure!(
@@ -219,6 +232,15 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
             }
         }
         Operation::ExternalFinalize => {
+            if let Some(closed) = read::<super::state::StoredClosureRecord>(
+                &storage,
+                &closed_session_key(&turn.admission.session_id)?,
+            )
+            .await?
+                && closed.is_closed()
+            {
+                anyhow::bail!("direct guard session reservation already closed");
+            }
             let owner = retained(&storage).await?;
             check_originals(&owner, &turn, &selected)?;
             let source = retained_source(env, &turn).await?;
@@ -268,7 +290,7 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Reply
                 record,
             })
         }
-        Operation::ReleaseAborted => {
+        Operation::ReleaseAborted | Operation::CloseOrphan | Operation::ReadClosure => {
             anyhow::bail!("direct metadata operation reached provider authority path")
         }
     }
@@ -366,18 +388,52 @@ async fn historical_metadata(env: &Env, state: &State, turn: &Turn) -> Result<Re
                 reply_signature,
             )
             .await?;
-            write(
-                &storage,
-                &closed_session_key(&owner.admission.session_id)?,
-                &true,
-            )
-            .await?;
+            let closed_at = latest_now()?;
+            let closure = super::state::GuardClosureRecord {
+                session_id: owner.admission.session_id.clone(),
+                logical_fingerprint: owner.admission.logical_fingerprint.clone(),
+                outcome: super::state::GuardClosureOutcome::Committed,
+                closed_at,
+                final_etag: Some(record.final_etag.clone()),
+                final_sha256: Some(record.sha256.clone()),
+                guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
+            };
+            let closed_key = closed_session_key(&owner.admission.session_id)?;
+            let existing_closure: Option<super::state::StoredClosureRecord> =
+                read(&storage, &closed_key).await?;
+            super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
+            write(&storage, &closed_key, &closure).await?;
             write(&storage, OWNER, &committed).await?;
             Ok(Reply::Acknowledged)
         }
         Operation::ReleaseAborted => {
-            release_aborted(env, &storage, turn, placement).await?;
+            release_aborted(env, &storage, turn, placement, latest_now()?).await?;
             Ok(Reply::Acknowledged)
+        }
+        Operation::CloseOrphan => {
+            close_orphan(env, &storage, turn, placement, latest_now()?).await?;
+            Ok(Reply::Acknowledged)
+        }
+        Operation::ReadClosure => {
+            let closed_key = closed_session_key(&turn.admission.session_id)?;
+            let closure = read::<super::state::StoredClosureRecord>(&storage, &closed_key)
+                .await?
+                .and_then(|stored| match stored {
+                    super::state::StoredClosureRecord::Record(record) => Some(record),
+                    super::state::StoredClosureRecord::LegacyBool(true) => {
+                        Some(super::state::GuardClosureRecord {
+                            session_id: turn.admission.session_id.clone(),
+                            logical_fingerprint: turn.admission.logical_fingerprint.clone(),
+                            outcome: super::state::GuardClosureOutcome::Aborted,
+                            closed_at: 0,
+                            final_etag: None,
+                            final_sha256: None,
+                            guard_incarnation: None,
+                        })
+                    }
+                    super::state::StoredClosureRecord::LegacyBool(false) => None,
+                });
+            Ok(Reply::Closure { closure })
         }
         _ => anyhow::bail!("direct historical route attempted provider dispatch"),
     }
@@ -461,9 +517,12 @@ async fn reserve(
         )
         .await?;
     }
-    let session_closed = read::<bool>(storage, &closed_session_key(&turn.admission.session_id)?)
-        .await?
-        .unwrap_or(false);
+    let session_closed = read::<super::state::StoredClosureRecord>(
+        storage,
+        &closed_session_key(&turn.admission.session_id)?,
+    )
+    .await?
+    .is_some_and(|stored| stored.is_closed());
     let decision = super::state::evaluate_reserve(
         existing.as_ref(),
         &turn.admission.session_id,
@@ -909,6 +968,7 @@ async fn release_aborted(
     storage: &Storage,
     turn: &Turn,
     placement: &DirectPlacement,
+    closed_at: u64,
 ) -> Result<()> {
     ensure!(
         turn.complete.session.session_id == turn.admission.session_id
@@ -933,17 +993,90 @@ async fn release_aborted(
     }
     let existing: Option<Reservation> = read(storage, OWNER).await?;
     let closed_key = closed_session_key(&turn.admission.session_id)?;
+    let existing_closure: Option<super::state::StoredClosureRecord> =
+        read(storage, &closed_key).await?;
+    let closure = super::state::GuardClosureRecord {
+        session_id: turn.admission.session_id.clone(),
+        logical_fingerprint: turn.admission.logical_fingerprint.clone(),
+        outcome: super::state::GuardClosureOutcome::Aborted,
+        closed_at,
+        final_etag: None,
+        final_sha256: None,
+        guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
+    };
+    super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
     if let Some(owner) = existing {
         if owner.admission.session_id == turn.admission.session_id {
             let released = owner.release_aborted(&turn.complete.session)?;
-            write(storage, &closed_key, &true).await?;
+            write(storage, &closed_key, &closure).await?;
             write(storage, OWNER, &released).await?;
             return Ok(());
         }
     }
     // Session never reserved (or was already superseded after release): still
-    // close its book so a late Reserve for this aborted session is refused.
-    write(storage, &closed_key, &true).await
+    // close its book with a structured closure record so a late Reserve is refused.
+    write(storage, &closed_key, &closure).await
+}
+
+/// Closes a guard book whose SQL row was forgotten by a database restore as
+/// `Orphaned`, freeing the final key while persisting permanent closure history (`UP-17` / `UP-21`).
+async fn close_orphan(
+    env: &Env,
+    storage: &Storage,
+    turn: &Turn,
+    placement: &DirectPlacement,
+    closed_at: u64,
+) -> Result<()> {
+    ensure!(
+        turn.complete.session.session_id == turn.admission.session_id
+            && turn.complete.session.logical_fingerprint == turn.admission.logical_fingerprint,
+        "direct guard orphan close session differs"
+    );
+    recover_known_pending(storage).await?;
+    ensure!(
+        read::<Effect>(storage, "direct-guard/pending/v1")
+            .await?
+            .is_none(),
+        "direct guard provider effect remains unknown"
+    );
+    if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
+        crate::external_object::check_direct_available(
+            env,
+            storage,
+            &turn.admission,
+            turn.placement_id,
+        )
+        .await?;
+    }
+    let existing: Option<Reservation> = read(storage, OWNER).await?;
+    let closed_key = closed_session_key(&turn.admission.session_id)?;
+    let existing_closure: Option<super::state::StoredClosureRecord> =
+        read(storage, &closed_key).await?;
+    let (final_etag, final_sha256) = existing
+        .as_ref()
+        .filter(|owner| owner.admission.session_id == turn.admission.session_id)
+        .and_then(|owner| owner.final_record.as_ref())
+        .map(|record| (Some(record.final_etag.clone()), Some(record.sha256.clone())))
+        .unwrap_or((None, None));
+    let closure = super::state::GuardClosureRecord {
+        session_id: turn.admission.session_id.clone(),
+        logical_fingerprint: turn.admission.logical_fingerprint.clone(),
+        outcome: super::state::GuardClosureOutcome::Orphaned,
+        closed_at,
+        final_etag,
+        final_sha256,
+        guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
+    };
+    super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
+    if let Some(owner) = existing
+        && owner.admission.session_id == turn.admission.session_id
+    {
+        let released = owner.release_orphan(&turn.complete.session)?;
+        write(storage, &closed_key, &closure).await?;
+        write(storage, OWNER, &released).await?;
+        return Ok(());
+    }
+    write(storage, &closed_key, &closure).await
 }
 
 #[derive(Serialize, Deserialize)]

@@ -36,13 +36,19 @@ mod commit;
 mod inline;
 mod load;
 mod reaper;
+mod restore;
 
 pub use baseline::DirectBaselineRetention;
 pub use commit::DirectCommit;
 use commit::validate_final_guards;
 pub use inline::*;
 pub use reaper::{
-    DEFAULT_REAP_LEASE_SECONDS, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE,
+    DEFAULT_REAP_LEASE_SECONDS, DIRECT_UPLOAD_STAGING_LEAK_KEY_PREFIX, DirectUploadStagingLeak,
+    ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE,
+};
+pub use restore::{
+    DirectUploadGuardBookOutcome, DirectUploadRestoreAction,
+    RESTORE_ADOPTED_DIRECT_COMMIT_KEY_PREFIX,
 };
 
 /// Default promotion deadline window (5 minutes) stored on a `promoting`
@@ -373,7 +379,14 @@ impl Database {
         validate_complete(&record.admission, intent, deployment)?;
         if let Some(original) = &record.complete_intent {
             ensure!(
-                original == intent,
+                original == intent
+                    && record.abort_intent.is_none()
+                    && !matches!(
+                        record.state,
+                        DirectSessionState::Aborting
+                            | DirectSessionState::BlockedUnknown
+                            | DirectSessionState::Aborted
+                    ),
                 DirectUploadRefusal {
                     code: DirectItemErrorCode::Conflict
                 }

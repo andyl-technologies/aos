@@ -77,6 +77,26 @@ pub(crate) enum Operation {
     ReadAbort,
     ReadOriginal,
     MarkSettled,
+    /// Inspects every placement's `create-stage` effect status against the
+    /// journal's monotonic turn clock (`UP-18`).
+    InspectCreateStages,
+    /// Settles an unknown `create-stage` effect as not-created after its
+    /// arrival window has elapsed and positive absence was confirmed (`UP-18`).
+    SettleUnknownCreateStage {
+        placement_id: WireInteger,
+        operation_id: String,
+        nonce: String,
+    },
+    /// Records a durable sized staging leak for later background sweeping (`UP-8` / `UP-19`).
+    RecordStagingLeak {
+        leak: journal::StagingLeakRecord,
+    },
+    /// Lists all staging leak records retained by this journal (`UP-19`).
+    ListStagingLeaks,
+    /// Marks a recorded staging leak as swept after positive provider removal (`UP-19`).
+    MarkStagingLeakSwept {
+        placement_id: WireInteger,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +118,12 @@ pub(crate) enum Reply {
     Original {
         admission: DirectUploadAdmission,
         complete: Option<DirectCompleteRequest>,
+    },
+    CreateStages {
+        statuses: Vec<journal::CreateStageInspection>,
+    },
+    StagingLeaks {
+        leaks: Vec<journal::StagingLeakRecord>,
     },
 }
 
@@ -161,17 +187,19 @@ impl DurableObject for HybridDirectUpload {
             Ok(Some(_))
         );
         // Fail closed on storage read errors: never delete storage when we
-        // cannot prove zero pending/unknown effects.
+        // cannot prove zero pending/unknown effects and zero unswept leaks.
         let pending_effects = count_pending_effects(&storage, false).await.unwrap_or(1);
+        let unswept_leaks = count_unswept_leaks(&storage).await.unwrap_or(1);
         let Ok(now) = u64::try_from(aos_hub_model::clock::now_unix_secs()) else {
             return Response::error("direct upload cleanup clock unavailable", 500);
         };
-        match journal::evaluate_cleanup_alarm(
+        match journal::evaluate_cleanup_alarm_with_leaks(
             now,
             cleanup_at,
             admission_expires_at,
             settled,
             pending_effects,
+            unswept_leaks,
         ) {
             journal::CleanupAlarmAction::Ignore => Response::ok("ignored"),
             journal::CleanupAlarmAction::Reschedule { delay_seconds } => {
@@ -356,7 +384,7 @@ impl HybridDirectUpload {
                     has_terminal_receipt,
                 )?;
                 let original = existing.unwrap_or_else(|| effect.clone());
-                let (next, terminal) = original.begin(&effect, &nonce)?;
+                let (next, terminal) = original.begin_at(&effect, &nonce, Some(effective_now))?;
                 if terminal.is_none() {
                     let is_same_attempt =
                         original.pending_attempt.as_deref() == Some(nonce.as_str());
@@ -373,6 +401,7 @@ impl HybridDirectUpload {
                                 &Some(journal::PendingMutation {
                                     operation_id: effect.operation_id.clone(),
                                     nonce,
+                                    dispatched_at: Some(effective_now),
                                 }),
                             )?;
                         }
@@ -444,21 +473,29 @@ impl HybridDirectUpload {
                 Ok(Reply::Acknowledged)
             }
             Operation::Register { part } => {
-                ensure!(
-                    pending
-                        .read::<DirectAbortRequest>("abort/v1")
-                        .await?
-                        .is_none(),
-                    "direct abort already retained"
-                );
-                ensure!(
-                    pending
-                        .read::<DirectCompleteRequest>("complete/v1")
-                        .await?
-                        .is_none(),
-                    "direct grants frozen"
-                );
+                let settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
+                let has_abort = pending
+                    .read::<DirectAbortRequest>("abort/v1")
+                    .await?
+                    .is_some();
+                let has_complete = pending
+                    .read::<DirectCompleteRequest>("complete/v1")
+                    .await?
+                    .is_some();
                 let placement = placement(admission, part.placement.placement_id)?;
+                let create_id = super::verification::step_id(
+                    admission,
+                    placement.placement_id,
+                    &admission.intent.client_operation_id,
+                    "create-stage",
+                )?;
+                let create_stage: Option<Effect> = pending.read(&effect_key(&create_id)?).await?;
+                journal::check_register_allowed(
+                    settled,
+                    has_abort,
+                    has_complete,
+                    create_stage.as_ref(),
+                )?;
                 part.part.validate(&admission.intent)?;
                 ensure!(
                     part.session.session_id == admission.session_id
@@ -528,6 +565,21 @@ impl HybridDirectUpload {
                     complete.manifests.len() == admission.placements.len(),
                     "direct Complete required set incomplete"
                 );
+                let mut create_stages = Vec::with_capacity(admission.placements.len());
+                for placement in &admission.placements {
+                    let create_id = super::verification::step_id(
+                        admission,
+                        placement.placement_id,
+                        &admission.intent.client_operation_id,
+                        "create-stage",
+                    )?;
+                    let create_stage: Option<Effect> =
+                        pending.read(&effect_key(&create_id)?).await?;
+                    create_stages.push(create_stage);
+                }
+                let create_refs: Vec<Option<&Effect>> =
+                    create_stages.iter().map(Option::as_ref).collect();
+                journal::check_freeze_create_stages_settled(&create_refs)?;
                 for (manifest, placement) in complete.manifests.iter().zip(&admission.placements) {
                     ensure!(
                         manifest.placement == placement.public_ref(deployment)?
@@ -597,6 +649,134 @@ impl HybridDirectUpload {
                 }
                 Ok(Reply::Parts { parts })
             }
+            Operation::InspectCreateStages => {
+                let mut statuses = Vec::with_capacity(admission.placements.len());
+                for placement in &admission.placements {
+                    let create_id = super::verification::step_id(
+                        admission,
+                        placement.placement_id,
+                        &admission.intent.client_operation_id,
+                        "create-stage",
+                    )?;
+                    let effect: Option<Effect> = pending.read(&effect_key(&create_id)?).await?;
+                    statuses.push(journal::CreateStageInspection {
+                        placement_id: placement.placement_id,
+                        operation_id: create_id,
+                        pending_nonce: effect
+                            .as_ref()
+                            .and_then(|item| item.pending_attempt.clone()),
+                        dispatched_at: effect.as_ref().and_then(|item| item.dispatched_at),
+                        has_terminal: effect.as_ref().is_some_and(|item| item.terminal.is_some()),
+                        journal_now: effective_now,
+                    });
+                }
+                Ok(Reply::CreateStages { statuses })
+            }
+            Operation::SettleUnknownCreateStage {
+                placement_id,
+                operation_id,
+                nonce,
+            } => {
+                placement(admission, placement_id)?;
+                let expected_id = super::verification::step_id(
+                    admission,
+                    placement_id,
+                    &admission.intent.client_operation_id,
+                    "create-stage",
+                )?;
+                ensure!(
+                    operation_id == expected_id,
+                    "direct effect identity invalid"
+                );
+                let key = effect_key(&operation_id)?;
+                let effect: Effect = pending
+                    .read(&key)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("direct dispatched effect absent"))?;
+                let inspection = journal::CreateStageInspection {
+                    placement_id,
+                    operation_id: operation_id.clone(),
+                    pending_nonce: effect.pending_attempt.clone(),
+                    dispatched_at: effect.dispatched_at,
+                    has_terminal: effect.terminal.is_some(),
+                    journal_now: effective_now,
+                };
+                match journal::evaluate_create_stage_fence(&inspection) {
+                    journal::CreateStageFenceDecision::WindowElapsedNeedsAbsenceCheck {
+                        nonce: expected_nonce,
+                        ..
+                    } => {
+                        ensure!(expected_nonce == nonce, "direct effect attempt differs");
+                    }
+                    journal::CreateStageFenceDecision::SettledOrAbsent => {
+                        return Ok(Reply::Acknowledged);
+                    }
+                    journal::CreateStageFenceDecision::Fenced { .. } => {
+                        anyhow::bail!("direct stage create outcome unknown");
+                    }
+                }
+                let settled =
+                    effect.finish(&nonce, serde_json::json!({ "kind": "not_created" }))?;
+                pending.write(&key, &settled)?;
+                let active_pending = pending
+                    .read::<Option<journal::PendingMutation>>(PENDING)
+                    .await?
+                    .flatten();
+                if active_pending
+                    .as_ref()
+                    .is_some_and(|active| active.operation_id == operation_id)
+                {
+                    pending.write(PENDING, &Option::<journal::PendingMutation>::None)?;
+                }
+                Ok(Reply::Acknowledged)
+            }
+            Operation::RecordStagingLeak { leak } => {
+                let target = placement(admission, leak.placement_id)?;
+                let expected_key = direct_staging_key(&admission.session_id, target)?;
+                ensure!(
+                    leak.staging_key == expected_key
+                        && leak.leaked_bytes == admission.intent.byte_size
+                        && leak.swept_at.is_none()
+                        && !leak.reason.is_empty()
+                        && leak.reason.len() <= 64,
+                    "direct staging leak record invalid"
+                );
+                let key = staging_leak_key(leak.placement_id);
+                if let Some(existing) = pending.read::<journal::StagingLeakRecord>(&key).await? {
+                    ensure!(
+                        existing.placement_id == leak.placement_id
+                            && existing.staging_key == leak.staging_key
+                            && existing.leaked_bytes == leak.leaked_bytes,
+                        "direct staging leak record changed"
+                    );
+                } else {
+                    pending.write(&key, &leak)?;
+                }
+                Ok(Reply::Acknowledged)
+            }
+            Operation::ListStagingLeaks => {
+                let mut leaks = Vec::new();
+                for placement in &admission.placements {
+                    let key = staging_leak_key(placement.placement_id);
+                    if let Some(leak) = pending.read::<journal::StagingLeakRecord>(&key).await? {
+                        leaks.push(leak);
+                    }
+                }
+                Ok(Reply::StagingLeaks { leaks })
+            }
+            Operation::MarkStagingLeakSwept { placement_id } => {
+                placement(admission, placement_id)?;
+                let settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
+                let key = staging_leak_key(placement_id);
+                let mut leak = pending
+                    .read::<journal::StagingLeakRecord>(&key)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("direct staging leak absent"))?;
+                journal::check_sweep_allowed(settled, &leak, effective_now)?;
+                leak.swept_at = Some(WireInteger::new(effective_now));
+                pending.write(&key, &leak)?;
+                Ok(Reply::Acknowledged)
+            }
         }
     }
 }
@@ -657,6 +837,34 @@ async fn count_pending_effects(storage: &Storage, mutations_only: bool) -> Resul
 
 fn part_key(placement_id: WireInteger, part: u32) -> String {
     format!("part/v1/{}/{part:05}", placement_id.get())
+}
+
+fn staging_leak_key(placement_id: WireInteger) -> String {
+    format!("staging-leak/v1/{}", placement_id.get())
+}
+
+async fn count_unswept_leaks(storage: &Storage) -> Result<usize> {
+    let page = storage
+        .list_with_options(ListOptions::new().prefix("staging-leak/v1/"))
+        .await?;
+    let entries = js_sys::try_iter(&page.entries())
+        .map_err(|_| anyhow::anyhow!("direct staging leak page iteration failed"))?
+        .ok_or_else(|| anyhow::anyhow!("direct staging leak page not iterable"))?;
+    let mut unswept = 0usize;
+    for entry in entries {
+        let entry = js_sys::Array::from(
+            &entry.map_err(|_| anyhow::anyhow!("direct staging leak entry iteration failed"))?,
+        );
+        let raw = entry
+            .get(1)
+            .as_string()
+            .ok_or_else(|| anyhow::anyhow!("direct staging leak malformed"))?;
+        let leak: journal::StagingLeakRecord = serde_json::from_str(&raw)?;
+        if leak.swept_at.is_none() {
+            unswept = unswept.saturating_add(1);
+        }
+    }
+    Ok(unswept)
 }
 
 async fn load_all_parts(

@@ -342,6 +342,12 @@ pub enum StorageWorkOperation {
         /// Deterministic abort operation identifier for the reap pass.
         abort_operation_id: String,
     },
+    /// Inspects the `HybridDirectUpload` DO journal for an unknown `create-stage`
+    /// outcome before SQL reaping claims the session (`UP-18`).
+    CheckDirectUploadReapFence {
+        /// Exact frozen admission record from Native SQL.
+        admission: crate::direct_upload::DirectUploadAdmission,
+    },
     /// Removes one SQL-reviewed object only while its provider identity matches.
     DeleteIfMatches {
         /// Exact surface-relative object path frozen by the deletion claim.
@@ -568,7 +574,8 @@ impl StorageWorkOperation {
             | Self::InspectOciRange { .. }
             | Self::HashOciRange { .. }
             | Self::VerifyPreparedGitIndex { .. }
-            | Self::CreateMultipart { .. } => None,
+            | Self::CreateMultipart { .. }
+            | Self::CheckDirectUploadReapFence { .. } => None,
         }
     }
 
@@ -623,6 +630,7 @@ impl StorageWorkOperation {
             | Self::DeleteDirectStaging { .. }
             | Self::DeleteProbe { .. }
             | Self::ReapDirectUpload { .. } => &["delete"],
+            Self::CheckDirectUploadReapFence { .. } => &["read"],
         }
     }
 
@@ -656,6 +664,7 @@ impl StorageWorkOperation {
             Self::DeleteOciStaging { .. } => "delete_oci_staging",
             Self::DeleteDirectStaging { .. } => "delete_direct_staging",
             Self::ReapDirectUpload { .. } => "reap_direct_upload",
+            Self::CheckDirectUploadReapFence { .. } => "check_direct_upload_reap_fence",
             Self::DeleteIfMatches { .. } => "delete_if_matches",
             Self::PutMetadata { .. } => "put_metadata",
             Self::VerifyPreparedGitIndex { .. } => "verify_prepared_git_index_v1",
@@ -856,6 +865,9 @@ pub enum StorageWorkOutcome {
         /// Existing immutable closure, when selected by the protected executor.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guarded_source: Option<protected_inspection::ProtectedInspectionSource>,
+        /// Monotonic guard incarnation observed alongside this HEAD (`EFF-6`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_incarnation: Option<u64>,
     },
     /// One ordered provider listing page.
     ListPage {
@@ -977,6 +989,11 @@ pub enum StorageWorkOutcome {
         #[serde(default)]
         external_open_uploads: Vec<(u64, String)>,
     },
+    /// Worker inspected a direct-upload DO journal's `create-stage` reap fence (`UP-18`).
+    DirectUploadReapFence {
+        /// Whether SQL reaping is allowed to claim and abort this session now.
+        status: DirectUploadReapFenceStatus,
+    },
     /// The object guard removed the exact reviewed provider identity.
     ObjectDeleted {
         /// Strong ETag matched before the serialized deletion.
@@ -1002,6 +1019,24 @@ pub enum StorageWorkOutcome {
     MultipartAborted {
         /// Whether staging was removed, absent, or possibly already completed.
         outcome: aos_hub_model::storage::MultipartAbortOutcome,
+    },
+}
+
+/// Result of inspecting a hybrid `HybridDirectUpload` DO journal for an
+/// unknown `create-stage` outcome before SQL reaping claims the session (`UP-18`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectUploadReapFenceStatus {
+    /// No unknown `create-stage` effect blocks SQL reaping (either settled,
+    /// confirmed absent past its arrival window, or never admitted).
+    Allowed,
+    /// At least one placement's `create-stage` outcome remains unknown; SQL
+    /// reaping must NOT claim or abort the session until settled.
+    FencedUnknownCreate {
+        /// Earliest Unix timestamp when positive absence may settle the create,
+        /// if a dispatch timestamp was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_unix: Option<u64>,
     },
 }
 
@@ -1534,6 +1569,11 @@ impl StorageWorkPlan {
                 if admission.validate(&self.deployment_id).is_err()
                     || !crate::direct_upload::valid_direct_digest(abort_operation_id)
                 {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
+            StorageWorkOperation::CheckDirectUploadReapFence { admission } => {
+                if admission.validate(&self.deployment_id).is_err() {
                     return Err(StorageWorkError::InvalidPlan);
                 }
             }

@@ -6,14 +6,14 @@
 //! producer closure; versioned reads require actual version/ETag/size discovery
 //! and exact conditional responses. Both emit bounded storage-local parser DTOs.
 
-use anyhow::{ensure, Context as _, Result};
-use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::storage_work::StorageBindingPublication;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkPlan;
 use aos_hub_db::storage_work::StorageWorkResult;
+use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
 use aos_hub_service::fetch::StreamedRead;
 use aos_hub_service::fetch::SurfaceFetch;
 use base64::Engine as _;
@@ -21,7 +21,7 @@ use sha2::{Digest as _, Sha256};
 use worker::{Env, ResponseBody};
 
 use super::super::{
-    config::{configured, Config},
+    config::{Config, configured},
     copy::{
         self,
         config::Domain,
@@ -174,6 +174,7 @@ async fn execute_with_control(
                     StorageWorkOutcome::Head {
                         object: identity,
                         guarded_source: None,
+                        guard_incarnation: None,
                     },
                     0,
                 )));
@@ -206,6 +207,7 @@ async fn execute_with_control(
                 StorageWorkOutcome::Head {
                     object: identity,
                     guarded_source: Some(guarded),
+                    guard_incarnation: None,
                 },
                 0,
             )

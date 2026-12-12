@@ -23,6 +23,45 @@ type ObjectLock = tokio::sync::Mutex<()>;
 static OBJECT_LOCKS: LazyLock<Mutex<std::collections::BTreeMap<PathBuf, Weak<ObjectLock>>>> =
     LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
+static OBJECT_INCARNATIONS: LazyLock<Mutex<std::collections::BTreeMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
+
+/// Returns the current monotonic in-process incarnation counter for `canonical` (`EFF-5`).
+pub(crate) fn current_incarnation(canonical: &Path) -> u64 {
+    OBJECT_INCARNATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(canonical)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Advances and returns the monotonic in-process incarnation counter for `canonical`
+/// after a visible write or delete completes (`EFF-5`).
+pub(crate) fn bump_incarnation(canonical: &Path) -> u64 {
+    let mut map = OBJECT_INCARNATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = map.entry(canonical.to_path_buf()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
+/// Computes the filesystem object incarnation token (`fs-{dev}-{ino}-{len}-{mtime}-{mtime_nsec}`)
+/// independent of immutable path digest naming, so identical-byte replacements on
+/// immutable paths still present a distinct provider version (`EFF-5`).
+pub(crate) fn fs_provider_version(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    format!(
+        "fs-{}-{}-{}-{}-{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    )
+}
+
 /// Locks one resolved object path against native writes and deletes.
 pub(crate) async fn lock_object(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = {
@@ -91,6 +130,12 @@ pub(crate) async fn delete_if_matches(
     let quarantine = quarantine_path(&canonical, expected);
 
     let _guard = lock_object(&canonical).await;
+    // EFF-5 / EFF-6: refuse stale expected_incarnation before touching the file.
+    if let Some(expected_incarnation) = expected.expected_incarnation
+        && current_incarnation(&canonical) != expected_incarnation
+    {
+        return Ok(precondition_failed());
+    }
     capture_or_resume(&canonical, &quarantine).await?;
     if !tokio::fs::try_exists(&quarantine)
         .await
@@ -107,6 +152,16 @@ pub(crate) async fn delete_if_matches(
         .await
         .with_context(|| format!("reading identity for {}", quarantine.display()))?;
     if !file_is_service_owned(&before) {
+        drop(file);
+        restore_quarantine(&quarantine, &canonical).await?;
+        return Ok(precondition_failed());
+    }
+    // EFF-5: enforce observed filesystem version (dev/ino/size/mtime) even on
+    // immutable OCI paths whose ETag is content-derived, sparing identical-byte
+    // replacements.
+    if let Some(expected_version) = expected.expected_provider_version.as_deref()
+        && fs_provider_version(&before) != expected_version
+    {
         drop(file);
         restore_quarantine(&quarantine, &canonical).await?;
         return Ok(precondition_failed());
@@ -156,6 +211,7 @@ pub(crate) async fn delete_if_matches(
         .await
         .with_context(|| format!("deleting {}", quarantine.display()))?;
     sync_parent_directory(&canonical).await?;
+    bump_incarnation(&canonical);
     Ok(SurfaceDeleteOutcome::Deleted {
         etag: Some(actual_etag),
         content_hash: Some(format!("sha256:{}", hex::encode(digest))),
@@ -230,6 +286,14 @@ fn quarantine_path(target: &Path, expected: &SurfaceDeletePrecondition) -> PathB
     );
     hasher.update([0]);
     hasher.update(expected.size.unwrap_or_default().to_be_bytes());
+    if let Some(version) = expected.expected_provider_version.as_deref() {
+        hasher.update([1]);
+        hasher.update(version.as_bytes());
+    }
+    if let Some(incarnation) = expected.expected_incarnation {
+        hasher.update([2]);
+        hasher.update(incarnation.to_be_bytes());
+    }
     target.with_file_name(format!(
         ".aos-delete-{}.quarantine",
         hex::encode(hasher.finalize())
@@ -487,5 +551,80 @@ mod tests {
                 .unwrap(),
             SurfaceDeleteOutcome::Deleted { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn eff5_identical_byte_replacement_spared_by_provider_version_and_incarnation() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = b"identical oci bytes";
+        let digest = hex::encode(Sha256::digest(bytes));
+        let path = format!("oci/blobs/sha256/{digest}");
+        let target = directory.path().join(&path);
+        tokio::fs::create_dir_all(target.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&target, bytes).await.unwrap();
+        let first_meta = tokio::fs::metadata(&target).await.unwrap();
+        let first_version = fs_provider_version(&first_meta);
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let first_incarnation = bump_incarnation(&canonical);
+
+        // Replace with identical bytes in a new inode (unlink + write) and bump incarnation.
+        let temp = target.with_file_name(".replacement-tmp");
+        tokio::fs::write(&temp, bytes).await.unwrap();
+        tokio::fs::rename(&temp, &target).await.unwrap();
+        let second_meta = tokio::fs::metadata(&target).await.unwrap();
+        let second_version = fs_provider_version(&second_meta);
+        assert_ne!(first_version, second_version);
+        let second_incarnation = bump_incarnation(&canonical);
+        assert_eq!(second_incarnation, first_incarnation + 1);
+
+        // Stale provider_version MUST spare the identical-byte replacement.
+        let stale_version = SurfaceDeletePrecondition {
+            expected_provider_version: Some(first_version),
+            etag: Some(format!("\"snapshot-sha256-{digest}\"")),
+            content_hash: Some(format!("sha256:{digest}")),
+            size: Some(bytes.len() as i64),
+            expected_incarnation: Some(second_incarnation),
+        };
+        assert!(matches!(
+            delete_if_matches(directory.path(), &path, &stale_version)
+                .await
+                .unwrap(),
+            SurfaceDeleteOutcome::PreconditionFailed { .. }
+        ));
+        assert!(tokio::fs::try_exists(&target).await.unwrap());
+
+        // Stale expected_incarnation MUST spare the identical-byte replacement.
+        let stale_inc = SurfaceDeletePrecondition {
+            expected_provider_version: Some(second_version.clone()),
+            etag: Some(format!("\"snapshot-sha256-{digest}\"")),
+            content_hash: Some(format!("sha256:{digest}")),
+            size: Some(bytes.len() as i64),
+            expected_incarnation: Some(first_incarnation),
+        };
+        assert!(matches!(
+            delete_if_matches(directory.path(), &path, &stale_inc)
+                .await
+                .unwrap(),
+            SurfaceDeleteOutcome::PreconditionFailed { .. }
+        ));
+        assert!(tokio::fs::try_exists(&target).await.unwrap());
+
+        // Matching version + matching incarnation deletes cleanly and bumps incarnation.
+        let matching = SurfaceDeletePrecondition {
+            expected_provider_version: Some(second_version),
+            etag: Some(format!("\"snapshot-sha256-{digest}\"")),
+            content_hash: Some(format!("sha256:{digest}")),
+            size: Some(bytes.len() as i64),
+            expected_incarnation: Some(second_incarnation),
+        };
+        assert!(matches!(
+            delete_if_matches(directory.path(), &path, &matching)
+                .await
+                .unwrap(),
+            SurfaceDeleteOutcome::Deleted { .. }
+        ));
+        assert_eq!(current_incarnation(&canonical), second_incarnation + 1);
     }
 }

@@ -112,6 +112,95 @@ pub(crate) fn check_delivery_deadline(delivery_deadline: Option<i64>, now: i64) 
     Ok(())
 }
 
+/// Terminal disposition stored in a `HybridObjectGuard` closure record (`UP-21`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionClosureOutcome {
+    /// Upload session committed cleanly and was acknowledged.
+    Committed,
+    /// Upload session aborted cleanly without final publication.
+    Aborted,
+    /// Orphaned guard book closed during post-restore reconciliation.
+    Orphaned,
+    /// General object-guard key lease closed.
+    LeaseClosed,
+}
+
+/// Durable closure record persisted in `HybridObjectGuard` when a session or
+/// key lease closes so delayed or replayed requests are deterministically
+/// rejected as closed rather than treated as fresh (`UP-21`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionClosureRecord {
+    /// Session or lease identifier that was closed.
+    pub session_id: String,
+    /// Terminal outcome recorded when closing the session/lease.
+    pub outcome: SessionClosureOutcome,
+    /// Guard Unix timestamp (seconds) when the closure record was persisted.
+    pub closed_at: i64,
+    /// Monotonic guard incarnation observed at closure time (`EFF-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
+    /// Optional fixed static reason label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Computes the durable DO storage key for a closed session/lease record (`UP-21`).
+pub(crate) fn session_closure_storage_key(session_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos.hybrid-object-guard.session-closure.v1\0");
+    hasher.update(session_id.as_bytes());
+    format!("session-closure:{}", hex::encode(hasher.finalize()))
+}
+
+/// Rejects delayed or replayed operations targeting a closed session (`UP-21`).
+///
+/// # Errors
+///
+/// Returns an error if `closure` is `Some(_)`.
+pub(crate) fn check_session_not_closed(closure: Option<&SessionClosureRecord>) -> Result<()> {
+    if let Some(record) = closure {
+        bail!(
+            "guard session '{}' already closed ({:?})",
+            record.session_id,
+            record.outcome
+        );
+    }
+    Ok(())
+}
+
+/// Validates that persisting `candidate` does not conflict with an already
+/// recorded closure for the same session (`UP-21`).
+///
+/// # Errors
+///
+/// Returns an error if `existing` recorded a different outcome for the same session.
+pub(crate) fn validate_session_closure_write(
+    existing: Option<&SessionClosureRecord>,
+    candidate: &SessionClosureRecord,
+) -> Result<()> {
+    if candidate.session_id.is_empty() || candidate.session_id.len() > 128 {
+        bail!("invalid guard closure session identifier");
+    }
+    if let Some(prior) = existing
+        && (prior.session_id != candidate.session_id || prior.outcome != candidate.outcome)
+    {
+        bail!("guard session closure conflicts with prior outcome");
+    }
+    Ok(())
+}
+
+/// Reports whether a promotion/mutation receipt may be retired (`UP-21`):
+/// requires both a persisted closure record AND a terminal caller record.
+#[must_use]
+pub(crate) fn can_retire_receipt(
+    closure: Option<&SessionClosureRecord>,
+    caller_marked_terminal: bool,
+) -> bool {
+    closure.is_some() && caller_marked_terminal
+}
+
 /// Retains the provider acknowledgement needed to replay a visible effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1298,5 +1387,37 @@ mod tests {
         assert!(check_delivery_deadline(Some(500), 499).is_ok());
         assert!(check_delivery_deadline(Some(500), 501).is_err());
         assert!(check_delivery_deadline(Some(0), 1).is_err());
+    }
+
+    #[test]
+    fn up21_hybrid_object_guard_closure_records_reject_replay_and_gate_retirement() {
+        use super::{
+            SessionClosureOutcome, SessionClosureRecord, can_retire_receipt,
+            check_session_not_closed, session_closure_storage_key, validate_session_closure_write,
+        };
+
+        assert!(check_session_not_closed(None).is_ok());
+        assert!(!can_retire_receipt(None, true));
+        assert!(!can_retire_receipt(None, false));
+
+        let committed = SessionClosureRecord {
+            session_id: "sess-1".into(),
+            outcome: SessionClosureOutcome::Committed,
+            closed_at: 1_000,
+            incarnation: Some(4),
+            reason: None,
+        };
+        assert!(check_session_not_closed(Some(&committed)).is_err());
+        assert!(!can_retire_receipt(Some(&committed), false));
+        assert!(can_retire_receipt(Some(&committed), true));
+
+        // Idempotent closure write succeeds; conflicting outcome fails closed.
+        validate_session_closure_write(Some(&committed), &committed).unwrap();
+        let conflicting = SessionClosureRecord {
+            outcome: SessionClosureOutcome::Aborted,
+            ..committed.clone()
+        };
+        assert!(validate_session_closure_write(Some(&committed), &conflicting).is_err());
+        assert!(session_closure_storage_key("sess-1").starts_with("session-closure:"));
     }
 }

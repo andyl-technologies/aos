@@ -7,16 +7,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciSha256State;
 use aos_hub_db::db::SurfacePlacementRecord;
-use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkPlan;
 use aos_hub_db::storage_work::StorageWorkResult;
+use aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource;
 use aos_hub_service::fetch::SurfaceFetch;
 use aos_hub_service::fetch::SurfaceInventoryHashChunk;
 use aos_hub_service::fetch::SurfaceInventoryHead;
@@ -295,6 +295,7 @@ impl SurfaceFetch for InventoryFetch {
             StorageWorkOutcome::Head {
                 object,
                 guarded_source,
+                ..
             } => {
                 crate::oci_inventory_plan::validate_source(
                     self.mode,

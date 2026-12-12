@@ -32,6 +32,21 @@ pub(crate) const ABANDONED_CLEANUP_GRACE_SECONDS: u64 = 24 * 60 * 60;
 /// settled or still fences a pending/unknown effect.
 pub(crate) const CLEANUP_RETRY_DELAY_SECONDS: u64 = 60 * 60;
 
+/// Arrival and clock-skew wait (seconds) before an unknown `create-stage`
+/// attempt may be settled as not-created upon positive absence (`UP-18`).
+pub(crate) const CREATE_STAGE_SETTLEMENT_WAIT_SECONDS: u64 = 65;
+
+/// Bounded part upload request timeout (seconds) for unqualified staging waits (`UP-19`).
+pub(crate) const STAGING_PART_TIMEOUT_SECONDS: u64 = 60;
+
+/// Bounded clock skew (seconds) for unqualified staging waits (`UP-19`).
+pub(crate) const STAGING_CLOCK_SKEW_SECONDS: u64 = 10;
+
+/// Combined staging wait buffer (`part_timeout + clock_skew`) past the latest
+/// part grant expiry when a provider is not qualified to refuse late parts (`UP-19`).
+pub(crate) const STAGING_SETTLEMENT_BUFFER_SECONDS: u64 =
+    STAGING_PART_TIMEOUT_SECONDS + STAGING_CLOCK_SKEW_SECONDS;
+
 /// Terminal outcome recorded when a journal is marked settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +80,9 @@ pub(crate) struct PendingMutation {
     pub(crate) operation_id: String,
     /// Unique attempt nonce of the active dispatch.
     pub(crate) nonce: String,
+    /// Monotonic journal timestamp when this mutation attempt was dispatched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatched_at: Option<u64>,
 }
 
 /// Recorded disposition of a placement's staging object after SQL commit.
@@ -87,6 +105,16 @@ pub(crate) enum StagingDisposition {
         /// External placement covered by private-stage lifecycle cleanup.
         placement_id: WireInteger,
     },
+    /// Unremovable or wait-deferred staging object recorded as a sized leak
+    /// for later background sweeping (`UP-8` / `UP-19`).
+    LeakRecorded {
+        /// Placement whose staging object was recorded as a leak.
+        placement_id: WireInteger,
+        /// Exact declared byte size of the leaked staging object.
+        leaked_bytes: WireInteger,
+        /// Earliest Unix timestamp when sweeping is allowed.
+        safe_sweep_at: WireInteger,
+    },
 }
 
 impl StagingDisposition {
@@ -96,9 +124,180 @@ impl StagingDisposition {
         match self {
             Self::Deleted { placement_id }
             | Self::AlreadyAbsent { placement_id }
-            | Self::LifecycleDeferred { placement_id } => *placement_id,
+            | Self::LifecycleDeferred { placement_id }
+            | Self::LeakRecorded { placement_id, .. } => *placement_id,
         }
     }
+}
+
+/// Durable sized staging leak record retained under `staging-leak/v1/<placement>`
+/// until swept after session settlement and the staging wait horizon (`UP-8` / `UP-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StagingLeakRecord {
+    /// Placement owning the leaked staging upload or object.
+    pub(crate) placement_id: WireInteger,
+    /// Bucket-relative staging key for this placement.
+    pub(crate) staging_key: String,
+    /// Optional open multipart upload identifier when unclosed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload_id: Option<String>,
+    /// Exact declared byte size of the leaked staging object.
+    pub(crate) leaked_bytes: WireInteger,
+    /// Journal Unix timestamp when the leak was recorded.
+    pub(crate) recorded_at: WireInteger,
+    /// Earliest Unix timestamp when a background sweep may remove this leak.
+    pub(crate) safe_sweep_at: WireInteger,
+    /// Fixed static reason code describing why immediate removal was deferred.
+    pub(crate) reason: String,
+    /// Journal Unix timestamp when the leak was positively swept, if completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) swept_at: Option<WireInteger>,
+}
+
+/// Snapshot of one placement's `create-stage` journal status for reap fencing (`UP-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateStageInspection {
+    /// Placement inspected.
+    pub(crate) placement_id: WireInteger,
+    /// Deterministic `create-stage` operation identifier.
+    pub(crate) operation_id: String,
+    /// Active unknown attempt nonce if `create-stage` is currently unresolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_nonce: Option<String>,
+    /// Monotonic journal dispatch timestamp of the pending attempt, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatched_at: Option<u64>,
+    /// Whether a terminal receipt is already recorded for `create-stage`.
+    pub(crate) has_terminal: bool,
+    /// Monotonic journal clock at inspection time.
+    pub(crate) journal_now: u64,
+}
+
+/// Decision for reaping a session given one placement's `create-stage` status (`UP-18`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreateStageFenceDecision {
+    /// `create-stage` is settled or was never initiated.
+    SettledOrAbsent,
+    /// `create-stage` is still within its arrival window (or lacks a dispatch mark);
+    /// reaping MUST remain fenced.
+    Fenced {
+        /// Earliest Unix timestamp when absence verification may settle the create.
+        retry_after_unix: Option<u64>,
+    },
+    /// The arrival window has elapsed; caller may confirm positive provider absence
+    /// and settle `create-stage` before proceeding.
+    WindowElapsedNeedsAbsenceCheck {
+        /// Operation identifier of the unknown `create-stage` effect.
+        operation_id: String,
+        /// Pending attempt nonce to settle.
+        nonce: String,
+    },
+}
+
+/// Evaluates whether an unknown `create-stage` effect must fence reaping (`UP-18`).
+#[must_use]
+pub(crate) fn evaluate_create_stage_fence(
+    inspection: &CreateStageInspection,
+) -> CreateStageFenceDecision {
+    let Some(nonce) = inspection.pending_nonce.as_ref() else {
+        return CreateStageFenceDecision::SettledOrAbsent;
+    };
+    let Some(dispatched_at) = inspection.dispatched_at else {
+        return CreateStageFenceDecision::Fenced {
+            retry_after_unix: None,
+        };
+    };
+    let ready_at = dispatched_at.saturating_add(CREATE_STAGE_SETTLEMENT_WAIT_SECONDS);
+    if inspection.journal_now < ready_at {
+        return CreateStageFenceDecision::Fenced {
+            retry_after_unix: Some(ready_at),
+        };
+    }
+    CreateStageFenceDecision::WindowElapsedNeedsAbsenceCheck {
+        operation_id: inspection.operation_id.clone(),
+        nonce: nonce.clone(),
+    }
+}
+
+/// Computes the earliest Unix timestamp when an unqualified provider may safely
+/// close or remove a staging upload (`max_grant_expires_at + part_timeout + skew`) (`UP-19`).
+#[must_use]
+pub(crate) fn staging_close_safe_at(max_grant_expires_at: Option<u64>) -> u64 {
+    max_grant_expires_at
+        .map(|expiry| expiry.saturating_add(STAGING_SETTLEMENT_BUFFER_SECONDS))
+        .unwrap_or(0)
+}
+
+/// Validates that a staging leak may be swept at `now` (`UP-19`: sweep runs
+/// only on an ended/settled session and only once `safe_sweep_at` has elapsed).
+///
+/// # Errors
+///
+/// Returns an error if the session is still live (`settled == None`), if the
+/// leak was already swept, or if `now < leak.safe_sweep_at`.
+pub(crate) fn check_sweep_allowed(
+    settled: Option<JournalOutcome>,
+    leak: &StagingLeakRecord,
+    now: u64,
+) -> Result<()> {
+    ensure!(
+        settled.is_some(),
+        "direct staging leak sweep requires settled session"
+    );
+    ensure!(leak.swept_at.is_none(), "direct staging leak already swept");
+    ensure!(
+        now >= leak.safe_sweep_at.get(),
+        "direct staging leak sweep window not elapsed"
+    );
+    Ok(())
+}
+
+/// Validates that `Operation::Register` may admit a part grant (`UP-18`).
+///
+/// Refuses when the journal is settled, aborted, frozen, or when the placement's
+/// `create-stage` effect has an unknown or absent terminal receipt.
+///
+/// # Errors
+///
+/// Returns an error if any lifecycle or `create-stage` precondition fails.
+pub(crate) fn check_register_allowed(
+    settled: Option<JournalOutcome>,
+    has_abort: bool,
+    has_complete: bool,
+    create_stage: Option<&Effect>,
+) -> Result<()> {
+    ensure!(settled.is_none(), "direct journal already settled");
+    ensure!(!has_abort, "direct abort already retained");
+    ensure!(!has_complete, "direct grants frozen");
+    let Some(create_stage) = create_stage else {
+        anyhow::bail!("direct stage create outcome unknown");
+    };
+    ensure!(
+        create_stage.pending_attempt.is_none() && create_stage.terminal.is_some(),
+        "direct stage create outcome unknown"
+    );
+    Ok(())
+}
+
+/// Validates that every placement's `create-stage` effect has a settled receipt
+/// before `Operation::Freeze` freezes `complete/v1` (`UP-18`).
+///
+/// # Errors
+///
+/// Returns an error if any placement lacks a settled `create-stage` receipt.
+pub(crate) fn check_freeze_create_stages_settled(create_stages: &[Option<&Effect>]) -> Result<()> {
+    for create_stage in create_stages {
+        let Some(create_stage) = create_stage else {
+            anyhow::bail!("direct stage create outcome unknown");
+        };
+        ensure!(
+            create_stage.pending_attempt.is_none() && create_stage.terminal.is_some(),
+            "direct stage create outcome unknown"
+        );
+    }
+    Ok(())
 }
 
 /// Computes the deterministic journal operation ID for post-commit staging cleanup.
@@ -182,7 +381,9 @@ pub(crate) fn check_committed_staging_dispositions(
             ensure!(
                 matches!(
                     disposition,
-                    StagingDisposition::Deleted { .. } | StagingDisposition::AlreadyAbsent { .. }
+                    StagingDisposition::Deleted { .. }
+                        | StagingDisposition::AlreadyAbsent { .. }
+                        | StagingDisposition::LeakRecorded { .. }
                 ),
                 "direct committed staging disposition absent"
             );
@@ -271,6 +472,27 @@ pub(crate) fn evaluate_cleanup_alarm(
     settled: bool,
     pending_effects: usize,
 ) -> CleanupAlarmAction {
+    evaluate_cleanup_alarm_with_leaks(
+        now,
+        cleanup_at,
+        admission_expires_at,
+        settled,
+        pending_effects,
+        0,
+    )
+}
+
+/// Decides whether an alarm firing at `now` should delete all DO storage,
+/// reschedule, or ignore the object, also preserving unswept staging leaks (`UP-19`).
+#[must_use]
+pub(crate) fn evaluate_cleanup_alarm_with_leaks(
+    now: u64,
+    cleanup_at: Option<u64>,
+    admission_expires_at: Option<u64>,
+    settled: bool,
+    pending_effects: usize,
+    unswept_leaks: usize,
+) -> CleanupAlarmAction {
     let Some(deadline) = cleanup_at.or_else(|| admission_expires_at.map(abandoned_cleanup_at))
     else {
         return CleanupAlarmAction::Ignore;
@@ -280,7 +502,7 @@ pub(crate) fn evaluate_cleanup_alarm(
             delay_seconds: cleanup_alarm_delay(now, deadline),
         };
     }
-    if settled && pending_effects == 0 {
+    if settled && pending_effects == 0 && unswept_leaks == 0 {
         CleanupAlarmAction::DeleteAll
     } else {
         CleanupAlarmAction::Reschedule {
@@ -456,6 +678,9 @@ pub(crate) fn refusal_category(error: &anyhow::Error) -> &'static str {
         "direct settlement lacks terminal marker" => "marker_missing",
         "direct settlement markers conflict" => "marker_conflict",
         "direct settled outcome changed" => "outcome_changed",
+        "direct stage create outcome unknown" => "create_stage_unknown",
+        "direct staging leak sweep requires settled session" => "leak_sweep_live",
+        "direct staging leak sweep window not elapsed" => "leak_sweep_wait",
         _ => "other",
     }
 }
@@ -483,6 +708,9 @@ pub(crate) struct Effect {
     pub(crate) intent_digest: String,
     pub(crate) immutable_read: bool,
     pub(crate) pending_attempt: Option<String>,
+    /// Monotonic journal timestamp when the active `pending_attempt` began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatched_at: Option<u64>,
     pub(crate) terminal: Option<serde_json::Value>,
     pub(crate) attempt_count: u32,
 }
@@ -502,6 +730,7 @@ impl Effect {
             intent_digest: digest(intent)?,
             immutable_read,
             pending_attempt: None,
+            dispatched_at: None,
             terminal: None,
             attempt_count: 0,
         })
@@ -512,6 +741,17 @@ impl Effect {
         &self,
         expected: &Self,
         nonce: &str,
+    ) -> Result<(Self, Option<serde_json::Value>)> {
+        self.begin_at(expected, nonce, None)
+    }
+
+    /// Begins an effect attempt while recording `dispatched_at` on the journal's
+    /// monotonic turn clock (`UP-18`).
+    pub(crate) fn begin_at(
+        &self,
+        expected: &Self,
+        nonce: &str,
+        dispatched_at: Option<u64>,
     ) -> Result<(Self, Option<serde_json::Value>)> {
         ensure!(
             self.operation_id == expected.operation_id
@@ -536,6 +776,7 @@ impl Effect {
         );
         let mut next = self.clone();
         next.pending_attempt = Some(nonce.into());
+        next.dispatched_at = dispatched_at;
         next.attempt_count += 1;
         Ok((next, None))
     }
@@ -556,6 +797,7 @@ impl Effect {
         let mut next = self.clone();
         next.terminal = Some(terminal);
         next.pending_attempt = None;
+        next.dispatched_at = None;
         Ok(next)
     }
 }
@@ -1272,6 +1514,7 @@ mod tests {
         let active = PendingMutation {
             operation_id: effect.operation_id.clone(),
             nonce: nonce_a.clone(),
+            dispatched_at: Some(1_000),
         };
         let err = check_begin_allowed(
             None,
@@ -1514,5 +1757,128 @@ mod tests {
         .await;
         assert!(err.is_err());
         assert!(!marked.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn up18_register_freeze_and_reap_fence_unknown_create_stage() {
+        let create_id = "aa".repeat(32);
+        let nonce = "bb".repeat(32);
+        let base = Effect::new(create_id.clone(), &"create-stage", false).unwrap();
+        let (pending, _) = base.begin_at(&base, &nonce, Some(1_000)).unwrap();
+        let settled = pending
+            .finish(&nonce, serde_json::json!({"upload_id": "up-1"}))
+            .unwrap();
+
+        // Missing or pending create-stage blocks Register and Freeze.
+        assert_eq!(
+            refusal_category(&check_register_allowed(None, false, false, None).unwrap_err()),
+            "create_stage_unknown"
+        );
+        assert_eq!(
+            refusal_category(
+                &check_register_allowed(None, false, false, Some(&pending)).unwrap_err()
+            ),
+            "create_stage_unknown"
+        );
+        assert!(check_freeze_create_stages_settled(&[Some(&pending)]).is_err());
+
+        // Settled create-stage permits Register and Freeze.
+        check_register_allowed(None, false, false, Some(&settled)).unwrap();
+        check_freeze_create_stages_settled(&[Some(&settled)]).unwrap();
+
+        // Unknown create-stage fences reaping until arrival window elapses.
+        let mut inspection = CreateStageInspection {
+            placement_id: WireInteger::new(1),
+            operation_id: create_id.clone(),
+            pending_nonce: Some(nonce.clone()),
+            dispatched_at: Some(1_000),
+            has_terminal: false,
+            journal_now: 1_000 + CREATE_STAGE_SETTLEMENT_WAIT_SECONDS - 1,
+        };
+        assert_eq!(
+            evaluate_create_stage_fence(&inspection),
+            CreateStageFenceDecision::Fenced {
+                retry_after_unix: Some(1_000 + CREATE_STAGE_SETTLEMENT_WAIT_SECONDS),
+            }
+        );
+
+        // Legacy pending without dispatch mark fails closed indefinitely.
+        let mut legacy = inspection.clone();
+        legacy.dispatched_at = None;
+        assert_eq!(
+            evaluate_create_stage_fence(&legacy),
+            CreateStageFenceDecision::Fenced {
+                retry_after_unix: None,
+            }
+        );
+
+        // Once the arrival window elapses, absence check may settle the create.
+        inspection.journal_now = 1_000 + CREATE_STAGE_SETTLEMENT_WAIT_SECONDS;
+        assert_eq!(
+            evaluate_create_stage_fence(&inspection),
+            CreateStageFenceDecision::WindowElapsedNeedsAbsenceCheck {
+                operation_id: create_id,
+                nonce,
+            }
+        );
+    }
+
+    #[test]
+    fn up19_staging_wait_leak_recording_and_sweep_spares_live_sessions() {
+        let admission = crate::direct_guard::fixture::reservation("fixture", "object").admission;
+        let placement_id = admission.placements[0].placement_id;
+
+        assert_eq!(staging_close_safe_at(None), 0);
+        assert_eq!(
+            staging_close_safe_at(Some(2_000)),
+            2_000 + STAGING_SETTLEMENT_BUFFER_SECONDS
+        );
+
+        // LeakRecorded satisfies DeploymentR2 committed staging disposition (`UP-8`/`UP-19`).
+        check_committed_staging_dispositions(
+            &admission,
+            &[Some(StagingDisposition::LeakRecorded {
+                placement_id,
+                leaked_bytes: admission.intent.byte_size,
+                safe_sweep_at: WireInteger::new(2_070),
+            })],
+        )
+        .unwrap();
+
+        let leak = StagingLeakRecord {
+            placement_id,
+            staging_key: ".aos-direct-upload/deployment/s1".into(),
+            upload_id: None,
+            leaked_bytes: admission.intent.byte_size,
+            recorded_at: WireInteger::new(2_000),
+            safe_sweep_at: WireInteger::new(2_070),
+            reason: "staging_delete_failed".into(),
+            swept_at: None,
+        };
+
+        // Sweep MUST spare live (unsettled) sessions and respect safe_sweep_at.
+        assert_eq!(
+            refusal_category(&check_sweep_allowed(None, &leak, 3_000).unwrap_err()),
+            "leak_sweep_live"
+        );
+        assert_eq!(
+            refusal_category(
+                &check_sweep_allowed(Some(JournalOutcome::Aborted), &leak, 2_069).unwrap_err()
+            ),
+            "leak_sweep_wait"
+        );
+        check_sweep_allowed(Some(JournalOutcome::Aborted), &leak, 2_070).unwrap();
+
+        // Cleanup alarm MUST NOT delete DO storage while unswept leaks exist.
+        assert_eq!(
+            evaluate_cleanup_alarm_with_leaks(5_000, Some(3_000), Some(1_000), true, 0, 1),
+            CleanupAlarmAction::Reschedule {
+                delay_seconds: CLEANUP_RETRY_DELAY_SECONDS
+            }
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm_with_leaks(5_000, Some(3_000), Some(1_000), true, 0, 0),
+            CleanupAlarmAction::DeleteAll
+        );
     }
 }

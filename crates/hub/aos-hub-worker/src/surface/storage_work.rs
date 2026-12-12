@@ -234,6 +234,7 @@ pub(crate) async fn execute_external_storage_work(
                 let etag = aos_hub_model::delivery_http::strong_if_match_etag(&etag)?;
                 StorageWorkOutcome::Head {
                     guarded_source: None,
+                    guard_incarnation: None,
                     object: StorageObjectIdentity {
                         key: plan.object_key(path)?,
                         size,
@@ -509,10 +510,14 @@ pub(crate) async fn execute_r2_storage_work(
             // Frozen R2 GC uses this same metadata plan. Observe through the
             // physical-key guard so unknown writes/deletes cannot prove absence.
             let outcome = match crate::hybrid_object::head(env, &key).await? {
-                Some(head) => StorageWorkOutcome::Head {
-                    guarded_source: None,
-                    object: storage_object_identity(key, head),
-                },
+                Some(head) => {
+                    let guard_incarnation = head.guard_incarnation;
+                    StorageWorkOutcome::Head {
+                        guarded_source: None,
+                        guard_incarnation,
+                        object: storage_object_identity(key, head),
+                    }
+                }
                 None => StorageWorkOutcome::NotFound,
             };
             (outcome, 0)
@@ -805,6 +810,10 @@ pub(crate) async fn execute_r2_storage_work(
                 },
                 0,
             )
+        }
+        StorageWorkOperation::CheckDirectUploadReapFence { admission } => {
+            let status = crate::direct_upload::inspect_reap_fence(env, admission).await?;
+            (StorageWorkOutcome::DirectUploadReapFence { status }, 0)
         }
         StorageWorkOperation::DeleteIfMatches {
             path,

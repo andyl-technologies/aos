@@ -70,7 +70,7 @@ mod verification_capacity;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use broker::fetch;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use effects::reap_expired_session;
+pub(crate) use effects::{inspect_reap_fence, reap_expired_session};
 #[cfg(target_arch = "wasm32")]
 pub use storage::HybridDirectUpload;
 

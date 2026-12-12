@@ -3,7 +3,7 @@
 //! These transitions operate on durable records; a transport retry or elapsed
 //! eligibility horizon never establishes a provider result or clears an owner.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,129 @@ pub(crate) struct Reservation {
     /// without any final publication.
     #[serde(default)]
     pub(crate) aborted: bool,
+}
+
+/// Terminal closure outcome persisted in a physical guard's permanent book
+/// before releasing the session's reservation or retiring receipts (`UP-21`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GuardClosureOutcome {
+    /// Session committed in Native and acknowledged at the guard.
+    Committed,
+    /// Session aborted without final publication and released at the guard.
+    Aborted,
+    /// Stored guard book whose SQL row was forgotten on restore was closed as
+    /// an orphan to free the key while retaining permanent closure history (`UP-17`).
+    Orphaned,
+}
+
+/// Durable closure record retained by the physical key guard for every closed
+/// session (`UP-21`).
+///
+/// Delayed or replayed requests for a session with a closure record are
+/// deterministically rejected as closed rather than treated as fresh, and
+/// promotion receipts may only be retired once both a closure record and
+/// terminal caller acknowledgement exist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GuardClosureRecord {
+    /// Closed direct-upload session identifier.
+    pub(crate) session_id: String,
+    /// Logical fingerprint of the closed session.
+    pub(crate) logical_fingerprint: String,
+    /// Terminal disposition recorded when the guard closed this session's book.
+    pub(crate) outcome: GuardClosureOutcome,
+    /// Guard Unix timestamp (seconds) when the closure record was written.
+    pub(crate) closed_at: u64,
+    /// Strong final ETag when closed after publication, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) final_etag: Option<String>,
+    /// Verified final object SHA-256 when closed after publication, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) final_sha256: Option<String>,
+    /// Monotonic guard incarnation observed when the book closed, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) guard_incarnation: Option<u64>,
+}
+
+/// Backwards-compatible storage wrapper decoding either a structured
+/// [`GuardClosureRecord`] or a legacy boolean `true` closed-session marker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StoredClosureRecord {
+    /// Structured closure record carrying outcome, timestamp, and final identity.
+    Record(GuardClosureRecord),
+    /// Legacy boolean marker written prior to `UP-21`.
+    LegacyBool(bool),
+}
+
+impl StoredClosureRecord {
+    /// Returns whether this stored entry marks the session closed.
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Record(_) => true,
+            Self::LegacyBool(closed) => *closed,
+        }
+    }
+
+    /// Returns the structured closure record when present.
+    #[must_use]
+    pub(crate) fn as_record(&self) -> Option<&GuardClosureRecord> {
+        match self {
+            Self::Record(record) => Some(record),
+            Self::LegacyBool(_) => None,
+        }
+    }
+}
+
+/// Validates that a promotion receipt may be retired (`UP-21`).
+///
+/// Retirement is refused unless the guard has already persisted a structured
+/// [`GuardClosureRecord`] for the session AND the caller's record has been
+/// marked terminal; a receipt is never retired while it is the only durable
+/// record of what the promotion did.
+///
+/// # Errors
+///
+/// Returns an error if `closure` is `None` or `caller_marked_terminal` is `false`.
+pub(crate) fn check_receipt_retirement_allowed(
+    closure: Option<&GuardClosureRecord>,
+    caller_marked_terminal: bool,
+) -> Result<()> {
+    ensure!(
+        closure.is_some(),
+        "direct guard cannot retire receipt before recording session closure"
+    );
+    ensure!(
+        caller_marked_terminal,
+        "direct guard cannot retire receipt before caller record is terminal"
+    );
+    Ok(())
+}
+
+/// Validates that an existing closure record does not conflict with `candidate`.
+///
+/// # Errors
+///
+/// Returns an error if `existing` already recorded a different closure outcome
+/// or logical fingerprint for the same session.
+pub(crate) fn check_closure_compatible(
+    existing: Option<&StoredClosureRecord>,
+    candidate: &GuardClosureRecord,
+) -> Result<()> {
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if let Some(prior) = existing.as_record() {
+        ensure!(
+            prior.session_id == candidate.session_id
+                && prior.logical_fingerprint == candidate.logical_fingerprint
+                && prior.outcome == candidate.outcome,
+            "direct guard closure record conflicts with prior outcome"
+        );
+    }
+    Ok(())
 }
 
 /// Decision for a `Reserve` turn given the retained `OWNER` and closed-session book.
@@ -375,6 +498,27 @@ impl Reservation {
         );
         let mut next = self.clone();
         next.aborted = true;
+        Ok(next)
+    }
+
+    /// Releases a held reservation whose SQL row was forgotten by a database
+    /// restore (`UP-17` / `UP-21`), freeing the key only after an orphan
+    /// closure record is written.
+    ///
+    /// # Errors
+    /// Returns an error for a mismatched session or invalid reservation.
+    pub(crate) fn release_orphan(&self, session: &DirectSessionRef) -> Result<Self> {
+        self.validate()?;
+        ensure!(
+            &self.complete.session == session && self.admission.session_id == session.session_id,
+            "direct guard orphan release session differs"
+        );
+        let mut next = self.clone();
+        if next.final_record.is_some() {
+            next.native_committed = true;
+        } else {
+            next.aborted = true;
+        }
         Ok(next)
     }
 

@@ -189,6 +189,24 @@ impl OciGcDeletionController {
             .claimed_placement_deleter(&access, claim)
             .await
             .map_err(ProviderFailure::repair)?;
+        let expected_incarnation = match self
+            .db
+            .lookup_deletion_job_guard_incarnation(&claim.action_id)
+            .await
+        {
+            Ok(Some(incarnation)) => Some(incarnation),
+            Ok(None) => self
+                .db
+                .lookup_observed_guard_incarnation(
+                    claim.placement_id,
+                    &claim.object_key,
+                    claim.expected_provider_version.as_deref(),
+                    Some(&expected_etag),
+                )
+                .await
+                .unwrap_or(None),
+            Err(_) => None,
+        };
         conditional_delete(
             deleter.as_ref(),
             &claim.object_key,
@@ -197,7 +215,7 @@ impl OciGcDeletionController {
                 etag: Some(expected_etag.clone()),
                 content_hash: Some(claim.expected_hash.to_string()),
                 size: Some(expected_size),
-                expected_incarnation: None,
+                expected_incarnation,
             },
             &claim.action_id,
         )
@@ -453,6 +471,24 @@ impl OciUntrackedRepairController {
             .frozen_placement_deleter(&access)
             .await
             .map_err(ProviderFailure::repair)?;
+        let expected_incarnation = match self
+            .db
+            .lookup_deletion_job_guard_incarnation(&claim.repair.id)
+            .await
+        {
+            Ok(Some(incarnation)) => Some(incarnation),
+            Ok(None) => self
+                .db
+                .lookup_observed_guard_incarnation(
+                    claim.repair.placement_id,
+                    &claim.repair.object_key,
+                    None,
+                    Some(&claim.repair.strong_etag),
+                )
+                .await
+                .unwrap_or(None),
+            Err(_) => None,
+        };
         conditional_delete(
             deleter.as_ref(),
             &claim.repair.object_key,
@@ -461,7 +497,7 @@ impl OciUntrackedRepairController {
                 etag: Some(claim.repair.strong_etag.clone()),
                 content_hash: Some(claim.repair.observed_hash.to_string()),
                 size: Some(expected_size),
-                expected_incarnation: None,
+                expected_incarnation,
             },
             &claim.repair.id,
         )
