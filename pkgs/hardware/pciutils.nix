@@ -13,9 +13,12 @@
   version = "3.15.0";
   # Upstream otherwise selects CPU-specific access methods using uname on
   # the builder, which enables x86 I/O instructions in an ARM cross build.
-  targetMakeFlags = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) " HOST=${stdenv.hostPlatform.config}";
+  targetMakeFlags = lib.optional (stdenv.isCross && stdenv.hostPlatform.isLinux) "HOST=${stdenv.hostPlatform.config}";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "pciutils";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -52,39 +55,28 @@ in
       hash = "sha256-BvRnZCBXWZrPOWvBc0BFL6wzCPHgi+GeDDJYfkLXAXs=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    extraBuildDeps = [pkg-config];
     runtimeDeps = [kmod zlib];
     propagatedDeps = [zlib];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd pciutils-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES" \
-            CC="$CC" AR="$AR" RANLIB="$RANLIB" \
-            PREFIX="$out" LIBDIR="$out/lib" \
-            SHARED=yes DNS=yes IDSDIR="$out/share"${targetMakeFlags}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install install-lib \
-            CC="$CC" AR="$AR" RANLIB="$RANLIB" \
-            PREFIX="$out" LIBDIR="$out/lib" \
-            SHARED=yes DNS=yes IDSDIR="$out/share"${targetMakeFlags}
-          cp "${hwdata}/share/hwdata/pci.ids" "$out/share/pci.ids"
-          rm -f "$out/sbin/update-pciids"
-        '';
-      }
-    ];
+    sourceRoot = "pciutils-${version}";
+    makeFlags =
+      [
+        ''CC="$CC"''
+        ''AR="$AR"''
+        ''RANLIB="$RANLIB"''
+        ''PREFIX="$out"''
+        ''LIBDIR="$out/lib"''
+        "SHARED=yes"
+        "DNS=yes"
+        ''IDSDIR="$out/share"''
+      ]
+      ++ targetMakeFlags;
+    installTargets = ["install" "install-lib"];
+    postInstall = ''
+      cp "${hwdata}/share/hwdata/pci.ids" "$out/share/pci.ids"
+      rm -f "$out/sbin/update-pciids"
+    '';
 
     checks = {
       testing,

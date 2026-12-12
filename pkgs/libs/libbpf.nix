@@ -46,8 +46,11 @@
     riskFloor = "high";
   };
   inherit (upstream) version;
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libbpf";
     smokeTest = lib.qualification.cCompileProbe {
@@ -74,8 +77,7 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
     ];
     runtimeDeps = [
@@ -89,34 +91,13 @@ in
       zstd
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libbpf-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -C src -j$NIX_BUILD_CORES \
-            PREFIX=$out \
-            LIBDIR=$out/lib \
-            INCLUDEDIR=$out/include \
-            UAPIDIR=$out/include
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make -C src install \
-            PREFIX=$out \
-            LIBDIR=$out/lib \
-            INCLUDEDIR=$out/include \
-            UAPIDIR=$out/include
-        '';
-      }
+    sourceRoot = "libbpf-${version}";
+    makeDir = "src";
+    makeFlags = [
+      ''PREFIX="$out"''
+      ''LIBDIR="$out/lib"''
+      ''INCLUDEDIR="$out/include"''
+      ''UAPIDIR="$out/include"''
     ];
 
     checks = {

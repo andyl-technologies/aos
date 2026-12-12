@@ -12,8 +12,11 @@
   stdenv,
 }: let
   version = "1.8.1";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "dtc";
     smokeTest = lib.qualification.commandProbe {
@@ -104,8 +107,7 @@ in
       hash = "sha256-I1JgFabxVQ4FQaU/56zqG1oR42l83zo73AdqvDj2BF0=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
       flex
       bison
@@ -119,60 +121,23 @@ in
       );
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd dtc-${version}
-        '';
-      }
-      {
-        name = "build";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            # The release makefile does not declare util.o's dependency on
-            # this generated header, which races under a parallel build.
-            make HOSTOS=darwin NO_PYTHON=1 version_gen.h
-            make -j$NIX_BUILD_CORES \
-              HOSTOS=darwin \
-              SHAREDLIB_LDFLAGS="-fPIC -dynamiclib -Wl,-install_name,$out/lib/" \
-              EXTRA_CFLAGS="-Wno-error=unknown-warning-option -Wno-error=unused-command-line-argument -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=." \
-              NO_PYTHON=1
-          ''
-          else ''
-            make -j$NIX_BUILD_CORES \
-              ${
-              if stdenv.hostPlatform.isDarwin
-              then "HOSTOS=darwin"
-              else ""
-            } \
-              NO_PYTHON=1
-          '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make \
-              HOSTOS=darwin \
-              SHAREDLIB_LDFLAGS="-fPIC -dynamiclib -Wl,-install_name,$out/lib/" \
-              EXTRA_CFLAGS="-Wno-error=unknown-warning-option -Wno-error=unused-command-line-argument -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=." \
-              NO_PYTHON=1 \
-              PREFIX=$out \
-              install
-            sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/dtdiff"
-          ''
-          else ''
-            make \
-              NO_PYTHON=1 \
-              PREFIX=$out \
-              install
-          '';
-      }
-    ];
+    sourceRoot = "dtc-${version}";
+    preBuild = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      # The release makefile does not declare util.o's dependency on
+      # this generated header, which races under a parallel build.
+      make HOSTOS=darwin NO_PYTHON=1 version_gen.h
+    '';
+    makeFlags =
+      ["NO_PYTHON=1"]
+      ++ lib.optionals stdenv.hostPlatform.isDarwin [
+        "HOSTOS=darwin"
+        ''SHAREDLIB_LDFLAGS="-fPIC -dynamiclib -Wl,-install_name,$out/lib/"''
+        ''EXTRA_CFLAGS="-Wno-error=unknown-warning-option -Wno-error=unused-command-line-argument -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=. -fdebug-compilation-dir=."''
+      ];
+    installFlags = [''PREFIX="$out"''];
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/dtdiff"
+    '';
 
     meta = {
       description = "Device Tree Compiler and flattened device tree library";
