@@ -21,7 +21,7 @@
 
 #[macro_use]
 pub mod args;
-#[macro_use]
+mod response_file;
 mod types;
 pub use types::*;
 /// Shared C/C++ parsed argument structures and compiler-kind discriminants.

@@ -17,8 +17,10 @@
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
 use super::*;
+use crate::compiler::CompilerArguments;
 use std::fs::File;
 use std::io::Write;
+use std::path::Path;
 
 fn _parse_arguments(arguments: &[String]) -> CompilerArguments<ParsedArguments> {
     let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
@@ -535,11 +537,242 @@ fn test_parse_shell_argfile_with_quoted_path() {
 
 #[test]
 fn test_parse_arguments_response_file_missing() {
-    // When the @file cannot be read, the raw @-arg passes through.
-    // Without other required flags it becomes the input file, leading
-    // to missing --out-dir / --emit etc.
+    // When the @file cannot be read, the raw @-arg passes through and is
+    // rejected as uncacheable.
     let cwd = Path::new("/nonexistent");
     let args: Vec<OsString> = vec![OsString::from("@missing_file")];
     let result = parse_arguments(&args, cwd);
-    assert!(matches!(result, CompilerArguments::CannotCache(..)));
+    assert_eq!(result, CompilerArguments::CannotCache("@", None));
+}
+
+#[test]
+fn test_rust_response_file_direct_and_indirect_cycles_are_rejected() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Direct self-cycle: @self -> @self
+    let self_file = td.path().join("self.rsp");
+    let self_arg = format!("@{}", self_file.display());
+    File::create(&self_file)
+        .unwrap()
+        .write_all(
+            format!(
+                "--emit\nlink\nfoo.rs\n--out-dir\nout\n--crate-name\nfoo\n--crate-type\nlib\n{self_arg}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let expanded: Vec<_> =
+        ExpandResponseFile::new(td.path(), &[OsString::from(&self_arg)]).collect();
+    assert!(expanded.contains(&OsString::from(&self_arg)));
+    assert_eq!(
+        parse_arguments(&[OsString::from(&self_arg)], td.path()),
+        CompilerArguments::CannotCache("@", None)
+    );
+
+    // Indirect cycle: @a -> @b -> @a
+    let a_file = td.path().join("a.rsp");
+    let b_file = td.path().join("b.rsp");
+    let a_arg = format!("@{}", a_file.display());
+    let b_arg = format!("@{}", b_file.display());
+    File::create(&a_file)
+        .unwrap()
+        .write_all(format!("--emit\nlink\n{b_arg}\n").as_bytes())
+        .unwrap();
+    File::create(&b_file)
+        .unwrap()
+        .write_all(
+            format!("foo.rs\n--out-dir\nout\n--crate-name\nfoo\n--crate-type\nlib\n{a_arg}\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let expanded: Vec<_> = ExpandResponseFile::new(td.path(), &[OsString::from(&a_arg)]).collect();
+    assert!(expanded.contains(&OsString::from(&a_arg)));
+    assert_eq!(
+        parse_arguments(&[OsString::from(&a_arg)], td.path()),
+        CompilerArguments::CannotCache("@", None)
+    );
+}
+
+#[test]
+fn test_rust_response_file_nesting_depth_cap() {
+    let td = tempfile::tempdir().unwrap();
+
+    let deepest = td.path().join(format!("f{MAX_RESPONSE_FILE_DEPTH}.rsp"));
+    File::create(&deepest)
+        .unwrap()
+        .write_all(b"--emit\nlink\nfoo.rs\n--out-dir\nout\n--crate-name\nfoo\n--crate-type\nlib\n")
+        .unwrap();
+    for depth in (0..MAX_RESPONSE_FILE_DEPTH).rev() {
+        let current = td.path().join(format!("f{depth}.rsp"));
+        let next = td.path().join(format!("f{}.rsp", depth + 1));
+        File::create(&current)
+            .unwrap()
+            .write_all(format!("@{}\n", next.display()).as_bytes())
+            .unwrap();
+    }
+
+    // Starting at f1 nests exactly MAX_RESPONSE_FILE_DEPTH levels and succeeds.
+    let valid_start = OsString::from(format!("@{}", td.path().join("f1.rsp").display()));
+    let parsed = match parse_arguments(&[valid_start], td.path()) {
+        CompilerArguments::Ok(parsed) => parsed,
+        other => panic!("unexpected parse result: {other:?}"),
+    };
+    assert_eq!(parsed.crate_name, "foo");
+    assert_eq!(parsed.output_dir, PathBuf::from("out"));
+
+    // Starting at f0 exceeds MAX_RESPONSE_FILE_DEPTH and is rejected.
+    let too_deep = OsString::from(format!("@{}", td.path().join("f0.rsp").display()));
+    assert_eq!(
+        parse_arguments(&[too_deep], td.path()),
+        CompilerArguments::CannotCache("@", None)
+    );
+}
+
+#[test]
+fn test_rust_response_file_oversized_is_rejected() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Oversized ordinary @file.
+    let oversized = td.path().join("huge.rsp");
+    let file = File::create(&oversized).unwrap();
+    file.set_len(MAX_RESPONSE_FILE_BYTES + 1).unwrap();
+    let oversized_arg = format!("@{}", oversized.display());
+    let expanded: Vec<_> =
+        ExpandResponseFile::new(td.path(), &[OsString::from(&oversized_arg)]).collect();
+    assert_eq!(expanded, ovec![&oversized_arg]);
+    let oversized_cli = ovec![
+        "--emit",
+        "link",
+        "--out-dir",
+        "out",
+        "--crate-name",
+        "foo",
+        "--crate-type",
+        "lib",
+        &oversized_arg,
+    ];
+    assert_eq!(
+        parse_arguments(&oversized_cli, td.path()),
+        CompilerArguments::CannotCache("@", None)
+    );
+
+    // Oversized @shell:file.
+    let shell_arg = format!("@shell:{}", oversized.display());
+    let shell_args = ovec![
+        "-Zshell-argfiles",
+        "--emit",
+        "link",
+        "--out-dir",
+        "out",
+        "--crate-name",
+        "foo",
+        "--crate-type",
+        "lib",
+        &shell_arg,
+    ];
+    let expanded: Vec<_> = ExpandResponseFile::new(td.path(), &shell_args).collect();
+    assert!(expanded.contains(&OsString::from(&shell_arg)));
+    assert_eq!(
+        parse_arguments(&shell_args, td.path()),
+        CompilerArguments::CannotCache("@", None)
+    );
+
+    // Exact boundary check with small test limit.
+    let exact = td.path().join("exact.rsp");
+    File::create(&exact)
+        .unwrap()
+        .write_all(b"--cfg\na")
+        .unwrap();
+    let exact_arg = format!("@{}", exact.display());
+    let ok_expanded: Vec<_> =
+        ExpandResponseFile::with_test_limits(td.path(), &[OsString::from(&exact_arg)], 8, 7)
+            .collect();
+    assert_eq!(ok_expanded, ovec!["--cfg", "a"]);
+
+    let rejected_expanded: Vec<_> =
+        ExpandResponseFile::with_test_limits(td.path(), &[OsString::from(&exact_arg)], 8, 6)
+            .collect();
+    assert_eq!(rejected_expanded, ovec![&exact_arg]);
+}
+
+#[test]
+fn test_rust_response_file_diamond_and_repeated_inclusion_succeeds() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Repeated top-level reference to the same response file.
+    let cfg = td.path().join("cfg.rsp");
+    File::create(&cfg)
+        .unwrap()
+        .write_all(b"--cfg\nfoo\n")
+        .unwrap();
+    let cfg_arg = format!("@{}", cfg.display());
+    let repeated_args = ovec![
+        "--emit",
+        "link",
+        "foo.rs",
+        "--out-dir",
+        "out",
+        "--crate-name",
+        "foo",
+        "--crate-type",
+        "lib",
+        &cfg_arg,
+        &cfg_arg,
+    ];
+    let expanded: Vec<_> = ExpandResponseFile::new(td.path(), &repeated_args).collect();
+    assert_eq!(
+        expanded
+            .iter()
+            .filter(|arg| arg.as_os_str() == "--cfg")
+            .count(),
+        2
+    );
+    assert!(matches!(
+        parse_arguments(&repeated_args, td.path()),
+        CompilerArguments::Ok(_)
+    ));
+
+    // Nested diamond: @root -> (@left, @right), both include @shared.
+    let shared = td.path().join("shared.rsp");
+    let left = td.path().join("left.rsp");
+    let right = td.path().join("right.rsp");
+    let root = td.path().join("root.rsp");
+    File::create(&shared)
+        .unwrap()
+        .write_all(b"--cfg\nshared\n")
+        .unwrap();
+    File::create(&left)
+        .unwrap()
+        .write_all(format!("--cfg\nleft\n@{}\n", shared.display()).as_bytes())
+        .unwrap();
+    File::create(&right)
+        .unwrap()
+        .write_all(format!("--cfg\nright\n@{}\n", shared.display()).as_bytes())
+        .unwrap();
+    File::create(&root)
+        .unwrap()
+        .write_all(
+            format!(
+                "--emit\nlink\nfoo.rs\n--out-dir\nout\n--crate-name\nfoo\n--crate-type\nlib\n@{}\n@{}\n",
+                left.display(),
+                right.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    let root_arg = OsString::from(format!("@{}", root.display()));
+    let expanded: Vec<_> =
+        ExpandResponseFile::new(td.path(), std::slice::from_ref(&root_arg)).collect();
+    assert_eq!(
+        expanded
+            .iter()
+            .filter(|arg| arg.as_os_str() == "shared")
+            .count(),
+        2
+    );
+    assert!(matches!(
+        parse_arguments(&[root_arg], td.path()),
+        CompilerArguments::Ok(_)
+    ));
 }

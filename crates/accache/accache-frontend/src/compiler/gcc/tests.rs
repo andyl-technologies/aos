@@ -17,6 +17,10 @@
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
 use super::*;
+use crate::compiler::{
+    ColorMode, CompilerArguments, Language,
+    c::{ArtifactDescriptor, CCompilerKind, ParsedArguments},
+};
 use itertools::assert_equal;
 use std::fs::File;
 use std::io::Write;
@@ -519,4 +523,164 @@ fn test_response_files_and_splitting() {
     assert_eq!(Some("foo.c"), q.input.to_str());
     assert_map_contains!(q.outputs, ("obj", req("foo.o")));
     assert_eq!(ovec!["-DGREETING=hello world"], q.common_args);
+}
+
+#[test]
+fn test_response_file_direct_and_indirect_cycles_are_rejected() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Direct self-cycle: @self -> @self
+    let self_file = td.path().join("self.rsp");
+    let self_arg = format!("@{}", self_file.display());
+    File::create(&self_file)
+        .unwrap()
+        .write_all(format!("-c foo.c {self_arg} -o foo.o").as_bytes())
+        .unwrap();
+    let expanded: Vec<_> =
+        ExpandIncludeFile::new(td.path(), &[OsString::from(&self_arg)]).collect();
+    assert_eq!(expanded, ovec!["-c", "foo.c", &self_arg, "-o", "foo.o"]);
+    assert_eq!(
+        parse_gcc(&[&self_arg]),
+        CompilerArguments::CannotCache("@", None)
+    );
+
+    // Indirect cycle: @a -> @b -> @a
+    let a_file = td.path().join("a.rsp");
+    let b_file = td.path().join("b.rsp");
+    let a_arg = format!("@{}", a_file.display());
+    let b_arg = format!("@{}", b_file.display());
+    File::create(&a_file)
+        .unwrap()
+        .write_all(format!("-c {b_arg}").as_bytes())
+        .unwrap();
+    File::create(&b_file)
+        .unwrap()
+        .write_all(format!("foo.c {a_arg} -o foo.o").as_bytes())
+        .unwrap();
+    let expanded: Vec<_> = ExpandIncludeFile::new(td.path(), &[OsString::from(&a_arg)]).collect();
+    assert_eq!(expanded, ovec!["-c", "foo.c", &a_arg, "-o", "foo.o"]);
+    assert_eq!(
+        parse_gcc(&[&a_arg]),
+        CompilerArguments::CannotCache("@", None)
+    );
+
+    // Symlink cycle: @link -> a_sym -> @link
+    #[cfg(unix)]
+    {
+        let target = td.path().join("target.rsp");
+        let link = td.path().join("link.rsp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_arg = format!("@{}", link.display());
+        File::create(&target)
+            .unwrap()
+            .write_all(format!("-c foo.c {link_arg} -o foo.o").as_bytes())
+            .unwrap();
+        assert_eq!(
+            parse_gcc(&[&link_arg]),
+            CompilerArguments::CannotCache("@", None)
+        );
+    }
+}
+
+#[test]
+fn test_response_file_nesting_depth_cap() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Build a chain of MAX_RESPONSE_FILE_DEPTH + 1 files: f0 -> f1 -> ... -> fN.
+    let deepest = td.path().join(format!("f{MAX_RESPONSE_FILE_DEPTH}.rsp"));
+    File::create(&deepest)
+        .unwrap()
+        .write_all(b"-c foo.c -o foo.o")
+        .unwrap();
+    for depth in (0..MAX_RESPONSE_FILE_DEPTH).rev() {
+        let current = td.path().join(format!("f{depth}.rsp"));
+        let next = td.path().join(format!("f{}.rsp", depth + 1));
+        File::create(&current)
+            .unwrap()
+            .write_all(format!("@{}", next.display()).as_bytes())
+            .unwrap();
+    }
+
+    // Starting at f1 has exactly MAX_RESPONSE_FILE_DEPTH files in the chain and succeeds.
+    let valid_start = format!("@{}", td.path().join("f1.rsp").display());
+    let parsed = parse_ok(&[&valid_start]);
+    assert_eq!(Some("foo.c"), parsed.input.to_str());
+    assert_map_contains!(parsed.outputs, ("obj", req("foo.o")));
+
+    // Starting at f0 exceeds MAX_RESPONSE_FILE_DEPTH and falls back to CannotCache.
+    let too_deep_start = format!("@{}", td.path().join("f0.rsp").display());
+    assert_eq!(
+        parse_gcc(&[&too_deep_start]),
+        CompilerArguments::CannotCache("@", None)
+    );
+}
+
+#[test]
+fn test_response_file_oversized_is_rejected() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Real production size limit (sparse file of MAX_RESPONSE_FILE_BYTES + 1 bytes).
+    let oversized = td.path().join("huge.rsp");
+    let file = File::create(&oversized).unwrap();
+    file.set_len(MAX_RESPONSE_FILE_BYTES + 1).unwrap();
+    let oversized_arg = format!("@{}", oversized.display());
+    let expanded: Vec<_> =
+        ExpandIncludeFile::new(td.path(), &[OsString::from(&oversized_arg)]).collect();
+    assert_eq!(expanded, ovec![&oversized_arg]);
+    assert_eq!(
+        parse_gcc(&[&oversized_arg]),
+        CompilerArguments::CannotCache("@", None)
+    );
+
+    // Exact boundary check with small test limit: max_bytes succeeds, max_bytes + 1 fails.
+    let exact = td.path().join("exact.rsp");
+    File::create(&exact).unwrap().write_all(b"-DFOO=1").unwrap();
+    let exact_arg = format!("@{}", exact.display());
+    let ok_expanded: Vec<_> =
+        ExpandIncludeFile::with_test_limits(td.path(), &[OsString::from(&exact_arg)], 8, 7)
+            .collect();
+    assert_eq!(ok_expanded, ovec!["-DFOO=1"]);
+
+    let rejected_expanded: Vec<_> =
+        ExpandIncludeFile::with_test_limits(td.path(), &[OsString::from(&exact_arg)], 8, 6)
+            .collect();
+    assert_eq!(rejected_expanded, ovec![&exact_arg]);
+}
+
+#[test]
+fn test_response_file_diamond_and_repeated_inclusion_succeeds() {
+    let td = tempfile::tempdir().unwrap();
+
+    // Repeated top-level reference to the same response file.
+    let flags = td.path().join("flags.rsp");
+    File::create(&flags).unwrap().write_all(b"-DFOO=1").unwrap();
+    let flags_arg = format!("@{}", flags.display());
+    let repeated = parse_ok(&["-c", "foo.c", "-o", "foo.o", &flags_arg, &flags_arg]);
+    assert_eq!(repeated.common_args, ovec!["-DFOO=1", "-DFOO=1"]);
+
+    // Nested diamond: @root -> (@left, @right), both include @shared.
+    let shared = td.path().join("shared.rsp");
+    let left = td.path().join("left.rsp");
+    let right = td.path().join("right.rsp");
+    let root = td.path().join("root.rsp");
+    File::create(&shared).unwrap().write_all(b"-DBAR").unwrap();
+    File::create(&left)
+        .unwrap()
+        .write_all(format!("-DLEFT @{}", shared.display()).as_bytes())
+        .unwrap();
+    File::create(&right)
+        .unwrap()
+        .write_all(format!("-DRIGHT @{}", shared.display()).as_bytes())
+        .unwrap();
+    File::create(&root)
+        .unwrap()
+        .write_all(format!("-c foo.c -o foo.o @{} @{}", left.display(), right.display()).as_bytes())
+        .unwrap();
+
+    let diamond = parse_ok(&[&format!("@{}", root.display())]);
+    assert_eq!(Some("foo.c"), diamond.input.to_str());
+    assert_eq!(
+        diamond.common_args,
+        ovec!["-DLEFT", "-DBAR", "-DRIGHT", "-DBAR"]
+    );
 }

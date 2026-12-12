@@ -16,12 +16,14 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+use super::super::response_file::read_bounded_response_file;
+pub use super::super::response_file::{MAX_RESPONSE_FILE_BYTES, MAX_RESPONSE_FILE_DEPTH};
 use crate::util::OsStrExt;
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs,
-    io::{BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Split the contents of a rustc `@response` file into arguments.
@@ -51,30 +53,62 @@ struct ResponseArgument {
     literal: bool,
 }
 
+enum StackEntry {
+    Arg(ResponseArgument),
+    LeaveFile(PathBuf),
+}
+
 /// Iterator expanding `rustc` `@file` and `@shell:file` response-file arguments.
+///
+/// Tracks active canonical paths to reject cyclic inclusions while allowing
+/// repeated non-cyclic inclusions. Nesting depth is bounded by
+/// [`MAX_RESPONSE_FILE_DEPTH`] and file reads are bounded by
+/// [`MAX_RESPONSE_FILE_BYTES`].
 pub struct ExpandResponseFile<'a> {
     cwd: &'a Path,
-    stack: Vec<ResponseArgument>,
+    stack: Vec<StackEntry>,
+    active_files: HashSet<PathBuf>,
     shell_argfiles: bool,
     next_is_unstable_option: bool,
+    max_depth: usize,
+    max_bytes: u64,
 }
 
 impl<'a> ExpandResponseFile<'a> {
     /// Creates an iterator expanding response files in `args` relative to `cwd`.
     pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+        Self::with_limits(cwd, args, MAX_RESPONSE_FILE_DEPTH, MAX_RESPONSE_FILE_BYTES)
+    }
+
+    fn with_limits(cwd: &'a Path, args: &[OsString], max_depth: usize, max_bytes: u64) -> Self {
         ExpandResponseFile {
             stack: args
                 .iter()
                 .rev()
-                .map(|arg| ResponseArgument {
-                    value: arg.to_owned(),
-                    literal: false,
+                .map(|arg| {
+                    StackEntry::Arg(ResponseArgument {
+                        value: arg.to_owned(),
+                        literal: false,
+                    })
                 })
                 .collect(),
             cwd,
+            active_files: HashSet::new(),
             shell_argfiles: false,
             next_is_unstable_option: false,
+            max_depth,
+            max_bytes,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_limits(
+        cwd: &'a Path,
+        args: &[OsString],
+        max_depth: usize,
+        max_bytes: u64,
+    ) -> Self {
+        Self::with_limits(cwd, args, max_depth, max_bytes)
     }
 
     fn observed_argument(&mut self, arg: OsString) -> OsString {
@@ -104,19 +138,29 @@ impl Iterator for ExpandResponseFile<'_> {
             let ResponseArgument {
                 value: arg,
                 literal,
-            } = self.stack.pop()?;
+            } = match self.stack.pop()? {
+                StackEntry::LeaveFile(path) => {
+                    self.active_files.remove(&path);
+                    continue;
+                }
+                StackEntry::Arg(entry) => entry,
+            };
+
             if literal {
                 return Some(self.observed_argument(arg));
             }
             let Some(path) = arg.split_prefix("@") else {
                 return Some(self.observed_argument(arg));
             };
+            if path.is_empty() || self.active_files.len() >= self.max_depth {
+                return Some(self.observed_argument(arg));
+            }
 
             if self.shell_argfiles
-                && let Some(path) = arg.to_str().and_then(|text| text.strip_prefix("@shell:"))
+                && let Some(shell_path) = arg.to_str().and_then(|text| text.strip_prefix("@shell:"))
             {
-                let shell_file = self.cwd.join(path);
-                let Ok(contents) = fs::read_to_string(&shell_file) else {
+                let shell_file = self.cwd.join(shell_path);
+                let Ok(contents) = read_bounded_response_file(&shell_file, self.max_bytes) else {
                     return Some(self.observed_argument(arg));
                 };
                 let Some(arguments) = split_rust_shell_response_file_args(&contents) else {
@@ -124,27 +168,39 @@ impl Iterator for ExpandResponseFile<'_> {
                 };
                 // rustc does not recursively expand @file tokens produced by
                 // an argfile. Keep those tokens literal in the execution argv.
-                self.stack
-                    .extend(arguments.into_iter().rev().map(|arg| ResponseArgument {
+                self.stack.extend(arguments.into_iter().rev().map(|arg| {
+                    StackEntry::Arg(ResponseArgument {
                         value: arg,
                         literal: true,
-                    }));
+                    })
+                }));
                 continue;
             }
 
             let file = self.cwd.join(path);
-            let mut contents = String::new();
-            let res =
-                fs::File::open(&file).and_then(|f| BufReader::new(f).read_to_string(&mut contents));
-            if res.is_err() {
-                return Some(arg);
+            let Ok(canonical) = fs::canonicalize(&file) else {
+                return Some(self.observed_argument(arg));
+            };
+            if self.active_files.contains(&canonical) {
+                return Some(self.observed_argument(arg));
             }
+
+            let Ok(contents) = read_bounded_response_file(&canonical, self.max_bytes) else {
+                return Some(self.observed_argument(arg));
+            };
             let new_args = split_rust_response_file_args(&contents);
-            self.stack
-                .extend(new_args.into_iter().rev().map(|arg| ResponseArgument {
+            if new_args.is_empty() {
+                continue;
+            }
+
+            self.active_files.insert(canonical.clone());
+            self.stack.push(StackEntry::LeaveFile(canonical));
+            self.stack.extend(new_args.into_iter().rev().map(|arg| {
+                StackEntry::Arg(ResponseArgument {
                     value: arg,
                     literal: false,
-                }));
+                })
+            }));
         }
     }
 }
