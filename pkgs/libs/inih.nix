@@ -3,7 +3,6 @@
   lib,
   mkDerivation,
   mkGithubUpstream,
-  gnumake,
   stdenv,
 }: let
   upstream = mkGithubUpstream {
@@ -81,7 +80,7 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
+    buildDeps = [];
     runtimeDeps = [];
     propagatedDeps = [];
 

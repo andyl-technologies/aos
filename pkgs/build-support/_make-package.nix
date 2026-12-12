@@ -13,6 +13,7 @@
     "postUnpack"
     "unpackCmd"
     "patchPhase"
+    "configurePhase"
     "makeDir"
     "makeFlags"
     "buildFlags"
@@ -22,6 +23,7 @@
     "installPhase"
     "doCheck"
     "doCrossCheck"
+    "checkAfterInstall"
     "checkTarget"
     "checkFlags"
     "checkPhase"
@@ -39,12 +41,24 @@
     installPhase = args.installPhase or null;
     patchPhase = args.patchPhase or null;
     postPatch = args.postPatch or "";
+    configurePhase = args.configurePhase or null;
     checkPhase = args.checkPhase or null;
     doCheck = args.doCheck or (checkPhase != null);
     doCrossCheck = args.doCrossCheck or false;
+    checkAfterInstall = args.checkAfterInstall or false;
     checkTargetStr = joinFlags (args.checkTarget or "check");
     checkFlagsStr = joinFlags (args.checkFlags or []);
     isCross = stdenv != null && (stdenv.isCross or false);
+    runCheck = doCheck && (!isCross || doCrossCheck);
+    checkPhaseEntry = {
+      name = "check";
+      script =
+        if checkPhase != null
+        then checkPhase
+        else ''
+          make${makeDirArg} ${checkTargetStr}${lib.optionalString (makeFlagsStr != "") " ${makeFlagsStr}"}${lib.optionalString (checkFlagsStr != "") " ${checkFlagsStr}"}
+        '';
+    };
 
     makePhases =
       [
@@ -60,6 +74,10 @@
           patchPhase
           + lib.optionalString (postPatch != "") "\n${postPatch}";
       }
+      ++ lib.optional (configurePhase != null) {
+        name = "configure";
+        script = configurePhase;
+      }
       ++ [
         {
           name = "build";
@@ -68,15 +86,7 @@
           '';
         }
       ]
-      ++ lib.optional (doCheck && (!isCross || doCrossCheck)) {
-        name = "check";
-        script =
-          if checkPhase != null
-          then checkPhase
-          else ''
-            make${makeDirArg} ${checkTargetStr}${lib.optionalString (makeFlagsStr != "") " ${makeFlagsStr}"}${lib.optionalString (checkFlagsStr != "") " ${checkFlagsStr}"}
-          '';
-      }
+      ++ lib.optional (runCheck && !checkAfterInstall) checkPhaseEntry
       ++ [
         {
           name = "install";
@@ -87,7 +97,8 @@
               make${makeDirArg} ${installTargetsStr}${lib.optionalString (makeFlagsStr != "") " ${makeFlagsStr}"}${lib.optionalString (installFlagsStr != "") " ${installFlagsStr}"}
             '';
         }
-      ];
+      ]
+      ++ lib.optional (runCheck && checkAfterInstall) checkPhaseEntry;
 
     # When `patchPhase` is omitted, keep `postPatch` on `restArgs` so
     # `mkDerivation` inserts its standard patch phase (including `patches`).

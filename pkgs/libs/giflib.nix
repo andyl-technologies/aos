@@ -12,8 +12,12 @@
     if stdenv.hostPlatform.isDarwin
     then "Darwin"
     else "Linux";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation stdenv;
+    gnumake = buildPackages.gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "giflib";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -56,77 +60,52 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=${version}";
     inherit src;
-    buildDeps = [buildPackages.gnumake buildPackages.libxslt buildPackages.docbook-xml buildPackages.docbook-xsl];
+    extraBuildDeps = [buildPackages.libxslt buildPackages.docbook-xml buildPackages.docbook-xsl];
     runtimeDeps = [];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            cp -R "$src" source
-            chmod -R u+w source
-            cd source
-            sed -i '1c#!${buildPackages.bash}/bin/bash' getversion
+    postUnpack = ''
+      sed -i '1c#!${buildPackages.bash}/bin/bash' getversion
 
-            # Apply the same DocBook stylesheets directly with AOS xsltproc.
-            # Both HTML and manual-page targets remain part of the normal build.
-            sed -i \
-              -e 's|xmlto xhtml-nochunks $<|xsltproc --nonet -o $@ ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/docbook-xsl/xhtml/docbook.xsl $<|' \
-              -e 's|xmlto man $<|xsltproc --nonet ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/docbook-xsl/manpages/docbook.xsl $<|' \
-              doc/Makefile
-            ${
-              if stdenv.hostPlatform.isDarwin
-              then ''
-                # libutil calls GifErrorString from libgif, which Darwin's
-                # linker requires as an explicit shared-library dependency.
-                sed -i \
-                  -e 's|$(LIBUTILSO): $(UOBJECTS) $(UHEADERS)|$(LIBUTILSO): $(UOBJECTS) $(UHEADERS) $(LIBGIFSO)|' \
-                  -e 's|$(UOBJECTS) -o $(LIBUTILSO)|$(UOBJECTS) $(LIBGIFSO) -o $(LIBUTILSO)|' \
-                  Makefile
-                grep -Fq '$(LIBUTILSO): $(UOBJECTS) $(UHEADERS) $(LIBGIFSO)' Makefile
-                grep -Fq '$(UOBJECTS) $(LIBGIFSO) -o $(LIBUTILSO)' Makefile
-              ''
-              else ""
-            }
-            export XML_CATALOG_FILES="${buildPackages.docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES" SHELL="$CONFIG_SHELL" \
-              CC="$CC" AR="$AR" UNAME=${platformName} PREFIX="$out"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              # Canonical disassembly checks the image data across decode/encode.
-              ./gifbuild -d < pic/gifgrid.gif > original.txt
-              ./gifbuild < original.txt > roundtrip.gif
-              ./gifbuild -d < roundtrip.gif > roundtrip.txt
-              cmp original.txt roundtrip.txt
-            '';
-          }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install SHELL="$CONFIG_SHELL" CC="$CC" AR="$AR" \
-              UNAME=${platformName} PREFIX="$out"
-            mkdir -p "$out/share/licenses/giflib"
-            cp COPYING "$out/share/licenses/giflib/"
-          '';
-        }
-      ];
+      # Apply the same DocBook stylesheets directly with AOS xsltproc.
+      # Both HTML and manual-page targets remain part of the normal build.
+      sed -i \
+        -e 's|xmlto xhtml-nochunks $<|xsltproc --nonet -o $@ ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/docbook-xsl/xhtml/docbook.xsl $<|' \
+        -e 's|xmlto man $<|xsltproc --nonet ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/docbook-xsl/manpages/docbook.xsl $<|' \
+        doc/Makefile
+      ${
+        if stdenv.hostPlatform.isDarwin
+        then ''
+          # libutil calls GifErrorString from libgif, which Darwin's
+          # linker requires as an explicit shared-library dependency.
+          sed -i \
+            -e 's|$(LIBUTILSO): $(UOBJECTS) $(UHEADERS)|$(LIBUTILSO): $(UOBJECTS) $(UHEADERS) $(LIBGIFSO)|' \
+            -e 's|$(UOBJECTS) -o $(LIBUTILSO)|$(UOBJECTS) $(LIBGIFSO) -o $(LIBUTILSO)|' \
+            Makefile
+          grep -Fq '$(LIBUTILSO): $(UOBJECTS) $(UHEADERS) $(LIBGIFSO)' Makefile
+          grep -Fq '$(UOBJECTS) $(LIBGIFSO) -o $(LIBUTILSO)' Makefile
+        ''
+        else ""
+      }
+      export XML_CATALOG_FILES="${buildPackages.docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
+    '';
+    makeFlags = [
+      ''SHELL="$CONFIG_SHELL"''
+      ''CC="$CC"''
+      ''AR="$AR"''
+      "UNAME=${platformName}"
+      ''PREFIX="$out"''
+    ];
+    checkPhase = ''
+      # Canonical disassembly checks the image data across decode/encode.
+      ./gifbuild -d < pic/gifgrid.gif > original.txt
+      ./gifbuild < original.txt > roundtrip.gif
+      ./gifbuild -d < roundtrip.gif > roundtrip.txt
+      cmp original.txt roundtrip.txt
+    '';
+    postInstall = ''
+      mkdir -p "$out/share/licenses/giflib"
+      cp COPYING "$out/share/licenses/giflib/"
+    '';
 
     meta = {
       description = "GIF image library, utilities, and documentation";

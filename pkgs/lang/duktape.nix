@@ -7,12 +7,11 @@
   stdenv,
 }: let
   version = "2.7.0";
-  sharedLibraryPlatform =
-    if stdenv.hostPlatform.isDarwin
-    then "DETECTED_OS=Darwin"
-    else "";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "duktape";
     smokeTest = lib.qualification.cCompileProbe {
@@ -43,50 +42,39 @@ in
       hash = "sha256-kPjS+otVZ8aJmDDd7ywD88J5YLEayiIvoXqnrGE8KJA=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd duktape-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES" -f Makefile.cmdline
-          # Shared objects must declare their math dependency themselves;
-          # downstream consumers should only need to link libduktape.
-          sed -i 's|$(DUKTAPE_SRCDIR)/duktape.c$|$(DUKTAPE_SRCDIR)/duktape.c -lm|' \
-            Makefile.sharedlibrary
-          # Upstream detects the build host with uname, which is Linux here.
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              sed -i \
-                -e 's|-Wl,$(LD_SONAME_ARG),libduktape\.|-Wl,$(LD_SONAME_ARG),$(INSTALL_PREFIX)$(LIBDIR)/libduktape.|g' \
-                -e 's|-Wl,$(LD_SONAME_ARG),libduktaped\.|-Wl,$(LD_SONAME_ARG),$(INSTALL_PREFIX)$(LIBDIR)/libduktaped.|g' \
-                Makefile.sharedlibrary
-              make -j"$NIX_BUILD_CORES" -f Makefile.sharedlibrary ${sharedLibraryPlatform} INSTALL_PREFIX="$out"
-            ''
-            else ''make -j"$NIX_BUILD_CORES" -f Makefile.sharedlibrary''
-          }
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          install -Dm755 duk "$out/bin/duk"
-          make -f Makefile.sharedlibrary ${sharedLibraryPlatform} INSTALL_PREFIX="$out" install
-          sed -i "s|^prefix=/usr/local$|prefix=$out|" \
-            "$out/lib/pkgconfig/duktape.pc"
-        '';
-      }
-    ];
+    sourceRoot = "duktape-${version}";
+    postPatch =
+      ''
+        # Shared objects must declare their math dependency themselves;
+        # downstream consumers should only need to link libduktape.
+        sed -i 's|$(DUKTAPE_SRCDIR)/duktape.c$|$(DUKTAPE_SRCDIR)/duktape.c -lm|' \
+          Makefile.sharedlibrary
+      ''
+      + lib.optionalString stdenv.hostPlatform.isDarwin ''
+        # Upstream detects the build host with uname, which is Linux here.
+        sed -i \
+          -e 's|-Wl,$(LD_SONAME_ARG),libduktape\.|-Wl,$(LD_SONAME_ARG),$(INSTALL_PREFIX)$(LIBDIR)/libduktape.|g' \
+          -e 's|-Wl,$(LD_SONAME_ARG),libduktaped\.|-Wl,$(LD_SONAME_ARG),$(INSTALL_PREFIX)$(LIBDIR)/libduktaped.|g' \
+          Makefile.sharedlibrary
+      '';
+    preBuild = ''
+      make -j"$NIX_BUILD_CORES" -f Makefile.cmdline
+    '';
+    makeFlags =
+      ["-f Makefile.sharedlibrary"]
+      ++ lib.optional stdenv.hostPlatform.isDarwin "DETECTED_OS=Darwin";
+    buildFlags = lib.optional stdenv.hostPlatform.isDarwin ''INSTALL_PREFIX="$out"'';
+    preInstall = ''
+      install -Dm755 duk "$out/bin/duk"
+    '';
+    installFlags = [''INSTALL_PREFIX="$out"''];
+    postInstall = ''
+      sed -i "s|^prefix=/usr/local$|prefix=$out|" \
+        "$out/lib/pkgconfig/duktape.pc"
+    '';
 
     checks = {
       testing,

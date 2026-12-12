@@ -8,8 +8,11 @@
 }: let
   version = "2.50";
   sourceVersion = "250";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "liblinear";
     smokeTest = lib.qualification.cCompileProbe {
@@ -40,48 +43,29 @@ in
       hash = "sha256-yHW6tNWuU6W0ipEIHGbzmgvSUk9J6TTc2u2QKE3WBeQ=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd liblinear-${sourceVersion}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          # The upstream Makefile calls uname on the Linux build machine.
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              make -j"$NIX_BUILD_CORES" OS=Darwin \
-                SHARED_LIB_FLAG="-dynamiclib -Wl,-install_name,$out/lib/liblinear.so.6" \
-                lib train predict CC="$CC" CXX="$CXX"
-            ''
-            else ''
-              make -j"$NIX_BUILD_CORES" lib train predict \
-                CC="$CC" CXX="$CXX"
-            ''
-          }
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin" "$out/include" "$out/lib"
-          cp linear.h "$out/include/"
-          cp liblinear.so.6 "$out/lib/"
-          ln -s liblinear.so.6 "$out/lib/liblinear.so"
-          cp train "$out/bin/liblinear-train"
-          cp predict "$out/bin/liblinear-predict"
-        '';
-      }
-    ];
+    sourceRoot = "liblinear-${sourceVersion}";
+    # The upstream Makefile calls uname on the Linux build machine.
+    buildFlags =
+      [
+        ''CC="$CC"''
+        ''CXX="$CXX"''
+      ]
+      ++ lib.optionals stdenv.hostPlatform.isDarwin [
+        "OS=Darwin"
+        ''SHARED_LIB_FLAG="-dynamiclib -Wl,-install_name,$out/lib/liblinear.so.6"''
+      ];
+    buildTargets = ["lib" "train" "predict"];
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/include" "$out/lib"
+      cp linear.h "$out/include/"
+      cp liblinear.so.6 "$out/lib/"
+      ln -s liblinear.so.6 "$out/lib/liblinear.so"
+      cp train "$out/bin/liblinear-train"
+      cp predict "$out/bin/liblinear-predict"
+    '';
 
     checks = {
       testing,

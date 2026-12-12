@@ -7,8 +7,11 @@
   stdenv,
 }: let
   version = "3.0";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "zip";
     smokeTest = lib.qualification.commandProbe {
@@ -93,73 +96,52 @@ in
       hash = "sha256-8Oi7H5t+sLAShUlaJpnfOkt2Z4TBdlqPGu7fY8CAY2k=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
     hardeningDisable = ["format"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd zip30
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          # Remove hardcoded CC = cc so ccWrapper is used
-          sed -i 's/^CC = cc$//' unix/Makefile
+    sourceRoot = "zip30";
+    postPatch = ''
+      # Remove hardcoded CC = cc so ccWrapper is used
+      sed -i 's/^CC = cc$//' unix/Makefile
 
-          # Fix implicit function declarations for modern compilers
-          sed -i '1i #include <time.h>' timezone.c 2>/dev/null || true
+      # Fix implicit function declarations for modern compilers
+      sed -i '1i #include <time.h>' timezone.c 2>/dev/null || true
 
-          # Fix unix/configure: its test programs use implicit function
-          # declarations which GCC 14 (C23 default) rejects, causing
-          # all function detection to fail and zip to define its own
-          # K&R-style memcmp/strchr/etc. that conflict with glibc.
-          # Fix: inject -std=gnu89 into both configure tests and compilation.
-          sed -i 's/^CFLAGS_NOOPT = /CFLAGS_NOOPT = -std=gnu89 /' unix/Makefile
-          # Configure uses various $CC invocations for test compilations
-          # without passing $CFLAGS, so inject -std=gnu89 into all of them.
-          sed -i 's|\$CC \(.*\)-o conftest|\$CC -std=gnu89 \1-o conftest|g' unix/configure
-          sed -i 's|\$CC -o conftest|\$CC -std=gnu89 -o conftest|g' unix/configure
+      # Fix unix/configure: its test programs use implicit function
+      # declarations which GCC 14 (C23 default) rejects, causing
+      # all function detection to fail and zip to define its own
+      # K&R-style memcmp/strchr/etc. that conflict with glibc.
+      # Fix: inject -std=gnu89 into both configure tests and compilation.
+      sed -i 's/^CFLAGS_NOOPT = /CFLAGS_NOOPT = -std=gnu89 /' unix/Makefile
+      # Configure uses various $CC invocations for test compilations
+      # without passing $CFLAGS, so inject -std=gnu89 into all of them.
+      sed -i 's|\$CC \(.*\)-o conftest|\$CC -std=gnu89 \1-o conftest|g' unix/configure
+      sed -i 's|\$CC -o conftest|\$CC -std=gnu89 -o conftest|g' unix/configure
 
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # Configure normally executes two target binaries to discover
-              # ABI properties. Darwin's 64-bit ABIs have 32-bit uid_t/gid_t
-              # and 64-bit off_t/stat sizes, so record those known answers
-              # without trying to run Mach-O programs on the Linux builder.
-              sed -i '/^echo Check size of UIDs and GIDs$/,/^echo Check for Large File Support$/ {
-                s|^  \./conftest$|  :|
-                s|^  r=\$?$|  r=1|
-              }' unix/configure
-              sed -i '/^echo Check for Large File Support$/,/^echo Check for wide char support$/ {
-                s|^  \./conftest$|  :|
-                s|^  r=\$?$|  r=3|
-              }' unix/configure
-            ''
-            else ""
-          }
-        '';
+      ${
+        if stdenv.hostPlatform.isDarwin
+        then ''
+          # Configure normally executes two target binaries to discover
+          # ABI properties. Darwin's 64-bit ABIs have 32-bit uid_t/gid_t
+          # and 64-bit off_t/stat sizes, so record those known answers
+          # without trying to run Mach-O programs on the Linux builder.
+          sed -i '/^echo Check size of UIDs and GIDs$/,/^echo Check for Large File Support$/ {
+            s|^  \./conftest$|  :|
+            s|^  r=\$?$|  r=1|
+          }' unix/configure
+          sed -i '/^echo Check for Large File Support$/,/^echo Check for wide char support$/ {
+            s|^  \./conftest$|  :|
+            s|^  r=\$?$|  r=3|
+          }' unix/configure
+        ''
+        else ""
       }
-      {
-        name = "build";
-        script = ''
-          make -f unix/Makefile generic -j$NIX_BUILD_CORES \
-            LFLAGS2="$NIX_LDFLAGS"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make -f unix/Makefile prefix=$out install INSTALL=cp
-        '';
-      }
-    ];
+    '';
+    makeFlags = ["-f unix/Makefile"];
+    buildTargets = ["generic"];
+    buildFlags = [''LFLAGS2="$NIX_LDFLAGS"''];
+    installFlags = [''prefix="$out"'' "INSTALL=cp"];
 
     meta = {
       description = "zip — package and compress files into ZIP archives";
