@@ -23,12 +23,15 @@ import Crucible.Device.NetLinkExec
 import Crucible.Device.Ninep
 import Crucible.Device.NinepExec
 import Crucible.Engine.FaultSignal.Binding2PC
+import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
 import Crucible.Engine.FaultSignal.MirroredSink
+import Crucible.Engine.FaultSignal.NetworkAdapter
 import Crucible.Engine.FaultSignal.ReplayMode
 import Crucible.Engine.FaultSignal.SourcesAndPure
 import Crucible.Engine.FaultSignal.Spatial
 import Crucible.Engine.FaultSignal.Stateful
+import Crucible.Engine.FaultSignal.StorageAdapter
 import Crucible.Engine.FaultSignal.Values
 import Crucible.Engine.Scheduler.Admission
 import Crucible.Engine.Scheduler.Concurrent
@@ -51,6 +54,7 @@ import Crucible.Programs
 import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
 import Crucible.Protocol.FaultArena
+import Crucible.Protocol.FaultCommandAbi
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
 import Crucible.Ram
@@ -199,6 +203,24 @@ privilege and license boundaries.
   state machines for all 9 `StatefulSignalOperator`s, full multi-tick
   `SignalProgram` DAG evaluation, and `BindingMapping` (`ThresholdComparison`,
   `MappedEffectParameter`, `CompositionAlgebra`).
+* `Crucible.Engine.FaultSignal.Catalog` — complete closed 71-effect catalog
+  (31 Network + 20 Storage/9p + 20 Node/QEMU), 20 `FaultTargetKind`s, 37
+  `FaultPhase`s, 67 `FaultOperation`s, `ResolvedFaultTarget`, and bit-exact
+  `FaultOpportunity` canonical digest (`"crucible.fault-opportunity.v2"`).
+* `Crucible.Engine.FaultSignal.NetworkAdapter` — executable host-side adapter
+  resolving all 31 `PRODUCTION_NETWORK_EFFECTS` into M8's
+  `ResolvedNetworkFrameEffects` / `LinkFaults` with fail-closed rejection of
+  non-network effects.
+* `Crucible.Engine.FaultSignal.StorageAdapter` — executable host-side adapter
+  resolving all 20 `PRODUCTION_STORAGE_EFFECTS` (18 block/flash/controller/array
+  + 2 ninep) into M8's `ResolvedBlockFaultDirective` / `NinepResultDirective`
+  with fail-closed rejection of non-storage effects.
+* `Crucible.Protocol.FaultCommandAbi` — byte-exact little-endian codec and
+  BLAKE3 payload authenticator for 216-byte `FaultCommandHeaderV1`, 256-byte
+  `FaultCommandSlotV1`, 196-byte `FaultResultHeaderV2`, 256-byte
+  `FaultResultSlotV2`, 60-byte `FaultCapabilityRowV1`, closed `x86_64` and
+  `aarch64` target-manifest & evidence vocabularies, and 1-to-1 bijection from
+  the 20 Node `EffectKind`s to `FaultCommandKind` `16..35`.
 * `Crucible.Engine.Trigger.Quantifiers` — all 5 quantifiers (`always`, `never`,
   `eventually`, `alwaysBefore`, `leadsTo`), `terminal_verdict_stable`, and
   `overwriteTerminalVerdict_flips_outcome`.
