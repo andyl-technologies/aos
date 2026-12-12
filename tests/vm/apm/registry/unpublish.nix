@@ -35,6 +35,8 @@
         JQ="${pkgs.jq}/bin/jq"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_unpublish.bash;
+      + builtins.readFile ./_unpublish/_publish-and-install.bash
+      + "\n"
+      + builtins.readFile ./_unpublish/_unpublish-and-verify.bash;
   };
 }

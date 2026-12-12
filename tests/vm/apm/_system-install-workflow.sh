@@ -21,28 +21,7 @@ fi
 mount -o remount,rw / || true
 
 TOPLEVEL_HASH=$(basename "$TOPLEVEL_STORE" | cut -d- -f1)
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/system-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/system-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/system-missing-$label.out" 2>&1; then
-    cat "/tmp/system-missing-$label.out"
-    fail "$label should be missing from store"
-  else
-    pass "$label missing from store"
-  fi
-}
+APM_STORE_LOG_PREFIX="system"
 
 wait_for_system_cache() {
   for _i in 1 2 3 4 5 6 7 8 9 10; do

@@ -11,20 +11,10 @@ BETA_V1_HASH=$(basename "$BETA_V1_STORE" | cut -d- -f1)
 BETA_V2_HASH=$(basename "$BETA_V2_STORE" | cut -d- -f1)
 MAINTAINER_HOME=/tmp
 CONSUMER_HOME=/tmp/upgrade-consumer
+APM_CONSUMER_USER=upgradeuser
 PROFILE="/var/lib/profiles/per-user/upgradeuser"
 ALPHA_BIN="$PROFILE/current/bin/upgrade-alpha"
 BETA_BIN="$PROFILE/current/bin/upgrade-beta"
-
-as_maintainer() {
-  export HOME="$MAINTAINER_HOME"
-  export USER=root
-}
-
-as_consumer() {
-  export HOME="$CONSUMER_HOME"
-  export USER=upgradeuser
-  mkdir -p "$HOME"
-}
 
 publish_upgrade_tool() {
   store="$1"

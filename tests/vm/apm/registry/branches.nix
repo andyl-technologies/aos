@@ -23,6 +23,12 @@
         FEATURE_DEP_STORE="${closureLeafTool}"
         JQ="${pkgs.jq}/bin/jq"
       ''
-      + builtins.readFile ./_branches.bash;
+      + builtins.readFile ./_branches/_helpers.bash
+      + "\n"
+      + builtins.readFile ./_branches/_create-switch-ff.bash
+      + "\n"
+      + builtins.readFile ./_branches/_merge-modes.bash
+      + "\n"
+      + builtins.readFile ./_branches/_pull-and-rebase.bash;
   };
 }

@@ -32,6 +32,10 @@
         JQ="${pkgs.jq}/bin/jq"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_maintainer.bash;
+      + builtins.readFile ./_maintainer/_publish-and-cache.bash
+      + "\n"
+      + builtins.readFile ./_maintainer/_dirty-and-release.bash
+      + "\n"
+      + builtins.readFile ./_maintainer/_consumer-install.bash;
   };
 }

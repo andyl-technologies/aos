@@ -114,3 +114,14 @@ wait_for_cache_server() {
   done
   return 1
 }
+
+as_maintainer() {
+  export HOME="${MAINTAINER_HOME:-/tmp}"
+  export USER=root
+}
+
+as_consumer() {
+  export HOME="$CONSUMER_HOME"
+  export USER="$APM_CONSUMER_USER"
+  mkdir -p "$HOME"
+}
