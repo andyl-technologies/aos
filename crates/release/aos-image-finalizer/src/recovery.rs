@@ -1,11 +1,11 @@
 //! Signed recovery-slot manifest construction and initrd injection.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
+use aos_release_format::digest::Sha256Digest;
 use aos_release_format::signing::{
     SignatureAlgorithm, SignatureResponse, SignerRole, SigningContext, SigningOperation,
     verify_response_binding,
@@ -127,10 +127,12 @@ pub async fn finalize_recovery(
     let zstd = PinnedTool::from_verified(zstd_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
     let output = work.join("recovery-output");
     let scratch = work.join("recovery-scratch");
-    fs::create_dir(&output)?;
-    fs::create_dir(&scratch)?;
+    tokio::fs::create_dir(&output).await?;
+    tokio::fs::create_dir(&scratch).await?;
 
     let manifest_path = output.join("slot-manifest.json");
+    let uki_a_sha256 = digest_regular_file_async(normal_uki_a).await?.1.hex();
+    let uki_b_sha256 = digest_regular_file_async(normal_uki_b).await?.1.hex();
     let manifest = RecoveryManifest {
         schema: "aos.recovery-slot-manifest/v1",
         release: &assembly.version,
@@ -140,18 +142,18 @@ pub async fn finalize_recovery(
                 root_data: "/dev/disk/by-partlabel/root-a",
                 root_hash_device: "/dev/disk/by-partlabel/root-a-hash",
                 root_hash: root_hash.to_owned(),
-                uki_sha256: digest_regular_file(normal_uki_a)?.1.hex(),
+                uki_sha256: uki_a_sha256,
             },
             b: RecoverySlot {
                 root_data: "/dev/disk/by-partlabel/root-b",
                 root_hash_device: "/dev/disk/by-partlabel/root-b-hash",
                 root_hash: root_hash.to_owned(),
-                uki_sha256: digest_regular_file(normal_uki_b)?.1.hex(),
+                uki_sha256: uki_b_sha256,
             },
         },
     };
-    fs::write(&manifest_path, canonical::to_vec(&manifest)?)?;
-    let (_, payload_digest) = digest_regular_file(&manifest_path)?;
+    tokio::fs::write(&manifest_path, canonical::to_vec(&manifest)?).await?;
+    let (_, payload_digest) = digest_regular_file_async(&manifest_path).await?;
     let intent = ImageSigningIntent {
         assembly_policy_id: &assembly.signer_roles.secure_boot,
         role: SignerRole::SecureBootDb,
@@ -166,7 +168,7 @@ pub async fn finalize_recovery(
     verify_intent(&request, &intent)?;
     let response = signer.sign_detached(&request, &manifest_path).await?;
     verify_response_binding(&request, &response)?;
-    let (_, certificate_digest) = digest_regular_file(secure_boot_certificate)?;
+    let (_, certificate_digest) = digest_regular_file_async(secure_boot_certificate).await?;
     if response.output_digest.is_some()
         || response.verification_material_digest != certificate_digest
     {
@@ -178,7 +180,7 @@ pub async fn finalize_recovery(
         bail!("recovery manifest signature is empty or oversized");
     }
     let signature_path = output.join("slot-manifest.json.sig");
-    fs::write(&signature_path, signature)?;
+    tokio::fs::write(&signature_path, signature).await?;
     verify_manifest_signature(
         &manifest_path,
         &signature_path,
@@ -200,7 +202,7 @@ pub async fn finalize_recovery(
         ("b", recovery_initrd_b, &initrd_b),
     ] {
         let operation = scratch.join(name);
-        fs::create_dir(&operation)?;
+        tokio::fs::create_dir(&operation).await?;
         let tree = operation.join("tree");
         let extract_scratch = operation.join("extract");
         extract_initrd(
@@ -213,30 +215,33 @@ pub async fn finalize_recovery(
         )
         .await?;
         let manifest_directory = tree.join("lib/aos/recovery");
-        if !manifest_directory.is_dir() {
+        if !tokio::fs::metadata(&manifest_directory)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
             bail!("recovery initrd lacks its fixed manifest directory");
         }
-        if manifest_directory
-            .join("slot-manifest.json")
-            .symlink_metadata()
+        if tokio::fs::symlink_metadata(manifest_directory.join("slot-manifest.json"))
+            .await
             .is_ok()
-            || manifest_directory
-                .join("slot-manifest.json.sig")
-                .symlink_metadata()
+            || tokio::fs::symlink_metadata(manifest_directory.join("slot-manifest.json.sig"))
+                .await
                 .is_ok()
         {
             bail!("unsigned recovery initrd unexpectedly contains release-time manifest data");
         }
-        fs::copy(
+        tokio::fs::copy(
             &manifest_path,
             manifest_directory.join("slot-manifest.json"),
-        )?;
-        fs::copy(
+        )
+        .await?;
+        tokio::fs::copy(
             &signature_path,
             manifest_directory.join("slot-manifest.json.sig"),
-        )?;
+        )
+        .await?;
         let rebuild_scratch = operation.join("rebuild");
-        fs::create_dir(&rebuild_scratch)?;
+        tokio::fs::create_dir(&rebuild_scratch).await?;
         rebuild_initrd(
             &cpio_spec,
             &zstd,
@@ -287,6 +292,13 @@ pub(crate) async fn verify_manifest_signature(
         )
         .await?;
     Ok(())
+}
+
+async fn digest_regular_file_async(path: &Path) -> Result<(u64, Sha256Digest)> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || digest_regular_file(&owned))
+        .await
+        .context("joining file digest task")?
 }
 
 fn path_text(path: &Path) -> Result<&str> {

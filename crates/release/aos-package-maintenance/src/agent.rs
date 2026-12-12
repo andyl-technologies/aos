@@ -5,10 +5,10 @@
 //! select releases, mutate Git, accept candidates, or decide gate outcomes.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::{Result, bail};
 use aos_core::Sha256Digest;
+use aos_core::identity::RelativePath;
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::GitObjectId;
@@ -376,22 +376,9 @@ impl AgentResultV1 {
 }
 
 fn validate_relative_path(value: &str) -> Result<()> {
-    let path = Path::new(value);
-    if value.is_empty()
-        || value.len() > 4096
-        || path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::CurDir
-                    | std::path::Component::RootDir
-            )
-        })
-    {
-        bail!("repair-agent path is unsafe");
-    }
-    Ok(())
+    RelativePath::new(value)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("repair-agent path is unsafe"))
 }
 
 #[cfg(test)]

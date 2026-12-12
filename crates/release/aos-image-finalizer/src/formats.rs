@@ -48,9 +48,13 @@ pub async fn build_disk_formats(
     zstd: &PinnedTool,
     qemu_img: &PinnedTool,
 ) -> Result<DiskFormatsV1> {
-    fs::create_dir(output_directory)?;
-    fs::create_dir(scratch)?;
-    let (logical_size, logical_digest) = digest_regular_file(logical_disk)?;
+    tokio::fs::create_dir(output_directory).await?;
+    tokio::fs::create_dir(scratch).await?;
+    let logical_disk_owned = logical_disk.to_path_buf();
+    let (logical_size, logical_digest) =
+        tokio::task::spawn_blocking(move || digest_regular_file(&logical_disk_owned))
+            .await
+            .context("joining logical disk digest task")??;
 
     let raw_zstd = output_directory.join("aos.raw.zst");
     let _ = zstd
@@ -90,7 +94,7 @@ pub async fn build_disk_formats(
         &qcow2,
     )
     .await?;
-    require_bounded(&qcow2, converted_download_budget_bytes)?;
+    require_bounded(&qcow2, converted_download_budget_bytes).await?;
     verify_qemu_round_trip(&qcow2, "qcow2", &round_trip).await?;
 
     let vmdk = output_directory.join("aos.vmdk");
@@ -102,8 +106,11 @@ pub async fn build_disk_formats(
         &vmdk,
     )
     .await?;
-    normalize_vmdk_cid(&vmdk, logical_digest)?;
-    require_bounded(&vmdk, converted_download_budget_bytes)?;
+    let vmdk_path = vmdk.clone();
+    tokio::task::spawn_blocking(move || normalize_vmdk_cid(&vmdk_path, logical_digest))
+        .await
+        .context("joining VMDK normalization task")??;
+    require_bounded(&vmdk, converted_download_budget_bytes).await?;
     verify_qemu_round_trip(&vmdk, "vmdk", &round_trip).await?;
 
     let vhd = output_directory.join("aos.vhd");
@@ -115,8 +122,11 @@ pub async fn build_disk_formats(
         &vhd,
     )
     .await?;
-    normalize_vhd_footers(&vhd, logical_digest)?;
-    require_bounded(&vhd, converted_download_budget_bytes)?;
+    let vhd_path = vhd.clone();
+    tokio::task::spawn_blocking(move || normalize_vhd_footers(&vhd_path, logical_digest))
+        .await
+        .context("joining VHD normalization task")??;
+    require_bounded(&vhd, converted_download_budget_bytes).await?;
     verify_qemu_round_trip(&vhd, "vpc", &round_trip).await?;
 
     Ok(DiskFormatsV1 {
@@ -135,7 +145,7 @@ async fn convert(
     options: Option<&str>,
     output: &Path,
 ) -> Result<()> {
-    if output.symlink_metadata().is_ok() {
+    if tokio::fs::symlink_metadata(output).await.is_ok() {
         bail!("disk encoding output already exists");
     }
     let mut command = vec![
@@ -171,7 +181,7 @@ async fn verify_zstd_round_trip(
             expected_size,
         )
         .await?;
-    require_reconstruction(&reconstructed, expected_size, expected_digest)
+    require_reconstruction(&reconstructed, expected_size, expected_digest).await
 }
 
 /// Reference raw disk identity and scratch tools for QEMU format round-trip checks.
@@ -232,7 +242,7 @@ async fn verify_qemu_round_trip(
             MAX_QEMU_OUTPUT_BYTES,
         )
         .await?;
-    require_reconstruction(&reconstructed, expected_size, expected_digest)
+    require_reconstruction(&reconstructed, expected_size, expected_digest).await
 }
 
 fn normalize_vmdk_cid(path: &Path, logical_digest: Sha256Digest) -> Result<()> {
@@ -348,20 +358,23 @@ fn normalize_vhd_footers(path: &Path, logical_digest: Sha256Digest) -> Result<()
     Ok(())
 }
 
-fn require_reconstruction(
+async fn require_reconstruction(
     path: &Path,
     expected_size: u64,
     expected_digest: Sha256Digest,
 ) -> Result<()> {
-    let (size, digest) = digest_regular_file(path)?;
+    let owned = path.to_path_buf();
+    let (size, digest) = tokio::task::spawn_blocking(move || digest_regular_file(&owned))
+        .await
+        .context("joining reconstruction digest task")??;
     if size != expected_size || digest != expected_digest {
         bail!("disk encoding does not reconstruct the canonical logical disk");
     }
     Ok(())
 }
 
-fn require_bounded(path: &Path, maximum: u64) -> Result<u64> {
-    let metadata = path.symlink_metadata()?;
+async fn require_bounded(path: &Path, maximum: u64) -> Result<u64> {
+    let metadata = tokio::fs::symlink_metadata(path).await?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum {
         bail!("disk encoding is empty, special, or exceeds its download budget");
     }

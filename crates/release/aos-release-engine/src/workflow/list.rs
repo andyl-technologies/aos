@@ -246,55 +246,21 @@ pub(super) fn render_table(rows: &[ReleaseListRow]) -> Vec<String> {
         "CREATED",
         "PENDING",
     ];
-    let mut widths = headers.map(str::len);
-    for row in rows {
-        let cells = [
-            row.release_id.as_str(),
-            row.version.as_str(),
-            row.registry.as_str(),
-            row.state.as_str(),
-            row.destinations_summary.as_str(),
-            row.created_at.as_str(),
-            row.pending.as_str(),
-        ];
-        for (index, cell) in cells.iter().enumerate() {
-            widths[index] = widths[index].max(cell.len());
-        }
-    }
-
-    let format_row = |cells: [&str; 7]| -> String {
-        format!(
-            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {}",
-            cells[0],
-            cells[1],
-            cells[2],
-            cells[3],
-            cells[4],
-            cells[5],
-            cells[6],
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3],
-            w4 = widths[4],
-            w5 = widths[5],
-        )
-    };
-
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(format_row(headers));
-    for row in rows {
-        lines.push(format_row([
-            &row.release_id,
-            &row.version,
-            &row.registry,
-            &row.state,
-            &row.destinations_summary,
-            &row.created_at,
-            &row.pending,
-        ]));
-    }
-    lines
+    let table_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                row.release_id.clone(),
+                row.version.clone(),
+                row.registry.clone(),
+                row.state.clone(),
+                row.destinations_summary.clone(),
+                row.created_at.clone(),
+                row.pending.clone(),
+            ]
+        })
+        .collect();
+    aos_cli_ui::output::format_table(&headers, &table_rows)
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use url::Url;
 use crate::advisory::inventory::{NativeInventoryFile, load_native_inventory};
 use crate::advisory::snapshot::{
     AdvisoryExceptionFile, AdvisorySnapshotFile, OsvFinding, atomic_write_file, load_exceptions,
-    load_snapshot, parse_osv_report,
+    load_snapshot, parse_osv_report, read_osv_report,
 };
 use crate::advisory::{CalendarDate, MAX_EXCEPTION_DAYS};
 use crate::osv::{
@@ -154,7 +154,6 @@ pub struct RawVulnerability {
     pub source: String,
 }
 
-
 /// Core evaluator for `aos maintain advisory scan`.
 ///
 /// # Errors
@@ -216,8 +215,7 @@ pub async fn evaluate_scan(
 
     // Always merge explicit --osv-report findings when supplied.
     if let Some(report_path) = osv_report_path {
-        let bytes = fs::read(report_path)
-            .with_context(|| format!("reading OSV report {}", report_path.display()))?;
+        let bytes = read_osv_report(report_path).await?;
         let parsed = parse_osv_report(&bytes)?;
         raw_findings.extend(parsed.into_iter().map(osv_finding_to_raw));
     }
@@ -378,9 +376,7 @@ pub fn extract_packages_from_sbom_bytes(bytes: &[u8]) -> Result<Vec<ScanPackage>
 }
 
 /// Extracts scannable packages from `security/advisories/native-inventory.json`.
-pub fn extract_packages_from_native_inventory(
-    inventory: &NativeInventoryFile,
-) -> Vec<ScanPackage> {
+pub fn extract_packages_from_native_inventory(inventory: &NativeInventoryFile) -> Vec<ScanPackage> {
     let mut deduped = BTreeSet::new();
     for component in &inventory.components {
         if component.kind == "cargo-package"
@@ -428,5 +424,5 @@ mod report;
 mod tests;
 
 use live::{osv_finding_to_raw, query_ghsa_live, query_osv_live};
-pub use report::{evaluate_findings_with_exceptions, render_osv_report_bytes, render_scan_human};
 use report::*;
+pub use report::{evaluate_findings_with_exceptions, render_osv_report_bytes, render_scan_human};
