@@ -953,6 +953,39 @@ where
     None
 }
 
+/// Classifies an empty tier outcome uniformly across all tiered provenance
+/// callers (`Terrane.Provenance.classifyEmptyTier`).
+#[must_use]
+pub const fn classify_empty_tier<T>(blocked: bool, recalled: bool) -> TierOutcome<T> {
+    if blocked {
+        TierOutcome::Blocked
+    } else if recalled {
+        TierOutcome::Recalled
+    } else {
+        TierOutcome::Missed
+    }
+}
+
+/// Returns active (non-recalled) `EntryKind::Tombstone` variants matching
+/// `tier` under `required_local` (`Terrane.Provenance.activeTierTombstones`).
+#[must_use]
+pub fn active_tier_tombstones(
+    required_local: &[ScopedLabel],
+    recalls: &RecallSet,
+    tier: &Tier,
+    all_key_variants: &[Variant],
+) -> Vec<Variant> {
+    all_key_variants
+        .iter()
+        .filter(|v| {
+            v.satisfies_tier(required_local, tier)
+                && v.kind == EntryKind::Tombstone
+                && !is_recalled(recalls, v)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Evaluates tiers in descending priority order over `key_variants`
 /// (`Terrane.Provenance.selectFromTiers`).
 #[must_use]

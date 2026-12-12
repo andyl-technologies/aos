@@ -42,6 +42,7 @@ pub mod pack_dir;
 pub mod promote;
 pub mod provenance;
 pub mod recall;
+pub mod refs;
 pub mod retention;
 pub mod wal;
 
@@ -83,20 +84,25 @@ pub use promote::{
 };
 pub use provenance::{
     DigestTarget, ENDORSEMENT_DOMAIN, Endorsement, QuorumPolicy, RouterEnv, ScopedLabel, Selector,
-    Tier, TierOutcome, TrustScope, Variant, authorized_prefix_scan, authorized_select,
-    authorized_select_all, catalog_key_authorized, catalog_key_permitted,
-    collect_validated_wal_entries, collect_validated_wal_entries_with_quarantine,
-    derive_endorsed_labels, derive_origin_labels, effective_labels, freshness_policy_allowed,
-    hotcache_authorized_select, pick_best_variant, select, select_all_admitted_variants,
-    select_all_from_tiers, select_from_tiers, select_prefix, select_tiered,
-    selector_admitted_by_token, sort_tiers_desc, tier_selector_labels, valid_signers_for,
-    variant_better, variant_of_record,
+    Tier, TierOutcome, TrustScope, Variant, active_tier_tombstones, authorized_prefix_scan,
+    authorized_select, authorized_select_all, catalog_key_authorized, catalog_key_permitted,
+    classify_empty_tier, collect_validated_wal_entries,
+    collect_validated_wal_entries_with_quarantine, derive_endorsed_labels, derive_origin_labels,
+    effective_labels, freshness_policy_allowed, hotcache_authorized_select, pick_best_variant,
+    select, select_all_admitted_variants, select_all_from_tiers, select_from_tiers, select_prefix,
+    select_tiered, selector_admitted_by_token, sort_tiers_desc, tier_selector_labels,
+    valid_signers_for, variant_better, variant_of_record,
 };
 pub use recall::{
     DrainState, FreshnessMode, RECALL_DOMAIN, RecallEntry, RecallSet, RecallTarget,
     SNAPSHOT_DOMAIN, Snapshot, TIMESTAMP_DOMAIN, Timestamp, canonicalize_recalls, check_freshness,
     effective_recalls, is_recalled, may_prune_tombstone, mk_token_recall, prune_recalls,
     root_token_id, token_recall_covers_root,
+};
+pub use refs::{
+    RefBinding, active_heads, dedup_active_heads, is_strict_ancestor_of_admitted,
+    is_superseded_by_delete, pick_earliest_variant, resolve_branch, resolve_branch_from_tiers,
+    resolve_branch_with_variants, resolve_tag, resolve_tag_with_variants, tag_earlier,
 };
 pub use retention::{
     ACCESS_NAMESPACE, AccessTouch, NsRetention, RetentionPlan, RetentionPolicy, TouchMap,

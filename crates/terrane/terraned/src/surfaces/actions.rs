@@ -9,6 +9,7 @@ use prost::Message as _;
 use serde::Deserialize;
 use serde_json::json;
 use terrane_authz::Verb;
+use terrane_catalog::GENESIS_HASH;
 use terrane_format::domain::Domain;
 use terrane_surfaces::actions;
 
@@ -146,22 +147,9 @@ impl SurfaceRegistry {
         let Some((first_key, restore_keys)) = stems.split_first() else {
             return status_response(StatusCode::BAD_REQUEST, "application/json", Vec::new());
         };
-        let times = &self.actions_entry_times;
         let version_bytes = version.as_bytes();
-        let matched = actions::match_key(
-            &self.actions_contents,
-            &self.actions_tree,
-            &|key| {
-                let norm = actions::normalize_key(key);
-                times
-                    .get(&(version_bytes.to_vec(), norm))
-                    .copied()
-                    .unwrap_or(0)
-            },
-            version_bytes,
-            first_key,
-            restore_keys,
-        );
+        let matched =
+            actions::match_key(&self.actions_state, version_bytes, first_key, restore_keys);
         match matched {
             Some(matched_key) => {
                 let dl_id = self.allocate_actions_download(
@@ -195,12 +183,10 @@ impl SurfaceRegistry {
         let Some(entry) = self.actions_downloads.get(&id) else {
             return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
         };
-        match actions::project_entry(
-            &self.actions_contents,
-            &self.actions_tree,
-            &entry.version,
-            &entry.norm_key,
-        ) {
+        match self
+            .actions_state
+            .get_archive(&entry.version, &entry.norm_key)
+        {
             Some(bytes) => {
                 let len = bytes.len();
                 let body = if *method == Method::HEAD {
@@ -265,7 +251,7 @@ impl SurfaceRegistry {
                 if !session.staged_order.iter().any(|b| b == &block_id) {
                     session.staged_order.push(block_id.clone());
                 }
-                session.upload.stage_block(block_id, body.to_vec());
+                session.upload = session.upload.clone().stage_block(block_id, body.to_vec());
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
             Some("blocklist") => {
@@ -292,7 +278,10 @@ impl SurfaceRegistry {
                 }
                 session.staged_bytes = next_total;
                 session.block_sizes.insert(block_id.clone(), body.len());
-                session.upload.stage_block(block_id.clone(), body.to_vec());
+                session.upload = session
+                    .upload
+                    .clone()
+                    .stage_block(block_id.clone(), body.to_vec());
                 session.block_list = Some(vec![block_id]);
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
@@ -316,12 +305,7 @@ impl SurfaceRegistry {
             };
             (req.key, req.version)
         };
-        match actions::reserve(
-            &self.actions_contents,
-            &self.actions_tree,
-            version.as_bytes(),
-            key.as_bytes(),
-        ) {
+        match actions::reserve(&self.actions_state, version.as_bytes(), key.as_bytes()) {
             Ok(upload) => {
                 let norm_key = actions::normalize_key(key.as_bytes());
                 self.actions_uploads.retain(|_, s| {
@@ -430,9 +414,9 @@ impl SurfaceRegistry {
             .clone()
             .unwrap_or_else(|| session.staged_order.clone());
         let op = match size_bytes {
-            Some(expected) if expected > 0 => {
-                session.upload.commit_blocks_sized(&block_list, expected)
-            }
+            Some(expected) if expected > 0 => session
+                .upload
+                .commit_blocks_sized(&block_list, expected as u64),
             _ => session.upload.commit_blocks(&block_list),
         };
         let Some(commit_op) = op else {
@@ -442,11 +426,9 @@ impl SurfaceRegistry {
                 "missing staged blocks or size mismatch",
             );
         };
-        match actions::apply(&mut self.actions_contents, &commit_op, &self.actions_tree) {
-            Ok(next_tree) => {
-                self.actions_tree = next_tree;
-                self.actions_entry_times
-                    .insert((version.into_bytes(), norm_key), now);
+        match actions::apply(&commit_op, now, &self.actions_state, GENESIS_HASH, &[]) {
+            Ok(next_state) => {
+                self.actions_state = next_state;
                 *restored_upload_out = Some((upload_id, session));
                 if is_proto {
                     let msg = TwirpFinalizeCacheEntryResponse {
@@ -497,18 +479,9 @@ impl SurfaceRegistry {
         };
         let restore_bytes: Vec<Vec<u8>> =
             restore_keys.into_iter().map(String::into_bytes).collect();
-        let times = &self.actions_entry_times;
         let version_bytes = version.as_bytes();
         let matched = actions::match_key(
-            &self.actions_contents,
-            &self.actions_tree,
-            &|k| {
-                let norm = actions::normalize_key(k);
-                times
-                    .get(&(version_bytes.to_vec(), norm))
-                    .copied()
-                    .unwrap_or(0)
-            },
+            &self.actions_state,
             version_bytes,
             key.as_bytes(),
             &restore_bytes,

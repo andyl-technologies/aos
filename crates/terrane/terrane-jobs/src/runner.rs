@@ -1,7 +1,7 @@
 //! Store-backed resumable shard execution and fold-back engine for `terrane-job`.
 //!
-//! Persists canonical CBOR [`CursorRecord`] checkpoints inside signed commits
-//! published to `jobs/<job>/<shard>`, auto-resumes after verifying
+//! Persists canonical CBOR [`CursorRecord`] checkpoints inside signed WAL
+//! segments (`ns = "jobs"` + `ns = "refs"`), auto-resumes after verifying
 //! [`PinnedJob::matches_cursor`], checkpoints partial progress even if a child
 //! command fails mid-shard, and folds completed shard trees back into a target
 //! ref via [`fold_all`].
@@ -11,10 +11,9 @@ use std::process::Command;
 use terrane_core::algebra::{MergePolicy, merge as merge_trees};
 use terrane_core::base::Digest;
 use terrane_core::ident::format_digest;
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
+use terrane_core::refs::RefName;
 use terrane_core::tree::Node;
 use terrane_format::domain::Domain;
-use terrane_format::ref_record::decode_ref_record;
 use terrane_store::clock::{Clock, SystemClock};
 use thiserror::Error;
 
@@ -22,16 +21,11 @@ pub use crate::credentials::JobCredentials;
 pub use crate::pack_cache::{GatewayPackCache, PackCacheError, PackCacheErrorKind};
 pub use crate::store::JobStore;
 use crate::store::{
-    build_signed_commit_bodies, collect_tree_keys, insert_cursor_into_tree, load_commit_tree,
-    read_cursor_from_tree, strip_cursor_dir,
+    ShardCheckpoint, build_signed_commit_bodies, collect_tree_keys, load_commit_tree,
 };
-use crate::{CursorRecord, PinnedJob, Progress, encode_cursor, fold_all};
-
-/// Directory inside a shard tree holding the durable CBOR cursor file.
-pub const CURSOR_DIR: &[u8] = b".terrane";
-
-/// File name inside [`.terrane`](CURSOR_DIR) holding the encoded [`CursorRecord`].
-pub const CURSOR_FILE: &[u8] = b"cursor";
+use crate::{
+    CursorRecord, MAX_JOB_NAME_BYTES, PinnedJob, Progress, encode_cursor, fold_all, job_writer_id,
+};
 
 /// Errors returned while running or folding a store-backed Terrane job.
 #[derive(Debug, Error)]
@@ -48,11 +42,11 @@ pub enum RunnerError {
     #[error("{0}")]
     NotFound(String),
 
-    /// Cursor mismatch, merge conflict, or CAS ref conflict.
+    /// Cursor mismatch, merge conflict, or WAL sequence conflict.
     #[error("{0}")]
     Conflict(String),
 
-    /// Corrupt commit, tree, pack, or cursor record.
+    /// Corrupt commit, tree, pack, WAL segment, or cursor record.
     #[error("{0}")]
     Corrupt(String),
 
@@ -82,7 +76,7 @@ pub struct ShardRunRequest {
     pub store_url: Option<String>,
     /// Disclosure domain.
     pub domain: Domain,
-    /// Job name (`valid_utf8_name`).
+    /// Job name (`valid_utf8_name`, at most [`MAX_JOB_NAME_BYTES`] bytes).
     pub job: String,
     /// Pinned base commit digest.
     pub base_commit: Digest,
@@ -121,9 +115,22 @@ pub struct ShardRunOutcome {
     pub commit_id: Option<Digest>,
 }
 
-/// Runs one shard of a pinned job, auto-resuming from `jobs/<job>/<shard>`,
-/// checkpointing progress even on mid-shard worker failure, and persisting a
-/// signed cursor commit to `jobs/<job>/<shard>`.
+/// Status row returned by [`inspect_job_status`] for one recorded job shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobShardStatus {
+    /// Multimap key under `ns = "jobs"` (`<job>/<shard:020>`).
+    pub key: String,
+    /// Persisted [`CursorRecord`] for this shard.
+    pub cursor: CursorRecord,
+    /// Shard commit digest recorded with this checkpoint.
+    pub commit_id: Digest,
+    /// WAL segment sequence number that recorded this checkpoint.
+    pub seq: u64,
+}
+
+/// Runs one shard of a pinned job, auto-resuming from `ns = "jobs"` WAL
+/// checkpoints, checkpointing progress even on mid-shard worker failure, and
+/// appending a signed WAL checkpoint segment (`ns = "jobs"` + `ns = "refs"`).
 ///
 /// # Errors
 ///
@@ -132,6 +139,12 @@ pub async fn run_shard(
     req: ShardRunRequest,
     creds: &JobCredentials,
 ) -> Result<ShardRunOutcome, RunnerError> {
+    if req.job.len() > MAX_JOB_NAME_BYTES {
+        return Err(RunnerError::Usage(format!(
+            "job name exceeds maximum length of {MAX_JOB_NAME_BYTES} bytes"
+        )));
+    }
+
     let store = match &req.store_url {
         Some(url) => Some(JobStore::open(url, creds).await?),
         None => None,
@@ -142,9 +155,8 @@ pub async fn run_shard(
 
     let mut base_tree = Node::empty_dir();
     let mut keys = req.keys.clone();
-    let mut existing_ref: Option<(RefRecord, Option<String>)> = None;
+    let mut existing_checkpoint: Option<ShardCheckpoint> = None;
     let mut shard_tree: Option<Node> = None;
-    let mut existing_cursor: Option<CursorRecord> = None;
 
     if let Some(store) = &store {
         let objects = store.load_objects(&req.domain).await?;
@@ -160,12 +172,11 @@ pub async fn run_shard(
             )));
         }
 
-        existing_ref = store.get_ref(&req.domain, &shard_ref).await?;
-        if let Some((ref_rec, _)) = &existing_ref
-            && let RefTarget::Commit(head_id) = ref_rec.target
-        {
-            let (_, head_tree) = load_commit_tree(&objects, &head_id)?;
-            existing_cursor = read_cursor_from_tree(&objects, &head_tree)?;
+        existing_checkpoint = store
+            .get_shard_checkpoint(&req.domain, req.job.as_bytes(), req.shard as u64)
+            .await?;
+        if let Some(cp) = &existing_checkpoint {
+            let (_, head_tree) = load_commit_tree(&objects, &cp.commit_id)?;
             shard_tree = Some(head_tree);
         }
     }
@@ -182,14 +193,14 @@ pub async fn run_shard(
         .ok_or_else(|| RunnerError::Usage(format!("shard {} out of range", req.shard)))?;
 
     let mut start_cursor = req.resume_cursor.unwrap_or(0);
-    if let Some(cursor_rec) = &existing_cursor {
-        if !pinned.matches_cursor(cursor_rec) {
+    if let Some(cp) = &existing_checkpoint {
+        if !pinned.matches_cursor(&cp.cursor) {
             return Err(RunnerError::Conflict(format!(
                 "existing cursor on {} does not match pinned job/base/shards",
                 shard_ref.render()
             )));
         }
-        let persisted = usize::try_from(cursor_rec.cursor)
+        let persisted = usize::try_from(cp.cursor.cursor)
             .map_err(|_| RunnerError::Corrupt("cursor overflow".to_owned()))?;
         if persisted > start_cursor {
             start_cursor = persisted;
@@ -244,18 +255,16 @@ pub async fn run_shard(
 
     let mut published_commit = None;
     let already_persisted_same_cursor =
-        existing_cursor.is_some() && progress.cursor == start_cursor && worker_error.is_none();
+        existing_checkpoint.is_some() && progress.cursor == start_cursor && worker_error.is_none();
     let should_persist = store.is_some()
         && !already_persisted_same_cursor
-        && (existing_ref.is_none() || progress.cursor > start_cursor || worker_error.is_none());
+        && (existing_checkpoint.is_none()
+            || progress.cursor > start_cursor
+            || worker_error.is_none());
 
     if should_persist && let Some(store) = &store {
-        let (next_tree, cursor_bodies) = insert_cursor_into_tree(&working_tree, &encoded)?;
-        let parents = match &existing_ref {
-            Some((rec, _)) => match rec.target {
-                RefTarget::Commit(id) => vec![id],
-                RefTarget::Deleted => Vec::new(),
-            },
+        let parents = match &existing_checkpoint {
+            Some(cp) => vec![cp.commit_id],
             None => vec![req.base_commit],
         };
         let now = SystemClock.realtime_secs();
@@ -268,22 +277,25 @@ pub async fn run_shard(
             shard_keys.len()
         );
         let (commit_id, all_bodies) = build_signed_commit_bodies(
-            &next_tree,
-            parents,
+            &working_tree,
+            parents.clone(),
             "terrane-job",
             &message,
             creds,
             now,
-            cursor_bodies,
+            Vec::new(),
         )?;
+        let writer = job_writer_id(req.job.as_bytes(), req.shard as u64);
         let _ = store
-            .publish_commit(
+            .publish_shard_checkpoint(
                 &req.domain,
+                &writer,
                 &shard_ref,
-                existing_ref,
+                &record,
                 commit_id,
+                parents,
                 now,
-                creds.token_id,
+                creds,
                 all_bodies,
             )
             .await?;
@@ -323,8 +335,8 @@ pub struct FoldOutcome {
     pub commit_id: Digest,
 }
 
-/// Folds all `total_shards` shard refs (`jobs/<job>/0..total_shards`) back into
-/// `into_ref` against `base_commit` using [`fold_all`].
+/// Folds all `total_shards` completed shard checkpoints back into `into_ref`
+/// against `base_commit` using [`fold_all`].
 ///
 /// # Errors
 ///
@@ -344,6 +356,11 @@ pub async fn fold_job(
             "total_shards must be greater than zero".to_owned(),
         ));
     }
+    if job.len() > MAX_JOB_NAME_BYTES {
+        return Err(RunnerError::Usage(format!(
+            "job name exceeds maximum length of {MAX_JOB_NAME_BYTES} bytes"
+        )));
+    }
 
     let store = JobStore::open(store_url, creds).await?;
     let objects = store.load_objects(domain).await?;
@@ -356,68 +373,48 @@ pub async fn fold_job(
         keys: collect_tree_keys(&base_tree),
     };
 
-    let existing_target = store.get_ref(domain, into_ref).await?;
-    let (target_tree, target_head) = match &existing_target {
-        Some((rec, _)) => match rec.target {
-            RefTarget::Commit(cid) => {
-                let (_, tree) = load_commit_tree(&objects, &cid)?;
-                (tree, Some(cid))
-            }
-            RefTarget::Deleted => (base_tree.clone(), None),
-        },
-        None => (base_tree.clone(), None),
+    let target_head = store.get_ref_head(domain, into_ref).await?;
+    let target_tree = match target_head {
+        Some(cid) => {
+            let (_, tree) = load_commit_tree(&objects, &cid)?;
+            tree
+        }
+        None => base_tree.clone(),
     };
 
     let mut shard_trees = Vec::with_capacity(total_shards);
     let mut parents = vec![target_head.unwrap_or(base_commit)];
 
     for shard_idx in 0..total_shards {
-        let shard_ref = RefName::parse(&format!("jobs/{job}/{shard_idx}"))
-            .map_err(|err| RunnerError::Usage(format!("invalid shard ref: {err}")))?;
-        let Some((rec, _)) = store.get_ref(domain, &shard_ref).await? else {
+        let Some(cp) = store
+            .get_shard_checkpoint(domain, job.as_bytes(), shard_idx as u64)
+            .await?
+        else {
             return Err(RunnerError::NotFound(format!(
-                "missing shard ref {}",
-                shard_ref.render()
+                "missing shard checkpoint for job {job} shard {shard_idx}"
             )));
         };
-        let RefTarget::Commit(shard_cid) = rec.target else {
+        if !pinned.matches_cursor(&cp.cursor) || cp.cursor.shard != shard_idx as u64 {
             return Err(RunnerError::Conflict(format!(
-                "shard ref {} is deleted",
-                shard_ref.render()
-            )));
-        };
-        let (_, head_tree) = load_commit_tree(&objects, &shard_cid)?;
-        let Some(cursor_rec) = read_cursor_from_tree(&objects, &head_tree)? else {
-            return Err(RunnerError::Corrupt(format!(
-                "shard {} missing cursor record",
-                shard_ref.render()
-            )));
-        };
-        if !pinned.matches_cursor(&cursor_rec) || cursor_rec.shard != shard_idx as u64 {
-            return Err(RunnerError::Conflict(format!(
-                "shard {} cursor metadata does not match job/base/shards",
-                shard_ref.render()
+                "shard {shard_idx} cursor metadata does not match job/base/shards"
             )));
         }
         let expected_keys = pinned
             .shard_keys(shard_idx)
             .ok_or_else(|| RunnerError::Usage(format!("shard {shard_idx} out of range")))?;
         let expected_cursor = expected_keys.len() as u64;
-        if cursor_rec.cursor != expected_cursor {
+        if cp.cursor.cursor != expected_cursor {
             return Err(RunnerError::Conflict(format!(
-                "shard {} is incomplete (cursor {} != expected {})",
-                shard_ref.render(),
-                cursor_rec.cursor,
-                expected_cursor
+                "shard {shard_idx} is incomplete (cursor {} != expected {})",
+                cp.cursor.cursor, expected_cursor
             )));
         }
-        shard_trees.push(strip_cursor_dir(&head_tree));
-        parents.push(shard_cid);
+        let (_, head_tree) = load_commit_tree(&objects, &cp.commit_id)?;
+        shard_trees.push(head_tree);
+        parents.push(cp.commit_id);
     }
 
-    let base_clean = strip_cursor_dir(&base_tree);
-    let target_clean = strip_cursor_dir(&target_tree);
-    let folded = fold_all(&base_clean, target_clean, &shard_trees, |b, o, t| {
+    let folded = fold_all(&base_tree, target_tree, &shard_trees, |b, o, t| {
         merge_trees(MergePolicy::Fail, b, o, t).ok()
     })
     .ok_or_else(|| RunnerError::Conflict("merge conflict while folding shards".to_owned()))?;
@@ -426,21 +423,23 @@ pub async fn fold_job(
     let message = format!("fold job {job} ({total_shards} shards)");
     let (commit_id, bodies) = build_signed_commit_bodies(
         &folded,
-        parents,
+        parents.clone(),
         "terrane-job",
         &message,
         creds,
         now,
         Vec::new(),
     )?;
+    let writer = format!("job-fold-{job}");
     let _ = store
-        .publish_commit(
+        .publish_ref_commit(
             domain,
+            writer.as_bytes(),
             into_ref,
-            existing_target,
             commit_id,
+            parents,
             now,
-            creds.token_id,
+            creds,
             bodies,
         )
         .await?;
@@ -453,7 +452,7 @@ pub async fn fold_job(
     })
 }
 
-/// Reads the persisted [`CursorRecord`] for every shard under `jobs/<job>/*`.
+/// Reads the persisted [`CursorRecord`] for every shard under `ns = "jobs"` for `job`.
 ///
 /// # Errors
 ///
@@ -463,73 +462,18 @@ pub async fn inspect_job_status(
     domain: &Domain,
     job: &str,
     creds: &JobCredentials,
-) -> Result<Vec<(String, Option<CursorRecord>, RefRecord)>, RunnerError> {
+) -> Result<Vec<JobShardStatus>, RunnerError> {
     let store = JobStore::open(store_url, creds).await?;
-    let objects = store.load_objects(domain).await?;
-    let mut rows = Vec::new();
-
-    match &store {
-        JobStore::Direct(raw) => {
-            let dom_str = domain
-                .render()
-                .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-            let prefix = format!("{dom_str}/refs/jobs/{job}/");
-            let entries = raw
-                .list_prefix(&prefix)
-                .await
-                .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-            for entry in entries {
-                let Some(ref_str) = entry.key.strip_prefix(&format!("{dom_str}/refs/")) else {
-                    continue;
-                };
-                if let Some(got) = raw
-                    .get(&entry.key)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                    && let Ok(ref_rec) = decode_ref_record(&got.value)
-                {
-                    let cursor = match ref_rec.target {
-                        RefTarget::Commit(cid) => load_commit_tree(&objects, &cid)
-                            .ok()
-                            .and_then(|(_, tree)| read_cursor_from_tree(&objects, &tree).ok())
-                            .flatten(),
-                        RefTarget::Deleted => None,
-                    };
-                    rows.push((ref_str.to_owned(), cursor, ref_rec));
-                }
-            }
-        }
-        JobStore::Gateway(client) => {
-            let prefix = vec![b"jobs".to_vec(), job.as_bytes().to_vec()];
-            let listed = client
-                .list_refs(domain, prefix)
-                .await
-                .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-            for (path_parts, commit_id) in listed.0 {
-                let ref_str = path_parts
-                    .iter()
-                    .map(|p| String::from_utf8_lossy(p).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let cursor = load_commit_tree(&objects, &commit_id)
-                    .ok()
-                    .and_then(|(_, tree)| read_cursor_from_tree(&objects, &tree).ok())
-                    .flatten();
-                rows.push((
-                    ref_str,
-                    cursor,
-                    RefRecord {
-                        target: RefTarget::Commit(commit_id),
-                        seq: 0,
-                        epoch: 0,
-                        retired: Vec::new(),
-                    },
-                ));
-            }
-        }
-    }
-
-    Ok(rows)
+    let checkpoints = store.list_job_checkpoints(domain, job.as_bytes()).await?;
+    Ok(checkpoints
+        .into_iter()
+        .map(|(key, cp)| JobShardStatus {
+            key,
+            cursor: cp.cursor,
+            commit_id: cp.commit_id,
+            seq: cp.seq,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -551,23 +495,16 @@ mod tests {
         dir: &Path,
         creds: &JobCredentials,
         names: &[&str],
-        include_used_sidecar: bool,
-    ) -> (JobStore, Digest, Node) {
-        let Ok(fs) = FsStore::open(dir) else {
-            panic!("open fs");
-        };
-        let Ok(store_bytes) = StoreRecord::new([0x12; 16]).encode() else {
-            panic!("encode STORE");
-        };
-        let _ = fs.create("STORE", Bytes::from(store_bytes)).await;
+    ) -> Result<(JobStore, Digest, Node), Box<dyn std::error::Error>> {
+        let fs = FsStore::open(dir)?;
+        let store_bytes = StoreRecord::new([0x12; 16]).encode()?;
+        let _ = fs.create("STORE", Bytes::from(store_bytes)).await?;
 
         let mut bodies = Vec::new();
         let mut entries = Vec::new();
         for name in names {
             let payload = format!("val-{name}");
-            let Ok((cref, objs)) = store_file(payload.as_bytes()) else {
-                panic!("store file");
-            };
+            let (cref, objs) = store_file(payload.as_bytes())?;
             for obj in objs {
                 bodies.push(PackBody {
                     kind: obj.kind,
@@ -586,80 +523,40 @@ mod tests {
             ));
         }
 
-        if include_used_sidecar {
-            let used_bytes = b"used-sidecar-bytes";
-            let Ok((used_ref, used_objs)) = store_file(used_bytes) else {
-                panic!("store used");
-            };
-            for obj in used_objs {
-                bodies.push(PackBody {
-                    kind: obj.kind,
-                    id: obj.id,
-                    codec: PackCodec::Raw,
-                    stored: obj.body,
-                });
-            }
-            entries.push((
-                CURSOR_DIR.to_vec(),
-                Node::Dir(vec![(
-                    b"used".to_vec(),
-                    Node::File {
-                        executable: false,
-                        size: used_bytes.len() as u64,
-                        content: used_ref,
-                    },
-                )]),
-            ));
-        }
-
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let tree = Node::Dir(entries);
-        let Ok((cid, all_bodies)) =
-            build_signed_commit_bodies(&tree, Vec::new(), "test", "base", creds, 100, bodies)
-        else {
-            panic!("build base commit");
-        };
+        let (cid, all_bodies) =
+            build_signed_commit_bodies(&tree, Vec::new(), "test", "base", creds, 100, bodies)?;
         let store = JobStore::Direct(Arc::new(fs));
-        let Ok(main_ref) = RefName::parse("heads/main") else {
-            panic!("ref");
-        };
-        assert!(
-            store
-                .publish_commit(
-                    &Domain::Public,
-                    &main_ref,
-                    None,
-                    cid,
-                    100,
-                    creds.token_id,
-                    all_bodies,
-                )
-                .await
-                .is_ok()
-        );
-        (store, cid, tree)
+        let main_ref = RefName::parse("heads/main")?;
+        let _ = store
+            .publish_ref_commit(
+                &Domain::Public,
+                b"seed-writer",
+                &main_ref,
+                cid,
+                Vec::new(),
+                100,
+                creds,
+                all_bodies,
+            )
+            .await?;
+        Ok((store, cid, tree))
     }
 
     #[tokio::test]
-    async fn store_backed_shard_resume_failure_checkpoint_and_fold() {
-        let Ok(tmp) = TempDir::new() else {
-            panic!("tempdir");
-        };
+    async fn store_backed_wal_shard_resume_and_fold() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
         let creds = JobCredentials {
             token: None,
             token_id: Digest::ZERO,
             signing_seed: [0x33; 32],
         };
-        let (_store, base_cid, _tree) = seed_store_with_files(
-            tmp.path(),
-            &creds,
-            &["alpha", "beta", "gamma", "delta"],
-            false,
-        )
-        .await;
+        let (_store, base_cid, _tree) =
+            seed_store_with_files(tmp.path(), &creds, &["alpha", "beta", "gamma", "delta"]).await?;
         let store_url = format!("file://{}", tmp.path().display());
 
-        let Ok(out0) = run_shard(
+        let out0 = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
                 domain: Domain::Public,
@@ -673,16 +570,13 @@ mod tests {
             },
             &creds,
         )
-        .await
-        else {
-            panic!("shard 0 run failed");
-        };
+        .await?;
         assert_eq!(out0.shard_len, 2);
         assert_eq!(out0.cursor, 2);
         assert!(out0.commit_id.is_some());
 
-        // Re-running shard 0 auto-resumes from cursor 2 without emitting a duplicate commit.
-        let Ok(out0_again) = run_shard(
+        // Re-running shard 0 auto-resumes from cursor 2 without emitting a duplicate WAL segment.
+        let out0_again = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
                 domain: Domain::Public,
@@ -696,15 +590,12 @@ mod tests {
             },
             &creds,
         )
-        .await
-        else {
-            panic!("shard 0 resume failed");
-        };
+        .await?;
         assert_eq!(out0_again.processed, 0);
         assert_eq!(out0_again.cursor, 2);
         assert_eq!(out0_again.commit_id, None);
 
-        let Ok(out1) = run_shard(
+        let out1 = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
                 domain: Domain::Public,
@@ -718,15 +609,13 @@ mod tests {
             },
             &creds,
         )
-        .await
-        else {
-            panic!("shard 1 run failed");
-        };
+        .await?;
         assert_eq!(out1.cursor, 2);
 
-        let Ok(into_ref) = RefName::parse("heads/main") else {
-            panic!("ref");
-        };
+        let status = inspect_job_status(&store_url, &Domain::Public, "reindex", &creds).await?;
+        assert_eq!(status.len(), 2);
+
+        let into_ref = RefName::parse("heads/main")?;
         assert!(
             fold_job(
                 &store_url,
@@ -741,7 +630,7 @@ mod tests {
             .is_err()
         );
 
-        let Ok(fold) = fold_job(
+        let fold = fold_job(
             &store_url,
             &Domain::Public,
             "reindex",
@@ -750,79 +639,61 @@ mod tests {
             &into_ref,
             &creds,
         )
-        .await
-        else {
-            panic!("fold_job failed");
-        };
+        .await?;
         assert_eq!(fold.total_shards, 2);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn fold_job_preserves_terrane_used_and_rejects_incomplete_shard() {
-        let Ok(tmp) = TempDir::new() else {
-            panic!("tempdir");
-        };
+    async fn fold_job_rejects_incomplete_wal_shard_and_keeps_tree_clean()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
         let creds = JobCredentials {
             token: None,
             token_id: Digest::ZERO,
             signing_seed: [0x44; 32],
         };
         let (store, base_cid, base_tree) =
-            seed_store_with_files(tmp.path(), &creds, &["alpha", "beta"], true).await;
-        let Ok(main_ref) = RefName::parse("heads/main") else {
-            panic!("ref");
-        };
+            seed_store_with_files(tmp.path(), &creds, &["alpha", "beta"]).await?;
+        let main_ref = RefName::parse("heads/main")?;
         let store_url = format!("file://{}", tmp.path().display());
 
-        // Write an incomplete shard 0 (cursor = 1, shard has 2 keys) and verify fold_job rejects it.
         let incomplete_rec = CursorRecord {
-            job: b"sidecar-job".to_vec(),
+            job: b"wal-job".to_vec(),
             shard: 0,
             total_shards: 1,
             base_commit: base_cid,
             cursor: 1,
         };
-        let Ok(incomplete_cbor) = encode_cursor(&incomplete_rec) else {
-            panic!("encode cursor");
-        };
-        let Ok((inc_tree, inc_cursor_bodies)) =
-            insert_cursor_into_tree(&base_tree, &incomplete_cbor)
-        else {
-            panic!("insert cursor");
-        };
-        let Ok((inc_cid, inc_bodies)) = build_signed_commit_bodies(
-            &inc_tree,
+        let (inc_cid, inc_bodies) = build_signed_commit_bodies(
+            &base_tree,
             vec![base_cid],
             "test",
             "incomplete shard",
             &creds,
             101,
-            inc_cursor_bodies,
-        ) else {
-            panic!("build incomplete");
-        };
-        let Ok(shard_ref) = RefName::parse("jobs/sidecar-job/0") else {
-            panic!("shard ref");
-        };
-        assert!(
-            store
-                .publish_commit(
-                    &Domain::Public,
-                    &shard_ref,
-                    None,
-                    inc_cid,
-                    101,
-                    creds.token_id,
-                    inc_bodies,
-                )
-                .await
-                .is_ok()
-        );
+            Vec::new(),
+        )?;
+        let shard_ref = RefName::parse("jobs/wal-job/0")?;
+        let writer = job_writer_id(b"wal-job", 0);
+        let _ = store
+            .publish_shard_checkpoint(
+                &Domain::Public,
+                &writer,
+                &shard_ref,
+                &incomplete_rec,
+                inc_cid,
+                vec![base_cid],
+                101,
+                &creds,
+                inc_bodies,
+            )
+            .await?;
 
         let err = fold_job(
             &store_url,
             &Domain::Public,
-            "sidecar-job",
+            "wal-job",
             base_cid,
             1,
             &main_ref,
@@ -834,11 +705,11 @@ mod tests {
             "expected Conflict on incomplete shard, got: {err:?}"
         );
 
-        let Ok(done) = run_shard(
+        let done = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
                 domain: Domain::Public,
-                job: "sidecar-job".to_owned(),
+                job: "wal-job".to_owned(),
                 base_commit: base_cid,
                 total_shards: 1,
                 shard: 0,
@@ -848,40 +719,23 @@ mod tests {
             },
             &creds,
         )
-        .await
-        else {
-            panic!("finish shard");
-        };
+        .await?;
         assert_eq!(done.cursor, 2);
         assert_eq!(done.processed, 1);
 
-        // Fold succeeds and `.terrane/used` survives while `.terrane/cursor` is stripped.
-        let Ok(fold) = fold_job(
+        let fold = fold_job(
             &store_url,
             &Domain::Public,
-            "sidecar-job",
+            "wal-job",
             base_cid,
             1,
             &main_ref,
             &creds,
         )
-        .await
-        else {
-            panic!("fold_job failed");
-        };
-        let Ok(objects) = store.load_objects(&Domain::Public).await else {
-            panic!("load objects");
-        };
-        let Ok((_, folded_tree)) = load_commit_tree(&objects, &fold.commit_id) else {
-            panic!("load folded tree");
-        };
-        assert!(
-            folded_tree.lookup(&[CURSOR_DIR, b"used"]).is_some(),
-            ".terrane/used must survive fold_job"
-        );
-        assert!(
-            folded_tree.lookup(&[CURSOR_DIR, CURSOR_FILE]).is_none(),
-            ".terrane/cursor must be stripped by fold_job"
-        );
+        .await?;
+        let objects = store.load_objects(&Domain::Public).await?;
+        let (_, folded_tree) = load_commit_tree(&objects, &fold.commit_id)?;
+        assert!(folded_tree.lookup(&[b".terrane".as_slice()]).is_none());
+        Ok(())
     }
 }

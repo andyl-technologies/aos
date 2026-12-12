@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use terrane_authz::{
     Block, Caveat, Grant, Pattern, RootBlock, Verb, attenuate_token_ed25519, issue_token_ed25519,
 };
-use terrane_cache_core::layout::StoredContents;
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{format_digest, hex_encode, object_id};
 use terrane_core::refs::{RefName, RefRecord, RefTarget};
@@ -21,17 +20,13 @@ use terrane_gc::runner::{Collector, GcConfig};
 use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::{RunnerError, ShardRunRequest, inspect_job_status, run_shard};
 use terrane_pack::{
-    HardenedZstdCodec, PackBody, PackCodec, PackScanner, ZstdCodec, index_of, max_decompressed,
+    HardenedZstdCodec, PackCodec, PackScanner, ZstdCodec, index_of, max_decompressed,
 };
 use terrane_store::backend::TypedStore;
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
-use terrane_surfaces::{actions, oci, reapi};
 
 use super::keys::{HolderKeyInput, read_holder_key, read_key_seed};
-use super::store::{
-    AuthCreds, DynObjectStore, StoreHandle, build_signed_commit, load_commit_obj,
-    load_tree_for_commit, next_ref_record, resolve_rev_commit,
-};
+use super::store::{AuthCreds, DynObjectStore, StoreHandle, next_ref_record, resolve_rev_commit};
 use super::{CliError, DEFAULT_RETAIN_AGE, require_store_raw, selected_domain, selected_ref};
 use crate::parser::{Failure, Invocation, parse_grant, parse_number, parse_ref, parse_rev};
 use crate::token_bundle::{TokenBundle, read_token_bundle, write_token_bundle};
@@ -600,127 +595,13 @@ pub(super) async fn cmd_retain(
     };
     let dry_run = inv.has_flag("dry-run");
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
-    let existing = store.get_ref(&domain, &ref_name).await?.ok_or_else(|| {
-        CliError::new(
-            Failure::NotFound,
-            format!("ref {} not found", ref_name.render()),
-        )
-    })?;
-    let RefTarget::Commit(head_cid) = existing.0.target else {
-        return Err(CliError::new(
-            Failure::NotFound,
-            format!("ref {} is deleted", ref_name.render()),
-        ));
-    };
-    let head_commit = load_commit_obj(&objects, &head_cid)?;
-    let tree = load_tree_for_commit(&objects, &head_commit)?;
-
-    let mut contents = StoredContents::new();
-    for (&id, (kind, raw)) in &objects {
-        if matches!(kind, Kind::Chunk | Kind::Manifest) {
-            contents.insert_object(id, raw.clone());
-        }
-    }
-
-    let now = SystemClock.realtime_secs();
-    let head_time = head_commit.time;
-    let added_fn = |_path: &[Vec<u8>]| Some(head_time);
-
-    let (removed_count, next_tree) = match cache_kind {
-        "reapi" => {
-            let (removed, published) =
-                reapi::reapi_commit(&mut contents, age, now, &added_fn, &tree)
-                    .ok_or_else(|| CliError::new(Failure::Corrupt, "corrupt .terrane/used"))?;
-            (removed.len(), published)
-        }
-        "oci" => {
-            let (removed, published) =
-                oci::oci_commit(&mut contents, age, now, &added_fn, &tree)
-                    .ok_or_else(|| CliError::new(Failure::Corrupt, "corrupt .terrane/used"))?;
-            (removed.len(), published)
-        }
-        "actions" => {
-            let (removed, published) =
-                actions::actions_commit(&mut contents, age, now, &added_fn, &tree)
-                    .ok_or_else(|| CliError::new(Failure::Corrupt, "corrupt .terrane/used"))?;
-            (removed.len(), published)
-        }
-        other => {
-            return Err(CliError::new(
-                Failure::Usage,
-                format!("unsupported cache surface: {other}"),
-            ));
-        }
-    };
-
-    let mut published_commit = None;
-    if !dry_run {
-        let mut extra_bodies = Vec::new();
-        for (&id, body) in contents.objects() {
-            if !objects.contains_key(&id) {
-                let kind = if object_id(Kind::Chunk, body) == id {
-                    Kind::Chunk
-                } else {
-                    Kind::Manifest
-                };
-                extra_bodies.push(PackBody {
-                    kind,
-                    id,
-                    codec: PackCodec::Raw,
-                    stored: body.clone(),
-                });
-            }
-        }
-        let (cid, bodies) = build_signed_commit(
-            &next_tree,
-            Vec::new(),
-            "terrane-retain",
-            &format!("retain {cache_kind} age={age} removed={removed_count}"),
-            &creds,
-            now,
-            extra_bodies,
-        )?;
-        store.write_bodies(&domain, bodies).await?;
-
-        let new_rec = next_ref_record(
-            &ref_name,
-            Some(&existing.0),
-            RefTarget::Commit(cid),
-            existing.0.seq.saturating_add(1),
-            existing.0.epoch,
-            false,
-            now,
-        );
-        let _ = store
-            .cas_ref(
-                &domain,
-                &ref_name,
-                Some(existing),
-                new_rec,
-                Some((creds.token_id, now)),
-            )
-            .await?;
-        published_commit = Some(cid);
-    }
-
-    if inv.has_flag("json") {
-        Ok(json!({
-            "surface": cache_kind,
-            "age": age,
-            "dryRun": dry_run,
-            "removed": removed_count,
-            "commit": published_commit.as_ref().map(format_digest),
-        })
-        .to_string())
-    } else {
-        Ok(format!(
-            "retain {cache_kind}{} removed={removed_count}",
-            if dry_run { " (dry-run)" } else { "" }
-        ))
-    }
+    let _ = (raw_url, domain, ref_name, age, dry_run, pack_cache);
+    Err(CliError::new(
+        Failure::Usage,
+        format!(
+            "legacy mutable-tree retention for '{cache_kind}' is retired; configure compaction-driven retention in terrane-compact instead"
+        ),
+    ))
 }
 
 fn map_job_error(err: RunnerError) -> CliError {
@@ -823,13 +704,15 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
     if inv.has_flag("json") {
         let items: Vec<Value> = rows
             .iter()
-            .map(|(ref_str, cursor, rec)| {
+            .map(|row| {
                 json!({
-                    "ref": ref_str,
-                    "seq": rec.seq,
-                    "cursor": cursor.as_ref().map(|c| c.cursor),
-                    "totalShards": cursor.as_ref().map(|c| c.total_shards),
-                    "baseCommit": cursor.as_ref().map(|c| format_digest(&c.base_commit)),
+                    "key": row.key,
+                    "seq": row.seq,
+                    "commit": format_digest(&row.commit_id),
+                    "shard": row.cursor.shard,
+                    "cursor": row.cursor.cursor,
+                    "totalShards": row.cursor.total_shards,
+                    "baseCommit": format_digest(&row.cursor.base_commit),
                 })
             })
             .collect();
@@ -839,12 +722,11 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
     } else {
         let lines: Vec<String> = rows
             .iter()
-            .map(|(ref_str, cursor, rec)| match cursor {
-                Some(c) => format!(
-                    "{ref_str}: shard={}/{} cursor={} seq={}",
-                    c.shard, c.total_shards, c.cursor, rec.seq
-                ),
-                None => format!("{ref_str}: seq={}", rec.seq),
+            .map(|row| {
+                format!(
+                    "{}: shard={}/{} cursor={} seq={}",
+                    row.key, row.cursor.shard, row.cursor.total_shards, row.cursor.cursor, row.seq
+                )
             })
             .collect();
         Ok(lines.join("\n"))

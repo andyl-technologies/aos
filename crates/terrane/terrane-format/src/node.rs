@@ -187,7 +187,10 @@ fn validate_node_invariants(node: &StoredNode) -> Result<(), FormatError> {
     Ok(())
 }
 
-fn content_to_cbor(content: &ContentRef) -> CborValue {
+/// Encodes a [`ContentRef`] as canonical 2-element CBOR (`Format.Node.contentValue`):
+/// `[0, bytes(id)]` for inline chunks and `[1, bytes(id)]` for chunked manifests.
+#[must_use]
+pub fn content_to_cbor(content: &ContentRef) -> CborValue {
     match content {
         ContentRef::Inline(id) => CborValue::Array(vec![
             CborValue::Uint(0),
@@ -200,7 +203,12 @@ fn content_to_cbor(content: &ContentRef) -> CborValue {
     }
 }
 
-fn content_from_cbor(value: &CborValue) -> Result<ContentRef, FormatError> {
+/// Decodes a [`ContentRef`] from canonical 2-element CBOR (`Format.Node.readContent`).
+///
+/// # Errors
+///
+/// Returns [`FormatError::InvalidLayout`] if `value` is not `[0|1, bytes(32)]`.
+pub fn content_from_cbor(value: &CborValue) -> Result<ContentRef, FormatError> {
     let items = value
         .as_array()
         .ok_or(FormatError::InvalidLayout { kind: "node" })?;

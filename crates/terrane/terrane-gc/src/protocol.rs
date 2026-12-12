@@ -67,8 +67,10 @@ pub fn readable_objects<I, A: Clone + Ord>(packs: &[Pack<I, A>]) -> Vec<A> {
     out.into_iter().collect()
 }
 
-/// Extracts the root content digest referenced by a catalog [`Variant`].
+/// Extracts the concrete `TRNPACK` root object digests pinned by one catalog
+/// [`Variant`] across every unified surface namespace
+/// (`Terrane.Collect.Catalog.catalogVariantObjects`).
 #[must_use]
 pub fn catalog_variant_objects(variant: &Variant) -> Vec<Digest> {
-    vec![variant.content_id]
+    terrane_surfaces::catalog_variant_objects(variant)
 }
