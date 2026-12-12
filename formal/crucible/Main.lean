@@ -15,6 +15,7 @@ import Reference.RrBoundary
 import Reference.Run
 import Reference.Scheduler
 import Reference.Shmem
+import Reference.SignalEval
 import Reference.Store
 import Reference.TemporalGraph
 import Reference.Topology
@@ -44,6 +45,7 @@ Lean theorems are proved about.
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Topology` | Dynamic `TopologyEpoch` transitions, route validity, frame queueing | `Crucible.Engine.Topology` |
 | `Reference.FaultSignal` | Signal DAG evaluator, 2PC binding, mirrored sink, replay mode, `"fault-signal"` oracle | `Crucible.Engine.FaultSignal.*` |
+| `Reference.SignalEval` | Bit-exact 21-source / 36-pure / 9-stateful signal DAG, 3D spatial & binding evaluator | `Crucible.Engine.FaultSignal.{Values,Spatial,SourcesAndPure,Stateful}` |
 | `Reference.Triggers` | 5 quantifiers, deadlines, online/offline bisim, caches, `"triggers"` oracle | `Crucible.Engine.Trigger.*` |
 | `Reference.TemporalGraph` | Acyclic DAG, replay oracle, POR, symmetry, minimization, bisection, `"temporal-graph"` oracle | `Crucible.Engine.TemporalGraph.*` |
 | `Reference.Store` | CoW B-tree compaction, write-back journal, physical repair, RAM manifest, `"storage-gc"` oracle | `Crucible.Store`, `Crucible.Authority` |
@@ -62,7 +64,7 @@ def commands : List Command :=
   Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
     RrBoundary.commands ++ VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
     DeviceExec.commands ++ ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
-    FaultSignal.commands ++ Triggers.commands ++ TemporalGraph.commands ++
+    FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++ TemporalGraph.commands ++
     Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++
     Workload.commands ++ Programs.commands
 

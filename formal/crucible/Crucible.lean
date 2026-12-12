@@ -26,6 +26,10 @@ import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Evaluator
 import Crucible.Engine.FaultSignal.MirroredSink
 import Crucible.Engine.FaultSignal.ReplayMode
+import Crucible.Engine.FaultSignal.SourcesAndPure
+import Crucible.Engine.FaultSignal.Spatial
+import Crucible.Engine.FaultSignal.Stateful
+import Crucible.Engine.FaultSignal.Values
 import Crucible.Engine.Scheduler.Admission
 import Crucible.Engine.Scheduler.Concurrent
 import Crucible.Engine.Scheduler.HeldStop
@@ -179,6 +183,22 @@ privilege and license boundaries.
 * `Crucible.Engine.FaultSignal.ReplayMode` — `LockedEffect` vs `RecomputedCause`
   replay verification soundness (`locked_effect_matches_recomputed_cause`),
   fail-closed mismatch rejection, and `ignoreMismatch_accepts_divergent_replay`.
+* `Crucible.Engine.FaultSignal.Values` — complete closed `SignalValue` (12 types),
+  `SignalUnit` (22 units), `SignalRounding` (5 modes), `SignalOverflow`, exact
+  reduced `ExactRatio` (`gcd`), checked/saturating arithmetic, and exact
+  binary-search `integerSquareRoot` with `integerSquareRoot_floor_spec`.
+* `Crucible.Engine.FaultSignal.Spatial` — exact 3D spatial artifacts (`PointSet`,
+  `RegularGrid`, `TiledGrid`, `ZoneMap`, `PathProfile`, `SeededField`,
+  `TransmitterField`), `Distance`, `OrientationDelta`, `ZoneContains`, and
+  `FieldSample` with metric non-negativity/symmetry and determinism proofs.
+* `Crucible.Engine.FaultSignal.SourcesAndPure` — closed enumerations and
+  bit-exact semantics for all 21 `SignalSourceKind`s (including waveforms,
+  traces, telemetry, spatial sources, and keyed stochastic sources) and all 36
+  `PureSignalOperator`s.
+* `Crucible.Engine.FaultSignal.Stateful` — closed enumeration and bit-exact
+  state machines for all 9 `StatefulSignalOperator`s, full multi-tick
+  `SignalProgram` DAG evaluation, and `BindingMapping` (`ThresholdComparison`,
+  `MappedEffectParameter`, `CompositionAlgebra`).
 * `Crucible.Engine.Trigger.Quantifiers` — all 5 quantifiers (`always`, `never`,
   `eventually`, `alwaysBefore`, `leadsTo`), `terminal_verdict_stable`, and
   `overwriteTerminalVerdict_flips_outcome`.
