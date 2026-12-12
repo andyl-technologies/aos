@@ -1,11 +1,8 @@
 ##! kmod — Linux kernel module handling
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  meson,
-  ninja,
-  pkg-config,
   openssl,
   jansson,
   zlib,
@@ -15,7 +12,7 @@
 }: let
   version = "34";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "kmod";
     smokeTest = lib.qualification.cCompileProbe {
@@ -50,12 +47,8 @@ in
       ];
       hash = "sha256-y0e+STZrWW5FVO7rdZWxKP6yYWGcdnVgPgBLB8XrvVs=";
     };
+    sourceRoot = "kmod-${version}";
 
-    buildDeps = [
-      meson
-      ninja
-      pkg-config
-    ];
     runtimeDeps = [
       openssl
       jansson
@@ -72,61 +65,32 @@ in
 
     module = ./_kmod-abilities;
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd kmod-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # Bootstrap XZ also provides liblzma.pc. Resolve target libraries
-            # before build-tool metadata so Meson never links a native archive.
-            export PKG_CONFIG_PATH="${lib.makeSearchPath "lib/pkgconfig" [openssl zlib xz zstd]}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-            # Meson removes inferred build RPATHs during installation. Keep
-            # the cross wrapper's declared runtime paths as explicit flags.
-            export LDFLAGS="$NIX_LDFLAGS ''${LDFLAGS:-}"
-          ''
-          + ''
-            nativeMesonRoot=$(dirname "$(dirname "$(command -v meson)")")
-            export PYTHONPATH="$nativeMesonRoot/lib/python3/site-packages''${PYTHONPATH:+:$PYTHONPATH}"
-            meson setup build \
-              $mesonFlags \
-              --prefix=$out \
-              --sysconfdir=$out/etc \
-              -Ddistconfdir=$out/lib \
-              -Dzlib=enabled \
-              -Dxz=enabled \
-              -Dzstd=enabled \
-              -Dmanpages=false \
-              -Dbashcompletiondir=no
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          nativeMesonRoot=$(dirname "$(dirname "$(command -v meson)")")
-          export PYTHONPATH="$nativeMesonRoot/lib/python3/site-packages''${PYTHONPATH:+:$PYTHONPATH}"
-          ninja -C build install
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+      # Bootstrap XZ also provides liblzma.pc. Resolve target libraries
+      # before build-tool metadata so Meson never links a native archive.
+      export PKG_CONFIG_PATH="${lib.makeSearchPath "lib/pkgconfig" [openssl zlib xz zstd]}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      # Meson removes inferred build RPATHs during installation. Keep
+      # the cross wrapper's declared runtime paths as explicit flags.
+      export LDFLAGS="$NIX_LDFLAGS ''${LDFLAGS:-}"
+    '';
 
-          mkdir -p $out/bin
-          cc -std=c11 -Wall -Wextra -Werror -O2 \
-            ${./_kmod-handler.c} \
-            -o $out/bin/aos-kmod-handler \
-            -ljansson -lcrypto
-        '';
-      }
+    mesonFlags = [
+      "--sysconfdir=${builtins.placeholder "out"}/etc"
+      "-Ddistconfdir=${builtins.placeholder "out"}/lib"
+      "-Dzlib=enabled"
+      "-Dxz=enabled"
+      "-Dzstd=enabled"
+      "-Dmanpages=false"
+      "-Dbashcompletiondir=no"
     ];
+
+    postInstall = ''
+      mkdir -p "$out/bin"
+      cc -std=c11 -Wall -Wextra -Werror -O2 \
+        ${./_kmod-handler.c} \
+        -o "$out/bin/aos-kmod-handler" \
+        -ljansson -lcrypto
+    '';
 
     meta = {
       mainProgram = "aos-kmod-handler";

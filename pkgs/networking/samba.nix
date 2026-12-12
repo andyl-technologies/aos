@@ -17,7 +17,6 @@
   bison,
   libxslt,
   docbook-xml,
-  docbook-xml-4_2,
   docbook-xsl,
   bash,
   bind,
@@ -152,7 +151,7 @@
     if smbdOnly
     then "nsupdate"
     else "${bind.dnsutils}/bin/nsupdate";
-  xmlCatalogFiles = "${buildPackages.docbook-xml-4_2}/share/xml/docbook/schema/dtd/4.2/catalog.xml ${buildPackages.docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml";
+  xmlCatalogFiles = "${buildPackages.docbook-xml-4-2}/share/xml/docbook/schema/dtd/4.2/catalog.xml ${buildPackages.docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${buildPackages.docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml";
 
   # Cross preparation runs between unpack and configure. Native builds keep
   # their phase list unchanged.
@@ -199,7 +198,7 @@ in
         bison
         libxslt
         docbook-xml
-        docbook-xml-4_2
+        buildPackages.docbook-xml-4-2
         docbook-xsl
         bash
         libtasn1

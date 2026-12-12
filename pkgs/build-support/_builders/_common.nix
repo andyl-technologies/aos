@@ -8,28 +8,35 @@
   mkUnpackPhase = {
     sourceRoot ? null,
     postUnpack ? "",
+    unpackCmd ? null,
   }: {
     name = "unpack";
     script =
-      ''
-        if [ -d "$src" ]; then
-          cp -r "$src" source
-          chmod -R u+w source
-        elif [ -f "$src" ]; then
-          case "$src" in
-            *.tar.gz|*.tgz)   tar xzf "$src" ;;
-            *.tar.bz2|*.tbz2) tar xjf "$src" ;;
-            *.tar.xz|*.txz)   tar xJf "$src" ;;
-            *.tar.zst)        tar --zstd -xf "$src" ;;
-            *.tar)            tar xf "$src" ;;
-            *.zip)            unzip "$src" ;;
-            *)                echo "Unknown archive format: $src"; exit 1 ;;
-          esac
-        else
-          echo "Source not found: $src"
-          exit 1
-        fi
-      ''
+      (
+        if unpackCmd != null
+        then ''
+          ${unpackCmd}
+        ''
+        else ''
+          if [ -d "$src" ]; then
+            cp -r "$src" source
+            chmod -R u+w source
+          elif [ -f "$src" ]; then
+            case "$src" in
+              *.tar.gz|*.tgz)   tar xzf "$src" ;;
+              *.tar.bz2|*.tbz2) tar xjf "$src" ;;
+              *.tar.xz|*.txz)   tar xJf "$src" ;;
+              *.tar.zst)        tar --zstd -xf "$src" ;;
+              *.tar)            tar xf "$src" ;;
+              *.zip)            unzip "$src" ;;
+              *)                echo "Unknown archive format: $src"; exit 1 ;;
+            esac
+          else
+            echo "Source not found: $src"
+            exit 1
+          fi
+        ''
+      )
       + (
         if sourceRoot != null
         then ''

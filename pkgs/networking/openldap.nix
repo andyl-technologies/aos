@@ -1,9 +1,8 @@
 ##! OpenLDAP — LDAP client libraries, tools, and directory server
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   file,
   libtool,
@@ -21,7 +20,7 @@
   isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "openldap";
     smokeTest = lib.qualification.cCompileProbe {
@@ -52,126 +51,101 @@ in
       ];
       hash = "sha256-nobzfaN1qpSKG0eN12/oewIJDkfCH6yuGSI1iONAeSI=";
     };
+    sourceRoot = "openldap-${version}";
 
-    buildDeps = [gnumake pkg-config file libtool];
+    extraBuildDeps = [pkg-config file libtool];
     runtimeDeps = [cyrus-sasl krb5 openssl libtool bash coreutils];
     propagatedDeps = [];
 
     module = ./_openldap;
     moduleDeps = [service-management aos-filesystem-provider];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd openldap-${version}
+    postUnpack = ''
+      # Libtool's generated configure probe must use AOS's native file
+      # utility; the upstream FHS path is neither present nor permitted.
+      sed -i 's|/usr/bin/file|${buildPackages.file}/bin/file|g' configure
+    '';
 
-          # Libtool's generated configure probe must use AOS's native file
-          # utility; the upstream FHS path is neither present nor permitted.
-          sed -i 's|/usr/bin/file|${buildPackages.file}/bin/file|g' configure
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if isDarwinCross
-          then ''
-            # Autoconf pessimistically selects OpenLDAP's internal memcmp
-            # replacement whenever it cannot execute a target probe.  That
-            # replacement lives in the server-only liblutil archive, leaving
-            # the public Darwin libldap dylib with an unresolved
-            # lutil_memcmp. Darwin's libc memcmp is conforming.
-            ac_cv_func_memcmp_working=yes ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-dynamic \
-              --enable-modules \
-              --enable-slapd \
-              --enable-overlays=mod \
-              --with-cyrus-sasl \
-              --with-tls=openssl \
-              --with-yielding-select=yes
+    dontDisableStatic = true;
 
-            # OpenLDAP's bundled Libtool predates macOS 11, so its deployment
-            # target case leaves allow_undefined_flag empty.  Slapd backends
-            # and overlays are bundles whose host symbols are intentionally
-            # resolved when slapd loads them; keep ordinary dylibs strict and
-            # restore dynamic lookup only for Libtool's module commands.
-            sed -i \
-              -e '/^module_cmds=/s/$allow_undefined_flag/-Wl,-undefined,dynamic_lookup/' \
-              -e '/^module_expsym_cmds=/s/$allow_undefined_flag/-Wl,-undefined,dynamic_lookup/' \
-              libtool
-          ''
-          else
-            lib.optionalString isLinuxCross ''
-              # glibc's memcmp is conforming, and NPTL select blocks only the
-              # calling thread. Neither target runtime probe can run during
-              # cross configure; avoid selecting legacy replacements.
-              export ac_cv_func_memcmp_working=yes
-              export ol_cv_pthread_select_yields=yes
-            ''
-            + ''
-              ./configure \
-                $configureFlags \
-                --prefix=$out \
-                --enable-dynamic \
-                --enable-modules \
-                --enable-slapd \
-                --enable-overlays=mod \
-                --with-cyrus-sasl \
-                --with-tls=openssl
-            '';
-      }
-      {
-        name = "build";
-        script = ''
-          # Upstream's version generator otherwise embeds the sandbox hostname
-          # and build directory into every client and server executable.
-          SOURCE_DATE_EPOCH=1
-          export SOURCE_DATE_EPOCH
+    preConfigure =
+      lib.optionalString isDarwinCross ''
+        # Autoconf pessimistically selects OpenLDAP's internal memcmp
+        # replacement whenever it cannot execute a target probe.  That
+        # replacement lives in the server-only liblutil archive, leaving
+        # the public Darwin libldap dylib with an unresolved
+        # lutil_memcmp. Darwin's libc memcmp is conforming.
+        export ac_cv_func_memcmp_working=yes
+      ''
+      + lib.optionalString isLinuxCross ''
+        # glibc's memcmp is conforming, and NPTL select blocks only the
+        # calling thread. Neither target runtime probe can run during
+        # cross configure; avoid selecting legacy replacements.
+        export ac_cv_func_memcmp_working=yes
+        export ol_cv_pthread_select_yields=yes
+      '';
 
-          # OpenLDAP expands shared roff fragments while generating its manual
-          # pages.  AOS does not yet package groff's soelim, so provide the
-          # small part of its behavior used here instead of dropping the docs.
-          mkdir -p "$TMPDIR/openldap-tools"
-          printf '#!%s\n' "$CONFIG_SHELL" > "$TMPDIR/openldap-tools/soelim"
-          cat >> "$TMPDIR/openldap-tools/soelim" <<'EOF'
-          expandSoelim() {
-            while IFS= read -r line; do
-              case "$line" in
-                '.so '*)
-                  includePath=''${line#'.so '}
-                  expandSoelim < "$includePath"
-                  ;;
-                *) printf '%s\n' "$line" ;;
-              esac
-            done
-          }
+    configureFlags =
+      [
+        "--enable-dynamic"
+        "--enable-modules"
+        "--enable-slapd"
+        "--enable-overlays=mod"
+        "--with-cyrus-sasl"
+        "--with-tls=openssl"
+      ]
+      ++ lib.optional isDarwinCross "--with-yielding-select=yes";
 
-          case "''${1:-}" in
-            "" | -) expandSoelim ;;
-            *)
-              for inputPath in "$@"; do
-                expandSoelim < "$inputPath"
-              done
+    postConfigure = lib.optionalString isDarwinCross ''
+      # OpenLDAP's bundled Libtool predates macOS 11, so its deployment
+      # target case leaves allow_undefined_flag empty.  Slapd backends
+      # and overlays are bundles whose host symbols are intentionally
+      # resolved when slapd loads them; keep ordinary dylibs strict and
+      # restore dynamic lookup only for Libtool's module commands.
+      sed -i \
+        -e '/^module_cmds=/s/$allow_undefined_flag/-Wl,-undefined,dynamic_lookup/' \
+        -e '/^module_expsym_cmds=/s/$allow_undefined_flag/-Wl,-undefined,dynamic_lookup/' \
+        libtool
+    '';
+
+    preBuild = ''
+      # Upstream's version generator otherwise embeds the sandbox hostname
+      # and build directory into every client and server executable.
+      SOURCE_DATE_EPOCH=1
+      export SOURCE_DATE_EPOCH
+
+      # OpenLDAP expands shared roff fragments while generating its manual
+      # pages.  AOS does not yet package groff's soelim, so provide the
+      # small part of its behavior used here instead of dropping the docs.
+      mkdir -p "$TMPDIR/openldap-tools"
+      printf '#!%s\n' "$CONFIG_SHELL" > "$TMPDIR/openldap-tools/soelim"
+      cat >> "$TMPDIR/openldap-tools/soelim" <<'EOF'
+      expandSoelim() {
+        while IFS= read -r line; do
+          case "$line" in
+            '.so '*)
+              includePath=''${line#'.so '}
+              expandSoelim < "$includePath"
               ;;
+            *) printf '%s\n' "$line" ;;
           esac
-          EOF
-          chmod +x "$TMPDIR/openldap-tools/soelim"
-          PATH="$TMPDIR/openldap-tools:$PATH"
-          export PATH
-          make -j$NIX_BUILD_CORES depend
-          make -j$NIX_BUILD_CORES
-        '';
+        done
       }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+
+      case "''${1:-}" in
+        "" | -) expandSoelim ;;
+        *)
+          for inputPath in "$@"; do
+            expandSoelim < "$inputPath"
+          done
+          ;;
+      esac
+      EOF
+      chmod +x "$TMPDIR/openldap-tools/soelim"
+      PATH="$TMPDIR/openldap-tools:$PATH"
+      export PATH
+      make -j"$NIX_BUILD_CORES" depend
+    '';
 
     checks = {
       testing,
