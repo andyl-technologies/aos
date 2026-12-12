@@ -52,7 +52,7 @@ All handlers live under `crates/registry/aos-registry-authoring/src/registry_ops
 | `apr store ...` | `store_commands.rs` |
 | `apr tag`, `apr sign` | `tags.rs` |
 | `apr channel ...` | `channels.rs` |
-| `apr cache ...`, `apr origin ...` | `distribution.rs` |
+| `apr cache ...`, `apr origin ...` | `distribution/` |
 | `apr release`, `apr stage ...` | `release.rs` |
 
 Every mutating handler refreshes `info/refs`, `objects/info/packs`, and

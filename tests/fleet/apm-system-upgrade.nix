@@ -167,5 +167,7 @@ in {
       STAT = ${builtins.toJSON "${pkgs.coreutils}/bin/stat"}
       TEST_HTTP_SERVER = ${builtins.toJSON "${pkgs.test-http-server}/bin/test-http-server"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_apm-system-upgrade.py;
 }

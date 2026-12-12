@@ -118,57 +118,27 @@ in
     testScript =
       fixture.testPrelude
       + ''
-        import sys
-        import types
-        from pathlib import Path
-
-        AOS = runtime.guest_tool("aos")
-        APM = runtime.guest_tool("apm")
-        OBSERVER_CONTROLLER = "${observerFixture.controller}/bin/aos-ability-boundary-controller"
+        OBSERVER_CONTROLLER = ${builtins.toJSON "${observerFixture.controller}/bin/aos-ability-boundary-controller"}
         OBSERVER_HOST_MODULE = ${builtins.toJSON observerFixture.hostModule}
-        SYSTEMCTL = "${pkgs.systemd}/bin/systemctl"
-        SYSTEMD_RUN = "${pkgs.systemd}/bin/systemd-run"
-        IP = "${pkgs.iproute2}/sbin/ip"
-        SS = "${pkgs.iproute2}/sbin/ss"
-        NFT = "${pkgs.nftables}/sbin/nft"
-        KUBECTL = "${pkgs.kubectl}/bin/kubectl"
-        SELECTED_EVALUATION_BUNDLE = "${runtimeSystem.config.system.build.hostDeploymentBundle}"
-        SELECTED_EVALUATION_GRAPH = json.loads(runtime.succeed(
-            f"{AOS} ability inspect {shlex.quote(SELECTED_EVALUATION_BUNDLE + '/transaction.json')} --format json"
-        ))["graph"]
-        MATRIX_SPEC = json.loads(Path("${matrixSpec}/matrix-spec.json").read_text())
-        COHORT_CELLS = json.loads(Path("${cohortCells}/cells.json").read_text())
-        EXECUTION_CELLS = globals().get("NATIVE_EXECUTION_CELLS", COHORT_CELLS)
-        if not EXECUTION_CELLS or not set(EXECUTION_CELLS).issubset(COHORT_CELLS):
-            raise RuntimeError("native execution selection is outside the closed cohort")
-        COHORT_CELLS = EXECUTION_CELLS
+        SYSTEMCTL = ${builtins.toJSON "${pkgs.systemd}/bin/systemctl"}
+        SYSTEMD_RUN = ${builtins.toJSON "${pkgs.systemd}/bin/systemd-run"}
+        IP = ${builtins.toJSON "${pkgs.iproute2}/sbin/ip"}
+        SS = ${builtins.toJSON "${pkgs.iproute2}/sbin/ss"}
+        NFT = ${builtins.toJSON "${pkgs.nftables}/sbin/nft"}
+        KUBECTL = ${builtins.toJSON "${pkgs.kubectl}/bin/kubectl"}
+        SELECTED_EVALUATION_BUNDLE = ${builtins.toJSON "${runtimeSystem.config.system.build.hostDeploymentBundle}"}
+        MATRIX_SPEC_PATH = ${builtins.toJSON "${matrixSpec}/matrix-spec.json"}
+        COHORT_CELLS_PATH = ${builtins.toJSON "${cohortCells}/cells.json"}
         NATIVE_FILESYSTEM_ORACLE_SOURCE = ${builtins.toJSON guestOracleSource}
-
-        NATIVE_EVIDENCE = types.ModuleType("native_activation_evidence")
-        sys.modules[NATIVE_EVIDENCE.__name__] = NATIVE_EVIDENCE
-        exec(compile(${builtins.toJSON (builtins.readFile ./native-activation-evidence.py)},
-            "native-activation-evidence.py", "exec"), NATIVE_EVIDENCE.__dict__)
-        NATIVE_FLIGHT = types.ModuleType("native_activation_flight")
-        sys.modules[NATIVE_FLIGHT.__name__] = NATIVE_FLIGHT
-        NATIVE_FLIGHT.__dict__.update({key: value for key, value in globals().items() if not key.startswith("__")})
-        exec(compile(${builtins.toJSON (builtins.readFile ./native-activation-flight.py)},
-            "native-activation-flight.py", "exec"), NATIVE_FLIGHT.__dict__)
-        NATIVE_FLIGHTS_COMMON = types.ModuleType("_native_reference_flights_common")
-        sys.modules[NATIVE_FLIGHTS_COMMON.__name__] = NATIVE_FLIGHTS_COMMON
-        exec(compile(${builtins.toJSON (builtins.readFile ./_native_reference_flights_common.py)},
-            "_native_reference_flights_common.py", "exec"), NATIVE_FLIGHTS_COMMON.__dict__)
-        NATIVE_BUILDER = NATIVE_EVIDENCE.NativeEvidence(MATRIX_SPEC, COHORT_CELLS)
-
-        NATIVE_RUNTIME_AUDITS = {}
-        for audit, binary in (("admission", "aos-ability-authority-audit"),
-                              ("recovery", "aos-ability-interruption-audit")):
-            output = f"/var/lib/aos/native-runtime-audit-{audit}.json"
-            state = f"/var/lib/aos/native-runtime-audit-{audit}-state"
-            runtime.succeed(f"{runtime.guest_tool(binary)} --output {output} --state-directory {state}")
-            NATIVE_RUNTIME_AUDITS[audit] = json.loads(runtime.succeed(f"{COREUTILS}/cat {output}"))
-
-        ${domainScript}
-
+        NATIVE_ACTIVATION_EVIDENCE_SOURCE = ${builtins.toJSON (builtins.readFile ./native-activation-evidence.py)}
+        NATIVE_ACTIVATION_FLIGHT_SOURCE = ${builtins.toJSON (builtins.readFile ./native-activation-flight.py)}
+        NATIVE_REFERENCE_FLIGHTS_COMMON_SOURCE = ${builtins.toJSON (builtins.readFile ./_native_reference_flights_common.py)}
+      ''
+      + builtins.readFile ./_native-operation-cohort-prelude.py
+      + "\n"
+      + domainScript
+      + "\n"
+      + ''
         (
             NATIVE_ADAPTER_MATRIX_COHORT_SUBJECTS,
             NATIVE_ADAPTER_MATRIX_COHORT_EVIDENCE,

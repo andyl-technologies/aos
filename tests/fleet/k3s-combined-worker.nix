@@ -76,5 +76,7 @@ in {
       K3S_PKG = ${builtins.toJSON "${pkgs.k3s}"}
       WORKLOAD_IMAGE = ${builtins.toJSON "${workloadImage}"}
     ''
+    + builtins.readFile ./_k3s-fleet-helpers.py
+    + "\n"
     + builtins.readFile ./_k3s-combined-worker.py;
 }

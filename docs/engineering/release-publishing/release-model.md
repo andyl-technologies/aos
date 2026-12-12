@@ -131,5 +131,5 @@ The package matrix contains exactly four targets: `x86_64-linux`,
 (`crates/release/aos-release-format/src/platform.rs`). Only the two Linux
 targets carry system images and recovery artifacts; a Darwin image cell is
 invalid. Package eligibility is a fail-closed, Nix-derived inventory
-(`inventory.rs`); a profile that requires a complete matrix (`soak`) admits a
+(`inventory/`); a profile that requires a complete matrix (`soak`) admits a
 release only when every cell is present and qualified.

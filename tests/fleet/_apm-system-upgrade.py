@@ -1,41 +1,16 @@
 # Fleet test script extracted from tests/fleet/apm-system-upgrade.nix.
-# Embedded via builtins.readFile after tool and store path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and tool and store path exports.
 
 import base64
-import json
 import pathlib
 import shlex
-
-
-def service_units(machine, pattern):
-    command = (
-        "systemctl list-unit-files --type=service --no-legend --no-pager "
-        + shlex.quote(pattern)
-        + " | awk '{print $1}'"
-    )
-    return [unit for unit in machine.succeed(command).splitlines() if unit]
-
-
-def service_unit_for(machine, executable):
-    command = (
-        "for unit in $(systemctl list-unit-files --type=service "
-        "--no-legend --no-pager '*.service' | awk '{print $1}'); do "
-        "if systemctl cat \"$unit\" | grep -Fq -- "
-        + shlex.quote(executable)
-        + "; then printf '%s\\n' \"$unit\"; fi; done"
-    )
-    units = [unit for unit in machine.succeed(command).splitlines() if unit]
-    assert len(units) == 1, (executable, units)
-    return units[0]
 
 
 # -- Initial two-axis state and running-system baseline -----------------
 target.wait_until_succeeds("test -S /run/dbus/system_bus_socket", timeout=120)
 target.wait_until_succeeds("curl -sf http://127.0.0.1:8000/", timeout=120)
-http_unit = service_unit_for(target, TEST_HTTP_SERVER)
-image_before = json.loads(
-    target.succeed("cat /var/lib/profiles/image/state.json")
-)
+http_unit = guest_service_unit_for(target, TEST_HTTP_SERVER)
+image_before = guest_read_json(target, "/var/lib/profiles/image/state.json")
 assert image_before["schema"] == "aos.image-generation-state/v1", image_before
 assert image_before["running"] == 1, image_before
 # This direct-kernel harness does not pass through sd-boot, so it cannot
@@ -43,9 +18,7 @@ assert image_before["running"] == 1, image_before
 assert image_before.get("pending") == 1, image_before
 assert len(image_before["generations"]) == 1, image_before
 
-config_before = json.loads(
-    target.succeed("cat /var/lib/profiles/system/state.json")
-)
+config_before = guest_read_json(target, "/var/lib/profiles/system/state.json")
 assert config_before["current_generation"] == 1, config_before
 assert config_before["next_generation"] == 2, config_before
 assert target.succeed("readlink /var/lib/profiles/system/current").strip() == "gen-1"
@@ -58,8 +31,8 @@ assert "8443" not in nftd_before, "gen-1 should not yet open port 8443"
 
 # gen-2-only surfaces are absent on gen-1.
 target.fail("test -e /etc/aos/upgrade-test/marker.conf")
-assert service_units(target, "aos-upgrade-test-marker.service") == []
-removed_units = service_units(target, "aos-upgrade-removed.service")
+assert guest_service_units(target, "aos-upgrade-test-marker.service") == []
+removed_units = guest_service_units(target, "aos-upgrade-removed.service")
 assert len(removed_units) == 1, removed_units
 target.succeed(f"systemctl is-active {shlex.quote(removed_units[0])}")
 target.fail("test -e /run/removed-stop-ran")
@@ -142,19 +115,15 @@ out = target.succeed("cat /tmp/apm-system-upgrade.out")
 print("=== rejected apm image upgrade output ===\n" + out)
 assert "no authenticated raw delivery" in out, out
 
-image_after = json.loads(
-    target.succeed("cat /var/lib/profiles/image/state.json")
-)
-config_after = json.loads(
-    target.succeed("cat /var/lib/profiles/system/state.json")
-)
+image_after = guest_read_json(target, "/var/lib/profiles/image/state.json")
+config_after = guest_read_json(target, "/var/lib/profiles/system/state.json")
 assert image_after == image_before, (image_before, image_after)
 assert config_after == config_before, (config_before, config_after)
 target.succeed("test -e /var/lib/profiles/system/current")
 
 # No live configuration surface or daemon changed as a side effect.
 target.fail("test -e /etc/aos/upgrade-test/marker.conf")
-assert service_units(target, "aos-upgrade-test-marker.service") == []
+assert guest_service_units(target, "aos-upgrade-test-marker.service") == []
 target.succeed(f"systemctl is-active {shlex.quote(removed_units[0])}")
 target.fail("test -e /run/removed-stop-ran")
 assert target.succeed("nft list ruleset") == nftd_before

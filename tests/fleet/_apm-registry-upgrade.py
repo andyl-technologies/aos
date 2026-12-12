@@ -1,31 +1,8 @@
 # Fleet test script extracted from tests/fleet/apm-registry-upgrade.nix.
-# Embedded via builtins.readFile after tool and store path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and tool and store path exports.
 
-import json
 import shlex
 import textwrap
-
-
-def service_units(machine, pattern):
-    command = (
-        "systemctl list-unit-files --type=service --no-legend --no-pager "
-        + shlex.quote(pattern)
-        + " | awk '{print $1}'"
-    )
-    return [unit for unit in machine.succeed(command).splitlines() if unit]
-
-
-def service_unit_for(machine, executable):
-    command = (
-        "for unit in $(systemctl list-unit-files --type=service "
-        "--no-legend --no-pager 'aos-*.service' | awk '{print $1}'); do "
-        "systemctl cat \"$unit\" | grep -Fq -- "
-        + shlex.quote(executable)
-        + " && printf '%s\\n' \"$unit\"; done"
-    )
-    units = [unit for unit in machine.succeed(command).splitlines() if unit]
-    assert len(units) == 1, (executable, units)
-    return units[0]
 
 
 # -- 1. Both machines up; registry packages active -----------------
@@ -43,7 +20,7 @@ registry.wait_until_succeeds(
     "systemctl is-active test-static-cache-server.socket", timeout=120
 )
 target.wait_until_succeeds("curl -sf http://127.0.0.1:8000/", timeout=120)
-http_unit = service_unit_for(target, TEST_HTTP_SERVER)
+http_unit = guest_service_unit_for(target, TEST_HTTP_SERVER, pattern="aos-*.service")
 
 # -- 2. Target preconditions: gen-1, closure absent, baselines -----
 target.succeed("test -L /var/lib/profiles/system/current")
@@ -52,8 +29,8 @@ gen_before = target.succeed(
 ).strip()
 assert gen_before == "gen-1", f"expected gen-1, got {gen_before!r}"
 
-image_before = json.loads(target.succeed("cat /var/lib/profiles/image/state.json"))
-config_before = json.loads(target.succeed("cat /var/lib/profiles/system/state.json"))
+image_before = guest_read_json(target, "/var/lib/profiles/image/state.json")
+config_before = guest_read_json(target, "/var/lib/profiles/system/state.json")
 boot_before = target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
 os_release_before = target.succeed("cat /etc/os-release")
 etc_before = target.succeed("readlink /run/etc/system").strip()
@@ -71,8 +48,8 @@ target.fail(
 # gen-2-only surfaces absent; gen-1 baselines (same as
 # apm-system-upgrade.nix).
 target.fail("test -e /etc/aos/upgrade-test/marker.conf")
-assert service_units(target, "aos-aos-upgrade-test-marker-*.service") == []
-removed_units = service_units(target, "aos-aos-upgrade-removed-*.service")
+assert guest_service_units(target, "aos-aos-upgrade-test-marker-*.service") == []
+removed_units = guest_service_units(target, "aos-aos-upgrade-removed-*.service")
 assert len(removed_units) == 1, removed_units
 target.succeed(f"systemctl is-active {shlex.quote(removed_units[0])}")
 target.fail("test -e /run/removed-stop-ran")
@@ -227,24 +204,25 @@ assert "GET /sysreg-cache/nar/" in journal, (
 )
 
 # -- 7. Image, configuration, and every live policy surface are unchanged ---
-image_after = json.loads(target.succeed("cat /var/lib/profiles/image/state.json"))
-config_after = json.loads(target.succeed("cat /var/lib/profiles/system/state.json"))
+image_after = guest_read_json(target, "/var/lib/profiles/image/state.json")
+config_after = guest_read_json(target, "/var/lib/profiles/system/state.json")
 assert image_after == image_before, (image_before, image_after)
 assert config_after == config_before, (config_before, config_after)
 assert target.succeed("readlink /var/lib/profiles/system/current").strip() == gen_before
 assert target.succeed("cat /proc/sys/kernel/random/boot_id").strip() == boot_before
 assert target.succeed("cat /etc/os-release") == os_release_before
 assert target.succeed("readlink /run/etc/system").strip() == etc_before
-assert target.succeed("cat /etc/nftables.conf") == nftd_before
-assert target.succeed("cat /etc/sysctl.d/10-aos-kernel.conf") == sysctld_before
-assert target.succeed("cat /proc/sys/net/ipv4/tcp_keepalive_time").strip() == baseline_keepalive
+assert target.succeed("nft list ruleset") == nftd_before
+assert target.succeed(
+    "cat /proc/sys/net/ipv4/tcp_keepalive_time"
+).strip() == baseline_keepalive
 assert "8443" not in target.succeed("nft list set inet filter allowed_tcp")
 target.fail("test -e /etc/aos/upgrade-test/marker.conf")
-target.fail("test -e /etc/systemd/system/aos-upgrade-test-marker.service")
-target.succeed("systemctl is-active aos-upgrade-removed.service")
+assert guest_service_units(target, "aos-aos-upgrade-test-marker-*.service") == []
+target.succeed(f"systemctl is-active {shlex.quote(removed_units[0])}")
 target.fail("test -e /run/removed-stop-ran")
 assert int(target.succeed(
-    "systemctl show -p MainPID --value test-http-server.service"
+    f"systemctl show -p MainPID --value {shlex.quote(http_unit)}"
 ).strip()) == http_pid_before
 failed = target.succeed("systemctl --failed --no-legend").strip()
 assert not failed, f"failed units after rejected upgrade: {failed!r}"

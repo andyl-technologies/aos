@@ -23,3 +23,29 @@ def guest_write_file(machine, path, content, *, coreutils=None, mode=None):
     if mode is not None:
         chmod_cmd = f"{coreutils}/chmod" if coreutils else "chmod"
         machine.succeed(f"{chmod_cmd} {shlex.quote(mode)} {quoted_path}")
+
+
+def guest_service_units(machine, pattern):
+    """List matching systemd service unit files on a guest machine."""
+    command = (
+        "systemctl list-unit-files --type=service --no-legend --no-pager "
+        + shlex.quote(pattern)
+        + " | awk '{print $1}'"
+    )
+    return [unit for unit in machine.succeed(command).splitlines() if unit]
+
+
+def guest_service_unit_for(machine, executable, pattern="*.service"):
+    """Locate the unique systemd service unit referencing an executable."""
+    command = (
+        "for unit in $(systemctl list-unit-files --type=service "
+        "--no-legend --no-pager "
+        + shlex.quote(pattern)
+        + " | awk '{print $1}'); do "
+        'if systemctl cat "$unit" | grep -Fq -- '
+        + shlex.quote(executable)
+        + '; then printf \'%s\\n\' "$unit"; fi; done'
+    )
+    units = [unit for unit in machine.succeed(command).splitlines() if unit]
+    assert len(units) == 1, (executable, units)
+    return units[0]

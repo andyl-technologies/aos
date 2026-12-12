@@ -1,59 +1,11 @@
 # Fleet test script extracted from tests/fleet/k3s-combined-worker.nix.
-# Embedded via builtins.readFile after k3s-lifecycle.py and tool path exports.
+# Embedded via builtins.readFile after k3s-lifecycle.py, tool path exports,
+# and _k3s-fleet-helpers.py.
 
-import base64
-import shlex
-
-
-def apply_k3s_module(machine, name, module):
-    encoded = base64.b64encode(module.encode()).decode()
-    path = f"/run/{name}.nix"
-    cache = f"/run/{name}-cache"
-    machine.succeed(
-        f"mkdir -p {cache} && "
-        f"printf '%s' '{encoded}' | base64 -d > {path} && "
-        f"XDG_CACHE_HOME={cache} {APM} config add "
-        f"{path} --name {name}.nix && "
-        f"XDG_CACHE_HOME={cache} {APM} config apply "
-        f"--eval-root /run/{name}-eval || {{ "
-        "systemctl status --no-pager -l aos-activate.service; "
-        "journalctl -u aos-activate.service --no-pager -n 200; "
-        "exit 1; }",
-        timeout=600,
-    )
-
-
-# Generate the shared join token only after boot, then publish it through
-# each machine's platform system-credential namespace. The typed k3s
-# module carries only the opaque reference.
-token = combined.succeed(
-    f"{COREUTILS_PKG}/bin/head -c 24 /dev/urandom | "
-    f"{COREUTILS_PKG}/bin/od -An -tx1 | "
-    f"{COREUTILS_PKG}/bin/tr -d ' \\n'"
-).strip()
-assert len(token) == 48, token
-for machine in (combined, worker):
-    machine.succeed(
-        "mkdir -p /run/credentials/@system && "
-        f"printf %s {shlex.quote(token)} > "
-        "/run/credentials/@system/k3s-token && "
-        "chmod 0600 /run/credentials/@system/k3s-token"
-    )
-
-combined.wait_until_succeeds(
-    "systemctl is-active --quiet aos-config.target", timeout=300
-)
-worker.wait_until_succeeds(
-    "systemctl is-active --quiet aos-config.target", timeout=300
-)
-
-# The fleet test network is intentionally gateway-less. k3s still requires
-# a default route while discovering the host interface, even when node-ip
-# and flannel-iface are pinned, so provide a link-scope route for discovery.
-for machine in (combined, worker):
-    machine.succeed(f"{IPROUTE2_PKG}/sbin/ip route replace default dev eth0")
-
-apply_k3s_module(combined, "k3s-combined", """{
+bootstrap_k3s_cluster(
+    combined,
+    "k3s-combined",
+    """{
   aos.apm.desiredPackages = [ "k3s-combined" ];
   k3s = {
     enable = true;
@@ -82,8 +34,10 @@ apply_k3s_module(combined, "k3s-combined", """{
     };
   };
 }
-""")
-apply_k3s_module(worker, "k3s-worker", """{
+""",
+    worker,
+    "k3s-worker",
+    """{
   aos.apm.desiredPackages = [ "k3s-worker" ];
   k3s = {
     enable = true;
@@ -96,43 +50,8 @@ apply_k3s_module(worker, "k3s-worker", """{
     networking.flannelInterface = "eth0";
   };
 }
-""")
-
-for machine in (combined, worker):
-    manifest = machine.succeed("cat /run/aos/manifest.json")
-    assert token not in manifest, "cluster token leaked into the manifest"
-
-
-def dump_unit(machine, unit):
-    print(f"--- {machine.name}: systemctl status {unit} ---")
-    print(
-        machine.succeed(
-            f"systemctl status --no-pager -l {unit} 2>&1 || true",
-            timeout=30,
-        )
-    )
-    print(f"--- {machine.name}: journalctl -u {unit} ---")
-    print(
-        machine.succeed(
-            f"journalctl -u {unit} --no-pager -n 200 2>&1 || true",
-            timeout=30,
-        )
-    )
-
-
-def wait_unit_active(machine, unit, timeout):
-    try:
-        machine.wait_until_succeeds(
-            f"systemctl is-active {unit}", timeout=timeout
-        )
-    except Exception:
-        dump_unit(machine, unit)
-        print(f"--- {machine.name}: failed units ---")
-        print(machine.succeed("systemctl --failed --no-pager 2>&1 || true"))
-        print(f"--- {machine.name}: pending jobs ---")
-        print(machine.succeed("systemctl list-jobs --no-pager 2>&1 || true"))
-        raise
-
+""",
+)
 
 # ── Combined server active ──────────────────────────────────────
 # `Type=notify` on combined waits for apiserver+kubelet+node-
