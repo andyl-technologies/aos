@@ -67,7 +67,10 @@ use tokio::task::JoinHandle;
 pub use message::{CapturedRequest, TestResponse};
 
 use static_files::handle_static_request;
-use wire::read_http_request;
+use wire::{
+    MAX_REQUEST_HEADER_BYTES, RequestReadError, read_http_request,
+    read_http_request_with_header_limit,
+};
 
 /// Loopback HTTP/1.1 test server that aborts its background task when dropped.
 pub struct TestHttpServer {
@@ -267,14 +270,34 @@ impl TestHttpServer {
     /// Supports `GET` and `HEAD` (responding `405 Method Not Allowed` to other
     /// methods), strips query strings, percent-decodes path segments, rejects
     /// path traversal (`..`, `.`, `\`, and NUL bytes) with `403 Forbidden`,
-    /// rejects directories with `403 Forbidden`, and returns `404 Not Found`
-    /// for missing files.
+    /// rejects directories with `403 Forbidden`, returns `404 Not Found` for
+    /// missing files, and responds `431 Request Header Fields Too Large` when
+    /// request headers exceed the default 64 KiB limit.
     ///
     /// # Errors
     ///
     /// Returns an error if binding `127.0.0.1:0` or reading its local address
     /// fails.
     pub async fn serve_static_dir(root: PathBuf) -> Result<Self> {
+        Self::serve_static_dir_with_max_header_bytes(root, MAX_REQUEST_HEADER_BYTES).await
+    }
+
+    /// Binds a loopback listener serving regular files rooted at `root` with a
+    /// custom request header size ceiling of `max_header_bytes`.
+    ///
+    /// Requests whose header block reaches or exceeds `max_header_bytes` before
+    /// `\r\n\r\n` arrives (or whose complete header block exceeds
+    /// `max_header_bytes`) receive `431 Request Header Fields Too Large`.
+    /// Malformed HTTP/1.x requests receive `400 Bad Request`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if binding `127.0.0.1:0` or reading its local address
+    /// fails.
+    pub async fn serve_static_dir_with_max_header_bytes(
+        root: PathBuf,
+        max_header_bytes: usize,
+    ) -> Result<Self> {
         let (listener, addr) = bind_loopback().await?;
         let root = Arc::new(root);
 
@@ -282,11 +305,21 @@ impl TestHttpServer {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let root = Arc::clone(&root);
                 tokio::spawn(async move {
-                    let response = match read_http_request(&mut stream).await {
-                        Ok(Some(request)) => handle_static_request(&root, &request).await,
-                        Ok(None) => return,
-                        Err(_) => TestResponse::status(400, "Bad Request", Vec::new()),
-                    };
+                    let response =
+                        match read_http_request_with_header_limit(&mut stream, max_header_bytes)
+                            .await
+                        {
+                            Ok(Some(request)) => handle_static_request(&root, &request).await,
+                            Ok(None) => return,
+                            Err(RequestReadError::HeadersTooLarge { .. }) => TestResponse::status(
+                                431,
+                                "Request Header Fields Too Large",
+                                Vec::new(),
+                            ),
+                            Err(RequestReadError::Malformed(_)) => {
+                                TestResponse::status(400, "Bad Request", Vec::new())
+                            }
+                        };
                     let wire = response.into_bytes();
                     let _ = stream.write_all(&wire).await;
                     let _ = stream.shutdown().await;

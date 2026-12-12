@@ -2,12 +2,21 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::client::{HttpClientConfig, build_client};
 
 use super::*;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()))
+}
 
 fn test_client() -> reqwest::Client {
     build_client(&HttpClientConfig::default().with_no_proxy(true)).unwrap()
@@ -174,7 +183,7 @@ async fn serve_scripted_handles_finite_steps_and_closes_listener() {
 
 #[tokio::test]
 async fn serve_static_dir_handles_get_head_percent_decoding_and_traversal_guards() {
-    let root = std::env::temp_dir().join(format!("aos-http-static-test-{}", std::process::id()));
+    let root = unique_temp_dir("aos-http-static-test");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("sub/hello world+1.txt"), b"static-payload").unwrap();
@@ -231,6 +240,63 @@ async fn serve_static_dir_handles_get_head_percent_decoding_and_traversal_guards
         String::from_utf8_lossy(&raw_reply).starts_with("HTTP/1.1 403 Forbidden\r\n"),
         "expected 403 for traversal, got {}",
         String::from_utf8_lossy(&raw_reply)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn serve_static_dir_rejects_oversized_headers_with_431() {
+    let root = unique_temp_dir("aos-http-static-431-test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("ok.txt"), b"ok").unwrap();
+
+    let server = TestHttpServer::serve_static_dir_with_max_header_bytes(root.clone(), 256)
+        .await
+        .unwrap();
+
+    let client = test_client();
+    let within_limit = client.get(server.url("/ok.txt")).send().await.unwrap();
+    assert_eq!(within_limit.status(), reqwest::StatusCode::OK);
+    assert_eq!(within_limit.text().await.unwrap(), "ok");
+
+    // Incomplete headers that hit the byte limit before `\r\n\r\n` must fail immediately with 431.
+    let mut incomplete_stream = TcpStream::connect(server.addr()).await.unwrap();
+    let mut incomplete_headers = b"GET /ok.txt HTTP/1.1\r\nX-Pad: ".to_vec();
+    incomplete_headers.resize(256, b'a');
+    incomplete_stream
+        .write_all(&incomplete_headers)
+        .await
+        .unwrap();
+    let mut incomplete_reply = Vec::new();
+    incomplete_stream
+        .read_to_end(&mut incomplete_reply)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&incomplete_reply)
+            .starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "expected 431 for incomplete oversized headers, got {}",
+        String::from_utf8_lossy(&incomplete_reply)
+    );
+
+    // Complete headers exceeding the limit in a single write must also receive 431.
+    let mut complete_stream = TcpStream::connect(server.addr()).await.unwrap();
+    let mut complete_headers = b"GET /ok.txt HTTP/1.1\r\nX-Pad: ".to_vec();
+    complete_headers.resize(260, b'b');
+    complete_headers.extend_from_slice(b"\r\n\r\n");
+    complete_stream.write_all(&complete_headers).await.unwrap();
+    let mut complete_reply = Vec::new();
+    complete_stream
+        .read_to_end(&mut complete_reply)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&complete_reply)
+            .starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "expected 431 for complete oversized headers, got {}",
+        String::from_utf8_lossy(&complete_reply)
     );
 
     let _ = std::fs::remove_dir_all(&root);

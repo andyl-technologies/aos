@@ -480,8 +480,18 @@ async fn documentation_fetch(
 ) -> Result<()> {
     let response = fetch_documentation(access, registry, package, version, platform).await?;
     verify_documentation_response(&response)?;
-    std::fs::write(output, &response.canonical_json)
-        .with_context(|| format!("writing {}", output.display()))?;
+    let output_path = output.to_path_buf();
+    let canonical_json = response.canonical_json;
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &output_path,
+            &canonical_json,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("writing {}", output_path.display()))
+    })
+    .await
+    .context("documentation output writer task panicked")??;
     printer.success(&format!(
         "Wrote verified documentation to {}",
         output.display()

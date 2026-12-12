@@ -442,7 +442,7 @@ pub struct StaticHttpServer {
 
 impl StaticHttpServer {
     pub async fn spawn(root: PathBuf) -> Result<Self> {
-        let server = TestHttpServer::serve_static_dir(root)
+        let server = TestHttpServer::serve_static_dir_with_max_header_bytes(root, 8192)
             .await
             .context("binding static fixture HTTP server")?;
         Ok(Self { server })

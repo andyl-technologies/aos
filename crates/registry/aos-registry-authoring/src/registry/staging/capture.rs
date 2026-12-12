@@ -54,6 +54,60 @@ pub struct StageCaptureRequest<'a> {
     pub graph_objects: &'a [StageObject],
 }
 
+struct PreparedCapture {
+    _lock: aos_fs::FileLock,
+    current: Option<StageRecord>,
+    revision: u64,
+    targets: Vec<String>,
+    commit: String,
+}
+
+struct DestinationBaseline {
+    head: Vec<u8>,
+    advertisement: Vec<u8>,
+}
+
+struct CollectedInventory {
+    inventory: Vec<StageObject>,
+    pointers: BTreeMap<String, Vec<u8>>,
+    store_roots: Vec<String>,
+}
+
+struct PrepareCaptureInput {
+    id: String,
+    release_id: String,
+    source_branch: String,
+    workspace: PathBuf,
+    expected_revision: Option<u64>,
+    destinations: Vec<String>,
+    has_container_graph: bool,
+}
+
+struct CollectInventoryInput {
+    workspace: PathBuf,
+    cache_dir: Option<PathBuf>,
+    release_id: String,
+    commit: String,
+    head: Vec<u8>,
+    advertisement: Vec<u8>,
+    graph_objects: Vec<StageObject>,
+}
+
+struct PersistCandidateInput {
+    id: String,
+    registry: String,
+    release_id: String,
+    source_branch: String,
+    revision: u64,
+    commit: String,
+    targets: Vec<String>,
+    previous_revision: Option<u64>,
+    inventory: Vec<StageObject>,
+    store_roots: Vec<String>,
+    container: Option<StageContainerGraph>,
+    publication: Vec<StagePointer>,
+}
+
 impl LocalStageStore {
     /// Captures a new immutable revision against its required destination snapshots.
     ///
@@ -65,27 +119,68 @@ impl LocalStageStore {
     /// Returns an error for stale revisions, dirty preparation, missing bootstrap
     /// metadata, divergent destinations, incomplete container bytes, or unsafe paths.
     pub async fn capture(&self, request: &StageCaptureRequest<'_>) -> Result<StageRecord> {
-        let StageCaptureRequest {
-            id,
-            registry,
-            release_id,
-            source_branch,
-            workspace,
-            expected_revision,
-            cache_dir,
-            destinations,
-            auth,
-            container_graph,
-            graph_objects,
-        } = *request;
         aos_registry_client::dry_run::refuse_mutation("capture a candidate revision")?;
-        validate_stage_id(id)?;
-        semver::Version::parse(release_id)?;
-        self.require_authoring_branch(source_branch)?;
-        let targets = normalized_targets(destinations)?;
-        let _lock = self.lock()?;
-        let current = self.optional_record(id)?;
-        match (&current, expected_revision) {
+        validate_stage_id(request.id)?;
+        semver::Version::parse(request.release_id)?;
+
+        let prepared = self.prepare_capture_async(request).await?;
+
+        let (readers, canonical_registry) =
+            open_destination_readers(&prepared.targets, request.registry, request.auth).await?;
+        let baseline = fetch_destination_baseline(&readers, request.source_branch).await?;
+
+        let collected = self
+            .collect_inventory_async(request, &prepared.commit, &baseline)
+            .await?;
+
+        let publication =
+            resolve_publication_pointers(&readers, collected.pointers, &baseline).await?;
+
+        let persist_input = PersistCandidateInput {
+            id: request.id.to_owned(),
+            registry: canonical_registry.unwrap_or_else(|| request.registry.to_owned()),
+            release_id: request.release_id.to_owned(),
+            source_branch: request.source_branch.to_owned(),
+            revision: prepared.revision,
+            commit: prepared.commit.clone(),
+            targets: prepared.targets.clone(),
+            previous_revision: prepared.current.as_ref().map(|prev| prev.revision.revision),
+            inventory: collected.inventory,
+            store_roots: collected.store_roots,
+            container: request.container_graph.cloned(),
+            publication,
+        };
+        let record = self.persist_candidate_async(persist_input).await?;
+
+        drop(prepared);
+        Ok(record)
+    }
+
+    async fn prepare_capture_async(
+        &self,
+        request: &StageCaptureRequest<'_>,
+    ) -> Result<PreparedCapture> {
+        let store = self.clone();
+        let input = PrepareCaptureInput {
+            id: request.id.to_owned(),
+            release_id: request.release_id.to_owned(),
+            source_branch: request.source_branch.to_owned(),
+            workspace: request.workspace.to_path_buf(),
+            expected_revision: request.expected_revision,
+            destinations: request.destinations.to_vec(),
+            has_container_graph: request.container_graph.is_some(),
+        };
+        tokio::task::spawn_blocking(move || store.prepare_capture_sync(&input))
+            .await
+            .context("stage capture preparation task panicked")?
+    }
+
+    fn prepare_capture_sync(&self, input: &PrepareCaptureInput) -> Result<PreparedCapture> {
+        self.require_authoring_branch(&input.source_branch)?;
+        let targets = normalized_targets(&input.destinations)?;
+        let lock = self.lock()?;
+        let current = self.optional_record(&input.id)?;
+        match (&current, input.expected_revision) {
             (None, None) => {}
             (Some(record), Some(expected))
                 if record.revision.revision == expected
@@ -99,80 +194,55 @@ impl LocalStageStore {
                 .checked_add(1)
                 .context("stage revision overflow")
         })?;
-        let repository = git2::Repository::open(workspace)?;
-        let statuses = repository.statuses(Some(
-            git2::StatusOptions::new()
-                .include_untracked(true)
-                .recurse_untracked_dirs(true),
-        ))?;
-        if !statuses.is_empty() {
-            bail!("candidate workspace must be committed and clean before capture");
-        }
-        let source_head = repository.head()?;
-        if source_head.name()? != format!("refs/heads/{source_branch}") {
-            bail!("candidate workspace HEAD differs from its authoring branch");
-        }
-        let commit = source_head.peel_to_commit()?.id().to_string();
-        let tag_ref = repository.find_reference(&format!("refs/tags/{release_id}"))?;
-        let tag_oid = tag_ref
-            .target()
-            .context("candidate release tag must be a direct reference")?;
-        let odb = repository.odb()?;
-        let tag = odb.read(tag_oid)?;
-        if tag.kind() != git2::ObjectType::Tag {
-            bail!("candidate release must have an annotated signed tag");
-        }
-        let signed = aos_registry_format::tag::parse_signed_tag(tag.data())?;
-        if signed.tag.name != release_id
-            || signed.tag.object != commit
-            || signed.tag.target_type != aos_registry_format::tagobject::TagTarget::Commit
-        {
-            bail!("signed candidate tag differs from its frozen release identity");
-        }
-        if workspace.join("containers/v1/index.json").exists() && container_graph.is_none() {
-            bail!("container catalog requires its complete verified staged graph");
-        }
+        let commit = verify_candidate_workspace(
+            &input.workspace,
+            &input.source_branch,
+            &input.release_id,
+            input.has_container_graph,
+        )?;
+        Ok(PreparedCapture {
+            _lock: lock,
+            current,
+            revision,
+            targets,
+            commit,
+        })
+    }
 
-        let mut readers = Vec::new();
-        let mut canonical_registry = None;
-        for destination in &targets {
-            if let Some(target) = hub::target(destination, registry).await? {
-                if canonical_registry
-                    .as_ref()
-                    .is_some_and(|name| name != &target.registry)
-                {
-                    bail!("candidate destinations identify different Hub registry namespaces");
-                }
-                canonical_registry = Some(target.registry);
-                readers.push(DestinationReader::Hub(
-                    authenticated_hub_reader(destination, &target.origin, auth).await?,
-                ));
-            } else {
-                readers.push(DestinationReader::Static(
-                    backend::from_url(destination, auth).await?,
-                ));
-            }
-        }
-        let head = common_pointer(&readers, "HEAD").await?.context(
-            "stage destination has no public HEAD; bootstrap the registry before staging",
-        )?;
-        let default = refs::parse_head(std::str::from_utf8(&head)?)
-            .context("stage destination HEAD must identify its public default branch")?;
-        aos_registry_format::consumer::validate_channel_name(&default)?;
-        if default == source_branch {
-            bail!("candidate authoring branch is the destination's public default branch");
-        }
-        let advertisement = common_pointer(&readers, "info/refs").await?.context(
-            "stage destination has no public ref advertisement; bootstrap it before staging",
-        )?;
-        let git_dir = crate::registry::objectstore::repo_git_dir(workspace)?;
+    async fn collect_inventory_async(
+        &self,
+        request: &StageCaptureRequest<'_>,
+        commit: &str,
+        baseline: &DestinationBaseline,
+    ) -> Result<CollectedInventory> {
+        let store = self.clone();
+        let input = CollectInventoryInput {
+            workspace: request.workspace.to_path_buf(),
+            cache_dir: request.cache_dir.map(Path::to_path_buf),
+            release_id: request.release_id.to_owned(),
+            commit: commit.to_owned(),
+            head: baseline.head.clone(),
+            advertisement: baseline.advertisement.clone(),
+            graph_objects: request.graph_objects.to_vec(),
+        };
+        tokio::task::spawn_blocking(move || store.collect_inventory_sync(&input))
+            .await
+            .context("stage capture inventory task panicked")?
+    }
+
+    fn collect_inventory_sync(&self, input: &CollectInventoryInput) -> Result<CollectedInventory> {
+        let git_dir = crate::registry::objectstore::repo_git_dir(&input.workspace)?;
         let prepared_refs = fs::read(git_dir.join("info/refs"))?;
-        let merged_refs =
-            merge_release_advertisement(&advertisement, &prepared_refs, release_id, &commit)?;
+        let merged_refs = merge_release_advertisement(
+            &input.advertisement,
+            &prepared_refs,
+            &input.release_id,
+            &input.commit,
+        )?;
 
         let mut inventory = BTreeMap::new();
         let mut pointers = BTreeMap::new();
-        for file in collect_static_origin_files(workspace)? {
+        for file in collect_static_origin_files(&input.workspace)? {
             let path = file.relative_path;
             if path.starts_with("channels/") {
                 continue;
@@ -188,7 +258,7 @@ impl LocalStageStore {
                 inventory.insert(path, object);
             } else {
                 let bytes = match path.as_str() {
-                    "HEAD" => head.clone(),
+                    "HEAD" => input.head.clone(),
                     "info/refs" => merged_refs.clone(),
                     _ => fs::read(&file.source)?,
                 };
@@ -197,9 +267,14 @@ impl LocalStageStore {
         }
         // A collector may omit an optional local HEAD/listing; the destination
         // snapshot is nevertheless part of every frozen publication contract.
-        pointers.insert("HEAD".into(), head.clone());
+        pointers.insert("HEAD".into(), input.head.clone());
         pointers.insert("info/refs".into(), merged_refs);
-        if let Some(cache) = cache_dir.filter(|directory| directory.exists()) {
+
+        if let Some(cache) = input
+            .cache_dir
+            .as_deref()
+            .filter(|directory| directory.exists())
+        {
             for (path, source) in regular_files(cache)? {
                 if keymap::is_mutable_path(&path) {
                     pointers.insert(path, fs::read(source)?);
@@ -213,7 +288,8 @@ impl LocalStageStore {
                 }
             }
         }
-        for object in graph_objects {
+
+        for object in &input.graph_objects {
             if hash_file(&self.object_path(&object.sha256)?)?
                 != (object.byte_size, object.sha256.clone())
             {
@@ -226,76 +302,64 @@ impl LocalStageStore {
                 bail!("container graph repeats a staged object path");
             }
         }
-        let mut publication = Vec::new();
-        for (path, mut bytes) in pointers {
-            let previous = common_pointer(&readers, &path).await?;
-            if (path == "HEAD" && previous.as_deref() != Some(head.as_slice()))
-                || (path == "info/refs" && previous.as_deref() != Some(advertisement.as_slice()))
-            {
-                bail!("destination discovery pointers changed during candidate capture");
+
+        let store_roots = crate::registry::nixcache::collect_static_cache_roots(&input.workspace)?;
+        Ok(CollectedInventory {
+            inventory: inventory.into_values().collect(),
+            pointers,
+            store_roots,
+        })
+    }
+
+    async fn persist_candidate_async(&self, input: PersistCandidateInput) -> Result<StageRecord> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let id = input.id.clone();
+            let revision = input.revision;
+            let candidate = StageRevision {
+                schema: STAGE_SCHEMA.into(),
+                id: input.id,
+                registry: input.registry,
+                revision,
+                release_id: input.release_id,
+                source_branch: input.source_branch,
+                commit: input.commit,
+                inventory_digest: inventory_digest(&input.inventory)?,
+                inventory: input.inventory,
+                container: input.container,
+                publication: input.publication,
+                store_roots: input.store_roots,
+            };
+            candidate.validate()?;
+            if let Some(graph) = &candidate.container {
+                crate::registry::container_stage::verify_container_stage_objects(
+                    graph,
+                    &store.objects_path(),
+                )?;
             }
-            if matches!(
-                path.as_str(),
-                "objects/info/packs" | "objects/info/alternates"
-            ) {
-                let mut lines = BTreeSet::new();
-                for content in [previous.as_deref().unwrap_or_default(), bytes.as_slice()] {
-                    lines.extend(std::str::from_utf8(content)?.lines().map(str::to_owned));
-                }
-                bytes = lines
-                    .into_iter()
-                    .map(|line| format!("{line}\n"))
-                    .collect::<String>()
-                    .into_bytes();
-            }
-            publication.push(StagePointer {
-                path,
-                bytes,
-                expected_sha256: previous.map(|bytes| pointer_digest(&bytes)),
-            });
-        }
-        let inventory: Vec<_> = inventory.into_values().collect();
-        let candidate = StageRevision {
-            schema: STAGE_SCHEMA.into(),
-            id: id.into(),
-            registry: canonical_registry.unwrap_or_else(|| registry.to_owned()),
-            revision,
-            release_id: release_id.into(),
-            source_branch: source_branch.into(),
-            commit,
-            inventory_digest: inventory_digest(&inventory)?,
-            inventory,
-            container: container_graph.cloned(),
-            publication,
-            store_roots: crate::registry::nixcache::collect_static_cache_roots(workspace)?,
-        };
-        candidate.validate()?;
-        if let Some(graph) = &candidate.container {
-            crate::registry::container_stage::verify_container_stage_objects(
-                graph,
-                &self.objects_path(),
+            store.write_new(
+                &store.targets_path(&id, revision),
+                &serde_json::to_vec(&StageTargets {
+                    destinations: input.targets,
+                })?,
             )?;
-        }
-        self.write_new(
-            &self.targets_path(id, revision),
-            &serde_json::to_vec(&StageTargets {
-                destinations: targets,
-            })?,
-        )?;
-        self.write_new(
-            &self.revision_path(id, revision),
-            &serde_json::to_vec(&candidate)?,
-        )?;
-        if let Some(previous) = current {
-            self.retire_revision_roots(id, previous.revision.revision)?;
-        }
-        let record = StageRecord {
-            revision: candidate,
-            state: StageState::Draft,
-            released_version: None,
-        };
-        self.write_record(&record)?;
-        Ok(record)
+            store.write_new(
+                &store.revision_path(&id, revision),
+                &serde_json::to_vec(&candidate)?,
+            )?;
+            if let Some(previous) = input.previous_revision {
+                store.retire_revision_roots(&id, previous)?;
+            }
+            let record = StageRecord {
+                revision: candidate,
+                state: StageState::Draft,
+                released_version: None,
+            };
+            store.write_record(&record)?;
+            Ok(record)
+        })
+        .await
+        .context("stage capture persistence task panicked")?
     }
 
     fn capture_object(
@@ -333,6 +397,135 @@ impl LocalStageStore {
             media_type: media_type.into(),
         })
     }
+}
+
+fn verify_candidate_workspace(
+    workspace: &Path,
+    source_branch: &str,
+    release_id: &str,
+    has_container_graph: bool,
+) -> Result<String> {
+    let repository = git2::Repository::open(workspace)?;
+    let statuses = repository.statuses(Some(
+        git2::StatusOptions::new()
+            .include_untracked(true)
+            .recurse_untracked_dirs(true),
+    ))?;
+    if !statuses.is_empty() {
+        bail!("candidate workspace must be committed and clean before capture");
+    }
+    let source_head = repository.head()?;
+    if source_head.name()? != format!("refs/heads/{source_branch}") {
+        bail!("candidate workspace HEAD differs from its authoring branch");
+    }
+    let commit = source_head.peel_to_commit()?.id().to_string();
+    let tag_ref = repository.find_reference(&format!("refs/tags/{release_id}"))?;
+    let tag_oid = tag_ref
+        .target()
+        .context("candidate release tag must be a direct reference")?;
+    let odb = repository.odb()?;
+    let tag = odb.read(tag_oid)?;
+    if tag.kind() != git2::ObjectType::Tag {
+        bail!("candidate release must have an annotated signed tag");
+    }
+    let signed = aos_registry_format::tag::parse_signed_tag(tag.data())?;
+    if signed.tag.name != release_id
+        || signed.tag.object != commit
+        || signed.tag.target_type != aos_registry_format::tagobject::TagTarget::Commit
+    {
+        bail!("signed candidate tag differs from its frozen release identity");
+    }
+    if workspace.join("containers/v1/index.json").exists() && !has_container_graph {
+        bail!("container catalog requires its complete verified staged graph");
+    }
+    Ok(commit)
+}
+
+async fn open_destination_readers(
+    targets: &[String],
+    registry: &str,
+    auth: &AuthOptions,
+) -> Result<(Vec<DestinationReader>, Option<String>)> {
+    let mut readers = Vec::new();
+    let mut canonical_registry = None;
+    for destination in targets {
+        if let Some(target) = hub::target(destination, registry).await? {
+            if canonical_registry
+                .as_ref()
+                .is_some_and(|name| name != &target.registry)
+            {
+                bail!("candidate destinations identify different Hub registry namespaces");
+            }
+            canonical_registry = Some(target.registry);
+            readers.push(DestinationReader::Hub(
+                authenticated_hub_reader(destination, &target.origin, auth).await?,
+            ));
+        } else {
+            readers.push(DestinationReader::Static(
+                backend::from_url(destination, auth).await?,
+            ));
+        }
+    }
+    Ok((readers, canonical_registry))
+}
+
+async fn fetch_destination_baseline(
+    readers: &[DestinationReader],
+    source_branch: &str,
+) -> Result<DestinationBaseline> {
+    let head = common_pointer(readers, "HEAD")
+        .await?
+        .context("stage destination has no public HEAD; bootstrap the registry before staging")?;
+    let default = refs::parse_head(std::str::from_utf8(&head)?)
+        .context("stage destination HEAD must identify its public default branch")?;
+    aos_registry_format::consumer::validate_channel_name(&default)?;
+    if default == source_branch {
+        bail!("candidate authoring branch is the destination's public default branch");
+    }
+    let advertisement = common_pointer(readers, "info/refs").await?.context(
+        "stage destination has no public ref advertisement; bootstrap it before staging",
+    )?;
+    Ok(DestinationBaseline {
+        head,
+        advertisement,
+    })
+}
+
+async fn resolve_publication_pointers(
+    readers: &[DestinationReader],
+    pointers: BTreeMap<String, Vec<u8>>,
+    baseline: &DestinationBaseline,
+) -> Result<Vec<StagePointer>> {
+    let mut publication = Vec::new();
+    for (path, mut bytes) in pointers {
+        let previous = common_pointer(readers, &path).await?;
+        if (path == "HEAD" && previous.as_deref() != Some(baseline.head.as_slice()))
+            || (path == "info/refs"
+                && previous.as_deref() != Some(baseline.advertisement.as_slice()))
+        {
+            bail!("destination discovery pointers changed during candidate capture");
+        }
+        if matches!(
+            path.as_str(),
+            "objects/info/packs" | "objects/info/alternates"
+        ) {
+            let mut lines = BTreeSet::new();
+            for content in [previous.as_deref().unwrap_or_default(), bytes.as_slice()] {
+                lines.extend(std::str::from_utf8(content)?.lines().map(str::to_owned));
+            }
+            bytes = lines
+                .into_iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+                .into_bytes();
+        }
+        publication.push(StagePointer {
+            path,
+            bytes,
+            expected_sha256: previous.map(|bytes| pointer_digest(&bytes)),
+        });
+    }
+    Ok(publication)
 }
 
 async fn common_pointer(readers: &[DestinationReader], path: &str) -> Result<Option<Vec<u8>>> {

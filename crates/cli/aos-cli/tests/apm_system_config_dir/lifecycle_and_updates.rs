@@ -252,9 +252,35 @@ fn registry_update_reports_missing_trust_guidance_without_writing_state() -> Res
         );
         assert_eq!(fs::read_to_string(&seed)?, definition);
         assert!(
-            !home.exists(),
-            "untrusted metadata must not create user state"
+            !home
+                .join(".config/apm/registries.d/untrusted.toml")
+                .exists(),
+            "untrusted metadata must not create a user state overlay"
         );
+        assert!(
+            !home.join(".config/apm/trusted-keys.d").exists(),
+            "untrusted metadata must not create user trusted-keys.d"
+        );
+        assert!(
+            !home.join(".cache").exists(),
+            "untrusted metadata must not create a user cache directory"
+        );
+        let user_registries_dir = home.join(".config/apm/registries.d");
+        if user_registries_dir.exists() {
+            let entries = fs::read_dir(&user_registries_dir)?
+                .map(|entry| entry.map(|item| item.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(
+                entries,
+                vec![std::ffi::OsString::from("untrusted.toml.lock")],
+                "only the advisory lock file may exist under user registries.d"
+            );
+            assert_eq!(
+                fs::metadata(user_registries_dir.join("untrusted.toml.lock"))?.len(),
+                0,
+                "advisory lock file must remain empty"
+            );
+        }
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Optimized release packs shared by every registry release adapter.
 
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
@@ -33,14 +33,27 @@ pub(crate) async fn write_release_artifacts(
     resume: bool,
     printer: &Printer,
 ) -> Result<RegistryReleaseArtifacts> {
-    let commit = release_commit(dir, version)?;
-    let release_objects = objectstore::repo_git_dir(dir)?
+    let dir_owned = dir.to_path_buf();
+    let version_owned = version.clone();
+    let (commit, git_dir) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let commit = release_commit(&dir_owned, &version_owned)?;
+        let git_dir = objectstore::repo_git_dir(&dir_owned)?;
+        Ok((commit, git_dir))
+    })
+    .await
+    .context("release metadata resolution task panicked")??;
+
+    let release_objects = git_dir
         .join("releases")
         .join(objectstore::release_object_dir(version));
     let pack_dir = release_objects.join("pack");
     let info_dir = release_objects.join("info");
-    fs::create_dir_all(&pack_dir).with_context(|| format!("creating {}", pack_dir.display()))?;
-    fs::create_dir_all(&info_dir).with_context(|| format!("creating {}", info_dir.display()))?;
+    tokio::fs::create_dir_all(&pack_dir)
+        .await
+        .with_context(|| format!("creating {}", pack_dir.display()))?;
+    tokio::fs::create_dir_all(&info_dir)
+        .await
+        .with_context(|| format!("creating {}", info_dir.display()))?;
 
     let full_pack = match pack::release_kind(version) {
         pack::ReleaseKind::Major | pack::ReleaseKind::Minor => {
@@ -50,13 +63,20 @@ pub(crate) async fn write_release_artifacts(
     };
 
     if let Some(full_pack) = &full_pack {
-        fs::write(info_dir.join("packs"), format!("P {full_pack}\n"))
-            .with_context(|| format!("writing {}", info_dir.join("packs").display()))?;
+        let packs_path = info_dir.join("packs");
+        tokio::fs::write(&packs_path, format!("P {full_pack}\n"))
+            .await
+            .with_context(|| format!("writing {}", packs_path.display()))?;
     }
 
     let mut deltas = Vec::new();
     for base in pack::scheme_deltas(version, published_before) {
-        let base_commit = release_commit(dir, &base)?;
+        let base_dir = dir.to_path_buf();
+        let base_version = base.clone();
+        let base_commit =
+            tokio::task::spawn_blocking(move || release_commit(&base_dir, &base_version))
+                .await
+                .context("delta base resolution task panicked")??;
         deltas.push(
             write_delta_artifact(
                 dir,
@@ -84,10 +104,11 @@ async fn write_full_pack_artifact(
     resume: bool,
     printer: &Printer,
 ) -> Result<String> {
-    if let Some(existing) = existing_full_pack(pack_dir)? {
+    let existing = existing_full_pack_async(pack_dir.to_path_buf()).await?;
+    if let Some(existing) = existing {
         if resume {
             let idx = pack_dir.join(existing.trim_end_matches(".pack").to_string() + ".idx");
-            if !idx.exists() {
+            if !tokio::fs::try_exists(&idx).await? {
                 bail!(
                     "full pack {existing} exists but its index {} is missing; rerun without --resume to regenerate it",
                     idx.display()
@@ -99,21 +120,17 @@ async fn write_full_pack_artifact(
         bail!("full pack {existing} already exists; pass --resume to reuse it");
     }
 
-    let private_staging = objectstore::repo_git_dir(dir)?.join("apr/release-artifacts");
-    fs::create_dir_all(&private_staging)?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".tmp-full-pack-")
-        .tempdir_in(&private_staging)
-        .with_context(|| format!("creating full-pack tempdir in {}", pack_dir.display()))?;
+    let (private_staging, tmp) =
+        create_artifact_staging_dir(dir, ".tmp-full-pack-", pack_dir, "full-pack").await?;
     let pack_path = pack::full_pack(dir, commit, tmp.path()).await?;
     let pack_name = file_name_string(&pack_path)?;
     let idx_path = pack_path.with_extension("idx");
-    if !idx_path.exists() {
+    if !tokio::fs::try_exists(&idx_path).await? {
         bail!("full pack index was not generated: {}", idx_path.display());
     }
     let idx_name = file_name_string(&idx_path)?;
-    install_immutable(&idx_path, &pack_dir.join(idx_name), &private_staging)?;
-    install_immutable(&pack_path, &pack_dir.join(&pack_name), &private_staging)?;
+    install_immutable_async(idx_path, pack_dir.join(idx_name), private_staging.clone()).await?;
+    install_immutable_async(pack_path, pack_dir.join(&pack_name), private_staging).await?;
     printer.success(&format!("Generated full pack {pack_name}."));
     Ok(pack_name)
 }
@@ -132,7 +149,7 @@ async fn write_delta_artifact(
 ) -> Result<String> {
     let artifact_name = format!("delta-{base}.pack.zst");
     let dest = pack_dir.join(&artifact_name);
-    if dest.exists() {
+    if tokio::fs::try_exists(&dest).await? {
         if resume {
             printer.info(&format!(
                 "Delta pack {artifact_name} already exists; resuming."
@@ -142,17 +159,50 @@ async fn write_delta_artifact(
         bail!("delta pack {artifact_name} already exists; pass --resume to reuse it");
     }
 
-    let private_staging = objectstore::repo_git_dir(dir)?.join("apr/release-artifacts");
-    fs::create_dir_all(&private_staging)?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".tmp-delta-pack-")
-        .tempdir_in(&private_staging)
-        .with_context(|| format!("creating delta-pack tempdir in {}", pack_dir.display()))?;
+    let (private_staging, tmp) =
+        create_artifact_staging_dir(dir, ".tmp-delta-pack-", pack_dir, "delta-pack").await?;
     let delta = pack::thin_delta(dir, base_commit, target_commit, base, tmp.path()).await?;
     let compressed = pack::zstd_compress(&delta, None).await?;
-    install_immutable(&compressed, &dest, &private_staging)?;
+    install_immutable_async(compressed, dest, private_staging).await?;
     printer.success(&format!("Generated delta pack {artifact_name}."));
     Ok(artifact_name)
+}
+
+async fn existing_full_pack_async(pack_dir: PathBuf) -> Result<Option<String>> {
+    tokio::task::spawn_blocking(move || existing_full_pack(&pack_dir))
+        .await
+        .context("full-pack scan task panicked")?
+}
+
+async fn create_artifact_staging_dir(
+    dir: &Path,
+    prefix: &'static str,
+    pack_dir: &Path,
+    label: &'static str,
+) -> Result<(PathBuf, tempfile::TempDir)> {
+    let dir_owned = dir.to_path_buf();
+    let pack_dir_owned = pack_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let private_staging = objectstore::repo_git_dir(&dir_owned)?.join("apr/release-artifacts");
+        fs::create_dir_all(&private_staging)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(&private_staging)
+            .with_context(|| format!("creating {label} tempdir in {}", pack_dir_owned.display()))?;
+        Ok((private_staging, tmp))
+    })
+    .await
+    .context("release artifact staging directory task panicked")?
+}
+
+async fn install_immutable_async(
+    source: PathBuf,
+    destination: PathBuf,
+    staging: PathBuf,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || install_immutable(&source, &destination, &staging))
+        .await
+        .context("release artifact install task panicked")?
 }
 
 /// Find an already-generated full pack in `pack_dir`; more than one is an

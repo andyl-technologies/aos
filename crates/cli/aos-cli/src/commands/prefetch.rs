@@ -209,8 +209,12 @@ fn update_package_hash(
         };
 
         if new_content != content {
-            std::fs::write(path, &new_content)
-                .with_context(|| format!("writing {}", path.display()))?;
+            aos_fs::write_atomic(
+                path,
+                new_content.as_bytes(),
+                aos_fs::AtomicWriteOptions::new().mode(0o644),
+            )
+            .with_context(|| format!("writing {}", path.display()))?;
             updated_any = true;
         }
     }

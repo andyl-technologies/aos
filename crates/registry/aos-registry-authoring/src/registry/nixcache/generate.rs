@@ -94,38 +94,57 @@ pub async fn generate_static_cache_with_roots(
         membership,
         no_skip,
     } = *options;
-    let mut inventory = collect_static_cache_root_inventory(registry_dir)?;
-    inventory.roots.extend(additional_roots.iter().cloned());
-    let roots = inventory.roots.into_iter().collect::<Vec<_>>();
-    if roots.is_empty() {
-        bail!("registry contains no store paths to cache");
-    }
-    let store_dir = common_store_dir(&roots)?;
-    let root_hashes = roots
-        .iter()
-        .map(|path| store_hash(path).to_string())
-        .collect::<Vec<_>>();
+    let registry_dir_owned = registry_dir.to_path_buf();
+    let additional_roots_owned = additional_roots.to_vec();
+    let key_path_owned = key_path.map(Path::to_path_buf);
+    let (inventory, roots, store_dir, root_hashes, store_graph, signer) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut inventory = collect_static_cache_root_inventory(&registry_dir_owned)?;
+            inventory.roots.extend(additional_roots_owned);
+            let roots = inventory.roots.iter().cloned().collect::<Vec<_>>();
+            if roots.is_empty() {
+                bail!("registry contains no store paths to cache");
+            }
+            let store_dir = common_store_dir(&roots)?;
+            let root_hashes = roots
+                .iter()
+                .map(|path| store_hash(path).to_string())
+                .collect::<Vec<_>>();
 
-    // The store/ realisation graph is the authority for blessed output bytes.
-    // Generation reads the local store, so guard against emitting
-    // a narinfo+NAR for a path whose local bytes were never blessed - every
-    // enforcing consumer would reject it. Paths outside the graph (sources,
-    // images) are unaffected.
-    let store_graph =
-        Arc::new(StoreMap::load(registry_dir).context("loading store/ realisation graph")?);
+            // The store/ realisation graph is the authority for blessed output bytes.
+            // Generation reads the local store, so guard against emitting
+            // a narinfo+NAR for a path whose local bytes were never blessed - every
+            // enforcing consumer would reject it. Paths outside the graph (sources,
+            // images) are unaffected.
+            let store_graph = Arc::new(
+                StoreMap::load(&registry_dir_owned).context("loading store/ realisation graph")?,
+            );
+            let signer = NarInfoSigner::load(key_path_owned.as_deref())?;
+            let signer = Arc::new(signer.is_configured().then_some(signer));
+            Ok((
+                inventory,
+                roots,
+                store_dir,
+                root_hashes,
+                store_graph,
+                signer,
+            ))
+        })
+        .await
+        .context("static cache preparation task panicked")??;
 
-    std::fs::create_dir_all(output_dir)
+    tokio::fs::create_dir_all(output_dir)
+        .await
         .with_context(|| format!("creating {}", output_dir.display()))?;
-    std::fs::create_dir_all(output_dir.join("nar"))
+    tokio::fs::create_dir_all(output_dir.join("nar"))
+        .await
         .with_context(|| format!("creating {}", output_dir.join("nar").display()))?;
-    std::fs::write(
+    tokio::fs::write(
         output_dir.join("nix-cache-info"),
         nix_cache_info(&store_dir, priority),
     )
+    .await
     .with_context(|| format!("writing {}", output_dir.join("nix-cache-info").display()))?;
-
-    let signer = NarInfoSigner::load(key_path)?;
-    let signer = Arc::new(signer.is_configured().then_some(signer));
 
     let workers = resolve_jobs(jobs);
     let output_dir = Arc::new(output_dir.to_path_buf());
@@ -143,7 +162,9 @@ pub async fn generate_static_cache_with_roots(
         printer.info(&format!("Skipping remotely-present cache root {root}"));
     }
 
-    let paths = collect_store_path_closures(&roots_to_expand)?;
+    let paths = tokio::task::spawn_blocking(move || collect_store_path_closures(&roots_to_expand))
+        .await
+        .context("store closure discovery task panicked")??;
 
     // Phase A: gather metadata (validity + path-info + blessing) for every
     // path concurrently. Fails fast before any compression happens.
@@ -164,27 +185,34 @@ pub async fn generate_static_cache_with_roots(
 
     // Classify each remaining path as already-cached (skip) or pending
     // compression, and total the pending uncompressed bytes for the budget.
-    let mut entries = Vec::with_capacity(infos.len());
-    let mut pending_bytes = 0u64;
-    for info in infos {
-        let compression = if inventory.uncompressed.contains(&info.path) {
-            NarCompression::None
-        } else {
-            NarCompression::Zstd
-        };
-        let reusable = (!no_skip)
-            .then(|| reusable_nar(output_dir.as_path(), &info, compression))
-            .transpose()?
-            .flatten();
-        if reusable.is_none() {
-            pending_bytes += info.nar_size;
+    let classify_output_dir = Arc::clone(&output_dir);
+    let uncompressed = inventory.uncompressed;
+    let (mut entries, pending_bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut entries = Vec::with_capacity(infos.len());
+        let mut pending_bytes = 0u64;
+        for info in infos {
+            let compression = if uncompressed.contains(&info.path) {
+                NarCompression::None
+            } else {
+                NarCompression::Zstd
+            };
+            let reusable = (!no_skip)
+                .then(|| reusable_nar(classify_output_dir.as_path(), &info, compression))
+                .transpose()?
+                .flatten();
+            if reusable.is_none() {
+                pending_bytes += info.nar_size;
+            }
+            entries.push(CacheEntry {
+                info,
+                reusable,
+                compression,
+            });
         }
-        entries.push(CacheEntry {
-            info,
-            reusable,
-            compression,
-        });
-    }
+        Ok((entries, pending_bytes))
+    })
+    .await
+    .context("cache entry classification task panicked")??;
 
     // The fair share is one core's slice of the pending work. A NAR larger
     // than its fair share is "dominant": it gets enough zstd threads

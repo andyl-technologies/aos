@@ -104,7 +104,7 @@ fn system_config_dir_override_masks_system_trust_anchor_on_user_remove() -> Resu
     );
     assert_eq!(
         fs::read_to_string(&user_key)?,
-        format!("# revoked: {key_line}\n"),
+        format!("# bootstrap disabled\n# revoked: {key_line}\n"),
         "user-scope trust remove should mask the system anchor from the user layer"
     );
 

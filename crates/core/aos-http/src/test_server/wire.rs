@@ -9,39 +9,94 @@ use tokio::net::TcpStream;
 use super::CapturedRequest;
 
 /// Maximum request header block size accepted by [`crate::test_server::TestHttpServer`] (64 KiB).
-const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
+pub(super) const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
 
 /// Maximum request body size accepted by [`crate::test_server::TestHttpServer`] (16 MiB).
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Failure while reading or parsing an HTTP/1.x request from a test client.
+pub(super) enum RequestReadError {
+    /// Request headers reached or exceeded the configured byte limit before
+    /// the terminating `\r\n\r\n` sequence arrived.
+    HeadersTooLarge { limit: usize },
+    /// An I/O error or malformed HTTP/1.x framing error occurred.
+    Malformed(anyhow::Error),
+}
+
+impl RequestReadError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::HeadersTooLarge { limit } => {
+                anyhow::anyhow!("HTTP request headers exceeded {limit} bytes")
+            }
+            Self::Malformed(err) => err,
+        }
+    }
+}
+
 /// Parses one HTTP/1.x request (headers plus `Content-Length` or chunked body)
-/// from `stream`.
+/// from `stream` using [`MAX_REQUEST_HEADER_BYTES`].
 ///
 /// Returns `Ok(None)` if the peer closed before sending any bytes.
 pub(super) async fn read_http_request(stream: &mut TcpStream) -> Result<Option<CapturedRequest>> {
+    read_http_request_with_header_limit(stream, MAX_REQUEST_HEADER_BYTES)
+        .await
+        .map_err(RequestReadError::into_anyhow)
+}
+
+/// Parses one HTTP/1.x request (headers plus `Content-Length` or chunked body)
+/// from `stream`, rejecting header blocks exceeding `max_header_bytes` with
+/// [`RequestReadError::HeadersTooLarge`].
+///
+/// Returns `Ok(None)` if the peer closed before sending any bytes.
+pub(super) async fn read_http_request_with_header_limit(
+    stream: &mut TcpStream,
+    max_header_bytes: usize,
+) -> std::result::Result<Option<CapturedRequest>, RequestReadError> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 4096];
 
     let header_end = loop {
         if let Some(pos) = find_header_end(&buffer) {
+            if pos > max_header_bytes {
+                return Err(RequestReadError::HeadersTooLarge {
+                    limit: max_header_bytes,
+                });
+            }
             break pos;
         }
-        if buffer.len() >= MAX_REQUEST_HEADER_BYTES {
-            bail!("HTTP request headers exceeded {MAX_REQUEST_HEADER_BYTES} bytes");
+        if buffer.len() >= max_header_bytes {
+            return Err(RequestReadError::HeadersTooLarge {
+                limit: max_header_bytes,
+            });
         }
         let count = stream
             .read(&mut chunk)
             .await
-            .context("reading HTTP request headers")?;
+            .context("reading HTTP request headers")
+            .map_err(RequestReadError::Malformed)?;
         if count == 0 {
             if buffer.is_empty() {
                 return Ok(None);
             }
-            bail!("unexpected EOF while reading HTTP request headers");
+            return Err(RequestReadError::Malformed(anyhow::anyhow!(
+                "unexpected EOF while reading HTTP request headers"
+            )));
         }
         buffer.extend_from_slice(&chunk[..count]);
     };
 
+    parse_http_request(stream, buffer, header_end)
+        .await
+        .map(Some)
+        .map_err(RequestReadError::Malformed)
+}
+
+async fn parse_http_request(
+    stream: &mut TcpStream,
+    mut buffer: Vec<u8>,
+    header_end: usize,
+) -> Result<CapturedRequest> {
     let head = std::str::from_utf8(&buffer[..header_end - 4])
         .context("HTTP request headers were not valid UTF-8")?;
     let mut lines = head.split("\r\n");
@@ -107,12 +162,12 @@ pub(super) async fn read_http_request(stream: &mut TcpStream) -> Result<Option<C
         Vec::new()
     };
 
-    Ok(Some(CapturedRequest {
+    Ok(CapturedRequest {
         method,
         target,
         headers,
         body,
-    }))
+    })
 }
 
 async fn read_fixed_body(
