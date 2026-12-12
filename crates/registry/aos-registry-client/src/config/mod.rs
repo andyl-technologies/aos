@@ -176,7 +176,10 @@ impl ApmConfig {
 /// ([`ApmConfig::registry_config_path_for_update`] is the mutation counterpart)
 /// and orphaned-overlay pruning (see the package manager cleanup policy).
 pub fn registry_file_has_url(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Ok(content) = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::follow(loader::MAX_CONFIG_FILE_BYTES),
+    ) else {
         return false;
     };
     toml::from_str::<toml::Value>(&content)

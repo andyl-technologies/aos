@@ -57,6 +57,9 @@ pub(super) const NAR_ZSTD_LEVEL: i32 = 3;
 /// must not determine how many store processes can be open at once.
 pub(super) const MAX_STORE_PROCESS_WORKERS: usize = 16;
 
+/// Upper bound for reading staged `.narinfo` metadata files.
+pub(super) const MAX_NARINFO_BYTES: usize = 1024 * 1024;
+
 /// Maximum uploads kept in flight per destination. The `aos_transfer`
 /// connection pool enforces the real per-host limit (8 connections);
 /// this only bounds how many file reads/requests we stage at once.

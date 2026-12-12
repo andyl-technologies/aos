@@ -10,6 +10,8 @@ use crate::types::{
     validate_registry_name,
 };
 
+pub(super) const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Load and deep-merge `apm.conf` `[settings]` across all layers.
 ///
 /// Each layer's `apm.conf` is parsed as a [`toml::Value`] and merged into
@@ -21,10 +23,20 @@ pub(super) fn load_settings(layers: &[PathBuf]) -> Result<ApmSettings> {
     let mut merged: Option<toml::Value> = None;
     for layer in layers {
         let path = layer.join("apm.conf");
-        if !path.exists() {
+        // Seed layers under `/etc/apm` may be symlinks into `/nix/store`.
+        let Some(bytes) = (match aos_fs::read_regular_optional(
+            &path,
+            aos_fs::RegularReadOptions::follow(MAX_CONFIG_FILE_BYTES),
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("warning: skipping unreadable {}: {err}", path.display());
+                continue;
+            }
+        }) else {
             continue;
-        }
-        let content = match std::fs::read_to_string(&path) {
+        };
+        let content = match String::from_utf8(bytes) {
             Ok(content) => content,
             Err(err) => {
                 eprintln!("warning: skipping unreadable {}: {err}", path.display());
@@ -121,7 +133,11 @@ fn collect_registry_layer(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        let content = match std::fs::read_to_string(&path) {
+        // Seed layers under `/etc/apm/registries.d` may be symlinks into `/nix/store`.
+        let content = match aos_fs::read_regular_to_string(
+            &path,
+            aos_fs::RegularReadOptions::follow(MAX_CONFIG_FILE_BYTES),
+        ) {
             Ok(content) => content,
             Err(err) => {
                 eprintln!(

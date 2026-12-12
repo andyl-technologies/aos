@@ -19,6 +19,8 @@ use super::{
     RegistryEnabledOutcome, RegistryRemoveOutcome, RegistrySummary,
 };
 
+const MAX_REGISTRY_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
 /// Collects structured summaries for all configured consumer registries.
 #[must_use]
 pub fn registry_list(config: &ApmConfig) -> Vec<RegistrySummary> {
@@ -138,8 +140,12 @@ pub fn registry_add_persist(
         trusted_key: trusted_keys.first(),
         no_verify: req.no_verify,
     })?;
-    fs::write(&toml_path, &toml_content)
-        .with_context(|| format!("writing {}", toml_path.display()))?;
+    aos_fs::write_atomic(
+        &toml_path,
+        toml_content.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", toml_path.display()))?;
 
     for key in &trusted_keys {
         KeyStore::new(config.scope.trusted_keys_dirs()).store(key)?;
@@ -446,16 +452,18 @@ pub(super) fn registry_add_config_toml(config: RegistryAddConfigToml<'_>) -> Res
 }
 
 fn write_registry_enabled(path: &Path, enabled: bool) -> Result<()> {
-    let mut root: toml::Value = if path.exists() {
-        let content =
-            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?
-    } else {
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        toml::Value::Table(toml::map::Map::new())
+    let mut root: toml::Value = match aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_CONFIG_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+    {
+        Some(bytes) => {
+            let content = String::from_utf8(bytes)
+                .with_context(|| format!("reading {} as UTF-8", path.display()))?;
+            toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?
+        }
+        None => toml::Value::Table(toml::map::Map::new()),
     };
 
     let table = root
@@ -469,7 +477,14 @@ fn write_registry_enabled(path: &Path, enabled: bool) -> Result<()> {
     registry.insert("enabled".to_string(), toml::Value::Boolean(enabled));
 
     let rendered = toml::to_string_pretty(&root)?;
-    fs::write(path, rendered).with_context(|| format!("writing {}", path.display()))?;
+    aos_fs::write_atomic(
+        path,
+        rendered.as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 

@@ -1,7 +1,6 @@
 //! Envelope serialization, parsing, digest verification, and freshness checks.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +11,8 @@ use aos_registry_format::tuf::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+const MAX_TUF_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Return root-role key ids from the worktree's current TUF root metadata.
 ///
@@ -130,10 +131,14 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
 ///
 /// Returns an error when an existing envelope cannot be read or parsed.
 pub fn read_worktree_envelope<T: DeserializeOwned>(path: &Path) -> Result<Option<Envelope<T>>> {
-    if !path.exists() {
+    let Some(bytes) = aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_TUF_ENVELOPE_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+    else {
         return Ok(None);
-    }
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    };
     parse_envelope(&bytes, &path.display().to_string()).map(Some)
 }
 

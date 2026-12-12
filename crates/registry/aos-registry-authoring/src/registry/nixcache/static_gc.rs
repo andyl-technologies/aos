@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use aos_nar::cache::{NarCompression, nar_url};
 
-use super::StaticCacheGcReport;
+use super::{MAX_NARINFO_BYTES, StaticCacheGcReport};
 
 /// List every top-level `*.narinfo` file under `dir` as `(stem, path)`.
 pub(super) fn list_narinfo_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -41,8 +41,11 @@ pub(super) fn referenced_nar_files(
     let mut names = BTreeSet::new();
 
     for (_, narinfo_path) in narinfos {
-        let text = std::fs::read_to_string(narinfo_path)
-            .with_context(|| format!("reading {}", narinfo_path.display()))?;
+        let text = aos_fs::read_regular_to_string(
+            narinfo_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_NARINFO_BYTES),
+        )
+        .with_context(|| format!("reading {}", narinfo_path.display()))?;
         let info = aos_nar::info::parse(&text)
             .with_context(|| format!("parsing {}", narinfo_path.display()))?;
         let compression = match info.compression.as_str() {
@@ -140,12 +143,29 @@ pub fn gc_static_cache_retaining_paths(
     let mut uncertain_references = false;
 
     for (hash, narinfo_path) in list_narinfo_files(output_dir)? {
-        if !std::fs::symlink_metadata(&narinfo_path)?.is_file() {
-            uncertain_references = true;
-            continue;
-        }
-        let text = std::fs::read_to_string(&narinfo_path)
-            .with_context(|| format!("reading {}", narinfo_path.display()))?;
+        let text = match aos_fs::read_regular_to_string(
+            &narinfo_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_NARINFO_BYTES),
+        ) {
+            Ok(text) => text,
+            Err(
+                aos_fs::FsError::NotRegularFile
+                | aos_fs::FsError::ExceedsLimit { .. }
+                | aos_fs::FsError::InvalidUtf8 { .. },
+            ) => {
+                uncertain_references = true;
+                continue;
+            }
+            Err(aos_fs::FsError::Io { source, .. })
+                if rustix::io::Errno::from_io_error(&source) == Some(rustix::io::Errno::LOOP) =>
+            {
+                uncertain_references = true;
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", narinfo_path.display()));
+            }
+        };
         let parsed = match aos_nar::info::parse(&text) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -264,4 +284,3 @@ pub(super) fn touch_path(path: &Path) -> Result<()> {
         Ok(())
     }
 }
-

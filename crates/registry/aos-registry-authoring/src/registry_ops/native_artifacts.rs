@@ -5,7 +5,6 @@
 //! source and payload closure without translating it into another schema.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
@@ -21,6 +20,8 @@ use super::store_paths::{
 };
 use aos_deployment_format::model::Envelope;
 use aos_registry_format::consumer::NativeArtifactMeta;
+
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
 
 /// Retains evaluator-owned deployment and documentation beside one package entry.
 ///
@@ -272,8 +273,11 @@ pub(crate) fn publish_native_documents(
         .join("packages")
         .join(first_letter(name))
         .join(format!("{name}.toml"));
-    let content =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let content = aos_fs::read_regular_to_string(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?;
     if outputs.get("out") != Some(&envelope.package.path) {
         let catalog = aos_registry_client::registry::parse::parse_package_file(&content)?;
         let primary = catalog
@@ -301,7 +305,12 @@ pub(crate) fn publish_native_documents(
             Some(&deployment_meta),
             None,
         )?;
-        return fs::write(&path, content).with_context(|| format!("writing {}", path.display()));
+        return aos_fs::write_atomic(
+            &path,
+            content.as_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("writing {}", path.display()));
     }
     let content = record_native_artifacts(
         &content,
@@ -319,7 +328,12 @@ pub(crate) fn publish_native_documents(
             dependencies: &envelope.module_dependencies,
         },
     )?;
-    fs::write(&path, content).with_context(|| format!("writing {}", path.display()))
+    aos_fs::write_atomic(
+        &path,
+        content.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", path.display()))
 }
 
 // The reference and discovery index come from the same native declarations.
@@ -392,18 +406,15 @@ pub(super) fn inspect_native_artifact(
     let info = store.introspect(store_path)?;
     validate_store_path_release_policy(store, &info)?;
     let path = Path::new(store_path).join(filename);
-    let metadata =
-        fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES)
+            .require_unchanged(),
+    )
+    .with_context(|| format!("reading native artifact {}", path.display()))?;
     ensure!(
-        metadata.is_file()
-            && metadata.len() > 0
-            && metadata.len() <= aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
+        !bytes.is_empty(),
         "native artifact must contain a bounded regular JSON file"
-    );
-    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 == metadata.len(),
-        "native artifact changed during reading"
     );
     let mut references = info.references.clone();
     references.sort();
@@ -626,6 +637,8 @@ contract = { legacy = true }
 
 #[cfg(test)]
 mod publication_tests {
+    use std::fs;
+
     use super::super::metadata::{PackageTomlInput, build_package_toml};
     use super::super::test_support::init_authoring_clone;
     use super::*;

@@ -227,13 +227,20 @@ pub(crate) async fn publish_output_evidence(
         attestation: attestation.clone(),
     };
     let statement_path = directory.join(&provenance);
-    tokio::fs::create_dir_all(
-        statement_path
-            .parent()
-            .context("provenance path lacks parent")?,
-    )
-    .await?;
-    tokio::fs::write(&statement_path, &artifact.jsonl).await?;
+    let write_statement_path = statement_path.clone();
+    let statement_bytes = artifact.jsonl.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &write_statement_path,
+            &statement_bytes,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o644)
+                .create_parents(true),
+        )
+        .with_context(|| format!("writing {}", write_statement_path.display()))
+    })
+    .await
+    .context("joining provenance statement writer task")??;
     append_package_provenance_transparency_log(
         directory,
         target.coordinate,
@@ -251,7 +258,17 @@ pub(crate) async fn publish_output_evidence(
         None,
         Some(&attestation),
     )?;
-    tokio::fs::write(&catalog_path, updated_catalog).await?;
+    let write_catalog_path = catalog_path.clone();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &write_catalog_path,
+            updated_catalog.as_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("writing {}", write_catalog_path.display()))
+    })
+    .await
+    .context("joining catalog writer task")??;
     Ok(())
 }
 

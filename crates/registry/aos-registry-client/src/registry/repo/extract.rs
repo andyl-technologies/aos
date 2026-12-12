@@ -201,7 +201,22 @@ fn cached_tree_matches(repo: &git2::Repository, tree: &git2::Tree, dest: &Path) 
                     if !metadata.is_file() || executable != (entry.filemode() == 0o100755) {
                         return Ok(false);
                     }
-                    std::fs::read(&path)?
+                    let (expected_len, _) = repo.odb()?.read_header(entry.id())?;
+                    match aos_fs::read_regular(
+                        &path,
+                        aos_fs::RegularReadOptions::nofollow(expected_len),
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(
+                            aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. },
+                        ) => return Ok(false),
+                        Err(aos_fs::FsError::Io { source, .. })
+                            if source.raw_os_error() == Some(libc::ELOOP) =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 };
                 if !object_matches_oid(entry.id(), git2::ObjectType::Blob, &bytes) {
                     return Ok(false);

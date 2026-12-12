@@ -1,6 +1,8 @@
 //! Realisation graph maintenance and store signing-key selection.
 
 use crate::StoreCommand;
+use crate::registry::store;
+use crate::registry::store::StoreMap;
 use crate::registry_ops::config::{registry_content_addressed, resolve_registry_name};
 use crate::registry_ops::git::{commit_registry_paths, refresh_registry_object_store};
 use crate::registry_ops::publish::{RegistryPublishLock, ensure_writable_registry_clone};
@@ -15,25 +17,17 @@ use crate::registry_ops::trust::load_committed_roster;
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::config::ApmConfig;
-use crate::registry::store;
-use crate::registry::store::StoreMap;
 use std::collections::HashSet;
 use std::path::Path;
 
-/// `apr cache` subcommands for the static Nix binary cache.
-///
-/// `generate` renders the registry's published store paths into a static
-/// cache directory (narinfos plus compressed NARs, signed with `--key`
-/// when given), optionally uploads it to each `--upload-url` (falling back
-/// to the `upload_urls` persisted by `apr origin config` when no flag is
-/// given), and with `--cache-url` upserts the committed `[caches]` stack in
-/// `registry.toml`, committing the pointer change unless `--no-commit` is
-/// set.
-///
-/// # Errors
-///
-/// Fails when cache generation, an upload, the pointer commit, or the
-/// object-store refresh fails.
+struct StoreMutationArgs<'a> {
+    no_commit: bool,
+    message: Option<&'a str>,
+    key: Option<&'a str>,
+    key_id: Option<&'a str>,
+    registry: Option<&'a str>,
+}
+
 /// `apr store` - maintains the registry's `store/` realisation graph.
 ///
 /// The graph is append-mostly: `bless` adds a realisation computed from the
@@ -61,68 +55,18 @@ pub async fn run_store(
             key,
             key_id,
             registry,
-        } => {
-            let registry_name = resolve_registry_name(config, registry.as_deref())?;
-            let dir = config.scope.registries_path().join(&registry_name);
-            ensure_writable_registry_clone(&registry_name, &dir)?;
-            let signing_key =
-                resolve_optional_signing_key(config, &dir, &registry_name, key, key_id)?;
-            let content_addressed = registry_content_addressed(&dir);
-
-            if aos_registry_client::dry_run::active() {
-                printer.info(&format!(
-                    "Would bless the closure of {store_path} into registry '{registry_name}'"
-                ));
-                printer.info(
-                    "  Every closure member would get a store/ record, committed as one change.",
-                );
-                printer.info("Dry run: the store graph is unchanged.");
-                return Ok(());
-            }
-
-            let _publish_lock = RegistryPublishLock::acquire(&dir)?;
-
-            // Bless the whole closure of the path (records every member).
-            let store = StoreQueries::new();
-            let report =
-                write_store_files(&store, &dir, store_path, content_addressed, true, printer)
-                    .with_context(|| format!("writing store/ records for {store_path}"))?;
-
-            printer.kv("Store graph", &report.summary());
-            let changed = report.created + report.blessed > 0;
-            let mut committed = false;
-            if changed && !*no_commit {
-                let default_msg = format!("store: bless {store_path}");
-                let msg = message.as_deref().unwrap_or(&default_msg);
-                commit_registry_paths(
-                    &dir,
-                    msg,
-                    &[dir.join(store::STORE_DIR)],
-                    signing_key.as_ref().map(|k| k.path()),
-                )?;
-                refresh_registry_object_store(&dir)
-                    .context("refreshing dumb-HTTP object store after store bless")?;
-                committed = true;
-                printer.success(&format!("Committed: {msg}"));
-            } else if !changed {
-                printer.info("Graph already covers this content; nothing to commit.");
-            }
-
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "action": "store_bless",
-                    "registry": registry_name,
-                    "store_path": store_path,
-                    "created": report.created,
-                    "blessed": report.blessed,
-                    "unchanged": report.unchanged,
-                    "content_addressed": report.content_addressed,
-                    "committed": committed,
-                }));
-            }
-            Ok(())
-        }
-
+        } => store_bless(
+            config,
+            store_path,
+            &StoreMutationArgs {
+                no_commit: *no_commit,
+                message: message.as_deref(),
+                key: key.as_deref(),
+                key_id: key_id.as_deref(),
+                registry: registry.as_deref(),
+            },
+            printer,
+        ),
         StoreCommand::Revoke {
             store_path,
             realisation,
@@ -131,67 +75,24 @@ pub async fn run_store(
             key,
             key_id,
             registry,
-        } => {
-            let registry_name = resolve_registry_name(config, registry.as_deref())?;
-            let dir = config.scope.registries_path().join(&registry_name);
-            ensure_writable_registry_clone(&registry_name, &dir)?;
-            let signing_key =
-                resolve_optional_signing_key(config, &dir, &registry_name, key, key_id)?;
-            let ia_hash = extract_hash(store_path);
-
-            if aos_registry_client::dry_run::active() {
-                printer.info(&format!(
-                    "Would revoke {} for {ia_hash} in registry '{registry_name}'",
-                    realisation.as_deref().unwrap_or("all realisations"),
-                ));
-                printer.info("Dry run: the store graph is unchanged.");
-                return Ok(());
-            }
-
-            let _publish_lock = RegistryPublishLock::acquire(&dir)?;
-
-            if !store::remove_realisations(&dir, ia_hash, realisation.as_deref())? {
-                bail!("no matching store/ realisation for {ia_hash}; nothing to revoke");
-            }
-
-            printer.success(&format!(
-                "Revoked {} for {ia_hash}.",
-                realisation.as_deref().unwrap_or("all realisations"),
-            ));
-            let mut committed = false;
-            if !*no_commit {
-                let default_msg = format!("store: revoke {ia_hash}");
-                let msg = message.as_deref().unwrap_or(&default_msg);
-                commit_registry_paths(
-                    &dir,
-                    msg,
-                    &[dir.join(store::STORE_DIR)],
-                    signing_key.as_ref().map(|k| k.path()),
-                )?;
-                refresh_registry_object_store(&dir)
-                    .context("refreshing dumb-HTTP object store after store revoke")?;
-                committed = true;
-                printer.success(&format!("Committed: {msg}"));
-            }
-
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "action": "store_revoke",
-                    "registry": registry_name,
-                    "ia_hash": ia_hash,
-                    "realisation": realisation,
-                    "committed": committed,
-                }));
-            }
-            Ok(())
-        }
-
+        } => store_revoke(
+            config,
+            store_path,
+            realisation.as_deref(),
+            &StoreMutationArgs {
+                no_commit: *no_commit,
+                message: message.as_deref(),
+                key: key.as_deref(),
+                key_id: key_id.as_deref(),
+                registry: registry.as_deref(),
+            },
+            printer,
+        ),
         StoreCommand::Verify { deep, registry } => {
             let registry_name = resolve_registry_name(config, registry.as_deref())?;
             let dir = config.scope.registries_path().join(&registry_name);
             store_verify(&dir, &registry_name, *deep, printer)
         }
-
         StoreCommand::Backfill {
             bless,
             no_commit,
@@ -199,83 +100,241 @@ pub async fn run_store(
             key,
             key_id,
             registry,
-        } => {
-            let registry_name = resolve_registry_name(config, registry.as_deref())?;
-            let dir = config.scope.registries_path().join(&registry_name);
-            ensure_writable_registry_clone(&registry_name, &dir)?;
-            let signing_key =
-                resolve_optional_signing_key(config, &dir, &registry_name, key, key_id)?;
-            let content_addressed = registry_content_addressed(&dir);
-
-            let roots = collect_package_store_paths(&dir)?;
-            if roots.is_empty() {
-                bail!("registry has no published store paths to backfill");
-            }
-
-            if aos_registry_client::dry_run::active() {
-                printer.info(&format!(
-                    "Would backfill the realisation graph of registry '{registry_name}'"
-                ));
-                printer.kv("Closures", &roots.len().to_string());
-                if *bless {
-                    printer.info("  --bless: every recorded member would also be blessed.");
-                }
-                printer.info("Dry run: the store graph is unchanged.");
-                return Ok(());
-            }
-
-            let _publish_lock = RegistryPublishLock::acquire(&dir)?;
-
-            // Closures of published roots overlap; share their metadata.
-            let store = StoreQueries::new();
-            let mut report = StoreWriteReport::default();
-            for root in &roots {
-                printer.info(&format!("Recording closure of {root}"));
-                report.merge(
-                    write_store_files(&store, &dir, root, content_addressed, *bless, printer)
-                        .with_context(|| format!("writing store/ records for {root}"))?,
-                );
-            }
-            printer.kv("Roots", &roots.len().to_string());
-            printer.kv("Store graph", &report.summary());
-
-            let changed = report.created + report.blessed > 0;
-            let mut committed = false;
-            if changed && !*no_commit {
-                let default_msg = format!(
-                    "store: backfill realisation graph ({} closures)",
-                    roots.len(),
-                );
-                let msg = message.as_deref().unwrap_or(&default_msg);
-                commit_registry_paths(
-                    &dir,
-                    msg,
-                    &[dir.join(store::STORE_DIR)],
-                    signing_key.as_ref().map(|k| k.path()),
-                )?;
-                refresh_registry_object_store(&dir)
-                    .context("refreshing dumb-HTTP object store after store backfill")?;
-                committed = true;
-                printer.success(&format!("Committed: {msg}"));
-            } else if !changed {
-                printer.info("Graph already covers every published closure.");
-            }
-
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "action": "store_backfill",
-                    "registry": registry_name,
-                    "roots": roots.len(),
-                    "created": report.created,
-                    "blessed": report.blessed,
-                    "unchanged": report.unchanged,
-                    "content_addressed": report.content_addressed,
-                    "committed": committed,
-                }));
-            }
-            Ok(())
-        }
+        } => store_backfill(
+            config,
+            *bless,
+            &StoreMutationArgs {
+                no_commit: *no_commit,
+                message: message.as_deref(),
+                key: key.as_deref(),
+                key_id: key_id.as_deref(),
+                registry: registry.as_deref(),
+            },
+            printer,
+        ),
     }
+}
+
+fn store_bless(
+    config: &ApmConfig,
+    store_path: &str,
+    args: &StoreMutationArgs<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let registry_name = resolve_registry_name(config, args.registry)?;
+    let dir = config.scope.registries_path().join(&registry_name);
+    ensure_writable_registry_clone(&registry_name, &dir)?;
+    let signing_key =
+        resolve_optional_signing_key(config, &dir, &registry_name, args.key, args.key_id)?;
+    let content_addressed = registry_content_addressed(&dir);
+
+    if aos_registry_client::dry_run::active() {
+        printer.info(&format!(
+            "Would bless the closure of {store_path} into registry '{registry_name}'"
+        ));
+        printer.info("  Every closure member would get a store/ record, committed as one change.");
+        printer.info("Dry run: the store graph is unchanged.");
+        return Ok(());
+    }
+
+    let _publish_lock = RegistryPublishLock::acquire(&dir)?;
+
+    // Bless the whole closure of the path (records every member).
+    let store = StoreQueries::new();
+    let report = write_store_files(&store, &dir, store_path, content_addressed, true, printer)
+        .with_context(|| format!("writing store/ records for {store_path}"))?;
+
+    printer.kv("Store graph", &report.summary());
+    let changed = report.created + report.blessed > 0;
+    let committed = if changed && !args.no_commit {
+        let default_msg = format!("store: bless {store_path}");
+        commit_store_graph_change(
+            &dir,
+            args.message.unwrap_or(&default_msg),
+            signing_key.as_ref(),
+            "store bless",
+            printer,
+        )?;
+        true
+    } else {
+        if !changed {
+            printer.info("Graph already covers this content; nothing to commit.");
+        }
+        false
+    };
+
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "action": "store_bless",
+            "registry": registry_name,
+            "store_path": store_path,
+            "created": report.created,
+            "blessed": report.blessed,
+            "unchanged": report.unchanged,
+            "content_addressed": report.content_addressed,
+            "committed": committed,
+        }));
+    }
+    Ok(())
+}
+
+fn store_revoke(
+    config: &ApmConfig,
+    store_path: &str,
+    realisation: Option<&str>,
+    args: &StoreMutationArgs<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let registry_name = resolve_registry_name(config, args.registry)?;
+    let dir = config.scope.registries_path().join(&registry_name);
+    ensure_writable_registry_clone(&registry_name, &dir)?;
+    let signing_key =
+        resolve_optional_signing_key(config, &dir, &registry_name, args.key, args.key_id)?;
+    let ia_hash = extract_hash(store_path);
+
+    if aos_registry_client::dry_run::active() {
+        printer.info(&format!(
+            "Would revoke {} for {ia_hash} in registry '{registry_name}'",
+            realisation.unwrap_or("all realisations"),
+        ));
+        printer.info("Dry run: the store graph is unchanged.");
+        return Ok(());
+    }
+
+    let _publish_lock = RegistryPublishLock::acquire(&dir)?;
+
+    if !store::remove_realisations(&dir, ia_hash, realisation)? {
+        bail!("no matching store/ realisation for {ia_hash}; nothing to revoke");
+    }
+
+    printer.success(&format!(
+        "Revoked {} for {ia_hash}.",
+        realisation.unwrap_or("all realisations"),
+    ));
+    let committed = if !args.no_commit {
+        let default_msg = format!("store: revoke {ia_hash}");
+        commit_store_graph_change(
+            &dir,
+            args.message.unwrap_or(&default_msg),
+            signing_key.as_ref(),
+            "store revoke",
+            printer,
+        )?;
+        true
+    } else {
+        false
+    };
+
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "action": "store_revoke",
+            "registry": registry_name,
+            "ia_hash": ia_hash,
+            "realisation": realisation,
+            "committed": committed,
+        }));
+    }
+    Ok(())
+}
+
+fn store_backfill(
+    config: &ApmConfig,
+    bless: bool,
+    args: &StoreMutationArgs<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let registry_name = resolve_registry_name(config, args.registry)?;
+    let dir = config.scope.registries_path().join(&registry_name);
+    ensure_writable_registry_clone(&registry_name, &dir)?;
+    let signing_key =
+        resolve_optional_signing_key(config, &dir, &registry_name, args.key, args.key_id)?;
+    let content_addressed = registry_content_addressed(&dir);
+
+    let roots = collect_package_store_paths(&dir)?;
+    if roots.is_empty() {
+        bail!("registry has no published store paths to backfill");
+    }
+
+    if aos_registry_client::dry_run::active() {
+        printer.info(&format!(
+            "Would backfill the realisation graph of registry '{registry_name}'"
+        ));
+        printer.kv("Closures", &roots.len().to_string());
+        if bless {
+            printer.info("  --bless: every recorded member would also be blessed.");
+        }
+        printer.info("Dry run: the store graph is unchanged.");
+        return Ok(());
+    }
+
+    let _publish_lock = RegistryPublishLock::acquire(&dir)?;
+
+    // Closures of published roots overlap; share their metadata.
+    let store = StoreQueries::new();
+    let mut report = StoreWriteReport::default();
+    for root in &roots {
+        printer.info(&format!("Recording closure of {root}"));
+        report.merge(
+            write_store_files(&store, &dir, root, content_addressed, bless, printer)
+                .with_context(|| format!("writing store/ records for {root}"))?,
+        );
+    }
+    printer.kv("Roots", &roots.len().to_string());
+    printer.kv("Store graph", &report.summary());
+
+    let changed = report.created + report.blessed > 0;
+    let committed = if changed && !args.no_commit {
+        let default_msg = format!(
+            "store: backfill realisation graph ({} closures)",
+            roots.len(),
+        );
+        commit_store_graph_change(
+            &dir,
+            args.message.unwrap_or(&default_msg),
+            signing_key.as_ref(),
+            "store backfill",
+            printer,
+        )?;
+        true
+    } else {
+        if !changed {
+            printer.info("Graph already covers every published closure.");
+        }
+        false
+    };
+
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "action": "store_backfill",
+            "registry": registry_name,
+            "roots": roots.len(),
+            "created": report.created,
+            "blessed": report.blessed,
+            "unchanged": report.unchanged,
+            "content_addressed": report.content_addressed,
+            "committed": committed,
+        }));
+    }
+    Ok(())
+}
+
+fn commit_store_graph_change(
+    dir: &Path,
+    msg: &str,
+    signing_key: Option<&ResolvedSigningKey>,
+    operation: &str,
+    printer: &Printer,
+) -> Result<()> {
+    commit_registry_paths(
+        dir,
+        msg,
+        &[dir.join(store::STORE_DIR)],
+        signing_key.map(ResolvedSigningKey::path),
+    )?;
+    refresh_registry_object_store(dir)
+        .with_context(|| format!("refreshing dumb-HTTP object store after {operation}"))?;
+    printer.success(&format!("Committed: {msg}"));
+    Ok(())
 }
 
 /// Resolve a producer signing key only when `--key`/`--key-id` was given
@@ -284,16 +343,16 @@ fn resolve_optional_signing_key(
     config: &ApmConfig,
     dir: &Path,
     registry_name: &str,
-    key: &Option<String>,
-    key_id: &Option<String>,
+    key: Option<&str>,
+    key_id: Option<&str>,
 ) -> Result<Option<ResolvedSigningKey>> {
     if key.is_some() || key_id.is_some() {
         Ok(Some(resolve_producer_signing_key(
             config,
             dir,
             registry_name,
-            key.as_deref(),
-            key_id.as_deref(),
+            key,
+            key_id,
         )?))
     } else {
         Ok(None)

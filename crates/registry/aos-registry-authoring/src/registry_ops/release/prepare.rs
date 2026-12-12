@@ -2,6 +2,8 @@
 
 use super::*;
 
+const MAX_REGISTRY_TOML_BYTES: usize = 4 * 1024 * 1024;
+
 /// Executes the release workflow against a registry directory.
 ///
 /// Under an exclusive release lock, this: rejects up front a release whose
@@ -86,66 +88,12 @@ pub(super) async fn prepare_release_registry_tree(
     // the cache bytes, and only then commit the advertising pointer. A failed
     // upload aborts the release here with no tag and no `[caches]` change; a
     // committed pointer lands before the tag so it is part of the snapshot.
-    let mut cache_report = None;
-    let mut cache_pointer_updated = false;
-    if !already_signed && options.should_publish_cache() {
-        let membership = if options.no_skip || !publish_origin {
-            None
-        } else {
-            Some(
-                HeadMembership::from_urls(&options.upload_urls, &options.upload_auth)
-                    .await
-                    .context("creating remote cache membership checker")?,
-            )
-        };
-        let generated = nixcache::generate_static_cache(
-            dir,
-            &options.cache_dir,
-            &nixcache::StaticCacheOptions {
-                key_path: options.cache_key.as_deref(),
-                priority: options.cache_priority,
-                jobs: options.jobs,
-                membership: membership.as_ref(),
-                no_skip: options.no_skip,
-            },
-            printer,
-        )
-        .await?;
-        printer.success(&format!(
-            "Generated static cache: {} narinfos, {} NARs ({} reused, {} remote-skipped) in {}",
-            generated.narinfos,
-            generated.nars,
-            generated.local_reused,
-            generated.remote_skipped,
-            generated.output_dir.display(),
-        ));
-
-        // Cache bytes first (NARs, then member narinfos, then root narinfos).
-        // On failure the `?` aborts before any tag or pointer exists.
-        if publish_origin {
-            nixcache::upload_static_cache_to_all(
-                &options.cache_dir,
-                &options.upload_urls,
-                &options.upload_auth,
-                &generated.root_hashes,
-                options.no_skip,
-                printer,
-            )
-            .await?;
-        }
-
-        // Advertise only when at least one narinfo is present on the
-        // destinations — freshly uploaded (`narinfos`) or already there
-        // (`remote_skipped`). Never advertise an empty or unpublished cache.
-        if let Some(cache_url) = &options.cache_url
-            && generated.narinfos + generated.remote_skipped > 0
-            && nixcache::upsert_registry_cache(dir, cache_url, options.cache_priority)?
-        {
-            cache_pointer_updated = true;
-            printer.info(&format!("Updated registry.toml [caches] -> {cache_url}"));
-        }
-        cache_report = Some(generated);
-    }
+    let (cache_report, cache_pointer_updated) = if !already_signed && options.should_publish_cache()
+    {
+        publish_release_cache(dir, options, publish_origin, printer).await?
+    } else {
+        (None, false)
+    };
 
     let release_tag_exists = existing_release_tag_commit(dir, &options.version)?.is_some();
     if !release_tag_exists {
@@ -157,122 +105,34 @@ pub(super) async fn prepare_release_registry_tree(
         ));
     }
 
-    let artifacts = if release_tag_exists {
-        let head = current_git_head(dir)?;
-        ensure_resumed_release_tag(dir, options, &head, printer)?;
-        crate::registry::release::RegistryReleaseLifecycle::complete_signed_release(
-            dir,
-            &options.version,
-            true,
-            printer,
-        )
-        .await?
-    } else {
-        use crate::registry::release::{
-            KeyPathRegistryObjectSigner, PreparedRegistryRelease, RegistryCommitIdentity,
-            RegistryReleaseArtifacts, RegistryReleaseLifecycle,
-        };
-        let plan_digest = format!(
-            "sha256:{}",
-            hex::encode(Sha256::digest(
-                format!(
-                    "apr.registry-release/v1\0{registry_name}\0{}\0{base_commit}",
-                    options.version
-                )
-                .as_bytes()
-            ))
-        );
-        let prepared = PreparedRegistryRelease::from_authored_tree(
-            dir,
-            registry_name,
-            &options.version.to_string(),
-            &plan_digest,
-            &base_commit,
-            predecessor_commit,
-        )?;
-        let trust_key = derive_trust_key(registry_name, &options.signing_key)?;
-        let key_id = tuf_signing_key_id(dir, &trust_key)?;
-        let mut signer = KeyPathRegistryObjectSigner::new(
-            dir,
-            registry_name,
-            Path::new(&options.signing_key),
-            &key_id,
-        )?;
-        let repository = git2::Repository::open(dir)?;
-        let signature = git2_identity(&repository)?;
-        let identity = RegistryCommitIdentity {
-            name: signature
-                .name()
-                .context("registry author identity lacks a name")?
-                .to_string(),
-            email: signature
-                .email()
-                .context("registry author identity lacks an email")?
-                .to_string(),
-            unix_seconds: signature.when().seconds(),
-            offset_minutes: signature.when().offset_minutes(),
-        };
-        let finalized =
-            RegistryReleaseLifecycle::finalize_prepared(&prepared, &identity, &mut signer).await?;
-        RegistryReleaseArtifacts {
-            full_pack: finalized.full_pack,
-            deltas: finalized.deltas,
-        }
-    };
+    let artifacts = finalize_or_resume_release_artifacts(
+        dir,
+        registry_name,
+        options,
+        release_tag_exists,
+        &base_commit,
+        predecessor_commit,
+        printer,
+    )
+    .await?;
 
     let mut report = ReleaseReport {
         full_pack: artifacts.full_pack,
         deltas: artifacts.deltas,
+        cache_pointer_updated,
+        cache: cache_report,
         ..ReleaseReport::default()
     };
-    report.cache_pointer_updated = cache_pointer_updated;
-    report.cache = cache_report;
 
-    if let Some(channel) = &options.channel {
-        if options.init_channel {
-            let partitions = channel_init_dir(
-                dir,
-                channel,
-                &options.version,
-                &options.signing_key,
-                printer,
-            )?;
-            report.channel_partitions = Some(partitions);
-        } else {
-            let partitions = channel_advance_dir(
-                dir,
-                channel,
-                &options.version,
-                options.count,
-                options.partitions.as_deref(),
-                &options.signing_key,
-                printer,
-            )?;
-            report.channel_partitions = Some(partitions);
-        }
-    }
+    report.channel_partitions = update_release_channel(dir, options, printer)?;
 
     // Static git origin last: objects, refs, channel payloads, and the
     // committed cache pointer. Cache bytes, when any, were already uploaded
     // above, so this call carries the git surface only (`cache_dir = None`).
     if publish_origin && !options.upload_urls.is_empty() {
-        let surface = crate::registry::release::collect_static_surface(dir)?;
-        let upload = crate::registry::release::RegistryReleaseLifecycle::upload(
-            dir,
-            &surface,
-            &options.upload_urls,
-            &options.upload_auth,
-            options.no_skip,
-            printer,
-        )
-        .await?;
-        report.uploaded_files = Some(upload.files);
-        report.uploaded_bytes = Some(upload.bytes);
-        printer.success(&format!(
-            "Uploaded {} static origin file(s) ({}).",
-            upload.files,
-            format_size(upload.bytes),
-        ));
+        let (files, bytes) = upload_release_origin(dir, options, printer).await?;
+        report.uploaded_files = Some(files);
+        report.uploaded_bytes = Some(bytes);
     }
 
     if publish_origin {
@@ -298,6 +158,199 @@ pub(super) async fn prepare_release_registry_tree(
     Ok(report)
 }
 
+async fn publish_release_cache(
+    dir: &Path,
+    options: &ReleaseTreeOptions,
+    publish_origin: bool,
+    printer: &Printer,
+) -> Result<(Option<nixcache::StaticCacheReport>, bool)> {
+    let membership = if options.no_skip || !publish_origin {
+        None
+    } else {
+        Some(
+            HeadMembership::from_urls(&options.upload_urls, &options.upload_auth)
+                .await
+                .context("creating remote cache membership checker")?,
+        )
+    };
+    let generated = nixcache::generate_static_cache(
+        dir,
+        &options.cache_dir,
+        &nixcache::StaticCacheOptions {
+            key_path: options.cache_key.as_deref(),
+            priority: options.cache_priority,
+            jobs: options.jobs,
+            membership: membership.as_ref(),
+            no_skip: options.no_skip,
+        },
+        printer,
+    )
+    .await?;
+    printer.success(&format!(
+        "Generated static cache: {} narinfos, {} NARs ({} reused, {} remote-skipped) in {}",
+        generated.narinfos,
+        generated.nars,
+        generated.local_reused,
+        generated.remote_skipped,
+        generated.output_dir.display(),
+    ));
+
+    // Cache bytes first (NARs, then member narinfos, then root narinfos).
+    // On failure the `?` aborts before any tag or pointer exists.
+    if publish_origin {
+        nixcache::upload_static_cache_to_all(
+            &options.cache_dir,
+            &options.upload_urls,
+            &options.upload_auth,
+            &generated.root_hashes,
+            options.no_skip,
+            printer,
+        )
+        .await?;
+    }
+
+    // Advertise only when at least one narinfo is present on the
+    // destinations — freshly uploaded (`narinfos`) or already there
+    // (`remote_skipped`). Never advertise an empty or unpublished cache.
+    let mut cache_pointer_updated = false;
+    if let Some(cache_url) = &options.cache_url
+        && generated.narinfos + generated.remote_skipped > 0
+        && nixcache::upsert_registry_cache(dir, cache_url, options.cache_priority)?
+    {
+        cache_pointer_updated = true;
+        printer.info(&format!("Updated registry.toml [caches] -> {cache_url}"));
+    }
+
+    Ok((Some(generated), cache_pointer_updated))
+}
+
+async fn finalize_or_resume_release_artifacts(
+    dir: &Path,
+    registry_name: &str,
+    options: &ReleaseTreeOptions,
+    release_tag_exists: bool,
+    base_commit: &str,
+    predecessor_commit: Option<String>,
+    printer: &Printer,
+) -> Result<crate::registry::release::RegistryReleaseArtifacts> {
+    if release_tag_exists {
+        let head = current_git_head(dir)?;
+        ensure_resumed_release_tag(dir, options, &head, printer)?;
+        return crate::registry::release::RegistryReleaseLifecycle::complete_signed_release(
+            dir,
+            &options.version,
+            true,
+            printer,
+        )
+        .await;
+    }
+
+    use crate::registry::release::{
+        KeyPathRegistryObjectSigner, PreparedRegistryRelease, RegistryCommitIdentity,
+        RegistryReleaseArtifacts, RegistryReleaseLifecycle,
+    };
+
+    let plan_digest = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(
+            format!(
+                "apr.registry-release/v1\0{registry_name}\0{}\0{base_commit}",
+                options.version
+            )
+            .as_bytes()
+        ))
+    );
+    let prepared = PreparedRegistryRelease::from_authored_tree(
+        dir,
+        registry_name,
+        &options.version.to_string(),
+        &plan_digest,
+        base_commit,
+        predecessor_commit,
+    )?;
+    let trust_key = derive_trust_key(registry_name, &options.signing_key)?;
+    let key_id = tuf_signing_key_id(dir, &trust_key)?;
+    let mut signer = KeyPathRegistryObjectSigner::new(
+        dir,
+        registry_name,
+        Path::new(&options.signing_key),
+        &key_id,
+    )?;
+    let repository = git2::Repository::open(dir)?;
+    let signature = git2_identity(&repository)?;
+    let identity = RegistryCommitIdentity {
+        name: signature
+            .name()
+            .context("registry author identity lacks a name")?
+            .to_string(),
+        email: signature
+            .email()
+            .context("registry author identity lacks an email")?
+            .to_string(),
+        unix_seconds: signature.when().seconds(),
+        offset_minutes: signature.when().offset_minutes(),
+    };
+    let finalized =
+        RegistryReleaseLifecycle::finalize_prepared(&prepared, &identity, &mut signer).await?;
+    Ok(RegistryReleaseArtifacts {
+        full_pack: finalized.full_pack,
+        deltas: finalized.deltas,
+    })
+}
+
+fn update_release_channel(
+    dir: &Path,
+    options: &ReleaseTreeOptions,
+    printer: &Printer,
+) -> Result<Option<usize>> {
+    let Some(channel) = &options.channel else {
+        return Ok(None);
+    };
+    let partitions = if options.init_channel {
+        channel_init_dir(
+            dir,
+            channel,
+            &options.version,
+            &options.signing_key,
+            printer,
+        )?
+    } else {
+        channel_advance_dir(
+            dir,
+            channel,
+            &options.version,
+            options.count,
+            options.partitions.as_deref(),
+            &options.signing_key,
+            printer,
+        )?
+    };
+    Ok(Some(partitions))
+}
+
+async fn upload_release_origin(
+    dir: &Path,
+    options: &ReleaseTreeOptions,
+    printer: &Printer,
+) -> Result<(usize, u64)> {
+    let surface = crate::registry::release::collect_static_surface(dir)?;
+    let upload = crate::registry::release::RegistryReleaseLifecycle::upload(
+        dir,
+        &surface,
+        &options.upload_urls,
+        &options.upload_auth,
+        options.no_skip,
+        printer,
+    )
+    .await?;
+    printer.success(&format!(
+        "Uploaded {} static origin file(s) ({}).",
+        upload.files,
+        format_size(upload.bytes),
+    ));
+    Ok((upload.files, upload.bytes))
+}
+
 /// Resolves cache policy against the complete composed candidate catalog.
 pub(super) fn composed_cache_options(
     directory: &Path,
@@ -306,8 +359,12 @@ pub(super) fn composed_cache_options(
     let mut effective = options.clone();
     effective.has_store_roots |= nixcache::registry_has_store_roots(directory)?;
     if !effective.cache_url_explicit && effective.has_store_roots {
+        let registry_toml_path = directory.join("registry.toml");
         let root: aos_registry_format::manifest::RegistryRootConfig =
-            toml::from_str(&fs::read_to_string(directory.join("registry.toml"))?)?;
+            toml::from_str(&aos_fs::read_regular_to_string(
+                &registry_toml_path,
+                aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_TOML_BYTES),
+            )?)?;
         if let Some(primary) = root.cache_entries().first() {
             effective.cache_url = Some(primary.url.clone());
         }
