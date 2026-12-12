@@ -58,7 +58,7 @@ fn image_config_is_parsed_with_exact_digest_and_shared_validation() {
 
 #[test]
 fn independent_readback_authenticates_a_near_four_mib_projection() {
-    use crate::mirror_guard::MirrorGuardIssuer;
+    use crate::oci_projection::guard::MirrorGuardIssuer;
     use crate::oci_projection::guard::*;
     use crate::storage_work::StorageObjectIdentity;
     use crate::storage_work::StorageWorkKey;
@@ -169,7 +169,7 @@ fn independent_readback_authenticates_a_near_four_mib_projection() {
 
 #[test]
 fn historical_oci_observation_keeps_exact_original_incarnation_and_parser_binding() {
-    use crate::mirror_guard::MirrorGuardIssuer;
+    use crate::oci_projection::guard::MirrorGuardIssuer;
     use crate::oci_projection::guard::*;
     use crate::storage_work::StorageObjectIdentity;
 
@@ -246,7 +246,7 @@ fn historical_oci_observation_keeps_exact_original_incarnation_and_parser_bindin
 fn historical_oci_observation_retains_managed_effect_scope_without_renewal() {
     use crate::hybrid_ingress::HybridOciManifestAdmission;
     use crate::hybrid_ingress::OciDocumentEffect;
-    use crate::mirror_guard::MirrorGuardIssuer;
+    use crate::oci_projection::guard::MirrorGuardIssuer;
     use crate::oci_projection::guard::*;
     use crate::storage_work::StorageObjectIdentity;
 

@@ -228,11 +228,11 @@ is cited by its last component.
 
 - **Requires.** A mirror store effect whose reply was lost settles by a
   read-back under the per-key guard.
-- **Code today.** `settle_unknown_by_readback_at`, monotonic attempt stamps
+- **Code today.** `settle_unknown_mutation`, monotonic attempt stamps
   (`EFF-3`, now conforming), and DO alarm recovery are wired into
-  `HybridObjectGuard` and `external.rs`
+  `HybridObjectGuard`
   ([EFF-1](effects.md#eff-1-automatic-unknown-settlement-is-wired-with-attempt-stamps-awaiting-a-qualified-arrival-bound),
-  [EFF-4](effects.md#eff-4-dispatch-marks-are-wired-in-hybridobjectguard-and-externalrs-with-deterministic-operation-ids)).
+  [EFF-4](effects.md#eff-4-dispatch-marks-are-wired-in-hybridobjectguard-with-deterministic-operation-ids)).
   The remaining gap is the provider arrival-bound dependency tracked under
   [EFF-2](effects.md#eff-2-settlement-needs-an-established-bound-on-late-arrival).
 - **Status.** confirmed.

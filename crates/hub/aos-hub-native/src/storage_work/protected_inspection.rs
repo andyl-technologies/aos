@@ -11,9 +11,6 @@ use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::BindingRecord;
 use aos_hub_db::direct_upload::DirectExternalStorageCapabilities;
 use aos_hub_db::direct_upload::DirectProtectedProfile;
-use aos_hub_db::mirror_inspection::MirrorPackProjection;
-use aos_hub_db::mirror_inspection::MirrorPackTreeProjection;
-use aos_hub_db::mirror_inspection::MirrorPackTreeQuery;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_authority::lease::LeasePurpose;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
@@ -146,27 +143,6 @@ fn validate_snapshot(
     Ok(())
 }
 
-pub(super) fn validate_pack_cursor(
-    query: &MirrorPackTreeQuery,
-    projection: &MirrorPackTreeProjection,
-) -> Result<()> {
-    if projection.pair.pack.guarded_source.is_some()
-        || projection.pair.index.guarded_source.is_some()
-        || projection.pair.pack.provider_version.is_some()
-        || projection.pair.index.provider_version.is_some()
-    {
-        let commitment = projection.pair.source_commitment()?;
-        ensure!(
-            query
-                .cursor
-                .as_ref()
-                .is_none_or(|cursor| cursor.source_commitment == commitment),
-            "guarded pack continuation names another source incarnation"
-        );
-    }
-    Ok(())
-}
-
 fn validate_source(
     plan: &StorageWorkPlan,
     path: &str,
@@ -221,40 +197,6 @@ fn validate_source_observed(
                     && read.allowed_effects.contains(&LeaseEffect::Read)
                     && contained(&read.admitted_prefix, &guarded.scope.full_key),
                 "External inspection source escaped its accepted physical read domain"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn validate_pair(
-    plan: &StorageWorkPlan,
-    pair: &MirrorPackProjection,
-    profile: Option<&DirectExternalStorageCapabilities>,
-    versioned: &[aos_hub_db::storage_work::protected_inspection::VersionedInspectionSource],
-) -> Result<()> {
-    pair.source_commitment()?;
-    for source in [&pair.pack, &pair.index] {
-        let identity = StorageObjectIdentity {
-            key: plan.object_key(&source.path)?,
-            provider_version: source.provider_version.clone(),
-            etag: source.etag.clone(),
-            size: source.size,
-        };
-        validate_source_observed(
-            plan,
-            &source.path,
-            &identity,
-            source.guarded_source.as_ref(),
-            profile,
-            versioned,
-        )?;
-        if source.provider_version.is_some() {
-            ensure!(
-                versioned.iter().any(|evidence| evidence.source == identity
-                    && evidence.range.is_none()
-                    && evidence.sha256 == source.sha256),
-                "versioned pair digest lacks complete-read evidence"
             );
         }
     }
@@ -359,8 +301,6 @@ pub(super) async fn validate_current(
             | StorageWorkOperation::HashOciRange { .. }
             | StorageWorkOperation::FilterGitTreeEntries { .. }
             | StorageWorkOperation::InspectOciRange { .. }
-            | StorageWorkOperation::InspectStoredGitPack { .. }
-            | StorageWorkOperation::FilterStoredGitPackTree { .. }
     ) {
         return Ok(());
     }
@@ -511,40 +451,6 @@ pub(super) async fn validate_current(
             if source.provider_version.is_some() {
                 validate_versioned_content(source, content_base64, &result.versioned_sources)?;
             }
-        }
-        (
-            StorageWorkOperation::InspectStoredGitPack {
-                protected_profile_digest,
-                ..
-            },
-            StorageWorkOutcome::GitPackProjection { projection },
-        ) => {
-            if binding.kind != "deployment_r2" {
-                let selected = selected
-                    .as_ref()
-                    .context("stored External pack lacks protected acceptance")?;
-                ensure!(
-                    selected.digest()? == *protected_profile_digest,
-                    "stored pack profile changed"
-                );
-            }
-            validate_pair(plan, projection, profile, &result.versioned_sources)?;
-        }
-        (
-            StorageWorkOperation::FilterStoredGitPackTree { query },
-            StorageWorkOutcome::GitPackTreeProjection { projection },
-        ) => {
-            if binding.kind != "deployment_r2" {
-                let selected = selected
-                    .as_ref()
-                    .context("stored External tree lacks protected acceptance")?;
-                ensure!(
-                    selected.digest()? == query.protected_profile_digest,
-                    "stored tree profile changed"
-                );
-            }
-            validate_pair(plan, &projection.pair, profile, &result.versioned_sources)?;
-            validate_pack_cursor(query, projection)?;
         }
         (
             StorageWorkOperation::InspectMetadata { path },
@@ -732,17 +638,6 @@ fn validate_versioned_selection(
                 "prepared control companion exceeds its format bound"
             );
             aos_registry_format::pack_index::companion_pack_path(index).as_deref() == Some(path)
-        }
-        Op::InspectStoredGitPack { index_path, .. } => {
-            path == index_path
-                || aos_registry_format::pack_index::companion_pack_path(index_path).as_deref()
-                    == Some(path)
-        }
-        Op::FilterStoredGitPackTree { query } => {
-            path == query.index_path
-                || aos_registry_format::pack_index::companion_pack_path(&query.index_path)
-                    .as_deref()
-                    == Some(path)
         }
         Op::InspectDocumentation { artifact, .. }
         | Op::InspectDocumentationContent { artifact, .. } => {

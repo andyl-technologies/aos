@@ -11,14 +11,9 @@ use super::control::{ExternalOciRequest, OciControl};
 #[cfg(feature = "database")]
 use super::{OciActorOriginal, OciBytes, OciUploadOriginal, OciWriterOriginal};
 #[cfg(feature = "database")]
-use crate::db::Database;
-#[cfg(feature = "database")]
 use crate::db::OciSha256State;
 #[cfg(feature = "database")]
 use crate::db::OciUploadRecord;
-
-#[cfg(feature = "database")]
-mod current;
 
 /// Exact real reservation and current actor prepared before any Worker body read.
 #[cfg(feature = "database")]

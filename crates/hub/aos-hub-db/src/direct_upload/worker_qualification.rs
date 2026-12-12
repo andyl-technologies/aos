@@ -250,8 +250,6 @@ impl DirectWorkerQualificationArtifact {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DirectWorkerQualificationEvidence {
-    /// Independently observed installed bytes, mandatory for emulator acceptance.
-    pub installation: Option<DirectWorkerInstallationMeasurement>,
     /// Immutable conservative clock policy installed before measurements.
     pub clock_policy: DirectClockPolicy,
     /// Exact separately opted-in isolated fixture bounds installed before measurement.
@@ -289,14 +287,6 @@ impl DirectWorkerQualificationEvidence {
         now: u64,
         validity: QualificationValidity,
     ) -> Result<()> {
-        if let Some(installation) = &self.installation {
-            installation.validate(artifact)?;
-        }
-        ensure!(
-            artifact.execution_kind != DirectWorkerExecutionKind::EmulatedExternal
-                || self.installation.is_some(),
-            "direct emulator installation observations absent"
-        );
         let clock_policy_commitment = self.clock_policy.commitment()?;
         self.runtime.validate()?;
         if let Some(limits) = &self.qualification_limits {

@@ -30,7 +30,6 @@ mod selected_complete;
 mod service;
 mod wire;
 mod worker_deployment;
-mod worker_installation;
 mod worker_qualification;
 
 pub use admission::*;
@@ -49,16 +48,12 @@ pub use logical::*;
 pub use logical_refs::*;
 pub use managed_profile::*;
 pub use protected_profile::*;
-
-#[cfg(test)]
-pub(crate) use capabilities_wire::tests::mirror_prerequisite as mirror_test_prerequisite;
 pub use runtime_qualification::*;
 pub use selected_complete::*;
 #[cfg(feature = "database")]
 pub use service::*;
 pub use wire::*;
 pub use worker_deployment::*;
-pub use worker_installation::*;
 pub use worker_qualification::*;
 
 #[cfg(feature = "test-fixtures")]

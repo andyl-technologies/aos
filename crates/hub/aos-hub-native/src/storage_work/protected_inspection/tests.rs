@@ -11,13 +11,10 @@ use aos_hub_db::storage_authority::lease::LeaseInteger;
 use aos_hub_db::storage_authority::GuardIncarnation;
 use aos_hub_db::storage_authority::StorageGuardStamp;
 use aos_hub_db::storage_work::StorageCredentialSelector;
-use aos_hub_db::tree_projection::selection_digest;
 use aos_hub_db::tree_projection::GitTreeCursor;
 
 use super::*;
 use crate::direct_upload::authority::{external_acceptance_fixture, NativeDirectUploadAcceptances};
-use base64::Engine as _;
-use sha2::Digest as _;
 
 const ORIGIN: &str = "https://localhost:4673";
 
@@ -288,79 +285,6 @@ async fn final_observation_cannot_reuse_an_earlier_validity_window() {
     let acceptance_error =
         validate_window(&accepted, ORIGIN, &selected, &snapshot, None, now + 600).unwrap_err();
     assert!(acceptance_error.to_string().contains("acceptance"));
-}
-
-#[tokio::test]
-async fn missing_tree_continuation_still_commits_the_exact_pair_incarnation() {
-    let (_, binding, _, selected) = fixture().await;
-    let DirectProtectedProfile::External { profile, .. } = selected else {
-        panic!("External fixture");
-    };
-    let plan = plan(&binding);
-    let index_path = format!("objects/pack/pack-{}.idx", "a".repeat(64));
-    let pack_path = aos_registry_format::pack_index::companion_pack_path(&index_path).unwrap();
-    let mut pair = MirrorPackProjection {
-        pack: pack_source(&plan, &profile, &pack_path),
-        index: pack_source(&plan, &profile, &index_path),
-        pack_trailer_sha256: "d".repeat(64),
-        objects: Vec::new(),
-        missing_oids: Vec::new(),
-        inflated_entry_bytes: 0,
-        peak_decoded_graph_bytes: 0,
-    };
-    let query = MirrorPackTreeQuery {
-        index_path,
-        oid: "e".repeat(64),
-        names: vec!["one".into(), "two".into()],
-        cursor: Some(GitTreeCursor {
-            tree_oid: "e".repeat(64),
-            selection_digest: selection_digest(&["one".into(), "two".into()]).unwrap(),
-            source_commitment: pair.source_commitment().unwrap(),
-            next_index: 1,
-        }),
-        protected_profile_digest: "f".repeat(64),
-    };
-    let projection = MirrorPackTreeProjection {
-        pair: pair.clone(),
-        tree_oid: query.oid.clone(),
-        object_size: None,
-        page: None,
-    };
-    validate_pack_cursor(&query, &projection).unwrap();
-    validate_pair(&plan, &pair, Some(&profile), &[]).unwrap();
-
-    // Provider key, ETag, size and encoded hash stay equal; a new guard-issued
-    // incarnation still invalidates a continuation even when the tree is absent.
-    pair.pack
-        .guarded_source
-        .as_mut()
-        .unwrap()
-        .closure
-        .guard_stamp
-        .incarnation = GuardIncarnation::parse("2").unwrap();
-    let changed = MirrorPackTreeProjection {
-        pair: pair.clone(),
-        ..projection
-    };
-    assert!(validate_pack_cursor(&query, &changed).is_err());
-    pair.index.guarded_source = None;
-    assert!(validate_pair(&plan, &pair, Some(&profile), &[]).is_err());
-}
-
-fn pack_source(
-    plan: &StorageWorkPlan,
-    profile: &DirectExternalStorageCapabilities,
-    path: &str,
-) -> aos_hub_db::mirror_inspection::MirrorPackSource {
-    let (object, guarded) = source(plan, profile, path);
-    aos_hub_db::mirror_inspection::MirrorPackSource {
-        provider_version: None,
-        path: path.into(),
-        sha256: guarded.closure.sha256.clone(),
-        size: object.size,
-        etag: object.etag,
-        guarded_source: Some(guarded),
-    }
 }
 
 #[tokio::test]

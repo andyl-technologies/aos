@@ -1,7 +1,9 @@
 //! Closed canonical lease wire format and externally pinned Ed25519 keys.
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use crate::storage_authority::canonical_digest;
@@ -417,11 +419,13 @@ struct Envelope {
 }
 
 /// Issuer-only signer with redacted debug and no secret serialization/accessor.
-pub struct EpochLeaseSigningKey {
+#[cfg(test)]
+pub(super) struct EpochLeaseSigningKey {
     key_id: String,
     key: SigningKey,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for EpochLeaseSigningKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -432,12 +436,9 @@ impl std::fmt::Debug for EpochLeaseSigningKey {
     }
 }
 
+#[cfg(test)]
 impl EpochLeaseSigningKey {
-    /// Loads issuer-only secret material from the trusted deployment seam.
-    ///
-    /// # Errors
-    /// Returns an error for malformed configured key identity.
-    pub fn from_bytes(key_id: String, secret: &[u8; 32]) -> Result<Self> {
+    pub(super) fn from_bytes(key_id: String, secret: &[u8; 32]) -> Result<Self> {
         key(&key_id, 255)?;
         Ok(Self {
             key_id,
@@ -445,58 +446,11 @@ impl EpochLeaseSigningKey {
         })
     }
 
-    pub(super) fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
-    #[cfg(test)]
-    pub(super) fn sign_domain(&self, domain: &[u8], bytes: &[u8]) -> String {
-        self.sign_domain_observed(domain, bytes, &mut |_| {})
-    }
-
-    pub(super) fn sign_domain_observed(
-        &self,
-        domain: &[u8],
-        bytes: &[u8],
-        observer: &mut impl FnMut(super::LeaseSignatureObservation),
-    ) -> String {
-        let mut message = domain.to_vec();
-        message.extend_from_slice(bytes);
-        self.sign_message(&message, super::LeaseSignatureKind::Reply, observer)
-    }
-
-    fn sign_message(
-        &self,
-        message: &[u8],
-        kind: super::LeaseSignatureKind,
-        observer: &mut impl FnMut(super::LeaseSignatureObservation),
-    ) -> String {
-        observer(super::LeaseSignatureObservation {
-            kind,
-            boundary: super::LeaseSignatureBoundary::Started,
-        });
-        let signature = self.key.sign(message);
-        observer(super::LeaseSignatureObservation {
-            kind,
-            boundary: super::LeaseSignatureBoundary::Completed,
-        });
-        hex::encode(signature.to_bytes())
-    }
-
-    #[cfg(test)]
     pub(super) fn sign(&self, payload: EpochLeasePayload) -> Result<Vec<u8>> {
-        self.sign_observed(payload, &mut |_| {})
-    }
-
-    pub(super) fn sign_observed(
-        &self,
-        payload: EpochLeasePayload,
-        observer: &mut impl FnMut(super::LeaseSignatureObservation),
-    ) -> Result<Vec<u8>> {
         payload.validate()?;
         ensure!(payload.issuer_key_id == self.key_id, "issuer key mismatch");
         let message = message(&payload)?;
-        let signature = self.sign_message(&message, super::LeaseSignatureKind::Lease, observer);
+        let signature = hex::encode(self.key.sign(&message).to_bytes());
         let bytes = serde_json::to_vec(&Envelope { payload, signature })?;
         ensure!(
             bytes.len() <= MAX_EPOCH_LEASE_BYTES,
@@ -524,22 +478,6 @@ impl EpochLeaseVerifier {
             key_id,
             key: aos_crypto::ed25519::parse_verifying_key_bytes(public)?,
         })
-    }
-
-    pub(super) fn verify_domain(
-        &self,
-        key_id: &str,
-        domain: &[u8],
-        bytes: &[u8],
-        signature: &str,
-    ) -> Result<()> {
-        ensure!(key_id == self.key_id, "untrusted issuer key");
-        let signature = aos_crypto::ed25519::parse_signature_hex(signature)
-            .map_err(|_| anyhow::anyhow!("invalid canonical signature"))?;
-        let mut message = domain.to_vec();
-        message.extend_from_slice(bytes);
-        aos_crypto::ed25519::verify_strict(&self.key, &message, &signature)?;
-        Ok(())
     }
 
     pub(super) fn verify(&self, bytes: &[u8]) -> Result<EpochLeasePayload> {

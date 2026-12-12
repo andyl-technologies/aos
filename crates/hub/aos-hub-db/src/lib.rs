@@ -70,13 +70,6 @@ pub mod coordination_manifest;
 pub mod direct_upload;
 pub mod hybrid_ingress;
 pub mod hybrid_upload;
-pub mod mirror_acceptance;
-pub mod mirror_batch;
-pub mod mirror_candidate;
-pub mod mirror_guard;
-pub mod mirror_inspection;
-pub mod mirror_membership;
-pub mod mirror_tree_inventory;
 pub mod mirror_work;
 pub mod oci_projection;
 #[cfg(feature = "database")]

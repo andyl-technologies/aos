@@ -46,7 +46,7 @@ impl SurfaceFetch for Storage {
         descriptor: &aos_oci_types::Descriptor,
         admission: Option<&HybridOciManifestAdmission>,
     ) -> Result<Option<aos_hub_db::oci_projection::guard::VerifiedOciProjection>> {
-        use aos_hub_db::mirror_guard::MirrorGuardIssuer;
+        use aos_hub_db::oci_projection::guard::MirrorGuardIssuer;
         use aos_hub_db::oci_projection::guard::*;
         use aos_hub_db::oci_projection::OciDocumentProjection;
         use aos_hub_db::storage_work::StorageObjectIdentity;

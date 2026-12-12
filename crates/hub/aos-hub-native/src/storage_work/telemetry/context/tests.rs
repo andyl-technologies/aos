@@ -7,8 +7,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use crate::storage_work::telemetry::{tests::RecordedEvents, ExchangeTelemetry};
 
 fn authenticated_exchange() -> ExchangeTelemetry<'static> {
-    let mut exchange = ExchangeTelemetry::control("fixture-original", "external_copy_control");
-    exchange.offer_control("/_internal/storage/external-copy/v1", b"private-request");
+    let mut exchange = ExchangeTelemetry::control("fixture-original", "OciDocumentProjection");
+    exchange.offer_control("/_internal/storage/oci-document-projection", b"private-request");
     exchange.authenticated_control(b"private-reply");
     exchange.finish("success");
     exchange
@@ -49,7 +49,7 @@ fn final_context_preserves_exact_call_and_body_commitments_without_private_value
     tracing::subscriber::with_default(subscriber, || {
         let exchange = authenticated_exchange();
         exchange.control_observation().unwrap().after_sql(
-            "external_copy_current_sql",
+            "managed_oci_current_sql",
             BTreeMap::from([("bindingStateSha256", "a".repeat(64))]),
         );
     });
@@ -57,7 +57,7 @@ fn final_context_preserves_exact_call_and_body_commitments_without_private_value
     let sql = recorded.final_sql();
     assert_eq!(sql.len(), 1);
     assert_eq!(sql[0]["exchange"], authenticated[0]);
-    assert_eq!(sql[0]["contextKind"], "external_copy_current_sql");
+    assert_eq!(sql[0]["contextKind"], "managed_oci_current_sql");
     assert!(
         sql[0]["completedAtUnixMicros"]
             .as_str()
@@ -74,7 +74,7 @@ fn final_context_preserves_exact_call_and_body_commitments_without_private_value
 #[test]
 fn malformed_or_unreviewed_context_omits_only_instrumentation() {
     for (kind, value) in [
-        ("external_copy_current_sql", "private-key".to_owned()),
+        ("managed_oci_current_sql", "private-key".to_owned()),
         ("unknown_context", "a".repeat(64)),
     ] {
         let recorded = RecordedEvents::default();

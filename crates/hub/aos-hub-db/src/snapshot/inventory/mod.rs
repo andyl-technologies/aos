@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::snapshot::GENERATION27_RETIRED_COLUMNS;
 use crate::snapshot::SnapshotClassifier;
 use crate::snapshot::SnapshotSchemaManifest;
+use crate::snapshot::generation_contract_document;
 use crate::snapshot::retire_columns;
 use crate::value::Row;
 use crate::value::Value;
@@ -36,131 +37,145 @@ pub use codec::{ObjectRequirementsOutput, ObjectRequirementsReader, ObjectRequir
 #[cfg(test)]
 mod tests;
 
-const GENERATION8_COVERAGE: &str = include_str!("coverage-v8.tsv");
-const GENERATION8_SOURCE: &str = include_str!("../schema-v8.tsv");
-const GENERATION12_COVERAGE: &str = include_str!("coverage-v12.tsv");
-const GENERATION12_SOURCE: &str = include_str!("../schema-v12.tsv");
-static GENERATION13_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION12_COVERAGE,
-        include_str!("coverage-v13-delta.tsv"),
-    ]
-    .concat()
+const GENERATION8_COMPACT_COVERAGE: &str = include_str!("coverage-v8.tsv");
+
+static GENERATION8_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let source = generation_contract_document(8).map_err(|err| err.to_string())?;
+    expand_compact_coverage(GENERATION8_COMPACT_COVERAGE, source).map_err(|err| err.to_string())
 });
-static GENERATION13_SOURCE: LazyLock<String> =
-    LazyLock::new(|| [GENERATION12_SOURCE, include_str!("../schema-v13-delta.tsv")].concat());
-static GENERATION16_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION13_COVERAGE.as_str(),
-        include_str!("coverage-v16-delta.tsv"),
-    ]
-    .concat()
+static GENERATION12_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION8_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok(super::merge_sorted_table_contract(
+        "# Generation-twelve requirements coverage; immutable generation-eight coverage remains separate.\n# table\tcolumn\tfamily\tpolicy",
+        base.as_str(),
+        include_str!("coverage-v12-delta.tsv"),
+    ))
 });
-static GENERATION16_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION13_SOURCE.as_str(),
-        include_str!("../schema-v16-delta.tsv"),
-    ]
-    .concat()
+static GENERATION13_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION12_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v13-delta.tsv")].concat())
 });
-static GENERATION25_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION16_COVERAGE.as_str(),
-        include_str!("coverage-v25-delta.tsv"),
-    ]
-    .concat()
+static GENERATION16_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION13_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v16-delta.tsv")].concat())
 });
-static GENERATION25_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION16_SOURCE.as_str(),
-        include_str!("../schema-v25-delta.tsv"),
-    ]
-    .concat()
+static GENERATION25_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION16_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v25-delta.tsv")].concat())
 });
-static GENERATION27_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        retire_columns(&GENERATION25_COVERAGE, 1, GENERATION27_RETIRED_COLUMNS).as_str(),
+static GENERATION27_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION25_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([
+        retire_columns(base.as_str(), 1, GENERATION27_RETIRED_COLUMNS).as_str(),
         include_str!("coverage-v27-delta.tsv"),
     ]
-    .concat()
+    .concat())
 });
-static GENERATION27_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        retire_columns(&GENERATION25_SOURCE, 2, GENERATION27_RETIRED_COLUMNS).as_str(),
-        include_str!("../schema-v27-delta.tsv"),
-    ]
-    .concat()
+static GENERATION28_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION27_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v28-delta.tsv")].concat())
 });
-static GENERATION28_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION27_COVERAGE.as_str(),
-        include_str!("coverage-v28-delta.tsv"),
-    ]
-    .concat()
+static GENERATION29_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION28_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v29-delta.tsv")].concat())
 });
-static GENERATION28_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION27_SOURCE.as_str(),
-        include_str!("../schema-v28-delta.tsv"),
-    ]
-    .concat()
+static GENERATION30_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION29_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v30-delta.tsv")].concat())
 });
-static GENERATION29_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION28_COVERAGE.as_str(),
-        include_str!("coverage-v29-delta.tsv"),
-    ]
-    .concat()
+static GENERATION31_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION30_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v31-delta.tsv")].concat())
 });
-static GENERATION29_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION28_SOURCE.as_str(),
-        include_str!("../schema-v29-delta.tsv"),
-    ]
-    .concat()
+static COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION31_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v32-delta.tsv")].concat())
 });
-static GENERATION30_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION29_COVERAGE.as_str(),
-        include_str!("coverage-v30-delta.tsv"),
-    ]
-    .concat()
-});
-static GENERATION30_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION29_SOURCE.as_str(),
-        include_str!("../schema-v30-delta.tsv"),
-    ]
-    .concat()
-});
-static GENERATION31_COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION30_COVERAGE.as_str(),
-        include_str!("coverage-v31-delta.tsv"),
-    ]
-    .concat()
-});
-static GENERATION31_SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION30_SOURCE.as_str(),
-        include_str!("../schema-v31-delta.tsv"),
-    ]
-    .concat()
-});
-static COVERAGE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION31_COVERAGE.as_str(),
-        include_str!("coverage-v32-delta.tsv"),
-    ]
-    .concat()
-});
-static SOURCE: LazyLock<String> = LazyLock::new(|| {
-    [
-        GENERATION31_SOURCE.as_str(),
-        include_str!("../schema-v32-delta.tsv"),
-    ]
-    .concat()
-});
+
+/// Expands a compact coverage contract (`table\t*\tfamily\tdefault_policy` plus
+/// explicit per-column override rows) into the canonical 4-column per-column
+/// TSV aligned with `source`.
+///
+/// Fails closed if any table lacks a default rule, any table or column rule is
+/// duplicated, an override disagrees with its table family, or any default or
+/// override names a table or column absent from `source`.
+fn expand_compact_coverage(compact: &str, source: &str) -> Result<String> {
+    let mut defaults: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    let mut overrides: BTreeMap<(&str, &str), (&str, &str)> = BTreeMap::new();
+
+    for line in compact
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split('\t').collect();
+        ensure!(fields.len() == 4, "compact object coverage row is malformed");
+        if fields[1] == "*" {
+            ensure!(
+                defaults.insert(fields[0], (fields[2], fields[3])).is_none(),
+                "compact object coverage table default is duplicated"
+            );
+        } else {
+            ensure!(
+                overrides
+                    .insert((fields[0], fields[1]), (fields[2], fields[3]))
+                    .is_none(),
+                "compact object coverage column override is duplicated"
+            );
+        }
+    }
+
+    for (&(table, _), &(family, _)) in &overrides {
+        let (default_family, _) = defaults
+            .get(table)
+            .ok_or_else(|| anyhow::anyhow!("compact object coverage override lacks table default"))?;
+        ensure!(
+            family == *default_family,
+            "compact object coverage override family differs from table default"
+        );
+    }
+
+    let mut seen_tables = std::collections::BTreeSet::new();
+    let mut seen_overrides = std::collections::BTreeSet::new();
+    let mut expanded = String::new();
+
+    for line in source
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split('\t').collect();
+        ensure!(fields.len() == 7, "object coverage source row is malformed");
+        let table = fields[0];
+        let column = fields[2];
+        seen_tables.insert(table);
+        let (family, policy) = if let Some(&entry) = overrides.get(&(table, column)) {
+            seen_overrides.insert((table, column));
+            entry
+        } else {
+            *defaults
+                .get(table)
+                .ok_or_else(|| anyhow::anyhow!("object coverage table default is missing"))?
+        };
+        expanded.push_str(table);
+        expanded.push('\t');
+        expanded.push_str(column);
+        expanded.push('\t');
+        expanded.push_str(family);
+        expanded.push('\t');
+        expanded.push_str(policy);
+        expanded.push('\n');
+    }
+
+    ensure!(
+        seen_tables.len() == defaults.len() && seen_overrides.len() == overrides.len(),
+        "compact object coverage contains unknown table or column"
+    );
+
+    Ok(expanded)
+}
+
+fn coverage_document(slot: &'static LazyLock<Result<String, String>>) -> Result<&'static str> {
+    slot.as_deref().map_err(|err| anyhow::anyhow!("{err}"))
+}
 const PROFILE: &str = "aos.hub.object-requirements/v1";
 const RECORD_BYTES: usize = 1024 * 1024;
 const FAMILIES: [&str; 10] = [
@@ -252,7 +267,11 @@ impl ObjectRequirementsCoverage {
     /// Rejects changed, missing, duplicate or reordered source/coverage columns,
     /// unknown policies/families or inconsistent policies for secret originals.
     pub fn current8() -> Result<Self> {
-        Self::from_generation_contract(GENERATION8_COVERAGE, GENERATION8_SOURCE, 8)
+        Self::from_generation_contract(
+            coverage_document(&GENERATION8_COVERAGE)?,
+            generation_contract_document(8)?,
+            8,
+        )
     }
 
     /// Admits immutable generation-twelve requirements coverage.
@@ -260,7 +279,11 @@ impl ObjectRequirementsCoverage {
     /// # Errors
     /// Refuses missing, reordered or changed columns and incompatible privacy policies.
     pub fn current12() -> Result<Self> {
-        Self::from_generation_contract(GENERATION12_COVERAGE, GENERATION12_SOURCE, 12)
+        Self::from_generation_contract(
+            coverage_document(&GENERATION12_COVERAGE)?,
+            generation_contract_document(12)?,
+            12,
+        )
     }
 
     /// Admits immutable generation-thirteen requirements coverage.
@@ -269,8 +292,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses missing, reordered or changed columns and incompatible privacy policies.
     pub fn current13() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION13_COVERAGE.as_str(),
-            GENERATION13_SOURCE.as_str(),
+            coverage_document(&GENERATION13_COVERAGE)?,
+            generation_contract_document(13)?,
             13,
         )
     }
@@ -281,8 +304,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current16() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION16_COVERAGE.as_str(),
-            GENERATION16_SOURCE.as_str(),
+            coverage_document(&GENERATION16_COVERAGE)?,
+            generation_contract_document(16)?,
             16,
         )
     }
@@ -293,8 +316,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current25() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION25_COVERAGE.as_str(),
-            GENERATION25_SOURCE.as_str(),
+            coverage_document(&GENERATION25_COVERAGE)?,
+            generation_contract_document(25)?,
             25,
         )
     }
@@ -305,8 +328,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current27() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION27_COVERAGE.as_str(),
-            GENERATION27_SOURCE.as_str(),
+            coverage_document(&GENERATION27_COVERAGE)?,
+            generation_contract_document(27)?,
             27,
         )
     }
@@ -317,8 +340,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current28() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION28_COVERAGE.as_str(),
-            GENERATION28_SOURCE.as_str(),
+            coverage_document(&GENERATION28_COVERAGE)?,
+            generation_contract_document(28)?,
             28,
         )
     }
@@ -329,8 +352,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current29() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION29_COVERAGE.as_str(),
-            GENERATION29_SOURCE.as_str(),
+            coverage_document(&GENERATION29_COVERAGE)?,
+            generation_contract_document(29)?,
             29,
         )
     }
@@ -342,8 +365,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current30() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION30_COVERAGE.as_str(),
-            GENERATION30_SOURCE.as_str(),
+            coverage_document(&GENERATION30_COVERAGE)?,
+            generation_contract_document(30)?,
             30,
         )
     }
@@ -356,8 +379,8 @@ impl ObjectRequirementsCoverage {
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current31() -> Result<Self> {
         Self::from_generation_contract(
-            GENERATION31_COVERAGE.as_str(),
-            GENERATION31_SOURCE.as_str(),
+            coverage_document(&GENERATION31_COVERAGE)?,
+            generation_contract_document(31)?,
             31,
         )
     }
@@ -368,11 +391,11 @@ impl ObjectRequirementsCoverage {
     /// # Errors
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current32() -> Result<Self> {
-        Self::from_contract(COVERAGE.as_str())
+        Self::from_contract(coverage_document(&COVERAGE)?)
     }
 
     fn from_contract(coverage: &str) -> Result<Self> {
-        Self::from_generation_contract(coverage, SOURCE.as_str(), 32)
+        Self::from_generation_contract(coverage, generation_contract_document(32)?, 32)
     }
 
     fn from_generation_contract(coverage: &str, source: &str, generation: usize) -> Result<Self> {

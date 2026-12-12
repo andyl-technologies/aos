@@ -27,13 +27,10 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub(crate) mod external;
-
 /// Distinguishes visible provider effects that share the physical-key fence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MutationKind {
-    Mirror,
     EmptyPut,
     MultipartCompletion,
     StagingDelete,
@@ -205,9 +202,6 @@ pub(crate) fn can_retire_receipt(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum MutationOutcome {
-    Mirror {
-        progress: aos_hub_db::mirror_work::MirrorProgress,
-    },
     Acknowledged,
     MultipartCompleted {
         etag: String,
@@ -283,7 +277,6 @@ pub(crate) fn recover_mutation(
         let valid_outcome = matches!(
             (&mutation.kind, &receipt.outcome),
             (_, MutationOutcome::NotPerformed)
-                | (MutationKind::Mirror, MutationOutcome::Mirror { .. })
                 | (
                     MutationKind::MultipartCompletion,
                     MutationOutcome::MultipartCompleted { .. }
@@ -617,9 +610,7 @@ pub(crate) fn settle_unknown_mutation_with_attempt(
                 MutationOutcome::MultipartCompleted { etag: strong_etag },
             ))
         }
-        MutationKind::Mirror | MutationKind::StagingDelete => {
-            Ok(ReadbackSettlement::RemainsUnknown)
-        }
+        MutationKind::StagingDelete => Ok(ReadbackSettlement::RemainsUnknown),
     }
 }
 
@@ -666,7 +657,6 @@ pub(crate) fn settle_unknown_pending_mutation(
             MutationKind::StagingDelete => {
                 ReadbackSettlement::Settled(MutationOutcome::Acknowledged)
             }
-            MutationKind::Mirror => ReadbackSettlement::RemainsUnknown,
         });
     }
     // If an older attempt stamp is still at the key past `dispatch_lag`,

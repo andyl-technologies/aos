@@ -452,9 +452,7 @@ mod credential_registration;
 mod direct_identity;
 mod direct_target;
 mod direct_upload;
-mod external_copy;
 mod mirror_imports;
-mod mirror_publication;
 mod native_direct_upload;
 mod publication_restore;
 pub(crate) use publication_restore::write_authority_fenced_generation_config_key;
@@ -2231,7 +2229,7 @@ pub use direct_upload::*;
 
 pub use mirror_imports::*;
 
-pub use mirror_publication::*;
+pub use registry_accounting::SurfaceObjectUsageRecord;
 
 pub use storage_authority::*;
 
