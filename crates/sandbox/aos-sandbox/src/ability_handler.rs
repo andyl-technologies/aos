@@ -1265,8 +1265,22 @@ mod tests {
         Ok(serde_json::from_slice(&bytes).unwrap())
     }
 
+    /// Inside a Linux user-namespace build sandbox (such as Nix's sandbox),
+    /// host UID 0 owning `/` is unmapped and reported as the kernel overflow
+    /// UID (`65534`), so `StateDirLock`'s ancestor-UID custody walk rejects
+    /// every absolute path. Skip tests that require `StateDirLock` in that
+    /// environment while running them normally everywhere else.
+    fn root_owned_by_unmapped_uid() -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata("/").is_ok_and(|meta| meta.uid() == 65534)
+            || std::fs::metadata(std::env::temp_dir()).is_ok_and(|meta| meta.uid() == 65534)
+    }
+
     #[test]
     fn apply_creates_starts_sandbox_and_writes_marker() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let (_dir, daemon, provider) = fixture();
         let req = base_request("builder");
 
@@ -1289,6 +1303,9 @@ mod tests {
 
     #[test]
     fn observe_reports_current_when_matching_and_retry_safe_on_revision_or_spec_drift() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let (_dir, _daemon, provider) = fixture();
         let req = base_request("builder");
 
@@ -1321,6 +1338,9 @@ mod tests {
 
     #[test]
     fn apply_with_changed_config_modules_only_sends_live_config_sync_without_stopping() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let (_dir, daemon, provider) = fixture();
         let mut req = base_request("builder");
 
@@ -1342,6 +1362,9 @@ mod tests {
 
     #[test]
     fn remove_stops_deletes_sandbox_and_removes_marker() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let (_dir, daemon, provider) = fixture();
         let req = base_request("builder");
 
@@ -1379,6 +1402,9 @@ mod tests {
 
     #[test]
     fn unavailable_pool_returns_unavailable_when_optional_and_fails_when_required() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let dir = tempdir().unwrap();
         let provider = SandboxAbilityProvider::new(
             dir.path().join("missing-daemon.sock"),
@@ -1424,6 +1450,9 @@ mod tests {
 
     #[test]
     fn cross_effect_name_conflict_is_rejected_and_observed_indeterminate() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let (_dir, _daemon, provider) = fixture();
         let req = base_request("shared-name");
 
@@ -1436,6 +1465,9 @@ mod tests {
 
     #[test]
     fn apply_with_spec_drift_stops_configures_and_restarts() {
+        if root_owned_by_unmapped_uid() {
+            return;
+        }
         let (_dir, daemon, provider) = fixture();
         let mut req = base_request("builder");
 

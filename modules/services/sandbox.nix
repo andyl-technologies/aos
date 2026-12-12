@@ -76,10 +76,41 @@
   in
     fileMods ++ inlineMod;
 
-  sandboxHostPolicy = {
+  discard = value: builtins.unsafeDiscardStringContext (builtins.toString value);
+
+  retainedSandboxSpec = name: sbx: {
+    inherit
+      (sbx)
+      enable
+      autoStart
+      requireStatePool
+      memory
+      cpu
+      tasks
+      disk
+      dns
+      fuse
+      allow
+      publish
+      workdir
+      env
+      secretFiles
+      ;
+    base =
+      if sbx.base != ""
+      then discard sbx.base
+      else "";
+    roots = map discard sbx.roots;
+    configModules =
+      if sbx.configModules != []
+      then sbx.configModules
+      else resolvedConfigModulesFor name sbx;
+  };
+
+  retainedHostPolicyData = {
+    enable = true;
     inherit
       (cfg)
-      enable
       usersGroup
       usersGid
       adminsGroup
@@ -94,7 +125,6 @@
       maxMemory
       maxCpu
       maxTasks
-      bases
       hostRegistry
       attachRoots
       secretRoots
@@ -107,42 +137,27 @@
       sliceCpuQuota
       dnsUseHostResolv
       dnsmasqExtraArgs
-      terrane
-      buildBroker
-      _resolvedSandboxBases
-      _resolvedSandboxConfigModules
       ;
-    sandboxes =
-      lib.mapAttrs (_: sbx: {
-        inherit
-          (sbx)
-          enable
-          autoStart
-          requireStatePool
-          base
-          memory
-          cpu
-          tasks
-          disk
-          dns
-          fuse
-          allow
-          publish
-          workdir
-          env
-          secretFiles
-          configModules
-          ;
-        roots = map builtins.toString sbx.roots;
-      })
-      cfg.sandboxes;
+    bases = map discard cfg.bases;
+    terrane = {
+      inherit (cfg.terrane) enable storeLocation ipcDir domains issuers;
+    };
+    buildBroker = {
+      inherit (cfg.buildBroker) enable socketPath reapiSocketPath domain retireHostNixDaemon;
+    };
+    sandboxes = lib.mapAttrs retainedSandboxSpec enabledSandboxes;
+    _resolvedSandboxBases = tailoredBases;
+    _resolvedSandboxConfigModules = lib.mapAttrs resolvedConfigModulesFor enabledSandboxes;
   };
 
-  sandboxHostConfiguration = pkgs.writeTextFile {
-    name = "aos-sandbox-host-configuration.nix";
+  retainedHostPolicyJsonLiteral =
+    builtins.replaceStrings ["\${"] ["\\\${"] (builtins.toJSON (builtins.toJSON retainedHostPolicyData));
+
+  sandboxHostPolicy = pkgs.buildPackages.writeTextFile {
+    name = "aos-sandbox-host-policy.nix";
     text = ''
       {...}: {
-        aos.sandbox = builtins.fromJSON ${builtins.toJSON (builtins.toJSON sandboxHostPolicy)};
+        aos.sandbox = builtins.fromJSON ${retainedHostPolicyJsonLiteral};
       }
     '';
   };
@@ -150,6 +165,9 @@ in {
   imports = lib.optionals (!sandboxModuleLoaded) [../../pkgs/tools/_aos-sandbox/options.nix];
 
   config = lib.mkIf cfg.enable {
+    aos.activation.stages.host.configuration = [(builtins.toString sandboxHostPolicy)];
+    aos.activation.stages.host.supplementalInputs = map (drv: "${drv}") baseDrvsWithContext;
+
     environment.systemPackages =
       [
         pkgs.aos-sandbox
@@ -170,9 +188,6 @@ in {
     aos.sandbox.bases = lib.mkDefault (
       lib.unique ([(builtins.unsafeDiscardStringContext "${pkgs.aos-sandbox-base}")] ++ builtins.attrValues tailoredBases)
     );
-
-    aos.activation.stages.host.configuration = [(builtins.toString sandboxHostConfiguration)];
-    aos.activation.stages.host.supplementalInputs = map (drv: "${drv}") baseDrvsWithContext;
 
     aos.sandbox._resolvedSandboxBases = tailoredBases;
     aos.sandbox._resolvedSandboxConfigModules = lib.mapAttrs resolvedConfigModulesFor enabledSandboxes;
