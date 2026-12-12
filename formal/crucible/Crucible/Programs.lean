@@ -84,7 +84,7 @@ def modelCommands : List String :=
    "ram-merkle-exec", "ram-paging", "ram-tracker", "rng-domain", "rng-exec",
    "rr-boundary", "scheduler", "shmem", "signal-eval", "spsc-ring", "store",
    "temporal-graph", "time-grid", "topology", "trace-profile", "triggers",
-   "vm-lifecycle", "workload"]
+   "vm-lifecycle", "workload", "world-reducer"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -184,13 +184,15 @@ def crucibleEngine : Program where
      "Crucible.Engine.FaultSignal.Stateful", "Crucible.Engine.FaultSignal.StorageAdapter",
      "Crucible.Engine.FaultSignal.Values",
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
-     "Crucible.Engine.Scheduler.HeldStop", "Crucible.Engine.Scheduler.Horizon",
-     "Crucible.Engine.Scheduler.RunJournal",
+     "Crucible.Engine.Scheduler.EventCodec", "Crucible.Engine.Scheduler.HeldStop",
+     "Crucible.Engine.Scheduler.Horizon", "Crucible.Engine.Scheduler.RunJournal",
+     "Crucible.Engine.Scheduler.WorldReducer",
      "Crucible.Engine.TemporalGraph.Bisection", "Crucible.Engine.TemporalGraph.Dag",
      "Crucible.Engine.TemporalGraph.Minimization", "Crucible.Engine.TemporalGraph.Por",
      "Crucible.Engine.TemporalGraph.ReplayOracle", "Crucible.Engine.TemporalGraph.Symmetry",
      "Crucible.Engine.Topology",
-     "Crucible.Engine.Trigger.Caches", "Crucible.Engine.Trigger.Deadlines",
+     "Crucible.Engine.Trigger.Caches", "Crucible.Engine.Trigger.ConditionsExec",
+     "Crucible.Engine.Trigger.Deadlines",
      "Crucible.Engine.Trigger.OfflineBisim", "Crucible.Engine.Trigger.Quantifiers",
      "Crucible.NodeContract", "Crucible.Protocol.FaultCommandAbi", "Crucible.Ram.MerkleExec",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
@@ -198,7 +200,8 @@ def crucibleEngine : Program where
     ["campaign", "codecs-exec", "crypto-blake3", "device-exec", "devices",
      "fault-adapters-abi", "fault-signal", "guidance", "node-contract", "order-key",
      "ram-merkle-exec", "rng-domain", "rng-exec", "scheduler", "signal-eval",
-     "temporal-graph", "time-grid", "topology", "trace-profile", "triggers", "workload"]
+     "temporal-graph", "time-grid", "topology", "trace-profile", "triggers",
+     "workload", "world-reducer"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]

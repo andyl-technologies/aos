@@ -54,8 +54,8 @@ Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`). Platform
 and cryptographic assumptions are stated explicitly as definitions and theorem
 hypotheses rather than axioms.
 
-Across M0 through M10 Part 4D, the audit covers 31,307 `Crucible` declarations
-across 77 modules (721 public theorems, zero `sorry`).
+Across M0 through M11 Part 4E, the audit covers 35,141 `Crucible` declarations
+across 80 modules (753 public theorems, zero `sorry`).
 
 ## Program table and boundary theorems
 
@@ -69,7 +69,7 @@ observer, and run-authority boundaries:
 | `crucible-qemu-plugin` | In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, shared-memory ring I/O, and white-box markers. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Protocol.Control`, `Crucible.Protocol.FaultArena`, `Crucible.Protocol.FaultCommandAbi`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.Guest`, `Crucible.Vm.IdlePlan`, `Crucible.Vm.Registration`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `fault-adapters-abi`, `fault-arena`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile`, `vm-lifecycle` |
 | `crucible-guest` | Optional guest-side helper emitting white-box doorbell markers. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Vm.Guest` | `time-grid`, `trace-profile`, `vm-lifecycle` |
 | `crucible-qemu-host` | Apache-licensed host process supervising `qemu-crucible` over the versioned control socket and shared-memory ABI. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Codec.Cbor`, `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Crypto.Blake3`, `Crucible.Device.Block`, `Crucible.Device.BlockExec`, `Crucible.Device.IoCore`, `Crucible.Device.NetLink`, `Crucible.Device.NetLinkExec`, `Crucible.Device.Ninep`, `Crucible.Device.NinepExec`, `Crucible.Engine.FaultSignal.Catalog`, `Crucible.Engine.FaultSignal.StorageAdapter`, `Crucible.NodeContract`, `Crucible.Protocol.Control`, `Crucible.Protocol.FaultArena`, `Crucible.Protocol.FaultCommandAbi`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Ram`, `Crucible.Ram.MerkleExec`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.IdlePlan`, `Crucible.Vm.RamPaging`, `Crucible.Vm.Registration`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `device-exec`, `devices`, `fault-adapters-abi`, `fault-arena`, `node-contract`, `order-key`, `ram-merkle-exec`, `ram-paging`, `ram-tracker`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile`, `vm-lifecycle` |
-| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Campaign`, `Crucible.Codec.Cbor`, `Crucible.Codec.Jcs`, `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.RngExec`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Crypto.Blake3`, `Crucible.Crypto.StableHasher`, `Crucible.Device.Block`, `Crucible.Device.BlockExec`, `Crucible.Device.IoCore`, `Crucible.Device.NetLink`, `Crucible.Device.NetLinkExec`, `Crucible.Device.Ninep`, `Crucible.Device.NinepExec`, `Crucible.Engine.FaultSignal.Binding2PC`, `Crucible.Engine.FaultSignal.Catalog`, `Crucible.Engine.FaultSignal.Evaluator`, `Crucible.Engine.FaultSignal.MirroredSink`, `Crucible.Engine.FaultSignal.NetworkAdapter`, `Crucible.Engine.FaultSignal.ReplayMode`, `Crucible.Engine.FaultSignal.SourcesAndPure`, `Crucible.Engine.FaultSignal.Spatial`, `Crucible.Engine.FaultSignal.Stateful`, `Crucible.Engine.FaultSignal.StorageAdapter`, `Crucible.Engine.FaultSignal.Values`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.Engine.TemporalGraph.Bisection`, `Crucible.Engine.TemporalGraph.Dag`, `Crucible.Engine.TemporalGraph.Minimization`, `Crucible.Engine.TemporalGraph.Por`, `Crucible.Engine.TemporalGraph.ReplayOracle`, `Crucible.Engine.TemporalGraph.Symmetry`, `Crucible.Engine.Topology`, `Crucible.Engine.Trigger.Caches`, `Crucible.Engine.Trigger.Deadlines`, `Crucible.Engine.Trigger.OfflineBisim`, `Crucible.Engine.Trigger.Quantifiers`, `Crucible.NodeContract`, `Crucible.Protocol.FaultCommandAbi`, `Crucible.Ram.MerkleExec`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance` | `campaign`, `codecs-exec`, `crypto-blake3`, `device-exec`, `devices`, `fault-adapters-abi`, `fault-signal`, `guidance`, `node-contract`, `order-key`, `ram-merkle-exec`, `rng-domain`, `rng-exec`, `scheduler`, `signal-eval`, `temporal-graph`, `time-grid`, `topology`, `trace-profile`, `triggers`, `workload` |
+| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Campaign`, `Crucible.Codec.Cbor`, `Crucible.Codec.Jcs`, `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.RngExec`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Crypto.Blake3`, `Crucible.Crypto.StableHasher`, `Crucible.Device.Block`, `Crucible.Device.BlockExec`, `Crucible.Device.IoCore`, `Crucible.Device.NetLink`, `Crucible.Device.NetLinkExec`, `Crucible.Device.Ninep`, `Crucible.Device.NinepExec`, `Crucible.Engine.FaultSignal.Binding2PC`, `Crucible.Engine.FaultSignal.Catalog`, `Crucible.Engine.FaultSignal.Evaluator`, `Crucible.Engine.FaultSignal.MirroredSink`, `Crucible.Engine.FaultSignal.NetworkAdapter`, `Crucible.Engine.FaultSignal.ReplayMode`, `Crucible.Engine.FaultSignal.SourcesAndPure`, `Crucible.Engine.FaultSignal.Spatial`, `Crucible.Engine.FaultSignal.Stateful`, `Crucible.Engine.FaultSignal.StorageAdapter`, `Crucible.Engine.FaultSignal.Values`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.EventCodec`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.Engine.Scheduler.WorldReducer`, `Crucible.Engine.TemporalGraph.Bisection`, `Crucible.Engine.TemporalGraph.Dag`, `Crucible.Engine.TemporalGraph.Minimization`, `Crucible.Engine.TemporalGraph.Por`, `Crucible.Engine.TemporalGraph.ReplayOracle`, `Crucible.Engine.TemporalGraph.Symmetry`, `Crucible.Engine.Topology`, `Crucible.Engine.Trigger.Caches`, `Crucible.Engine.Trigger.ConditionsExec`, `Crucible.Engine.Trigger.Deadlines`, `Crucible.Engine.Trigger.OfflineBisim`, `Crucible.Engine.Trigger.Quantifiers`, `Crucible.NodeContract`, `Crucible.Protocol.FaultCommandAbi`, `Crucible.Ram.MerkleExec`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance` | `campaign`, `codecs-exec`, `crypto-blake3`, `device-exec`, `devices`, `fault-adapters-abi`, `fault-signal`, `guidance`, `node-contract`, `order-key`, `ram-merkle-exec`, `rng-domain`, `rng-exec`, `scheduler`, `signal-eval`, `temporal-graph`, `time-grid`, `topology`, `trace-profile`, `triggers`, `workload`, `world-reducer` |
 | `crucible-store` | Content-addressed store persisting domain-separated scenarios, checkpoints, extents, observations, findings, and campaign facts. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, or exceed published ceilings. | `Crucible.Codec.Cbor`, `Crucible.Codec.ContentEnvelope`, `Crucible.Core.Digest`, `Crucible.Core.Rng`, `Crucible.Core.RngExec`, `Crucible.Core.Trace`, `Crucible.Crypto.Blake3`, `Crucible.Ram`, `Crucible.Ram.MerkleExec`, `Crucible.Store` | `codecs-exec`, `crypto-blake3`, `ram-merkle-exec`, `ram-tracker`, `rng-domain`, `rng-exec`, `store`, `trace-profile` |
 | `crucible-daemon` | Control-plane daemon serving the RPC API and owning the single run-authority journal. | Link GPL QEMU, mutate canonical state, write committed objects, or exceed published ceilings. | `Crucible.Authority`, `Crucible.Campaign`, `Crucible.Codec.Cbor`, `Crucible.Codec.ContentEnvelope`, `Crucible.Codec.Jcs`, `Crucible.Control`, `Crucible.Core.Trace`, `Crucible.Crypto.Blake3`, `Crucible.DebugGateway`, `Crucible.Engine.FaultSignal.Catalog`, `Crucible.Engine.FaultSignal.NetworkAdapter`, `Crucible.Engine.FaultSignal.StorageAdapter`, `Crucible.NodeContract`, `Crucible.Protocol.Cnp`, `Crucible.Ram`, `Crucible.Ram.MerkleExec`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.RamPaging` | `authority`, `campaign`, `cnp`, `codecs-exec`, `control`, `crypto-blake3`, `debug-gateway`, `fault-adapters-abi`, `node-contract`, `ram-merkle-exec`, `ram-paging`, `ram-tracker`, `trace-profile`, `vm-lifecycle` |
 | `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Control`, `Crucible.Core.Trace`, `Crucible.Workload`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance`, `Crucible.Workload.Main`, `Crucible.Workload.NetQueue`, `Crucible.Workload.SpatialPacing`, `Crucible.Workload.Spec`, `Crucible.Workload.Storage` | `control`, `guidance`, `trace-profile`, `workload` |
@@ -947,9 +947,73 @@ exposes the `"fault-adapters-abi"` vector command
 `"catalog_manifest"`, `"opportunity_id"`, `"network_adapter"`,
 `"storage_adapter"`, and `"fault_command_abi"`).
 
+## M11 Part 4E modules: Authoritative `WorldReducer`, 17-condition triggers, and `CRUCIBLE-ELOGSEG` v6 / `RunJournal` codecs
+
+M11 Part 4E closes the authoritative world-reducer loop (`PICK → RUN → RESOLVE →
+EMIT → STEP`), the executable 17-condition trigger/event-graph/assertion stack,
+and bit-exact binary event-log and Run Journal wire codecs:
+
+- **[`Crucible.Engine.Trigger.ConditionsExec`](../../../formal/crucible/Crucible/Engine/Trigger/ConditionsExec.lean)**:
+  closed 17-variant `ConditionKind` / `Condition` AST (13 leaves + 4 combinators)
+  matching `crates/crucible/crucible-engine/src/model/plan_properties.rs`,
+  bit-exact `"crucible.predicate.v2\0"` compact binary codec (`toCompactBinary` /
+  fail-closed `fromCompactBinary`), canonical `predicate_material` summary, KMP
+  `ConsoleAutomaton` (`isPlainLiteralRegex`, `feed`, `feedDetectNewMatch`),
+  `evaluateCondition`, `conditionDistanceToSatisfaction`, `EventGraphState`
+  action firing + `"crucible.event-graph-state.v2\0"` compact binary codec, and
+  `HostAssertionEvaluator` (all 5 host quantifiers + 4 guest assertion
+  quantifiers) + `"crucible.host-assertion-continuation.v2\0"` CBOR
+  `canonicalBytes`. Proves 13 public theorems including
+  `conditionKind_all_length`, `conditionKind_partition_counts`,
+  `conditionKind_all_nodup`, `conditionKind_tag_roundtrip`,
+  `conditionKind_rejects_unknown_tag`, `condition_eval_deterministic`,
+  `eventGraph_step_deterministic`, `compactBinary_deterministic`, and
+  `hostAssertion_eval_deterministic`.
+- **[`Crucible.Engine.Scheduler.EventCodec`](../../../formal/crucible/Crucible/Engine/Scheduler/EventCodec.lean)**:
+  closed enumeration of all **56 canonical `EventKind`s** in `EVENT_KIND_CATALOG`
+  v8 (43 Causal + 13 Observational, sorted alphabetically with exact `sources`,
+  `attributes`, consumer dependency map, and BLAKE3 catalog hash matching
+  `crates/crucible/crucible-engine/src/event_catalog/catalog.rs` bit-for-bit),
+  byte-exact `CRUCIBLE-ELOGSEG` v6 (`EVENT_LOG_SEGMENT_BINARY_VERSION = 6`)
+  little-endian encoder and strict fail-closed `decodeElogseg` (rejecting bad
+  magic, version ≠ 6, unknown event kinds, class mismatches, invalid
+  `backend_input` stamps, and trailing bytes),
+  `"crucible.scheduler.event-log.entry.v5"` `MaterialHash` +
+  `"crucible.scheduler.event-log.prefix.v2"` rolling `EventLogOffset` prefix
+  chain, and `CRUCIBLE-RUN-JOURNAL-V1\0` CBOR 8 MiB segment codec +
+  `ContentId(Trace, 1)` + O(1) BLAKE3 `EntryPrefixDigest`,
+  `CausalPrefixDigest` (observational-invariant), and `SegmentChainDigest`.
+  Proves 13 public theorems including `eventKind_all_length`,
+  `eventKind_causal_observational_partition`, `eventKind_all_nodup`,
+  `eventKind_name_injective`, `eventKind_decode_rejects_unknown`,
+  `elogseg_magic_header`, `elogseg_decode_rejects_bad_magic`,
+  `elogseg_decode_rejects_bad_version`, `elogseg_decode_rejects_unknown_tag`,
+  `runJournal_prefix_deterministic`, and `causalPrefix_ignores_observational`.
+- **[`Crucible.Engine.Scheduler.WorldReducer`](../../../formal/crucible/Crucible/Engine/Scheduler/WorldReducer.lean)**:
+  closed-world authoritative `PICK → RUN → RESOLVE → EMIT → STEP` reducer
+  composing M7 (`RngExec`, `Blake3`, `StableHasher`), M8 (`NetLinkExec`,
+  `BlockExec`, `NinepExec`), M9 (`Stateful`), M10 (`Catalog`, `NetworkAdapter`,
+  `StorageAdapter`, `FaultCommandAbi`), `ConditionsExec`, and `EventCodec`:
+  `pickNextHorizon` (`ConservativeFloor` across `WorldLookaheadEdge`s),
+  `applyGuestStep` (validating `reachedIcount ≤ publishedCeiling`, enforcing
+  closed-world 56-`EventKind` and 71-`EffectKind` vocabularies, resolving
+  emitted frames, evaluating `EventGraph` + `HostAssertionEvaluator`, appending
+  to `RunJournalWriter`, and advancing node counters and frontier),
+  `reduceWorld`, and canonical permutation-invariant `commitConcurrentGuestSteps`.
+  Proves 6 public theorems: `pickNextHorizon_conservativeFloor_safe`,
+  `worldReducer_step_deterministic`, `worldReducer_rejects_ceiling_overrun`,
+  `worldReducer_rejects_unknown_event_kind`,
+  `worldReducer_rejects_unknown_effect_kind`, and
+  `worldReducer_concurrent_commit_order_invariant`.
+
+[`Reference/WorldReducer.lean`](../../../formal/crucible/Reference/WorldReducer.lean)
+exposes the `"world-reducer"` vector command (`vectors/world-reducer.json`, 22
+golden vectors across `"catalog_manifest"`, `"condition_eval"`, `"event_codec"`,
+and `"reduce_world"`).
+
 ## Trace profiles and `crucible.formal-oracle.v1`
 
-`crucible-model` exposes both offline conformance vectors (35 vector files, 280
+`crucible-model` exposes both offline conformance vectors (36 vector files, 302
 cases total) and a live oracle protocol implemented in
 [`Reference/Protocol.lean`](../../../formal/crucible/Reference/Protocol.lean):
 

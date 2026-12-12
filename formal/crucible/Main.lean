@@ -23,6 +23,7 @@ import Reference.Topology
 import Reference.Triggers
 import Reference.VmLifecycle
 import Reference.Workload
+import Reference.WorldReducer
 
 /-!
 # `crucible-model`
@@ -56,6 +57,7 @@ Lean theorems are proved about.
 | `Reference.Control` | `SessionLifecycle`, debug leases, `ReadOnlyGdbFilter`, `DebugGateway` swap, `"control-session"` oracle | `Crucible.Control`, `Crucible.DebugGateway` |
 | `Reference.Programs` | Nine-program boundary table | `Crucible.Programs` |
 | `Reference.Workload` | Workload User SDK, `DurableLog`, and `"spatial-pacing"` oracle | `Crucible.Workload.*` |
+| `Reference.WorldReducer` | Closed 56-kind `EventKind` / 17-`Condition` catalog, `CRUCIBLE-ELOGSEG` v6, `RunJournal`, and authoritative `WorldReducer` | `Crucible.Engine.Trigger.ConditionsExec`, `Crucible.Engine.Scheduler.{EventCodec,WorldReducer}` |
 | `Reference.Protocol` | `crucible.formal-oracle.v1` `serve` / `check-trace` | `Crucible.Core.Machine` |
 -/
 
@@ -68,7 +70,7 @@ def commands : List Command :=
     DeviceExec.commands ++ ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
     FaultAdaptersAbi.commands ++ FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++ TemporalGraph.commands ++
     Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++
-    Workload.commands ++ Programs.commands
+    Workload.commands ++ WorldReducer.commands ++ Programs.commands
 
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=

@@ -1233,6 +1233,14 @@ impl<O> ConditionEvaluationPass<O> {
         self.evaluation.evaluate_condition(condition)
     }
 
+    /// Computes proximity distance to satisfaction for `condition` in this pass.
+    pub(crate) fn distance_to_satisfaction(&mut self, condition: &Condition) -> u128
+    where
+        O: ConditionLeafOracle,
+    {
+        condition_distance_to_satisfaction(&mut self.evaluation, condition)
+    }
+
     /// Evaluates trigger conditions in this deterministic pass.
     pub fn evaluate_event_graph(
         &mut self,

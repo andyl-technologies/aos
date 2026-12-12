@@ -29,7 +29,7 @@ pub(crate) fn scheduler_event_log_empty_prefix() -> ContentHash {
     ContentHash::from_canonical_material("crucible.scheduler.event-log.prefix.v2", "empty=true")
 }
 
-pub(super) fn scheduler_event_log_prefix_for_resume(offset: EventLogOffset) -> ContentHash {
+pub(crate) fn scheduler_event_log_prefix_for_resume(offset: EventLogOffset) -> ContentHash {
     match offset.appended_segment {
         Some(appended_segment) => scheduler_event_log_prefix_after_append(
             offset.prefix,
@@ -198,7 +198,7 @@ pub(super) fn scheduler_event_log_entry_with_time(
     }
 }
 
-pub(super) fn scheduler_event_log_entry_with_material(
+pub(crate) fn scheduler_event_log_entry_with_material(
     sequence: u64,
     at: EventLogTime,
     source: EventSource,
@@ -298,4 +298,49 @@ pub(super) fn scheduler_event_log_entry_material(
         }
     }
     lines.join("\n")
+}
+
+#[cfg(any(debug_assertions, feature = "test-support"))]
+pub(crate) fn decode_scheduler_event_log_segment_summary_for_test(
+    bytes: &[u8],
+) -> Result<
+    (
+        ContentHash,
+        Vec<(u64, String, SchedulerEventLogClass, ContentHash)>,
+    ),
+    String,
+> {
+    use SchedulerEventLogSegmentDecodeError as ErrKind;
+    match decode_scheduler_event_log_segment(bytes) {
+        Ok(seg) => {
+            let entries = seg
+                .entries
+                .into_iter()
+                .map(|e| (e.sequence, e.payload_kind, e.class, e.content_hash))
+                .collect();
+            Ok((seg.previous_prefix, entries))
+        }
+        Err(err) => Err(match err {
+            ErrKind::InvalidMagic => String::from("invalid_magic"),
+            ErrKind::UnsupportedVersion { version } => {
+                format!("unsupported_version:{version}")
+            }
+            ErrKind::Truncated { field } => format!("truncated:{field}"),
+            ErrKind::InvalidUtf8 { field } => format!("invalid_utf8:{field}"),
+            ErrKind::InvalidFlag { field, value } => format!("invalid_flag:{field}:{value}"),
+            ErrKind::InvalidLevel { value } => format!("invalid_level:{value}"),
+            ErrKind::InvalidClass { value } => format!("invalid_class:{value}"),
+            ErrKind::UnknownEventKind { kind } => format!("unknown_event_kind:{kind}"),
+            ErrKind::ClassCatalogMismatch { kind } => {
+                format!("class_catalog_mismatch:{kind}")
+            }
+            ErrKind::InvalidBackendInputStamp { sequence } => {
+                format!("invalid_backend_input_stamp:{sequence}")
+            }
+            ErrKind::LengthTooLarge { field, len } => {
+                format!("length_too_large:{field}:{len}")
+            }
+            ErrKind::TrailingBytes { remaining } => format!("trailing_bytes:{remaining}"),
+        }),
+    }
 }

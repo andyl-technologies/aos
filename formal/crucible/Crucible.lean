@@ -35,9 +35,11 @@ import Crucible.Engine.FaultSignal.StorageAdapter
 import Crucible.Engine.FaultSignal.Values
 import Crucible.Engine.Scheduler.Admission
 import Crucible.Engine.Scheduler.Concurrent
+import Crucible.Engine.Scheduler.EventCodec
 import Crucible.Engine.Scheduler.HeldStop
 import Crucible.Engine.Scheduler.Horizon
 import Crucible.Engine.Scheduler.RunJournal
+import Crucible.Engine.Scheduler.WorldReducer
 import Crucible.Engine.TemporalGraph.Bisection
 import Crucible.Engine.TemporalGraph.Dag
 import Crucible.Engine.TemporalGraph.Minimization
@@ -46,6 +48,7 @@ import Crucible.Engine.TemporalGraph.ReplayOracle
 import Crucible.Engine.TemporalGraph.Symmetry
 import Crucible.Engine.Topology
 import Crucible.Engine.Trigger.Caches
+import Crucible.Engine.Trigger.ConditionsExec
 import Crucible.Engine.Trigger.Deadlines
 import Crucible.Engine.Trigger.OfflineBisim
 import Crucible.Engine.Trigger.Quantifiers
@@ -233,6 +236,11 @@ privilege and license boundaries.
 * `Crucible.Engine.Trigger.Caches` — trigger leaf cache refinement
   (`cached_eval_equals_uncached_eval`), epoch-change invalidation, and
   `staleCache_returns_wrong_verdict`.
+* `Crucible.Engine.Trigger.ConditionsExec` — executable 17-node `Condition` AST
+  (13 leaves + 4 combinators) with `"crucible.predicate.v2\0"` binary codec,
+  KMP `ConsoleAutomaton`, `conditionDistanceToSatisfaction`, `EventGraphState`
+  (`"crucible.event-graph-state.v2\0"`), and `HostAssertionEvaluator`
+  (`"crucible.host-assertion-continuation.v2\0"` CBOR `canonicalBytes`).
 * `Crucible.Engine.TemporalGraph.Dag` — acyclic temporal graph DAG
   (`parent_strictly_older`, `no_self_parent`) and `allowSelfParent_creates_cycle`.
 * `Crucible.Engine.TemporalGraph.ReplayOracle` — fat-vs-thin replay-oracle
@@ -258,6 +266,14 @@ privilege and license boundaries.
 * `Crucible.Engine.Scheduler.HeldStop` — `HeldHostStop` fail-closed poisoning.
 * `Crucible.Engine.Scheduler.RunJournal` — `RunJournal` 8 MiB size-and-stop-only
   sealing invariance across checkpoint, pause, fork, wall-clock, and worker count.
+* `Crucible.Engine.Scheduler.EventCodec` — closed 56-kind `EventKind` catalog
+  (v8: 43 causal + 13 observational), byte-exact `CRUCIBLE-ELOGSEG` v6 binary
+  encoder & fail-closed decoder, `"crucible.scheduler.event-log.prefix.v2"`
+  rolling prefix hash, and `CRUCIBLE-RUN-JOURNAL-V1\0` CBOR 8 MiB segment codec
+  with O(1) BLAKE3 `EntryPrefixDigest`/`CausalPrefixDigest`/`SegmentChainDigest`.
+* `Crucible.Engine.Scheduler.WorldReducer` — closed-world authoritative
+  `PICK → RUN → RESOLVE → EMIT → STEP` reducer composing M7–M11 with fail-closed
+  ceiling/event/effect checks and concurrent commit permutation invariance.
 * `Crucible.Programs` — nine-program architectural table and boundary theorems.
 * `Crucible.Store` — CoW `BTreeIndex` compaction crash-prefix safety,
   `WriteBackJournal` children-before-journal invariant, non-aliasing fenced

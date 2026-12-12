@@ -537,6 +537,72 @@ pub mod test_support {
         ));
         ConditionEventLogPrefix::from_scheduler_event_log_entries(entries)
     }
+
+    /// Builds a scheduler event-log entry with explicit time, source, level, class, and payload.
+    #[must_use]
+    pub fn scheduler_event_log_entry_with_material_for_test(
+        sequence: u64,
+        at: crate::EventLogTime,
+        source: crate::EventSource,
+        level: crate::EventLevel,
+        class: SchedulerEventLogClass,
+        event_payload: EventPayload,
+        payload: SchedulerEventLogPayload,
+    ) -> SchedulerEventLogEntry {
+        crate::scheduler::scheduler_event_log_entry_with_material(
+            sequence,
+            at,
+            source,
+            level,
+            class,
+            event_payload,
+            payload,
+        )
+    }
+
+    /// Returns the canonical empty `EventLogOffset` rolling prefix hash.
+    #[must_use]
+    pub fn scheduler_event_log_empty_prefix_for_test() -> ContentHash {
+        crate::scheduler::scheduler_event_log_empty_prefix()
+    }
+
+    /// Computes the rolling `EventLogOffset` prefix hash after applying `offset`.
+    #[must_use]
+    pub fn scheduler_event_log_prefix_for_resume_for_test(
+        offset: crate::EventLogOffset,
+    ) -> ContentHash {
+        crate::scheduler::scheduler_event_log_prefix_for_resume(offset)
+    }
+
+    /// Decodes a `CRUCIBLE-ELOGSEG` v6 binary segment through the real Rust codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns a canonical decode-error tag string when the segment fails
+    /// validation (invalid magic, unsupported version, unknown event kind,
+    /// class/catalog mismatch, truncation, or trailing bytes).
+    pub fn decode_scheduler_event_log_segment_for_test(
+        bytes: &[u8],
+    ) -> Result<
+        (
+            ContentHash,
+            Vec<(u64, String, SchedulerEventLogClass, ContentHash)>,
+        ),
+        String,
+    > {
+        crate::scheduler::decode_scheduler_event_log_segment_summary_for_test(bytes)
+    }
+
+    /// Computes proximity distance to satisfaction for `condition` using the real Rust evaluator.
+    pub fn condition_distance_to_satisfaction_for_test<O>(
+        pass: &mut crate::ConditionEvaluationPass<O>,
+        condition: &crate::Condition,
+    ) -> u128
+    where
+        O: crate::ConditionLeafOracle,
+    {
+        pass.distance_to_satisfaction(condition)
+    }
 }
 
 #[cfg(test)]

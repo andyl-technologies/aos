@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::scheduler) struct SchedulerEventLogSegmentMaterial {
-    previous_prefix: ContentHash,
+    pub(in crate::scheduler) previous_prefix: ContentHash,
     pub(in crate::scheduler) entries: Vec<SchedulerEventLogSegmentEntryMaterial>,
 }
 
@@ -104,6 +104,8 @@ pub(in crate::scheduler) enum SchedulerEventLogSegmentDecodeError {
     InvalidFlag { field: &'static str, value: u8 },
     InvalidLevel { value: u8 },
     InvalidClass { value: u8 },
+    UnknownEventKind { kind: String },
+    ClassCatalogMismatch { kind: String },
     InvalidBackendInputStamp { sequence: u64 },
     LengthTooLarge { field: &'static str, len: u64 },
     TrailingBytes { remaining: usize },
@@ -276,16 +278,36 @@ pub(in crate::scheduler) fn decode_scheduler_event_log_segment(
     })?;
     let mut entries = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
+        let sequence = cursor.read_u64_le("entry.sequence")?;
+        let at_virtual_time_ticks = cursor.read_u64_le("entry.at_virtual_time_ticks")?;
+        let at_tick = cursor.read_u64_le("entry.at_tick")?;
+        let at_raw_retired = cursor.read_optional_u64("entry.at_raw_retired")?;
+        let at_node = cursor.read_optional_string("entry.at_node")?;
+        let source_material = cursor.read_string("entry.source")?;
+        let level = event_level_from_code(cursor.read_u8("entry.level")?)?;
+        let class = event_class_from_code(cursor.read_u8("entry.class")?)?;
+        let payload_kind = cursor.read_string("entry.payload.kind")?;
+        let Some(catalog_class) = crate::event_catalog::event_kind_catalog_class(&payload_kind)
+        else {
+            return Err(SchedulerEventLogSegmentDecodeError::UnknownEventKind {
+                kind: payload_kind,
+            });
+        };
+        if catalog_class != class {
+            return Err(SchedulerEventLogSegmentDecodeError::ClassCatalogMismatch {
+                kind: payload_kind,
+            });
+        }
         let entry = SchedulerEventLogSegmentEntryMaterial {
-            sequence: cursor.read_u64_le("entry.sequence")?,
-            at_virtual_time_ticks: cursor.read_u64_le("entry.at_virtual_time_ticks")?,
-            at_tick: cursor.read_u64_le("entry.at_tick")?,
-            at_raw_retired: cursor.read_optional_u64("entry.at_raw_retired")?,
-            at_node: cursor.read_optional_string("entry.at_node")?,
-            source_material: cursor.read_string("entry.source")?,
-            level: event_level_from_code(cursor.read_u8("entry.level")?)?,
-            class: event_class_from_code(cursor.read_u8("entry.class")?)?,
-            payload_kind: cursor.read_string("entry.payload.kind")?,
+            sequence,
+            at_virtual_time_ticks,
+            at_tick,
+            at_raw_retired,
+            at_node,
+            source_material,
+            level,
+            class,
+            payload_kind,
             payload_attribute_count: cursor.read_u64_le("entry.payload.attributes")?,
             content_hash: cursor.read_content_hash("entry.hash")?,
             entry_material: cursor.read_string("entry.material")?,
