@@ -116,12 +116,18 @@ pub(super) fn validate_clean_payload(
             .to_str()
             .context("boot payload filename is not UTF-8")?;
         if name == stable {
+            let mut file = match aos_fs::open_regular_nofollow(&entry.path(), false) {
+                Ok(file) => file,
+                Err(aos_fs::FsError::NotRegularFile) => {
+                    bail!("clean boot payload is not a regular file");
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("opening {}", entry.path().display()));
+                }
+            };
             ensure!(
-                entry.file_type()?.is_file(),
-                "clean boot payload is not a regular file"
-            );
-            ensure!(
-                Sha256Digest::of_bytes(&fs::read(entry.path())?) == expected,
+                Sha256Digest::from_reader(&mut file)? == expected,
                 "clean boot payload differs from authenticated retention"
             );
             found = true;

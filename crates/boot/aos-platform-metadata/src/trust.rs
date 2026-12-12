@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use aos_sshsig::TrustedEd25519Key;
 
 const REVOKED_LINE_PREFIX: &str = "# revoked:";
+const MAX_PAYLOAD_BYTES: usize = crate::bundle::MAX_BUNDLE_BYTES as usize;
+const MAX_TRUST_TEXT_BYTES: usize = 64 * 1024;
 
 /// SSHSIG namespace for operator `host.nix` signatures.
 ///
@@ -200,15 +202,21 @@ pub fn authenticate_host_nix_file(
     host_nix_path: &Path,
     trusted_dirs: &[PathBuf],
 ) -> Result<HostNixTrust, HostNixTrustError> {
-    let Ok(bytes) = std::fs::read(host_nix_path) else {
+    let Ok(bytes) = aos_fs::read_regular(
+        host_nix_path,
+        aos_fs::RegularReadOptions::follow(MAX_PAYLOAD_BYTES),
+    ) else {
         return Err(HostNixTrustError::MissingSignature);
     };
     if bytes.starts_with(b"# aos.config-bundle/v1 ") {
         let parent = host_nix_path
             .parent()
             .ok_or(HostNixTrustError::MissingSignature)?;
-        let bundle_bytes = std::fs::read(parent.join(crate::bundle::BUNDLE_FILE))
-            .map_err(|_| HostNixTrustError::MissingSignature)?;
+        let bundle_bytes = aos_fs::read_regular(
+            &parent.join(crate::bundle::BUNDLE_FILE),
+            aos_fs::RegularReadOptions::follow(MAX_PAYLOAD_BYTES),
+        )
+        .map_err(|_| HostNixTrustError::MissingSignature)?;
         let bundle = crate::bundle::parse(&bundle_bytes)
             .map_err(|_| HostNixTrustError::Untrusted)?
             .ok_or(HostNixTrustError::Untrusted)?;
@@ -221,11 +229,21 @@ pub fn authenticate_host_nix_file(
         }
         let signature = ["config-bundle.json.sig", "user-data.sig", "host.nix.sig"]
             .into_iter()
-            .find_map(|name| std::fs::read_to_string(parent.join(name)).ok());
+            .find_map(|name| {
+                aos_fs::read_regular_to_string(
+                    &parent.join(name),
+                    aos_fs::RegularReadOptions::follow(MAX_TRUST_TEXT_BYTES),
+                )
+                .ok()
+            });
         return authenticate_host_nix(&bundle_bytes, signature.as_deref(), trusted_dirs);
     }
     let sig_path = sig_path_for(host_nix_path);
-    let sig = std::fs::read_to_string(&sig_path).ok();
+    let sig = aos_fs::read_regular_to_string(
+        &sig_path,
+        aos_fs::RegularReadOptions::follow(MAX_TRUST_TEXT_BYTES),
+    )
+    .ok();
     authenticate_host_nix(&bytes, sig.as_deref(), trusted_dirs)
 }
 
@@ -267,7 +285,10 @@ fn collect_trusted_config_key_files(trusted_files: &[PathBuf]) -> Vec<TrustedEd2
         else {
             continue;
         };
-        let Ok(contents) = std::fs::read_to_string(path) else {
+        let Ok(contents) = aos_fs::read_regular_to_string(
+            path,
+            aos_fs::RegularReadOptions::follow(MAX_TRUST_TEXT_BYTES),
+        ) else {
             continue;
         };
         for line in contents

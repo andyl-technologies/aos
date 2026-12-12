@@ -3,7 +3,6 @@
 //! A private ownership record records both definitions before replacing files. A reference
 //! operation never stops a template's instances or removes another owner's drop-ins.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -12,6 +11,7 @@ use aos_activation::provider::Observation;
 use aos_systemd_client::PinnedSystemdManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::fs;
 
 use super::{atomic_write, normalized_path, read_regular, reject_symlink_ancestors, state_path};
 
@@ -46,7 +46,7 @@ struct OwnedState {
     complete: bool,
 }
 
-fn definition(invocation: &Invocation) -> Result<Definition> {
+async fn definition(invocation: &Invocation) -> Result<Definition> {
     let input: Input = serde_json::from_value(invocation.input.clone())?;
     ensure!(
         input.activation == "reference",
@@ -69,7 +69,7 @@ fn definition(invocation: &Invocation) -> Result<Definition> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@:".contains(&byte)),
         "invalid packaged service basename"
     );
-    let contents = fs::read(source)?;
+    let contents = fs::read(source).await?;
     ensure!(
         contents.len() as u64 <= LIMIT && !contents.contains(&0),
         "unit source is oversized or contains NUL"
@@ -165,11 +165,11 @@ fn check(owned_state: &OwnedState) -> Result<bool> {
     )
 }
 
-fn directory(path: &Path) -> Result<()> {
+async fn directory(path: &Path) -> Result<()> {
     reject_symlink_ancestors(&path.join("entry"))?;
-    fs::create_dir_all(path)?;
+    fs::create_dir_all(path).await?;
     ensure!(
-        fs::symlink_metadata(path)?.is_dir(),
+        fs::symlink_metadata(path).await?.is_dir(),
         "unit directory is not real"
     );
     Ok(())
@@ -181,7 +181,7 @@ fn directory(path: &Path) -> Result<()> {
 /// Returns an error for invalid immutable sources, foreign files, interrupted
 /// changes to a different resource, or failed manager reloads.
 pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Value> {
-    let desired = definition(invocation)?;
+    let desired = definition(invocation).await?;
     let path = state_path(invocation, "packaged-unit");
     let previous: Option<OwnedState> = read_regular(&path, 1_048_576)?
         .map(|bytes| serde_json::from_slice(&bytes))
@@ -220,11 +220,11 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
             let (unit, drop_in) = paths(&owned_state.desired);
             for file in [unit, drop_in] {
                 if read_regular(&file, LIMIT)?.is_some() {
-                    fs::remove_file(file)?;
+                    fs::remove_file(file).await?;
                 }
             }
             manager.daemon_reload().await?;
-            fs::remove_file(path)?;
+            fs::remove_file(path).await?;
         }
         return Ok(json!({}));
     }
@@ -251,8 +251,8 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
     };
     atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
     let (unit, drop_in) = paths(&desired);
-    directory(Path::new(UNIT_ROOT))?;
-    directory(drop_in.parent().context("drop-in has no parent")?)?;
+    directory(Path::new(UNIT_ROOT)).await?;
+    directory(drop_in.parent().context("drop-in has no parent")?).await?;
     atomic_write(&unit, &desired.contents, 0o644)?;
     atomic_write(&drop_in, &desired.drop_in, 0o644)?;
     manager.daemon_reload().await?;
@@ -264,6 +264,8 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

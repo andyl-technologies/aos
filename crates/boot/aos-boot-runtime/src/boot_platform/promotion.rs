@@ -1,45 +1,42 @@
 //! Promotion of staged candidate and recovery payloads onto the ESP.
 
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_core::Sha256Digest;
-use aos_fs::{FsError, RegularReadOptions, read_regular};
+use aos_fs::{FsError, RegularReadOptions, read_regular, read_regular_optional};
 
-use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource, validate_measurement_sidecars};
+use crate::image_profile::{
+    BOOT_ROOT, IMAGE_PROFILE, PayloadSource, validate_measurement_sidecars,
+};
 use crate::recovery::{RecoveryEntry, RecoveryPayload};
 
 use super::storage::remove_regular_payload;
 use super::{
-    ImageIdentity, InstalledBootEntry, generation_for, image_state, safe_entry_path, stable_entry,
-    write_atomic,
+    ImageIdentity, InstalledBootEntry, MAX_UKI_BYTES, generation_for, image_state, safe_entry_path,
+    stable_entry, write_atomic,
 };
 
-pub(super) fn checked_staged_bytes(evidence: &InstalledBootEntry, source: &Path) -> Result<Vec<u8>> {
-    ensure!(
-        fs::symlink_metadata(source)?.is_file(),
-        "staged UKI is not regular"
-    );
+const MAX_SIDECAR_BYTES: usize = 64 * 1024;
+
+pub(super) fn checked_staged_bytes(
+    evidence: &InstalledBootEntry,
+    source: &Path,
+) -> Result<Vec<u8>> {
     let size = evidence.uki_byte_size.context("staged UKI size missing")?;
     ensure!(
-        size > 0 && size <= 512 * 1024 * 1024,
+        size > 0 && size <= MAX_UKI_BYTES,
         "staged UKI exceeds its byte bound"
     );
-    let mut source_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(source)?;
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut source_file)
-        .take(size + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == evidence.uki_byte_size.context("staged UKI size missing")?,
-        "staged UKI size changed"
-    );
+    let max_bytes = usize::try_from(size).context("staged UKI exceeds addressable memory")?;
+    let bytes = match read_regular(source, RegularReadOptions::nofollow(max_bytes)) {
+        Ok(bytes) => bytes,
+        Err(FsError::NotRegularFile) => bail!("staged UKI is not regular"),
+        Err(FsError::ExceedsLimit { .. }) => bail!("staged UKI size changed"),
+        Err(error) => return Err(error).context("reading staged UKI"),
+    };
+    ensure!(bytes.len() as u64 == size, "staged UKI size changed");
     let digest = evidence
         .uki_sha256
         .as_deref()
@@ -99,16 +96,21 @@ pub(super) fn promote_staged_payload(
     let mut sidecars = Vec::new();
     for suffix in [".measurement", ".measurement.sig"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", source.display()));
-        let metadata = match fs::symlink_metadata(&sidecar) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        let bytes = match read_regular_optional(
+            &sidecar,
+            RegularReadOptions::nofollow(MAX_SIDECAR_BYTES),
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(FsError::NotRegularFile) => bail!("staged measurement sidecar is not regular"),
+            Err(FsError::ExceedsLimit { .. }) => {
+                bail!("staged measurement sidecar exceeds its bound");
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", sidecar.display()));
+            }
         };
-        ensure!(
-            metadata.is_file(),
-            "staged measurement sidecar is not regular"
-        );
-        sidecars.push((suffix, fs::read(sidecar)?));
+        sidecars.push((suffix, bytes));
     }
     validate_measurement_sidecars(
         &source,
@@ -173,15 +175,27 @@ pub(super) fn publish_recovery_payload(
     checked_destination_parent(boot, &uki)?;
     checked_destination_parent(boot, &entry)?;
     write_atomic(&uki, &payload.uki)?;
-    ensure!(
-        fs::read(&uki)? == payload.uki,
-        "paired recovery UKI read-back differs"
-    );
+    verify_readback(&uki, &payload.uki, "paired recovery UKI read-back differs")?;
     write_atomic(&entry, &payload.entry)?;
-    ensure!(
-        fs::read(&entry)? == payload.entry,
-        "paired recovery entry read-back differs"
-    );
+    verify_readback(
+        &entry,
+        &payload.entry,
+        "paired recovery entry read-back differs",
+    )?;
+    Ok(())
+}
+
+fn verify_readback(path: &Path, expected: &[u8], mismatch_message: &str) -> Result<()> {
+    let actual = match read_regular(path, RegularReadOptions::nofollow(expected.len())) {
+        Ok(bytes) => bytes,
+        Err(FsError::ExceedsLimit { .. } | FsError::NotRegularFile) => {
+            bail!("{mismatch_message}");
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading back {}", path.display()));
+        }
+    };
+    ensure!(actual == expected, "{mismatch_message}");
     Ok(())
 }
 
@@ -208,15 +222,16 @@ pub(super) fn prepare_counted_payload(
                 stable_entry(&name)? == stable,
                 "counted entry name is malformed"
             );
-            let existing = match read_regular(&entry.path(), RegularReadOptions::nofollow(bytes.len())) {
-                Ok(existing) => existing,
-                Err(FsError::ExceedsLimit { .. } | FsError::NotRegularFile) => {
-                    bail!("existing counted payload differs from authenticated candidate");
-                }
-                Err(error) => {
-                    return Err(error).context("reading existing counted payload");
-                }
-            };
+            let existing =
+                match read_regular(&entry.path(), RegularReadOptions::nofollow(bytes.len())) {
+                    Ok(existing) => existing,
+                    Err(FsError::ExceedsLimit { .. } | FsError::NotRegularFile) => {
+                        bail!("existing counted payload differs from authenticated candidate");
+                    }
+                    Err(error) => {
+                        return Err(error).context("reading existing counted payload");
+                    }
+                };
             ensure!(
                 existing == bytes,
                 "existing counted payload differs from authenticated candidate"
@@ -271,4 +286,3 @@ mod tests {
         assert!(prepare_counted_payload(dir.path(), "aos-test.efi", expected, false).is_err());
     }
 }
-

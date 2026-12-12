@@ -5,14 +5,17 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_core::Sha256Digest;
+use aos_fs::{RegularReadOptions, open_regular_nofollow, read_regular, read_regular_optional};
 use serde::Serialize;
 
 use super::storage::{retention_directory, validate_retention};
 use super::success;
 use super::{
-    BOOT_ROOT, RetentionManifest, RolloutRequest, generation_for, image_state, installed_entry,
-    stable_entry, value,
+    BOOT_ROOT, MAX_MANIFEST_BYTES, RetentionManifest, RolloutRequest, generation_for, image_state,
+    installed_entry, stable_entry, value,
 };
+
+const MAX_EFI_ENTRY_BYTES: usize = 4096;
 
 #[derive(Debug, Serialize)]
 struct SelectionObservation<'a> {
@@ -39,7 +42,6 @@ pub(super) fn selection_observation(
         entry: selected,
     })
 }
-
 
 pub(super) fn resolve_candidate_entry(rollout: &RolloutRequest) -> Result<String> {
     stable_entry(&installed_entry(&rollout.candidate)?)
@@ -108,14 +110,14 @@ pub(super) fn exhausted_candidate_boot(rollout: &RolloutRequest) -> Result<bool>
                 .is_some_and(|candidate_slot| candidate_slot != slot),
         "exhausted boot slot differs from retained physical pair"
     );
-    let retained: RetentionManifest = serde_json::from_slice(&fs::read(
-        retention_directory(rollout)?.join("manifest.json"),
-    )?)?;
-    validate_retention(
-        rollout,
-        &retention_directory(rollout)?.join("manifest.json"),
-        &retained,
-    )?;
+    let manifest_path = retention_directory(rollout)?.join("manifest.json");
+    let manifest_bytes = read_regular(
+        &manifest_path,
+        RegularReadOptions::nofollow(MAX_MANIFEST_BYTES),
+    )
+    .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let retained: RetentionManifest = serde_json::from_slice(&manifest_bytes)?;
+    validate_retention(rollout, &manifest_path, &retained)?;
     for (path, digest) in [
         (directory.join(&entries[0]), retained.candidate_sha256),
         (
@@ -123,9 +125,10 @@ pub(super) fn exhausted_candidate_boot(rollout: &RolloutRequest) -> Result<bool>
             retained.predecessor_sha256,
         ),
     ] {
+        let mut file = open_regular_nofollow(&path, false)
+            .with_context(|| format!("opening exhausted boot payload {}", path.display()))?;
         ensure!(
-            fs::symlink_metadata(&path)?.is_file()
-                && Sha256Digest::of_bytes(&fs::read(&path)?) == digest,
+            Sha256Digest::from_reader(&mut file)? == digest,
             "exhausted boot payload differs from authenticated retention"
         );
     }
@@ -200,7 +203,12 @@ pub(super) fn validate_clean_running_boot(rollout: &RolloutRequest, stable: &str
     )?;
 
     let manifest_path = retention_directory(rollout)?.join("manifest.json");
-    let retained: RetentionManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let manifest_bytes = read_regular(
+        &manifest_path,
+        RegularReadOptions::nofollow(MAX_MANIFEST_BYTES),
+    )
+    .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let retained: RetentionManifest = serde_json::from_slice(&manifest_bytes)?;
     validate_retention(rollout, &manifest_path, &retained)?;
     let digest = if state.running == candidate.number {
         retained.candidate_sha256
@@ -209,7 +217,6 @@ pub(super) fn validate_clean_running_boot(rollout: &RolloutRequest, stable: &str
     };
     success::validate_clean_payload(&Path::new(BOOT_ROOT).join("EFI/Linux"), stable, digest)
 }
-
 
 pub(super) fn selected_entry() -> Result<Option<String>> {
     // bootctl stores the preferred/default selection in firmware, overriding
@@ -221,10 +228,11 @@ pub(super) fn selected_entry() -> Result<Option<String>> {
     ] {
         let path = Path::new("/sys/firmware/efi/efivars")
             .join(format!("{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"));
-        match fs::read(&path) {
-            Ok(bytes) => return Ok(Some(parse_efi_entry(&bytes)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("reading selected boot entry EFI variable"),
+        if let Some(bytes) =
+            read_regular_optional(&path, RegularReadOptions::nofollow(MAX_EFI_ENTRY_BYTES))
+                .context("reading selected boot entry EFI variable")?
+        {
+            return Ok(Some(parse_efi_entry(&bytes)?));
         }
     }
     Ok(None)
@@ -233,11 +241,10 @@ pub(super) fn selected_entry() -> Result<Option<String>> {
 pub(super) fn firmware_entry(name: &str) -> Result<Option<String>> {
     let path = Path::new("/sys/firmware/efi/efivars")
         .join(format!("{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"));
-    match fs::read(path) {
-        Ok(bytes) => parse_efi_entry(&bytes).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).context("reading actual boot entry EFI variable"),
-    }
+    read_regular_optional(&path, RegularReadOptions::nofollow(MAX_EFI_ENTRY_BYTES))
+        .context("reading actual boot entry EFI variable")?
+        .map(|bytes| parse_efi_entry(&bytes))
+        .transpose()
 }
 
 pub(super) fn parse_efi_entry(bytes: &[u8]) -> Result<String> {
@@ -274,4 +281,3 @@ pub(super) fn parse_efi_entry(bytes: &[u8]) -> Result<String> {
         format!("{entry}.efi")
     })
 }
-

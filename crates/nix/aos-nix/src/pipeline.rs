@@ -17,6 +17,14 @@ use crate::env::{aos_management_nix_env, aos_nix_env};
 
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 
+/// Maximum in-memory NAR payload buffered by [`NarDumpPipeline::dump_compressed`].
+///
+/// Matches the repository-wide 2 GiB in-memory NAR ceiling so an unexpectedly
+/// large store object cannot exhaust host memory when collected into memory.
+/// Callers handling larger artifacts should stream via
+/// [`NarDumpPipeline::spawn_stdout`].
+pub const MAX_IN_MEMORY_NAR_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 /// Default argv byte budget when batching store paths for `nix-store`.
 pub const DEFAULT_ARG_BATCH_BYTES: usize = 64 * 1024;
 
@@ -186,14 +194,16 @@ impl ManagedChild {
         Ok((status, String::from_utf8_lossy(&stderr_bytes).into_owned()))
     }
 
-    fn wait_reading_stdout(mut self) -> Result<(ExitStatus, Vec<u8>, String)> {
+    fn wait_reading_stdout(
+        mut self,
+        max_stdout_bytes: usize,
+    ) -> Result<(ExitStatus, Vec<u8>, String)> {
         let stdout_handle = self.take_stdout();
-        let mut stdout = Vec::new();
-        if let Some(mut handle) = stdout_handle {
-            handle
-                .read_to_end(&mut stdout)
-                .context("reading managed child stdout")?;
-        }
+        let stdout = match stdout_handle {
+            Some(handle) => aos_core::io::read_bounded(handle, max_stdout_bytes)
+                .context("reading managed child stdout")?,
+            None => Vec::new(),
+        };
         let (status, stderr) = self.wait_and_drain_stderr()?;
         Ok((status, stdout, stderr))
     }
@@ -329,18 +339,18 @@ impl NarDumpPipeline {
     ///
     /// Both `nix-store --dump` and any compressor subprocess run in isolated
     /// process groups with drop-time cleanup, and both exit statuses are
-    /// verified.
+    /// verified. Collected output is bounded at [`MAX_IN_MEMORY_NAR_BYTES`];
+    /// stream larger store paths with [`Self::spawn_stdout`].
     ///
     /// # Errors
     ///
-    /// Returns an error if spawning fails or either subprocess exits non-zero.
+    /// Returns an error if spawning fails, if the collected output exceeds
+    /// [`MAX_IN_MEMORY_NAR_BYTES`], or if either subprocess exits non-zero.
     pub fn dump_compressed(self, compression: NarDumpCompression) -> Result<Vec<u8>> {
         match compression {
             NarDumpCompression::None => {
                 let mut stream = self.spawn_stdout()?;
-                let mut out = Vec::new();
-                stream
-                    .read_to_end(&mut out)
+                let out = aos_core::io::read_bounded(&mut stream, MAX_IN_MEMORY_NAR_BYTES)
                     .context("reading uncompressed NAR stream")?;
                 stream.finish()?;
                 Ok(out)
@@ -373,7 +383,8 @@ impl NarDumpPipeline {
             .stderr(Stdio::piped());
         let comp = ManagedChild::spawn(&mut comp_cmd, &format!("{program} compressor"))?;
 
-        let (comp_status, comp_stdout, comp_stderr) = comp.wait_reading_stdout()?;
+        let (comp_status, comp_stdout, comp_stderr) =
+            comp.wait_reading_stdout(MAX_IN_MEMORY_NAR_BYTES)?;
         let (dump_status, dump_stderr) = dump.wait_and_drain_stderr()?;
 
         if !dump_status.success() {
@@ -452,10 +463,36 @@ mod tests {
         .stderr(Stdio::piped());
 
         let child = ManagedChild::spawn(&mut cmd, "stderr-stress").unwrap();
-        let (status, stdout, stderr) = child.wait_reading_stdout().unwrap();
+        let (status, stdout, stderr) = child.wait_reading_stdout(MAX_IN_MEMORY_NAR_BYTES).unwrap();
 
         assert!(status.success());
         assert_eq!(stdout, b"done");
         assert_eq!(stderr.len(), MAX_STDERR_BYTES);
+    }
+
+    #[test]
+    fn managed_child_rejects_oversized_stdout_and_reaps_child() {
+        let Some(shell) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("sh"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            return;
+        };
+
+        let mut cmd = Command::new(shell);
+        cmd.args(["-c", "printf '0123456789abcdef'"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let child = ManagedChild::spawn(&mut cmd, "stdout-limit").unwrap();
+        let err = child.wait_reading_stdout(8).unwrap_err();
+        let bounded = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<aos_core::io::BoundedReadError>());
+        assert!(matches!(
+            bounded,
+            Some(aos_core::io::BoundedReadError::ExceedsLimit { limit: 8 })
+        ));
     }
 }

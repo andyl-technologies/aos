@@ -88,7 +88,7 @@ fn validate_host_credential_custody(path: &Path, root: &Path, check_mount: bool)
     if check_mount {
         let fs_info = statfs(root)
             .with_context(|| format!("statfs host credential root {}", root.display()))?;
-        let fs_type = i64::from(fs_info.f_type);
+        let fs_type = fs_info.f_type;
         ensure!(
             fs_type == RAMFS_MAGIC || fs_type == TMPFS_MAGIC,
             "host credential root is not backed by ramfs or tmpfs"

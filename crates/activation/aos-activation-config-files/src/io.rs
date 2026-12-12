@@ -4,8 +4,7 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
 
-use anyhow::{Context as _, Result, ensure};
-use rustix::fs::{Mode, OFlags, openat};
+use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) fn digest(contents: &[u8]) -> String {
@@ -49,22 +48,12 @@ pub(crate) fn mode(value: &str) -> Result<u32> {
 }
 
 pub(crate) fn regular(path: &Path) -> Result<Option<File>> {
-    let descriptor = match openat(
-        rustix::fs::CWD,
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(file) => file,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error).context("opening owned resource without following links"),
-    };
-    let file = File::from(descriptor);
-    ensure!(
-        file.metadata()?.is_file(),
-        "owned resource is not a regular file"
-    );
-    Ok(Some(file))
+    match aos_fs::open_regular_nofollow(path, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(aos_fs::FsError::NotRegularFile) => bail!("owned resource is not a regular file"),
+        Err(error) => Err(error).context("opening owned resource without following links"),
+    }
 }
 
 pub(crate) fn read_digest(path: &Path) -> Result<Option<String>> {

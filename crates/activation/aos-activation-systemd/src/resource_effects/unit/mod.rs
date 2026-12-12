@@ -17,6 +17,7 @@ mod resource_group;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -155,7 +156,9 @@ async fn verify_image_alias_context(
         )?;
     }
 
-    let initial_image = if previous.is_none() && action != "remove" && invocation.action == Action::Apply
+    let initial_image = if previous.is_none()
+        && action != "remove"
+        && invocation.action == Action::Apply
     {
         group
             .map(|input| {
@@ -167,9 +170,7 @@ async fn verify_image_alias_context(
         None
     };
 
-    if initial_image.is_some()
-        || previous.is_some_and(|owned_state| owned_state.image.is_some())
-    {
+    if initial_image.is_some() || previous.is_some_and(|owned_state| owned_state.image.is_some()) {
         image_manager_owned(manager, desired).await?;
     }
 
@@ -185,7 +186,7 @@ async fn execute_remove(
 ) -> Result<Value> {
     let Some(owned_state) = previous else {
         ensure!(
-            read_regular(&unit_path(desired), 262_144)?.is_none() && !check_link(desired)?,
+            read_regular(&unit_path(desired), 262_144)?.is_none() && !check_link(desired).await?,
             "resource exists without ownership record"
         );
         ensure!(
@@ -196,7 +197,7 @@ async fn execute_remove(
     };
 
     if let Some(image) = &owned_state.image {
-        let enabled = check_link(desired)?;
+        let enabled = check_link(desired).await?;
         let identity = image_manager_owned(manager, desired).await?;
         let job = manager.stop_unit_exact(&desired.unit, &identity).await?;
         ensure!(job.result.is_done(), "image group stop failed");
@@ -208,14 +209,14 @@ async fn execute_remove(
             resource_group::read_member,
         )? || owned_file(desired)?
         {
-            fs::remove_file(unit_path(desired))?;
+            tokio::fs::remove_file(unit_path(desired)).await?;
         }
         if enabled {
-            fs::remove_file(link_path(desired))?;
+            tokio::fs::remove_file(link_path(desired)).await?;
         }
         sync_directory(Path::new(UNIT_ROOT))?;
         manager.daemon_reload().await?;
-        fs::remove_file(path)?;
+        tokio::fs::remove_file(path).await?;
         return Ok(json!({}));
     }
 
@@ -223,7 +224,7 @@ async fn execute_remove(
         retire(manager, retiring).await?;
     }
     retire(manager, &owned_state.desired).await?;
-    fs::remove_file(path)?;
+    tokio::fs::remove_file(path).await?;
     Ok(json!({}))
 }
 
@@ -253,7 +254,7 @@ async fn prepare_owned_state(
             if initial_image.is_none() {
                 ensure!(
                     read_regular(&unit_path(desired), 262_144)?.is_none()
-                        && !check_link(desired)?,
+                        && !check_link(desired).await?,
                     "resource name is already owned"
                 );
                 ensure!(
@@ -261,7 +262,10 @@ async fn prepare_owned_state(
                     "manager resource is already owned"
                 );
             } else {
-                ensure!(!check_link(desired)?, "image group has unowned enablement");
+                ensure!(
+                    !check_link(desired).await?,
+                    "image group has unowned enablement"
+                );
             }
             Ok(OwnedState {
                 owner: invocation.id.clone(),
@@ -293,7 +297,7 @@ async fn converge_unit(
     {
         // The adopted alias is recorded durably before the alias disappears. A crash
         // in this gap is recoverable; installing uses no-clobber below.
-        fs::remove_file(unit_path(desired))?;
+        tokio::fs::remove_file(unit_path(desired)).await?;
         sync_directory(Path::new(UNIT_ROOT))?;
     }
     if let Some(retiring) = &owned_state.retiring {
@@ -312,16 +316,13 @@ async fn converge_unit(
         )?;
     }
 
-    let enabled = check_link(desired)?;
+    let enabled = check_link(desired).await?;
     if desired.enabled && !enabled {
-        fs::create_dir_all(
-            link_path(desired)
-                .parent()
-                .context("link parent missing")?,
-        )?;
-        std::os::unix::fs::symlink(unit_path(desired), link_path(desired))?;
+        tokio::fs::create_dir_all(link_path(desired).parent().context("link parent missing")?)
+            .await?;
+        tokio::fs::symlink(unit_path(desired), link_path(desired)).await?;
     } else if !desired.enabled && enabled {
-        fs::remove_file(link_path(desired))?;
+        tokio::fs::remove_file(link_path(desired)).await?;
     }
 
     manager.daemon_reload().await?;
