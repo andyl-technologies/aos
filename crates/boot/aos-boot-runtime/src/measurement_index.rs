@@ -41,10 +41,16 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
         {
             (openssl, public_key)
         }
-        [openssl_flag, openssl, objcopy_flag, _objcopy, key_flag, public_key]
-            if openssl_flag == "--openssl"
-                && objcopy_flag == "--objcopy"
-                && key_flag == "--pcr-public-key" =>
+        [
+            openssl_flag,
+            openssl,
+            objcopy_flag,
+            _objcopy,
+            key_flag,
+            public_key,
+        ] if openssl_flag == "--openssl"
+            && objcopy_flag == "--objcopy"
+            && key_flag == "--pcr-public-key" =>
         {
             (openssl, public_key)
         }
@@ -151,14 +157,10 @@ fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
         .prefix("boot-measurements-")
         .tempdir_in("/run/aos")?;
     let captured = stage.path().join("uki.efi");
-    let source = rustix::fs::open(
-        &live_uki,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?;
-    let source = fs::File::from(source);
+    let source = aos_fs::open_regular_nofollow(&live_uki, false)
+        .context("signed UKI is not a bounded regular file")?;
     ensure!(
-        source.metadata()?.is_file() && source.metadata()?.len() <= 512 * 1024 * 1024,
+        source.metadata()?.len() <= 512 * 1024 * 1024,
         "signed UKI is not a bounded regular file"
     );
     let mut captured_file = fs::OpenOptions::new()
@@ -176,8 +178,8 @@ fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
         "signed measurement belongs to a different boot artifact"
     );
 
-    let cmdline = read_uki_text(&captured, "cmdline")
-        .context("extracting signed UKI command line failed")?;
+    let cmdline =
+        read_uki_text(&captured, "cmdline").context("extracting signed UKI command line failed")?;
     let root_hash = unique_parameter(&cmdline, "roothash")?;
     if let Some(root_hash) = &root_hash {
         ensure!(
@@ -235,7 +237,12 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn validate_boot_mount() -> Result<()> {
-    let metadata: BootStorageMetadata = serde_json::from_slice(&fs::read(BOOT_STORAGE_METADATA)?)?;
+    let bytes = aos_fs::read_regular(
+        Path::new(BOOT_STORAGE_METADATA),
+        aos_fs::RegularReadOptions::follow(64 * 1024),
+    )
+    .with_context(|| format!("reading {BOOT_STORAGE_METADATA}"))?;
+    let metadata: BootStorageMetadata = serde_json::from_slice(&bytes)?;
     ensure!(
         !metadata.esp_devices.is_empty(),
         "boot storage metadata has no ESP devices"

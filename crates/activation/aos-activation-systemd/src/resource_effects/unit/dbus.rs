@@ -27,12 +27,13 @@ pub(super) fn owned_file_at(path: &Path, definition: &Definition) -> Result<bool
     }
 }
 
-pub(super) fn check_link(definition: &Definition) -> Result<bool> {
-    match fs::symlink_metadata(link_path(definition)) {
+pub(super) async fn check_link(definition: &Definition) -> Result<bool> {
+    let link = link_path(definition);
+    match tokio::fs::symlink_metadata(&link).await {
         Ok(metadata) => {
             ensure!(
                 metadata.file_type().is_symlink()
-                    && fs::read_link(link_path(definition))? == unit_path(definition),
+                    && tokio::fs::read_link(&link).await? == unit_path(definition),
                 "enablement link is foreign"
             );
             Ok(true)
@@ -98,7 +99,7 @@ pub(super) async fn image_manager_owned(
 pub(super) async fn retire(manager: &PinnedSystemdManager, definition: &Definition) -> Result<()> {
     if !owned_file(definition)? {
         ensure!(
-            !check_link(definition)?,
+            !check_link(definition).await?,
             "owned unit disappeared while enablement remains"
         );
         if manager_absent(manager, definition).await? {
@@ -137,10 +138,10 @@ pub(super) async fn retire(manager: &PinnedSystemdManager, definition: &Definiti
             job.result.label()
         );
     }
-    if check_link(definition)? {
-        fs::remove_file(link_path(definition))?;
+    if check_link(definition).await? {
+        tokio::fs::remove_file(link_path(definition)).await?;
     }
-    fs::remove_file(unit_path(definition))?;
+    tokio::fs::remove_file(unit_path(definition)).await?;
     manager.daemon_reload().await?;
     Ok(())
 }

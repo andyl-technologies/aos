@@ -6,13 +6,13 @@
 //! the normal journal admission and NAR checks remain authoritative.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -161,17 +161,18 @@ fn preserve_with(
                 aos_core::io::LimitedWriter::new(&mut temporary, COMPRESSED_BYTES),
                 9,
             )?;
-            let bytes = io::copy(&mut input.take(EXPORT_BYTES + 1), &mut encoder).map_err(|err| {
-                if err
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<aos_core::io::LimitExceeded>())
-                    .is_some()
-                {
-                    anyhow::anyhow!("retained initrd transport exceeds its compressed bound")
-                } else {
-                    err.into()
-                }
-            })?;
+            let bytes =
+                io::copy(&mut input.take(EXPORT_BYTES + 1), &mut encoder).map_err(|err| {
+                    if err
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<aos_core::io::LimitExceeded>())
+                        .is_some()
+                    {
+                        anyhow::anyhow!("retained initrd transport exceeds its compressed bound")
+                    } else {
+                        err.into()
+                    }
+                })?;
             ensure!(
                 bytes <= EXPORT_BYTES,
                 "retained initrd export exceeds its expansion bound"
@@ -288,14 +289,19 @@ fn restore_with(command: &mut Command, state_directory: &Path) -> Result<()> {
     let status = child.wait()?;
     transfer?;
     ensure!(status.success(), "retained initrd store import failed");
-    ensure!(
-        output.metadata()?.len() <= MANIFEST_BYTES,
-        "store import returned an oversized inventory"
-    );
     let mut output = output;
     output.seek(SeekFrom::Start(0))?;
-    let mut listing = String::new();
-    output.read_to_string(&mut listing)?;
+    let max_manifest_bytes = usize::try_from(MANIFEST_BYTES).unwrap_or(usize::MAX);
+    let listing_bytes = aos_core::io::read_bounded(&mut output, max_manifest_bytes).map_err(
+        |error| match error {
+            aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("store import returned an oversized inventory")
+            }
+            aos_core::io::BoundedReadError::Io(source) => source.into(),
+        },
+    )?;
+    let listing =
+        String::from_utf8(listing_bytes).context("store import inventory is not valid UTF-8")?;
     let imported = listing.lines().map(PathBuf::from).collect::<BTreeSet<_>>();
     ensure!(
         imported == manifest.roots,
@@ -355,22 +361,21 @@ fn read_manifest(directory: &Path) -> Result<Option<Manifest>> {
         ),
     }
     let path = directory.join(MANIFEST);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+    let max_manifest_bytes = usize::try_from(MANIFEST_BYTES).unwrap_or(usize::MAX);
+    let bytes = match aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(max_manifest_bytes),
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(aos_fs::FsError::NotRegularFile) => {
+            bail!("retained store manifest is not a regular file");
+        }
+        Err(aos_fs::FsError::ExceedsLimit { .. }) => {
+            bail!("retained store manifest exceeds its bound");
+        }
         Err(error) => return Err(error.into()),
-        Ok(metadata) => ensure!(
-            metadata.is_file(),
-            "retained store manifest is not a regular file"
-        ),
-    }
-    let mut bytes = Vec::new();
-    regular_file(&path)?
-        .take(MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MANIFEST_BYTES,
-        "retained store manifest exceeds its bound"
-    );
+    };
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(
         manifest.schema == "aos.initrd-retained-store",
@@ -390,15 +395,12 @@ fn read_manifest(directory: &Path) -> Result<Option<Manifest>> {
 }
 
 fn regular_file(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "retained store object is not a regular file"
-    );
-    Ok(file)
+    aos_fs::open_regular_nofollow(path, false).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => {
+            anyhow::anyhow!("retained store object is not a regular file")
+        }
+        other => other.into(),
+    })
 }
 
 fn payload_path(directory: &Path, payload: &Payload) -> Result<PathBuf> {

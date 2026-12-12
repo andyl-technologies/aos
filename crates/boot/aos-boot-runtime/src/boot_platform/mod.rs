@@ -40,13 +40,14 @@ use selection::{
     exhausted_candidate_boot, resolve_candidate_entry, running_entry, selected_entry,
     selection_observation, validate_clean_running_boot,
 };
-use storage::{
-    physical_release_observed, release_payloads, retain_payloads, storage_observation,
-};
+use storage::{physical_release_observed, release_payloads, retain_payloads, storage_observation};
 
 const RETENTION_ROOT: &str = "rollout-retention";
 const BOOT_ARTIFACT_CONTRACT: &str = "contract.json";
-const MAX_BOOT_ARTIFACT_CONTRACT_BYTES: u64 = 64 * 1024;
+const MAX_BOOT_ARTIFACT_CONTRACT_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_IMAGE_STATE_BYTES: usize = 1024 * 1024;
+const MAX_UKI_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BootPlatformRole {
@@ -316,7 +317,6 @@ fn value<T: Serialize>(value: &T) -> Result<serde_json::Value> {
     serde_json::to_value(value).map_err(Into::into)
 }
 
-
 fn apply(
     role: BootPlatformRole,
     observation_schema: &str,
@@ -414,7 +414,6 @@ fn apply(
     }
 }
 
-
 fn success_observation(
     observation_schema: &str,
     rollout: &RolloutRequest,
@@ -431,7 +430,6 @@ fn success_observation(
         entry: Some(running),
     })
 }
-
 
 fn immutable_store_root(path: &Path, label: &str) -> Result<PathBuf> {
     ensure!(
@@ -460,27 +458,27 @@ fn boot_artifact_contract(identity: &ImageIdentity) -> Result<(PathBuf, BootArti
         "boot artifact contract",
     )?;
     let path = root.join(BOOT_ARTIFACT_CONTRACT);
-    let metadata =
-        fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "boot artifact contract document is not a regular file"
-    );
-    ensure!(
-        metadata.len() <= MAX_BOOT_ARTIFACT_CONTRACT_BYTES,
-        "boot artifact contract document exceeds its size bound"
-    );
-    let contract: BootArtifactContract = serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
-    )
-    .with_context(|| format!("decoding {}", path.display()))?;
+    let bytes = match aos_fs::read_regular(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_BOOT_ARTIFACT_CONTRACT_BYTES),
+    ) {
+        Ok(bytes) => bytes,
+        Err(aos_fs::FsError::NotRegularFile) => {
+            bail!("boot artifact contract document is not a regular file");
+        }
+        Err(aos_fs::FsError::ExceedsLimit { .. }) => {
+            bail!("boot artifact contract document exceeds its size bound");
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let contract: BootArtifactContract =
+        serde_json::from_slice(&bytes).with_context(|| format!("decoding {}", path.display()))?;
     ensure!(
         contract.schema == "aos.systemd.boot-artifact-contract/v1",
         "unsupported systemd boot artifact contract"
     );
     Ok((root, contract))
 }
-
 
 fn validate_rollout(request: &RolloutRequest) -> Result<()> {
     ensure!(
@@ -493,8 +491,12 @@ fn validate_rollout(request: &RolloutRequest) -> Result<()> {
 
 fn image_state() -> Result<ImageState> {
     let path = Path::new(IMAGE_PROFILE).join("state.json");
-    serde_json::from_slice(&fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
-        .context("decoding image generation state")
+    let bytes = aos_fs::read_regular(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_IMAGE_STATE_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&bytes).context("decoding image generation state")
 }
 
 fn generation_for<'a>(
@@ -573,7 +575,6 @@ fn installed_entry(identity: &ImageIdentity) -> Result<String> {
     Ok(matches.remove(0))
 }
 
-
 fn safe_entry_path(value: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     let components = path.components().collect::<Vec<_>>();
@@ -624,12 +625,10 @@ fn stable_entry(entry: &str) -> Result<String> {
     Ok(format!("{stable}.efi"))
 }
 
-
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(0o600))
         .with_context(|| format!("atomically writing boot platform file {}", path.display()))
 }
-
 
 fn now_millis() -> Result<u64> {
     let elapsed = SystemTime::now()
@@ -642,7 +641,6 @@ fn sync_parent(path: &Path) -> Result<()> {
     aos_fs::sync_parent(path)
         .with_context(|| format!("syncing parent directory of {}", path.display()))
 }
-
 
 fn run(executable: &Path, arguments: &[&str], action: &str) -> Result<()> {
     let status = Command::new(executable)
