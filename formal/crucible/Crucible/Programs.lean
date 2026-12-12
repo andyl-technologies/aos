@@ -79,11 +79,11 @@ structure Program where
 under `vectors/`. -/
 def modelCommands : List String :=
   ["authority", "campaign", "cnp", "codecs-exec", "control", "control-lifecycle",
-   "crypto-blake3", "debug-gateway", "devices", "fault-arena", "fault-signal",
-   "guidance", "node-contract", "order-key", "ram-merkle-exec", "ram-paging",
-   "ram-tracker", "rng-domain", "rng-exec", "rr-boundary", "scheduler", "shmem",
-   "spsc-ring", "store", "temporal-graph", "time-grid", "topology", "trace-profile",
-   "triggers", "vm-lifecycle", "workload"]
+   "crypto-blake3", "debug-gateway", "device-exec", "devices", "fault-arena",
+   "fault-signal", "guidance", "node-contract", "order-key", "ram-merkle-exec",
+   "ram-paging", "ram-tracker", "rng-domain", "rng-exec", "rr-boundary",
+   "scheduler", "shmem", "spsc-ring", "store", "temporal-graph", "time-grid",
+   "topology", "trace-profile", "triggers", "vm-lifecycle", "workload"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -146,14 +146,15 @@ def crucibleQemuHost : Program where
   modules :=
     ["Crucible.Codec.Cbor", "Crucible.Core.Order", "Crucible.Core.Time", "Crucible.Core.Trace",
      "Crucible.Crypto.Blake3",
-     "Crucible.Device.Block", "Crucible.Device.IoCore", "Crucible.Device.NetLink",
-     "Crucible.Device.Ninep", "Crucible.NodeContract", "Crucible.Protocol.Control",
+     "Crucible.Device.Block", "Crucible.Device.BlockExec", "Crucible.Device.IoCore",
+     "Crucible.Device.NetLink", "Crucible.Device.NetLinkExec", "Crucible.Device.Ninep",
+     "Crucible.Device.NinepExec", "Crucible.NodeContract", "Crucible.Protocol.Control",
      "Crucible.Protocol.FaultArena", "Crucible.Protocol.Shmem",
      "Crucible.Protocol.SpscRing", "Crucible.Ram", "Crucible.Ram.MerkleExec",
      "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.IdlePlan",
      "Crucible.Vm.RamPaging", "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary"]
   vectors :=
-    ["control-lifecycle", "devices", "fault-arena", "node-contract", "order-key",
+    ["control-lifecycle", "device-exec", "devices", "fault-arena", "node-contract", "order-key",
      "ram-merkle-exec", "ram-paging", "ram-tracker", "rr-boundary", "shmem", "spsc-ring",
      "time-grid", "trace-profile", "vm-lifecycle"]
   denied :=
@@ -170,8 +171,9 @@ def crucibleEngine : Program where
      "Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
      "Crucible.Core.RngExec", "Crucible.Core.Time", "Crucible.Core.Trace",
      "Crucible.Crypto.Blake3", "Crucible.Crypto.StableHasher",
-     "Crucible.Device.Block", "Crucible.Device.IoCore", "Crucible.Device.NetLink",
-     "Crucible.Device.Ninep",
+     "Crucible.Device.Block", "Crucible.Device.BlockExec", "Crucible.Device.IoCore",
+     "Crucible.Device.NetLink", "Crucible.Device.NetLinkExec", "Crucible.Device.Ninep",
+     "Crucible.Device.NinepExec",
      "Crucible.Engine.FaultSignal.Binding2PC", "Crucible.Engine.FaultSignal.Evaluator",
      "Crucible.Engine.FaultSignal.MirroredSink", "Crucible.Engine.FaultSignal.ReplayMode",
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
@@ -186,8 +188,8 @@ def crucibleEngine : Program where
      "Crucible.NodeContract", "Crucible.Ram.MerkleExec",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["campaign", "codecs-exec", "crypto-blake3", "devices", "fault-signal", "guidance",
-     "node-contract", "order-key", "ram-merkle-exec", "rng-domain", "rng-exec",
+    ["campaign", "codecs-exec", "crypto-blake3", "device-exec", "devices", "fault-signal",
+     "guidance", "node-contract", "order-key", "ram-merkle-exec", "rng-domain", "rng-exec",
      "scheduler", "temporal-graph", "time-grid", "topology", "trace-profile",
      "triggers", "workload"]
   denied :=
