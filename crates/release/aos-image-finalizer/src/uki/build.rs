@@ -17,6 +17,7 @@ use aos_release_format::signing::{
 
 use crate::assembly::UnsignedImageAssemblyV1;
 use crate::input::digest_regular_file;
+use crate::io_util::path_text;
 use crate::pcr::{
     PcrSections, SignedPcrPolicyV1, UkiMeasurementSpec, UkiMeasurementV1, sign_pcr_policy,
     sign_uki_measurement,
@@ -342,9 +343,4 @@ pub(super) fn mebibytes(value: u64) -> Result<u64> {
     value
         .checked_mul(1024 * 1024)
         .context("EFI artifact byte budget overflow")
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("EFI finalizer path is not UTF-8"))
 }

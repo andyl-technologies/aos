@@ -10,12 +10,16 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::io_util::{files_equal_bytes_async, path_text, read_chunk_or_eof, write_new_async};
 use crate::tools::PinnedTool;
 
 const MODULE_SIGNATURE_MAGIC: &[u8] = b"~Module signature appended~\n";
 const MODULE_SIGNATURE_HEADER_BYTES: usize = 12;
 const PKCS7_ID_TYPE: u8 = 2;
 const MAX_PKCS7_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MODULE_TRAILER_BYTES: usize =
+    MAX_PKCS7_BYTES + 255 + 255 + MODULE_SIGNATURE_HEADER_BYTES + MODULE_SIGNATURE_MAGIC.len();
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Verifies a provider-produced signed module against its exact predecessor.
 ///
@@ -31,20 +35,16 @@ pub async fn verify_signed_module(
     openssl: &PinnedTool,
     scratch: &Path,
 ) -> Result<()> {
-    let unsigned_bytes = tokio::fs::read(unsigned)
-        .await
-        .with_context(|| format!("reading unsigned module {}", unsigned.display()))?;
-    let signed_bytes = tokio::fs::read(signed)
-        .await
-        .with_context(|| format!("reading signed module {}", signed.display()))?;
-    if !signed_bytes.starts_with(&unsigned_bytes) {
-        bail!("module signer changed bytes preceding the appended signature");
-    }
-    let pkcs7 = appended_pkcs7(&signed_bytes, unsigned_bytes.len())?;
+    let unsigned_owned = unsigned.to_path_buf();
+    let signed_owned = signed.to_path_buf();
+    let pkcs7 =
+        tokio::task::spawn_blocking(move || extract_appended_pkcs7(&unsigned_owned, &signed_owned))
+            .await
+            .context("joining module signature extraction worker")??;
 
     let signature_path = scratch.join("module-signature.der");
     let verified_path = scratch.join("verified-module-content");
-    tokio::fs::write(&signature_path, pkcs7).await?;
+    write_new_async(&signature_path, pkcs7).await?;
     let _ = openssl
         .run(
             [
@@ -67,12 +67,58 @@ pub async fn verify_signed_module(
             0,
         )
         .await?;
-    if tokio::fs::read(&verified_path).await? != unsigned_bytes {
+    if !files_equal_bytes_async(&verified_path, unsigned).await? {
         bail!("OpenSSL recovered content differs from the unsigned module");
     }
     tokio::fs::remove_file(signature_path).await?;
     tokio::fs::remove_file(verified_path).await?;
     Ok(())
+}
+
+fn extract_appended_pkcs7(unsigned: &Path, signed: &Path) -> Result<Vec<u8>> {
+    let mut unsigned_file = aos_fs::open_regular_nofollow(unsigned, false)
+        .with_context(|| format!("opening unsigned module {}", unsigned.display()))?;
+    let mut signed_file = aos_fs::open_regular_nofollow(signed, false)
+        .with_context(|| format!("opening signed module {}", signed.display()))?;
+
+    let unsigned_len = unsigned_file
+        .metadata()
+        .with_context(|| format!("inspecting unsigned module {}", unsigned.display()))?
+        .len();
+    let signed_len = signed_file
+        .metadata()
+        .with_context(|| format!("inspecting signed module {}", signed.display()))?
+        .len();
+    if signed_len < unsigned_len {
+        bail!("module signer changed bytes preceding the appended signature");
+    }
+    let trailer_len = signed_len - unsigned_len;
+    if trailer_len > MAX_MODULE_TRAILER_BYTES as u64 {
+        bail!("module PKCS#7 signature is empty or oversized");
+    }
+
+    let mut unsigned_buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut signed_buf = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut remaining = unsigned_len;
+    while remaining > 0 {
+        let to_read =
+            usize::try_from(remaining.min(STREAM_CHUNK_BYTES as u64)).unwrap_or(STREAM_CHUNK_BYTES);
+        let unsigned_read = read_chunk_or_eof(&mut unsigned_file, &mut unsigned_buf[..to_read])
+            .with_context(|| format!("reading unsigned module {}", unsigned.display()))?;
+        let signed_read = read_chunk_or_eof(&mut signed_file, &mut signed_buf[..to_read])
+            .with_context(|| format!("reading signed module {}", signed.display()))?;
+        if unsigned_read != to_read
+            || signed_read != to_read
+            || unsigned_buf[..to_read] != signed_buf[..to_read]
+        {
+            bail!("module signer changed bytes preceding the appended signature");
+        }
+        remaining -= to_read as u64;
+    }
+
+    let trailer = aos_fs::read_bounded(&mut signed_file, MAX_MODULE_TRAILER_BYTES)
+        .with_context(|| format!("reading signed module trailer {}", signed.display()))?;
+    Ok(appended_pkcs7(&trailer, 0)?.to_vec())
 }
 
 fn appended_pkcs7(bytes: &[u8], unsigned_length: usize) -> Result<&[u8]> {
@@ -113,11 +159,6 @@ fn appended_pkcs7(bytes: &[u8], unsigned_length: usize) -> Result<&[u8]> {
         .and_then(|offset| offset.checked_add(key_id_length))
         .context("module signature offset overflow")?;
     Ok(&bytes[signature_start..header_start])
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("module verification path is not UTF-8"))
 }
 
 #[cfg(test)]

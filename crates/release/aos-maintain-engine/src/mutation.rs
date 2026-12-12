@@ -259,7 +259,7 @@ fn key_path(entry: &KeyValue) -> Result<Vec<String>> {
         .collect()
 }
 
-fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
+pub(crate) fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
     let string = Str::cast(node.clone())?;
     match string.parts().as_slice() {
         [StrPart::Literal(value)] => Some(value.to_string()),

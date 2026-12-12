@@ -15,6 +15,7 @@ use serde::Serialize;
 use crate::assembly::UnsignedImageAssemblyV1;
 use crate::filesystem::{extract_initrd, rebuild_initrd};
 use crate::input::{digest_regular_file, verified_tool};
+use crate::io_util::{path_text, write_new_async};
 use crate::request::{ImageRequestAuthorizer, ImageSigningIntent, verify_intent};
 use crate::signer::ImageSigner;
 use crate::tools::PinnedTool;
@@ -152,7 +153,8 @@ pub async fn finalize_recovery(
             },
         },
     };
-    tokio::fs::write(&manifest_path, canonical::to_vec(&manifest)?).await?;
+    let manifest_bytes = canonical::to_vec(&manifest)?;
+    write_new_async(&manifest_path, manifest_bytes.clone()).await?;
     let (_, payload_digest) = digest_regular_file_async(&manifest_path).await?;
     let intent = ImageSigningIntent {
         assembly_policy_id: &assembly.signer_roles.secure_boot,
@@ -180,7 +182,7 @@ pub async fn finalize_recovery(
         bail!("recovery manifest signature is empty or oversized");
     }
     let signature_path = output.join("slot-manifest.json.sig");
-    tokio::fs::write(&signature_path, signature).await?;
+    write_new_async(&signature_path, signature.clone()).await?;
     verify_manifest_signature(
         &manifest_path,
         &signature_path,
@@ -230,14 +232,14 @@ pub async fn finalize_recovery(
         {
             bail!("unsigned recovery initrd unexpectedly contains release-time manifest data");
         }
-        tokio::fs::copy(
-            &manifest_path,
-            manifest_directory.join("slot-manifest.json"),
+        write_new_async(
+            &manifest_directory.join("slot-manifest.json"),
+            manifest_bytes.clone(),
         )
         .await?;
-        tokio::fs::copy(
-            &signature_path,
-            manifest_directory.join("slot-manifest.json.sig"),
+        write_new_async(
+            &manifest_directory.join("slot-manifest.json.sig"),
+            signature.clone(),
         )
         .await?;
         let rebuild_scratch = operation.join("rebuild");
@@ -299,9 +301,4 @@ async fn digest_regular_file_async(path: &Path) -> Result<(u64, Sha256Digest)> {
     tokio::task::spawn_blocking(move || digest_regular_file(&owned))
         .await
         .context("joining file digest task")?
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("recovery finalizer path is not UTF-8"))
 }

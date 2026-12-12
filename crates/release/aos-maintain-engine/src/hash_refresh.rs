@@ -17,10 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_nix::drv::parse_drv_for_fod;
 use aos_nix::{NixCli, aos_nix_env};
 use aos_package_maintenance::envelope::InventoryEnvelopeV1;
-use rnix::StrPart;
-use rnix::types::{
-    Apply, AttrSet, EntryHolder as _, Ident, Str, TokenWrapper as _, TypedNode as _,
-};
+use rnix::types::{Apply, AttrSet, EntryHolder as _, Ident, TokenWrapper as _, TypedNode as _};
 
 use super::materialize::parse_hash_mismatch;
 
@@ -459,13 +456,7 @@ fn hash_locations(source: &str) -> Result<Vec<HashLocation>> {
     Ok(locations)
 }
 
-fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
-    let string = Str::cast(node.clone())?;
-    match string.parts().as_slice() {
-        [StrPart::Literal(value)] => Some(value.to_string()),
-        _ => None,
-    }
-}
+use super::mutation::string_literal;
 
 fn valid_sha256(value: &str) -> bool {
     if let Some(encoded) = value.strip_prefix("sha256-") {

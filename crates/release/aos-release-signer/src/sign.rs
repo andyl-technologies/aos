@@ -21,9 +21,9 @@ use ed25519_dalek::Signer as _;
 use ssh_key::{HashAlg, LineEnding};
 
 use crate::config::SignerConfigV1;
-use aos_release_format::signing::exchange::ExchangeRequest;
 use crate::image;
 use crate::keys::LoadedKey;
+use aos_release_format::signing::exchange::ExchangeRequest;
 
 /// Exact response schema identifier expected by the coordinator.
 pub const RESPONSE_SCHEMA_V1: &str = "aos.release.signature-response/v1";

@@ -9,7 +9,6 @@ mod verify;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -350,6 +349,25 @@ fn mutation_owner(unit: &PackageUpdateUnitPlan) -> Result<&str> {
         .ok_or_else(|| anyhow::anyhow!("plan has no package-contract owner"))
 }
 
+const MAX_OWNER_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_owner_file(path: &Path, owner: &str) -> Result<(u32, Vec<u8>)> {
+    let mut file = aos_fs::open_regular_nofollow(path, false).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => {
+            anyhow::anyhow!("package owner {owner} is not a regular non-symlink file")
+        }
+        other => anyhow::Error::new(other).context(format!("inspecting package owner {owner}")),
+    })?;
+    let mode = file
+        .metadata()
+        .with_context(|| format!("inspecting package owner {owner}"))?
+        .permissions()
+        .mode();
+    let bytes = aos_fs::read_bounded(&mut file, MAX_OWNER_FILE_BYTES)
+        .with_context(|| format!("reading package owner {owner}"))?;
+    Ok((mode, bytes))
+}
+
 fn capture_owner_files(
     root: &Path,
     mutations: &[SemanticMutation],
@@ -361,13 +379,8 @@ fn capture_owner_files(
         .collect::<BTreeSet<_>>()
     {
         let path = root.join(owner);
-        let metadata = path
-            .symlink_metadata()
-            .with_context(|| format!("inspecting package owner {owner}"))?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            bail!("package owner {owner} is not a regular non-symlink file");
-        }
-        output.push((path.clone(), metadata.permissions().mode(), fs::read(path)?));
+        let (mode, bytes) = read_owner_file(&path, owner)?;
+        output.push((path, mode, bytes));
     }
     Ok(output)
 }
@@ -398,20 +411,15 @@ fn apply_mutations(root: &Path, unit_id: &str, mutations: &[SemanticMutation]) -
     let mut staged = Vec::with_capacity(by_owner.len());
     for (owner, owner_mutations) in by_owner {
         let path = root.join(owner);
-        let metadata = path
-            .symlink_metadata()
-            .with_context(|| format!("inspecting package owner {owner}"))?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            bail!("package owner {owner} is not a regular non-symlink file");
-        }
-        let original =
-            fs::read_to_string(&path).with_context(|| format!("reading package owner {owner}"))?;
+        let (mode, original_bytes) = read_owner_file(&path, owner)?;
+        let original = String::from_utf8(original_bytes)
+            .with_context(|| format!("reading package owner {owner}"))?;
         let updated = mutation::apply(&original, unit_id, &owner_mutations)?;
         let (status, formatted) = alejandra::format::in_memory(owner.to_string(), updated);
         if let alejandra::format::Status::Error(error) = status {
             bail!("formatting package owner {owner} failed: {error}")
         }
-        staged.push((path, metadata.permissions().mode(), original, formatted));
+        staged.push((path, mode, original, formatted));
     }
 
     for (replaced, (path, mode, _, formatted)) in staged.iter().enumerate() {

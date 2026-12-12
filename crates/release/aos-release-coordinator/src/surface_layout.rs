@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -38,6 +39,10 @@ const PLAN_MEMBER: &str = "release-plan.json";
 
 /// Upper bound on one narinfo read while deriving NAR surface paths.
 const MAX_NARINFO_BYTES: usize = 1024 * 1024;
+
+/// Chunk size used when streaming byte-equality checks between overlay and
+/// projected surface files.
+const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// One bundle member placed at its surface path.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,10 +303,7 @@ pub fn materialize(
         let destination = root.join(&object.surface_path);
         create_parent(&destination)?;
         fs::rename(&source, &destination).with_context(|| {
-            format!(
-                "placing {} at {}",
-                object.bundle_path, object.surface_path
-            )
+            format!("placing {} at {}", object.bundle_path, object.surface_path)
         })?;
     }
     write_new(&root.join(&layout.manifest_path), manifest_bytes)?;
@@ -352,7 +354,7 @@ fn merge_overlay_file(overlay: &Path, root: &Path, relative: &str) -> Result<()>
     let source = overlay.join(relative);
     let destination = root.join(relative);
     if destination.exists() {
-        if fs::read(&source)? != fs::read(&destination)? {
+        if !files_have_identical_bytes(&source, &destination)? {
             bail!("composed surface disagrees with the projected bundle at {relative}");
         }
         return Ok(());
@@ -360,6 +362,53 @@ fn merge_overlay_file(overlay: &Path, root: &Path, relative: &str) -> Result<()>
     create_parent(&destination)?;
     fs::rename(&source, &destination)
         .with_context(|| format!("installing composed surface object {relative}"))
+}
+
+fn files_have_identical_bytes(left: &Path, right: &Path) -> Result<bool> {
+    let mut left_file = aos_fs::open_regular_nofollow(left, false)
+        .with_context(|| format!("opening {}", left.display()))?;
+    let mut right_file = aos_fs::open_regular_nofollow(right, false)
+        .with_context(|| format!("opening {}", right.display()))?;
+
+    let left_len = left_file
+        .metadata()
+        .with_context(|| format!("inspecting {}", left.display()))?
+        .len();
+    let right_len = right_file
+        .metadata()
+        .with_context(|| format!("inspecting {}", right.display()))?
+        .len();
+    if left_len != right_len {
+        return Ok(false);
+    }
+
+    let mut left_buf = vec![0u8; COMPARE_CHUNK_BYTES];
+    let mut right_buf = vec![0u8; COMPARE_CHUNK_BYTES];
+    loop {
+        let left_read = read_chunk_or_eof(&mut left_file, &mut left_buf)
+            .with_context(|| format!("reading {}", left.display()))?;
+        let right_read = read_chunk_or_eof(&mut right_file, &mut right_buf)
+            .with_context(|| format!("reading {}", right.display()))?;
+        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_chunk_or_eof(reader: &mut impl io::Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(read) => total += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
 }
 
 fn create_parent(path: &Path) -> Result<()> {

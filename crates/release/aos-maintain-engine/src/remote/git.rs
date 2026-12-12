@@ -114,18 +114,18 @@ async fn git_text_without(root: &Path, arguments: &[&str]) -> Result<String> {
 pub(super) fn sanitized_git(root: &Path) -> Result<Command> {
     let path =
         std::env::var_os("PATH").ok_or_else(|| anyhow::anyhow!("PATH is unavailable for Git"))?;
-    let mut command = Command::new("git");
+    let mut command = aos_proc::git::hermetic_git(root);
+    let hermetic_envs: Vec<_> = command
+        .get_envs()
+        .filter_map(|(key, value)| value.map(|v| (key.to_os_string(), v.to_os_string())))
+        .collect();
     command
-        .arg("-C")
-        .arg(root)
         .env_clear()
         .env("PATH", path)
         .env("HOME", "/var/empty")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "false");
+        .env("GIT_SSH_COMMAND", "false")
+        .envs(hermetic_envs);
     Ok(command)
 }
 

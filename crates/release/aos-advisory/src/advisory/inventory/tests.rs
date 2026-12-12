@@ -1,5 +1,6 @@
 //! Unit tests for native-inventory verification, lockfile drift, and path containment.
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::symlink;
 
 use super::*;

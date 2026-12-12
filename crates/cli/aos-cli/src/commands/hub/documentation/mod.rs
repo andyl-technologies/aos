@@ -1,7 +1,8 @@
 //! Handles hub documentation commands and their domain-specific request validation.
 
+mod abilities;
+
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{
     HubAccessArgs, HubDocumentationCmd, HubDocumentationReporterCmd,
@@ -12,16 +13,12 @@ use crate::commands::hub::mutation::{
     apply_topology_plan, topology_apply, topology_plan, topology_read,
 };
 use crate::commands::hub::output::print_hub_json;
-use crate::commands::input::read_bounded_file;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_core::Sha256Digest;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
-use aos_module_docs::runtime::deployment::{
-    NativeDeploymentReport, NativePackageIdentity, NativeReleaseGraph, ReleasedReference,
-};
-#[cfg(test)]
-use sha2::{Digest as _, Sha256};
+
+use abilities::{DocumentationReportArgs, documentation_abilities, documentation_report};
 
 /// Handles the hub documentation command family through the public API.
 ///
@@ -189,184 +186,6 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
         }
         HubDocumentationCmd::Reporter { command } => documentation_reporter(printer, command).await,
     }
-}
-
-async fn documentation_abilities(
-    printer: &Printer,
-    access: &HubAccessArgs,
-    registry: &str,
-    release: Option<&str>,
-    platform: Option<&str>,
-) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    let response: hub_types::GetReleaseAbilityGraphResponse = client
-        .call_topology(
-            HubTopologyMethod::GetReleaseAbilityGraph,
-            &hub_types::GetReleaseAbilityGraphRequest {
-                registry: registry.to_owned(),
-                release: release.unwrap_or_default().to_owned(),
-                platform: platform.unwrap_or_default().to_owned(),
-            },
-        )
-        .await?;
-    let graph = verify_ability_graph_response(&response)?;
-    let identity = response
-        .identity
-        .as_ref()
-        .context("Hub omitted release ability graph identity")?;
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "identity": {
-                "registry_commit": identity.registry_commit,
-                "release": identity.release,
-                "platform": identity.platform,
-                "graph_sha256": identity.graph_sha256,
-            },
-            "graph": graph,
-        }));
-    } else {
-        print_ability_graph(&graph, identity)?;
-    }
-    Ok(())
-}
-
-struct DocumentationReportArgs<'a> {
-    access: &'a HubAccessArgs,
-    transaction: &'a Path,
-    outputs: Option<&'a Path>,
-    expected_digest: Option<&'a str>,
-    registry: &'a str,
-    release: Option<&'a str>,
-    package: &'a str,
-    version: &'a str,
-    platform: &'a str,
-    deployment: &'a str,
-    sequence: u64,
-    reporter_resource_version: u64,
-    valid_for_seconds: u64,
-}
-
-async fn documentation_report(printer: &Printer, args: DocumentationReportArgs<'_>) -> Result<()> {
-    let bytes = read_bounded_file(
-        args.transaction,
-        aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
-        "native desired transaction",
-    )?;
-    if let Some(expected) = args.expected_digest {
-        anyhow::ensure!(
-            Sha256Digest::of_bytes(&bytes) == Sha256Digest::parse(expected)?,
-            "native transaction differs from its independent digest"
-        );
-    }
-    let document = aos_module_docs::runtime::RuntimeDocument::from_json(&bytes)?;
-    let graph = document
-        .transaction_graph()
-        .context("report requires a native desired package transaction")?;
-    anyhow::ensure!(
-        document.value()["system"] == args.platform,
-        "transaction platform differs from reporter selection"
-    );
-
-    let client = hub_client(&args.access.hub, args.access.token.as_deref()).await?;
-    let reference = fetch_verified_ability_reference(&client, &args).await?;
-    let reported_outputs = match args.outputs {
-        Some(path) => serde_json::from_slice(&read_bounded_file(
-            path,
-            aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
-            "reported native outputs",
-        )?)?,
-        None => Default::default(),
-    };
-    let report = NativeDeploymentReport {
-        schema: "aos.module.deployment-report".into(),
-        deployment: args.deployment.to_owned(),
-        sequence: args.sequence,
-        package: reference.identity.clone(),
-        graph: serde_json::to_value(graph.graph())?,
-        reported_outputs,
-        reported_at_unix_seconds: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("system clock precedes Unix epoch")?
-            .as_secs(),
-        valid_for_seconds: args.valid_for_seconds,
-    };
-    report.validate_reference(&reference)?;
-    let canonical_json = report.canonical_bytes()?;
-    let accepted: hub_types::PackageAbilityDeploymentResponse = client
-        .call_topology(
-            HubTopologyMethod::ReportPackageAbilityDeployment,
-            &hub_types::ReportPackageAbilityDeploymentRequest {
-                registry: args.registry.to_owned(),
-                deployment: args.deployment.to_owned(),
-                reporter_resource_version: args.reporter_resource_version,
-                canonical_json: canonical_json.clone(),
-            },
-        )
-        .await?;
-    anyhow::ensure!(
-        accepted.canonical_json == canonical_json,
-        "Hub changed native reporter assertion bytes"
-    );
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "report": report,
-            "authority": accepted.authority,
-            "receivedAt": accepted.received_at,
-            "expiresAt": accepted.expires_at,
-            "liveStateVerified": false,
-        }));
-    } else {
-        printer.success(&format!(
-            "reported deployment overlay for {} (authority={}, expires_at={})",
-            args.deployment, accepted.authority, accepted.expires_at
-        ));
-    }
-    Ok(())
-}
-
-async fn fetch_verified_ability_reference(
-    client: &aos_hub_client::HubClient,
-    args: &DocumentationReportArgs<'_>,
-) -> Result<ReleasedReference> {
-    let response: hub_types::GetPackageAbilityReferenceResponse = client
-        .call_topology(
-            HubTopologyMethod::GetPackageAbilityReference,
-            &hub_types::GetPackageAbilityReferenceRequest {
-                registry: args.registry.to_owned(),
-                package: args.package.to_owned(),
-                version: args.version.to_owned(),
-                platform: args.platform.to_owned(),
-                release: args.release.unwrap_or_default().to_owned(),
-            },
-        )
-        .await?;
-    let identity = response
-        .identity
-        .as_ref()
-        .context("Hub omitted native reference identity")?;
-    anyhow::ensure!(
-        identity.package == args.package
-            && identity.version == args.version
-            && identity.platform == args.platform
-            && args
-                .release
-                .is_none_or(|release| release == identity.release)
-            && !identity.release_snapshot_id.is_empty()
-            && Sha256Digest::of_bytes(&response.canonical_json)
-                == Sha256Digest::parse(&identity.document_sha256)?
-            && response.etag == identity.document_sha256,
-        "Hub native reference differs from selected signed identity"
-    );
-    Ok(ReleasedReference {
-        identity: NativePackageIdentity {
-            registry_commit: identity.registry_commit.clone(),
-            package: identity.package.clone(),
-            version: identity.version.clone(),
-            platform: identity.platform.clone(),
-            document_sha256: Sha256Digest::parse(&identity.document_sha256)?,
-        },
-        reference_json: String::from_utf8(response.canonical_json)?,
-    })
 }
 
 async fn documentation_search(
@@ -621,45 +440,6 @@ async fn documentation_reporter(
     }
 }
 
-fn verify_ability_graph_response(
-    response: &hub_types::GetReleaseAbilityGraphResponse,
-) -> Result<NativeReleaseGraph> {
-    let identity = response
-        .identity
-        .as_ref()
-        .context("Hub omitted native release reference identity")?;
-    let graph = NativeReleaseGraph::decode(&response.canonical_json)?;
-    anyhow::ensure!(
-        graph.platform == identity.platform
-            && graph.registry_commit == identity.registry_commit
-            && graph.release == identity.release
-            && Sha256Digest::of_bytes(&response.canonical_json)
-                == Sha256Digest::parse(&identity.graph_sha256)?
-            && response.etag == identity.graph_sha256,
-        "Hub native release graph identity differs from its exact bytes"
-    );
-    Ok(graph)
-}
-
-fn print_ability_graph(
-    graph: &NativeReleaseGraph,
-    identity: &hub_types::ReleaseAbilityGraphIdentity,
-) -> Result<()> {
-    println!(
-        "Native declarations for release {} on {} (commit {})",
-        identity.release, graph.platform, identity.registry_commit
-    );
-    for reference in &graph.references {
-        println!(
-            "\n{} {}",
-            reference.identity.package, reference.identity.version
-        );
-        let document = reference.check()?;
-        print!("{}", document.render_plain());
-    }
-    Ok(())
-}
-
 fn documentation_browser_url(
     origin: &str,
     registry: &str,
@@ -768,96 +548,4 @@ fn print_documentation_response(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_documentation_verification_preserves_exact_signed_bytes() {
-        let bytes = br#"{"schema":"aos.module.documentation","scope":["package","sample"],"system":"x86_64-linux","packages":[{"name":"sample","version":"1"}],"options":[],"abilities":{}}"#.to_vec();
-        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-        let mut response = hub_types::GetPackageDocumentationResponse {
-            identity: Some(hub_types::PackageDocumentationIdentity {
-                registry_commit: "a".repeat(40),
-                package: "sample".into(),
-                version: "1".into(),
-                platform: "x86_64-linux".into(),
-                format: aos_module_docs::runtime::MODULE_DOCUMENTATION_SCHEMA.into(),
-                document_sha256: digest.clone(),
-                document_size: bytes.len() as u64,
-                release: "1.0.0".into(),
-                verified_tag_oid: "b".repeat(40),
-                release_snapshot_id: "verified".into(),
-                ..Default::default()
-            }),
-            canonical_json: bytes,
-            etag: digest,
-        };
-
-        assert!(verify_documentation_response(&response).is_ok());
-        response.canonical_json.push(b' ');
-        assert!(verify_documentation_response(&response).is_err());
-        response.canonical_json.pop();
-        response.identity.as_mut().unwrap().platform = "aarch64-linux".into();
-        assert!(verify_documentation_response(&response).is_err());
-    }
-
-    #[test]
-    fn documentation_browser_urls_preserve_registry_path_segments() {
-        let url = documentation_browser_url(
-            "https://hub.example.test",
-            "acme/platform/production",
-            "nginx",
-            "1.30.4",
-            "x86_64-linux",
-        )
-        .unwrap();
-
-        assert_eq!(
-            url.as_str(),
-            "https://hub.example.test/acme/platform/production/-/docs/nginx/1.30.4/x86_64-linux"
-        );
-        assert!(
-            documentation_browser_url(
-                "https://hub.example.test",
-                "acme//production",
-                "nginx",
-                "1.30.4",
-                "x86_64-linux",
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn release_ability_graph_response_binds_identity_to_canonical_bytes() {
-        let graph = NativeReleaseGraph {
-            schema: "aos.module.release-graph".into(),
-            release: "1.0.0".into(),
-            registry_commit: "a".repeat(40),
-            platform: "x86_64-linux".into(),
-            references: Vec::new(),
-        };
-        let canonical_json = graph.canonical_bytes().expect("native graph");
-        let digest = Sha256Digest::of_bytes(&canonical_json).to_string();
-        let mut response = hub_types::GetReleaseAbilityGraphResponse {
-            identity: Some(hub_types::ReleaseAbilityGraphIdentity {
-                registry_commit: graph.registry_commit.clone(),
-                release: "1.0.0".to_string(),
-                platform: graph.platform.clone(),
-                graph_sha256: digest.clone(),
-            }),
-            canonical_json: canonical_json.clone(),
-            etag: digest,
-        };
-
-        assert_eq!(
-            verify_ability_graph_response(&response)
-                .expect("verified graph")
-                .canonical_bytes()
-                .unwrap(),
-            canonical_json
-        );
-        response.etag = "tampered".to_string();
-        assert!(verify_ability_graph_response(&response).is_err());
-    }
-}
+mod tests;

@@ -11,10 +11,10 @@ use aos_release_format::signing::{
     verify_response_binding,
 };
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt as _;
 
 use crate::assembly::UnsignedImageAssemblyV1;
 use crate::input::digest_regular_file;
+use crate::io_util::{path_text, read_regular_bounded_async, write_new_async};
 use crate::request::{ImageRequestAuthorizer, ImageSigningIntent, verify_intent};
 use crate::signer::ImageSigner;
 use crate::tools::{PinnedTool, arguments};
@@ -116,7 +116,7 @@ pub async fn sign_pcr_policy(
         serde_json::from_slice(&policy.stdout).context("parsing PCR policy-digest JSON")?;
     validate_policy(&policy)?;
     let unsigned_policy = scratch.join("pcr-policy.json");
-    tokio::fs::write(&unsigned_policy, canonical::to_vec(&policy)?).await?;
+    write_new_async(&unsigned_policy, canonical::to_vec(&policy)?).await?;
     let (_, payload_digest) = digest_regular_file_async(&unsigned_policy).await?;
     let intent = ImageSigningIntent {
         assembly_policy_id: &assembly.signer_roles.pcr,
@@ -149,7 +149,8 @@ pub async fn sign_pcr_policy(
     {
         bail!("PCR signer response differs from signed bytes or public key");
     }
-    let signed_bytes = tokio::fs::read(&signed_policy).await?;
+    let max_pcr_bytes = usize::try_from(MAX_PCR_SIGNATURE_BYTES)?;
+    let signed_bytes = read_regular_bounded_async(&signed_policy, max_pcr_bytes).await?;
     canonical::require_canonical(&signed_bytes, "signed PCR policy")?;
     let signed: SignedPolicyDocument = canonical::from_slice(&signed_bytes, "signed PCR policy")?;
     verify_signed_policy(&policy, &signed, sections.pcrpkey, scratch, openssl).await?;
@@ -205,13 +206,7 @@ pub async fn sign_uki_measurement(spec: &UkiMeasurementSpec<'_>) -> Result<UkiMe
         "aos.uki-measurement/v1\nuki_sha256={}\nexpected_pcr11={expected_ready_pcr11}\n",
         uki_digest.hex()
     );
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&measurement)
-        .await?;
-    file.write_all(measurement_body.as_bytes()).await?;
-    file.sync_all().await?;
+    write_new_async(&measurement, measurement_body.into_bytes()).await?;
 
     let (_, payload_digest) = digest_regular_file_async(&measurement).await?;
     let intent = ImageSigningIntent {
@@ -239,7 +234,7 @@ pub async fn sign_uki_measurement(spec: &UkiMeasurementSpec<'_>) -> Result<UkiMe
     if signature_bytes.is_empty() || signature_bytes.len() > MAX_ONE_SIGNATURE_BYTES {
         bail!("UKI measurement signature is empty or oversized");
     }
-    tokio::fs::write(&signature, signature_bytes).await?;
+    write_new_async(&signature, signature_bytes).await?;
     let _ = openssl
         .run(
             [
@@ -302,8 +297,8 @@ async fn verify_signed_policy(
         }
         let policy_path = scratch.join(format!("policy-{index:02}.bin"));
         let signature_path = scratch.join(format!("policy-{index:02}.sig"));
-        tokio::fs::write(&policy_path, policy_bytes).await?;
-        tokio::fs::write(&signature_path, signature).await?;
+        write_new_async(&policy_path, policy_bytes.to_vec()).await?;
+        write_new_async(&signature_path, signature).await?;
         let _ = openssl
             .run(
                 [
@@ -388,11 +383,6 @@ async fn digest_regular_file_async(path: &Path) -> Result<(u64, Sha256Digest)> {
     tokio::task::spawn_blocking(move || digest_regular_file(&owned))
         .await
         .context("joining file digest task")?
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("PCR policy path is not UTF-8"))
 }
 
 #[cfg(test)]

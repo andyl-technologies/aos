@@ -330,13 +330,7 @@ pub(super) fn single_ident_key(entry: &KeyValue) -> Option<String> {
     Some(first.as_str().to_string())
 }
 
-pub(super) fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
-    let string = Str::cast(node.clone())?;
-    match string.parts().as_slice() {
-        [StrPart::Literal(value)] => Some(value.clone()),
-        _ => None,
-    }
-}
+pub(super) use crate::mutation::string_literal;
 
 pub(super) fn is_ident_used_outside(
     root: &rnix::SyntaxNode,

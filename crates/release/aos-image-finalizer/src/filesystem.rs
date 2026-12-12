@@ -11,6 +11,7 @@ use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
 use crate::assembly::ImageLayoutV1;
 use crate::input::VerifiedTool;
+use crate::io_util::path_text;
 use crate::tools::PinnedTool;
 
 const MAX_TOOL_STDOUT_BYTES: u64 = 1024 * 1024;
@@ -324,11 +325,6 @@ async fn require_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<
         bail!("{label} is empty, special, or exceeds its byte budget");
     }
     Ok(metadata.len())
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("finalizer path is not UTF-8"))
 }
 
 #[cfg(test)]

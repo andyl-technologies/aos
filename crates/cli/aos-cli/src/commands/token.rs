@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::cli::TokenCmd;
@@ -23,6 +23,9 @@ use aos_build_server::bootstrap::{BOOTSTRAP_IO_TIMEOUT, BootstrapRequest, Bootst
 use aos_cli_ui::output::Printer;
 
 const DEFAULT_SERVE_CONFIG: &str = "/etc/aos/serve.toml";
+
+/// Maximum newline-delimited JSON response size accepted from the bootstrap socket (1 MiB).
+const MAX_BOOTSTRAP_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 /// Resolves the `aos serve` bootstrap Unix socket path.
 ///
@@ -134,10 +137,7 @@ pub async fn run(printer: &Printer, command: &TokenCmd, socket_path: &Path) -> R
 /// Send one typed [`BootstrapRequest`] over the bootstrap socket with a
 /// bounded timeout and return the response's `data` field; an `ok: false`
 /// response becomes an error carrying the server's message.
-async fn send_request(
-    socket_path: &Path,
-    request: &BootstrapRequest,
-) -> Result<serde_json::Value> {
+async fn send_request(socket_path: &Path, request: &BootstrapRequest) -> Result<serde_json::Value> {
     let exchange = async {
         let stream = UnixStream::connect(socket_path).await.with_context(|| {
             format!(
@@ -153,14 +153,20 @@ async fn send_request(
         writer.write_all(json.as_bytes()).await?;
         writer.shutdown().await?;
 
-        let mut lines = BufReader::new(reader).lines();
-        let line = lines
-            .next_line()
-            .await?
-            .context("no response from bootstrap socket")?;
+        let mut limited = BufReader::new(reader.take(MAX_BOOTSTRAP_RESPONSE_BYTES));
+        let mut line = String::new();
+        let read = limited.read_line(&mut line).await?;
+        if read == 0 {
+            anyhow::bail!("no response from bootstrap socket");
+        }
+        if read as u64 == MAX_BOOTSTRAP_RESPONSE_BYTES && !line.ends_with('\n') {
+            anyhow::bail!(
+                "bootstrap socket response exceeds {MAX_BOOTSTRAP_RESPONSE_BYTES}-byte limit"
+            );
+        }
 
-        let resp: BootstrapResponse =
-            serde_json::from_str(&line).context("invalid response from bootstrap socket")?;
+        let resp: BootstrapResponse = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+            .context("invalid response from bootstrap socket")?;
 
         if !resp.ok {
             let err = resp.error.as_deref().unwrap_or("unknown error");

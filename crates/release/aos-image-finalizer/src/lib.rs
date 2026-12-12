@@ -42,6 +42,7 @@ pub mod finalize;
 pub mod formats;
 pub mod initrd_contract;
 pub mod input;
+pub(crate) mod io_util;
 pub mod metadata;
 pub mod module_signature;
 pub mod pcr;

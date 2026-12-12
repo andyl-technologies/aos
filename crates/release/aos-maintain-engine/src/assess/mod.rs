@@ -12,7 +12,6 @@ mod providers;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -218,7 +217,10 @@ fn run_reproduce(
         Ok(value) => value,
         Err(error) => return invalid("assess.reproduce", &format!("{error:#}")),
     };
-    let bytes = match fs::read(&cmd.bundle) {
+    let bytes = match aos_fs::read_regular(
+        &cmd.bundle,
+        aos_fs::RegularReadOptions::follow(aos_assessment::bundle::BUNDLE_LIMITS.max_bytes),
+    ) {
         Ok(data) => data,
         Err(error) => {
             return failed(

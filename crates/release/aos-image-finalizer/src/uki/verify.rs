@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::io_util::files_match_with_zero_padding_async;
 use crate::tools::PinnedTool;
 
 pub(super) async fn verify_uki_sections(
@@ -23,12 +24,7 @@ pub(super) async fn verify_uki_sections(
     for (section, source) in expected {
         let extracted = scratch.join(section);
         extract_section(objcopy, uki, section, &extracted).await?;
-        let expected = tokio::fs::read(source).await?;
-        let actual = tokio::fs::read(&extracted).await?;
-        if actual.len() < expected.len()
-            || actual[..expected.len()] != expected
-            || actual[expected.len()..].iter().any(|byte| *byte != 0)
-        {
+        if !files_match_with_zero_padding_async(source, &extracted).await? {
             bail!("final UKI section .{section} differs from its authorized input");
         }
     }

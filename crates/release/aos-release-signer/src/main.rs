@@ -46,6 +46,37 @@ use crate::keys::LoadedKey;
 /// Upper bound for canonical JSON evidence payloads accepted by `sign-evidence`.
 const MAX_EVIDENCE_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Opens `path` without following symlinks, verifies it is a regular file, and
+/// reads at most `max_bytes` bytes into memory.
+pub(crate) fn read_regular_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    let descriptor = openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening {label} {}", path.display()))?;
+    let file = File::from(descriptor);
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspecting {label} {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("{label} {} is not a regular file", path.display());
+    }
+    if metadata.len() > max_bytes as u64 {
+        bail!("{label} {} exceeds {max_bytes}-byte limit", path.display());
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {label} {}", path.display()))?;
+    if bytes.len() > max_bytes {
+        bail!("{label} {} exceeds {max_bytes}-byte limit", path.display());
+    }
+    Ok(bytes)
+}
+
 #[derive(Parser)]
 #[command(name = "aos-release-signer", version, about = None, long_about = None)]
 struct Cli {

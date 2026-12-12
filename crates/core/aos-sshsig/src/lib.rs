@@ -40,10 +40,18 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use sha2::{Digest as _, Sha256, Sha512};
 use thiserror::Error;
 
-const ARMOR_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
-const ARMOR_END: &str = "-----END SSH SIGNATURE-----";
+mod armor;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+mod wire;
+
+pub use wire::{decode_ed25519_key_blob, ed25519_key_blob};
+
+use armor::{encode_armor_blob, extract_strict_armor_body};
+use wire::{KEY_TYPE, decode_ed25519_sig_blob, read_string, read_u32, take, write_string};
+
 const MAGIC: &[u8; 6] = b"SSHSIG";
-const KEY_TYPE: &str = "ssh-ed25519";
 const TRUSTED_ALGORITHM: &str = "Ed25519";
 
 /// Errors returned while parsing, validating, or verifying SSHSIG artifacts.
@@ -377,10 +385,8 @@ impl SshSig {
 
         let public_key_blob = read_string(&mut cursor, "public key")?.to_vec();
         let namespace_bytes = read_string(&mut cursor, "namespace")?;
-        let namespace =
-            String::from_utf8(namespace_bytes.to_vec()).map_err(|_| SshSigError::InvalidUtf8 {
-                field: "namespace",
-            })?;
+        let namespace = String::from_utf8(namespace_bytes.to_vec())
+            .map_err(|_| SshSigError::InvalidUtf8 { field: "namespace" })?;
         let reserved = read_string(&mut cursor, "reserved")?;
         if !reserved.is_empty() {
             return Err(SshSigError::NonEmptyReserved);
@@ -460,8 +466,8 @@ impl SshSig {
         write_string(&mut signed_data, self.hash_algorithm.as_bytes());
         write_string(&mut signed_data, &hashed);
 
-        let key =
-            VerifyingKey::from_bytes(&self.public_key).map_err(|_| SshSigError::InvalidPublicKey)?;
+        let key = VerifyingKey::from_bytes(&self.public_key)
+            .map_err(|_| SshSigError::InvalidPublicKey)?;
         let signature = Signature::from_bytes(&self.signature);
         key.verify_strict(&signed_data, &signature)
             .map_err(|_| SshSigError::VerificationFailed)
@@ -541,11 +547,7 @@ pub fn sign_armored(payload: &[u8], signing_key: &SigningKey) -> String {
 
 /// Signs `payload` as an armored SSHSIG in one exact `namespace`.
 #[must_use]
-pub fn sign_armored_namespace(
-    payload: &[u8],
-    signing_key: &SigningKey,
-    namespace: &str,
-) -> String {
+pub fn sign_armored_namespace(payload: &[u8], signing_key: &SigningKey, namespace: &str) -> String {
     let hashed = Sha512::digest(payload);
     let mut signed_data = Vec::with_capacity(96);
     signed_data.extend_from_slice(MAGIC);
@@ -569,316 +571,11 @@ pub fn sign_armored_namespace(
     write_string(&mut blob, b"sha512");
     write_string(&mut blob, &sig_blob);
 
-    let body = base64::engine::general_purpose::STANDARD.encode(&blob);
-    let mut armored = String::from(ARMOR_BEGIN);
-    armored.push('\n');
-    for chunk in body.as_bytes().chunks(70) {
-        armored.extend(chunk.iter().map(|&byte| char::from(byte)));
-        armored.push('\n');
-    }
-    armored.push_str(ARMOR_END);
-    armored
-}
-
-/// Encodes a verifying key as the canonical SSH wire public-key blob
-/// (`string "ssh-ed25519" || string key(32)`).
-#[must_use]
-pub fn ed25519_key_blob(key: &VerifyingKey) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(4 + KEY_TYPE.len() + 4 + 32);
-    write_string(&mut blob, KEY_TYPE.as_bytes());
-    write_string(&mut blob, key.as_bytes());
-    blob
-}
-
-/// Decodes a canonical SSH wire `ssh-ed25519` public-key blob, rejecting
-/// wrong key types, wrong lengths, and trailing bytes.
-///
-/// # Errors
-///
-/// Returns [`SshSigError`] if `blob` is truncated, has trailing bytes, uses an
-/// algorithm other than `ssh-ed25519`, or does not contain a 32-byte key.
-pub fn decode_ed25519_key_blob(blob: &[u8]) -> Result<[u8; 32], SshSigError> {
-    let mut cursor = blob;
-    let key_type = read_string(&mut cursor, "public key type")?;
-    if key_type != KEY_TYPE.as_bytes() {
-        return Err(SshSigError::UnsupportedWireType {
-            kind: "public key",
-            found: String::from_utf8_lossy(key_type).into_owned(),
-        });
-    }
-    let key_bytes = read_string(&mut cursor, "public key bytes")?;
-    if !cursor.is_empty() {
-        return Err(SshSigError::TrailingBytes {
-            context: "SSHSIG public key blob",
-        });
-    }
-    key_bytes
-        .try_into()
-        .map_err(|_| SshSigError::InvalidByteLength {
-            kind: "public key",
-            expected: 32,
-            actual: key_bytes.len(),
-        })
+    encode_armor_blob(&blob)
 }
 
 /// Renders a verifying key in canonical `name:Ed25519:<base64>` form.
 #[must_use]
 pub fn trusted_key_line(name: &str, key: &VerifyingKey) -> String {
     TrustedEd25519Key::from_verifying_key(name, key).key_line()
-}
-
-fn decode_ed25519_sig_blob(blob: &[u8]) -> Result<[u8; 64], SshSigError> {
-    let mut cursor = blob;
-    let sig_type = read_string(&mut cursor, "signature type")?;
-    if sig_type != KEY_TYPE.as_bytes() {
-        return Err(SshSigError::UnsupportedWireType {
-            kind: "signature",
-            found: String::from_utf8_lossy(sig_type).into_owned(),
-        });
-    }
-    let sig_bytes = read_string(&mut cursor, "signature bytes")?;
-    if !cursor.is_empty() {
-        return Err(SshSigError::TrailingBytes {
-            context: "SSHSIG signature blob",
-        });
-    }
-    sig_bytes
-        .try_into()
-        .map_err(|_| SshSigError::InvalidByteLength {
-            kind: "signature",
-            expected: 64,
-            actual: sig_bytes.len(),
-        })
-}
-
-fn extract_strict_armor_body(armored: &str) -> Result<String, SshSigError> {
-    let mut lines = armored.lines().map(str::trim);
-
-    // Allow only blank lines before ARMOR_BEGIN.
-    let mut saw_begin = false;
-    for line in lines.by_ref() {
-        if line.is_empty() {
-            continue;
-        }
-        if line == ARMOR_BEGIN {
-            saw_begin = true;
-            break;
-        }
-        return Err(SshSigError::MalformedArmor {
-            reason: "unexpected content before BEGIN SSH SIGNATURE",
-        });
-    }
-    if !saw_begin {
-        return Err(SshSigError::MalformedArmor {
-            reason: "missing BEGIN SSH SIGNATURE delimiter",
-        });
-    }
-
-    let mut body = String::new();
-    let mut saw_end = false;
-    for line in lines.by_ref() {
-        if line == ARMOR_END {
-            saw_end = true;
-            break;
-        }
-        if line == ARMOR_BEGIN {
-            return Err(SshSigError::MalformedArmor {
-                reason: "duplicate BEGIN SSH SIGNATURE delimiter",
-            });
-        }
-        if line.is_empty() {
-            return Err(SshSigError::MalformedArmor {
-                reason: "blank line inside armored signature body",
-            });
-        }
-        body.push_str(line);
-    }
-
-    if !saw_end {
-        return Err(SshSigError::MalformedArmor {
-            reason: "missing END SSH SIGNATURE delimiter",
-        });
-    }
-    if body.is_empty() {
-        return Err(SshSigError::MalformedArmor {
-            reason: "empty armored signature body",
-        });
-    }
-
-    for trailing in lines {
-        if !trailing.is_empty() {
-            return Err(SshSigError::MalformedArmor {
-                reason: "unexpected trailing content after END SSH SIGNATURE",
-            });
-        }
-    }
-
-    Ok(body)
-}
-
-fn take<'a>(cursor: &mut &'a [u8], n: usize, field: &'static str) -> Result<&'a [u8], SshSigError> {
-    if cursor.len() < n {
-        return Err(SshSigError::Truncated { field });
-    }
-    let (head, rest) = cursor.split_at(n);
-    *cursor = rest;
-    Ok(head)
-}
-
-fn read_u32(cursor: &mut &[u8], field: &'static str) -> Result<u32, SshSigError> {
-    let bytes = take(cursor, 4, field)?;
-    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_string<'a>(cursor: &mut &'a [u8], field: &'static str) -> Result<&'a [u8], SshSigError> {
-    let len = read_u32(cursor, field)? as usize;
-    take(cursor, len, field)
-}
-
-fn write_string(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(data);
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    fn test_key() -> SigningKey {
-        SigningKey::from_bytes(&[7_u8; 32])
-    }
-
-    fn armor_blob(blob: &[u8]) -> String {
-        let body = base64::engine::general_purpose::STANDARD.encode(blob);
-        format!("{ARMOR_BEGIN}\n{body}\n{ARMOR_END}")
-    }
-
-    #[test]
-    fn sign_and_verify_roundtrip() {
-        let key = test_key();
-        let trusted = TrustedEd25519Key::from_verifying_key("test", &key.verifying_key());
-        let armored = sign_armored_namespace(b"payload", &key, "aos-test");
-
-        let matched =
-            verify_armored_namespace(&armored, b"payload", std::slice::from_ref(&trusted), "aos-test")
-                .unwrap();
-        assert_eq!(matched, &trusted);
-        assert!(matches!(
-            verify_armored_namespace(&armored, b"payload", &[trusted], "git"),
-            Err(SshSigError::NamespaceMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_missing_end_delimiter_and_trailing_armor_content() {
-        let key = test_key();
-        let armored = sign_armored(b"payload", &key);
-
-        let without_end = armored.strip_suffix(ARMOR_END).unwrap();
-        assert!(matches!(
-            parse_armored(without_end),
-            Err(SshSigError::MalformedArmor { .. })
-        ));
-
-        let with_trailing = format!("{armored}\nextra junk\n");
-        assert!(matches!(
-            parse_armored(&with_trailing),
-            Err(SshSigError::MalformedArmor { .. })
-        ));
-
-        let with_leading = format!("leading junk\n{armored}");
-        assert!(matches!(
-            parse_armored(&with_leading),
-            Err(SshSigError::MalformedArmor { .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_non_empty_reserved_and_trailing_wire_bytes_at_all_layers() {
-        let key = test_key();
-        let armored = sign_armored(b"payload", &key);
-        let body = extract_strict_armor_body(&armored).unwrap();
-        let valid_blob = base64::engine::general_purpose::STANDARD
-            .decode(body)
-            .unwrap();
-
-        // 1. Trailing bytes in outer SSHSIG blob.
-        let mut outer_trailing = valid_blob.clone();
-        outer_trailing.push(0x00);
-        assert_eq!(
-            parse_armored(&armor_blob(&outer_trailing)),
-            Err(SshSigError::TrailingBytes {
-                context: "SSHSIG outer envelope"
-            })
-        );
-
-        // 2. Non-empty reserved field.
-        let parsed = parse_armored(&armored).unwrap();
-        let mut sig_blob = Vec::new();
-        write_string(&mut sig_blob, KEY_TYPE.as_bytes());
-        write_string(&mut sig_blob, &parsed.signature);
-
-        let mut with_reserved = Vec::new();
-        with_reserved.extend_from_slice(MAGIC);
-        with_reserved.extend_from_slice(&1_u32.to_be_bytes());
-        write_string(&mut with_reserved, &parsed.public_key_blob);
-        write_string(&mut with_reserved, b"git");
-        write_string(&mut with_reserved, b"non-empty");
-        write_string(&mut with_reserved, b"sha512");
-        write_string(&mut with_reserved, &sig_blob);
-        assert_eq!(
-            parse_armored(&armor_blob(&with_reserved)),
-            Err(SshSigError::NonEmptyReserved)
-        );
-
-        // 3. Trailing bytes inside public key blob.
-        let mut bad_key_blob = parsed.public_key_blob.clone();
-        bad_key_blob.push(0x42);
-        let mut with_key_trailing = Vec::new();
-        with_key_trailing.extend_from_slice(MAGIC);
-        with_key_trailing.extend_from_slice(&1_u32.to_be_bytes());
-        write_string(&mut with_key_trailing, &bad_key_blob);
-        write_string(&mut with_key_trailing, b"git");
-        write_string(&mut with_key_trailing, b"");
-        write_string(&mut with_key_trailing, b"sha512");
-        write_string(&mut with_key_trailing, &sig_blob);
-        assert_eq!(
-            parse_armored(&armor_blob(&with_key_trailing)),
-            Err(SshSigError::TrailingBytes {
-                context: "SSHSIG public key blob"
-            })
-        );
-
-        // 4. Trailing bytes inside signature blob.
-        let mut bad_sig_blob = sig_blob;
-        bad_sig_blob.push(0x99);
-        let mut with_sig_trailing = Vec::new();
-        with_sig_trailing.extend_from_slice(MAGIC);
-        with_sig_trailing.extend_from_slice(&1_u32.to_be_bytes());
-        write_string(&mut with_sig_trailing, &parsed.public_key_blob);
-        write_string(&mut with_sig_trailing, b"git");
-        write_string(&mut with_sig_trailing, b"");
-        write_string(&mut with_sig_trailing, b"sha512");
-        write_string(&mut with_sig_trailing, &bad_sig_blob);
-        assert_eq!(
-            parse_armored(&armor_blob(&with_sig_trailing)),
-            Err(SshSigError::TrailingBytes {
-                context: "SSHSIG signature blob"
-            })
-        );
-    }
-
-    #[test]
-    fn trusted_key_rejects_non_ed25519_algorithm_tags() {
-        let key = test_key();
-        let b64 = base64::engine::general_purpose::STANDARD
-            .encode(ed25519_key_blob(&key.verifying_key()));
-
-        assert!(TrustedEd25519Key::parse(&format!("reg:Ed25519:{b64}")).is_ok());
-        assert!(TrustedEd25519Key::parse(&format!("reg:RSA2048:{b64}")).is_err());
-        assert!(TrustedEd25519Key::parse(&format!("reg:ed25519:{b64}")).is_err());
-        assert!(TrustedEd25519Key::parse_bare_or_named(&format!("reg:RSA2048:{b64}")).is_err());
-        assert!(TrustedEd25519Key::parse_bare_or_named(&b64).is_ok());
-    }
 }

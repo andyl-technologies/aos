@@ -169,23 +169,22 @@ async fn main() {
     }
 }
 
+fn emit_envelope<T: serde::Serialize>(
+    printer: &Printer,
+    command: &'static str,
+    payload: &T,
+) -> Result<()> {
+    printer.json_value(&AdvisoryJsonEnvelope {
+        schema_version: ADVISORY_CLI_SCHEMA,
+        command,
+        payload,
+    })?;
+    Ok(())
+}
+
 async fn run(cli: &Cli, printer: &Printer) -> Result<bool> {
     match &cli.command {
-        Command::Status { today } => {
-            let date = parse_today(today.as_deref())?;
-            let repo = locate_repo()?;
-            let report = evaluate_status(&repo, date, None)?;
-            if cli.json {
-                printer.json_value(&AdvisoryJsonEnvelope {
-                    schema_version: ADVISORY_CLI_SCHEMA,
-                    command: "status",
-                    payload: &report,
-                })?;
-            } else {
-                render_status_human(&report, false, printer);
-            }
-            Ok(true)
-        }
+        Command::Status { today } => run_status(cli.json, today.as_deref(), printer),
         Command::Check {
             repository,
             snapshot,
@@ -196,39 +195,21 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<bool> {
             today,
             hermetic,
             offline,
-        } => {
-            let repo = match repository {
-                Some(path) => path.clone(),
-                None => locate_repo()?,
-            };
-            let date = if *hermetic {
-                None
-            } else {
-                Some(parse_today(today.as_deref())?)
-            };
-            let options = CheckOptions {
-                repository: repo,
-                snapshot: snapshot.clone(),
-                exceptions: exceptions.clone(),
-                native_inventory: native_inventory.clone(),
-                locks: lock.clone(),
-                cargo_reports: cargo_report.clone(),
-                today: date,
+        } => run_check(
+            cli.json,
+            CheckArgs {
+                repository: repository.as_ref(),
+                snapshot: snapshot.as_ref(),
+                exceptions: exceptions.as_ref(),
+                native_inventory: native_inventory.as_ref(),
+                lock,
+                cargo_report,
+                today: today.as_deref(),
                 hermetic: *hermetic,
                 offline: *offline,
-            };
-            let report = evaluate_check_with_options(&options);
-            if cli.json {
-                printer.json_value(&AdvisoryJsonEnvelope {
-                    schema_version: ADVISORY_CLI_SCHEMA,
-                    command: "check",
-                    payload: &report,
-                })?;
-            } else {
-                render_check_human(&report, false, printer);
-            }
-            Ok(report.passed)
-        }
+            },
+            printer,
+        ),
         Command::Scan {
             sbom,
             live,
@@ -240,67 +221,37 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<bool> {
             output,
             today,
         } => {
-            let date = parse_today(today.as_deref())?;
-            let repo = locate_repo().ok();
-            let live_config = live.then(|| {
-                LiveQueryConfig::new(osv_url.as_deref(), *ghsa, ghsa_url.as_deref(), token_env)
-            });
-            let report = evaluate_scan(
-                repo.as_deref(),
-                sbom.as_deref(),
-                osv_report.as_deref(),
-                live_config.as_ref(),
-                output.as_deref(),
-                date,
+            run_scan(
+                cli.json,
+                ScanArgs {
+                    sbom: sbom.as_deref(),
+                    live: *live,
+                    osv_url: osv_url.as_deref(),
+                    ghsa: *ghsa,
+                    ghsa_url: ghsa_url.as_deref(),
+                    token_env,
+                    osv_report: osv_report.as_deref(),
+                    output: output.as_deref(),
+                    today: today.as_deref(),
+                },
+                printer,
             )
-            .await?;
-            if cli.json {
-                printer.json_value(&report)?;
-            } else {
-                render_scan_human(&report, false, printer);
-            }
-            Ok(report.unresolved_count == 0)
+            .await
         }
-        Command::RefreshInventory { check } => {
-            let repo = locate_repo()?;
-            let report = refresh_native_inventory(&repo, *check)?;
-            if cli.json {
-                printer.json_value(&AdvisoryJsonEnvelope {
-                    schema_version: ADVISORY_CLI_SCHEMA,
-                    command: "refresh-inventory",
-                    payload: &report,
-                })?;
-            } else {
-                render_refresh_human(&report, false, printer);
-            }
-            Ok(!(report.check_only && report.drifted))
-        }
+        Command::RefreshInventory { check } => run_refresh_inventory(cli.json, *check, printer),
         Command::RefreshSnapshot {
             today,
             rustsec_rev,
             maximum_age_days,
             check,
-        } => {
-            let date = parse_today(today.as_deref())?;
-            let repo = locate_repo()?;
-            let report = refresh_snapshot(
-                &repo,
-                date,
-                rustsec_rev.as_deref(),
-                *maximum_age_days,
-                *check,
-            )?;
-            if cli.json {
-                printer.json_value(&AdvisoryJsonEnvelope {
-                    schema_version: ADVISORY_CLI_SCHEMA,
-                    command: "refresh-snapshot",
-                    payload: &report,
-                })?;
-            } else {
-                render_refresh_snapshot_human(&report, false, printer);
-            }
-            Ok(report.issues.is_empty() && !(report.check_only && report.changed))
-        }
+        } => run_refresh_snapshot(
+            cli.json,
+            today.as_deref(),
+            rustsec_rev.as_deref(),
+            *maximum_age_days,
+            *check,
+            printer,
+        ),
         Command::GenerateDisposition {
             plan,
             sbom,
@@ -315,57 +266,217 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<bool> {
             allow_unresolved,
             authority,
         } => {
-            let date = parse_today(today.as_deref())?;
-            let repo = locate_repo()?;
-            let reviewed_at = match today.as_deref() {
-                Some(_) => date.format_rfc3339_midnight(),
-                None => humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
-            };
-            let live_config = live.then(|| {
-                LiveQueryConfig::new(osv_url.as_deref(), *ghsa, ghsa_url.as_deref(), token_env)
-            });
-            let report = generate_disposition(&DispositionRequest {
-                repo: &repo,
-                plan_path: plan,
-                sbom_path: sbom,
-                output_path: output,
-                today: date,
-                reviewed_at: &reviewed_at,
-                authority_id: authority,
-                osv_report_path: osv_report.as_deref(),
-                live_config: live_config.as_ref(),
-                allow_unresolved: *allow_unresolved,
-            })
-            .await?;
-            if cli.json {
-                printer.json_value(&AdvisoryJsonEnvelope {
-                    schema_version: ADVISORY_CLI_SCHEMA,
-                    command: "generate-disposition",
-                    payload: &report,
-                })?;
-            } else {
-                render_generate_human(&report, false, printer);
-            }
-            Ok(true)
+            run_generate_disposition(
+                cli.json,
+                GenerateDispositionArgs {
+                    plan,
+                    sbom,
+                    output,
+                    today: today.as_deref(),
+                    osv_report: osv_report.as_deref(),
+                    live: *live,
+                    osv_url: osv_url.as_deref(),
+                    ghsa: *ghsa,
+                    ghsa_url: ghsa_url.as_deref(),
+                    token_env,
+                    allow_unresolved: *allow_unresolved,
+                    authority,
+                },
+                printer,
+            )
+            .await
         }
         Command::VerifyDisposition {
             plan,
             sbom,
             disposition,
-        } => {
-            let report = verify_disposition_files(plan, sbom, disposition);
-            if cli.json {
-                printer.json_value(&AdvisoryJsonEnvelope {
-                    schema_version: ADVISORY_CLI_SCHEMA,
-                    command: "verify-disposition",
-                    payload: &report,
-                })?;
-            } else {
-                render_verify_human(&report, false, printer);
-            }
-            Ok(report.valid)
-        }
+        } => run_verify_disposition(cli.json, plan, sbom, disposition, printer),
     }
+}
+
+struct CheckArgs<'a> {
+    repository: Option<&'a PathBuf>,
+    snapshot: Option<&'a PathBuf>,
+    exceptions: Option<&'a PathBuf>,
+    native_inventory: Option<&'a PathBuf>,
+    lock: &'a [String],
+    cargo_report: &'a [PathBuf],
+    today: Option<&'a str>,
+    hermetic: bool,
+    offline: bool,
+}
+
+struct ScanArgs<'a> {
+    sbom: Option<&'a std::path::Path>,
+    live: bool,
+    osv_url: Option<&'a str>,
+    ghsa: bool,
+    ghsa_url: Option<&'a str>,
+    token_env: &'a str,
+    osv_report: Option<&'a std::path::Path>,
+    output: Option<&'a std::path::Path>,
+    today: Option<&'a str>,
+}
+
+struct GenerateDispositionArgs<'a> {
+    plan: &'a std::path::Path,
+    sbom: &'a std::path::Path,
+    output: &'a std::path::Path,
+    today: Option<&'a str>,
+    osv_report: Option<&'a std::path::Path>,
+    live: bool,
+    osv_url: Option<&'a str>,
+    ghsa: bool,
+    ghsa_url: Option<&'a str>,
+    token_env: &'a str,
+    allow_unresolved: bool,
+    authority: &'a str,
+}
+
+fn run_status(json: bool, today: Option<&str>, printer: &Printer) -> Result<bool> {
+    let date = parse_today(today)?;
+    let repo = locate_repo()?;
+    let report = evaluate_status(&repo, date, None)?;
+    if json {
+        emit_envelope(printer, "status", &report)?;
+    } else {
+        render_status_human(&report, false, printer);
+    }
+    Ok(true)
+}
+
+fn run_check(json: bool, args: CheckArgs<'_>, printer: &Printer) -> Result<bool> {
+    let repo = match args.repository {
+        Some(path) => path.clone(),
+        None => locate_repo()?,
+    };
+    let date = if args.hermetic {
+        None
+    } else {
+        Some(parse_today(args.today)?)
+    };
+    let options = CheckOptions {
+        repository: repo,
+        snapshot: args.snapshot.cloned(),
+        exceptions: args.exceptions.cloned(),
+        native_inventory: args.native_inventory.cloned(),
+        locks: args.lock.to_vec(),
+        cargo_reports: args.cargo_report.to_vec(),
+        today: date,
+        hermetic: args.hermetic,
+        offline: args.offline,
+    };
+    let report = evaluate_check_with_options(&options);
+    if json {
+        emit_envelope(printer, "check", &report)?;
+    } else {
+        render_check_human(&report, false, printer);
+    }
+    Ok(report.passed)
+}
+
+async fn run_scan(json: bool, args: ScanArgs<'_>, printer: &Printer) -> Result<bool> {
+    let date = parse_today(args.today)?;
+    let repo = locate_repo().ok();
+    let live_config = args
+        .live
+        .then(|| LiveQueryConfig::new(args.osv_url, args.ghsa, args.ghsa_url, args.token_env));
+    let report = evaluate_scan(
+        repo.as_deref(),
+        args.sbom,
+        args.osv_report,
+        live_config.as_ref(),
+        args.output,
+        date,
+    )
+    .await?;
+    if json {
+        printer.json_value(&report)?;
+    } else {
+        render_scan_human(&report, false, printer);
+    }
+    Ok(report.unresolved_count == 0)
+}
+
+fn run_refresh_inventory(json: bool, check: bool, printer: &Printer) -> Result<bool> {
+    let repo = locate_repo()?;
+    let report = refresh_native_inventory(&repo, check)?;
+    if json {
+        emit_envelope(printer, "refresh-inventory", &report)?;
+    } else {
+        render_refresh_human(&report, false, printer);
+    }
+    Ok(!(report.check_only && report.drifted))
+}
+
+fn run_refresh_snapshot(
+    json: bool,
+    today: Option<&str>,
+    rustsec_rev: Option<&str>,
+    maximum_age_days: Option<i64>,
+    check: bool,
+    printer: &Printer,
+) -> Result<bool> {
+    let date = parse_today(today)?;
+    let repo = locate_repo()?;
+    let report = refresh_snapshot(&repo, date, rustsec_rev, maximum_age_days, check)?;
+    if json {
+        emit_envelope(printer, "refresh-snapshot", &report)?;
+    } else {
+        render_refresh_snapshot_human(&report, false, printer);
+    }
+    Ok(report.issues.is_empty() && !(report.check_only && report.changed))
+}
+
+async fn run_generate_disposition(
+    json: bool,
+    args: GenerateDispositionArgs<'_>,
+    printer: &Printer,
+) -> Result<bool> {
+    let date = parse_today(args.today)?;
+    let repo = locate_repo()?;
+    let reviewed_at = match args.today {
+        Some(_) => date.format_rfc3339_midnight(),
+        None => humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+    };
+    let live_config = args
+        .live
+        .then(|| LiveQueryConfig::new(args.osv_url, args.ghsa, args.ghsa_url, args.token_env));
+    let report = generate_disposition(&DispositionRequest {
+        repo: &repo,
+        plan_path: args.plan,
+        sbom_path: args.sbom,
+        output_path: args.output,
+        today: date,
+        reviewed_at: &reviewed_at,
+        authority_id: args.authority,
+        osv_report_path: args.osv_report,
+        live_config: live_config.as_ref(),
+        allow_unresolved: args.allow_unresolved,
+    })
+    .await?;
+    if json {
+        emit_envelope(printer, "generate-disposition", &report)?;
+    } else {
+        render_generate_human(&report, false, printer);
+    }
+    Ok(true)
+}
+
+fn run_verify_disposition(
+    json: bool,
+    plan: &std::path::Path,
+    sbom: &std::path::Path,
+    disposition: &std::path::Path,
+    printer: &Printer,
+) -> Result<bool> {
+    let report = verify_disposition_files(plan, sbom, disposition);
+    if json {
+        emit_envelope(printer, "verify-disposition", &report)?;
+    } else {
+        render_verify_human(&report, false, printer);
+    }
+    Ok(report.valid)
 }
 
 #[cfg(test)]

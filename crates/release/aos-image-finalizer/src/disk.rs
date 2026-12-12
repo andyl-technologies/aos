@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::assembly::UnsignedImageAssemblyV1;
 use crate::filesystem::normalize_tree_times;
 use crate::finalize::PreparedFilesystemsV1;
+use crate::io_util::{path_text, write_new};
 use crate::tools::PinnedTool;
 use crate::uki::SignedEfiArtifactsV1;
 
@@ -554,22 +555,12 @@ fn copy_new(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_new(path, bytes, 0o644)
-        .with_context(|| format!("writing disk artifact {}", path.display()))
-}
-
 async fn require_exact_size(path: &Path, expected: u64, label: &str) -> Result<()> {
     let metadata = tokio::fs::symlink_metadata(path).await?;
     if !metadata.is_file() || metadata.len() != expected {
         bail!("{label} does not have its exact declared size");
     }
     Ok(())
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("disk finalizer path is not UTF-8"))
 }
 
 #[cfg(test)]

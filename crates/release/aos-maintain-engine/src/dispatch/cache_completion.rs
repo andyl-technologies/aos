@@ -72,108 +72,160 @@ pub(super) fn cached_completion_from_store(
     report: Option<&MaintainReportArgs>,
 ) -> Result<CommandCompletion> {
     let Some(inventory) = store.read_inventory()? else {
-        return completion(
-            command,
-            CommandDisposition::ActionRequired,
-            CommandData::default(),
-            vec![diagnostic(
-                "maintain.inventory-not-cached",
-                DiagnosticSeverity::Warning,
-                "No cached maintenance inventory is available for this clone",
-            )],
-            Vec::new(),
-            vec![NextAction {
-                label: "Evaluate the maintenance inventory".to_string(),
-                argv: vec![
-                    "aos".to_string(),
-                    "maintain".to_string(),
-                    "inventory".to_string(),
-                    "--check".to_string(),
-                ],
-                reason: "cached views never evaluate Nix implicitly".to_string(),
-                prerequisites: Vec::new(),
-                effect_class: EffectClass::ReadOnly,
-                bound_context: None,
-            }],
-        );
+        return missing_inventory_completion(command);
     };
-    let mut discovery = store.read_discovery()?;
-    let inventory_digest = aos_core::Sha256Digest::of_canonical(
+    let inventory_digest = Sha256Digest::of_canonical(
         aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
         &inventory,
     )?;
-    if discovery
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.inventory_envelope_digest != inventory_digest)
-    {
-        discovery = None;
-    }
+    let discovery = load_filtered_discovery(store, &inventory, &inventory_digest, report)?;
+    let values = build_summary_values(store, &inventory, &inventory_digest, discovery.as_ref());
+    let (diagnostics, actions) = missing_discovery_guidance(discovery.is_some(), &inventory_digest);
+
+    completion(
+        command,
+        CommandDisposition::Success,
+        CommandData {
+            values,
+            inventory: (command == "inventory").then_some(inventory),
+            discovery,
+            ..CommandData::default()
+        },
+        diagnostics,
+        Vec::new(),
+        actions,
+    )
+}
+
+fn missing_inventory_completion(command: &str) -> Result<CommandCompletion> {
+    completion(
+        command,
+        CommandDisposition::ActionRequired,
+        CommandData::default(),
+        vec![diagnostic(
+            "maintain.inventory-not-cached",
+            DiagnosticSeverity::Warning,
+            "No cached maintenance inventory is available for this clone",
+        )],
+        Vec::new(),
+        vec![NextAction {
+            label: "Evaluate the maintenance inventory".to_string(),
+            argv: vec![
+                "aos".to_string(),
+                "maintain".to_string(),
+                "inventory".to_string(),
+                "--check".to_string(),
+            ],
+            reason: "cached views never evaluate Nix implicitly".to_string(),
+            prerequisites: Vec::new(),
+            effect_class: EffectClass::ReadOnly,
+            bound_context: None,
+        }],
+    )
+}
+
+fn load_filtered_discovery(
+    store: &state::StateStore,
+    inventory: &aos_package_maintenance::envelope::InventoryEnvelopeV1,
+    inventory_digest: &Sha256Digest,
+    report: Option<&MaintainReportArgs>,
+) -> Result<Option<aos_package_maintenance::discovery::DiscoverySnapshotV1>> {
+    let mut discovery = store
+        .read_discovery()?
+        .filter(|snapshot| snapshot.inventory_envelope_digest == *inventory_digest);
+
     if let Some(snapshot) = &mut discovery {
-        let now = state::now_unix()?;
-        if now < snapshot.evaluated_at_unix
-            || now.saturating_sub(snapshot.evaluated_at_unix) > 24 * 60 * 60
-        {
-            for unit in &mut snapshot.units {
-                unit.decision = DiscoveryDecision::Unknown;
-                for component in &mut unit.components {
-                    component.decision = DiscoveryDecision::Unknown;
-                    component.selected = None;
-                }
+        degrade_stale_snapshot(snapshot)?;
+        filter_snapshot_units(snapshot, inventory, report);
+    }
+    Ok(discovery)
+}
+
+fn degrade_stale_snapshot(
+    snapshot: &mut aos_package_maintenance::discovery::DiscoverySnapshotV1,
+) -> Result<()> {
+    let now = state::now_unix()?;
+    if now < snapshot.evaluated_at_unix
+        || now.saturating_sub(snapshot.evaluated_at_unix) > 24 * 60 * 60
+    {
+        for unit in &mut snapshot.units {
+            unit.decision = DiscoveryDecision::Unknown;
+            for component in &mut unit.components {
+                component.decision = DiscoveryDecision::Unknown;
+                component.selected = None;
             }
         }
-        snapshot.units.retain(|unit| {
-            let declared = inventory
-                .inventory
-                .units
-                .iter()
-                .find(|candidate| candidate.unit_id.as_str() == unit.unit_id);
-            let family_matches = report
-                .and_then(|selection| selection.family.as_ref())
-                .is_none_or(|family| {
-                    declared.is_some_and(|candidate| candidate.family.as_str() == family)
-                });
-            let required = declared.is_some_and(|candidate| {
-                matches!(
-                    candidate.classification,
-                    Classification::Automatic | Classification::Assisted
-                )
-            });
-            let state_matches = match report {
-                Some(selection) if selection.outdated => {
-                    unit.decision == DiscoveryDecision::UpdateAvailable
-                }
-                Some(selection) if selection.unknown => unit.decision == DiscoveryDecision::Unknown,
-                Some(selection) if selection.advisory => !unit.advisories.is_empty(),
-                Some(selection) if selection.vulnerable => unit.advisories.iter().any(|finding| {
-                    finding.kind
-                        == aos_package_maintenance::discovery::AdvisoryKind::VulnerableCurrent
-                }),
-                Some(selection) if selection.license_change => {
-                    unit.advisories.iter().any(|finding| {
-                        finding.kind
-                            == aos_package_maintenance::discovery::AdvisoryKind::LicenseChange
-                    })
-                }
-                Some(_) => true,
-                None => {
-                    matches!(
-                        unit.decision,
-                        DiscoveryDecision::UpdateAvailable | DiscoveryDecision::Quarantined
-                    ) || (required && unit.decision == DiscoveryDecision::Unknown)
-                }
-            };
-            family_matches && state_matches
-        });
-        let retained = snapshot
+    }
+    Ok(())
+}
+
+fn filter_snapshot_units(
+    snapshot: &mut aos_package_maintenance::discovery::DiscoverySnapshotV1,
+    inventory: &aos_package_maintenance::envelope::InventoryEnvelopeV1,
+    report: Option<&MaintainReportArgs>,
+) {
+    snapshot.units.retain(|unit| {
+        let declared = inventory
+            .inventory
             .units
             .iter()
-            .map(|unit| format!("{}/", unit.unit_id))
-            .collect::<Vec<_>>();
-        snapshot
-            .observations
-            .retain(|key, _| retained.iter().any(|prefix| key.starts_with(prefix)));
-    }
+            .find(|candidate| candidate.unit_id.as_str() == unit.unit_id);
+        let family_matches = report
+            .and_then(|selection| selection.family.as_ref())
+            .is_none_or(|family| {
+                declared.is_some_and(|candidate| candidate.family.as_str() == family)
+            });
+        let required = declared.is_some_and(|candidate| {
+            matches!(
+                candidate.classification,
+                Classification::Automatic | Classification::Assisted
+            )
+        });
+        family_matches && unit_matches_report(unit, required, report)
+    });
+    let retained = snapshot
+        .units
+        .iter()
+        .map(|unit| format!("{}/", unit.unit_id))
+        .collect::<Vec<_>>();
+    snapshot
+        .observations
+        .retain(|key, _| retained.iter().any(|prefix| key.starts_with(prefix)));
+}
 
+fn unit_matches_report(
+    unit: &aos_package_maintenance::discovery::UnitDiscovery,
+    required: bool,
+    report: Option<&MaintainReportArgs>,
+) -> bool {
+    match report {
+        Some(selection) if selection.outdated => {
+            unit.decision == DiscoveryDecision::UpdateAvailable
+        }
+        Some(selection) if selection.unknown => unit.decision == DiscoveryDecision::Unknown,
+        Some(selection) if selection.advisory => !unit.advisories.is_empty(),
+        Some(selection) if selection.vulnerable => unit.advisories.iter().any(|finding| {
+            finding.kind == aos_package_maintenance::discovery::AdvisoryKind::VulnerableCurrent
+        }),
+        Some(selection) if selection.license_change => unit.advisories.iter().any(|finding| {
+            finding.kind == aos_package_maintenance::discovery::AdvisoryKind::LicenseChange
+        }),
+        Some(_) => true,
+        None => {
+            matches!(
+                unit.decision,
+                DiscoveryDecision::UpdateAvailable | DiscoveryDecision::Quarantined
+            ) || (required && unit.decision == DiscoveryDecision::Unknown)
+        }
+    }
+}
+
+fn build_summary_values(
+    store: &state::StateStore,
+    inventory: &aos_package_maintenance::envelope::InventoryEnvelopeV1,
+    inventory_digest: &Sha256Digest,
+    discovery: Option<&aos_package_maintenance::discovery::DiscoverySnapshotV1>,
+) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert(
         "repositoryState".to_string(),
@@ -189,67 +241,84 @@ pub(super) fn cached_completion_from_store(
     values.insert(
         "unitCount".to_string(),
         discovery
-            .as_ref()
             .map_or(0, |snapshot| snapshot.units.len())
             .to_string(),
     );
-    if let Some(snapshot) = &discovery {
-        for (name, decision) in [
-            ("current", DiscoveryDecision::Current),
-            ("updateAvailable", DiscoveryDecision::UpdateAvailable),
-            ("unknown", DiscoveryDecision::Unknown),
-            ("quarantined", DiscoveryDecision::Quarantined),
-        ] {
-            values.insert(
-                name.to_string(),
-                snapshot
-                    .units
-                    .iter()
-                    .filter(|unit| unit.decision == decision)
-                    .count()
-                    .to_string(),
-            );
-        }
-        let advisory_count = |kind| {
+    if let Some(snapshot) = discovery {
+        insert_discovery_counts(&mut values, snapshot);
+    }
+    values
+}
+
+fn insert_discovery_counts(
+    values: &mut BTreeMap<String, String>,
+    snapshot: &aos_package_maintenance::discovery::DiscoverySnapshotV1,
+) {
+    for (name, decision) in [
+        ("current", DiscoveryDecision::Current),
+        ("updateAvailable", DiscoveryDecision::UpdateAvailable),
+        ("unknown", DiscoveryDecision::Unknown),
+        ("quarantined", DiscoveryDecision::Quarantined),
+    ] {
+        values.insert(
+            name.to_string(),
             snapshot
                 .units
                 .iter()
-                .flat_map(|unit| &unit.advisories)
-                .filter(|finding| finding.kind == kind)
-                .count()
-                .to_string()
-        };
-        values.insert(
-            "advisoryNewer".to_string(),
-            advisory_count(aos_package_maintenance::discovery::AdvisoryKind::NewerVersion),
-        );
-        values.insert(
-            "advisoryVulnerable".to_string(),
-            advisory_count(aos_package_maintenance::discovery::AdvisoryKind::VulnerableCurrent),
-        );
-        values.insert(
-            "advisoryLicenseChange".to_string(),
-            advisory_count(aos_package_maintenance::discovery::AdvisoryKind::LicenseChange),
-        );
-        values.insert(
-            "repologyFallbacks".to_string(),
-            snapshot
-                .observations
-                .keys()
-                .filter(|key| key.ends_with("/fallback-repology"))
+                .filter(|unit| unit.decision == decision)
                 .count()
                 .to_string(),
         );
     }
-    let mut diagnostics = Vec::new();
-    let mut actions = Vec::new();
-    if discovery.is_none() {
-        diagnostics.push(diagnostic(
+    let advisory_count = |kind| {
+        snapshot
+            .units
+            .iter()
+            .flat_map(|unit| &unit.advisories)
+            .filter(|finding| finding.kind == kind)
+            .count()
+            .to_string()
+    };
+    values.insert(
+        "advisoryNewer".to_string(),
+        advisory_count(aos_package_maintenance::discovery::AdvisoryKind::NewerVersion),
+    );
+    values.insert(
+        "advisoryVulnerable".to_string(),
+        advisory_count(aos_package_maintenance::discovery::AdvisoryKind::VulnerableCurrent),
+    );
+    values.insert(
+        "advisoryLicenseChange".to_string(),
+        advisory_count(aos_package_maintenance::discovery::AdvisoryKind::LicenseChange),
+    );
+    values.insert(
+        "repologyFallbacks".to_string(),
+        snapshot
+            .observations
+            .keys()
+            .filter(|key| key.ends_with("/fallback-repology"))
+            .count()
+            .to_string(),
+    );
+}
+
+fn missing_discovery_guidance(
+    has_discovery: bool,
+    inventory_digest: &Sha256Digest,
+) -> (
+    Vec<aos_package_maintenance::presentation::Diagnostic>,
+    Vec<NextAction>,
+) {
+    if has_discovery {
+        return (Vec::new(), Vec::new());
+    }
+    (
+        vec![diagnostic(
             "maintain.discovery-not-cached",
             DiagnosticSeverity::Warning,
             "No matching discovery snapshot is cached",
-        ));
-        actions.push(NextAction {
+        )],
+        vec![NextAction {
             label: "Refresh upstream evidence".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -260,19 +329,6 @@ pub(super) fn cached_completion_from_store(
             prerequisites: Vec::new(),
             effect_class: EffectClass::ReadOnly,
             bound_context: Some(inventory_digest.to_string()),
-        });
-    }
-    completion(
-        command,
-        CommandDisposition::Success,
-        CommandData {
-            values,
-            inventory: (command == "inventory").then_some(inventory),
-            discovery,
-            ..CommandData::default()
-        },
-        diagnostics,
-        Vec::new(),
-        actions,
+        }],
     )
 }

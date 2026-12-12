@@ -19,6 +19,7 @@ use crate::disk::LogicalDiskV1;
 use crate::finalize::PreparedFilesystemsV1;
 use crate::formats::DiskFormatsV1;
 use crate::input::{VerifiedInput, digest_regular_file};
+use crate::io_util::path_text;
 use crate::metadata::{
     ArtifactFact, DiskMetadata, EfiMetadata, ImageMetadata, RootMetadata, artifact_fact,
     uki_metadata,
@@ -524,9 +525,4 @@ fn copy_new(source: &Path, destination: &Path) -> Result<()> {
     std::io::copy(&mut input, &mut output)?;
     output.sync_all()?;
     Ok(())
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("bundle finalizer path is not UTF-8"))
 }

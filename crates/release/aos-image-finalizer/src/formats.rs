@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_release_format::digest::Sha256Digest;
 
 use crate::input::digest_regular_file;
+use crate::io_util::path_text;
 use crate::tools::PinnedTool;
 
 const MAX_QEMU_OUTPUT_BYTES: u64 = 1024 * 1024;
@@ -379,11 +380,6 @@ async fn require_bounded(path: &Path, maximum: u64) -> Result<u64> {
         bail!("disk encoding is empty, special, or exceeds its download budget");
     }
     Ok(metadata.len())
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("disk encoding path is not UTF-8"))
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
 //! Confined provider-neutral repair adapter and human-confirmed patch gateway.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -554,22 +553,18 @@ fn apply_in_disposable_view(
 }
 
 fn run_git_apply(view: &Path, patch: &str, check: bool) -> Result<()> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(view)
-        .args(["apply", "--whitespace=error-all"]);
+    let mut command = aos_proc::git::hermetic_git(view);
+    command.args(["apply", "--whitespace=error-all"]);
     if check {
         command.arg("--check");
     }
-    command.arg("-").stdin(Stdio::piped());
-    let mut child = command.spawn().context("spawning repair patch validator")?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Git apply stdin was not captured"))?
-        .write_all(patch.as_bytes())?;
-    if !child.wait()?.success() {
+    command.arg("-");
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(Duration::from_secs(60))
+        .stdin(patch.as_bytes());
+    let output =
+        aos_proc::run_bounded(command, &limits).context("running repair patch validator")?;
+    if !output.status.success() {
         bail!("repair proposal does not apply exactly to its disposable view");
     }
     Ok(())
