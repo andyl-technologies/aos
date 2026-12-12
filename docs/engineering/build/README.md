@@ -59,4 +59,6 @@ Focused family-specific builders outside `_language-builders.nix` factor out rep
 - `pkgs/build-support/_perl-module.nix` — shared builder for pure-Perl CPAN modules with build-time import validation and explicit runtime-closure retention
 - `pkgs/build-support/_perl-xs-module.nix` — shared builder for compiled Perl XS (`ExtUtils::MakeMaker`) CPAN modules with deterministic install cleanup and cross-compilation support
 - `pkgs/libs/_docbook-xml.nix` — shared builder for DocBook XML 4.x document type definitions
+- `pkgs/libs/_xorg-package.nix` — shared builder for leaf X.Org autotools packages with cross `malloc0returnsnull` configuration, optional pkg-config symlinks, and license installation
 - `pkgs/security/_selinux-component.nix` — shared builder for SELinux userspace components built from the upstream `selinux` release tarball
+- `pkgs/toolchain/java/_jamvm.nix` — shared builder for JamVM pure-C Java Virtual Machine releases (`jamvm-1_5`, `jamvm-2_0`) with AArch64 and Darwin backports, bytecode smoke-test probes, and `java` symlink creation

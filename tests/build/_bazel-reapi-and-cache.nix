@@ -22,6 +22,18 @@
         "verify_local_reapi.py"
       ];
   };
+  cacheCommonScript =
+    ''
+      PYTHON3=${pkgs.lib.escapeShellArg "${pkgs.python3}/bin/python3"}
+      WORKSPACE_SOURCE=${pkgs.lib.escapeShellArg "${workspace.source}"}
+      WORKSPACE_LOCK=${pkgs.lib.escapeShellArg "${workspace.preparedLock}/MODULE.bazel.lock"}
+      WORKSPACE_CONFIG=${pkgs.lib.escapeShellArg "${workspace.configuration}"}
+      MUTATE_FIXTURE_PY=${pkgs.lib.escapeShellArg "${../../tools/bazel/tests/mutate_fixture.py}"}
+      LAUNCHER_PY=${pkgs.lib.escapeShellArg "${../../tools/bazel/launcher.py}"}
+      EXPORT_PACKAGES_PY=${pkgs.lib.escapeShellArg "${../../tools/bazel/metadata/export_packages.py}"}
+      VERIFY_SCRIPTS=${pkgs.lib.escapeShellArg "${verifyScripts}"}
+    ''
+    + builtins.readFile ./_bazel-cache-common.sh;
 in rec {
   reapi-workspace = reapiWorkspace;
 
@@ -53,94 +65,14 @@ in rec {
         reapi-unit-tests
         reapi-lint-and-doc
       ];
-    } ''
-      mkdir -p "$TMPDIR/reapi-cache" "$TMPDIR/producer-ws" "$TMPDIR/consumer-ws" "$TMPDIR/exec-ws"
-      cp -a ${workspace.source}/. "$TMPDIR/producer-ws/"
-      cp -a ${workspace.source}/. "$TMPDIR/consumer-ws/"
-      cp -a ${workspace.source}/. "$TMPDIR/exec-ws/"
-      chmod -R u+w "$TMPDIR/producer-ws" "$TMPDIR/consumer-ws" "$TMPDIR/exec-ws"
-      cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/producer-ws/MODULE.bazel.lock"
-      cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/consumer-ws/MODULE.bazel.lock"
-      cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/exec-ws/MODULE.bazel.lock"
-
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/mutate_fixture.py} "$TMPDIR/consumer-ws"
-
-      sock="$TMPDIR/reapi.sock"
-      ${pkgs.aos-reapi-local}/bin/aos-reapi-local \
-        --socket "$sock" \
-        --cache-dir "$TMPDIR/reapi-cache" \
-        --enable-execution \
-        --jobs 4 \
-        >"$TMPDIR/reapi.log" 2>&1 &
-      reapi_pid=$!
-      trap 'kill "$reapi_pid" 2>/dev/null || true; wait "$reapi_pid" 2>/dev/null || true' EXIT
-
-      for _ in $(seq 1 100); do
-        test -S "$sock" && break
-        kill -0 "$reapi_pid" 2>/dev/null || { cat "$TMPDIR/reapi.log" >&2; exit 1; }
-        sleep 0.05
-      done
-      test -S "$sock"
-
-      run_build() {
-        name="$1"
-        ws="$2"
-        extra_args="$3"
-        out_dir="$TMPDIR/results/$name"
-        mkdir -p "$out_dir/evidence"
-        ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
-          --config ${workspace.configuration} --workspace "$ws" \
-          --output-base "$TMPDIR/out-$name" --nix-sandbox \
-          $extra_args \
-          -- build //tools/bazel/tests/fixture:package \
-          --execution_log_json_file="$out_dir/evidence/execution.json" \
-          --build_event_json_file="$out_dir/evidence/events.json"
-        ${pkgs.python3}/bin/python3 ${../../tools/bazel/metadata/export_packages.py} \
-          --events "$out_dir/evidence/events.json" --output "$out_dir/packages"
-      }
-
-      # 1. Verify remote cache (--remote_cache=unix://...) hit reuse and exact outputs.
-      run_build producer "$TMPDIR/producer-ws" "--remote-socket $sock"
-      run_build consumer "$TMPDIR/consumer-ws" "--remote-socket $sock"
-      run_build uncached "$TMPDIR/consumer-ws" ""
-
-      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_cache.py \
-        --producer "$TMPDIR/results/producer" \
-        --consumer "$TMPDIR/results/consumer" \
-        --uncached "$TMPDIR/results/uncached" \
-        --output "$TMPDIR/cache-verify"
-
-      # 2. Verify remote execution (--remote_executor=unix://...) on a fresh CAS.
-      kill "$reapi_pid" 2>/dev/null || true
-      wait "$reapi_pid" 2>/dev/null || true
-      rm -rf "$TMPDIR/reapi-cache-exec" "$sock"
-      mkdir -p "$TMPDIR/reapi-cache-exec"
-
-      ${pkgs.aos-reapi-local}/bin/aos-reapi-local \
-        --socket "$sock" \
-        --cache-dir "$TMPDIR/reapi-cache-exec" \
-        --enable-execution \
-        --jobs 4 \
-        >"$TMPDIR/reapi-exec.log" 2>&1 &
-      reapi_pid=$!
-
-      for _ in $(seq 1 100); do
-        test -S "$sock" && break
-        kill -0 "$reapi_pid" 2>/dev/null || { cat "$TMPDIR/reapi-exec.log" >&2; exit 1; }
-        sleep 0.05
-      done
-      test -S "$sock"
-
-      run_build remote-exec-1 "$TMPDIR/exec-ws" "--remote-socket $sock --remote-exec"
-      run_build remote-exec-2 "$TMPDIR/exec-ws" "--remote-socket $sock --remote-exec"
-
-      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_local_reapi.py \
-        "$TMPDIR/results/remote-exec-1" \
-        "$TMPDIR/results/remote-exec-2"
-
-      mkdir -p "$out"
-      printf 'PASS\n' > "$out/result"
-    '';
+    } (
+      ''
+        AOS_REAPI_LOCAL=${pkgs.lib.escapeShellArg "${pkgs.aos-reapi-local}/bin/aos-reapi-local"}
+      ''
+      + cacheCommonScript
+      + "\n"
+      + builtins.readFile ./_bazel-local-reapi.sh
+    );
 
   # Verify real first-party Rust crates compile, pass unit tests, install via
   # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
@@ -189,43 +121,11 @@ in rec {
   disk-cache =
     pkgs.runCommand "aos-bazel-disk-cache-check" {
       buildDeps = [pkgs.bazel pkgs.openjdk pkgs.python3];
-    } ''
-      mkdir -p "$TMPDIR/disk-cache" "$TMPDIR/producer-ws" "$TMPDIR/consumer-ws"
-      cp -a ${workspace.source}/. "$TMPDIR/producer-ws/"
-      cp -a ${workspace.source}/. "$TMPDIR/consumer-ws/"
-      chmod -R u+w "$TMPDIR/producer-ws" "$TMPDIR/consumer-ws"
-      cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/producer-ws/MODULE.bazel.lock"
-      cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/consumer-ws/MODULE.bazel.lock"
-
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/mutate_fixture.py} "$TMPDIR/consumer-ws"
-
-      run_build() {
-        name="$1"
-        ws="$2"
-        cache_arg="$3"
-        out_dir="$TMPDIR/results/$name"
-        mkdir -p "$out_dir/evidence"
-        ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
-          --config ${workspace.configuration} --workspace "$ws" \
-          --output-base "$TMPDIR/out-$name" --nix-sandbox \
-          $cache_arg \
-          -- build //tools/bazel/tests/fixture:package \
-          --execution_log_json_file="$out_dir/evidence/execution.json" \
-          --build_event_json_file="$out_dir/evidence/events.json"
-        ${pkgs.python3}/bin/python3 ${../../tools/bazel/metadata/export_packages.py} \
-          --events "$out_dir/evidence/events.json" --output "$out_dir/packages"
-      }
-
-      run_build producer "$TMPDIR/producer-ws" "--cache $TMPDIR/disk-cache"
-      run_build consumer "$TMPDIR/consumer-ws" "--cache $TMPDIR/disk-cache"
-      run_build uncached "$TMPDIR/consumer-ws" ""
-
-      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_cache.py \
-        --producer "$TMPDIR/results/producer" \
-        --consumer "$TMPDIR/results/consumer" \
-        --uncached "$TMPDIR/results/uncached" \
-        --output "$out"
-    '';
+    } (
+      cacheCommonScript
+      + "\n"
+      + builtins.readFile ./_bazel-disk-cache.sh
+    );
 
   policy =
     pkgs.runCommand "aos-bazel-policy-checks" {

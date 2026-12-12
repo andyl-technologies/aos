@@ -36,9 +36,19 @@ packaging patterns without duplicating phase boilerplate:
   cleanup, runtime-closure registration, and cross-compilation configuration.
 - `pkgs/libs/_docbook-xml.nix` packages DocBook XML 4.x document type
   definitions under `share/xml/docbook/schema/dtd/<version>`.
+- `pkgs/libs/_xorg-package.nix` builds leaf X.Org autotools packages from
+  upstream release tarballs with `pkg-config` in `buildDeps`, cross-build
+  `--enable-malloc0returnsnull` / `--disable-malloc0returnsnull` configuration
+  for `XORG_CHECK_MALLOC_ZERO`, optional `$out/lib/pkgconfig` compatibility
+  symlinks, and `COPYING` license installation.
 - `pkgs/security/_selinux-component.nix` builds SELinux userspace components
   from subdirectories of the shared upstream `selinux` release tarball with
   consistent `PREFIX`, `CFLAGS`/`LDFLAGS`, and `NIX_BUILD_CORES` plumbing.
+- `pkgs/toolchain/java/_jamvm.nix` builds JamVM pure-C Java Virtual Machine
+  releases (`jamvm-1_5`, `jamvm-2_0`) against a selected GNU Classpath,
+  applying the reviewed AArch64 and Darwin backports, running positive and
+  malformed-classfile bytecode smoke tests, and creating the `bin/java`
+  symlink.
 
 ## Dependencies, hardening, and parallelism
 

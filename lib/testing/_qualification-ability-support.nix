@@ -169,6 +169,14 @@
     '';
   };
 
+  matrixCohortSelfTestPackage = builtins.path {
+    path = ./_qualification_native_adapter_self_test;
+    name = "qualification-native-adapter-self-test";
+    filter = path: type:
+      (type == "directory" && baseNameOf path != "__pycache__")
+      || lib.hasSuffix ".py" (baseNameOf path);
+  };
+
   matrixCohortSupport = pkgs.runCommand "${name}-native-adapter-cohort-support" {} ''
     mkdir -p $out/share/aos-release
     cp -r ${aosQualificationSupport}/share/aos-release/aos_qualification \
@@ -189,7 +197,11 @@
       $out/share/aos-release/native_adapter_evidence_common.py \
       $out/share/aos-release/native_adapter_runtime_evidence.py
 
-    PYTHONPATH=$out/share/aos-release \
+    mkdir -p "$TMPDIR/self-test-root"
+    cp -r ${matrixCohortSelfTestPackage} \
+      "$TMPDIR/self-test-root/_qualification_native_adapter_self_test"
+
+    PYTHONPATH="$out/share/aos-release:$TMPDIR/self-test-root" \
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-adapter-cohort-test-pycache \
       ${pkgs.buildPackages.python3}/bin/python3 \
       ${./qualification-native-adapter-cohort-self-test.py} \
