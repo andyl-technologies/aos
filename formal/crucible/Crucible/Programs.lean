@@ -82,8 +82,8 @@ def modelCommands : List String :=
    "crypto-blake3", "debug-gateway", "device-exec", "devices", "fault-arena",
    "fault-signal", "guidance", "node-contract", "order-key", "ram-merkle-exec",
    "ram-paging", "ram-tracker", "rng-domain", "rng-exec", "rr-boundary",
-   "scheduler", "shmem", "spsc-ring", "store", "temporal-graph", "time-grid",
-   "topology", "trace-profile", "triggers", "vm-lifecycle", "workload"]
+   "scheduler", "shmem", "signal-eval", "spsc-ring", "store", "temporal-graph",
+   "time-grid", "topology", "trace-profile", "triggers", "vm-lifecycle", "workload"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -176,6 +176,8 @@ def crucibleEngine : Program where
      "Crucible.Device.NinepExec",
      "Crucible.Engine.FaultSignal.Binding2PC", "Crucible.Engine.FaultSignal.Evaluator",
      "Crucible.Engine.FaultSignal.MirroredSink", "Crucible.Engine.FaultSignal.ReplayMode",
+     "Crucible.Engine.FaultSignal.SourcesAndPure", "Crucible.Engine.FaultSignal.Spatial",
+     "Crucible.Engine.FaultSignal.Stateful", "Crucible.Engine.FaultSignal.Values",
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
      "Crucible.Engine.Scheduler.HeldStop", "Crucible.Engine.Scheduler.Horizon",
      "Crucible.Engine.Scheduler.RunJournal",
@@ -190,7 +192,7 @@ def crucibleEngine : Program where
   vectors :=
     ["campaign", "codecs-exec", "crypto-blake3", "device-exec", "devices", "fault-signal",
      "guidance", "node-contract", "order-key", "ram-merkle-exec", "rng-domain", "rng-exec",
-     "scheduler", "temporal-graph", "time-grid", "topology", "trace-profile",
+     "scheduler", "signal-eval", "temporal-graph", "time-grid", "topology", "trace-profile",
      "triggers", "workload"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .holdRunAuthority,

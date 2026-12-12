@@ -164,6 +164,21 @@ pub(in crate::model::fault_signal) fn evaluate_event_sequence(
     Ok(EvaluatedSignal::Value(event.value.clone()))
 }
 
+/// Reports whether `operation`'s canonical `snake_case` spelling matches a
+/// declared kebab-case [`SignalId`] (`_` matches `-`).
+pub(in crate::model::fault_signal) fn operation_matches_signal_id(
+    operation: FaultOperation,
+    declared: &SignalId,
+) -> bool {
+    let actual = operation.as_str().as_bytes();
+    let expected = declared.as_str().as_bytes();
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(&a, &b)| a == b || (a == b'_' && b == b'-'))
+}
+
 pub(in crate::model::fault_signal) fn choice_applies(
     domain: StochasticKeyDomain,
     opportunity_filter: Option<&SignalId>,
@@ -184,7 +199,9 @@ pub(in crate::model::fault_signal) fn choice_applies(
                 .choice
                 .opportunity
                 .as_ref()
-                .is_some_and(|opportunity| opportunity.operation().as_str() == filter.as_str())
+                .is_some_and(|opportunity| {
+                    operation_matches_signal_id(opportunity.operation(), filter)
+                })
         })),
     }
 }

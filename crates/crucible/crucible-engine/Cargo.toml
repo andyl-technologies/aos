@@ -69,3 +69,7 @@ path = "tests/gate_signal_fault_system.rs"
 [[test]]
 name = "formal_conformance_vectors"
 path = "tests/formal_conformance_vectors.rs"
+
+[[test]]
+name = "formal_signal_eval_conformance"
+path = "tests/formal_signal_eval_conformance.rs"
