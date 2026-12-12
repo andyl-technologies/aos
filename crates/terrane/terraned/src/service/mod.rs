@@ -3,19 +3,21 @@
 //!
 //! # Module map
 //!
-//! - `state`: mutable [`TerranedState`], object/commit graph index,
-//!   wire adapter, exposure policy binding, and verified surface tree hydration.
+//! - `state`: mutable [`TerranedState`], object graph index, wire adapter,
+//!   exposure policy binding, and unified WAL/L1 surface hydration.
 //! - `refresh`: lock-minimized three-phase [`TerranedService::refresh_from_store`].
-//! - `persist`: surface commit/pack effect construction and durable store writes.
+//! - `persist`: immutable create-if-absent store effect execution, WAL-backed
+//!   protocol-surface persistence, and `ns = "access"` LRU touch emission.
 //! - `http`: raw-URI Axum router [`build_router`], `/healthz`, `/metrics`,
-//!   strict `Range` header handling, and protocol surface dispatch.
+//!   strict `Range` and `Terrane-Selector` header handling, and protocol
+//!   surface dispatch.
 
 mod http;
 mod persist;
 mod refresh;
 mod state;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,16 +27,17 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use terrane_config::{Config as DaemonConfig, Exposure, SurfaceKind};
+use terrane_authz::TokenBundle;
+use terrane_catalog::{CatalogTiming, FreshnessMode, QuorumPolicy, Selector, Tier};
+use terrane_config::{
+    Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, SurfaceKind, parse_selector_spec,
+};
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
-use terrane_core::refs::{RefName, RefRecord};
 use terrane_edge::sigv4::SigV4Config;
-use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::records::{LogEntry, Tombstone};
-use terrane_format::ref_record::decode_ref_record;
-use terrane_pack::{HardenedZstdCodec, PackBody, PackCodec, close_pack, decode_index};
+use terrane_format::keys::StoreKey;
+use terrane_format::records::StoreRecord;
+use terrane_pack::{PackBody, PackCodec, close_pack};
 use terrane_store::backend::{ObjectStore, TypedStore};
 use terrane_store::clock::{Clock, NonceSource};
 use terrane_store::error::StoreError;
@@ -42,14 +45,14 @@ use terrane_store::memory::MemoryBucket;
 use terrane_store::model::{
     CreateOutcome, GetResult, HeadResult, ListEntry, OpenMode, SwapOutcome,
 };
-use terrane_wire::gateway::{CollectTiming, GatewayShelf, PRESIGN_LIFETIME_SECS};
+use terrane_wire::gateway::PRESIGN_LIFETIME_SECS;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tokio_rustls::TlsAcceptor;
 
 use crate::surfaces::SurfaceId;
 
-use self::state::hydrate_all_surfaces;
+use self::refresh::{KnownStoreKeys, merge_store_delta, scan_store_delta};
 
 pub use self::http::build_router;
 pub use self::state::TerranedState;
@@ -158,6 +161,24 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+/// Returns the default catch-all monotonic provenance [`Selector`] used when a
+/// request omits `Terrane-Selector` and no stricter default is configured.
+#[must_use]
+pub fn default_gateway_selector() -> Selector {
+    Selector {
+        tiers: vec![Tier {
+            name: b"default".to_vec(),
+            required_labels: Vec::new(),
+            priority: 0,
+            allow_fallback_on_miss: true,
+            allow_fallback_on_recall: false,
+        }],
+        required_local: Vec::new(),
+        freshness: FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    }
+}
+
 /// Runtime configuration of a [`TerranedService`] instance.
 #[derive(Debug, Clone)]
 pub struct TerranedConfig {
@@ -165,18 +186,37 @@ pub struct TerranedConfig {
     pub store_info: Vec<u8>,
     /// 32-byte Ed25519 issuer public keys accepted on root token blocks.
     pub issuers: Vec<Vec<u8>>,
-    /// Whether mutating routes (`packPut`, `refPut`) are accepted.
+    /// 32-byte Ed25519 Snapshot authority public keys.
+    pub snapshot_keys: Vec<Vec<u8>>,
+    /// 32-byte Ed25519 Timestamp authority public keys.
+    pub ts_keys: Vec<Vec<u8>>,
+    /// Positive endorsement quorum policies enforced on `POST /v1/<d>/provenance/endorse`
+    /// and catalog selection.
+    pub policies: Vec<QuorumPolicy>,
+    /// Default provenance selector when a request omits `Terrane-Selector`.
+    pub default_selector: Selector,
+    /// Optional deployment floor on strict snapshot freshness `max_age`.
+    pub min_freshness: Option<u64>,
+    /// Maximum rows returned per `GET /v1/<d>/catalog/<ns>` scan page.
+    pub max_scan_limit: usize,
+    /// Optional path to the CBOR [`TokenBundle`] used for `ns = "access"` LRU touch writes.
+    pub access_touch_token_file: Option<String>,
+    /// Optional loaded [`TokenBundle`] used for `ns = "access"` LRU touch writes.
+    pub access_touch_bundle: Option<TokenBundle>,
+    /// Whether mutating routes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`) are accepted.
     pub writable: bool,
     /// Maximum accepted pack body size in bytes (enforced inside the handler).
     pub max_pack: usize,
     /// Remaining store quota room in bytes.
     pub room: usize,
-    /// Collector timing constants.
-    pub timing: CollectTiming,
+    /// Unified catalog collector timing constants.
+    pub timing: CatalogTiming,
     /// Seconds unfinished surface uploads remain staged.
     pub staging_age: u64,
     /// Configured protocol exposures.
     pub exposures: Vec<Exposure>,
+    /// Optional in-memory [`TokenBundle`] overrides for protocol exposures (primarily for tests).
+    pub exposure_bundles: BTreeMap<SurfaceId, TokenBundle>,
     /// Optional AWS SigV4 configuration for presigned bucket GET URLs.
     pub sigv4: Option<SigV4Config>,
     /// Optional object key prefix prepended when signing SigV4 presigned URLs
@@ -193,21 +233,38 @@ impl TerranedConfig {
         Self {
             store_info,
             issuers,
+            snapshot_keys: Vec::new(),
+            ts_keys: Vec::new(),
+            policies: Vec::new(),
+            default_selector: default_gateway_selector(),
+            min_freshness: None,
+            max_scan_limit: usize::try_from(DEFAULT_MAX_SCAN_LIMIT).unwrap_or(1000),
+            access_touch_token_file: None,
+            access_touch_bundle: None,
             writable: true,
             max_pack: 128 * 1024 * 1024,
             room: usize::MAX / 2,
-            timing: CollectTiming::standard(),
+            timing: CatalogTiming::standard(),
             staging_age: 3600,
             exposures: Vec::new(),
+            exposure_bundles: BTreeMap::new(),
             sigv4: None,
             sigv4_prefix: String::new(),
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
         }
     }
 
+    /// Extracts the 16-byte catalog identity from `self.store_info`.
+    #[must_use]
+    pub fn catalog_id(&self) -> Vec<u8> {
+        StoreRecord::decode(&self.store_info)
+            .map(|r| r.catalog_id().to_vec())
+            .unwrap_or_default()
+    }
+
     /// Builds a [`TerranedConfig`] honoring all fields of a parsed daemon
-    /// [`DaemonConfig`] (`issuers`, `timing`, `staging_age`, `exposures`, and
-    /// `gateway.max_pack`).
+    /// [`DaemonConfig`] (`issuers`, `timing`, `staging_age`, `exposures`,
+    /// `gateway.*`, and `catalog.*`).
     #[must_use]
     pub fn from_daemon_config(cfg: &DaemonConfig, store_info: Vec<u8>) -> Self {
         let max_pack = cfg
@@ -215,22 +272,61 @@ impl TerranedConfig {
             .as_ref()
             .and_then(|g| usize::try_from(g.max_pack).ok())
             .unwrap_or(128 * 1024 * 1024);
-        let timing = CollectTiming {
-            window: cfg.timing.window,
-            grace: cfg.timing.grace,
-            delay: cfg.timing.delay,
-            skew: cfg.timing.skew,
-            list_lag: cfg.timing.list_lag,
+        let default_selector = cfg
+            .gateway
+            .as_ref()
+            .and_then(|g| g.default_selector.as_deref())
+            .and_then(parse_selector_spec)
+            .unwrap_or_else(default_gateway_selector);
+        let max_scan_limit = cfg.gateway.as_ref().map_or(
+            usize::try_from(DEFAULT_MAX_SCAN_LIMIT).unwrap_or(1000),
+            |g| usize::try_from(g.max_scan_limit).unwrap_or(usize::MAX),
+        );
+        let access_touch_token_file = cfg
+            .gateway
+            .as_ref()
+            .and_then(|g| g.access_touch_token_file.clone());
+        let access_touch_bundle = access_touch_token_file
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|raw| TokenBundle::decode(&raw).ok());
+
+        let (snapshot_keys, ts_keys, min_freshness, policies) = match &cfg.catalog {
+            Some(cat) => (
+                cat.snapshot_keys.clone(),
+                cat.ts_keys.clone(),
+                cat.min_freshness,
+                cat.quorum_rules
+                    .iter()
+                    .map(|r| QuorumPolicy {
+                        label_key: r.label_key.clone(),
+                        label_value: r.label_value.clone(),
+                        authorized_endorsers: r.authorized_endorsers.clone(),
+                        threshold: r.threshold,
+                    })
+                    .collect(),
+            ),
+            None => (Vec::new(), Vec::new(), None, Vec::new()),
         };
+
         Self {
             store_info,
             issuers: cfg.issuers.clone(),
+            snapshot_keys,
+            ts_keys,
+            policies,
+            default_selector,
+            min_freshness,
+            max_scan_limit,
+            access_touch_token_file,
+            access_touch_bundle,
             writable: true,
             max_pack,
             room: usize::MAX / 2,
-            timing,
+            timing: cfg.timing,
             staging_age: cfg.staging_age,
             exposures: cfg.exposures.clone(),
+            exposure_bundles: BTreeMap::new(),
             sigv4: None,
             sigv4_prefix: String::new(),
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
@@ -249,7 +345,7 @@ pub(super) struct TerranedMetrics {
     surface_actions_requests_total: AtomicU64,
     store_refreshes_total: AtomicU64,
     packs_count: AtomicU64,
-    refs_count: AtomicU64,
+    wal_segments_count: AtomicU64,
 }
 
 impl TerranedMetrics {
@@ -274,14 +370,14 @@ impl TerranedMetrics {
     pub(super) fn sync_public_gauges(&self, state: &TerranedState) {
         self.packs_count
             .store(state.public_pack_count(), Ordering::Relaxed);
-        self.refs_count
-            .store(state.public_ref_count(), Ordering::Relaxed);
+        self.wal_segments_count
+            .store(state.public_wal_count(), Ordering::Relaxed);
     }
 
     pub(super) fn public_counts(&self) -> (u64, u64) {
         (
             self.packs_count.load(Ordering::Relaxed),
-            self.refs_count.load(Ordering::Relaxed),
+            self.wal_segments_count.load(Ordering::Relaxed),
         )
     }
 
@@ -292,7 +388,7 @@ impl TerranedMetrics {
         let oci = self.surface_oci_requests_total.load(Ordering::Relaxed);
         let actions = self.surface_actions_requests_total.load(Ordering::Relaxed);
         let refreshes = self.store_refreshes_total.load(Ordering::Relaxed);
-        let (packs, refs) = self.public_counts();
+        let (packs, wals) = self.public_counts();
         format!(
             "# HELP terrane_gateway_requests_total Total HTTP requests handled by the /v1 gateway API.\n\
              # TYPE terrane_gateway_requests_total counter\n\
@@ -306,9 +402,9 @@ impl TerranedMetrics {
              # HELP terrane_gateway_packs_total Current number of public-domain packs loaded in the gateway.\n\
              # TYPE terrane_gateway_packs_total gauge\n\
              terrane_gateway_packs_total {packs}\n\
-             # HELP terrane_gateway_refs_total Current number of public-domain refs loaded in the gateway.\n\
-             # TYPE terrane_gateway_refs_total gauge\n\
-             terrane_gateway_refs_total {refs}\n\
+             # HELP terrane_gateway_wal_segments_total Current number of public-domain WAL segments loaded in the gateway.\n\
+             # TYPE terrane_gateway_wal_segments_total gauge\n\
+             terrane_gateway_wal_segments_total {wals}\n\
              # HELP terrane_store_refreshes_total Total completed store refresh scans.\n\
              # TYPE terrane_store_refreshes_total counter\n\
              terrane_store_refreshes_total {refreshes}\n"
@@ -316,21 +412,11 @@ impl TerranedMetrics {
     }
 }
 
-fn derive_surface_signing_seed(nonces: &dyn NonceSource) -> Result<[u8; 32], TerranedError> {
-    let a = nonces.next_nonce()?;
-    let b = nonces.next_nonce()?;
-    let mut seed = [0u8; 32];
-    seed[..NONCE_BYTES].copy_from_slice(&a);
-    seed[NONCE_BYTES..].copy_from_slice(&b);
-    Ok(seed)
-}
-
 pub(super) struct TerranedInner {
     pub(super) config: TerranedConfig,
     pub(super) store: TypedStore<DynStore>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) nonces: Arc<dyn NonceSource>,
-    pub(super) surface_signing_seed: [u8; 32],
     pub(super) metrics: TerranedMetrics,
     /// Serializes remote object-store persistence mutations without holding
     /// `state.write().await` across network/disk I/O.
@@ -351,24 +437,33 @@ impl TerranedService {
     /// # Errors
     ///
     /// Returns [`TerranedError::DuplicateSurfaceExposure`] if `config.exposures`
-    /// declares two exposures for the same protocol surface, or
-    /// [`TerranedError::Store`] if generating the surface commit signing seed
-    /// from `nonces` fails.
+    /// declares two exposures for the same protocol surface.
     pub fn new(
-        config: TerranedConfig,
+        mut config: TerranedConfig,
         clock: Arc<dyn Clock>,
         nonces: Arc<dyn NonceSource>,
     ) -> Result<Self, TerranedError> {
+        if config.access_touch_bundle.is_none()
+            && let Some(path) = config.access_touch_token_file.as_deref()
+            && let Ok(raw) = std::fs::read(path)
+            && let Ok(bundle) = TokenBundle::decode(&raw)
+        {
+            config.access_touch_bundle = Some(bundle);
+        }
         let mut state = TerranedState::default();
-        state.apply_exposure_policies(&config.exposures, config.staging_age, config.max_pack)?;
+        state.apply_exposure_policies(
+            &config.exposures,
+            config.staging_age,
+            config.max_pack,
+            &config.exposure_bundles,
+        )?;
         if !config.writable {
             state.surfaces.set_read_only();
         }
-        let surface_signing_seed = derive_surface_signing_seed(nonces.as_ref())?;
         let store = TypedStore::from_parts(
             DynStore(Arc::new(MemoryBucket::new())),
             if config.writable {
-                OpenMode::ReadWrite
+                OpenMode::CreateOnly
             } else {
                 OpenMode::ReadOnly
             },
@@ -381,7 +476,6 @@ impl TerranedService {
                 store,
                 clock,
                 nonces,
-                surface_signing_seed,
                 metrics,
                 persist_mutex: Mutex::new(()),
                 state: RwLock::new(state),
@@ -390,15 +484,16 @@ impl TerranedService {
     }
 
     /// Opens a persistent gateway service backed by `store`, loading or
-    /// persisting `STORE` and hydrating all packs, pack indexes, refs, logs,
-    /// tombstones, and mounted protocol surface trees across daemon restarts.
+    /// persisting `STORE` and hydrating all main packs, WAL delta packs,
+    /// tombstones, L0 WAL segments, L1 manifests/snapshots/timestamps/hotcaches,
+    /// endorsements, global + domain recalls, and mounted protocol surfaces
+    /// across daemon restarts.
     ///
     /// # Errors
     ///
     /// Returns [`TerranedError::DuplicateSurfaceExposure`] if `config.exposures`
     /// declares duplicate protocol surfaces, or [`TerranedError::Store`] if
-    /// reading, persisting `STORE`, deriving the signing seed, or listing
-    /// existing store objects fails.
+    /// reading, persisting `STORE`, or scanning existing store objects fails.
     pub async fn open(
         mut config: TerranedConfig,
         store: TypedStore<DynStore>,
@@ -407,6 +502,13 @@ impl TerranedService {
     ) -> Result<Self, TerranedError> {
         if store.mode() == OpenMode::ReadOnly {
             config.writable = false;
+        }
+        if config.access_touch_bundle.is_none()
+            && let Some(path) = config.access_touch_token_file.as_deref()
+            && let Ok(raw) = std::fs::read(path)
+            && let Ok(bundle) = TokenBundle::decode(&raw)
+        {
+            config.access_touch_bundle = Some(bundle);
         }
 
         // Load persisted STORE record or initialize it on first start, reading
@@ -431,154 +533,20 @@ impl TerranedService {
             }
         }
 
-        let surface_signing_seed = derive_surface_signing_seed(nonces.as_ref())?;
-
         let mut state = TerranedState::default();
-        state.apply_exposure_policies(&config.exposures, config.staging_age, config.max_pack)?;
+        state.apply_exposure_policies(
+            &config.exposures,
+            config.staging_age,
+            config.max_pack,
+            &config.exposure_bundles,
+        )?;
         if !config.writable {
             state.surfaces.set_read_only();
         }
 
-        let entries = store.list_prefix("").await?;
-        let codec = HardenedZstdCodec::default();
-        let mut shelves: BTreeMap<Domain, GatewayShelf> = BTreeMap::new();
-        let mut logs_by_ref: BTreeMap<(Domain, RefName), Vec<(u64, RefRecord)>> = BTreeMap::new();
-
-        // Only load committed `.pack` objects that have a sibling `.idx` key.
-        let indexed_pairs: BTreeSet<(Domain, Digest, [u8; NONCE_BYTES])> = entries
-            .iter()
-            .filter_map(|e| match StoreKey::parse(&e.key) {
-                Ok(StoreKey::Index { domain, id, nonce }) => Some((domain, id, nonce)),
-                _ => None,
-            })
-            .collect();
-
-        for entry in entries {
-            let Ok(key) = StoreKey::parse(&entry.key) else {
-                continue;
-            };
-            match key {
-                StoreKey::Pack { domain, id, nonce } => {
-                    if !indexed_pairs.contains(&(domain.clone(), id, nonce)) {
-                        continue;
-                    }
-                    if let Some(res) = store
-                        .get(&StoreKey::Pack {
-                            domain: domain.clone(),
-                            id,
-                            nonce,
-                        })
-                        .await?
-                    {
-                        let raw = res.value.to_vec();
-                        if object_id(Kind::Pack, &raw) != id {
-                            tracing::warn!(
-                                "skipping corrupt pack {} in store during open (digest mismatch)",
-                                entry.key
-                            );
-                            continue;
-                        }
-                        state.index.index_pack_bytes(&raw, &codec);
-                        state.packs.insert((domain.clone(), id), raw);
-                        state.known_domains.insert(domain.clone());
-                        let shelf = shelves.entry(domain).or_default();
-                        if !shelf.pack_nonces.iter().any(|(pid, _)| *pid == id) {
-                            shelf.pack_nonces.push((id, nonce));
-                        }
-                    }
-                }
-                StoreKey::Index { domain, id, nonce } => {
-                    if let Some(res) = store
-                        .get(&StoreKey::Index {
-                            domain: domain.clone(),
-                            id,
-                            nonce,
-                        })
-                        .await?
-                        && let Ok(index) = decode_index(&res.value)
-                    {
-                        state.known_domains.insert(domain.clone());
-                        let shelf = shelves.entry(domain).or_default();
-                        if !shelf.packs.iter().any(|(pid, _)| *pid == id) {
-                            shelf.packs.push((id, index));
-                        }
-                        if !shelf.pack_nonces.iter().any(|(pid, _)| *pid == id) {
-                            shelf.pack_nonces.push((id, nonce));
-                        }
-                    }
-                }
-                StoreKey::Ref { domain, name } => {
-                    if let Some(res) = store
-                        .get(&StoreKey::Ref {
-                            domain: domain.clone(),
-                            name: name.clone(),
-                        })
-                        .await?
-                        && let Ok(record) = decode_ref_record(&res.value)
-                    {
-                        state.known_domains.insert(domain.clone());
-                        let shelf = shelves.entry(domain.clone()).or_default();
-                        shelf.refs.retain(|(existing, _)| existing != &name);
-                        shelf.refs.push((name.clone(), record));
-                        state.ref_etags.insert((domain, name), res.etag);
-                    }
-                }
-                StoreKey::Log { domain, name, seq } => {
-                    if let Some(res) = store
-                        .get(&StoreKey::Log {
-                            domain: domain.clone(),
-                            name: name.clone(),
-                            seq,
-                        })
-                        .await?
-                        && let Ok(log_entry) = LogEntry::decode(&res.value)
-                    {
-                        state.known_domains.insert(domain.clone());
-                        logs_by_ref
-                            .entry((domain, name))
-                            .or_default()
-                            .push((seq, log_entry.record));
-                    }
-                }
-                StoreKey::Tombstone { domain, id, nonce } => {
-                    if let Some(res) = store
-                        .get(&StoreKey::Tombstone {
-                            domain: domain.clone(),
-                            id,
-                            nonce,
-                        })
-                        .await?
-                        && let Ok(tomb) = Tombstone::decode(&res.value)
-                    {
-                        state.known_domains.insert(domain.clone());
-                        let shelf = shelves.entry(domain).or_default();
-                        shelf.tombstones.push((id, tomb, res.modified));
-                    }
-                }
-                StoreKey::Store
-                | StoreKey::Probe(_)
-                | StoreKey::Lease
-                | StoreKey::WalTombstone { .. }
-                | StoreKey::MetaTombstone { .. }
-                | StoreKey::WalQuarantine { .. } => {}
-            }
-        }
-
-        // Sort ref logs newest-first (`seq` descending) matching gateway shelf order.
-        for ((domain, name), mut rows) in logs_by_ref {
-            rows.sort_by(|(a, _), (b, _)| b.cmp(a));
-            let shelf = shelves.entry(domain).or_default();
-            for (_seq, rec) in rows {
-                shelf.logs.push((name.clone(), rec));
-            }
-        }
-
-        for (domain, shelf) in shelves {
-            state.gateway.store.insert_shelf(domain, shelf);
-        }
-
+        let delta = scan_store_delta(&store, &KnownStoreKeys::default()).await?;
         let now = clock.realtime_secs();
-        hydrate_all_surfaces(&mut state, now);
+        merge_store_delta(&mut state, &config, delta, 0, now);
 
         let metrics = TerranedMetrics::default();
         metrics.sync_public_gauges(&state);
@@ -589,7 +557,6 @@ impl TerranedService {
                 store,
                 clock,
                 nonces,
-                surface_signing_seed,
                 metrics,
                 persist_mutex: Mutex::new(()),
                 state: RwLock::new(state),

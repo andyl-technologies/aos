@@ -22,6 +22,7 @@ rustix = { workspace = true, features = ["fs", "rand", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 terrane-authz.workspace = true
+terrane-catalog.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-pack = { path = "../terrane-pack" }

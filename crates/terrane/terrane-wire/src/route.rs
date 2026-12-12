@@ -1,19 +1,24 @@
-//! HTTP routes, strict percent-encoding, conditional headers, and byte ranges
-//! (`Terrane.Wire`).
+//! Unified 15-route HTTP grammar, strict percent-encoding, create-if-absent
+//! conditions, and byte ranges (`Terrane.Wire`).
 //!
 //! Routes are parsed from the raw request target (path and query as sent,
 //! before any URL normalization): the path is split at `/` first, each
 //! component is percent-decoded second, and any decoded component containing
 //! `/` (`%2F`) is refused.
 
-use terrane_authz::{AuthzRequest, Verb};
-use terrane_core::base::{Digest, valid_utf8_name};
+use terrane_authz::{
+    AuthzRequest, CATALOG_SPACE, REFS_SPACE, Verb, catalog_read_path, wal_ref_path,
+};
+use terrane_core::base::Digest;
 use terrane_core::ident::{format_digest, parse_digest};
-use terrane_core::refs::{RefName, RefSpace};
 use terrane_format::domain::Domain;
+use terrane_format::keys::{valid_catalog_namespace, valid_writer_name};
 
 /// Length of a canonical digest text (`blake3:` + 64 hex digits).
 pub const ID_TEXT_LENGTH: usize = 71;
+
+/// Query string literal for multi-variant `GET /v1/<domain>/catalog/<ns>/<key>?all=1`.
+pub const ALL_VARIANTS_QUERY: &[u8] = b"all=1";
 
 /// HTTP methods recognized by the Terrane wire protocol (`Terrane.Wire.Method`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,10 +69,12 @@ pub enum Collection {
     Presign,
     /// `packs`
     Packs,
-    /// `refs`
-    Refs,
-    /// `logs`
-    Logs,
+    /// `wal`
+    Wal,
+    /// `catalog`
+    Catalog,
+    /// `provenance`
+    Provenance,
 }
 
 impl Collection {
@@ -78,8 +85,9 @@ impl Collection {
             Self::Has => b"has",
             Self::Presign => b"presign",
             Self::Packs => b"packs",
-            Self::Refs => b"refs",
-            Self::Logs => b"logs",
+            Self::Wal => b"wal",
+            Self::Catalog => b"catalog",
+            Self::Provenance => b"provenance",
         }
     }
 
@@ -90,8 +98,9 @@ impl Collection {
             b"has" => Some(Self::Has),
             b"presign" => Some(Self::Presign),
             b"packs" => Some(Self::Packs),
-            b"refs" => Some(Self::Refs),
-            b"logs" => Some(Self::Logs),
+            b"wal" => Some(Self::Wal),
+            b"catalog" => Some(Self::Catalog),
+            b"provenance" => Some(Self::Provenance),
             _ => None,
         }
     }
@@ -206,10 +215,6 @@ pub fn cut_target(target: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Canonical decimal integers and ETags (`Terrane.Wire.parseDecimal` / `parseEtag`)
-// ---------------------------------------------------------------------------
-
 /// Parses a canonical unsigned decimal integer with no leading zeros (except `"0"`)
 /// and no `u64` overflow (`Terrane.Wire.parseDecimal`).
 #[must_use]
@@ -231,77 +236,33 @@ pub fn parse_decimal(text: &[u8]) -> Option<u64> {
     Some(acc)
 }
 
-/// Formats a ref sequence number as an HTTP entity tag `"<seq>"`
-/// (`Terrane.Wire.etag`).
-#[must_use]
-pub fn format_etag(seq: u64) -> Vec<u8> {
-    format!("\"{seq}\"").into_bytes()
-}
-
-/// Strictly parses a strong decimal entity tag `"<seq>"` with zero integer
-/// underflow on short inputs (`Terrane.Wire.parseEtag`).
-#[must_use]
-pub fn parse_etag(text: &[u8]) -> Option<u64> {
-    if text.len() < 3 || text.first() != Some(&b'"') || text.last() != Some(&b'"') {
-        return None;
-    }
-    parse_decimal(&text[1..text.len() - 1])
-}
-
 // ---------------------------------------------------------------------------
-// Conditions and byte ranges
+// Conditions, catalog keys, and byte ranges
 // ---------------------------------------------------------------------------
 
-/// Conditional request header value (`Terrane.Wire.Condition` + `If-None-Match` for GET).
+/// Create-if-absent precondition header (`If-None-Match: *`) for WAL appends
+/// (`Terrane.Wire.Condition`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
-    /// `If-None-Match: *` (create a new ref when no record exists).
-    IfNoneMatchStar,
-    /// `If-Match: "<seq>"` (swap an existing ref record with matching `seq`).
-    IfMatch(u64),
-    /// `If-None-Match: "<seq>"` (conditional ref GET returning `304 Not Modified`).
-    IfNoneMatch(u64),
+    /// `If-None-Match: *` (create a new WAL segment only when absent).
+    Create,
 }
 
 impl Condition {
-    /// Parses the conditional headers of a ref PUT (`Terrane.Wire.Condition.parse`).
-    ///
-    /// Requires **exactly one** of `If-Match: "<seq>"` or `If-None-Match: *`.
+    /// Parses the `If-None-Match` header for a WAL append (`Terrane.Wire.Condition.parse`).
     #[must_use]
-    pub fn parse_ref_put(if_match: Option<&[u8]>, if_none_match: Option<&[u8]>) -> Option<Self> {
-        match (if_match, if_none_match) {
-            (None, Some(b"*")) => Some(Self::IfNoneMatchStar),
-            (Some(value), None) => parse_etag(value).map(Self::IfMatch),
+    pub fn parse(if_none_match: Option<&[u8]>) -> Option<Self> {
+        match if_none_match {
+            Some(b"*") => Some(Self::Create),
             _ => None,
         }
     }
 
-    /// Parses an `If-None-Match` header value (`*` or `"<seq>"`).
+    /// Returns the canonical `If-None-Match` header value bytes (`*`).
     #[must_use]
-    pub fn parse_if_none_match(value: &[u8]) -> Option<Self> {
-        if value == b"*" {
-            Some(Self::IfNoneMatchStar)
-        } else {
-            parse_etag(value).map(Self::IfNoneMatch)
-        }
-    }
-
-    /// Returns the `If-Match` header bytes for this condition, if applicable.
-    #[must_use]
-    pub fn if_match_header(self) -> Option<Vec<u8>> {
+    pub const fn header_bytes(self) -> &'static [u8] {
         match self {
-            Self::IfMatch(seq) => Some(format_etag(seq)),
-            Self::IfNoneMatchStar | Self::IfNoneMatch(_) => None,
-        }
-    }
-
-    /// Returns the `If-None-Match` header bytes for this condition, if applicable.
-    #[must_use]
-    pub fn if_none_match_header(self) -> Option<Vec<u8>> {
-        match self {
-            Self::IfNoneMatchStar => Some(b"*".to_vec()),
-            Self::IfNoneMatch(seq) => Some(format_etag(seq)),
-            Self::IfMatch(_) => None,
+            Self::Create => b"*",
         }
     }
 }
@@ -316,16 +277,18 @@ pub struct ByteRange {
 }
 
 impl ByteRange {
-    /// Parses a single HTTP `Range: bytes=<start>-<end>` header into `(offset, length)`.
+    /// Parses a single HTTP `Range: bytes=<start>-<end>` header into `(offset, length)`
+    /// (`Terrane.Wire.parseRange`).
     ///
-    /// Rejects multi-range, open-ended, suffix, or inverted (`end < start`) ranges.
+    /// Rejects multi-range, open-ended, suffix, inverted (`end < start`), and
+    /// `u64`-overflowing (`end == u64::MAX`) ranges.
     #[must_use]
     pub fn parse_http_header(value: &[u8]) -> Option<Self> {
         let rest = value.strip_prefix(b"bytes=")?;
         let dash = rest.iter().position(|&b| b == b'-')?;
         let start = parse_decimal(&rest[..dash])?;
         let end = parse_decimal(&rest[dash + 1..])?;
-        if end < start {
+        if end < start || end == u64::MAX {
             return None;
         }
         let length = (end - start).checked_add(1)?;
@@ -336,73 +299,102 @@ impl ByteRange {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Routes (`Terrane.Wire.Route`)
-// ---------------------------------------------------------------------------
-
-/// Converts a [`RefName`] into its component path (`[space, ...path]`)
-/// (`Terrane.Wire.refPath`).
+/// Returns whether a catalog point-lookup key is wire-valid (`Terrane.Wire.validCatalogKey`):
+/// non-empty, free of `0x00` bytes, and free of empty `/`-separated segments.
 #[must_use]
-pub fn ref_path(name: &RefName) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(1 + name.path().len());
-    out.push(name.space().as_str().as_bytes().to_vec());
-    for comp in name.path() {
-        out.push(comp.as_str().as_bytes().to_vec());
-    }
-    out
+pub fn valid_catalog_key(key: &[u8]) -> bool {
+    !key.is_empty() && !key.contains(&0x00) && key.split(|&b| b == b'/').all(|seg| !seg.is_empty())
 }
 
-/// Returns the authorization verb required to write a ref in `space`
-/// (`Terrane.Wire.writeVerb`).
-#[must_use]
-pub const fn write_verb(space: RefSpace) -> Verb {
-    match space {
-        RefSpace::Tags => Verb::Tag,
-        RefSpace::Heads | RefSpace::Jobs => Verb::Commit,
-    }
-}
+// ---------------------------------------------------------------------------
+// Unified 15-route surface (`Terrane.Wire.Route`)
+// ---------------------------------------------------------------------------
 
-/// Complete set of 10 HTTP routes served by the Terrane gateway (`Terrane.Wire.Route`).
+/// Complete unified set of 15 HTTP routes served by the Terrane gateway
+/// (`Terrane.Wire.Route`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// `GET /v1/store`
+    /// 1. `GET /v1/store`
     Store,
-    /// `POST /v1/<domain>/has`
+    /// 2. `POST /v1/<domain>/has`
     Has(Domain),
-    /// `GET /v1/<domain>/packs/<id>`
+    /// 3. `GET /v1/<domain>/packs/<id>`
     PackGet(Domain, Digest),
-    /// `PUT /v1/<domain>/packs/<id>`
+    /// 4. `PUT /v1/<domain>/packs/<id>`
     PackPut(Domain, Digest),
-    /// `GET /v1/<domain>/packs/<id>.idx`
+    /// 5. `GET /v1/<domain>/packs/<id>.idx`
     Index(Domain, Digest),
-    /// `GET /v1/<domain>/refs/<name>`
-    RefGet(Domain, RefName),
-    /// `PUT /v1/<domain>/refs/<name>`
-    RefPut(Domain, RefName),
-    /// `GET /v1/<domain>/refs?prefix=<prefix>`
-    RefList(Domain, Vec<Vec<u8>>),
-    /// `GET /v1/<domain>/logs/<name>?from=<start>`
-    Log(Domain, RefName, u64),
-    /// `POST /v1/<domain>/presign`
+    /// 6. `POST /v1/<domain>/presign`
     Presign(Domain),
+    /// 7. `GET /v1/<domain>/wal/<writer>`
+    WalHead(Domain, Vec<u8>),
+    /// 8. `POST /v1/<domain>/wal/<writer>`
+    WalAppend(Domain, Vec<u8>),
+    /// 9. `PUT /v1/<domain>/wal/<writer>/packs/<id>`
+    WalPackPut(Domain, Vec<u8>, Digest),
+    /// 10. `GET /v1/<domain>/catalog/<ns>/<key>[?all=1]`
+    CatalogGet {
+        /// Target disclosure domain.
+        domain: Domain,
+        /// Validated catalog namespace (excluding `_manifest`).
+        ns: Vec<u8>,
+        /// Slash-segmented non-empty key free of NUL bytes.
+        key: Vec<u8>,
+        /// When `true` (`?all=1`), return all tier-admitted non-recalled variants.
+        all_variants: bool,
+    },
+    /// 11. `GET /v1/<domain>/catalog/<ns>?prefix=<pre>&n=<limit>[&after=<after>]`
+    CatalogScan {
+        /// Target disclosure domain.
+        domain: Domain,
+        /// Validated catalog namespace.
+        ns: Vec<u8>,
+        /// Raw byte prefix to scan.
+        prefix: Vec<u8>,
+        /// Maximum rows to return (`> 0`).
+        limit: u64,
+        /// Optional exclusive keyset cursor from the previous page.
+        after: Option<Vec<u8>>,
+    },
+    /// 12. `GET /v1/<domain>/catalog/_manifest`
+    CatalogManifest(Domain),
+    /// 13. `POST /v1/<domain>/provenance/endorse`
+    Endorse(Domain),
+    /// 14. `POST /v1/<domain>/provenance/recall`
+    Recall(Domain),
+    /// 15. `POST /v1/provenance/recall`
+    GlobalRecall,
 }
 
 impl Route {
-    /// Returns whether every domain and listing prefix in this route is valid
-    /// (`Terrane.Wire.Route.wellFormed`).
+    /// Returns whether every domain, writer name, namespace, key, and limit in
+    /// this route is valid (`Terrane.Wire.Route.wellFormed`).
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
         match self {
-            Self::Store => true,
+            Self::Store | Self::GlobalRecall => true,
             Self::Has(d)
             | Self::Presign(d)
             | Self::PackGet(d, _)
             | Self::PackPut(d, _)
             | Self::Index(d, _)
-            | Self::RefGet(d, _)
-            | Self::RefPut(d, _)
-            | Self::Log(d, _, _) => d.is_valid(),
-            Self::RefList(d, pre) => d.is_valid() && pre.iter().all(|c| valid_utf8_name(c)),
+            | Self::CatalogManifest(d)
+            | Self::Endorse(d)
+            | Self::Recall(d) => d.is_valid(),
+            Self::WalHead(d, w) | Self::WalAppend(d, w) | Self::WalPackPut(d, w, _) => {
+                d.is_valid() && valid_writer_name(w)
+            }
+            Self::CatalogGet {
+                domain, ns, key, ..
+            } => {
+                domain.is_valid()
+                    && valid_catalog_namespace(ns)
+                    && valid_catalog_key(key)
+                    && catalog_read_path(ns, key).is_some()
+            }
+            Self::CatalogScan {
+                domain, ns, limit, ..
+            } => domain.is_valid() && valid_catalog_namespace(ns) && *limit > 0,
         }
     }
 
@@ -413,30 +405,50 @@ impl Route {
             Self::Store
             | Self::PackGet(_, _)
             | Self::Index(_, _)
-            | Self::RefGet(_, _)
-            | Self::RefList(_, _)
-            | Self::Log(_, _, _) => Method::Get,
-            Self::PackPut(_, _) | Self::RefPut(_, _) => Method::Put,
-            Self::Has(_) | Self::Presign(_) => Method::Post,
+            | Self::WalHead(_, _)
+            | Self::CatalogGet { .. }
+            | Self::CatalogScan { .. }
+            | Self::CatalogManifest(_) => Method::Get,
+            Self::PackPut(_, _) | Self::WalPackPut(_, _, _) => Method::Put,
+            Self::Has(_)
+            | Self::Presign(_)
+            | Self::WalAppend(_, _)
+            | Self::Endorse(_)
+            | Self::Recall(_)
+            | Self::GlobalRecall => Method::Post,
         }
     }
 
-    /// Returns the disclosure domain targeted by this route, or `None` for `/v1/store`
-    /// (`Terrane.Wire.Route.domain`).
+    /// Returns the disclosure domain targeted by this route, or `None` for
+    /// `/v1/store` and `/v1/provenance/recall` (`Terrane.Wire.Route.domain?`).
     #[must_use]
     pub const fn domain(&self) -> Option<&Domain> {
         match self {
-            Self::Store => None,
+            Self::Store | Self::GlobalRecall => None,
             Self::Has(d)
             | Self::Presign(d)
             | Self::PackGet(d, _)
             | Self::PackPut(d, _)
             | Self::Index(d, _)
-            | Self::RefGet(d, _)
-            | Self::RefPut(d, _)
-            | Self::RefList(d, _)
-            | Self::Log(d, _, _) => Some(d),
+            | Self::WalHead(d, _)
+            | Self::WalAppend(d, _)
+            | Self::WalPackPut(d, _, _)
+            | Self::CatalogGet { domain: d, .. }
+            | Self::CatalogScan { domain: d, .. }
+            | Self::CatalogManifest(d)
+            | Self::Endorse(d)
+            | Self::Recall(d) => Some(d),
         }
+    }
+
+    /// Returns whether this route is writer-scoped WAL (`walHead`, `walAppend`,
+    /// or `walPackPut`) (`Terrane.Wire.Route.isWalRoute`).
+    #[must_use]
+    pub const fn is_wal_route(&self) -> bool {
+        matches!(
+            self,
+            Self::WalHead(_, _) | Self::WalAppend(_, _) | Self::WalPackPut(_, _, _)
+        )
     }
 
     /// Returns the decoded path components of this route (`Terrane.Wire.Route.components`).
@@ -445,6 +457,10 @@ impl Route {
         let mut out = vec![b"v1".to_vec()];
         match self {
             Self::Store => out.push(b"store".to_vec()),
+            Self::GlobalRecall => {
+                out.push(Collection::Provenance.as_bytes().to_vec());
+                out.push(b"recall".to_vec());
+            }
             Self::Has(d) => {
                 out.extend(d.parts());
                 out.push(Collection::Has.as_bytes().to_vec());
@@ -465,19 +481,47 @@ impl Route {
                 text.extend_from_slice(b".idx");
                 out.push(text);
             }
-            Self::RefGet(d, name) | Self::RefPut(d, name) => {
+            Self::WalHead(d, writer) | Self::WalAppend(d, writer) => {
                 out.extend(d.parts());
-                out.push(Collection::Refs.as_bytes().to_vec());
-                out.extend(ref_path(name));
+                out.push(Collection::Wal.as_bytes().to_vec());
+                out.push(writer.clone());
             }
-            Self::RefList(d, _) => {
+            Self::WalPackPut(d, writer, id) => {
                 out.extend(d.parts());
-                out.push(Collection::Refs.as_bytes().to_vec());
+                out.push(Collection::Wal.as_bytes().to_vec());
+                out.push(writer.clone());
+                out.push(Collection::Packs.as_bytes().to_vec());
+                out.push(format_digest(id).into_bytes());
             }
-            Self::Log(d, name, _) => {
+            Self::CatalogGet {
+                domain, ns, key, ..
+            } => {
+                out.extend(domain.parts());
+                out.push(Collection::Catalog.as_bytes().to_vec());
+                out.push(ns.clone());
+                for seg in key.split(|&b| b == b'/') {
+                    out.push(seg.to_vec());
+                }
+            }
+            Self::CatalogScan { domain, ns, .. } => {
+                out.extend(domain.parts());
+                out.push(Collection::Catalog.as_bytes().to_vec());
+                out.push(ns.clone());
+            }
+            Self::CatalogManifest(d) => {
                 out.extend(d.parts());
-                out.push(Collection::Logs.as_bytes().to_vec());
-                out.extend(ref_path(name));
+                out.push(Collection::Catalog.as_bytes().to_vec());
+                out.push(b"_manifest".to_vec());
+            }
+            Self::Endorse(d) => {
+                out.extend(d.parts());
+                out.push(Collection::Provenance.as_bytes().to_vec());
+                out.push(b"endorse".to_vec());
+            }
+            Self::Recall(d) => {
+                out.extend(d.parts());
+                out.push(Collection::Provenance.as_bytes().to_vec());
+                out.push(b"recall".to_vec());
             }
         }
         out
@@ -494,17 +538,25 @@ impl Route {
     #[must_use]
     pub fn query(&self) -> Vec<u8> {
         match self {
-            Self::RefList(_, pre) => {
+            Self::CatalogGet {
+                all_variants: true, ..
+            } => ALL_VARIANTS_QUERY.to_vec(),
+            Self::CatalogScan {
+                prefix,
+                limit,
+                after,
+                ..
+            } => {
                 let mut out = b"prefix=".to_vec();
-                for (idx, comp) in pre.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(b'/');
-                    }
-                    out.extend_from_slice(&pct_encode(comp));
+                out.extend_from_slice(&pct_encode(prefix));
+                out.extend_from_slice(b"&n=");
+                out.extend_from_slice(limit.to_string().as_bytes());
+                if let Some(cursor) = after {
+                    out.extend_from_slice(b"&after=");
+                    out.extend_from_slice(&pct_encode(cursor));
                 }
                 out
             }
-            Self::Log(_, _, start) => format!("from={start}").into_bytes(),
             _ => Vec::new(),
         }
     }
@@ -545,7 +597,7 @@ impl Route {
             | Self::Presign(d)
             | Self::PackGet(d, _)
             | Self::Index(d, _)
-            | Self::RefList(d, _) => Some(AuthzRequest {
+            | Self::CatalogManifest(d) => Some(AuthzRequest {
                 domain: d.clone(),
                 ref_name: None,
                 verb: Verb::Read,
@@ -555,15 +607,49 @@ impl Route {
                 ref_name: None,
                 verb: Verb::Commit,
             }),
-            Self::RefGet(d, name) | Self::Log(d, name, _) => Some(AuthzRequest {
+            Self::WalHead(d, writer)
+            | Self::WalAppend(d, writer)
+            | Self::WalPackPut(d, writer, _) => Some(AuthzRequest {
                 domain: d.clone(),
-                ref_name: Some(ref_path(name)),
+                ref_name: Some(wal_ref_path(writer)),
+                verb: Verb::Commit,
+            }),
+            Self::CatalogGet {
+                domain, ns, key, ..
+            } => catalog_read_path(ns, key).map(|path| AuthzRequest {
+                domain: domain.clone(),
+                ref_name: Some(path),
                 verb: Verb::Read,
             }),
-            Self::RefPut(d, name) => Some(AuthzRequest {
+            Self::CatalogScan { domain, ns, .. } => {
+                if ns.as_slice() == REFS_SPACE {
+                    Some(AuthzRequest {
+                        domain: domain.clone(),
+                        ref_name: None,
+                        verb: Verb::Read,
+                    })
+                } else {
+                    Some(AuthzRequest {
+                        domain: domain.clone(),
+                        ref_name: Some(vec![CATALOG_SPACE.to_vec(), ns.clone()]),
+                        verb: Verb::Read,
+                    })
+                }
+            }
+            Self::Endorse(d) => Some(AuthzRequest {
                 domain: d.clone(),
-                ref_name: Some(ref_path(name)),
-                verb: write_verb(name.space()),
+                ref_name: Some(vec![b"provenance".to_vec(), b"endorse".to_vec()]),
+                verb: Verb::Commit,
+            }),
+            Self::Recall(d) => Some(AuthzRequest {
+                domain: d.clone(),
+                ref_name: Some(vec![b"provenance".to_vec(), b"recall".to_vec()]),
+                verb: Verb::Admin,
+            }),
+            Self::GlobalRecall => Some(AuthzRequest {
+                domain: Domain::Public,
+                ref_name: Some(vec![b"provenance".to_vec(), b"global-recall".to_vec()]),
+                verb: Verb::Admin,
             }),
         }
     }
@@ -586,25 +672,35 @@ fn parse_domain_prefix(parts: &[Vec<u8>]) -> Option<(Domain, &[Vec<u8>])> {
     }
 }
 
-fn parse_prefix_query(query: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let rest = query.strip_prefix(b"prefix=")?;
-    let mut parts = Vec::new();
-    for raw in rest.split(|&b| b == b'/') {
-        parts.push(decode_component(raw)?);
+fn parse_scan_query(query: &[u8]) -> Option<(Vec<u8>, u64, Option<Vec<u8>>)> {
+    let parts: Vec<&[u8]> = query.split(|&b| b == b'&').collect();
+    match parts.as_slice() {
+        [p_part, n_part] => {
+            let pre_raw = p_part.strip_prefix(b"prefix=")?;
+            let lim_raw = n_part.strip_prefix(b"n=")?;
+            let pre = pct_decode(pre_raw)?;
+            let limit = parse_decimal(lim_raw)?;
+            if limit > 0 {
+                Some((pre, limit, None))
+            } else {
+                None
+            }
+        }
+        [p_part, n_part, a_part] => {
+            let pre_raw = p_part.strip_prefix(b"prefix=")?;
+            let lim_raw = n_part.strip_prefix(b"n=")?;
+            let aft_raw = a_part.strip_prefix(b"after=")?;
+            let pre = pct_decode(pre_raw)?;
+            let limit = parse_decimal(lim_raw)?;
+            let after = pct_decode(aft_raw)?;
+            if limit > 0 {
+                Some((pre, limit, Some(after)))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    if parts.len() == 1 && parts[0].is_empty() {
-        return Some(Vec::new());
-    }
-    if parts.iter().all(|c| valid_utf8_name(c)) {
-        Some(parts)
-    } else {
-        None
-    }
-}
-
-fn parse_start_query(query: &[u8]) -> Option<u64> {
-    let rest = query.strip_prefix(b"from=")?;
-    parse_decimal(rest)
 }
 
 fn parse_digest_bytes(bytes: &[u8]) -> Option<Digest> {
@@ -653,6 +749,16 @@ fn parse_route_components(method: Method, query: &[u8], components: &[Vec<u8>]) 
             None
         };
     }
+    if rest.len() == 2
+        && rest[0] == Collection::Provenance.as_bytes()
+        && rest[1].as_slice() == b"recall"
+    {
+        return if method == Method::Post && query.is_empty() {
+            Some(Route::GlobalRecall)
+        } else {
+            None
+        };
+    }
 
     let (domain, after_domain) = parse_domain_prefix(rest)?;
     let (collection_bytes, tail) = after_domain.split_first()?;
@@ -680,30 +786,85 @@ fn parse_route_components(method: Method, query: &[u8], components: &[Vec<u8>]) 
                 None
             }
         }
-        Collection::Refs => {
-            if tail.is_empty() {
-                if method == Method::Get {
-                    let prefix = parse_prefix_query(query)?;
-                    Some(Route::RefList(domain, prefix))
-                } else {
-                    None
-                }
-            } else {
-                let name = RefName::parse_bytes(&join_slash(tail)).ok()?;
-                match method {
-                    Method::Get if query.is_empty() => Some(Route::RefGet(domain, name)),
-                    Method::Put if query.is_empty() => Some(Route::RefPut(domain, name)),
-                    _ => None,
-                }
+        Collection::Wal => match tail {
+            [writer] if query.is_empty() && valid_writer_name(writer) => match method {
+                Method::Post => Some(Route::WalAppend(domain, writer.clone())),
+                Method::Get => Some(Route::WalHead(domain, writer.clone())),
+                Method::Put => None,
+            },
+            [writer, sub, last]
+                if method == Method::Put
+                    && query.is_empty()
+                    && valid_writer_name(writer)
+                    && sub.as_slice() == Collection::Packs.as_bytes() =>
+            {
+                let id = parse_digest_bytes(last)?;
+                Some(Route::WalPackPut(domain, writer.clone(), id))
             }
-        }
-        Collection::Logs => {
+            _ => None,
+        },
+        Collection::Catalog => {
             if method != Method::Get {
                 return None;
             }
-            let name = RefName::parse_bytes(&join_slash(tail)).ok()?;
-            let start = parse_start_query(query)?;
-            Some(Route::Log(domain, name, start))
+            match tail {
+                [single] => {
+                    if query.is_empty() {
+                        if single.as_slice() == b"_manifest" {
+                            Some(Route::CatalogManifest(domain))
+                        } else {
+                            None
+                        }
+                    } else if valid_catalog_namespace(single) {
+                        let (prefix, limit, after) = parse_scan_query(query)?;
+                        Some(Route::CatalogScan {
+                            domain,
+                            ns: single.clone(),
+                            prefix,
+                            limit,
+                            after,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                [ns, first, rest @ ..] => {
+                    if !valid_catalog_namespace(ns) {
+                        return None;
+                    }
+                    let mut key_parts = Vec::with_capacity(1 + rest.len());
+                    key_parts.push(first.clone());
+                    key_parts.extend_from_slice(rest);
+                    let key = join_slash(&key_parts);
+                    if !valid_catalog_key(&key) || catalog_read_path(ns, &key).is_none() {
+                        return None;
+                    }
+                    let all_variants = if query.is_empty() {
+                        false
+                    } else if query == ALL_VARIANTS_QUERY {
+                        true
+                    } else {
+                        return None;
+                    };
+                    Some(Route::CatalogGet {
+                        domain,
+                        ns: ns.clone(),
+                        key,
+                        all_variants,
+                    })
+                }
+                [] => None,
+            }
+        }
+        Collection::Provenance => {
+            if method != Method::Post || !query.is_empty() {
+                return None;
+            }
+            match tail {
+                [sub] if sub.as_slice() == b"endorse" => Some(Route::Endorse(domain)),
+                [sub] if sub.as_slice() == b"recall" => Some(Route::Recall(domain)),
+                _ => None,
+            }
         }
     }
 }
@@ -713,31 +874,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn etag_and_percent_decoding_edge_cases() {
-        // Short inputs must never underflow.
-        assert_eq!(parse_etag(b""), None);
-        assert_eq!(parse_etag(b"\""), None);
-        assert_eq!(parse_etag(b"\"\""), None);
-        assert_eq!(parse_etag(b"\"01\""), None);
-        assert_eq!(parse_etag(b"W/\"1\""), None);
-        assert_eq!(parse_etag(b"\"0\""), Some(0));
-        assert_eq!(parse_etag(b"\"42\""), Some(42));
-        assert_eq!(parse_etag(&format_etag(u64::MAX)), Some(u64::MAX));
-
+    fn percent_decoding_and_range_edge_cases() {
         // Encoded slash is refused.
         assert_eq!(
-            Route::parse_target(Method::Get, b"/v1/public/refs/heads/a%2Fb"),
+            Route::parse_target(Method::Get, b"/v1/public/catalog/refs/heads/a%2Fb"),
             None
         );
         // Encoded space and dot are decoded and re-rendered canonically.
-        let Some(route) =
-            Route::parse_target(Method::Get, b"/v1/public/refs/heads/release%20notes/v1%2E0")
-        else {
+        let Some(route) = Route::parse_target(
+            Method::Get,
+            b"/v1/public/catalog/refs/heads/release%20notes/v1%2E0",
+        ) else {
             panic!("expected valid route");
         };
         assert_eq!(
             route.render_target(),
-            b"/v1/public/refs/heads/release%20notes/v1.0"
+            b"/v1/public/catalog/refs/heads/release%20notes/v1.0"
+        );
+        // Range rejects u64::MAX endpoint overflow.
+        assert_eq!(
+            ByteRange::parse_http_header(b"bytes=0-18446744073709551615"),
+            None
+        );
+        assert_eq!(
+            ByteRange::parse_http_header(b"bytes=0-0"),
+            Some(ByteRange {
+                offset: 0,
+                length: 1
+            })
+        );
+        // Legacy /refs and /logs routes are rejected.
+        assert_eq!(
+            Route::parse_target(Method::Get, b"/v1/public/refs/heads/main"),
+            None
+        );
+        assert_eq!(
+            Route::parse_target(Method::Get, b"/v1/public/logs/heads/main?from=0"),
+            None
         );
     }
 }

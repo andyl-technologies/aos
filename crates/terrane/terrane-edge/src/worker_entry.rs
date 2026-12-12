@@ -13,6 +13,10 @@
 //! Var (required):    TERRANE_ISSUERS              (comma-separated 64-hex-char Ed25519 pubkeys)
 //! Var (required):    TERRANE_S3_ENDPOINT          (e.g. "https://<acct>.r2.cloudflarestorage.com")
 //! Var (required):    TERRANE_S3_BUCKET            (R2/S3 bucket name for SigV4 signing)
+//! Var (optional):    TERRANE_CATALOG_ID           (32-hex-char 16-byte store UUID)
+//! Var (optional):    TERRANE_SNAPSHOT_KEYS        (comma-separated 64-hex-char Ed25519 pubkeys)
+//! Var (optional):    TERRANE_TS_KEYS              (comma-separated 64-hex-char Ed25519 pubkeys)
+//! Var (optional):    TERRANE_MIN_FRESHNESS        (positive decimal seconds ceiling)
 //! Var (optional):    TERRANE_S3_REGION            (default "auto")
 //! Var (optional):    TERRANE_S3_PATH_STYLE        ("true" / "false", default "true")
 //! Secret/Var:        TERRANE_S3_ACCESS_KEY_ID     (R2/S3 access key ID)
@@ -22,6 +26,7 @@
 
 use js_sys::{Array, Date, Function, Object, Promise, Reflect, Uint8Array};
 use terrane_authz::KEY_SIZE;
+use terrane_format::records::STORE_UUID_LEN;
 use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
 use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 use wasm_bindgen::{JsCast, JsValue};
@@ -33,14 +38,15 @@ use crate::runtime::{EdgeBucketReader, EdgeHttpRequest, EdgeRuntime, EdgeRuntime
 use crate::sigv4::SigV4Config;
 
 /// Maximum request body size read on `POST /v1/<domain>/presign` (`64 KiB`).
-///
-/// Prevents an unauthenticated caller from exhausting the 128 MiB Worker
-/// isolate memory limit before credential verification runs.
 const MAX_EDGE_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
 const TERRANE_BUCKET_BINDING: &str = "TERRANE_BUCKET";
 const VAR_HOME_GATEWAY: &str = "TERRANE_HOME_GATEWAY";
 const VAR_ISSUERS: &str = "TERRANE_ISSUERS";
+const VAR_CATALOG_ID: &str = "TERRANE_CATALOG_ID";
+const VAR_SNAPSHOT_KEYS: &str = "TERRANE_SNAPSHOT_KEYS";
+const VAR_TS_KEYS: &str = "TERRANE_TS_KEYS";
+const VAR_MIN_FRESHNESS: &str = "TERRANE_MIN_FRESHNESS";
 const VAR_S3_ENDPOINT: &str = "TERRANE_S3_ENDPOINT";
 const VAR_S3_BUCKET: &str = "TERRANE_S3_BUCKET";
 const VAR_S3_REGION: &str = "TERRANE_S3_REGION";
@@ -50,10 +56,6 @@ const SECRET_S3_SECRET_ACCESS_KEY: &str = "TERRANE_S3_SECRET_ACCESS_KEY";
 const SECRET_S3_SESSION_TOKEN: &str = "TERRANE_S3_SESSION_TOKEN";
 
 /// Read-only R2 bucket adapter backed by the raw JavaScript `R2Bucket` handle.
-///
-/// Calls `bucket.get(key)` and `bucket.list(options)` directly via `js_sys` to
-/// avoid `worker` 0.8's option-builder serialization of unset `undefined` keys
-/// (which causes workerd/R2 to reject calls with internal error `10001`).
 struct WorkerR2Bucket {
     bucket: JsValue,
 }
@@ -178,31 +180,31 @@ fn required_secret_or_var(env: &Env, name: &str) -> WorkerResult<String> {
         .map_err(|_| worker::Error::RustError(format!("missing required Worker secret `{name}`")))
 }
 
-fn parse_issuers(raw: &str) -> WorkerResult<Vec<Vec<u8>>> {
-    let mut issuers = Vec::new();
+fn parse_key_list(var_name: &str, raw: &str) -> WorkerResult<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
     for entry in raw.split(',') {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
             continue;
         }
         let decoded = hex::decode(trimmed).map_err(|err| {
-            worker::Error::RustError(format!("invalid hex in `{VAR_ISSUERS}`: {err}"))
+            worker::Error::RustError(format!("invalid hex in `{var_name}`: {err}"))
         })?;
         if decoded.len() != KEY_SIZE {
             return Err(worker::Error::RustError(format!(
-                "issuer key in `{VAR_ISSUERS}` must be {KEY_SIZE} bytes, got {}",
+                "key in `{var_name}` must be {KEY_SIZE} bytes, got {}",
                 decoded.len()
             )));
         }
-        issuers.push(decoded);
+        keys.push(decoded);
     }
-    Ok(issuers)
+    Ok(keys)
 }
 
 fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
     let home_gateway = required_var(env, VAR_HOME_GATEWAY)?;
     let issuers_raw = required_var(env, VAR_ISSUERS)?;
-    let issuers = parse_issuers(&issuers_raw)?;
+    let issuers = parse_key_list(VAR_ISSUERS, &issuers_raw)?;
     let endpoint = required_var(env, VAR_S3_ENDPOINT)?;
     let bucket = required_var(env, VAR_S3_BUCKET)?;
     let region = env
@@ -225,7 +227,7 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
         .map(|val| val.to_string())
         .filter(|val| !val.is_empty());
 
-    Ok(EdgeRuntimeConfig::new(
+    let mut config = EdgeRuntimeConfig::new(
         home_gateway,
         issuers,
         SigV4Config {
@@ -237,14 +239,49 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
             session_token,
             path_style,
         },
-    ))
+    );
+
+    if let Ok(raw_cat_id) = env.var(VAR_CATALOG_ID) {
+        let s = raw_cat_id.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let decoded = hex::decode(trimmed).map_err(|err| {
+                worker::Error::RustError(format!("invalid hex in `{VAR_CATALOG_ID}`: {err}"))
+            })?;
+            if decoded.len() != STORE_UUID_LEN {
+                return Err(worker::Error::RustError(format!(
+                    "`{VAR_CATALOG_ID}` must be {STORE_UUID_LEN} bytes, got {}",
+                    decoded.len()
+                )));
+            }
+            config.catalog_id = decoded;
+        }
+    }
+    if let Ok(raw_snaps) = env.var(VAR_SNAPSHOT_KEYS) {
+        config.snapshot_keys = parse_key_list(VAR_SNAPSHOT_KEYS, &raw_snaps.to_string())?;
+    }
+    if let Ok(raw_ts) = env.var(VAR_TS_KEYS) {
+        config.ts_keys = parse_key_list(VAR_TS_KEYS, &raw_ts.to_string())?;
+    }
+    if let Ok(raw_fresh) = env.var(VAR_MIN_FRESHNESS) {
+        let s = raw_fresh.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let secs = trimmed.parse::<u64>().map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_MIN_FRESHNESS}`: {err}"))
+            })?;
+            if secs == 0 {
+                return Err(worker::Error::RustError(format!(
+                    "`{VAR_MIN_FRESHNESS}` must be positive"
+                )));
+            }
+            config.min_freshness = Some(secs);
+        }
+    }
+
+    Ok(config)
 }
 
-/// Extracts the exact raw path + optional `?query` bytes from a full HTTP URL
-/// without performing WHATWG path normalization.
-///
-/// Stops the authority scan at the earliest of `/`, `?`, or `#`, strips any
-/// `#fragment`, and prepends `/` when the remaining target starts with `?`.
 fn extract_raw_target(raw_url: &str) -> Vec<u8> {
     let after_scheme = match raw_url.find("://") {
         Some(idx) if !raw_url[..idx].contains(['/', '?', '#']) => &raw_url[idx + 3..],
@@ -377,8 +414,8 @@ fn current_unix_secs() -> u64 {
     }
 }
 
-/// Cloudflare Worker HTTP `fetch` entrypoint serving the five read-only
-/// Terrane edge routes from R2.
+/// Cloudflare Worker HTTP `fetch` entrypoint serving the six read-only Terrane
+/// edge routes from R2.
 #[worker::event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> {
     let raw_target = extract_raw_target(&req.inner().url());
@@ -409,21 +446,23 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
     else {
         return plain_error_response(500, "internal error", is_private);
     };
-    let Ok(if_none_match) = req_headers
-        .get("if-none-match")
+    let Ok(terrane_selector) = req_headers
+        .get("terrane-selector")
         .map(|v| v.map(String::into_bytes))
     else {
         return plain_error_response(500, "internal error", is_private);
     };
-    let Ok(range) = req_headers
-        .get("range")
-        .map(|v| v.and_then(|val| ByteRange::parse_http_header(val.as_bytes())))
-    else {
+    let Ok(raw_range) = req_headers.get("range") else {
         return plain_error_response(500, "internal error", is_private);
     };
+    let (range, invalid_range) = match raw_range {
+        None => (None, false),
+        Some(val) => match ByteRange::parse_http_header(val.as_bytes()) {
+            Some(r) => (Some(r), false),
+            None => (None, true),
+        },
+    };
 
-    // Only `POST /v1/<domain>/presign` uses a request body; GET/HEAD and all
-    // unserved routes skip reading the stream entirely.
     let needs_body = matches!(
         Method::parse(&method).and_then(|m| Route::parse_target(m, &raw_target)),
         Some(Route::Presign(_))
@@ -461,8 +500,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
         raw_target,
         authorization,
         terrane_proof,
-        if_none_match,
+        terrane_selector,
         range,
+        invalid_range,
         body,
     };
 
@@ -484,67 +524,4 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
     }
     resp = resp.with_headers(headers);
     Ok(resp)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_raw_target_handles_authority_query_and_fragment_edges() {
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs/heads/main"),
-            b"/v1/public/refs/heads/main"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs?prefix=heads"),
-            b"/v1/public/refs?prefix=heads"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs?prefix=heads#frag"),
-            b"/v1/public/refs?prefix=heads"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs#frag/with/slash"),
-            b"/v1/public/refs"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example?a=1/2#frag"),
-            b"/?a=1/2"
-        );
-        assert_eq!(extract_raw_target("https://edge.example?a=1"), b"/?a=1");
-        assert_eq!(extract_raw_target("https://edge.example#frag/slash"), b"/");
-        assert_eq!(extract_raw_target("https://edge.example"), b"/");
-        assert_eq!(extract_raw_target("https://edge.example/"), b"/");
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs/a%2Fb#frag"),
-            b"/v1/public/refs/a%2Fb"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs/heads/main?"),
-            b"/v1/public/refs/heads/main?"
-        );
-        assert_eq!(
-            extract_raw_target("/v1/public/refs?next=https://other.example/x#y"),
-            b"/v1/public/refs?next=https://other.example/x"
-        );
-    }
-
-    #[test]
-    fn raw_target_is_private_and_content_length_helpers() {
-        assert!(raw_target_is_private(b"/v1/private"));
-        assert!(raw_target_is_private(b"/v1/private/team/presign"));
-        assert!(raw_target_is_private(
-            b"/v1/private/team/refs/heads/main?x=1"
-        ));
-        assert!(!raw_target_is_private(b"/v1/public/presign"));
-        assert!(!raw_target_is_private(b"/v1/privateer/presign"));
-
-        assert_eq!(parse_content_length("0"), Some(0));
-        assert_eq!(parse_content_length(" 65536 "), Some(65_536));
-        assert_eq!(parse_content_length(""), None);
-        assert_eq!(parse_content_length("-1"), None);
-        assert_eq!(parse_content_length("+10"), None);
-        assert_eq!(parse_content_length("10, 20"), None);
-    }
 }

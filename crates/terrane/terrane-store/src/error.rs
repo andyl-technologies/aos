@@ -1,6 +1,7 @@
 //! Error types for Terrane object store operations and backends.
 
 use terrane_authz::AuthzError;
+use terrane_catalog::CatalogError;
 use terrane_format::FormatError;
 use terrane_format::keys::KeyClass;
 use terrane_wire::{Outcome, WireError};
@@ -36,6 +37,10 @@ pub enum StoreError {
     /// Authorization token or proof signing failed.
     #[error(transparent)]
     Authz(#[from] AuthzError),
+
+    /// Catalog, provenance, or WAL codec failed.
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
 
     /// Wire protocol body decoding or encoding failed.
     #[error(transparent)]
@@ -81,9 +86,23 @@ pub enum StoreError {
         outcome: Outcome,
     },
 
-    /// A conditional ref write failed with a transient status or transport
-    /// error; callers MUST re-read the ref before deciding whether to retry
-    /// (`Terrane.Wire.Advice.reread`).
+    /// A WAL append failed with a transient status or transport error; callers
+    /// MUST re-read the writer's WAL head (`GET /v1/<domain>/wal/<writer>`)
+    /// before deciding whether to retry (`Terrane.Wire.Advice.reread`).
+    #[error(
+        "WAL write outcome uncertain (status={status:?}, retry_after={retry_after_secs:?}): {message}; re-read WAL head before retrying"
+    )]
+    WalWriteReread {
+        /// HTTP status code, if a response was received.
+        status: Option<u16>,
+        /// Optional retry delay from `503 Unavailable(secs)`.
+        retry_after_secs: Option<u64>,
+        /// Diagnostic detail.
+        message: String,
+    },
+
+    /// Legacy ref write uncertainty error (retired during WAL/catalog migration).
+    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
     #[error(
         "ref write outcome uncertain (status={status:?}, retry_after={retry_after_secs:?}): {message}; re-read ref before retrying"
     )]

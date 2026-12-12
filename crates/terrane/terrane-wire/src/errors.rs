@@ -7,10 +7,9 @@
 //! created               201     1     route's own body          0
 //! pending               202     14    none                      0
 //! partialContent        206     2     range bytes               0
-//! notModified           304     3     none                      0
 //! redirect              307     4     none; Location header     0
 //! absent                404     5     [5]                       2    ENOENT
-//! conflict              412     6     [6, [] | [bytes record]]  116  ESTALE
+//! conflict              412     6     [6]                       116  ESTALE
 //! preconditionRequired  428     7     [7]                       22   EINVAL
 //! invalid               400     8     [8]                       22   EINVAL
 //! tooLarge              413     9     [9]                       27   EFBIG
@@ -21,31 +20,27 @@
 //! ```
 
 use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
-use terrane_core::refs::RefRecord;
-use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
 
 use crate::error::WireError;
 
-/// Closed set of 15 gateway outcomes (`Terrane.Wire.Outcome`).
+/// Closed set of 14 gateway outcomes (`Terrane.Wire.Outcome`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// `200 OK`: request served.
     Ok,
-    /// `201 Created`: new pack or ref record stored.
+    /// `201 Created`: new pack, WAL segment, endorsement, or recall stored.
     Created,
-    /// `202 Accepted`: pack upload accepted but hidden behind an old tombstone.
+    /// `202 Accepted`: pack upload hit a tombstoned upload nonce; retry or recheck.
     Pending,
     /// `206 Partial Content`: requested byte range of a pack follows.
     PartialContent,
-    /// `304 Not Modified`: ref record still has the caller's `If-None-Match` sequence.
-    NotModified,
     /// `307 Temporary Redirect`: object bytes are at `location`.
     Redirect(Vec<u8>),
-    /// `404 Not Found`: object/ref does not exist or caller is unauthorized.
+    /// `404 Not Found`: object/catalog entry does not exist or caller is unauthorized.
     Absent,
-    /// `412 Precondition Failed`: CAS ref write lost; carries current record if readable.
-    Conflict(Option<RefRecord>),
-    /// `428 Precondition Required`: ref PUT carried zero or two conditions.
+    /// `412 Precondition Failed`: WAL sequence slot is occupied or chain is gapped/corrupt.
+    Conflict,
+    /// `428 Precondition Required`: WAL append omitted `If-None-Match: *`.
     PreconditionRequired,
     /// `400 Bad Request`: malformed request or failed verification.
     Invalid,
@@ -72,8 +67,6 @@ pub enum OutcomeKind {
     Pending,
     /// `206` <-> `2`
     PartialContent,
-    /// `304` <-> `3`
-    NotModified,
     /// `307` <-> `4`
     Redirect,
     /// `404` <-> `5`
@@ -105,7 +98,6 @@ impl OutcomeKind {
             Self::Created => 201,
             Self::Pending => 202,
             Self::PartialContent => 206,
-            Self::NotModified => 304,
             Self::Redirect => 307,
             Self::Absent => 404,
             Self::Conflict => 412,
@@ -126,7 +118,6 @@ impl OutcomeKind {
             Self::Ok => 0,
             Self::Created => 1,
             Self::PartialContent => 2,
-            Self::NotModified => 3,
             Self::Redirect => 4,
             Self::Absent => 5,
             Self::Conflict => 6,
@@ -149,7 +140,6 @@ impl OutcomeKind {
             201 => Some(Self::Created),
             202 => Some(Self::Pending),
             206 => Some(Self::PartialContent),
-            304 => Some(Self::NotModified),
             307 => Some(Self::Redirect),
             404 => Some(Self::Absent),
             412 => Some(Self::Conflict),
@@ -165,13 +155,14 @@ impl OutcomeKind {
     }
 
     /// Maps a wire CBOR outcome code back to its unique [`OutcomeKind`].
+    ///
+    /// Wire code `3` (retired `304 Not Modified`) is permanently reserved and rejected.
     #[must_use]
     pub const fn from_code(code: u64) -> Option<Self> {
         match code {
             0 => Some(Self::Ok),
             1 => Some(Self::Created),
             2 => Some(Self::PartialContent),
-            3 => Some(Self::NotModified),
             4 => Some(Self::Redirect),
             5 => Some(Self::Absent),
             6 => Some(Self::Conflict),
@@ -275,10 +266,9 @@ impl Outcome {
             Self::Created => OutcomeKind::Created,
             Self::Pending => OutcomeKind::Pending,
             Self::PartialContent => OutcomeKind::PartialContent,
-            Self::NotModified => OutcomeKind::NotModified,
             Self::Redirect(_) => OutcomeKind::Redirect,
             Self::Absent => OutcomeKind::Absent,
-            Self::Conflict(_) => OutcomeKind::Conflict,
+            Self::Conflict => OutcomeKind::Conflict,
             Self::PreconditionRequired => OutcomeKind::PreconditionRequired,
             Self::Invalid => OutcomeKind::Invalid,
             Self::TooLarge => OutcomeKind::TooLarge,
@@ -309,10 +299,9 @@ impl Outcome {
             Self::Created => "created",
             Self::Pending => "pending",
             Self::PartialContent => "partialContent",
-            Self::NotModified => "notModified",
             Self::Redirect(_) => "redirect",
             Self::Absent => "absent",
-            Self::Conflict(_) => "conflict",
+            Self::Conflict => "conflict",
             Self::PreconditionRequired => "preconditionRequired",
             Self::Invalid => "invalid",
             Self::TooLarge => "tooLarge",
@@ -328,19 +317,14 @@ impl Outcome {
     pub const fn is_success(&self) -> bool {
         matches!(
             self,
-            Self::Ok
-                | Self::Created
-                | Self::Pending
-                | Self::PartialContent
-                | Self::NotModified
-                | Self::Redirect(_)
+            Self::Ok | Self::Created | Self::Pending | Self::PartialContent | Self::Redirect(_)
         )
     }
 
     /// Returns whether this outcome is transient (`Terrane.Wire.Outcome.transient`).
     #[must_use]
     pub const fn is_transient(&self) -> bool {
-        matches!(self, Self::Unavailable(_) | Self::Conflict(_))
+        matches!(self, Self::Unavailable(_) | Self::Conflict)
     }
 
     /// Returns the `Retry-After` seconds if this outcome sends one.
@@ -366,14 +350,11 @@ impl Outcome {
     #[must_use]
     pub const fn error(&self) -> Option<Errno> {
         match self {
-            Self::Ok
-            | Self::Created
-            | Self::Pending
-            | Self::PartialContent
-            | Self::NotModified
-            | Self::Redirect(_) => None,
+            Self::Ok | Self::Created | Self::Pending | Self::PartialContent | Self::Redirect(_) => {
+                None
+            }
             Self::Absent => Some(Errno::Absent),
-            Self::Conflict(_) => Some(Errno::Stale),
+            Self::Conflict => Some(Errno::Stale),
             Self::PreconditionRequired | Self::Invalid => Some(Errno::Invalid),
             Self::TooLarge => Some(Errno::TooLarge),
             Self::Unavailable(_) => Some(Errno::Again),
@@ -394,26 +375,14 @@ impl Outcome {
 
     /// Builds the failure CBOR [`CborValue`], or `None` for successes
     /// (`Terrane.Wire.Outcome.body`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WireError::Format`] if encoding an embedded conflict ref record fails.
-    pub fn body_cbor(&self) -> Result<Option<CborValue>, WireError> {
+    #[must_use]
+    pub fn body_cbor(&self) -> Option<CborValue> {
         let value = match self {
-            Self::Ok
-            | Self::Created
-            | Self::Pending
-            | Self::PartialContent
-            | Self::NotModified
-            | Self::Redirect(_) => return Ok(None),
-            Self::Absent => CborValue::Array(vec![CborValue::Uint(5)]),
-            Self::Conflict(None) => {
-                CborValue::Array(vec![CborValue::Uint(6), CborValue::Array(Vec::new())])
+            Self::Ok | Self::Created | Self::Pending | Self::PartialContent | Self::Redirect(_) => {
+                return None;
             }
-            Self::Conflict(Some(record)) => CborValue::Array(vec![
-                CborValue::Uint(6),
-                CborValue::Array(vec![CborValue::Bytes(encode_ref_record(record)?)]),
-            ]),
+            Self::Absent => CborValue::Array(vec![CborValue::Uint(5)]),
+            Self::Conflict => CborValue::Array(vec![CborValue::Uint(6)]),
             Self::PreconditionRequired => CborValue::Array(vec![CborValue::Uint(7)]),
             Self::Invalid => CborValue::Array(vec![CborValue::Uint(8)]),
             Self::TooLarge => CborValue::Array(vec![CborValue::Uint(9)]),
@@ -426,16 +395,16 @@ impl Outcome {
                 CborValue::Array(vec![CborValue::Uint(13), CborValue::Text(home.clone())])
             }
         };
-        Ok(Some(value))
+        Some(value)
     }
 
     /// Encodes the failure CBOR body bytes, or `None` for successes.
     ///
     /// # Errors
     ///
-    /// Returns [`WireError`] if encoding fails.
+    /// Returns [`WireError::Cbor`] if encoding fails (for example, non-UTF-8 `notServed` home).
     pub fn encode_body(&self) -> Result<Option<Vec<u8>>, WireError> {
-        match self.body_cbor()? {
+        match self.body_cbor() {
             Some(value) => Ok(Some(cbor_encode(&value)?)),
             None => Ok(None),
         }
@@ -457,23 +426,7 @@ impl Outcome {
         };
         match (*code, items.len()) {
             (5, 1) => Ok(Self::Absent),
-            (6, 2) => {
-                let inner = items[1].as_array().ok_or(WireError::InvalidLayout {
-                    kind: "conflict body",
-                })?;
-                match inner.len() {
-                    0 => Ok(Self::Conflict(None)),
-                    1 => {
-                        let raw = inner[0].as_bytes().ok_or(WireError::InvalidLayout {
-                            kind: "conflict body",
-                        })?;
-                        Ok(Self::Conflict(Some(decode_ref_record(raw)?)))
-                    }
-                    _ => Err(WireError::InvalidLayout {
-                        kind: "conflict body",
-                    }),
-                }
-            }
+            (6, 1) => Ok(Self::Conflict),
             (7, 1) => Ok(Self::PreconditionRequired),
             (8, 1) => Ok(Self::Invalid),
             (9, 1) => Ok(Self::TooLarge),
@@ -538,7 +491,8 @@ pub enum Advice {
     /// Retry the same logical request after `after` seconds, re-signing with a
     /// fresh `(timestamp, nonce)` in `Terrane-Proof`.
     Retry(u64),
-    /// Re-read the ref and reconcile with `terrane_core::refs::conclude`.
+    /// Re-read the writer's WAL head (`GET /v1/<domain>/wal/<writer>`) to verify
+    /// whether the WAL append landed and obtain the next sequence number.
     Reread,
     /// Resend the request to the `home` gateway.
     Elsewhere(Vec<u8>),
@@ -546,19 +500,17 @@ pub enum Advice {
 
 /// Computes client [`Advice`] for `outcome` (`Terrane.Wire.advice`).
 ///
-/// Set `ref_write` to `true` for ref PUT requests so `503 Unavailable` yields
+/// Set `wal_write` to `true` for WAL append requests so `503 Unavailable` yields
 /// [`Advice::Reread`] instead of blind retry.
 #[must_use]
-pub fn advice(ref_write: bool, outcome: &Outcome) -> Advice {
+pub fn advice(wal_write: bool, outcome: &Outcome) -> Advice {
     match outcome {
-        Outcome::Ok | Outcome::Created | Outcome::PartialContent | Outcome::NotModified => {
-            Advice::Done
-        }
+        Outcome::Ok | Outcome::Created | Outcome::PartialContent => Advice::Done,
         Outcome::Pending => Advice::Recheck,
         Outcome::Redirect(location) => Advice::Follow(location.clone()),
-        Outcome::Conflict(_) => Advice::Reread,
+        Outcome::Conflict => Advice::Reread,
         Outcome::Unavailable(seconds) => {
-            if ref_write {
+            if wal_write {
                 Advice::Reread
             } else {
                 Advice::Retry(*seconds)
@@ -585,7 +537,6 @@ mod tests {
             OutcomeKind::Created,
             OutcomeKind::Pending,
             OutcomeKind::PartialContent,
-            OutcomeKind::NotModified,
             OutcomeKind::Redirect,
             OutcomeKind::Absent,
             OutcomeKind::Conflict,
@@ -601,10 +552,12 @@ mod tests {
             assert_eq!(OutcomeKind::from_status(kind.status()), Some(kind));
             assert_eq!(OutcomeKind::from_code(kind.code()), Some(kind));
         }
+        assert_eq!(OutcomeKind::from_status(304), None);
+        assert_eq!(OutcomeKind::from_code(3), None);
 
         for outcome in [
             Outcome::Absent,
-            Outcome::Conflict(None),
+            Outcome::Conflict,
             Outcome::PreconditionRequired,
             Outcome::Invalid,
             Outcome::TooLarge,
