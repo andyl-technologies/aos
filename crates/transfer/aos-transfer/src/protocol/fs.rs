@@ -7,27 +7,39 @@
 //! - Conditional writes (`If-Match` / `If-None-Match: *`) evaluated under an
 //!   exclusive sibling lock file; see [`super::conditional`]
 
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::conditional::{
-    content_version, lock_attempts, lock_file_contents, lock_file_name, lock_timeout_error,
-    precondition_failed_result, written_result, WritePrecondition, LOCK_POLL, LOCK_WAIT,
+    LOCK_POLL, LOCK_WAIT, WritePrecondition, content_version, lock_attempts, lock_file_contents,
+    lock_file_name, lock_timeout_error, precondition_failed_result, written_result,
 };
 use super::{ByteStream, Protocol};
 use crate::auth::Credential;
 use crate::types::{Method, TransferBody, TransferOutput, TransferRequest, TransferResult};
 
+/// Default upper bound for in-memory `file://` GET transfers (256 MiB) when
+/// [`TransferRequest::maximum_bytes`] is not explicitly specified.
+const DEFAULT_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Payload source for local filesystem `PUT` operations.
+enum PutSource<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
 /// Atomically replaces `destination` through a uniquely created sibling.
 ///
 /// The temporary name includes the destination filename so concurrent sibling
 /// transfers (such as `pack-<hash>.pack`, `.idx`, and `.bitmap`) never collide.
-async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> {
+async fn atomic_write(destination: &Path, data: &[u8]) -> Result<()> {
     let parent = destination
         .parent()
         .context("filesystem transfer destination has no parent directory")?;
@@ -48,6 +60,96 @@ async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> 
     .await
     .context("atomic write task panicked")??;
     Ok(())
+}
+
+/// Streams `source` into `destination` via [`aos_fs::StagedFile`] in fixed
+/// [`FS_CHUNK_SIZE`] chunks without buffering the full file in RAM.
+///
+/// When `compute_hash` is `true`, computes the lowercase hex SHA-256 of the
+/// exact bytes staged and persisted.
+async fn atomic_copy_file(
+    source: &Path,
+    destination: &Path,
+    compute_hash: bool,
+) -> Result<(u64, Option<String>)> {
+    let parent = destination
+        .parent()
+        .context("filesystem transfer destination has no parent directory")?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .with_context(|| format!("creating directory {}", parent.display()))?;
+
+    let source_path = source.to_path_buf();
+    let destination_path = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(u64, Option<String>)> {
+        let mut reader = std::fs::File::open(&source_path)
+            .with_context(|| format!("opening {}", source_path.display()))?;
+        let mut staged = aos_fs::StagedFile::new(
+            &destination_path,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("staging {}", destination_path.display()))?;
+
+        let mut buf = vec![0u8; FS_CHUNK_SIZE];
+        let mut hasher = compute_hash.then(Sha256::new);
+        let mut bytes_copied: u64 = 0;
+
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .with_context(|| format!("reading {}", source_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            staged.write_all(chunk).with_context(|| {
+                format!("writing staged file for {}", destination_path.display())
+            })?;
+            if let Some(h) = hasher.as_mut() {
+                h.update(chunk);
+            }
+            bytes_copied = bytes_copied
+                .checked_add(n as u64)
+                .context("filesystem transfer byte count overflow")?;
+        }
+
+        staged
+            .flush()
+            .with_context(|| format!("flushing staged file for {}", destination_path.display()))?;
+        staged
+            .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
+            .with_context(|| format!("atomically publishing {}", destination_path.display()))?;
+
+        let digest = hasher.map(|h| aos_core::digest::encode_hex(&h.finalize()));
+        Ok((bytes_copied, digest))
+    })
+    .await
+    .context("atomic copy task panicked")?
+}
+
+/// Computes the streaming SHA-256 content version of `path`, or returns
+/// `Ok(None)` if `path` does not exist.
+async fn file_content_version_optional(path: &Path) -> Result<Option<String>> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; FS_CHUNK_SIZE];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    Ok(Some(aos_core::digest::encode_hex(&hasher.finalize())))
 }
 
 /// Exclusive lock file that serializes conditional writes of one target.
@@ -116,14 +218,14 @@ impl Drop for ConditionalWriteLock {
     }
 }
 
-/// Writes `data` to `destination` only if `precondition` holds.
+/// Writes `source` to `destination` only if `precondition` holds.
 ///
 /// The current version is read and compared while holding the target's
 /// [`ConditionalWriteLock`], and the replacement is an atomic temp-file
 /// rename, so readers observe either the old or the new bytes.
 async fn conditional_write(
     destination: &Path,
-    data: &[u8],
+    source: PutSource<'_>,
     precondition: &WritePrecondition,
     lock_wait: Duration,
 ) -> Result<TransferResult> {
@@ -140,7 +242,7 @@ async fn conditional_write(
 
     let lock =
         ConditionalWriteLock::acquire(parent.join(lock_file_name(filename)), lock_wait).await?;
-    let outcome = compare_and_write(destination, data, precondition).await;
+    let outcome = compare_and_write(destination, source, precondition).await;
 
     // A leftover lock blocks later conditional writers with an explicit
     // timeout that names it, so a failed removal must not misreport a write
@@ -153,26 +255,61 @@ async fn conditional_write(
 }
 
 /// Compares the current version of `destination` with `precondition` and
-/// replaces it with `data` when it matches. Callers hold the target lock.
+/// replaces it with `source` when it matches. Callers hold the target lock.
 async fn compare_and_write(
     destination: &Path,
-    data: &[u8],
+    source: PutSource<'_>,
     precondition: &WritePrecondition,
 ) -> Result<TransferResult> {
-    let current = match tokio::fs::read(destination).await {
-        Ok(bytes) => Some(content_version(&bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", destination.display()));
-        }
-    };
+    let current = file_content_version_optional(destination).await?;
 
     if !precondition.is_satisfied_by(current.as_deref()) {
         return Ok(precondition_failed_result(current));
     }
 
-    atomic_write(destination, data).await?;
-    Ok(written_result(content_version(data), data.len() as u64))
+    match source {
+        PutSource::Bytes(data) => {
+            atomic_write(destination, data).await?;
+            Ok(written_result(content_version(data), data.len() as u64))
+        }
+        PutSource::File(source_path) => {
+            let (bytes_written, version) = atomic_copy_file(source_path, destination, true).await?;
+            let version =
+                version.context("missing SHA-256 content version for conditional file write")?;
+            Ok(written_result(version, bytes_written))
+        }
+    }
+}
+
+/// Reads `path` into memory while enforcing a hard byte ceiling.
+///
+/// Fails fast when file metadata already exceeds `limit` and caps the stream
+/// at `limit + 1` bytes so a growing file cannot cause unbounded allocation.
+async fn read_memory_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .await
+        .with_context(|| format!("stat {}", path.display()))?;
+    if metadata.len() > limit {
+        anyhow::bail!(
+            "file {} size {} exceeds the {limit} byte limit",
+            path.display(),
+            metadata.len()
+        );
+    }
+
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut data)
+        .await
+        .with_context(|| format!("reading {}", path.display()))?;
+    if data.len() as u64 > limit {
+        anyhow::bail!("file {} exceeds the {limit} byte limit", path.display());
+    }
+    Ok(data)
 }
 
 /// Chunk size for streaming file reads.
@@ -220,15 +357,13 @@ impl Protocol for FsProtocol {
         let local_path = Self::parse_url(&request.url)?;
 
         match request.method {
-            Method::Get => {
-                let data = tokio::fs::read(&local_path)
-                    .await
-                    .with_context(|| format!("reading {}", local_path.display()))?;
+            Method::Get => match &request.output {
+                TransferOutput::Memory => {
+                    let limit = request.maximum_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
+                    let data = read_memory_file_bounded(&local_path, limit).await?;
+                    let bytes_transferred = data.len() as u64;
 
-                let bytes_transferred = data.len() as u64;
-
-                match &request.output {
-                    TransferOutput::Memory => Ok(TransferResult {
+                    Ok(TransferResult {
                         status: 200,
                         headers: Vec::new(),
                         bytes_transferred,
@@ -236,71 +371,110 @@ impl Protocol for FsProtocol {
                         body: Some(data),
                         hash: None,
                         resumed: false,
-                    }),
-                    TransferOutput::File(dest) => {
-                        atomic_write(dest, &data).await?;
-
-                        Ok(TransferResult {
-                            status: 200,
-                            headers: Vec::new(),
-                            bytes_transferred,
-                            content_length: Some(bytes_transferred),
-                            body: None,
-                            hash: None,
-                            resumed: false,
-                        })
-                    }
-                    TransferOutput::Callback(cb) => {
-                        // Deliver in chunks.
-                        for chunk in data.chunks(FS_CHUNK_SIZE) {
-                            cb(chunk)?;
-                        }
-                        Ok(TransferResult {
-                            status: 200,
-                            headers: Vec::new(),
-                            bytes_transferred,
-                            content_length: Some(bytes_transferred),
-                            body: None,
-                            hash: None,
-                            resumed: false,
-                        })
-                    }
-                    TransferOutput::Sink(sink) => {
-                        for chunk in data.chunks(FS_CHUNK_SIZE) {
-                            sink.write(chunk)?;
-                        }
-                        sink.flush()?;
-                        Ok(TransferResult {
-                            status: 200,
-                            headers: Vec::new(),
-                            bytes_transferred,
-                            content_length: Some(bytes_transferred),
-                            body: None,
-                            hash: None,
-                            resumed: false,
-                        })
-                    }
+                    })
                 }
-            }
-            Method::Put => {
-                let data = match &request.body {
-                    Some(TransferBody::Bytes(b)) => b.clone(),
-                    Some(TransferBody::File(path)) => tokio::fs::read(path)
+                TransferOutput::File(dest) => {
+                    let (bytes_transferred, _) = atomic_copy_file(&local_path, dest, false).await?;
+
+                    Ok(TransferResult {
+                        status: 200,
+                        headers: Vec::new(),
+                        bytes_transferred,
+                        content_length: Some(bytes_transferred),
+                        body: None,
+                        hash: None,
+                        resumed: false,
+                    })
+                }
+                TransferOutput::Callback(cb) => {
+                    let mut file = tokio::fs::File::open(&local_path)
                         .await
-                        .with_context(|| format!("reading {}", path.display()))?,
+                        .with_context(|| format!("opening {}", local_path.display()))?;
+                    let mut buf = vec![0u8; FS_CHUNK_SIZE];
+                    let mut bytes_transferred: u64 = 0;
+
+                    loop {
+                        let n = file
+                            .read(&mut buf)
+                            .await
+                            .with_context(|| format!("reading {}", local_path.display()))?;
+                        if n == 0 {
+                            break;
+                        }
+                        cb(&buf[..n])?;
+                        bytes_transferred = bytes_transferred
+                            .checked_add(n as u64)
+                            .context("filesystem callback byte count overflow")?;
+                    }
+
+                    Ok(TransferResult {
+                        status: 200,
+                        headers: Vec::new(),
+                        bytes_transferred,
+                        content_length: Some(bytes_transferred),
+                        body: None,
+                        hash: None,
+                        resumed: false,
+                    })
+                }
+                TransferOutput::Sink(sink) => {
+                    let mut file = tokio::fs::File::open(&local_path)
+                        .await
+                        .with_context(|| format!("opening {}", local_path.display()))?;
+                    let mut buf = vec![0u8; FS_CHUNK_SIZE];
+                    let mut bytes_transferred: u64 = 0;
+
+                    loop {
+                        let n = file
+                            .read(&mut buf)
+                            .await
+                            .with_context(|| format!("reading {}", local_path.display()))?;
+                        if n == 0 {
+                            break;
+                        }
+                        sink.write(&buf[..n])?;
+                        bytes_transferred = bytes_transferred
+                            .checked_add(n as u64)
+                            .context("filesystem sink byte count overflow")?;
+                    }
+                    sink.flush()?;
+
+                    Ok(TransferResult {
+                        status: 200,
+                        headers: Vec::new(),
+                        bytes_transferred,
+                        content_length: Some(bytes_transferred),
+                        body: None,
+                        hash: None,
+                        resumed: false,
+                    })
+                }
+            },
+            Method::Put => {
+                let source = match &request.body {
+                    Some(TransferBody::Bytes(b)) => PutSource::Bytes(b.as_slice()),
+                    Some(TransferBody::File(path)) => PutSource::File(path.as_path()),
                     Some(TransferBody::Stream(_)) => {
                         anyhow::bail!("stream body not supported for file:// protocol");
                     }
-                    None => Vec::new(),
+                    None => PutSource::Bytes(&[]),
                 };
 
                 if let Some(precondition) = WritePrecondition::from_headers(&request.headers)? {
-                    return conditional_write(&local_path, &data, &precondition, LOCK_WAIT).await;
+                    return conditional_write(&local_path, source, &precondition, LOCK_WAIT).await;
                 }
 
-                let data_len = data.len() as u64;
-
-                atomic_write(&local_path, &data).await?;
+                let data_len = match source {
+                    PutSource::Bytes(data) => {
+                        atomic_write(&local_path, data).await?;
+                        data.len() as u64
+                    }
+                    PutSource::File(source_path) => {
+                        let (bytes_written, _) =
+                            atomic_copy_file(source_path, &local_path, false).await?;
+                        bytes_written
+                    }
+                };
 
                 Ok(TransferResult {
                     status: 200,
@@ -597,7 +771,7 @@ mod tests {
 
         let error = conditional_write(
             &path,
-            b"one",
+            PutSource::Bytes(b"one"),
             &WritePrecondition::Absent,
             Duration::from_millis(150),
         )
@@ -623,5 +797,217 @@ mod tests {
                 "file protocol error leaked credential: {rendered}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn memory_get_enforces_maximum_bytes_bound() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let source = dir.path().join("bounded.bin");
+        let payload = vec![b'z'; 1024];
+        std::fs::write(&source, &payload)?;
+        let url = format!("file://{}", source.display());
+        let proto = FsProtocol::new();
+
+        let exact = TransferRequest::get(&url).with_maximum_bytes(1024);
+        let ok = proto.execute(&exact, None).await?;
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.bytes_transferred, 1024);
+        assert_eq!(ok.body.as_deref(), Some(payload.as_slice()));
+
+        let too_small = TransferRequest::get(&url).with_maximum_bytes(1023);
+        let err = match proto.execute(&too_small, None).await {
+            Ok(_) => anyhow::bail!("expected oversized memory GET to be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("exceeds the 1023 byte limit"),
+            "unexpected error: {err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_get_to_file_callback_and_sink() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingSink {
+            bytes: Mutex<Vec<u8>>,
+            chunks: Mutex<usize>,
+            flushed: Mutex<bool>,
+        }
+
+        impl crate::types::TransferSink for RecordingSink {
+            fn position(&self) -> Result<u64> {
+                let guard = self
+                    .bytes
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sink lock poisoned"))?;
+                Ok(guard.len() as u64)
+            }
+
+            fn write(&self, bytes: &[u8]) -> Result<()> {
+                self.bytes
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sink lock poisoned"))?
+                    .extend_from_slice(bytes);
+                *self
+                    .chunks
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sink lock poisoned"))? += 1;
+                Ok(())
+            }
+
+            fn flush(&self) -> Result<()> {
+                *self
+                    .flushed
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sink lock poisoned"))? = true;
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::TempDir::new()?;
+        let source = dir.path().join("multi-chunk.bin");
+        // Larger than 2x FS_CHUNK_SIZE (64 KiB) to exercise multi-chunk streaming.
+        let payload: Vec<u8> = (0..(FS_CHUNK_SIZE * 2 + 137))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&source, &payload)?;
+        let url = format!("file://{}", source.display());
+        let proto = FsProtocol::new();
+
+        // TransferOutput::File
+        let dest = dir.path().join("nested/copied.bin");
+        let file_req = TransferRequest::get_to_file(&url, dest.clone());
+        let file_res = proto.execute(&file_req, None).await?;
+        assert_eq!(file_res.status, 200);
+        assert_eq!(file_res.bytes_transferred, payload.len() as u64);
+        assert!(file_res.body.is_none());
+        assert_eq!(std::fs::read(&dest)?, payload);
+
+        // TransferOutput::Callback
+        let cb_bytes = Arc::new(Mutex::new(Vec::new()));
+        let cb_chunks = Arc::new(Mutex::new(0usize));
+        let cb_bytes_clone = Arc::clone(&cb_bytes);
+        let cb_chunks_clone = Arc::clone(&cb_chunks);
+        let mut cb_req = TransferRequest::get(&url);
+        cb_req.output = TransferOutput::Callback(Box::new(move |chunk| {
+            cb_bytes_clone
+                .lock()
+                .map_err(|_| anyhow::anyhow!("callback lock poisoned"))?
+                .extend_from_slice(chunk);
+            *cb_chunks_clone
+                .lock()
+                .map_err(|_| anyhow::anyhow!("callback lock poisoned"))? += 1;
+            Ok(())
+        }));
+        let cb_res = proto.execute(&cb_req, None).await?;
+        assert_eq!(cb_res.status, 200);
+        assert_eq!(cb_res.bytes_transferred, payload.len() as u64);
+        assert_eq!(
+            *cb_bytes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("callback lock poisoned"))?,
+            payload
+        );
+        assert!(
+            *cb_chunks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("callback lock poisoned"))?
+                >= 3
+        );
+
+        // TransferOutput::Sink
+        let sink = Arc::new(RecordingSink {
+            bytes: Mutex::new(Vec::new()),
+            chunks: Mutex::new(0),
+            flushed: Mutex::new(false),
+        });
+        let mut sink_req = TransferRequest::get(&url);
+        sink_req.output = TransferOutput::Sink(sink.clone());
+        let sink_res = proto.execute(&sink_req, None).await?;
+        assert_eq!(sink_res.status, 200);
+        assert_eq!(sink_res.bytes_transferred, payload.len() as u64);
+        assert_eq!(
+            *sink
+                .bytes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("sink lock poisoned"))?,
+            payload
+        );
+        assert!(
+            *sink
+                .chunks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("sink lock poisoned"))?
+                >= 3
+        );
+        assert!(
+            *sink
+                .flushed
+                .lock()
+                .map_err(|_| anyhow::anyhow!("sink lock poisoned"))?
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_put_file_unconditional_and_conditional() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let src_one = dir.path().join("src-one.bin");
+        let src_two = dir.path().join("src-two.bin");
+        let payload_one: Vec<u8> = (0..(FS_CHUNK_SIZE + 512))
+            .map(|i| (i % 199) as u8)
+            .collect();
+        let payload_two: Vec<u8> = (0..(FS_CHUNK_SIZE + 1024))
+            .map(|i| (i % 173) as u8)
+            .collect();
+        std::fs::write(&src_one, &payload_one)?;
+        std::fs::write(&src_two, &payload_two)?;
+
+        let proto = FsProtocol::new();
+
+        // Unconditional PUT from file
+        let plain_dest = dir.path().join("out/plain.bin");
+        let plain_url = format!("file://{}", plain_dest.display());
+        let plain_res = proto
+            .execute(
+                &TransferRequest::put_file(&plain_url, src_one.clone()),
+                None,
+            )
+            .await?;
+        assert_eq!(plain_res.status, 200);
+        assert_eq!(plain_res.bytes_transferred, payload_one.len() as u64);
+        assert_eq!(std::fs::read(&plain_dest)?, payload_one);
+
+        // Conditional PUT from file: If-None-Match: * then If-Match
+        let cond_dest = dir.path().join("out/cond.bin");
+        let cond_url = format!("file://{}", cond_dest.display());
+        let create =
+            TransferRequest::put_file(&cond_url, src_one.clone()).with_header("If-None-Match", "*");
+        let created = proto.execute(&create, None).await?;
+        assert_eq!(created.status, 200);
+        assert_eq!(created.bytes_transferred, payload_one.len() as u64);
+        let etag_one = content_version(&payload_one);
+        assert_eq!(created.header("ETag"), Some(etag_one.as_str()));
+
+        let refused = proto.execute(&create, None).await?;
+        assert_eq!(refused.status, 412);
+        assert_eq!(refused.header("ETag"), Some(etag_one.as_str()));
+
+        let update =
+            TransferRequest::put_file(&cond_url, src_two).with_header("If-Match", &etag_one);
+        let updated = proto.execute(&update, None).await?;
+        assert_eq!(updated.status, 200);
+        assert_eq!(updated.bytes_transferred, payload_two.len() as u64);
+        assert_eq!(
+            updated.header("ETag"),
+            Some(content_version(&payload_two).as_str())
+        );
+        assert_eq!(std::fs::read(&cond_dest)?, payload_two);
+
+        Ok(())
     }
 }

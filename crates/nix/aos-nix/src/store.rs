@@ -118,10 +118,7 @@ impl NixCli {
         if self.verbose > 0 {
             cmd.arg("--show-trace");
         }
-        let output = cmd
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-instantiate")?;
+        let output = run_nix_cli(cmd, true, "failed to run nix-instantiate")?;
         if !output.status.success() {
             anyhow::bail!("nix-instantiate failed for {}", attr);
         }
@@ -147,10 +144,7 @@ impl NixCli {
         if self.verbose > 0 {
             cmd.arg("--show-trace");
         }
-        let output = cmd
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-instantiate -E")?;
+        let output = run_nix_cli(cmd, true, "failed to run nix-instantiate -E")?;
         if !output.status.success() {
             anyhow::bail!("nix-instantiate -E failed");
         }
@@ -195,10 +189,7 @@ impl NixCli {
         if self.verbose > 0 {
             cmd.arg("--show-trace");
         }
-        let output = cmd
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-build")?;
+        let output = run_nix_cli(cmd, true, "failed to run nix-build")?;
         if !output.status.success() {
             anyhow::bail!("nix-build failed for {}", attr);
         }
@@ -217,12 +208,9 @@ impl NixCli {
     /// Returns an error if `nix-store` cannot be spawned, the
     /// realisation fails, or the output is not UTF-8.
     pub fn realise(&self, drv: &str) -> Result<String> {
-        let output = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--realise", drv])
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-store --realise")?;
+        let mut cmd = Command::new("nix-store");
+        cmd.envs(aos_nix_env()).args(["--realise", drv]);
+        let output = run_nix_cli(cmd, true, "failed to run nix-store --realise")?;
         if !output.status.success() {
             anyhow::bail!("nix-store --realise failed for {}", drv);
         }
@@ -241,12 +229,9 @@ impl NixCli {
     /// Returns an error if `nix-store` cannot be spawned, the query
     /// fails (e.g. the path is not valid), or the output is not UTF-8.
     pub fn closure(&self, path: &str) -> Result<Vec<String>> {
-        let output = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["-qR", path])
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-store -qR")?;
+        let mut cmd = Command::new("nix-store");
+        cmd.envs(aos_nix_env()).args(["-qR", path]);
+        let output = run_nix_cli(cmd, true, "failed to run nix-store -qR")?;
         if !output.status.success() {
             anyhow::bail!("nix-store -qR failed for {}", path);
         }
@@ -277,13 +262,9 @@ impl NixCli {
         }
         let mut results = Vec::new();
         for chunk in paths.chunks(MAX_ARGV_PATHS) {
-            let output = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .arg("-qR")
-                .args(chunk)
-                .stderr(Stdio::inherit())
-                .output()
-                .context("failed to run nix-store -qR")?;
+            let mut cmd = Command::new("nix-store");
+            cmd.envs(aos_nix_env()).arg("-qR").args(chunk);
+            let output = run_nix_cli(cmd, true, "failed to run nix-store -qR")?;
             if !output.status.success() {
                 anyhow::bail!("nix-store -qR failed");
             }
@@ -359,18 +340,16 @@ impl NixCli {
         for chunk in paths.chunks(MAX_ARGV_PATHS) {
             // `nix path-info` is a new-CLI command; enable `nix-command` explicitly
             // so this works regardless of the ambient experimental-features config.
-            let output = Command::new("nix")
-                .envs(aos_nix_env())
+            let mut cmd = Command::new("nix");
+            cmd.envs(aos_nix_env())
                 .args([
                     "--extra-experimental-features",
                     "nix-command",
                     "path-info",
                     "--json",
                 ])
-                .args(chunk)
-                .stderr(Stdio::null())
-                .output()
-                .context("failed to run nix path-info --json")?;
+                .args(chunk);
+            let output = run_nix_cli(cmd, false, "failed to run nix path-info --json")?;
             if !output.status.success() {
                 anyhow::bail!("nix path-info --json failed");
             }
@@ -396,12 +375,33 @@ impl NixCli {
             .context("failed to run nix-store --check-validity")?;
         Ok(status.success())
     }
-
 }
 
 /// Maximum number of store paths passed per `nix` / `nix-store` invocation to
 /// stay well below OS `ARG_MAX` limits.
 const MAX_ARGV_PATHS: usize = 512;
+
+/// Maximum stdout bytes captured from a `nix-*` or `nix` CLI invocation (64 MiB).
+const MAX_NIX_CLI_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum stderr bytes captured when stderr is not inherited (256 KiB).
+const MAX_NIX_CLI_STDERR_BYTES: usize = 256 * 1024;
+
+/// Executes a classic `nix-*` or `nix` subprocess with bounded stdout/stderr
+/// capture and isolated process-group cleanup.
+fn run_nix_cli(
+    command: Command,
+    inherit_stderr: bool,
+    context_label: &str,
+) -> Result<aos_proc::CommandOutput> {
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(MAX_NIX_CLI_STDOUT_BYTES)
+        .max_stderr_bytes(MAX_NIX_CLI_STDERR_BYTES)
+        .stdout_policy(aos_proc::CapturePolicy::Reject)
+        .stderr_policy(aos_proc::CapturePolicy::Truncate)
+        .inherit_stderr(inherit_stderr);
+    aos_proc::run_bounded(command, &limits).with_context(|| context_label.to_owned())
+}
 
 /// Appends the top-level cross-compilation argument to a Nix command.
 fn add_cross_system_arg(command: &mut Command, cross_system: Option<&str>) {
@@ -440,14 +440,12 @@ fn parse_path_info_batch_json(bytes: &[u8], requested: &[&str]) -> Result<Vec<Pa
 }
 
 /// Runs a single `nix-store -q <flag> <path>` query and returns its
-/// trimmed stdout. Stderr is discarded; failures map to an error.
+/// trimmed stdout. Stderr is captured up to a small bound and discarded;
+/// failures map to an error.
 fn run_nix_store_query(path: &str, flag: &str) -> Result<String> {
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["-q", flag, path])
-        .stderr(Stdio::null())
-        .output()
-        .with_context(|| format!("nix-store -q {flag} {path}"))?;
+    let mut cmd = Command::new("nix-store");
+    cmd.envs(aos_nix_env()).args(["-q", flag, path]);
+    let output = run_nix_cli(cmd, false, &format!("nix-store -q {flag} {path}"))?;
     if !output.status.success() {
         anyhow::bail!("nix-store -q {flag} failed for {path}");
     }

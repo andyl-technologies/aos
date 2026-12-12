@@ -7,8 +7,9 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 
 use super::super::conditional::{WritePrecondition, precondition_failed_result};
 use super::multipart::{S3MultipartBackend, s3_operation_error, s3_target};
-use super::{MULTIPART_CONCURRENCY, MULTIPART_THRESHOLD, S3Protocol, etag_header, resume};
+use super::{MULTIPART_CONCURRENCY, MULTIPART_THRESHOLD, S3Protocol, etag_header};
 use crate::auth::Credential;
+use crate::multipart::resume;
 use crate::multipart::{MultipartFailurePolicy, MultipartSource, MultipartUploadRequest};
 use crate::transfer::{TransferEngine, TransferEngineConfig};
 use crate::types::{TransferBody, TransferRequest, TransferResult};
@@ -58,8 +59,13 @@ impl S3Protocol {
                         client.config().region().map(|region| region.as_ref()),
                         &request.headers,
                     ))?;
-                    let journal =
-                        resume::ResumeJournal::open(&namespace, &request.url, size, &digest)?;
+                    let journal = resume::ResumeJournal::open_in_cache_subdir(
+                        "aos/s3-uploads",
+                        &namespace,
+                        &request.url,
+                        size,
+                        &digest,
+                    )?;
                     let backend = S3MultipartBackend {
                         client: &client,
                         bucket: &bucket,
