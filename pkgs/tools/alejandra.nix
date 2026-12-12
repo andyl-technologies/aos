@@ -49,7 +49,7 @@ in
 
     cargoDeps = fetchCargoDeps {
       inherit src;
-      hash = "sha256-CXZMZ5PIyJt7AKabAMbMVAnwZ1eFA/3fvyOtCizAaaQ=";
+      hash = "sha256-YCvk/hAw3nb0KAU4dyYfUDwuaEbj2QnCvcDdy6NqGXw=";
     };
 
     doCheck = false;
