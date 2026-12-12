@@ -7,9 +7,9 @@
 //!   (`file_setattr`, `quotactl`, `quotactl_fd`, `io_uring_*`, and `ioctl`
 //!   commands `FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`)
 //!   while permitting fs-verity ioctls.
-//! - [`terrane_seal_profile`] and [`terrane_cached_profile`] provide
-//!   default-deny (`EPERM`) allowlists tailored to `terrane-seal` and
-//!   `terrane-cached`.
+//! - [`terrane_seal_profile`], [`terrane_cached_profile`], and
+//!   [`terrane_compact_profile`] provide default-deny (`EPERM`) allowlists
+//!   tailored to `terrane-seal`, `terrane-cached`, and `terrane-compact`.
 
 use crate::bpf::{
     FS_IOC_ENABLE_VERITY, FS_IOC_FSSETXATTR, FS_IOC_GETFLAGS, FS_IOC_MEASURE_VERITY,
@@ -74,7 +74,7 @@ pub fn terrane_quota_escape_denylist() -> SeccompDenylist {
 /// datagrams via `sendmsg` to arbitrary destinations.
 #[must_use]
 pub fn terrane_seal_profile() -> SeccompAllowlist {
-    base_runtime_allowlist()
+    let allowlist = base_runtime_allowlist()
         .allow_syscalls([
             // Already-bound Unix-socket server IPC (`terrane-seal` binds and
             // listens before installing seccomp, so `socket`, `bind`, `listen`,
@@ -95,7 +95,12 @@ pub fn terrane_seal_profile() -> SeccompAllowlist {
             FS_IOC_GETFLAGS,
             libc::FIONBIO as u32,
             libc::FIOCLEX as u32,
-        ])
+        ]);
+
+    #[cfg(target_arch = "x86_64")]
+    let allowlist = allowlist.allow_syscalls([libc::SYS_accept as u32]);
+
+    allowlist
 }
 
 /// Builds the default-deny (`EPERM`) seccomp allowlist for `terrane-cached`.
@@ -106,7 +111,7 @@ pub fn terrane_seal_profile() -> SeccompAllowlist {
 /// (`FS_IOC_MEASURE_VERITY`, `FS_IOC_GETFLAGS`, `FIONBIO`, `FIOCLEX`).
 #[must_use]
 pub fn terrane_cached_profile() -> SeccompAllowlist {
-    base_runtime_allowlist()
+    let allowlist = base_runtime_allowlist()
         .allow_syscalls([
             // Unix-socket IPC, glibc DNS resolution (`sendmmsg`/`recvmmsg`),
             // and outbound HTTP/TLS chunk fetch.
@@ -133,7 +138,45 @@ pub fn terrane_cached_profile() -> SeccompAllowlist {
             FS_IOC_GETFLAGS,
             libc::FIONBIO as u32,
             libc::FIOCLEX as u32,
+        ]);
+
+    #[cfg(target_arch = "x86_64")]
+    let allowlist = allowlist.allow_syscalls([libc::SYS_accept as u32]);
+
+    allowlist
+}
+
+/// Builds the default-deny (`EPERM`) seccomp allowlist for `terrane-compact`.
+///
+/// Permits local filesystem store access, outbound network client calls
+/// (S3/R2/GCS object-store clients and glibc DNS resolution), and Tokio
+/// runtime syscalls while intentionally denying server socket syscalls
+/// (`bind`, `listen`, `accept`, `accept4`), process/namespace primitives
+/// (`execve`, `fork`, `vfork`, `unshare`, `setns`), project-quota escapes,
+/// and all `FS_IOC_*_VERITY` ioctls (allowing only `FIONBIO` and `FIOCLEX`).
+#[must_use]
+pub fn terrane_compact_profile() -> SeccompAllowlist {
+    base_runtime_allowlist()
+        .allow_syscalls([
+            // Outbound client sockets only: `terrane-compact` never binds or
+            // accepts inbound connections (`bind`, `listen`, `accept`, and
+            // `accept4` remain excluded).
+            libc::SYS_socket as u32,
+            libc::SYS_connect as u32,
+            libc::SYS_sendto as u32,
+            libc::SYS_recvfrom as u32,
+            libc::SYS_sendmsg as u32,
+            libc::SYS_recvmsg as u32,
+            libc::SYS_sendmmsg as u32,
+            libc::SYS_recvmmsg as u32,
+            libc::SYS_getsockname as u32,
+            libc::SYS_getpeername as u32,
+            libc::SYS_getsockopt as u32,
+            libc::SYS_setsockopt as u32,
+            libc::SYS_shutdown as u32,
+            libc::SYS_socketpair as u32,
         ])
+        .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
 }
 
 fn base_runtime_allowlist() -> SeccompAllowlist {
@@ -267,7 +310,6 @@ fn base_runtime_allowlist() -> SeccompAllowlist {
         libc::SYS_epoll_create as u32,
         libc::SYS_eventfd as u32,
         libc::SYS_pipe as u32,
-        libc::SYS_accept as u32,
         libc::SYS_getrlimit as u32,
         libc::SYS_arch_prctl as u32,
     ]);
@@ -671,10 +713,174 @@ mod tests {
     }
 
     #[test]
+    fn terrane_compact_profile_enforces_client_only_boundary() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+
+        let compact = terrane_compact_profile()
+            .compile()
+            .unwrap_or_else(|err| panic!("compile compact profile: {err}"));
+        assert!(compact.len() <= BPF_MAXINSNS);
+        assert_all_quota_escapes_denied(&compact);
+
+        for denied_nr in [
+            libc::SYS_bind as u32,
+            libc::SYS_listen as u32,
+            libc::SYS_accept4 as u32,
+            libc::SYS_execve as u32,
+            libc::SYS_unshare as u32,
+            libc::SYS_setns as u32,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&compact, arch, denied_nr, [0; 6]),
+                eperm,
+                "compact profile must deny syscall {denied_nr}"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        for denied_x86 in [
+            libc::SYS_accept as u32,
+            libc::SYS_fork as u32,
+            libc::SYS_vfork as u32,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&compact, arch, denied_x86, [0; 6]),
+                eperm,
+                "compact profile must deny x86_64 syscall {denied_x86}"
+            );
+        }
+
+        for allowed_nr in [
+            libc::SYS_socket as u32,
+            libc::SYS_connect as u32,
+            libc::SYS_sendto as u32,
+            libc::SYS_recvfrom as u32,
+            libc::SYS_sendmsg as u32,
+            libc::SYS_recvmsg as u32,
+            libc::SYS_sendmmsg as u32,
+            libc::SYS_recvmmsg as u32,
+            libc::SYS_getsockname as u32,
+            libc::SYS_getpeername as u32,
+            libc::SYS_getsockopt as u32,
+            libc::SYS_setsockopt as u32,
+            libc::SYS_shutdown as u32,
+            libc::SYS_socketpair as u32,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&compact, arch, allowed_nr, [0; 6]),
+                SECCOMP_RET_ALLOW,
+                "compact profile must allow client syscall {allowed_nr}"
+            );
+        }
+
+        for denied_cmd in [FS_IOC_ENABLE_VERITY, FS_IOC_MEASURE_VERITY, FS_IOC_GETFLAGS] {
+            assert_eq!(
+                evaluate_bpf(
+                    &compact,
+                    arch,
+                    libc::SYS_ioctl as u32,
+                    [0, u64::from(denied_cmd), 0, 0, 0, 0],
+                ),
+                eperm,
+                "compact profile must deny ioctl {denied_cmd:#x}"
+            );
+        }
+
+        for allowed_cmd in [libc::FIONBIO as u32, libc::FIOCLEX as u32] {
+            assert_eq!(
+                evaluate_bpf(
+                    &compact,
+                    arch,
+                    libc::SYS_ioctl as u32,
+                    [0, u64::from(allowed_cmd), 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW,
+                "compact profile must allow socket ioctl {allowed_cmd:#x}"
+            );
+        }
+    }
+
+    fn verify_live_compact_allowlist(program: &SeccompProgram) -> i32 {
+        if program.install().is_err() {
+            return 1;
+        }
+
+        let rc = unsafe {
+            libc::syscall(
+                libc::c_long::from(SYS_FILE_SETATTR),
+                libc::AT_FDCWD,
+                c"/dev/null".as_ptr(),
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                0u32,
+            )
+        };
+        if rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 2;
+        }
+
+        for (exit_code, cmd) in [
+            (3, FS_IOC_FSSETXATTR),
+            (4, FS_IOC_SETFLAGS),
+            (5, FS_IOC32_SETFLAGS),
+            (6, FS_IOC_ENABLE_VERITY),
+            (7, FS_IOC_MEASURE_VERITY),
+        ] {
+            let rc =
+                unsafe { libc::ioctl(-1, cmd as libc::Ioctl, std::ptr::null::<libc::c_void>()) };
+            if rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                return exit_code;
+            }
+        }
+
+        // Server socket primitives must be denied with EPERM before fd lookup.
+        let bind_rc = unsafe { libc::bind(-1, std::ptr::null(), 0) };
+        if bind_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 8;
+        }
+        let listen_rc = unsafe { libc::listen(-1, 1) };
+        if listen_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 9;
+        }
+        let accept4_rc =
+            unsafe { libc::accept4(-1, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        if accept4_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 10;
+        }
+
+        // Outbound client `socket(2)` and `FIONBIO` remain allowed.
+        let sock_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if sock_fd < 0 {
+            return 11;
+        }
+        let mut nonblock: libc::c_int = 1;
+        let fionbio_rc = unsafe { libc::ioctl(sock_fd, libc::FIONBIO, &raw mut nonblock) };
+        unsafe { libc::close(sock_fd) };
+        if fionbio_rc != 0 {
+            return 12;
+        }
+
+        0
+    }
+
+    #[test]
+    fn live_kernel_enforces_terrane_compact_allowlist_in_forked_child() {
+        let program = terrane_compact_profile()
+            .compile()
+            .unwrap_or_else(|err| panic!("compile terrane compact allowlist: {err}"));
+        run_in_forked_child(&program, verify_live_compact_allowlist);
+    }
+
+    #[test]
     fn live_kernel_tsync_confines_existing_threads_and_allows_pthread_create() {
         let program = terrane_cached_profile()
             .compile()
             .unwrap_or_else(|err| panic!("compile terrane cached allowlist: {err}"));
         run_in_forked_child(&program, verify_live_multithreaded_tsync);
+
+        let compact = terrane_compact_profile()
+            .compile()
+            .unwrap_or_else(|err| panic!("compile terrane compact allowlist: {err}"));
+        run_in_forked_child(&compact, verify_live_multithreaded_tsync);
     }
 }

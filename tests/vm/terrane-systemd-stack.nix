@@ -1,32 +1,45 @@
 ##! Full AOS systemd VM qualification test for `modules/services/terrane.nix`.
 ##!
 ##! Boots a complete systemd AOS server VM with `aos.terrane.enable = true`
-##! (TLS gateway + collector + host cache + sealer + FUSE mount) backed by a
-##! real ext4 `-O verity,project,quota` loopback filesystem mounted with
-##! `prjquota` on `/var/cache/terrane` before `terrane-cache-setup.service`,
-##! verifying:
-##!   1. All module systemd units reach `active` under full systemd hardening
-##!      (`terrane-accounts`, `terrane-cache-setup`, `terraned`, `terrane-gc`,
-##!      `terrane-seal`, `terrane-cached`, and `terrane-fuse`)
-##!   2. Exact UID/GID isolation (`420..424`), `Seccomp: 2` across all threads,
-##!      `PrivateNetwork=yes` on `terrane-seal`, `RestrictAddressFamilies=AF_UNIX`
-##!      on `terrane-fuse`, and `UMask=0007` on `terrane-cached`
-##!   3. Shared `terraned` group access across `terraned`, `terrane-gc`, and
-##!      `terrane-cached` on `/var/lib/terrane/store` without manual `chmod`
-##!   4. Live `terrane commit` through the TLS `terraned` HTTPS gateway + live
-##!      systemd-managed `terrane-fuse.service` propagating its mount into the
-##!      host mount namespace (readable by both root and unprivileged `nobody`)
+##! (TLS gateway + catalog verification + L0->L1 compactor + collector + host
+##! cache + sealer + FUSE mount) backed by a real ext4 `-O verity,project,quota`
+##! loopback filesystem mounted with `prjquota` on `/var/cache/terrane` before
+##! `terrane-cache-setup.service`, verifying:
+##!   1. All 8 boot-time Terrane units reach `active` under full systemd hardening
+##!      (`terrane-accounts`, `terrane-cache-disk-prep`, `terrane-cache-setup`,
+##!      `terraned`, `terrane-gc`, `terrane-compact`, `terrane-seal`,
+##!      `terrane-cached`)
+##!   2. Exact UID/GID isolation (`420..425`), `Seccomp: 2` across all threads of
+##!      `terrane-seal`, `terrane-cached`, and `terrane-compact`, mode-`0400`
+##!      signing key isolation (`425:425`), `PrivateNetwork=yes` on `terrane-seal`,
+##!      `RestrictAddressFamilies=AF_UNIX` on `terrane-fuse`, and `UMask=0007` on
+##!      `terrane-cached` and `terrane-compact`
+##!   3. Shared `terraned` group access across `terraned`, `terrane-gc`,
+##!      `terrane-compact`, and `terrane-cached` on `/var/lib/terrane/store`
+##!      without manual `chmod`
+##!   4. Live HTTPS `terrane commit` -> `terrane-compact.service` L1 compaction ->
+##!      `GET /v1/public/catalog/_manifest` (`200`) -> `endorse` & `recall` ->
+##!      live systemd-managed `terrane-fuse.service` (UID 424) readable by both
+##!      root and unprivileged `nobody`
 ##!   5. `BindsTo=`/`PartOf=` restart coupling (`systemctl restart terrane-seal`
-##!      restarts `terrane-cached` cleanly) and clean `systemctl stop`
+##!      restarts `terrane-cached` cleanly) and clean `systemctl stop` across all
+##!      6 long-running Terrane daemons
 {
   lib,
   pkgs,
   mkSystem,
   testing,
 }: let
-  # Deterministic 32-byte Ed25519 issuer public key for seed `[1..=32]`
-  # (`0x01..=0x20`).
+  # Deterministic Ed25519 public keys for test seeds:
+  # - issuer:   bytes(range(1, 33))
+  # - snapshot: bytes(range(33, 65))
+  # - ts:       bytes(range(65, 97))
+  # - endorser: bytes(range(97, 129))
+  testCatalogId = "0102030405060708090a0b0c0d0e0f10";
   testIssuerPubHex = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+  testSnapshotPubHex = "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0";
+  testTsPubHex = "adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7";
+  testEndorserPubHex = "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd";
 
   terraneSystem = mkSystem {
     modules = [
@@ -51,9 +64,40 @@
             tlsCert = "/var/lib/terrane/tls/server.pem";
             tlsKey = "/var/lib/terrane/tls/server.key";
           };
+          catalog = {
+            enable = true;
+            catalogId = testCatalogId;
+            snapshotKeys = [testSnapshotPubHex];
+            tsKeys = [testTsPubHex];
+            compactLeaseTerm = 300;
+            compactLeaseMargin = 30;
+            quorumRules = [
+              {
+                labelKey = "qa";
+                labelValue = "passed";
+                authorizedEndorsers = [testEndorserPubHex];
+                threshold = 1;
+              }
+            ];
+          };
+          compactor = {
+            enable = true;
+            holder = "systemd-compact";
+            snapshotKeyFile = "/var/lib/terrane/keys/snapshot.key";
+            tsKeyFile = "/var/lib/terrane/keys/timestamp.key";
+            pollSeconds = 5;
+            timestampTtl = 300;
+            bloomBits = 65536;
+          };
           collector = {
             enable = true;
             intervalSecs = 60;
+          };
+          gc = {
+            holder = "systemd-gc";
+            leaseTerm = 300;
+            leaseMargin = 30;
+            sweepSeconds = 60;
           };
           cache = {
             enable = true;
@@ -71,29 +115,38 @@
         };
 
         # Prepare a real ext4 `-O verity,project,quota` filesystem mounted at
-        # `/var/cache/terrane` with `prjquota` BEFORE `terrane-cache-setup.service`,
-        # and generate a two-tier EC TLS certificate for `terraned.service`.
+        # `/var/cache/terrane` with `prjquota`, generate gateway TLS PKI, and
+        # provision mode-0400 Snapshot/Timestamp signing keys owned by UID 425.
         systemd.services.terrane-cache-disk-prep = {
-          description = "Format ext4 verity+prjquota cache disk and generate gateway TLS PKI";
+          description = "Format ext4 verity+prjquota cache disk, generate TLS PKI, and provision compactor keys";
           wantedBy = ["multi-user.target"];
           after = ["local-fs.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
-          before = ["terrane-cache-setup.service" "terraned.service"];
+          before = ["terrane-cache-setup.service" "terraned.service" "terrane-compact.service"];
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = "yes";
           };
           script = ''
             set -eu
-            mkdir -p /var/lib/terrane /var/lib/terrane/tls /var/cache/terrane
+            mkdir -p /var/lib/terrane /var/lib/terrane/tls /var/lib/terrane/keys /var/cache/terrane
             if ! ${pkgs.util-linux}/bin/mountpoint -q /var/cache/terrane; then
               if [ ! -f /var/lib/terrane/cache-disk.img ]; then
                 ${pkgs.coreutils}/bin/truncate -s 128M /var/lib/terrane/cache-disk.img
                 ${pkgs.e2fsprogs}/sbin/mkfs.ext4 -q -b 4096 -O verity,project,quota /var/lib/terrane/cache-disk.img
               fi
               ${pkgs.util-linux}/bin/mount -t ext4 -o loop,prjquota /var/lib/terrane/cache-disk.img /var/cache/terrane
-              # Ensure the freshly mounted ext4 root starts empty for install_or_bind
-              # (mkfs.ext4 creates lost+found at the filesystem root).
               rmdir /var/cache/terrane/lost+found 2>/dev/null || true
+            fi
+
+            if [ ! -f /var/lib/terrane/keys/snapshot.key ]; then
+              ${pkgs.python3}/bin/python3 -c '
+              import pathlib
+              pathlib.Path("/var/lib/terrane/keys/snapshot.key").write_bytes(bytes(range(33, 65)))
+              pathlib.Path("/var/lib/terrane/keys/timestamp.key").write_bytes(bytes(range(65, 97)))
+              '
+              ${pkgs.coreutils}/bin/chown 425:425 /var/lib/terrane/keys /var/lib/terrane/keys/snapshot.key /var/lib/terrane/keys/timestamp.key
+              ${pkgs.coreutils}/bin/chmod 0750 /var/lib/terrane/keys
+              ${pkgs.coreutils}/bin/chmod 0400 /var/lib/terrane/keys/snapshot.key /var/lib/terrane/keys/timestamp.key
             fi
 
             if [ ! -f /var/lib/terrane/tls/server.pem ]; then
@@ -149,11 +202,14 @@
         systemd.services.terraned = {
           after = ["terrane-cache-disk-prep.service"];
           requires = ["terrane-cache-disk-prep.service"];
+          serviceConfig.Environment = ["TERRANE_REFRESH_INTERVAL_SECS=2"];
         };
 
-        # Skip starting `terrane-fuse.service` during initial boot before the
-        # test commits a tree and compiles `/var/lib/terrane/mount.idx`, then
-        # start the real module-managed unit once the index exists.
+        systemd.services.terrane-compact = {
+          after = ["terrane-cache-disk-prep.service"];
+          requires = ["terrane-cache-disk-prep.service"];
+        };
+
         systemd.services.terrane-fuse = {
           unitConfig.ConditionPathExists = "/var/lib/terrane/mount.idx";
         };
@@ -171,7 +227,7 @@ in
     testScript = ''
       import textwrap
 
-      # 1. Wait for all 7 boot-time Terrane units (6 module units + disk/TLS prep)
+      # 1. Wait for all 8 boot-time Terrane units (7 module units + disk/TLS/key prep)
       # to reach active state; `terrane-fuse.service` starts in step 3 once the index exists.
       vm.succeed(
           textwrap.dedent(r"""
@@ -182,6 +238,7 @@ in
                 terrane-cache-setup.service \
                 terraned.service \
                 terrane-gc.service \
+                terrane-compact.service \
                 terrane-seal.service \
                 terrane-cached.service; do
                 for _ in $(seq 1 60); do
@@ -200,30 +257,45 @@ in
           """).strip()
       )
 
-      # 2. Verify UIDs (420..423 here; 424 in step 3), Seccomp: 2 across all threads,
-      # PrivateNetwork=yes on terrane-seal/terrane-fuse, UMask=0007 on terrane-cached,
-      # and socket/directory layout (including tmpfiles-created FUSE mountpoint).
+      # 2. Verify UIDs (420..423, 425 here; 424 in step 3), Seccomp: 2 across all threads
+      # of terrane-seal, terrane-cached, and terrane-compact, signing key isolation,
+      # PrivateNetwork=yes on terrane-seal, RestrictAddressFamilies=AF_UNIX on terrane-fuse,
+      # and UMask=0007 on terrane-cached and terrane-compact.
       vm.succeed(
           textwrap.dedent(r"""
               set -eu
-              seal_pid=$(systemctl show -p MainPID --value terrane-seal.service)
-              cached_pid=$(systemctl show -p MainPID --value terrane-cached.service)
               gw_pid=$(systemctl show -p MainPID --value terraned.service)
               gc_pid=$(systemctl show -p MainPID --value terrane-gc.service)
+              cached_pid=$(systemctl show -p MainPID --value terrane-cached.service)
+              seal_pid=$(systemctl show -p MainPID --value terrane-seal.service)
+              compact_pid=$(systemctl show -p MainPID --value terrane-compact.service)
 
               test "$(stat -c %u "/proc/$gw_pid")" = "420"
               test "$(stat -c %u "/proc/$gc_pid")" = "421"
               test "$(stat -c %u "/proc/$cached_pid")" = "422"
               test "$(stat -c %u "/proc/$seal_pid")" = "423"
+              test "$(stat -c %u "/proc/$compact_pid")" = "425"
 
               test "$(systemctl show -p PrivateNetwork --value terrane-seal.service)" = "yes"
               test "$(systemctl show -p RestrictAddressFamilies --value terrane-fuse.service)" = "AF_UNIX"
               test "$(systemctl show -p UMask --value terrane-cached.service)" = "0007"
+              test "$(systemctl show -p UMask --value terrane-compact.service)" = "0007"
 
               grep -q $'^Seccomp:\t2$' "/proc/$seal_pid/status"
               for st in /proc/"$cached_pid"/task/*/status; do
                 grep -q $'^Seccomp:\t2$' "$st"
               done
+              for st in /proc/"$compact_pid"/task/*/status; do
+                grep -q $'^Seccomp:\t2$' "$st"
+              done
+
+              # Signing key isolation: only UID 425 (terrane-compact) may read Snapshot/Timestamp seeds.
+              test "$(stat -c '%u:%g:%a' /var/lib/terrane/keys/snapshot.key)" = "425:425:400"
+              test "$(stat -c '%u:%g:%a' /var/lib/terrane/keys/timestamp.key)" = "425:425:400"
+              if setpriv --reuid=420 --regid=420 --clear-groups cat /var/lib/terrane/keys/snapshot.key >/dev/null 2>&1; then
+                echo "terraned (UID 420) unexpectedly read compactor snapshot.key" >&2
+                exit 1
+              fi
 
               test -S /run/terrane/seal.sock
               test -S /run/terrane/cache.sock
@@ -234,24 +306,32 @@ in
           """).strip()
       )
 
-      # 3. Verify live HTTPS gateway commit under systemd hardening (no manual chmod
-      # workaround on /var/lib/terrane/store) and real systemd-managed terrane-fuse.service
-      # propagating its FUSE mount into the host mount namespace as UID 424.
+      # 3. Verify live HTTPS gateway commit -> terrane-compact.service L1 compaction ->
+      # GET /v1/public/catalog/_manifest (200) -> endorse & recall -> systemd-managed
+      # terrane-fuse.service (UID 424) propagating into host mount namespace.
       vm.succeed(
           textwrap.dedent(r"""
               set -eu
               ca=/var/lib/terrane/tls/ca.pem
               store_code=$(curl -sS --cacert "$ca" -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/v1/store)
               test "$store_code" = "200"
-              unauth_code=$(curl -sS --cacert "$ca" -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/v1/public/refs)
+              unauth_code=$(curl -sS --cacert "$ca" -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/v1/public/catalog/refs/heads/main)
               test "$unauth_code" = "404"
 
-              python3 -c 'import os, pathlib; p = pathlib.Path("/tmp/issuer.key"); p.write_bytes(bytes(range(1, 33))); os.chmod(p, 0o600)'
+              python3 -c '
+              import os, pathlib
+              for p, start in (("/tmp/issuer.key", 1), ("/tmp/endorser.key", 97)):
+                  path = pathlib.Path(p)
+                  path.write_bytes(bytes(range(start, start + 32)))
+                  os.chmod(path, 0o600)
+              '
               expires=$(( $(date +%s) + 3600 ))
               terrane token issue \
                 --domain public \
                 --subject systemd-vm \
                 --grant '**=read,fork,commit,tag,admin' \
+                --grant 'wal/systemd-vm=commit' \
+                --claim 'writer_id=systemd-vm' \
                 --expires "$expires" \
                 --key /tmp/issuer.key \
                 --output /tmp/admin.tok \
@@ -260,13 +340,48 @@ in
               mkdir -p /tmp/src /tmp/pack-cache
               printf 'hello-from-systemd\n' > /tmp/src/hello.txt
 
-              SSL_CERT_FILE="$ca" TERRANE_PACK_CACHE=/tmp/pack-cache \
+              commit_json=$(SSL_CERT_FILE="$ca" TERRANE_PACK_CACHE=/tmp/pack-cache \
                 terrane commit \
                   --store https://127.0.0.1:8443 \
                   --token /tmp/admin.tok \
                   --ref heads/main \
                   --message systemd-vm \
                   /tmp/src \
+                  --json)
+
+              # Wait for terrane-compact.service (pollSeconds=5) to compact L0 WAL -> L1 manifest
+              # and for terraned to serve GET /v1/public/catalog/_manifest (200).
+              manifest_ok=0
+              for _ in $(seq 1 40); do
+                status_json=$(SSL_CERT_FILE="$ca" TERRANE_PACK_CACHE=/tmp/pack-cache \
+                  terrane status \
+                    --store https://127.0.0.1:8443 \
+                    --token /tmp/admin.tok \
+                    --ref heads/main \
+                    --json)
+                if python3 -c 'import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if d.get("manifest") and d["manifest"].get("seq", 0) >= 1 else 1)' "$status_json"; then
+                  manifest_ok=1
+                  break
+                fi
+                sleep 0.5
+              done
+              test "$manifest_ok" = "1"
+
+              # Live provenance: endorse heads/main and verify selector resolution, plus recall a dummy digest.
+              SSL_CERT_FILE="$ca" TERRANE_PACK_CACHE=/tmp/pack-cache \
+                terrane endorse heads/main \
+                  --label qa=passed \
+                  --key /tmp/endorser.key \
+                  --expires "$expires" \
+                  --store https://127.0.0.1:8443 \
+                  --token /tmp/admin.tok \
+                  --json
+
+              SSL_CERT_FILE="$ca" TERRANE_PACK_CACHE=/tmp/pack-cache \
+                terrane recall content blake3:0000000000000000000000000000000000000000000000000000000000000000 \
+                  --reason systemd-audit-check \
+                  --store https://127.0.0.1:8443 \
+                  --token /tmp/admin.tok \
                   --json
 
               SSL_CERT_FILE="$ca" TERRANE_PACK_CACHE=/tmp/pack-cache \
@@ -295,8 +410,6 @@ in
               fuse_pid=$(systemctl show -p MainPID --value terrane-fuse.service)
               test "$(stat -c %u "/proc/$fuse_pid")" = "424"
 
-              # Verify the systemd-managed FUSE mount propagated into the host mount
-              # namespace and is readable by both root and unprivileged nobody (65534).
               test "$(cat /run/terrane-mount/hello.txt)" = "hello-from-systemd"
               got=$(setpriv --reuid=65534 --regid=65534 --clear-groups cat /run/terrane-mount/hello.txt)
               test "$got" = "hello-from-systemd"
@@ -309,7 +422,7 @@ in
           """).strip()
       )
 
-      # 4. Verify BindsTo=/PartOf= coupling: restarting terrane-seal restarts terrane-cached.
+      # 4. Verify BindsTo=/PartOf= coupling and clean shutdown across all 6 Terrane daemons.
       vm.succeed(
           textwrap.dedent(r"""
               set -eu
@@ -329,9 +442,20 @@ in
               test "$(systemctl is-active terrane-cached.service)" = "active"
               test "$(systemctl show -p MainPID --value terrane-cached.service)" != "$before_cached_pid"
 
-              # Clean shutdown of all Terrane daemons with zero failed units.
-              systemctl stop terrane-fuse.service terrane-cached.service terrane-seal.service terraned.service terrane-gc.service
-              for unit in terrane-fuse.service terrane-cached.service terrane-seal.service terraned.service terrane-gc.service; do
+              systemctl stop \
+                terrane-fuse.service \
+                terrane-cached.service \
+                terrane-seal.service \
+                terrane-compact.service \
+                terraned.service \
+                terrane-gc.service
+              for unit in \
+                terrane-fuse.service \
+                terrane-cached.service \
+                terrane-seal.service \
+                terrane-compact.service \
+                terraned.service \
+                terrane-gc.service; do
                 test "$(systemctl is-failed "$unit" || true)" != "failed"
               done
           """).strip()

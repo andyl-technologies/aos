@@ -1,11 +1,13 @@
 ##! Terrane content-addressed tree store daemon suite composition.
 ##!
-##! Disabled by default. When enabled, provisions five distinct system accounts
+##! Disabled by default. When enabled, provisions six distinct system accounts
 ##! matching `Terrane.Programs` (`terraned`, `terrane-gc`, `terrane-cache`,
-##! `terrane-seal`, `terrane-fuse`), renders `/etc/terrane/config.toml`, and
-##! wires privilege-separated systemd services including root pre-start quota
-##! and directory setup (`terrane-cached --setup-root`) and `BindsTo=` /
-##! `PartOf=` coupling between `terrane-cached` and `terrane-seal`.
+##! `terrane-seal`, `terrane-fuse`, `terrane-compact`), renders
+##! `/etc/terrane/config.toml`, and wires privilege-separated systemd services
+##! including root pre-start quota and directory setup (`terrane-cached
+##! --setup-root`), `BindsTo=` / `PartOf=` coupling between `terrane-cached`
+##! and `terrane-seal`, and the non-deleting L0 WAL to L1 catalog compactor
+##! (`terrane-compact.service`).
 {
   config,
   lib,
@@ -23,7 +25,14 @@
     && !(lib.hasSuffix "/." path)
     && !(lib.hasSuffix "/.." path);
 
+  isNonRootCleanAbsolutePath = path:
+    isCleanAbsolutePath path && path != "/";
+
+  isLowerHex32 = value: builtins.match "[0-9a-f]{32}" value != null;
   isLowerHex64 = value: builtins.match "[0-9a-f]{64}" value != null;
+
+  isValidFreshness = value:
+    value == "monotonic" || builtins.match "strict:[1-9][0-9]*" value != null;
 
   isValidDomain = domain:
     domain
@@ -40,7 +49,7 @@
   isMountedSurface = surface: surface == "mount" || surface == "image";
 
   isExpiringSurface = surface:
-    surface == "reapi" || surface == "oci" || surface == "actions";
+    surface == "nix" || surface == "reapi" || surface == "oci" || surface == "actions";
 
   isCleanPrefix = prefix:
     prefix
@@ -127,10 +136,12 @@
 
   tlsPaired = (cfg.gateway.tlsCert == null) == (cfg.gateway.tlsKey == null);
 
-  issuersToml =
+  renderStringArray = items:
     "["
-    + lib.concatStringsSep ", " (map builtins.toJSON cfg.issuers)
+    + lib.concatStringsSep ", " (map builtins.toJSON items)
     + "]";
+
+  issuersToml = renderStringArray cfg.issuers;
 
   renderTier = home: tier: ''
     [[tiers]]
@@ -163,7 +174,7 @@
     endpoint = ${builtins.toJSON exp.endpoint}
     reader = ${builtins.toJSON exp.reader}
     ${lib.optionalString (exp.writer != null) "writer = ${builtins.toJSON exp.writer}\n"}tokenFile = ${builtins.toJSON exp.tokenFile}
-    ${lib.optionalString (exp.retention != null) "retention = ${toString exp.retention}\n"}'';
+    ${lib.optionalString (exp.retention != null) "retention = ${toString exp.retention}\n"}${lib.optionalString (exp.selector != null) "selector = ${builtins.toJSON exp.selector}\n"}${lib.optionalString (exp.freshness != null) "freshness = ${builtins.toJSON exp.freshness}\n"}${lib.optionalString (exp.quotaBytes != null) "quotaBytes = ${toString exp.quotaBytes}\n"}'';
 
   exposuresBlocks = lib.optionalString (cfg.exposures != []) (
     "\n" + lib.concatStringsSep "\n" (map renderExposure cfg.exposures)
@@ -172,6 +183,16 @@
   tlsLines = lib.optionalString (cfg.gateway.tlsCert != null) ''
     tlsCert = ${builtins.toJSON cfg.gateway.tlsCert}
     tlsKey = ${builtins.toJSON cfg.gateway.tlsKey}
+  '';
+
+  timingBlock = ''
+
+    [timing]
+    writerTtl = ${toString cfg.timing.writerTtl}
+    readerTtl = ${toString cfg.timing.readerTtl}
+    listLag = ${toString cfg.timing.listLag}
+    grace = ${toString cfg.timing.grace}
+    variantTtl = ${toString cfg.timing.variantTtl}
   '';
 
   cacheBlock = lib.optionalString cfg.cache.enable ''
@@ -187,13 +208,67 @@
     [gateway]
     address = ${builtins.toJSON cfg.gateway.address}
     ${tlsLines}maxPack = ${toString cfg.gateway.maxPack}
+    maxScanLimit = ${toString cfg.gateway.maxScanLimit}
+    ${lib.optionalString (cfg.gateway.defaultSelector != null) "defaultSelector = ${builtins.toJSON cfg.gateway.defaultSelector}\n"}${lib.optionalString (cfg.gateway.accessTouchTokenFile != null) "accessTouchTokenFile = ${builtins.toJSON cfg.gateway.accessTouchTokenFile}\n"}'';
+
+  renderQuorumRule = rule: ''
+    [[catalog.quorumRules]]
+    labelKey = ${builtins.toJSON rule.labelKey}
+    labelValue = ${builtins.toJSON rule.labelValue}
+    authorizedEndorsers = ${renderStringArray rule.authorizedEndorsers}
+    threshold = ${toString rule.threshold}
+  '';
+
+  renderCatalogRoute = route: ''
+    [[catalog.routes]]
+    prefix = ${builtins.toJSON route.prefix}
+    cred = ${builtins.toJSON route.cred}
+    bucket = ${builtins.toJSON route.bucket}
+    mode = ${builtins.toJSON route.mode}
+  '';
+
+  catalogBlock = lib.optionalString cfg.catalog.enable (''
+
+      [catalog]
+      catalogId = ${builtins.toJSON cfg.catalog.catalogId}
+      snapshotKeys = ${renderStringArray cfg.catalog.snapshotKeys}
+      tsKeys = ${renderStringArray cfg.catalog.tsKeys}
+      compactLeaseTerm = ${toString cfg.catalog.compactLeaseTerm}
+      compactLeaseMargin = ${toString cfg.catalog.compactLeaseMargin}
+      ${lib.optionalString (cfg.catalog.minFreshness != null) "minFreshness = ${builtins.toJSON cfg.catalog.minFreshness}\n"}''
+    + lib.optionalString (cfg.catalog.quorumRules != []) (
+      "\n" + lib.concatStringsSep "\n" (map renderQuorumRule cfg.catalog.quorumRules)
+    )
+    + lib.optionalString (cfg.catalog.routes != []) (
+      "\n" + lib.concatStringsSep "\n" (map renderCatalogRoute cfg.catalog.routes)
+    ));
+
+  compactorBlock = lib.optionalString cfg.compactor.enable ''
+
+    [compactor]
+    holder = ${builtins.toJSON cfg.compactor.holder}
+    snapshotKeyFile = ${builtins.toJSON cfg.compactor.snapshotKeyFile}
+    tsKeyFile = ${builtins.toJSON cfg.compactor.tsKeyFile}
+    pollSeconds = ${toString cfg.compactor.pollSeconds}
+    timestampTtl = ${toString cfg.compactor.timestampTtl}
+    bloomBits = ${toString cfg.compactor.bloomBits}
+    trustedTouchWriters = ${renderStringArray cfg.compactor.trustedTouchWriters}
+  '';
+
+  gcBlock = lib.optionalString cfg.collector.enable ''
+
+    [gc]
+    holder = ${builtins.toJSON cfg.gc.holder}
+    leaseTerm = ${toString cfg.gc.leaseTerm}
+    leaseMargin = ${toString cfg.gc.leaseMargin}
+    sweepSeconds = ${toString cfg.gc.sweepSeconds}
   '';
 
   renderedConfig = ''
     issuers = ${issuersToml}
     ipcDir = ${builtins.toJSON cfg.ipcDir}
 
-    ${tiersBlocks}${exposuresBlocks}${cacheBlock}${gatewayBlock}
+    ${tiersBlocks}${exposuresBlocks}${timingBlock}${cacheBlock}${gatewayBlock}${catalogBlock}${compactorBlock}${gcBlock}
   '';
 
   environmentFileConfig = lib.optionalAttrs (cfg.environmentFile != null) {
@@ -222,7 +297,8 @@
   };
 
   # Tightened hardening shared by the unprivileged long-running daemons
-  # (`terraned`, `terrane-gc`, `terrane-seal`, `terrane-cached`).
+  # (`terraned`, `terrane-gc`, `terrane-compact`, `terrane-seal`,
+  # `terrane-cached`).
   # Omit `RestrictSUIDSGID = "yes"`: `sealed/` (`02750`), `staging/` (`02700`),
   # and shared directory stores (`02770`) intentionally inherit `S_ISGID` onto
   # child subdirectories for cross-UID group sharing, which `RestrictSUIDSGID`
@@ -269,17 +345,20 @@
       "g terrane-cache 422"
       "g terrane-seal 423"
       "g terrane-fuse 424"
+      "g terrane-compact 425"
       ''u terraned 420:420 "Terrane HTTP gateway daemon" / /sbin/nologin''
       ''u terrane-gc 421:421 "Terrane garbage collector daemon" / /sbin/nologin''
       ''u terrane-cache 422:422 "Terrane host cache daemon" / /sbin/nologin''
       ''u terrane-seal 423:423 "Terrane fs-verity sealer daemon" / /sbin/nologin''
       ''u terrane-fuse 424:424 "Terrane read-only FUSE server" / /sbin/nologin''
+      ''u terrane-compact 425:425 "Terrane L0 WAL to L1 catalog compactor" / /sbin/nologin''
       "m terrane-seal terrane-cache"
       "m terrane-fuse terrane-cache"
     ]
     ++ lib.optionals (cfg.storeKind == "directory") [
       "m terrane-gc terraned"
       "m terrane-cache terraned"
+      "m terrane-compact terraned"
     ];
 
   tmpfilesLines =
@@ -334,7 +413,7 @@ in {
     environmentFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional clean absolute path to a systemd EnvironmentFile (for example S3/R2/GCS credentials) passed to `terraned`, `terrane-gc`, and `terrane-cached`.";
+      description = "Optional clean absolute path to a systemd EnvironmentFile (for example S3/R2/GCS credentials) passed to `terraned`, `terrane-gc`, `terrane-compact`, and `terrane-cached`.";
     };
 
     extraTiers = lib.mkOption {
@@ -399,12 +478,62 @@ in {
           retention = lib.mkOption {
             type = lib.types.nullOr lib.types.int;
             default = null;
-            description = "Optional positive retention age in seconds (valid only for expiring cache surfaces `reapi`, `oci`, and `actions`).";
+            description = "Optional positive retention age in seconds (valid only for expiring cache surfaces `nix`, `reapi`, `oci`, and `actions`).";
+          };
+
+          selector = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional structured provenance selector specification for unified catalog routing.";
+          };
+
+          freshness = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional snapshot freshness mode (`monotonic` or `strict:<seconds>`).";
+          };
+
+          quotaBytes = lib.mkOption {
+            type = lib.types.nullOr lib.types.int;
+            default = null;
+            description = "Optional positive byte quota enforced during compaction retention (valid only for expiring cache surfaces `nix`, `reapi`, `oci`, and `actions`).";
           };
         };
       });
       default = [];
       description = "Protocol and mount `[[exposures]]` rendered into `/etc/terrane/config.toml` matching `Terrane.Config.Exposure`.";
+    };
+
+    timing = {
+      writerTtl = lib.mkOption {
+        type = lib.types.int;
+        default = 3600;
+        description = "Maximum active WAL writer session TTL in seconds (`Terrane.Collect.Catalog.CatalogTiming.writerTtl`).";
+      };
+
+      readerTtl = lib.mkOption {
+        type = lib.types.int;
+        default = 3600;
+        description = "Maximum reader manifest/hotcache snapshot TTL in seconds (`Terrane.Collect.Catalog.CatalogTiming.readerTtl`).";
+      };
+
+      listLag = lib.mkOption {
+        type = lib.types.int;
+        default = 3600;
+        description = "Upper bound on object-store listing visibility lag in seconds.";
+      };
+
+      grace = lib.mkOption {
+        type = lib.types.int;
+        default = 86400;
+        description = "Minimum grace period in seconds before unreachable packs or metadata may be tombstoned (must satisfy `writerTtl + 2 * listLag < grace` and `readerTtl + 2 * listLag < grace`).";
+      };
+
+      variantTtl = lib.mkOption {
+        type = lib.types.int;
+        default = 2592000;
+        description = "Maximum retention window in seconds for superseded variants and tombstones.";
+      };
     };
 
     gateway = {
@@ -436,6 +565,194 @@ in {
         type = lib.types.int;
         default = 134217728;
         description = "Maximum accepted pack upload size in bytes.";
+      };
+
+      defaultSelector = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional default provenance selector specification applied when requests omit `Terrane-Selector`.";
+      };
+
+      maxScanLimit = lib.mkOption {
+        type = lib.types.int;
+        default = 1000;
+        description = "Maximum number of catalog entries returned per `catalogScan` page.";
+      };
+
+      accessTouchTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean non-root absolute path to a token bundle used to emit authenticated `ns = \"access\"` LRU touch entries.";
+      };
+    };
+
+    catalog = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Render `[catalog]` verification keys, compaction lease policy, quorum rules, and store routes into `/etc/terrane/config.toml`.";
+      };
+
+      catalogId = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "32-character lowercase hexadecimal 16-byte catalog UUID (`STORE.catalog_id`).";
+      };
+
+      snapshotKeys = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Non-empty list of unique 64-character lowercase hexadecimal Ed25519 Snapshot authority public keys.";
+      };
+
+      tsKeys = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Non-empty list of unique 64-character lowercase hexadecimal Ed25519 Timestamp authority public keys.";
+      };
+
+      compactLeaseTerm = lib.mkOption {
+        type = lib.types.int;
+        default = 300;
+        description = "Per-domain compaction lease term in seconds (`0 < compactLeaseMargin < compactLeaseTerm`).";
+      };
+
+      compactLeaseMargin = lib.mkOption {
+        type = lib.types.int;
+        default = 30;
+        description = "Per-domain compaction lease `CLOCK_BOOTTIME` safety margin in seconds (`0 < compactLeaseMargin < compactLeaseTerm`).";
+      };
+
+      minFreshness = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional minimum snapshot freshness floor (`monotonic` or `strict:<seconds>`).";
+      };
+
+      quorumRules = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            labelKey = lib.mkOption {
+              type = lib.types.str;
+              description = "Endorsement label key.";
+            };
+            labelValue = lib.mkOption {
+              type = lib.types.str;
+              description = "Endorsement label value.";
+            };
+            authorizedEndorsers = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              description = "Unique 64-character lowercase hexadecimal Ed25519 endorser public keys.";
+            };
+            threshold = lib.mkOption {
+              type = lib.types.int;
+              description = "Minimum distinct endorser signatures required (`1 <= threshold <= len(authorizedEndorsers)`).";
+            };
+          };
+        });
+        default = [];
+        description = "Quorum endorsement rules (`[[catalog.quorumRules]]`).";
+      };
+
+      routes = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            prefix = lib.mkOption {
+              type = lib.types.str;
+              description = "Object key prefix routed to this backend credential.";
+            };
+            cred = lib.mkOption {
+              type = lib.types.str;
+              description = "Credential profile identifier for this prefix.";
+            };
+            bucket = lib.mkOption {
+              type = lib.types.str;
+              description = "Bucket identifier for this prefix.";
+            };
+            mode = lib.mkOption {
+              type = lib.types.enum ["readWrite" "createSwap" "createOnly" "readOnly"];
+              description = "Required `OpenMode` capability for this prefix.";
+            };
+          };
+        });
+        default = [];
+        description = "Prefix-scoped store routes (`[[catalog.routes]]`).";
+      };
+    };
+
+    compactor = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable the non-deleting `terrane-compact` L0 WAL to L1 catalog compactor service (UID 425).";
+      };
+
+      holder = lib.mkOption {
+        type = lib.types.str;
+        default = "terrane-compact";
+        description = "Operator-facing holder prefix written into `<domain>/leases/compact`.";
+      };
+
+      snapshotKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Clean non-root absolute path to the Snapshot authority Ed25519 signing seed file (readable only by UID 425).";
+      };
+
+      tsKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Clean non-root absolute path to the Timestamp authority Ed25519 signing seed file (must differ from `snapshotKeyFile`).";
+      };
+
+      pollSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 60;
+        description = "Polling interval in seconds between compaction and timestamp-refresh ticks.";
+      };
+
+      timestampTtl = lib.mkOption {
+        type = lib.types.int;
+        default = 300;
+        description = "Short-TTL signed Timestamp validity duration in seconds.";
+      };
+
+      bloomBits = lib.mkOption {
+        type = lib.types.int;
+        default = 65536;
+        description = "Hotcache Bloom filter size in bits.";
+      };
+
+      trustedTouchWriters = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Distinct non-empty writer token IDs trusted to emit `ns = \"access\"` LRU touches.";
+      };
+    };
+
+    gc = {
+      holder = lib.mkOption {
+        type = lib.types.str;
+        default = "terrane-gc";
+        description = "Operator-facing holder prefix written into `gc/lease`.";
+      };
+
+      leaseTerm = lib.mkOption {
+        type = lib.types.int;
+        default = 300;
+        description = "Collector lease term in seconds (`0 < leaseMargin < leaseTerm`).";
+      };
+
+      leaseMargin = lib.mkOption {
+        type = lib.types.int;
+        default = 30;
+        description = "Collector lease `CLOCK_BOOTTIME` safety margin in seconds (`0 < leaseMargin < leaseTerm`).";
+      };
+
+      sweepSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 600;
+        description = "Default sweep interval in seconds rendered into `[gc].sweepSeconds`.";
       };
     };
 
@@ -670,7 +987,146 @@ in {
               exp.retention == null || (isExpiringSurface exp.surface && exp.retention > 0)
           )
           cfg.exposures;
-        message = "retention in aos.terrane.exposures must be positive and is only valid on reapi, oci, and actions surfaces";
+        message = "retention in aos.terrane.exposures must be positive and is only valid on nix, reapi, oci, and actions surfaces";
+      }
+      {
+        assertion =
+          builtins.all (
+            exp:
+              exp.quotaBytes == null || (isExpiringSurface exp.surface && exp.quotaBytes > 0)
+          )
+          cfg.exposures;
+        message = "quotaBytes in aos.terrane.exposures must be positive and is only valid on nix, reapi, oci, and actions surfaces";
+      }
+      {
+        assertion =
+          builtins.all (
+            exp:
+              exp.freshness == null || isValidFreshness exp.freshness
+          )
+          cfg.exposures;
+        message = "freshness in aos.terrane.exposures must be `monotonic` or `strict:<positive-int>`";
+      }
+      {
+        assertion = cfg.gateway.maxScanLimit > 0;
+        message = "aos.terrane.gateway.maxScanLimit must be positive";
+      }
+      {
+        assertion =
+          cfg.gateway.accessTouchTokenFile
+          == null
+          || isNonRootCleanAbsolutePath cfg.gateway.accessTouchTokenFile;
+        message = "aos.terrane.gateway.accessTouchTokenFile must be a clean non-root absolute path";
+      }
+      {
+        assertion =
+          cfg.timing.writerTtl
+          > 0
+          && cfg.timing.readerTtl > 0
+          && cfg.timing.listLag >= 0
+          && cfg.timing.grace > 0
+          && cfg.timing.variantTtl > 0
+          && (cfg.timing.writerTtl + 2 * cfg.timing.listLag) < cfg.timing.grace
+          && (cfg.timing.readerTtl + 2 * cfg.timing.listLag) < cfg.timing.grace;
+        message = "aos.terrane.timing must satisfy positive TTLs/grace and `writerTtl + 2 * listLag < grace` and `readerTtl + 2 * listLag < grace`";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || (cfg.catalog.catalogId != null && isLowerHex32 cfg.catalog.catalogId);
+        message = "aos.terrane.catalog.catalogId must be 32 lowercase hexadecimal characters when catalog is enabled";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || (
+            builtins.length cfg.catalog.snapshotKeys
+            > 0
+            && builtins.all isLowerHex64 cfg.catalog.snapshotKeys
+            && builtins.length (lib.unique cfg.catalog.snapshotKeys) == builtins.length cfg.catalog.snapshotKeys
+          );
+        message = "aos.terrane.catalog.snapshotKeys must be a non-empty list of unique 64-char lowercase hex keys";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || (
+            builtins.length cfg.catalog.tsKeys
+            > 0
+            && builtins.all isLowerHex64 cfg.catalog.tsKeys
+            && builtins.length (lib.unique cfg.catalog.tsKeys) == builtins.length cfg.catalog.tsKeys
+          );
+        message = "aos.terrane.catalog.tsKeys must be a non-empty list of unique 64-char lowercase hex keys";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || (cfg.catalog.compactLeaseMargin > 0 && cfg.catalog.compactLeaseMargin < cfg.catalog.compactLeaseTerm);
+        message = "aos.terrane.catalog must satisfy 0 < compactLeaseMargin < compactLeaseTerm";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || cfg.catalog.minFreshness == null
+          || isValidFreshness cfg.catalog.minFreshness;
+        message = "aos.terrane.catalog.minFreshness must be `monotonic` or `strict:<positive-int>`";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || builtins.all (
+            rule:
+              rule.labelKey
+              != ""
+              && rule.labelValue != ""
+              && rule.threshold > 0
+              && rule.threshold <= builtins.length rule.authorizedEndorsers
+              && builtins.all isLowerHex64 rule.authorizedEndorsers
+              && builtins.length (lib.unique rule.authorizedEndorsers) == builtins.length rule.authorizedEndorsers
+          )
+          cfg.catalog.quorumRules;
+        message = "every entry in aos.terrane.catalog.quorumRules must have non-empty labelKey/labelValue, unique 64-hex endorsers, and 1 <= threshold <= len(authorizedEndorsers)";
+      }
+      {
+        assertion =
+          !cfg.catalog.enable
+          || builtins.all (route: route.cred != "" && route.bucket != "") cfg.catalog.routes;
+        message = "every entry in aos.terrane.catalog.routes must have non-empty cred and bucket";
+      }
+      {
+        assertion =
+          !cfg.compactor.enable
+          || (
+            cfg.compactor.holder
+            != ""
+            && cfg.compactor.snapshotKeyFile != null
+            && isNonRootCleanAbsolutePath cfg.compactor.snapshotKeyFile
+            && cfg.compactor.tsKeyFile != null
+            && isNonRootCleanAbsolutePath cfg.compactor.tsKeyFile
+            && cfg.compactor.snapshotKeyFile != cfg.compactor.tsKeyFile
+            && cfg.compactor.pollSeconds > 0
+            && cfg.compactor.timestampTtl > 0
+            && cfg.compactor.bloomBits > 0
+            && builtins.all (w: w != "") cfg.compactor.trustedTouchWriters
+            && builtins.length (lib.unique cfg.compactor.trustedTouchWriters) == builtins.length cfg.compactor.trustedTouchWriters
+          );
+        message = "aos.terrane.compactor requires a non-empty holder, distinct clean non-root absolute snapshotKeyFile and tsKeyFile, positive pollSeconds/timestampTtl/bloomBits, and unique non-empty trustedTouchWriters";
+      }
+      {
+        assertion =
+          !cfg.compactor.enable
+          || cfg.storeKind == "directory"
+          || (cfg.storeKind == "bucket" && (lib.hasPrefix "s3://" cfg.storeLocation || lib.hasPrefix "gs://" cfg.storeLocation));
+        message = "aos.terrane.compactor requires storeKind = \"directory\" or an s3:// or gs:// bucket storeLocation";
+      }
+      {
+        assertion =
+          cfg.gc.holder
+          != ""
+          && cfg.gc.leaseMargin > 0
+          && cfg.gc.leaseMargin < cfg.gc.leaseTerm
+          && cfg.gc.sweepSeconds > 0;
+        message = "aos.terrane.gc requires non-empty holder, 0 < leaseMargin < leaseTerm, and positive sweepSeconds";
       }
       {
         assertion = !cfg.fuseMount.enable || cfg.fuseMount.leaseId == null || cfg.fuseMount.leaseId > 0;
@@ -689,7 +1145,7 @@ in {
     aos.users.groups = {
       terraned = {
         gid = 420;
-        members = lib.optionals (cfg.storeKind == "directory") ["terrane-gc" "terrane-cache"];
+        members = lib.optionals (cfg.storeKind == "directory") ["terrane-gc" "terrane-cache" "terrane-compact"];
       };
       terrane-gc = {
         gid = 421;
@@ -705,6 +1161,10 @@ in {
       };
       terrane-fuse = {
         gid = 424;
+        members = [];
+      };
+      terrane-compact = {
+        gid = 425;
         members = [];
       };
     };
@@ -750,6 +1210,14 @@ in {
         description = "Terrane read-only FUSE server";
         extraGroups = ["terrane-cache"];
       };
+      terrane-compact = {
+        uid = 425;
+        group = "terrane-compact";
+        home = "/";
+        shell = "/sbin/nologin";
+        description = "Terrane L0 WAL to L1 catalog compactor";
+        extraGroups = lib.optionals (cfg.storeKind == "directory") ["terraned"];
+      };
     };
 
     systemd.services = lib.mkMerge [
@@ -761,6 +1229,7 @@ in {
           before = [
             "terraned.service"
             "terrane-gc.service"
+            "terrane-compact.service"
             "terrane-cache-setup.service"
             "terrane-seal.service"
             "terrane-cached.service"
@@ -828,7 +1297,40 @@ in {
               ReadWritePaths = [localStorePath];
             };
           script = ''
-            exec ${pkgs.terrane}/bin/terrane-gc ${collectorArgs} --interval-secs ${toString cfg.collector.intervalSecs}
+            exec ${pkgs.terrane}/bin/terrane-gc --config /etc/terrane/config.toml ${collectorArgs} --interval-secs ${toString cfg.collector.intervalSecs}
+          '';
+        };
+      })
+      (lib.mkIf cfg.compactor.enable {
+        terrane-compact = {
+          description = "Terrane L0 WAL to L1 catalog compactor";
+          wantedBy = ["multi-user.target"];
+          after =
+            ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"]
+            ++ lib.optionals cfg.gateway.enable ["terraned.service"];
+          requires = ["terrane-accounts.service"];
+          serviceConfig =
+            commonHardening
+            // environmentFileConfig
+            // {
+              Type = "simple";
+              User = "terrane-compact";
+              Group = "terrane-compact";
+              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
+              ReadOnlyPaths = [
+                cfg.compactor.snapshotKeyFile
+                cfg.compactor.tsKeyFile
+              ];
+              Restart = "on-failure";
+              RestartSec = 5;
+            }
+            // lib.optionalAttrs (cfg.storeKind == "directory") {
+              SupplementaryGroups = ["terraned"];
+              UMask = "0007";
+              ReadWritePaths = [localStorePath];
+            };
+          script = ''
+            exec ${pkgs.terrane}/bin/terrane-compact --config /etc/terrane/config.toml
           '';
         };
       })

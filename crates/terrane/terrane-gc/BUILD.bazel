@@ -53,6 +53,7 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":terrane_gc",
+        "//crates/terrane/terrane-config:terrane_config",
     ] + GC_DEPS + aos_crates_deps([
         "clap",
     ]),
@@ -71,6 +72,9 @@ rust_test(
 rust_test(
     name = "terrane_gc_bin_test",
     crate = ":terrane-gc",
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
 )
 
 aos_rust_clippy(

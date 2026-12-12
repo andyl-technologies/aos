@@ -83,7 +83,6 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 
 ## Local sandboxes
 
-<<<<<<< HEAD
 - [Local sandboxes](sandbox/README.md) gives the single-host sandbox design,
   its components, and the store mount model.
 - [Formal model](sandbox/formal-model.md) covers the Lean specification, its
@@ -91,24 +90,21 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Terrane integration](sandbox/terrane-integration.md) covers native Terrane
   tree attachments, NAR-sanitized sandbox publication, atomic live refresh, and
   workspace seeding.
-=======
-- [Local sandboxes](sandbox/README.md) indexes the single-host sandbox design,
-  store mount model, and its Lean formal specification and conformance vectors.
->>>>>>> 744ec85f4f (docs: sync engineering workspace, package docs, build, and index pages)
 
 ## Terrane
 
 - [Terrane content-addressed tree store](terrane.md) covers the 10-layer
-  architecture, Gear-hash CDC and Prolly trees, pack publication and two-mark
-  GC, capability tokens and disclosure domains, the wire protocol, host-cache
-  security boundaries, FUSE 7.40 and composefs/overlayfs mounts, protocol
-  surfaces, and AOS service integration.
-- [Terrane implementation architecture](terrane/README.md) covers the Rust crate
-  layers, eight-program privilege split, formal conformance completeness gate,
-  and AOS packaging and service module integration.
+  architecture, Gear-hash CDC and Prolly trees, unified L0 WAL / L1 Prolly
+  labeled-multimap catalog, compaction, provenance (endorsements, quorums,
+  recalls) and catalog GC, capability tokens and disclosure domains, the
+  15-route wire protocol, host-cache security boundaries, FUSE 7.40 and
+  composefs/overlayfs mounts, protocol surfaces, and AOS service integration.
+- [Terrane implementation architecture](terrane/README.md) covers the 30 Rust
+  crates, nine-program privilege split, 100% formal conformance completeness
+  gate (862 vectors), and AOS packaging and service module integration.
 - [`formal/terrane/Terrane.lean`](../../formal/terrane/Terrane.lean) is the
   specification of Terrane, the content-addressed store with branchable
-  filesystem trees.
+  filesystem trees and unified catalog.
 
 ## OCI containers
 
