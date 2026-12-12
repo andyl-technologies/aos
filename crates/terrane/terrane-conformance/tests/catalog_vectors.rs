@@ -8,6 +8,7 @@
 //! - `catalog` (26 vectors)
 
 #![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::too_many_arguments)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -5571,7 +5572,7 @@ fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
                     let built = nix::build_cache_tree(
                         &cfg,
                         &mut contents,
-                        &|d: Digest| {
+                        |d: Digest| {
                             nar_map
                                 .iter()
                                 .find(|(k, _)| *k == d)
@@ -5742,7 +5743,7 @@ fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
                     let built = nix::build_cache_tree(
                         &cfg,
                         &mut contents,
-                        &|d: Digest| (d == nar_dig).then(|| nar_bytes.clone()),
+                        |d: Digest| (d == nar_dig).then(|| nar_bytes.clone()),
                         &closure,
                     );
                     Ok(json!({
@@ -6444,10 +6445,11 @@ fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
             let action = reapi::digest_of(default_alg, req_str(j, "actionPayload")?.as_bytes());
 
             let mut cas = reapi::Store::default();
-            let mut dir_table: Vec<(
+            type DirTableEntry = (
                 Vec<u8>,
                 Option<(Vec<reapi::BlobDigest>, Vec<reapi::BlobDigest>)>,
-            )> = Vec::new();
+            );
+            let mut dir_table: Vec<DirTableEntry> = Vec::new();
             for cb in req_array(j, "casBlobs")? {
                 let blob_alg = parse_reapi_alg(opt_str_or(cb, "alg", default_alg.as_str())?)?;
                 let payload = req_str(cb, "payload")?.as_bytes().to_vec();
@@ -7641,7 +7643,7 @@ fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
                                 store_path: sp.clone(),
                                 narinfo: info.clone(),
                                 refs: Vec::new(),
-                                nar_content_ref: nar_ref.clone(),
+                                nar_content_ref: nar_ref,
                             };
                             let payload_enc = payload.encode().unwrap_or_default();
                             let (payload_ref, _) = store_file(&payload_enc).expect("store payload");

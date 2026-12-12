@@ -17,6 +17,8 @@ LIB_DEPS = [
     "//crates/core/aos-core:aos_core",
     "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
     "//crates/sandbox/aos-sbx-init:aos_sbx_init",
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-catalog:terrane_catalog",
     "//crates/terrane/terrane-checkout:terrane_checkout",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-format:terrane_format",

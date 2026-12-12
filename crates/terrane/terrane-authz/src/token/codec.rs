@@ -336,7 +336,7 @@ fn caveat_from_cbor(value: &CborValue) -> Result<Caveat, AuthzError> {
         Some(CborValue::Uint(1)) if items.len() == 2 => {
             Ok(Caveat::Ref(pattern_from_cbor(&items[1])?))
         }
-        // Retired CBOR caveat tag 2 (`Caveat::Epoch`) is permanently reserved
+        // Retired CBOR caveat tag 2 (former epoch caveat) is permanently reserved
         // and unconditionally rejected for every payload shape.
         Some(CborValue::Uint(2)) => Err(AuthzError::InvalidLayout { kind: "caveat" }),
         Some(CborValue::Uint(3)) if items.len() == 2 => {

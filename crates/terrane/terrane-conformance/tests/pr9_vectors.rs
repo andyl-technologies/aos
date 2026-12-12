@@ -1640,12 +1640,8 @@ fn oci_parse_tree_to_catalog(
         for ((r, _), (_, mmeta)) in &st.manifests {
             if r == &repo {
                 for child in &mmeta.manifest_refs {
-                    if oci::parse_digest(child).is_none() {
-                        return None;
-                    }
-                    let Some((_, cmeta)) = st.manifests.get(&(repo.clone(), child.clone())) else {
-                        return None;
-                    };
+                    oci::parse_digest(child)?;
+                    let (_, cmeta) = st.manifests.get(&(repo.clone(), child.clone()))?;
                     if !cmeta.manifest_refs.is_empty() {
                         return None;
                     }
@@ -2843,7 +2839,7 @@ fn eval_retention(input: &Value) -> Result<Value, ConformanceError> {
                 let tags_kept: Vec<(Vec<u8>, Node)> = dir_at(&rnode, &[OCI_TAGS_DIR])
                     .into_iter()
                     .filter(|(_, tn)| match tn {
-                        Node::Symlink(link) => oci_parse_tag_target(&link).as_deref() != Some(d),
+                        Node::Symlink(link) => oci_parse_tag_target(link).as_deref() != Some(d),
                         _ => true,
                     })
                     .collect();

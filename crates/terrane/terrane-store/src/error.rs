@@ -101,20 +101,6 @@ pub enum StoreError {
         message: String,
     },
 
-    /// Legacy ref write uncertainty error (retired during WAL/catalog migration).
-    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
-    #[error(
-        "ref write outcome uncertain (status={status:?}, retry_after={retry_after_secs:?}): {message}; re-read ref before retrying"
-    )]
-    RefWriteReread {
-        /// HTTP status code, if a response was received.
-        status: Option<u16>,
-        /// Optional retry delay from `503 Unavailable(secs)`.
-        retry_after_secs: Option<u64>,
-        /// Diagnostic detail.
-        message: String,
-    },
-
     /// A server timestamp or HTTP `Date` header could not be parsed.
     #[error("invalid server timestamp header `{header}`")]
     InvalidTimestamp {

@@ -1,5 +1,5 @@
-//! Store handle, credentials, key loading, and object/tree/commit/history
-//! helpers shared across Terrane CLI commands.
+//! Store handle, credentials, unified L0 WAL + L1 catalog access, and
+//! object/tree/commit/history helpers shared across Terrane CLI commands.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -8,22 +8,37 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
-use terrane_authz::Token;
+use terrane_authz::{
+    Ed25519TokenScheme, Envelope, Grant, Pattern, Proof, RootBlock, Token, Verb,
+    WRITER_ID_CLAIM_KEY, issue_token_ed25519, valid_writer_id,
+};
+use terrane_catalog::hotcache::Hotcache;
+use terrane_catalog::multimap::{
+    Manifest, Record, decode_shard, overlay_attributed, resolve_latest_manifest_keyed,
+};
+use terrane_catalog::provenance::{Endorsement, ScopedLabel, Selector, TrustScope, Variant};
+use terrane_catalog::recall::{RecallEntry, RecallSet, canonicalize_recalls, is_recalled};
+use terrane_catalog::refs::{
+    RefBinding, active_heads, pick_earliest_variant, resolve_branch_from_tiers,
+};
+use terrane_catalog::wal::{
+    EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, attribute_segment,
+    merkle_root, segment_hash, segment_preimage,
+};
 use terrane_core::base::{Digest, Kind};
 use terrane_core::history::{Commit, History};
 use terrane_core::ident::{format_digest, object_id};
-use terrane_core::refs::{RefName, RefRecord, RefTarget, RefWrite, retired_after};
+use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
 use terrane_format::commit::{
-    Ed25519StrictScheme, StoredCommit, decode_commit, encode_commit, sign_commit,
+    Ed25519StrictScheme, SignatureScheme, StoredCommit, decode_commit, encode_commit, sign_commit,
 };
 use terrane_format::domain::Domain;
-use terrane_format::keys::StoreKey;
-use terrane_format::records::LogEntry;
-use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
+use terrane_format::keys::{CatalogKey, StoreKey};
+use terrane_format::records::StoreRecord;
 use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::tree_load::tree_load;
-use terrane_gc::protocol::CatalogTiming as GcTiming;
+use terrane_format::wal_keys::WalKey;
 use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::JobCredentials;
 use terrane_pack::{
@@ -31,15 +46,17 @@ use terrane_pack::{
     index_of, max_decompressed,
 };
 use terrane_store::backend::ObjectStore;
-use terrane_store::clock::{NonceSource, OsNonceSource};
+use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use terrane_store::error::StoreError;
 use terrane_store::fs::FsStore;
-use terrane_store::http::{HttpGatewayClient, PackPutOutcome, RefGetResponse, RefPutOutcome};
+use terrane_store::http::{HttpGatewayClient, PackPutOutcome, WalAppendOutcome};
 use terrane_store::model::{CreateOutcome, GetResult, HeadResult, ListEntry, SwapOutcome};
 use terrane_store::s3::{S3Config, S3Store};
+use terrane_wire::body::ManifestSummary;
+use terrane_wire::gateway::{Effect, StoreOperation};
 use url::Url;
 
-use super::{CliError, MAX_TREE_DEPTH, render_path_bytes};
+use super::{CliError, MAX_TREE_DEPTH, default_permissive_selector, render_path_bytes};
 use crate::parser::{Failure, Invocation, Rev, StoreUrl, View, parse_store_url};
 use crate::token_bundle::read_token_bundle;
 
@@ -124,6 +141,59 @@ impl AuthCreds {
             signing_seed: self.signing_seed,
         }
     }
+
+    /// Derives the writer identifier used for WAL segment paths:
+    /// prefers `("writer_id", v)` in token root claims, falling back to a
+    /// valid token subject or `"cli"`.
+    pub(super) fn writer_id(&self) -> Vec<u8> {
+        if let Some(tok) = &self.token {
+            if let Some((_, wid)) = tok
+                .root
+                .claims
+                .iter()
+                .find(|(k, _)| k.as_slice() == WRITER_ID_CLAIM_KEY)
+                && valid_writer_id(wid)
+            {
+                return wid.clone();
+            }
+            if valid_writer_id(&tok.root.subject) {
+                return tok.root.subject.clone();
+            }
+        }
+        b"cli".to_vec()
+    }
+
+    /// Returns the capability token to embed in a signed WAL segment,
+    /// synthesizing an ephemeral self-signed token for unauthenticated direct
+    /// filesystem/bucket operations.
+    pub(super) fn wal_token(
+        &self,
+        domain: &Domain,
+        writer_id: &[u8],
+        now: u64,
+    ) -> Result<Token, CliError> {
+        if let Some(tok) = &self.token {
+            return Ok(tok.clone());
+        }
+        let sk = SigningKey::from_bytes(&self.signing_seed);
+        let all_pat = Pattern::parse(b"**")
+            .ok_or_else(|| CliError::new(Failure::Corrupt, "failed to parse wildcard pattern"))?;
+        issue_token_ed25519(
+            &sk,
+            RootBlock {
+                subject: writer_id.to_vec(),
+                grants: vec![Grant {
+                    domain: domain.clone(),
+                    pattern: all_pat,
+                    verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
+                }],
+                expiry: now.saturating_add(3600),
+                holder: sk.verifying_key().to_bytes().to_vec(),
+                claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), writer_id.to_vec())],
+            },
+        )
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))
+    }
 }
 
 fn gcs_s3_config(bucket: String, prefix: String) -> Result<S3Config, CliError> {
@@ -154,6 +224,16 @@ pub(super) enum StoreHandle {
         client: Box<HttpGatewayClient>,
         pack_cache: GatewayPackCache,
     },
+}
+
+/// Active catalog manifest summary returned by [`StoreHandle::get_catalog_manifest`].
+#[derive(Debug, Clone)]
+pub(super) struct ActiveManifestInfo {
+    pub(super) epoch: u64,
+    pub(super) seq: u64,
+    pub(super) hotcache_digest: Digest,
+    pub(super) snapshot_seq: u64,
+    pub(super) timestamp_now: Option<u64>,
 }
 
 impl StoreHandle {
@@ -238,103 +318,559 @@ impl StoreHandle {
         }
     }
 
-    pub(super) async fn get_ref(
+    /// Reads the `STORE` descriptor and returns `(StoreRecord, Option<etag>)`.
+    pub(super) async fn load_store_record(
         &self,
-        domain: &Domain,
-        name: &RefName,
-    ) -> Result<Option<(RefRecord, Option<String>)>, CliError> {
+    ) -> Result<(StoreRecord, Option<String>), CliError> {
         match self {
             Self::Direct(store) => {
-                let key = StoreKey::Ref {
-                    domain: domain.clone(),
-                    name: name.clone(),
-                }
-                .render()
-                .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
-                match store
-                    .get(&key)
+                let store_key = StoreKey::Store
+                    .render()
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                let got = store
+                    .get(&store_key)
                     .await
                     .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-                {
-                    Some(got) => {
-                        let rec = decode_ref_record(&got.value)
-                            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                        Ok(Some((rec, Some(got.etag))))
-                    }
-                    None => Ok(None),
-                }
+                    .ok_or_else(|| CliError::new(Failure::NotFound, "STORE record not found"))?;
+                let rec = StoreRecord::decode(&got.value)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                Ok((rec, Some(got.etag)))
             }
-            Self::Gateway { client, .. } => match client
-                .get_ref(domain, name, None)
-                .await
-                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-            {
-                RefGetResponse::Found { record, .. } => Ok(Some((record, None))),
-                RefGetResponse::NotFound { .. } | RefGetResponse::NotModified { .. } => Ok(None),
-            },
+            Self::Gateway { client, .. } => {
+                let (rec, _now) = client.get_store().await.map_err(map_store_error)?;
+                Ok((rec, None))
+            }
         }
     }
 
+    /// Reads the active L1 manifest summary for `domain`, if one has been published.
+    pub(super) async fn get_catalog_manifest(
+        &self,
+        domain: &Domain,
+        selector: Option<&Selector>,
+    ) -> Result<Option<ActiveManifestInfo>, CliError> {
+        match self {
+            Self::Direct(store) => {
+                let Some(manifest) = load_latest_direct_manifest(store, domain).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(ActiveManifestInfo {
+                    epoch: manifest.compactor_epoch,
+                    seq: manifest.seq,
+                    hotcache_digest: manifest.hotcache_hash,
+                    snapshot_seq: manifest.seq,
+                    timestamp_now: Some(manifest.created_at),
+                }))
+            }
+            Self::Gateway { client, .. } => {
+                let opt = client
+                    .catalog_manifest(domain, selector)
+                    .await
+                    .map_err(map_store_error)?;
+                Ok(
+                    opt.map(|(s, _): (ManifestSummary, u64)| ActiveManifestInfo {
+                        epoch: s.epoch,
+                        seq: s.seq,
+                        hotcache_digest: s.hotcache_digest,
+                        snapshot_seq: s.snapshot_seq,
+                        timestamp_now: s.timestamp_now,
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Resolves all active heads for `name` under `domain`, applying commit-DAG
+    /// antichain filtering for branches/jobs and first-wins resolution for tags.
+    pub(super) async fn resolve_ref_heads(
+        &self,
+        domain: &Domain,
+        name: &RefName,
+        objects: Option<&BTreeMap<Digest, (Kind, Vec<u8>)>>,
+        selector: Option<&Selector>,
+    ) -> Result<Vec<Digest>, CliError> {
+        match self {
+            Self::Direct(store) => {
+                let (records, recalls) = load_direct_merged_records(store, domain).await?;
+                let key_bytes = name.render().into_bytes();
+                let matching: Vec<&Record> = records
+                    .iter()
+                    .filter(|r| r.rkey.ns == REFS_NAMESPACE && r.rkey.key == key_bytes)
+                    .collect();
+                if matching.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let all_variants = variants_from_records(&matching);
+                let mut named = Vec::new();
+                for v in &all_variants {
+                    if let Ok(op) = decode_ref_op(&v.metadata) {
+                        named.push(RefBinding {
+                            name: name.clone(),
+                            op,
+                            variant: v.clone(),
+                        });
+                    }
+                }
+                if named.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let eff_sel = selector
+                    .cloned()
+                    .unwrap_or_else(default_permissive_selector);
+
+                if name.space() == RefSpace::Tags {
+                    let live: Vec<Variant> = named
+                        .iter()
+                        .filter(|b| {
+                            matches!(b.op, RefOp::Advance { .. })
+                                && b.variant.kind == EntryKind::Live
+                                && !is_recalled(&recalls, &b.variant)
+                                && eff_sel
+                                    .tiers
+                                    .iter()
+                                    .any(|t| b.variant.satisfies_tier(&eff_sel.required_local, t))
+                        })
+                        .map(|b| b.variant.clone())
+                        .collect();
+                    return Ok(pick_earliest_variant(&live)
+                        .into_iter()
+                        .map(|v| v.content_id)
+                        .collect());
+                }
+
+                let owned_objects;
+                let obj_map = match objects {
+                    Some(map) => map,
+                    None => {
+                        owned_objects = self.load_all_objects(domain).await?;
+                        &owned_objects
+                    }
+                };
+                let ancestors = build_commit_ancestors(obj_map);
+                let ancestors_of = |cid: &Digest| -> Vec<Digest> {
+                    ancestors.get(cid).cloned().unwrap_or_default()
+                };
+
+                // Primary head via tier-scoped branch resolution, plus any
+                // concurrent antichain heads from the winning tier.
+                let primary = resolve_branch_from_tiers(
+                    &eff_sel.required_local,
+                    &recalls,
+                    &ancestors_of,
+                    &all_variants,
+                    &named,
+                    &eff_sel.tiers,
+                );
+                let Some(win) = primary else {
+                    return Ok(Vec::new());
+                };
+                let heads = active_heads(&ancestors_of, &recalls, &named);
+                let mut out = vec![win.content_id];
+                for b in heads {
+                    if let RefOp::Advance { commit_id, .. } = b.op
+                        && !out.contains(&commit_id)
+                    {
+                        out.push(commit_id);
+                    }
+                }
+                Ok(out)
+            }
+            Self::Gateway { client, .. } => {
+                let key_bytes = name.render().into_bytes();
+                let rows_opt = client
+                    .catalog_get_all(domain, REFS_NAMESPACE, &key_bytes, selector)
+                    .await
+                    .map_err(map_store_error)?;
+                let Some((rows, _)) = rows_opt else {
+                    return Ok(Vec::new());
+                };
+                let mut named = Vec::new();
+                for row in &rows {
+                    if let Ok(op) = decode_ref_op(&row.metadata) {
+                        named.push(RefBinding {
+                            name: name.clone(),
+                            op,
+                            variant: Variant {
+                                ns: REFS_NAMESPACE.to_vec(),
+                                key: key_bytes.clone(),
+                                variant_id: row.variant_id,
+                                content_id: row.content_id,
+                                unsigned_payload_hash: Digest::ZERO,
+                                writer_token_id: Digest::ZERO,
+                                raw_signature: Vec::new(),
+                                labels: row.labels.clone(),
+                                attested_at: row.attested_at,
+                                metadata: row.metadata.clone(),
+                                kind: row.kind,
+                            },
+                        });
+                    }
+                }
+                if named.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let empty_recalls = RecallSet::default();
+                if name.space() == RefSpace::Tags {
+                    let live: Vec<Variant> = named
+                        .iter()
+                        .filter(|b| {
+                            matches!(b.op, RefOp::Advance { .. })
+                                && b.variant.kind == EntryKind::Live
+                        })
+                        .map(|b| b.variant.clone())
+                        .collect();
+                    return Ok(pick_earliest_variant(&live)
+                        .into_iter()
+                        .map(|v| v.content_id)
+                        .collect());
+                }
+
+                let owned_objects;
+                let obj_map = match objects {
+                    Some(map) => map,
+                    None => {
+                        owned_objects = self.load_all_objects(domain).await?;
+                        &owned_objects
+                    }
+                };
+                let ancestors = build_commit_ancestors(obj_map);
+                let ancestors_of = |cid: &Digest| -> Vec<Digest> {
+                    ancestors.get(cid).cloned().unwrap_or_default()
+                };
+                let heads = active_heads(&ancestors_of, &empty_recalls, &named);
+                let mut out = Vec::with_capacity(heads.len());
+                for b in heads {
+                    if let RefOp::Advance { commit_id, .. } = b.op
+                        && !out.contains(&commit_id)
+                    {
+                        out.push(commit_id);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Resolves the primary active commit digest of `name`, if live.
+    pub(super) async fn resolve_ref(
+        &self,
+        domain: &Domain,
+        name: &RefName,
+        objects: Option<&BTreeMap<Digest, (Kind, Vec<u8>)>>,
+        selector: Option<&Selector>,
+    ) -> Result<Option<Digest>, CliError> {
+        let heads = self
+            .resolve_ref_heads(domain, name, objects, selector)
+            .await?;
+        Ok(heads.into_iter().next())
+    }
+
+    /// Lists all active `(RefName, primary_commit)` pairs under `domain`.
     pub(super) async fn list_refs(
         &self,
         domain: &Domain,
-    ) -> Result<Vec<(RefName, RefRecord)>, CliError> {
+        selector: Option<&Selector>,
+    ) -> Result<Vec<(RefName, Digest)>, CliError> {
         match self {
             Self::Direct(store) => {
-                let dom_str = domain
-                    .render()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                let prefix = format!("{dom_str}/refs/");
-                let entries = store
-                    .list_prefix(&prefix)
-                    .await
-                    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+                let (records, _) = load_direct_merged_records(store, domain).await?;
+                let objects = self.load_all_objects(domain).await?;
+                let mut seen_names = BTreeSet::new();
                 let mut out = Vec::new();
-                for entry in entries {
-                    let Some(rel) = entry.key.strip_prefix(&prefix) else {
+                for rec in &records {
+                    if rec.rkey.ns != REFS_NAMESPACE {
+                        continue;
+                    }
+                    let Ok(name_str) = std::str::from_utf8(&rec.rkey.key) else {
                         continue;
                     };
-                    let Ok(name) = RefName::parse(rel) else {
+                    if !seen_names.insert(name_str.to_owned()) {
+                        continue;
+                    }
+                    let Ok(name) = RefName::parse(name_str) else {
                         continue;
                     };
-                    if let Some(got) = store
-                        .get(&entry.key)
-                        .await
-                        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-                        && let Ok(rec) = decode_ref_record(&got.value)
+                    if let Some(cid) = self
+                        .resolve_ref(domain, &name, Some(&objects), selector)
+                        .await?
                     {
-                        out.push((name, rec));
+                        out.push((name, cid));
                     }
                 }
                 Ok(out)
             }
             Self::Gateway { client, .. } => {
                 let mut out = Vec::new();
-                for space in [b"heads".as_slice(), b"tags".as_slice(), b"jobs".as_slice()] {
-                    let listed = client
-                        .list_refs(domain, vec![space.to_vec()])
+                let mut after: Option<Vec<u8>> = None;
+                let objects = self.load_all_objects(domain).await?;
+                loop {
+                    let (rows, next_after, _) = client
+                        .catalog_scan(
+                            domain,
+                            REFS_NAMESPACE,
+                            b"",
+                            1000,
+                            after.as_deref(),
+                            selector,
+                        )
                         .await
-                        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-                    for (parts, cid) in listed.0 {
-                        let rendered = parts
-                            .iter()
-                            .map(|p| String::from_utf8_lossy(p).into_owned())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        if let Ok(name) = RefName::parse(&rendered) {
-                            out.push((
-                                name,
-                                RefRecord {
-                                    target: RefTarget::Commit(cid),
-                                    seq: 0,
-                                    epoch: 0,
-                                    retired: Vec::new(),
-                                },
-                            ));
+                        .map_err(map_store_error)?;
+                    for row in rows {
+                        let Ok(name_str) = std::str::from_utf8(&row.key) else {
+                            continue;
+                        };
+                        let Ok(name) = RefName::parse(name_str) else {
+                            continue;
+                        };
+                        if let Some(cid) = self
+                            .resolve_ref(domain, &name, Some(&objects), selector)
+                            .await?
+                        {
+                            out.push((name, cid));
                         }
                     }
+                    if next_after.is_none() {
+                        break;
+                    }
+                    after = next_after;
                 }
                 Ok(out)
+            }
+        }
+    }
+
+    /// Appends one or more entries as a single signed L0 WAL segment for
+    /// `creds.writer_id()`, returning the committed WAL sequence number.
+    pub(super) async fn append_catalog_wal(
+        &self,
+        domain: &Domain,
+        creds: &AuthCreds,
+        entries: Vec<WalEntry>,
+    ) -> Result<u64, CliError> {
+        let now = SystemClock.realtime_secs();
+        let (store_rec, _) = self.load_store_record().await?;
+        let catalog_id = store_rec.catalog_id().to_vec();
+        let writer_id = creds.writer_id();
+        let token = creds.wal_token(domain, &writer_id, now)?;
+        let sk = SigningKey::from_bytes(&creds.signing_seed);
+        let signer_pub = sk.verifying_key().to_bytes().to_vec();
+        let entries_root = merkle_root(&entries)
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+
+        match self {
+            Self::Direct(store) => {
+                let (next_seq, prev_wal_hash) = direct_wal_head(store, domain, &writer_id).await?;
+                let mut seg = WalSegment {
+                    header: SegmentHeader {
+                        catalog_id,
+                        domain: domain.clone(),
+                        writer_id: writer_id.clone(),
+                        seq: next_seq,
+                        prev_wal_hash,
+                        base_l1_epoch: 0,
+                        delta_packs: Vec::new(),
+                        token,
+                        segment_merkle_root: entries_root,
+                        filter_summary: Vec::new(),
+                        signer: signer_pub,
+                        signature: Vec::new(),
+                    },
+                    entries,
+                };
+                let pre = segment_preimage(&seg.header)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                seg.header.signature = Ed25519StrictScheme
+                    .sign(&creds.signing_seed, &pre)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                let encoded = seg
+                    .encode()
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                let wal_key = WalKey::Segment {
+                    domain: domain.clone(),
+                    writer: writer_id,
+                    seq: next_seq,
+                }
+                .render()
+                .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                match store
+                    .create(&wal_key, Bytes::from(encoded))
+                    .await
+                    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+                {
+                    CreateOutcome::Created { .. } => Ok(next_seq),
+                    CreateOutcome::Taken => Err(CliError::new(
+                        Failure::Conflict,
+                        format!("WAL sequence {next_seq} was claimed concurrently"),
+                    )),
+                }
+            }
+            Self::Gateway { client, .. } => {
+                let (next_seq, prev_wal_hash, _store_now) = client
+                    .get_wal_head(domain, &writer_id)
+                    .await
+                    .map_err(map_store_error)?;
+                let mut seg = WalSegment {
+                    header: SegmentHeader {
+                        catalog_id,
+                        domain: domain.clone(),
+                        writer_id: writer_id.clone(),
+                        seq: next_seq,
+                        prev_wal_hash,
+                        base_l1_epoch: 0,
+                        delta_packs: Vec::new(),
+                        token,
+                        segment_merkle_root: entries_root,
+                        filter_summary: Vec::new(),
+                        signer: signer_pub,
+                        signature: Vec::new(),
+                    },
+                    entries,
+                };
+                let pre = segment_preimage(&seg.header)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                seg.header.signature = Ed25519StrictScheme
+                    .sign(&creds.signing_seed, &pre)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                let encoded = seg
+                    .encode()
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                match client
+                    .append_wal(domain, &writer_id, Bytes::from(encoded))
+                    .await
+                    .map_err(map_store_error)?
+                {
+                    WalAppendOutcome::Created { .. } => Ok(next_seq),
+                    WalAppendOutcome::Conflict { .. } => Err(CliError::new(
+                        Failure::Conflict,
+                        format!("WAL sequence {next_seq} conflicted on gateway"),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Appends a single `ns = "refs"` [`RefOp`] entry to the writer's WAL.
+    pub(super) async fn append_ref_wal(
+        &self,
+        domain: &Domain,
+        creds: &AuthCreds,
+        name: &RefName,
+        op: RefOp,
+        now: u64,
+    ) -> Result<u64, CliError> {
+        let content_id = match &op {
+            RefOp::Advance { commit_id, .. } => *commit_id,
+            RefOp::Delete { .. } => GENESIS_HASH,
+        };
+        let metadata =
+            encode_ref_op(&op).map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        let entry = WalEntry {
+            ns: REFS_NAMESPACE.to_vec(),
+            key: name.render().into_bytes(),
+            content_id,
+            metadata,
+            attested_at: now,
+            kind: EntryKind::Live,
+        };
+        self.append_catalog_wal(domain, creds, vec![entry]).await
+    }
+
+    /// Publishes a signed provenance [`Endorsement`].
+    pub(super) async fn put_endorsement(
+        &self,
+        domain: &Domain,
+        endorsement: &Endorsement,
+    ) -> Result<Digest, CliError> {
+        let encoded = endorsement
+            .encode()
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        let id = object_id(Kind::Node, &encoded);
+        match self {
+            Self::Direct(store) => {
+                let effect = Effect::PutEndorsement {
+                    domain: domain.clone(),
+                    endorsement: endorsement.clone(),
+                };
+                let ops = effect
+                    .operations()
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                for op in ops {
+                    if let StoreOperation::CreateCatalog { key, value } = op {
+                        let rendered = key
+                            .render()
+                            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                        let _ = store
+                            .create(&rendered, Bytes::from(value))
+                            .await
+                            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+                    }
+                }
+                Ok(id)
+            }
+            Self::Gateway { client, .. } => {
+                let _ = client
+                    .endorse(domain, endorsement)
+                    .await
+                    .map_err(map_store_error)?;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Publishes a domain-scoped or global permanent [`RecallEntry`].
+    pub(super) async fn put_recall(
+        &self,
+        domain: &Domain,
+        entry: &RecallEntry,
+        root: Option<&RootBlock>,
+        global: bool,
+    ) -> Result<Digest, CliError> {
+        let encoded = entry
+            .encode()
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        let id = object_id(Kind::Node, &encoded);
+        match self {
+            Self::Direct(store) => {
+                let effect = if global {
+                    Effect::PutGlobalRecall {
+                        entry: entry.clone(),
+                    }
+                } else {
+                    Effect::PutRecall {
+                        domain: domain.clone(),
+                        entry: entry.clone(),
+                    }
+                };
+                let ops = effect
+                    .operations()
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                for op in ops {
+                    if let StoreOperation::CreateCatalog { key, value } = op {
+                        let rendered = key
+                            .render()
+                            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                        let _ = store
+                            .create(&rendered, Bytes::from(value))
+                            .await
+                            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+                    }
+                }
+                Ok(id)
+            }
+            Self::Gateway { client, .. } => {
+                if global {
+                    let _ = client
+                        .global_recall(entry, root)
+                        .await
+                        .map_err(map_store_error)?;
+                } else {
+                    let _ = client
+                        .recall(domain, entry, root)
+                        .await
+                        .map_err(map_store_error)?;
+                }
+                Ok(id)
             }
         }
     }
@@ -347,15 +883,15 @@ impl StoreHandle {
         let dom_str = domain
             .render()
             .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+
+        // 1. Committed main-store packs (`<domain>/packs/`).
         let prefix = format!("{dom_str}/packs/");
         let entries = store
             .list_prefix(&prefix)
             .await
             .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-
-        // Only read committed packs that have a sibling `.idx` key so unpaired
-        // in-flight uploads or tombstoned orphan `.pack` files never break
-        // readers (`Terrane.Publish`).
         let indexed: BTreeSet<(Digest, [u8; 16])> = entries
             .iter()
             .filter_map(|e| match StoreKey::parse(&e.key) {
@@ -363,9 +899,6 @@ impl StoreHandle {
                 _ => None,
             })
             .collect();
-
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
         for entry in entries {
             let Ok(StoreKey::Pack { id, nonce, .. }) = StoreKey::parse(&entry.key) else {
                 continue;
@@ -384,6 +917,44 @@ impl StoreHandle {
                 out.push((id, got.value.to_vec()));
             }
         }
+
+        // 2. Committed WAL delta packs (`<domain>/wal/<writer>/packs/`).
+        let wal_prefix = format!("{dom_str}/wal/");
+        let wal_entries = store
+            .list_prefix(&wal_prefix)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+        let wal_indexed: BTreeSet<(Vec<u8>, Digest, [u8; 16])> = wal_entries
+            .iter()
+            .filter_map(|e| match WalKey::parse(&e.key) {
+                Ok(WalKey::DeltaIndex {
+                    writer, id, nonce, ..
+                }) => Some((writer, id, nonce)),
+                _ => None,
+            })
+            .collect();
+        for entry in wal_entries {
+            let Ok(WalKey::DeltaPack {
+                writer, id, nonce, ..
+            }) = WalKey::parse(&entry.key)
+            else {
+                continue;
+            };
+            if !wal_indexed.contains(&(writer, id, nonce)) {
+                continue;
+            }
+            if dedup_ids && !seen.insert(id) {
+                continue;
+            }
+            if let Some(got) = store
+                .get(&entry.key)
+                .await
+                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+            {
+                out.push((id, got.value.to_vec()));
+            }
+        }
+
         Ok(out)
     }
 
@@ -394,7 +965,15 @@ impl StoreHandle {
         let mut objects = BTreeMap::new();
         let codec = HardenedZstdCodec::default();
         let packs = match self {
-            Self::Direct(store) => Self::list_committed_direct_packs(store, domain, false).await?,
+            Self::Direct(store) => {
+                let mut all = Self::list_committed_direct_packs(store, domain, false).await?;
+                if *domain != Domain::Public {
+                    all.extend(
+                        Self::list_committed_direct_packs(store, &Domain::Public, false).await?,
+                    );
+                }
+                all
+            }
             Self::Gateway { client, pack_cache } => {
                 pack_cache.load_or_fetch_packs(client, domain).await?
             }
@@ -461,7 +1040,7 @@ impl StoreHandle {
                 let outcome = client
                     .put_pack(domain, pack_id, Bytes::from(pack_bytes.clone()))
                     .await
-                    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+                    .map_err(map_store_error)?;
                 let _ = match outcome {
                     PackPutOutcome::Stored { store_now }
                     | PackPutOutcome::Pending { store_now } => store_now,
@@ -497,96 +1076,322 @@ impl StoreHandle {
         }
         Ok(())
     }
+}
 
-    pub(super) async fn cas_ref(
-        &self,
-        domain: &Domain,
-        name: &RefName,
-        expected: Option<(RefRecord, Option<String>)>,
-        new_record: RefRecord,
-        commit_stamp: Option<(Digest, u64)>,
-    ) -> Result<RefRecord, CliError> {
-        match self {
-            Self::Direct(store) => {
-                let key = StoreKey::Ref {
+fn map_store_error(err: StoreError) -> CliError {
+    match &err {
+        StoreError::Http {
+            status: Some(code), ..
+        }
+        | StoreError::GatewayOutcome { status: code, .. } => match *code {
+            400 | 405 | 411 | 413 | 415 => CliError::new(Failure::Usage, err.to_string()),
+            401 | 403 | 410 | 421 => CliError::new(Failure::Refused, err.to_string()),
+            404 => CliError::new(Failure::NotFound, err.to_string()),
+            409 | 412 => CliError::new(Failure::Conflict, err.to_string()),
+            _ => CliError::new(Failure::Unavailable, err.to_string()),
+        },
+        StoreError::WalWriteReread { .. } => CliError::new(Failure::Conflict, err.to_string()),
+        StoreError::Format(_) | StoreError::Wire(_) | StoreError::Catalog(_) => {
+            CliError::new(Failure::Corrupt, err.to_string())
+        }
+        _ => CliError::new(Failure::Unavailable, err.to_string()),
+    }
+}
+
+async fn load_latest_direct_manifest(
+    store: &Arc<dyn ObjectStore>,
+    domain: &Domain,
+) -> Result<Option<Manifest>, CliError> {
+    let dom_str = domain
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let prefix = format!("{dom_str}/manifests/");
+    let entries = store
+        .list_prefix(&prefix)
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+    let mut keyed: Vec<(Vec<u8>, Manifest)> = Vec::new();
+    for entry in entries {
+        if !matches!(
+            CatalogKey::parse(&entry.key),
+            Ok(CatalogKey::Manifest { .. })
+        ) {
+            continue;
+        }
+        if let Some(got) = store
+            .get(&entry.key)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+            && let Ok(m) = Manifest::decode(&got.value)
+        {
+            keyed.push((entry.key.into_bytes(), m));
+        }
+    }
+    let store_key = StoreKey::Store
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let catalog_id = match store
+        .get(&store_key)
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        Some(got) => StoreRecord::decode(&got.value)
+            .map(|r| r.catalog_id().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(resolve_latest_manifest_keyed(
+        &catalog_id,
+        domain,
+        |_| true,
+        None,
+        &keyed,
+    ))
+}
+
+async fn load_direct_merged_records(
+    store: &Arc<dyn ObjectStore>,
+    domain: &Domain,
+) -> Result<(Vec<Record>, RecallSet), CliError> {
+    let dom_str = domain
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+
+    // 1. Load active recalls (global + domain).
+    let mut recall_entries = Vec::new();
+    for prefix in [
+        "provenance/recalls/".to_owned(),
+        format!("{dom_str}/provenance/recalls/"),
+    ] {
+        let listed = store
+            .list_prefix(&prefix)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+        for entry in listed {
+            if let Some(got) = store
+                .get(&entry.key)
+                .await
+                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+                && let Ok(re) = RecallEntry::decode(&got.value)
+            {
+                recall_entries.push(re);
+            }
+        }
+    }
+    let recalls = RecallSet {
+        entries: canonicalize_recalls(&recall_entries),
+    };
+
+    // 2. Load L1 records from the latest accepted manifest's Hotcache shards.
+    let mut l1_records: Vec<Record> = Vec::new();
+    let latest_manifest = load_latest_direct_manifest(store, domain).await?;
+    if let Some(manifest) = &latest_manifest {
+        let hc_key = CatalogKey::Hotcache {
+            domain: domain.clone(),
+            digest: manifest.hotcache_hash,
+        }
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        if let Some(got) = store
+            .get(&hc_key)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+            && let Ok(hc) = Hotcache::decode(&got.value)
+        {
+            for sh in &hc.shards {
+                let sh_key = CatalogKey::HotcacheShard {
                     domain: domain.clone(),
-                    name: name.clone(),
+                    node_id: sh.node_id,
                 }
                 .render()
                 .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                let encoded = encode_ref_record(&new_record)
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-
-                match expected {
-                    None => match store
-                        .create(&key, Bytes::from(encoded))
-                        .await
-                        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-                    {
-                        CreateOutcome::Created { .. } => {}
-                        CreateOutcome::Taken => {
-                            return Err(CliError::new(
-                                Failure::Conflict,
-                                format!("ref {} already exists", name.render()),
-                            ));
-                        }
-                    },
-                    Some((_, Some(etag))) => match store
-                        .swap(&key, &etag, Bytes::from(encoded))
-                        .await
-                        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-                    {
-                        SwapOutcome::Swapped { .. } => {}
-                        SwapOutcome::Mismatch => {
-                            return Err(CliError::new(
-                                Failure::Conflict,
-                                format!("ref {} changed concurrently", name.render()),
-                            ));
-                        }
-                    },
-                    Some((_, None)) => {
-                        return Err(CliError::new(
-                            Failure::Conflict,
-                            "missing ETag for ref swap",
-                        ));
-                    }
-                }
-
-                let log_entry = LogEntry {
-                    record: new_record.clone(),
-                    commit: commit_stamp,
-                };
-                let log_key = log_entry
-                    .key(domain.clone(), name.clone())
-                    .render()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                let log_bytes = log_entry
-                    .encode()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                let _ = store
-                    .create(&log_key, Bytes::from(log_bytes))
-                    .await
-                    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-
-                Ok(new_record)
-            }
-            Self::Gateway { client, .. } => {
-                let expected_seq = expected.as_ref().map(|(rec, _)| rec.seq);
-                #[allow(deprecated)]
-                match client
-                    .put_ref(domain, name, expected_seq, &new_record)
+                if let Some(sh_got) = store
+                    .get(&sh_key)
                     .await
                     .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+                    && let Ok(recs) = decode_shard(&sh_got.value)
                 {
-                    RefPutOutcome::Accepted { .. } => Ok(new_record),
-                    RefPutOutcome::Conflict { .. } => Err(CliError::new(
-                        Failure::Conflict,
-                        format!("ref {} changed concurrently", name.render()),
-                    )),
+                    l1_records.extend(recs);
                 }
             }
         }
     }
+
+    // 3. Scan L0 WAL segments above the manifest watermark per writer.
+    let wal_prefix = format!("{dom_str}/wal/");
+    let wal_entries = store
+        .list_prefix(&wal_prefix)
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+    let mut by_writer: BTreeMap<Vec<u8>, BTreeMap<u64, (String, u64)>> = BTreeMap::new();
+    for entry in wal_entries {
+        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key) {
+            by_writer
+                .entry(writer)
+                .or_default()
+                .insert(seq, (entry.key, entry.modified));
+        }
+    }
+
+    let mut attributed = Vec::new();
+    for (writer, slots) in by_writer {
+        let wm = latest_manifest
+            .as_ref()
+            .map_or(0, |m| m.watermark_of(&writer).seq);
+        let mut expected_seq = wm.saturating_add(1);
+        for (seq, (key, modified)) in slots {
+            if seq <= wm {
+                continue;
+            }
+            if seq != expected_seq {
+                break;
+            }
+            let Some(got) = store
+                .get(&key)
+                .await
+                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+            else {
+                break;
+            };
+            let Ok(seg) = WalSegment::decode(&got.value) else {
+                break;
+            };
+            let ps = PulledSegment {
+                key_seq: seq,
+                segment: seg,
+                server_created_at: modified,
+            };
+            attributed.extend(attribute_segment(&ps));
+            expected_seq = expected_seq.saturating_add(1);
+        }
+    }
+
+    let dummy_proof = Proof {
+        timestamp: 0,
+        nonce: vec![0u8; 16],
+        signature: Vec::new(),
+    };
+    let dummy_env = Envelope::of(b"", b"", b"", &dummy_proof);
+    let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+    let merged = overlay_attributed(&auth_scheme, &l1_records, &attributed)
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    Ok((merged, recalls))
+}
+
+async fn direct_wal_head(
+    store: &Arc<dyn ObjectStore>,
+    domain: &Domain,
+    writer_id: &[u8],
+) -> Result<(u64, Digest), CliError> {
+    let dom_str = domain
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let writer_str = std::str::from_utf8(writer_id)
+        .map_err(|_| CliError::new(Failure::Usage, "writer_id must be valid UTF-8"))?;
+    let prefix = format!("{dom_str}/wal/{writer_str}/");
+    let entries = store
+        .list_prefix(&prefix)
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+
+    let mut highest: Option<(u64, String)> = None;
+    for entry in entries {
+        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key)
+            && writer.as_slice() == writer_id
+            && highest.as_ref().is_none_or(|(best, _)| seq > *best)
+        {
+            highest = Some((seq, entry.key));
+        }
+    }
+
+    if let Some((seq, key)) = highest {
+        let got = store
+            .get(&key)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+            .ok_or_else(|| CliError::new(Failure::Unavailable, "WAL head disappeared"))?;
+        let seg = WalSegment::decode(&got.value)
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        let prev_hash =
+            segment_hash(&seg).map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        return Ok((seq.saturating_add(1), prev_hash));
+    }
+
+    // Fall back to latest L1 manifest watermark if all prior WAL segments were GC'd.
+    if let Some(manifest) = load_latest_direct_manifest(store, domain).await? {
+        let wm = manifest.watermark_of(writer_id);
+        if wm.seq > 0 {
+            return Ok((wm.seq.saturating_add(1), wm.wal_hash));
+        }
+    }
+
+    Ok((1, GENESIS_HASH))
+}
+
+fn variants_from_records(recs: &[&Record]) -> Vec<Variant> {
+    recs.iter()
+        .map(|rec| {
+            let ev = &rec.val;
+            let labels = ev
+                .origin_claims
+                .iter()
+                .map(|(k, v)| ScopedLabel {
+                    scope: TrustScope::Origin,
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect();
+            Variant {
+                ns: rec.rkey.ns.clone(),
+                key: rec.rkey.key.clone(),
+                variant_id: rec.rkey.variant_id,
+                content_id: ev.content_id,
+                unsigned_payload_hash: ev.unsigned_payload_hash,
+                writer_token_id: ev.writer_token_id,
+                raw_signature: Vec::new(),
+                labels,
+                attested_at: ev.attested_at,
+                metadata: ev.metadata.clone(),
+                kind: ev.kind,
+            }
+        })
+        .collect()
+}
+
+fn build_commit_ancestors(
+    objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
+) -> BTreeMap<Digest, Vec<Digest>> {
+    let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+    for (&id, (kind, raw)) in objects {
+        if *kind == Kind::Commit
+            && let Ok(c) = decode_commit(raw)
+        {
+            parents_map.insert(id, c.parents);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for &cid in parents_map.keys() {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(ps) = parents_map.get(&cid) {
+            for &p in ps {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(ps) = parents_map.get(&cur) {
+                for &p in ps {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        out.insert(cid, visited.into_iter().collect());
+    }
+    out
 }
 
 fn unpack_into(
@@ -609,65 +1414,24 @@ fn unpack_into(
     Ok(())
 }
 
-/// Computes the next [`RefRecord`] with updated `retired` entries for a ref
-/// transition from `old_rec` to `target`.
-pub(super) fn next_ref_record(
-    ref_name: &RefName,
-    old_rec: Option<&RefRecord>,
-    target: RefTarget,
-    next_seq: u64,
-    next_epoch: u64,
-    descends: bool,
-    now: u64,
-) -> RefRecord {
-    let delay = GcTiming::standard().grace;
-    let retired = match old_rec {
-        Some(prev) => {
-            let provisional = RefWrite {
-                name: ref_name.clone(),
-                expected: Some(prev.clone()),
-                new: RefRecord {
-                    target: target.clone(),
-                    seq: next_seq,
-                    epoch: next_epoch,
-                    retired: Vec::new(),
-                },
-                fence: None,
-                descends,
-                now,
-            };
-            retired_after(delay, Some(prev), &provisional)
-        }
-        None => Vec::new(),
-    };
-    RefRecord {
-        target,
-        seq: next_seq,
-        epoch: next_epoch,
-        retired,
-    }
-}
-
 pub(super) async fn resolve_rev_commit(
     store: &StoreHandle,
     domain: &Domain,
     rev: &Rev,
+    objects: Option<&BTreeMap<Digest, (Kind, Vec<u8>)>>,
+    selector: Option<&Selector>,
 ) -> Result<Digest, CliError> {
     match rev {
         Rev::Commit(id) => Ok(*id),
-        Rev::Ref(name) => match store.get_ref(domain, name).await? {
-            Some((rec, _)) => match rec.target {
-                RefTarget::Commit(id) => Ok(id),
-                RefTarget::Deleted => Err(CliError::new(
+        Rev::Ref(name) => store
+            .resolve_ref(domain, name, objects, selector)
+            .await?
+            .ok_or_else(|| {
+                CliError::new(
                     Failure::NotFound,
-                    format!("ref {} is deleted", name.render()),
-                )),
-            },
-            None => Err(CliError::new(
-                Failure::NotFound,
-                format!("ref {} not found", name.render()),
-            )),
-        },
+                    format!("ref {} not found", name.render()),
+                )
+            }),
     }
 }
 
@@ -702,8 +1466,9 @@ pub(super) async fn resolve_view_tree(
     domain: &Domain,
     objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
     view: &View,
+    selector: Option<&Selector>,
 ) -> Result<(Digest, Node), CliError> {
-    let cid = resolve_rev_commit(store, domain, &view.rev).await?;
+    let cid = resolve_rev_commit(store, domain, &view.rev, Some(objects), selector).await?;
     let commit = load_commit_obj(objects, &cid)?;
     let root = load_tree_for_commit(objects, &commit)?;
     if view.subdir.is_empty() {
@@ -810,14 +1575,14 @@ pub(super) fn build_signed_commit(
     message: &str,
     creds: &AuthCreds,
     now: u64,
-    mut extra_bodies: Vec<PackBody>,
+    mut bodies: Vec<PackBody>,
 ) -> Result<(Digest, Vec<PackBody>), CliError> {
-    let tree_digest = root_id(tree)
-        .map_err(|err| CliError::new(Failure::Corrupt, format!("tree root_id: {err}")))?;
-    let node_objs = written_nodes(tree)
-        .map_err(|err| CliError::new(Failure::Corrupt, format!("encode tree nodes: {err}")))?;
+    let tree_digest =
+        root_id(tree).map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let node_objs =
+        written_nodes(tree).map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
     for obj in node_objs {
-        extra_bodies.push(PackBody {
+        bodies.push(PackBody {
             kind: obj.kind,
             id: obj.id,
             codec: PackCodec::Raw,
@@ -825,26 +1590,27 @@ pub(super) fn build_signed_commit(
         });
     }
 
-    let unsigned = StoredCommit {
+    let sk = SigningKey::from_bytes(&creds.signing_seed);
+    let unsigned = Commit {
         tree: tree_digest,
         parents,
         author: author.to_owned(),
         time: now,
         message: message.to_owned(),
         token: creds.token_id,
-        signer: Vec::new(),
+        signer: sk.verifying_key().to_bytes().to_vec(),
         signature: Vec::new(),
     };
     let signed = sign_commit(&Ed25519StrictScheme, &creds.signing_seed, &unsigned)
-        .map_err(|err| CliError::new(Failure::Corrupt, format!("sign commit: {err}")))?;
-    let encoded = encode_commit(&signed)
-        .map_err(|err| CliError::new(Failure::Corrupt, format!("encode commit: {err}")))?;
-    let cid = object_id(Kind::Commit, &encoded);
-    extra_bodies.push(PackBody {
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let commit_bytes =
+        encode_commit(&signed).map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let cid = object_id(Kind::Commit, &commit_bytes);
+    bodies.push(PackBody {
         kind: Kind::Commit,
         id: cid,
         codec: PackCodec::Raw,
-        stored: encoded,
+        stored: commit_bytes,
     });
-    Ok((cid, extra_bodies))
+    Ok((cid, bodies))
 }

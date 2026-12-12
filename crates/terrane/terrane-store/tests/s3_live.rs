@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use terrane_core::base::Digest;
-use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
 use terrane_format::keys::StoreKey;
 use terrane_store::{
@@ -797,14 +796,11 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<MockS3State>) -> Re
     Ok(())
 }
 
-#[allow(deprecated)]
-fn ref_key(name: &str) -> StoreKey {
-    let Ok(ref_name) = RefName::parse(name) else {
-        panic!("valid ref name: {name}");
-    };
-    StoreKey::Ref {
+fn sample_pack_key(byte: u8) -> StoreKey {
+    StoreKey::Pack {
         domain: Domain::Public,
-        name: ref_name,
+        id: Digest::new([byte; 32]),
+        nonce: [byte; 16],
     }
 }
 
@@ -836,33 +832,33 @@ async fn s3_store_live_tcp_probe_and_all_primitives() {
     };
     assert_eq!(store.mode(), OpenMode::ReadWrite);
 
-    // 1. Create + duplicate create (Taken)
-    let main_ref = ref_key("heads/main");
-    let v1 = Bytes::from_static(b"ref-record-v1");
-    let v2 = Bytes::from_static(b"ref-record-v2-longer");
+    // 1. Create + duplicate create (Taken) on a Swap-class key (`gc/lease`)
+    let lease_key = StoreKey::Lease;
+    let v1 = Bytes::from_static(b"lease-record-v1");
+    let v2 = Bytes::from_static(b"lease-record-v2-longer");
     let Ok(CreateOutcome::Created {
         etag: etag_v1,
         store_now: t1,
-    }) = store.create(&main_ref, v1.clone()).await
+    }) = store.create(&lease_key, v1.clone()).await
     else {
         panic!("expected initial create to succeed");
     };
     assert!(t1 >= 1_750_000_000);
 
-    let Ok(dup) = store.create(&main_ref, v2.clone()).await else {
+    let Ok(dup) = store.create(&lease_key, v2.clone()).await else {
         panic!("duplicate create should return Taken without transport error");
     };
     assert_eq!(dup, CreateOutcome::Taken);
 
     // 2. Get + Head
-    let Ok(Some(got)) = store.get(&main_ref).await else {
-        panic!("expected get to return created ref");
+    let Ok(Some(got)) = store.get(&lease_key).await else {
+        panic!("expected get to return created lease");
     };
     assert_eq!(got.value, v1);
     assert_eq!(got.etag, etag_v1);
     assert!(got.store_now >= t1);
 
-    let Ok(Some(head)) = store.head(&main_ref).await else {
+    let Ok(Some(head)) = store.head(&lease_key).await else {
         panic!("expected head to return metadata");
     };
     assert_eq!(head.size, u64::try_from(v1.len()).unwrap_or(0));
@@ -871,7 +867,7 @@ async fn s3_store_live_tcp_probe_and_all_primitives() {
     // 3. Swap: wrong ETag -> Mismatch (412), right ETag -> Swapped, stale ETag -> Mismatch (412)
     let Ok(wrong_swap) = store
         .swap(
-            &main_ref,
+            &lease_key,
             "\"00000000000000000000000000000000\"",
             v2.clone(),
         )
@@ -884,48 +880,50 @@ async fn s3_store_live_tcp_probe_and_all_primitives() {
     let Ok(SwapOutcome::Swapped {
         etag: etag_v2,
         store_now: t2,
-    }) = store.swap(&main_ref, &etag_v1, v2.clone()).await
+    }) = store.swap(&lease_key, &etag_v1, v2.clone()).await
     else {
         panic!("matching-etag swap should succeed");
     };
     assert_ne!(etag_v2, etag_v1);
     assert!(t2 > t1);
 
-    let Ok(stale_swap) = store.swap(&main_ref, &etag_v1, v1.clone()).await else {
+    let Ok(stale_swap) = store.swap(&lease_key, &etag_v1, v1.clone()).await else {
         panic!("stale-etag swap should return Mismatch");
     };
     assert_eq!(stale_swap, SwapOutcome::Mismatch);
 
-    let Ok(Some(got_v2)) = store.get(&main_ref).await else {
+    let Ok(Some(got_v2)) = store.get(&lease_key).await else {
         panic!("expected get after swap");
     };
     assert_eq!(got_v2.value, v2);
     assert_eq!(got_v2.etag, etag_v2);
 
     // 4. Create additional keys and verify paginated list_prefix (page size = 2)
-    let dev_ref = ref_key("heads/dev");
-    let tag_ref = ref_key("tags/v1");
+    let pack_a = sample_pack_key(0x01);
+    let pack_b = sample_pack_key(0x02);
+    let pack_c = sample_pack_key(0x03);
     assert!(matches!(
-        store.create(&dev_ref, Bytes::from_static(b"dev")).await,
+        store.create(&pack_a, Bytes::from_static(b"pa")).await,
         Ok(CreateOutcome::Created { .. })
     ));
     assert!(matches!(
-        store.create(&tag_ref, Bytes::from_static(b"tag")).await,
+        store.create(&pack_b, Bytes::from_static(b"pb")).await,
+        Ok(CreateOutcome::Created { .. })
+    ));
+    assert!(matches!(
+        store.create(&pack_c, Bytes::from_static(b"pc")).await,
         Ok(CreateOutcome::Created { .. })
     ));
 
-    let Ok(entries) = store.list_prefix("public/refs/").await else {
+    let Ok(entries) = store.list_prefix("public/packs/").await else {
         panic!("list_prefix should succeed across multiple XML pages");
     };
     let listed_keys: Vec<String> = entries.into_iter().map(|e| e.key).collect();
-    assert_eq!(
-        listed_keys,
-        vec![
-            "public/refs/heads/dev".to_owned(),
-            "public/refs/heads/main".to_owned(),
-            "public/refs/tags/v1".to_owned(),
-        ]
-    );
+    let expected_keys: Vec<String> = [&pack_a, &pack_b, &pack_c]
+        .iter()
+        .map(|k| k.render().unwrap_or_default())
+        .collect();
+    assert_eq!(listed_keys, expected_keys);
 
     // 5. Create + Delete on an immutable pack key (verifying 204 + subsequent None)
     let pack_key = StoreKey::Pack {
@@ -1002,7 +1000,7 @@ async fn gcs_for_gcs_live_tcp_probe_and_crud() {
     };
     assert_eq!(store.mode(), OpenMode::ReadWrite);
 
-    let key = ref_key("heads/release");
+    let key = StoreKey::Lease;
     let Ok(CreateOutcome::Created { etag: tag1, .. }) =
         store.create(&key, Bytes::from_static(b"gcs-v1")).await
     else {
@@ -1050,11 +1048,11 @@ async fn gcs_for_gcs_live_tcp_probe_and_crud() {
     assert_eq!(head.size, 6);
     assert_eq!(head.etag, tag2);
 
-    let Ok(listed) = store.list_prefix("public/refs/").await else {
+    let Ok(listed) = store.list_prefix("gc/").await else {
         panic!("expected GCS list_prefix to strip configured prefix");
     };
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].key, "public/refs/heads/release");
+    assert_eq!(listed[0].key, "gc/lease");
 
     // Verify tombstone create + delete over GCS config
     let tomb = StoreKey::Tombstone {
@@ -1093,7 +1091,7 @@ async fn unconditional_s3_server_fails_closed_to_read_only() {
     };
     assert_eq!(store.mode(), OpenMode::ReadOnly);
 
-    let key = ref_key("heads/blocked");
+    let key = StoreKey::Lease;
     assert!(matches!(
         store.create(&key, Bytes::from_static(b"blocked")).await,
         Err(StoreError::ReadOnly)

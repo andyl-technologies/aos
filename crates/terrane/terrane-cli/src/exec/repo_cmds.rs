@@ -1,43 +1,56 @@
-//! Repository initialization, status, checkout, and mutation command
-//! implementations for `terrane`: `init`, `status`, `commit`, `checkout`,
-//! `fork`, `merge`, `fold`, `tag`, `delete`, `fence`, and `restore`.
+//! Repository initialization, status, checkout, ref mutation, promotion,
+//! provenance endorsement/recall, and DR restore command implementations for
+//! `terrane`: `init`, `status`, `commit`, `checkout`, `fork`, `merge`, `fold`,
+//! `tag`, `delete`, `promote`, `endorse`, `recall *`, and `restore`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use ed25519_dalek::SigningKey;
 use serde_json::json;
+use terrane_catalog::provenance::{DigestTarget, Endorsement};
+use terrane_catalog::recall::{RecallEntry, RecallTarget};
 use terrane_checkout::{execute_checkout, ingest_root, scan_directory};
 use terrane_core::algebra::{MergePolicy, merge as merge_trees};
-use terrane_core::base::{ContentRef, Digest};
+use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::history::MergeBaseResult;
 use terrane_core::ident::{format_digest, hex_encode};
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
+use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace};
 use terrane_core::tree::Node;
+use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
+use terrane_format::keys::{CatalogKey, StoreKey};
 use terrane_format::manifest::{read_file, store_file};
-use terrane_format::records::{RestoreRequest, StoreRecord, restore_plan};
+use terrane_format::records::{
+    RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
+};
 use terrane_jobs::pack_cache::GatewayPackCache;
-use terrane_pack::{PackBody, PackCodec};
+use terrane_pack::{PackBody, PackCodec, index_of};
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use terrane_store::model::{CreateOutcome, OpenMode, SwapOutcome};
 use terrane_store::probe::probe_store;
 
+use super::keys::read_key_seed;
 use super::mount::{
     read_writable_mount_state, resolve_mountpoint_for_lookup, scan_writable_overlay_tree,
     writable_mount_state_dir, write_writable_mount_state,
 };
 use super::store::{
     AuthCreds, DynObjectStore, StoreHandle, build_commit_history_digests, build_signed_commit,
-    load_commit_obj, load_tree_for_commit, next_ref_record, resolve_rev_commit, resolve_view_tree,
+    load_commit_obj, load_tree_for_commit, resolve_rev_commit, resolve_view_tree,
 };
-use super::{CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref};
+use super::{
+    CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
+    selected_selector,
+};
 use crate::parser::{
-    Failure, Invocation, Rev, parse_commit, parse_domain, parse_policy, parse_ref, parse_rev,
-    parse_store_url, parse_view,
+    Failure, Invocation, Rev, parse_claim, parse_commit, parse_digest, parse_domain, parse_number,
+    parse_policy, parse_ref, parse_rev, parse_store_url, parse_view,
 };
+use crate::token_bundle::read_token_bundle;
 
 pub(super) async fn cmd_init(
     inv: &Invocation,
@@ -84,6 +97,7 @@ pub(super) async fn cmd_init(
                     "initialized": true,
                     "store": raw_url,
                     "uuid": hex_encode(&fresh.uuid),
+                    "catalogId": hex_encode(&fresh.catalog_id()),
                 })
                 .to_string())
             } else {
@@ -107,46 +121,59 @@ pub(super) async fn cmd_status(
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let ref_name = selected_ref(inv)?;
+    let selector = selected_selector(inv)?;
     let domain_text = domain
         .render()
         .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
 
-    let record_opt = store.get_ref(&domain, &ref_name).await?.map(|(rec, _)| rec);
+    let heads = store
+        .resolve_ref_heads(&domain, &ref_name, None, selector.as_ref())
+        .await?;
+    let manifest_opt = store
+        .get_catalog_manifest(&domain, selector.as_ref())
+        .await?;
 
     if inv.has_flag("json") {
-        let rec_json = record_opt.as_ref().map(|r| {
-            let target = match r.target {
-                RefTarget::Commit(d) => Some(format_digest(&d)),
-                RefTarget::Deleted => None,
-            };
+        let heads_json: Vec<String> = heads.iter().map(format_digest).collect();
+        let target = heads.first().map(format_digest);
+        let manifest_json = manifest_opt.as_ref().map(|m| {
             json!({
-                "target": target,
-                "seq": r.seq,
-                "epoch": r.epoch,
-                "retired": r.retired.len(),
+                "epoch": m.epoch,
+                "seq": m.seq,
+                "hotcacheDigest": format_digest(&m.hotcache_digest),
+                "snapshotSeq": m.snapshot_seq,
+                "timestampNow": m.timestamp_now,
             })
         });
         Ok(json!({
+            "store": raw_url,
             "domain": domain_text,
             "ref": ref_name.render(),
-            "record": rec_json,
+            "target": target,
+            "heads": heads_json,
+            "manifest": manifest_json,
         })
         .to_string())
     } else {
-        let mut out = format!("domain: {domain_text}\nref: {}\n", ref_name.render());
-        if let Some(rec) = record_opt {
-            let target_s = match rec.target {
-                RefTarget::Commit(d) => format_digest(&d),
-                RefTarget::Deleted => "deleted".to_owned(),
-            };
+        let mut out = format!(
+            "store: {raw_url}\ndomain: {domain_text}\nref: {}\n",
+            ref_name.render()
+        );
+        if heads.is_empty() {
+            out.push_str("heads: absent\n");
+        } else {
+            let rendered: Vec<String> = heads.iter().map(format_digest).collect();
+            out.push_str(&format!("heads: {}\n", rendered.join(", ")));
+        }
+        if let Some(m) = manifest_opt {
             out.push_str(&format!(
-                "target: {target_s}\nseq: {} epoch: {}",
-                rec.seq, rec.epoch
+                "manifest: epoch={} seq={} snapshot_seq={}",
+                m.epoch, m.seq, m.snapshot_seq
             ));
         } else {
-            out.push_str("record: absent");
+            out.push_str("manifest: absent");
         }
         Ok(out)
     }
@@ -212,12 +239,20 @@ pub(super) async fn cmd_commit(
             None => selected_ref(inv)?,
         },
     };
+    if ref_name.space() == RefSpace::Tags {
+        return Err(CliError::new(
+            Failure::Refused,
+            format!("cannot commit directly to tag {}", ref_name.render()),
+        ));
+    }
 
+    let selector = selected_selector(inv)?;
     let message = inv.flag_value("message").unwrap_or("commit").to_owned();
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(&raw_url, &creds, pack_cache).await?;
 
     let mut content_bodies: Vec<PackBody> = Vec::new();
+    let mut cached_objects = None;
     let (tree, overlay_parent) = if let Some(state) = &overlay_state {
         let base_commit = parse_commit(&state.base_commit).ok_or_else(|| {
             CliError::new(
@@ -230,6 +265,7 @@ pub(super) async fn cmd_commit(
         let base_tree = load_tree_for_commit(&objects, &base_commit_obj)?;
         let merged_tree =
             scan_writable_overlay_tree(&state.upper, &base_tree, &mut content_bodies)?;
+        cached_objects = Some(objects);
         (merged_tree, Some(base_commit))
     } else {
         let found = scan_directory(dir_path, |bytes| {
@@ -260,10 +296,18 @@ pub(super) async fn cmd_commit(
         (tree, None)
     };
 
-    let existing = store.get_ref(&domain, &ref_name).await?;
-    let (parents, next_seq, next_epoch) = match (overlay_parent, &existing) {
-        (Some(base_cid), Some((rec, _))) => {
-            if rec.target != RefTarget::Commit(base_cid) {
+    let existing_heads = store
+        .resolve_ref_heads(
+            &domain,
+            &ref_name,
+            cached_objects.as_ref(),
+            selector.as_ref(),
+        )
+        .await?;
+    let parents = match (overlay_parent, existing_heads.as_slice()) {
+        (Some(base_cid), []) => vec![base_cid],
+        (Some(base_cid), heads) => {
+            if heads != [base_cid] {
                 return Err(CliError::new(
                     Failure::Refused,
                     format!(
@@ -273,23 +317,15 @@ pub(super) async fn cmd_commit(
                     ),
                 ));
             }
-            (vec![base_cid], rec.seq.saturating_add(1), rec.epoch)
+            vec![base_cid]
         }
-        (Some(base_cid), None) => (vec![base_cid], 1, 0),
-        (None, Some((rec, _))) => {
-            let parents = match rec.target {
-                RefTarget::Commit(cid) => vec![cid],
-                RefTarget::Deleted => Vec::new(),
-            };
-            (parents, rec.seq.saturating_add(1), rec.epoch)
-        }
-        (None, None) => (Vec::new(), 1, 0),
+        (None, heads) => heads.to_vec(),
     };
 
     let now = SystemClock.realtime_secs();
     let (commit_id, all_bodies) = build_signed_commit(
         &tree,
-        parents,
+        parents.clone(),
         "terrane-cli",
         &message,
         &creds,
@@ -298,22 +334,13 @@ pub(super) async fn cmd_commit(
     )?;
 
     store.write_bodies(&domain, all_bodies).await?;
-    let new_rec = next_ref_record(
-        &ref_name,
-        existing.as_ref().map(|(rec, _)| rec),
-        RefTarget::Commit(commit_id),
-        next_seq,
-        next_epoch,
-        true,
-        now,
-    );
-    let saved = store
-        .cas_ref(
+    let wal_seq = store
+        .append_ref_wal(
             &domain,
+            &creds,
             &ref_name,
-            existing,
-            new_rec,
-            Some((creds.token_id, now)),
+            RefOp::Advance { commit_id, parents },
+            now,
         )
         .await?;
 
@@ -326,15 +353,14 @@ pub(super) async fn cmd_commit(
         Ok(json!({
             "ref": ref_name.render(),
             "commit": format_digest(&commit_id),
-            "seq": saved.seq,
+            "seq": wal_seq,
         })
         .to_string())
     } else {
         Ok(format!(
-            "committed {} on {} (seq={})",
+            "committed {} on {} (wal_seq={wal_seq})",
             format_digest(&commit_id),
-            ref_name.render(),
-            saved.seq
+            ref_name.render()
         ))
     }
 }
@@ -345,6 +371,7 @@ pub(super) async fn cmd_checkout(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let view_raw = inv
         .args
         .first()
@@ -359,7 +386,8 @@ pub(super) async fn cmd_checkout(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let objects = store.load_all_objects(&domain).await?;
-    let (cid, tree) = resolve_view_tree(&store, &domain, &objects, &view).await?;
+    let (cid, tree) =
+        resolve_view_tree(&store, &domain, &objects, &view, selector.as_ref()).await?;
 
     let ops = execute_checkout(Path::new(dir_raw), &tree, |cref: &ContentRef| {
         read_file(|id| objects.get(id).map(|(_, b)| b.clone()), cref)
@@ -389,12 +417,19 @@ pub(super) async fn cmd_fork(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let new_raw = inv
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing new ref argument"))?;
     let new_ref = parse_ref(new_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {new_raw}")))?;
+    if new_ref.space() != RefSpace::Heads {
+        return Err(CliError::new(
+            Failure::Refused,
+            format!("fork target {} must be in heads/", new_ref.render()),
+        ));
+    }
     let from_ref = match inv.flag_value("from") {
         Some(raw) => parse_ref(raw)
             .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --from ref: {raw}")))?,
@@ -403,16 +438,36 @@ pub(super) async fn cmd_fork(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let cid = resolve_rev_commit(&store, &domain, &Rev::Ref(from_ref.clone())).await?;
+    if store
+        .resolve_ref(&domain, &new_ref, None, selector.as_ref())
+        .await?
+        .is_some()
+    {
+        return Err(CliError::new(
+            Failure::Refused,
+            format!("ref {} already exists", new_ref.render()),
+        ));
+    }
+    let cid = resolve_rev_commit(
+        &store,
+        &domain,
+        &Rev::Ref(from_ref.clone()),
+        None,
+        selector.as_ref(),
+    )
+    .await?;
     let now = SystemClock.realtime_secs();
-    let rec = RefRecord {
-        target: RefTarget::Commit(cid),
-        seq: 1,
-        epoch: 0,
-        retired: Vec::new(),
-    };
-    let saved = store
-        .cas_ref(&domain, &new_ref, None, rec, Some((creds.token_id, now)))
+    let wal_seq = store
+        .append_ref_wal(
+            &domain,
+            &creds,
+            &new_ref,
+            RefOp::Advance {
+                commit_id: cid,
+                parents: Vec::new(),
+            },
+            now,
+        )
         .await?;
 
     if inv.has_flag("json") {
@@ -420,7 +475,7 @@ pub(super) async fn cmd_fork(
             "fork": new_ref.render(),
             "from": from_ref.render(),
             "commit": format_digest(&cid),
-            "seq": saved.seq,
+            "seq": wal_seq,
         })
         .to_string())
     } else {
@@ -442,6 +497,7 @@ async fn perform_three_way_merge(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let policy = match inv.flag_value("policy") {
         Some(p) => parse_policy(p)
             .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --policy: {p}")))?,
@@ -452,19 +508,23 @@ async fn perform_three_way_merge(
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let objects = store.load_all_objects(&domain).await?;
 
-    let existing = store.get_ref(&domain, target_ref).await?.ok_or_else(|| {
-        CliError::new(
-            Failure::NotFound,
-            format!("target ref {} not found", target_ref.render()),
-        )
-    })?;
-    let RefTarget::Commit(ours_cid) = existing.0.target else {
+    let ours_heads = store
+        .resolve_ref_heads(&domain, target_ref, Some(&objects), selector.as_ref())
+        .await?;
+    let Some(&ours_cid) = ours_heads.first() else {
         return Err(CliError::new(
             Failure::NotFound,
-            format!("target ref {} is deleted", target_ref.render()),
+            format!("target ref {} not found", target_ref.render()),
         ));
     };
-    let theirs_cid = resolve_rev_commit(&store, &domain, other_rev).await?;
+    let theirs_cid = resolve_rev_commit(
+        &store,
+        &domain,
+        other_rev,
+        Some(&objects),
+        selector.as_ref(),
+    )
+    .await?;
 
     let ours_commit = load_commit_obj(&objects, &ours_cid)?;
     let theirs_commit = load_commit_obj(&objects, &theirs_cid)?;
@@ -496,14 +556,13 @@ async fn perform_three_way_merge(
         })?;
 
     let now = SystemClock.realtime_secs();
-    let parents = if ours_cid == theirs_cid {
-        vec![ours_cid]
-    } else {
-        vec![ours_cid, theirs_cid]
-    };
+    let mut parents = ours_heads;
+    if !parents.contains(&theirs_cid) {
+        parents.push(theirs_cid);
+    }
     let (commit_id, bodies) = build_signed_commit(
         &merged_tree,
-        parents,
+        parents.clone(),
         "terrane-cli",
         &message,
         &creds,
@@ -512,22 +571,13 @@ async fn perform_three_way_merge(
     )?;
     store.write_bodies(&domain, bodies).await?;
 
-    let next_rec = next_ref_record(
-        target_ref,
-        Some(&existing.0),
-        RefTarget::Commit(commit_id),
-        existing.0.seq.saturating_add(1),
-        existing.0.epoch,
-        true,
-        now,
-    );
-    let saved = store
-        .cas_ref(
+    let wal_seq = store
+        .append_ref_wal(
             &domain,
+            &creds,
             target_ref,
-            Some(existing),
-            next_rec,
-            Some((creds.token_id, now)),
+            RefOp::Advance { commit_id, parents },
+            now,
         )
         .await?;
 
@@ -535,15 +585,14 @@ async fn perform_three_way_merge(
         Ok(json!({
             "ref": target_ref.render(),
             "commit": format_digest(&commit_id),
-            "seq": saved.seq,
+            "seq": wal_seq,
         })
         .to_string())
     } else {
         Ok(format!(
-            "merged {} into {} (seq={})",
+            "merged {} into {} (wal_seq={wal_seq})",
             format_digest(&commit_id),
-            target_ref.render(),
-            saved.seq
+            target_ref.render()
         ))
     }
 }
@@ -586,6 +635,7 @@ pub(super) async fn cmd_tag(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let name_raw = inv
         .args
         .first()
@@ -600,23 +650,36 @@ pub(super) async fn cmd_tag(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let cid = resolve_rev_commit(&store, &domain, &target_rev).await?;
+    if store
+        .resolve_ref(&domain, &tag_ref, None, selector.as_ref())
+        .await?
+        .is_some()
+    {
+        return Err(CliError::new(
+            Failure::Refused,
+            format!("tag {} already exists", tag_ref.render()),
+        ));
+    }
+    let cid = resolve_rev_commit(&store, &domain, &target_rev, None, selector.as_ref()).await?;
     let now = SystemClock.realtime_secs();
-    let rec = RefRecord {
-        target: RefTarget::Commit(cid),
-        seq: 1,
-        epoch: 0,
-        retired: Vec::new(),
-    };
-    let saved = store
-        .cas_ref(&domain, &tag_ref, None, rec, Some((creds.token_id, now)))
+    let wal_seq = store
+        .append_ref_wal(
+            &domain,
+            &creds,
+            &tag_ref,
+            RefOp::Advance {
+                commit_id: cid,
+                parents: Vec::new(),
+            },
+            now,
+        )
         .await?;
 
     if inv.has_flag("json") {
         Ok(json!({
             "tag": tag_ref.render(),
             "commit": format_digest(&cid),
-            "seq": saved.seq,
+            "seq": wal_seq,
         })
         .to_string())
     } else {
@@ -634,97 +697,445 @@ pub(super) async fn cmd_delete(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let name_raw = inv
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing ref name argument"))?;
     let ref_name = parse_ref(name_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {name_raw}")))?;
+    if ref_name.space() == RefSpace::Tags {
+        return Err(CliError::new(
+            Failure::Refused,
+            format!("cannot delete fixed tag {}", ref_name.render()),
+        ));
+    }
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let existing = store.get_ref(&domain, &ref_name).await?.ok_or_else(|| {
-        CliError::new(
-            Failure::NotFound,
-            format!("ref {} not found", ref_name.render()),
-        )
-    })?;
-    if existing.0.target == RefTarget::Deleted {
+    let heads = store
+        .resolve_ref_heads(&domain, &ref_name, None, selector.as_ref())
+        .await?;
+    if heads.is_empty() {
         return Err(CliError::new(
             Failure::NotFound,
-            format!("ref {} is already deleted", ref_name.render()),
+            format!("ref {} not found", ref_name.render()),
         ));
     }
 
     let now = SystemClock.realtime_secs();
-    let deleted_rec = next_ref_record(
-        &ref_name,
-        Some(&existing.0),
-        RefTarget::Deleted,
-        existing.0.seq.saturating_add(1),
-        existing.0.epoch,
-        false,
-        now,
-    );
-    let saved = store
-        .cas_ref(&domain, &ref_name, Some(existing), deleted_rec, None)
+    let wal_seq = store
+        .append_ref_wal(
+            &domain,
+            &creds,
+            &ref_name,
+            RefOp::Delete { supersedes: heads },
+            now,
+        )
         .await?;
 
     if inv.has_flag("json") {
         Ok(json!({
             "deleted": ref_name.render(),
-            "seq": saved.seq,
+            "seq": wal_seq,
         })
         .to_string())
     } else {
-        Ok(format!("deleted {} (seq={})", ref_name.render(), saved.seq))
+        Ok(format!("deleted {} (wal_seq={wal_seq})", ref_name.render()))
     }
 }
 
-pub(super) async fn cmd_fence(
+pub(super) async fn cmd_promote(
+    inv: &Invocation,
+    pack_cache: &GatewayPackCache,
+) -> Result<String, CliError> {
+    let raw_url = require_store_raw(inv)?;
+    let from_domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
+    let rev_raw = inv
+        .args
+        .first()
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing rev argument"))?;
+    let rev = parse_rev(rev_raw)
+        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {rev_raw}")))?;
+    let into_raw = inv
+        .flag_value("into")
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --into"))?;
+    let into_domain = parse_domain(into_raw).ok_or_else(|| {
+        CliError::new(Failure::Usage, format!("invalid --into domain: {into_raw}"))
+    })?;
+    if from_domain == into_domain {
+        return Err(CliError::new(
+            Failure::Refused,
+            "source and target disclosure domains must be distinct",
+        ));
+    }
+
+    let target_ref = match inv.flag_value("target") {
+        Some(raw) => parse_ref(raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --target ref: {raw}")))?,
+        None => match &rev {
+            Rev::Ref(r) => r.clone(),
+            Rev::Commit(_) => selected_ref(inv)?,
+        },
+    };
+
+    let creds = AuthCreds::from_invocation(inv)?;
+    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let objects = store.load_all_objects(&from_domain).await?;
+    let commit_id = resolve_rev_commit(
+        &store,
+        &from_domain,
+        &rev,
+        Some(&objects),
+        selector.as_ref(),
+    )
+    .await?;
+
+    // Copy committed packs from `from_domain` into `into_domain` (data packs first).
+    let src_packs = store.list_packs(&from_domain).await?;
+    let dst_existing: BTreeSet<Digest> = store
+        .list_packs(&into_domain)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut data_packs = Vec::new();
+    let mut meta_packs = Vec::new();
+    for (id, bytes) in src_packs {
+        if dst_existing.contains(&id) {
+            continue;
+        }
+        let is_data = index_of(&bytes)
+            .ok()
+            .and_then(|idx| {
+                idx.rows
+                    .first()
+                    .map(|r| matches!(r.kind, Kind::Chunk | Kind::Manifest))
+            })
+            .unwrap_or(false);
+        if is_data {
+            data_packs.push(bytes);
+        } else {
+            meta_packs.push(bytes);
+        }
+    }
+    let mut packs_copied = 0usize;
+    for pack in data_packs.into_iter().chain(meta_packs) {
+        let _ = store.put_raw_pack(&into_domain, pack).await?;
+        packs_copied += 1;
+    }
+
+    let now = SystemClock.realtime_secs();
+    let wal_seq = store
+        .append_ref_wal(
+            &into_domain,
+            &creds,
+            &target_ref,
+            RefOp::Advance {
+                commit_id,
+                parents: Vec::new(),
+            },
+            now,
+        )
+        .await?;
+
+    let from_str = from_domain
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let into_str = into_domain
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+
+    if inv.has_flag("json") {
+        Ok(json!({
+            "promoted": format_digest(&commit_id),
+            "from": from_str,
+            "into": into_str,
+            "target": target_ref.render(),
+            "packsCopied": packs_copied,
+            "seq": wal_seq,
+        })
+        .to_string())
+    } else {
+        Ok(format!(
+            "promoted {} from {from_str} into {into_str} ({}, packs_copied={packs_copied})",
+            format_digest(&commit_id),
+            target_ref.render()
+        ))
+    }
+}
+
+pub(super) async fn cmd_endorse(
     inv: &Invocation,
     pack_cache: &GatewayPackCache,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
-    let ref_name = selected_ref(inv)?;
+    let selector = selected_selector(inv)?;
+
+    let label_raw = inv
+        .flag_value("label")
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --label"))?;
+    let (label_key, label_value) = parse_claim(label_raw)
+        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --label: {label_raw}")))?;
+    let key_path = inv
+        .flag_value("key")
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --key"))?;
+    let expires_raw = inv
+        .flag_value("expires")
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --expires"))?;
+    let expires = parse_number(expires_raw).ok_or_else(|| {
+        CliError::new(Failure::Usage, format!("invalid --expires: {expires_raw}"))
+    })?;
+    let closure_digest = match inv.flag_value("closure") {
+        Some(raw) => Some(parse_digest(raw).ok_or_else(|| {
+            CliError::new(Failure::Usage, format!("invalid --closure digest: {raw}"))
+        })?),
+        None => None,
+    };
+
+    let endorser_seed = read_key_seed(key_path)?;
+    let endorser_sk = SigningKey::from_bytes(&endorser_seed);
+    let endorser_pub = endorser_sk.verifying_key().to_bytes().to_vec();
+
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let (store_rec, _) = store.load_store_record().await?;
 
-    let existing = store.get_ref(&domain, &ref_name).await?.ok_or_else(|| {
-        CliError::new(
-            Failure::NotFound,
-            format!("ref {} not found", ref_name.render()),
-        )
-    })?;
-    let now = SystemClock.realtime_secs();
-    let stamp = match existing.0.target {
-        RefTarget::Commit(_) => Some((creds.token_id, now)),
-        RefTarget::Deleted => None,
+    let (ns, catalog_key, content_id) = if let Some(target_digest_raw) = inv.flag_value("target") {
+        let cid = parse_digest(target_digest_raw).ok_or_else(|| {
+            CliError::new(
+                Failure::Usage,
+                format!("invalid --target digest: {target_digest_raw}"),
+            )
+        })?;
+        let ns = inv
+            .flag_value("ns")
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_else(|| REFS_NAMESPACE.to_vec());
+        let key = inv
+            .flag_value("catalog-key")
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_else(|| format_digest(&cid).into_bytes());
+        (ns, key, cid)
+    } else {
+        let rev = match inv.args.first() {
+            Some(raw) => parse_rev(raw)
+                .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid target: {raw}")))?,
+            None => Rev::Ref(selected_ref(inv)?),
+        };
+        let cid = resolve_rev_commit(&store, &domain, &rev, None, selector.as_ref()).await?;
+        let ns = inv
+            .flag_value("ns")
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_else(|| REFS_NAMESPACE.to_vec());
+        let key = match inv.flag_value("catalog-key") {
+            Some(s) => s.as_bytes().to_vec(),
+            None => match &rev {
+                Rev::Ref(r) => r.render().into_bytes(),
+                Rev::Commit(d) => format_digest(d).into_bytes(),
+            },
+        };
+        (ns, key, cid)
     };
-    let fenced_rec = RefRecord {
-        target: existing.0.target.clone(),
-        seq: existing.0.seq.saturating_add(1),
-        epoch: existing.0.epoch.saturating_add(1),
-        retired: existing.0.retired.clone(),
+
+    let mut endorsement = Endorsement {
+        target: DigestTarget {
+            catalog_id: store_rec.catalog_id().to_vec(),
+            domain: domain.clone(),
+            ns: ns.clone(),
+            key: catalog_key.clone(),
+            content_id,
+            closure_digest,
+        },
+        label_key: label_key.clone(),
+        label_value: label_value.clone(),
+        expires_at: Some(expires),
+        endorser: endorser_pub,
+        signature: Vec::new(),
     };
-    let saved = store
-        .cas_ref(&domain, &ref_name, Some(existing), fenced_rec, stamp)
-        .await?;
+    let pre = endorsement
+        .preimage()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    endorsement.signature = Ed25519StrictScheme
+        .sign(&endorser_seed, &pre)
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+
+    let endorsement_id = store.put_endorsement(&domain, &endorsement).await?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "ref": ref_name.render(),
-            "seq": saved.seq,
-            "epoch": saved.epoch,
+            "id": format_digest(&endorsement_id),
+            "ns": String::from_utf8_lossy(&ns),
+            "key": String::from_utf8_lossy(&catalog_key),
+            "target": format_digest(&content_id),
+            "label": format!(
+                "{}={}",
+                String::from_utf8_lossy(&label_key),
+                String::from_utf8_lossy(&label_value)
+            ),
+            "expires": expires,
         })
         .to_string())
     } else {
         Ok(format!(
-            "fenced {} to epoch {} (seq={})",
-            ref_name.render(),
-            saved.epoch,
-            saved.seq
+            "endorsed {} with {}={} (id={})",
+            format_digest(&content_id),
+            String::from_utf8_lossy(&label_key),
+            String::from_utf8_lossy(&label_value),
+            format_digest(&endorsement_id)
+        ))
+    }
+}
+
+pub(super) async fn cmd_recall_content(
+    inv: &Invocation,
+    pack_cache: &GatewayPackCache,
+) -> Result<String, CliError> {
+    cmd_recall_digest(inv, pack_cache, false).await
+}
+
+pub(super) async fn cmd_recall_payload(
+    inv: &Invocation,
+    pack_cache: &GatewayPackCache,
+) -> Result<String, CliError> {
+    cmd_recall_digest(inv, pack_cache, true).await
+}
+
+async fn cmd_recall_digest(
+    inv: &Invocation,
+    pack_cache: &GatewayPackCache,
+    unsigned_payload: bool,
+) -> Result<String, CliError> {
+    let raw_url = require_store_raw(inv)?;
+    let domain = selected_domain(inv)?;
+    let digest_raw = inv
+        .args
+        .first()
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing digest argument"))?;
+    let digest = parse_digest(digest_raw)
+        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid digest: {digest_raw}")))?;
+    let reason = inv
+        .flag_value("reason")
+        .unwrap_or("recalled")
+        .as_bytes()
+        .to_vec();
+    let global = inv.has_flag("global");
+    let now = SystemClock.realtime_secs();
+
+    let entry = RecallEntry {
+        target: if unsigned_payload {
+            RecallTarget::UnsignedPayload(digest)
+        } else {
+            RecallTarget::ContentDigest(digest)
+        },
+        reason,
+        recalled_at: now,
+    };
+
+    let creds = AuthCreds::from_invocation(inv)?;
+    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let recall_id = store.put_recall(&domain, &entry, None, global).await?;
+    let kind_label = if unsigned_payload {
+        "payload"
+    } else {
+        "content"
+    };
+
+    if inv.has_flag("json") {
+        Ok(json!({
+            "id": format_digest(&recall_id),
+            "kind": kind_label,
+            "target": format_digest(&digest),
+            "global": global,
+            "recalledAt": now,
+        })
+        .to_string())
+    } else {
+        Ok(format!(
+            "recalled {kind_label} {} (id={}, global={global})",
+            format_digest(&digest),
+            format_digest(&recall_id)
+        ))
+    }
+}
+
+pub(super) async fn cmd_recall_token(
+    inv: &Invocation,
+    pack_cache: &GatewayPackCache,
+) -> Result<String, CliError> {
+    let raw_url = require_store_raw(inv)?;
+    let domain = selected_domain(inv)?;
+    let token_id_raw = inv
+        .args
+        .first()
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing tokenId argument"))?;
+    let token_id = parse_digest(token_id_raw)
+        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid tokenId: {token_id_raw}")))?;
+    let root_path = inv
+        .flag_value("root-token")
+        .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --root-token"))?;
+    let root_bundle = read_token_bundle(Path::new(root_path))
+        .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
+    let computed_id = root_bundle
+        .token
+        .id()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    if computed_id != token_id {
+        return Err(CliError::new(
+            Failure::Refused,
+            format!(
+                "root token file id {} does not match tokenId {}",
+                format_digest(&computed_id),
+                format_digest(&token_id)
+            ),
+        ));
+    }
+
+    let token_expiry = match inv.flag_value("expires") {
+        Some(raw) => parse_number(raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --expires: {raw}")))?,
+        None => root_bundle.token.root.expiry,
+    };
+    let reason = inv
+        .flag_value("reason")
+        .unwrap_or("revoked")
+        .as_bytes()
+        .to_vec();
+    let global = inv.has_flag("global");
+    let now = SystemClock.realtime_secs();
+
+    let entry = RecallEntry {
+        target: RecallTarget::TokenId {
+            id: token_id,
+            token_expiry,
+        },
+        reason,
+        recalled_at: now,
+    };
+
+    let creds = AuthCreds::from_invocation(inv)?;
+    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let recall_id = store
+        .put_recall(&domain, &entry, Some(&root_bundle.token.root), global)
+        .await?;
+
+    if inv.has_flag("json") {
+        Ok(json!({
+            "id": format_digest(&recall_id),
+            "kind": "token",
+            "tokenId": format_digest(&token_id),
+            "tokenExpiry": token_expiry,
+            "global": global,
+            "recalledAt": now,
+        })
+        .to_string())
+    } else {
+        Ok(format!(
+            "recalled token {} (id={}, global={global})",
+            format_digest(&token_id),
+            format_digest(&recall_id)
         ))
     }
 }
@@ -747,35 +1158,83 @@ pub(super) async fn cmd_restore(
         .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
         .ok_or_else(|| CliError::new(Failure::NotFound, "STORE record not found"))?;
     let store_etag = current_store.etag;
-
-    let trash_entries = store
-        .list_prefix("gc/trash/")
-        .await
-        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-    let mut tombstones: Vec<(Domain, Digest, [u8; NONCE_BYTES])> = Vec::new();
-    for entry in trash_entries {
-        if let Ok(StoreKey::Tombstone { domain, id, nonce }) = StoreKey::parse(&entry.key) {
-            tombstones.push((domain, id, nonce));
-        }
-    }
-
-    let fresh = StoreRecord::new(
-        OsNonceSource
-            .next_nonce()
-            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?,
-    );
-    let plan = restore_plan(&fresh, 0, &tombstones)
+    let old_record = StoreRecord::decode(&current_store.value)
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
 
-    let mut tombstones_deleted = 0usize;
+    let mut targets = RestoreTargets::default();
+
+    for entry in store
+        .list_prefix("gc/trash/")
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        if let Ok(StoreKey::Tombstone { domain, id, nonce }) = StoreKey::parse(&entry.key) {
+            targets.tombstones.push((domain, id, nonce));
+        }
+    }
+    for entry in store
+        .list_prefix("gc/trash-wal/")
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        if let Ok(StoreKey::WalTombstone {
+            domain,
+            writer,
+            id,
+            nonce,
+        }) = StoreKey::parse(&entry.key)
+        {
+            targets.wal_tombstones.push((domain, writer, id, nonce));
+        }
+    }
+    for entry in store
+        .list_prefix("gc/trash-meta/")
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        if let Ok(StoreKey::MetaTombstone { domain, id }) = StoreKey::parse(&entry.key) {
+            targets.meta_tombstones.push((domain, id));
+        }
+    }
+    for entry in store
+        .list_prefix("gc/quarantine-wal/")
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        if let Ok(StoreKey::WalQuarantine {
+            domain,
+            writer,
+            seq,
+        }) = StoreKey::parse(&entry.key)
+        {
+            targets.wal_quarantines.push((domain, writer, seq));
+        }
+    }
+    let mut compact_domains = BTreeSet::new();
+    for entry in store
+        .list_prefix("")
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        if let Ok(CatalogKey::CompactLease { domain }) = CatalogKey::parse(&entry.key) {
+            compact_domains.insert(domain);
+        }
+    }
+    targets.compact_lease_domains = compact_domains.into_iter().collect();
+
+    let fresh_uuid = OsNonceSource
+        .next_nonce()
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+    let fresh = old_record.for_restore(fresh_uuid);
+    let plan = restore_raw_plan_from(&old_record, fresh_uuid, 0, &targets)
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+
+    let mut deleted_count = 0usize;
     for req in plan {
         match req {
-            RestoreRequest::Swap { key, value, .. } => {
-                let rendered = key
-                    .render()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+            RawRestoreRequest::Swap { key, value, .. } => {
                 match store
-                    .swap(&rendered, &store_etag, Bytes::from(value))
+                    .swap(&key, &store_etag, Bytes::from(value))
                     .await
                     .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
                 {
@@ -788,18 +1247,12 @@ pub(super) async fn cmd_restore(
                     }
                 }
             }
-            RestoreRequest::Delete { key } => {
-                let is_tombstone = matches!(key, StoreKey::Tombstone { .. });
-                let rendered = key
-                    .render()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+            RawRestoreRequest::Delete { key } => {
                 let _ = store
-                    .delete(&rendered)
+                    .delete(&key)
                     .await
                     .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-                if is_tombstone {
-                    tombstones_deleted += 1;
-                }
+                deleted_count += 1;
             }
         }
     }
@@ -808,13 +1261,16 @@ pub(super) async fn cmd_restore(
         Ok(json!({
             "restored": true,
             "newUuid": hex_encode(&fresh.uuid),
-            "tombstonesDeleted": tombstones_deleted,
+            "catalogId": hex_encode(&fresh.catalog_id()),
+            "keysDeleted": deleted_count,
         })
         .to_string())
     } else {
         Ok(format!(
-            "restored store (new uuid={}, deleted {tombstones_deleted} tombstones)",
-            hex_encode(&fresh.uuid)
+            "restored store: new uuid={}, catalog_id={}, deleted {} gc/lease/tombstone keys",
+            hex_encode(&fresh.uuid),
+            hex_encode(&fresh.catalog_id()),
+            deleted_count
         ))
     }
 }

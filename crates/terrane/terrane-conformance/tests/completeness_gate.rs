@@ -2,14 +2,14 @@
 //!
 //! Verifies that:
 //! 1. The union of suites tested across `pr3_vectors.rs` .. `pr10_vectors.rs`
-//!    equals 100% of `modelCommands` (all 62/62 commands) declared in
-//!    `formal/terrane/vectors/programs/table.expected.json`, with zero missing
-//!    suites and zero unknown or duplicate suites.
+//!    and `catalog_vectors.rs` equals 100% of `modelCommands` (all 65/65
+//!    commands) declared in `formal/terrane/vectors/programs/table.expected.json`,
+//!    with zero missing suites and zero unknown or duplicate suites.
 //! 2. Every directory under `formal/terrane/vectors/` is accounted for
-//!    (`62` model suites + `programs` = `63` directories).
+//!    (`65` model suites + `programs` = `66` directories).
 //! 3. Every `*.input.json` under `formal/terrane/vectors/*/` has an exact
-//!    matching `*.expected.json` (and vice versa), confirming all `597` model
-//!    vectors plus `programs/table` (`598` total) are present and covered.
+//!    matching `*.expected.json` (and vice versa), confirming all `861` model
+//!    vectors plus `programs/table` (`862` total) are present and covered.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -84,6 +84,8 @@ const PR9_SUITES: &[&str] = &[
 
 const PR10_SUITES: &[&str] = &["cli", "config", "procedure", "checkout", "shards"];
 
+const CATALOG_SUITES: &[&str] = &["wal", "multimap", "provenance", "catalog"];
+
 #[test]
 fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
     let root = vectors_root();
@@ -92,7 +94,8 @@ fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
         Err(err) => panic!("failed to load programs/table.expected.json: {err}"),
     };
 
-    // Build the exact union of suites tested across PR 3 .. PR 10 and assert no duplicates.
+    // Build the exact union of suites tested across all conformance test targets
+    // and assert no duplicates.
     let mut tested_suites: BTreeSet<String> = BTreeSet::new();
     for group in [
         PR3_SUITES,
@@ -103,11 +106,12 @@ fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
         PR8_SUITES,
         PR9_SUITES,
         PR10_SUITES,
+        CATALOG_SUITES,
     ] {
         for &suite in group {
             assert!(
                 tested_suites.insert(suite.to_owned()),
-                "duplicate suite `{suite}` across PR test files"
+                "duplicate suite `{suite}` across conformance test files"
             );
         }
     }
@@ -121,21 +125,21 @@ fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
         .collect();
     assert_eq!(
         model_commands.len(),
-        62,
-        "expected 62 modelCommands in table.expected.json"
+        65,
+        "expected 65 modelCommands in table.expected.json"
     );
 
     let missing: Vec<&String> = model_commands.difference(&tested_suites).collect();
     let unknown: Vec<&String> = tested_suites.difference(&model_commands).collect();
     assert!(
         missing.is_empty(),
-        "missing conformance suites from pr3..pr10: {missing:?}"
+        "missing conformance suites from conformance runners: {missing:?}"
     );
     assert!(
         unknown.is_empty(),
         "unknown conformance suites not in table.expected.json: {unknown:?}"
     );
-    assert_eq!(tested_suites.len(), 62);
+    assert_eq!(tested_suites.len(), 65);
 
     // Verify every program's declared vector list is a subset of tested_suites.
     for program in &table.programs {
@@ -169,6 +173,11 @@ fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
 
     let expected_dirs: BTreeSet<String> = table.commands.iter().cloned().collect();
     assert_eq!(
+        discovered_dirs.len(),
+        66,
+        "expected 66 directories (65 model suites + programs)"
+    );
+    assert_eq!(
         discovered_dirs, expected_dirs,
         "vector directories on disk must equal table.expected.json commands"
     );
@@ -187,11 +196,11 @@ fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
     }
 
     assert_eq!(
-        model_vector_count, 597,
-        "expected 597/597 model vectors across 62 suites"
+        model_vector_count, 861,
+        "expected 861/861 model vectors across 65 suites"
     );
     assert_eq!(
-        total_vector_count, 598,
-        "expected 598/598 total vectors (597 model + programs/table)"
+        total_vector_count, 862,
+        "expected 862/862 total vectors (861 model + programs/table)"
     );
 }

@@ -32,7 +32,6 @@
 
 use terrane_core::base::{Digest, valid_utf8_name};
 use terrane_core::ident::{hex_decode, hex_encode};
-use terrane_core::refs::RefName;
 
 use crate::domain::Domain;
 use crate::error::FormatError;
@@ -100,24 +99,6 @@ pub enum StoreKey {
         /// Per-upload 128-bit random nonce shared with the pack.
         nonce: [u8; NONCE_BYTES],
     },
-    /// Legacy `<domain>/refs/<ref name>`: mutable ref record (retired; rejected by `parse`).
-    #[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
-    Ref {
-        /// Owning disclosure domain.
-        domain: Domain,
-        /// Validated ref name (`heads/...`, `tags/...`, or `jobs/...`).
-        name: RefName,
-    },
-    /// Legacy `<domain>/logs/<ref name>/<seq>`: ref update log entry (retired; rejected by `parse`).
-    #[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
-    Log {
-        /// Owning disclosure domain.
-        domain: Domain,
-        /// Validated ref name.
-        name: RefName,
-        /// Monotonic ref sequence number (`0..=u64::MAX`).
-        seq: u64,
-    },
     /// `gc/lease`: the garbage collector lease record.
     Lease,
     /// `gc/trash/<domain>/<id>-<nonce>`: tombstone marking a pack for delayed deletion.
@@ -161,14 +142,11 @@ pub enum StoreKey {
 impl StoreKey {
     /// Returns whether this key is valid and can be rendered (`Terrane.Format.Keys.Key.valid`).
     #[must_use]
-    #[allow(deprecated)]
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Store | Self::Probe(_) | Self::Lease => true,
             Self::Pack { domain, .. }
             | Self::Index { domain, .. }
-            | Self::Ref { domain, .. }
-            | Self::Log { domain, .. }
             | Self::Tombstone { domain, .. }
             | Self::MetaTombstone { domain, .. } => domain.is_valid(),
             Self::WalTombstone { domain, writer, .. } => {
@@ -186,13 +164,10 @@ impl StoreKey {
     ///
     /// Returns `None` for [`Self::Probe`] alone.
     #[must_use]
-    #[allow(deprecated)]
     pub const fn key_class(&self) -> Option<KeyClass> {
         match self {
-            Self::Store | Self::Pack { .. } | Self::Index { .. } | Self::Log { .. } => {
-                Some(KeyClass::Immutable)
-            }
-            Self::Ref { .. } | Self::Lease => Some(KeyClass::Swap),
+            Self::Store | Self::Pack { .. } | Self::Index { .. } => Some(KeyClass::Immutable),
+            Self::Lease => Some(KeyClass::Swap),
             Self::Tombstone { .. }
             | Self::WalTombstone { .. }
             | Self::MetaTombstone { .. }
@@ -207,13 +182,9 @@ impl StoreKey {
     /// Returns `None` for `STORE`, `PROBE/<nonce>`, `gc/lease`, and all `gc/...`
     /// tombstone and quarantine keys.
     #[must_use]
-    #[allow(deprecated)]
     pub const fn domain(&self) -> Option<&Domain> {
         match self {
-            Self::Pack { domain, .. }
-            | Self::Index { domain, .. }
-            | Self::Ref { domain, .. }
-            | Self::Log { domain, .. } => Some(domain),
+            Self::Pack { domain, .. } | Self::Index { domain, .. } => Some(domain),
             Self::Store
             | Self::Probe(_)
             | Self::Lease
@@ -229,7 +200,6 @@ impl StoreKey {
     /// # Errors
     ///
     /// Returns [`FormatError::InvalidKey`] if [`Self::is_valid`] is `false`.
-    #[allow(deprecated)]
     pub fn render(&self) -> Result<String, FormatError> {
         if !self.is_valid() {
             return Err(FormatError::InvalidKey {
@@ -253,14 +223,6 @@ impl StoreKey {
                 let fan = &id_hex[..2];
                 let nonce_hex = hex_encode(nonce);
                 Ok(format!("{dom}/packs/{fan}/{id_hex}-{nonce_hex}.idx"))
-            }
-            Self::Ref { domain, name } => {
-                let dom = domain.render()?;
-                Ok(format!("{dom}/refs/{name}"))
-            }
-            Self::Log { domain, name, seq } => {
-                let dom = domain.render()?;
-                Ok(format!("{dom}/logs/{name}/{seq:020}"))
             }
             Self::Lease => Ok("gc/lease".to_owned()),
             Self::Tombstone { domain, id, nonce } => {
