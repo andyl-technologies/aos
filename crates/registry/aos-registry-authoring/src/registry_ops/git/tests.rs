@@ -168,7 +168,13 @@ fn commit_registry_paths_fails_before_staging_when_publish_lock_is_foreign() {
     let repo = tmp.path().join("repo");
     fs::create_dir(&repo).unwrap();
     init_test_transparency_repo(&repo);
-    fs::write(repo.join(".git").join("apr-publish.lock"), "pid=999999\n").unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(repo.join(".git").join("apr-publish.lock"))
+        .unwrap();
+    let _foreign_lock = aos_fs::FileLock::try_lock_exclusive(lock_file).unwrap();
     let registry_toml = repo.join("registry.toml");
     fs::write(&registry_toml, "[registry]\nname = \"test\"\n").unwrap();
 

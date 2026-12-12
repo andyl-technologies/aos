@@ -294,7 +294,7 @@ pub async fn create(
     validate_registry_name(name)?;
     let dir = config.scope.registries_path().join(name);
 
-    if dir.exists() {
+    if tokio::fs::try_exists(&dir).await? {
         bail!("registry '{name}' already exists at {}", dir.display());
     }
 
@@ -333,7 +333,9 @@ pub async fn create(
         return Ok(());
     }
 
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .with_context(|| format!("creating {}", dir.display()))?;
 
     printer.info(&format!("Initializing registry '{name}'..."));
 
@@ -344,7 +346,7 @@ pub async fn create(
     ensure_commit_identity(&dir)?;
 
     // Create initial directory structure.
-    std::fs::create_dir_all(dir.join("packages"))?;
+    tokio::fs::create_dir_all(dir.join("packages")).await?;
 
     // Write a default registry.toml.
     let registry_toml = format!(
@@ -353,7 +355,7 @@ name = "{name}"
 description = ""
 "#
     );
-    std::fs::write(dir.join("registry.toml"), &registry_toml)?;
+    tokio::fs::write(dir.join("registry.toml"), &registry_toml).await?;
     keys::write_keys_toml(&dir, &keys_toml)?;
 
     let signing_key = if key.is_some() || key_id.is_some() {

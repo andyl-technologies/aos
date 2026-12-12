@@ -20,6 +20,7 @@ use crate::registry_ops::config::{
 use crate::registry_ops::git::{
     current_git_head, git2_identity, is_bare_repo, log_commits, rev_parse_optional, status_entries,
 };
+use crate::registry_ops::lock::ReleaseLock;
 use crate::registry_ops::publish::{
     PublishRequest, RegistryPublishTarget, publish_to_registry_directory,
     validate_release_publish_metadata, validate_release_publish_signing_identity,
@@ -45,8 +46,6 @@ use aos_registry_client::security::{key_fingerprint, parse_signing_key};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
 use std::fs;
-use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Options controlling [`release_registry_tree`].
@@ -173,37 +172,6 @@ pub struct ReleaseReport {
     pub uploaded_files: Option<usize>,
     /// Bytes uploaded to the static origin, when uploads ran.
     pub uploaded_bytes: Option<u64>,
-}
-
-/// Exclusive on-disk lock (`.git/apr-release.lock`) serializing release
-/// publishers against one registry clone. The advisory lock is released by the
-/// operating system after interruption; the persistent file is only diagnostic.
-struct ReleaseLock {
-    _lock: aos_fs::FileLock,
-}
-
-impl ReleaseLock {
-    fn acquire(dir: &Path) -> Result<Self> {
-        let git_dir = objectstore::repo_git_dir(dir)?;
-        let path = git_dir.join("apr-release.lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| {
-                format!(
-                    "acquiring release lock {}; another publisher may be running",
-                    path.display()
-                )
-            })?;
-        let mut lock = aos_fs::FileLock::try_lock_exclusive(file)
-            .with_context(|| format!("another publisher holds {}", path.display()))?;
-        lock.file_mut().set_len(0)?;
-        writeln!(lock.file_mut(), "pid={}", std::process::id())
-            .with_context(|| format!("writing {}", path.display()))?;
-        Ok(Self { _lock: lock })
-    }
 }
 
 /// Parameters for [`release`].

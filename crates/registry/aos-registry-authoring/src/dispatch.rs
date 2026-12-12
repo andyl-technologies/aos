@@ -171,6 +171,54 @@ pub async fn run(
     }
 
     match command {
+        RegistryCommand::List
+        | RegistryCommand::Add { .. }
+        | RegistryCommand::Remove { .. }
+        | RegistryCommand::Enable { .. }
+        | RegistryCommand::Disable { .. }
+        | RegistryCommand::Create { .. } => dispatch_lifecycle(config, command, printer).await,
+
+        RegistryCommand::Trust { .. } | RegistryCommand::Keys { .. } => {
+            dispatch_keys(config, command, printer)
+        }
+
+        RegistryCommand::Publish(..)
+        | RegistryCommand::Unpublish { .. }
+        | RegistryCommand::Show { .. }
+        | RegistryCommand::Packages { .. }
+        | RegistryCommand::Verify { .. }
+        | RegistryCommand::Validate { .. } => dispatch_package(config, command, printer).await,
+
+        RegistryCommand::Diff { .. }
+        | RegistryCommand::Status { .. }
+        | RegistryCommand::Commit { .. }
+        | RegistryCommand::Log { .. }
+        | RegistryCommand::Branch { .. }
+        | RegistryCommand::Push { .. }
+        | RegistryCommand::Pull { .. }
+        | RegistryCommand::Merge { .. } => dispatch_workflow(config, command, printer).await,
+
+        RegistryCommand::Change { command } => dispatch_changes(config, command, printer).await,
+
+        RegistryCommand::Store { .. }
+        | RegistryCommand::Cache { .. }
+        | RegistryCommand::Origin { .. }
+        | RegistryCommand::Web { .. } => dispatch_store(config, command, dry_run, printer).await,
+
+        RegistryCommand::Release(..)
+        | RegistryCommand::Tag { .. }
+        | RegistryCommand::Sign { .. }
+        | RegistryCommand::Channel { .. }
+        | RegistryCommand::Stage { .. } => dispatch_release(config, command, printer).await,
+    }
+}
+
+async fn dispatch_lifecycle(
+    config: &config::ApmConfig,
+    command: &RegistryCommand,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
         RegistryCommand::List => registry_list(config, printer).await,
         RegistryCommand::Add {
             url,
@@ -209,8 +257,6 @@ pub async fn run(
         RegistryCommand::Disable { name } => {
             registry_set_enabled(config, name, false, printer).await
         }
-        RegistryCommand::Trust { command } => registry_ops::run_trust(config, command, printer),
-        RegistryCommand::Keys { command } => registry_ops::run_keys(config, command, printer),
         RegistryCommand::Create {
             name,
             remote,
@@ -236,59 +282,29 @@ pub async fn run(
             )
             .await
         }
-        RegistryCommand::Publish(args) => {
-            let crate::commands::RegistryPublishArgs {
-                store_path,
-                name,
-                version,
-                platform,
-                description,
-                homepage,
-                license,
-                maintainer,
-                sysroot,
-                previous,
-                source_drv,
-                image_payloads,
-                image_disks,
-                image_infos,
-                image_formats,
-                image_contract_schemas,
-                bless,
-                no_ca,
-                no_commit,
-                message,
-                key,
-                key_id,
-                registry,
-            } = args.as_ref();
-            let request = registry_ops::PublishRequest {
-                store_path,
-                name_override: name.as_deref(),
-                version_override: version.as_deref(),
-                platform_override: platform.as_deref(),
-                description: description.as_deref(),
-                homepage: homepage.as_deref(),
-                license: license.as_deref(),
-                maintainer: maintainer.as_deref(),
-                sysroot: *sysroot,
-                previous: previous.as_deref(),
-                source_drv: source_drv.as_deref(),
-                image_payload_paths: image_payloads,
-                image_disk_paths: image_disks,
-                image_info_paths: image_infos,
-                image_formats,
-                image_contract_schemas,
-                bless: *bless,
-                no_ca: *no_ca,
-                no_commit: *no_commit,
-                message: message.as_deref(),
-                key: key.as_deref(),
-                key_id: key_id.as_deref(),
-                registry: registry.as_deref(),
-            };
-            registry_ops::publish(config, &request, printer).await
-        }
+        _ => unreachable!("non-lifecycle command routed to dispatch_lifecycle"),
+    }
+}
+
+fn dispatch_keys(
+    config: &config::ApmConfig,
+    command: &RegistryCommand,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
+        RegistryCommand::Trust { command } => registry_ops::run_trust(config, command, printer),
+        RegistryCommand::Keys { command } => registry_ops::run_keys(config, command, printer),
+        _ => unreachable!("non-key command routed to dispatch_keys"),
+    }
+}
+
+async fn dispatch_package(
+    config: &config::ApmConfig,
+    command: &RegistryCommand,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
+        RegistryCommand::Publish(args) => dispatch_publish(config, args, printer).await,
         RegistryCommand::Unpublish {
             package,
             version,
@@ -359,11 +375,6 @@ pub async fn run(
             )
             .await
         }
-        RegistryCommand::Diff {
-            stat,
-            remote,
-            registry,
-        } => registry_ops::diff(config, *stat, *remote, registry.as_deref(), printer).await,
         RegistryCommand::Validate {
             package,
             platform,
@@ -382,6 +393,79 @@ pub async fn run(
             )
             .await
         }
+        _ => unreachable!("non-package command routed to dispatch_package"),
+    }
+}
+
+async fn dispatch_publish(
+    config: &config::ApmConfig,
+    args: &crate::commands::RegistryPublishArgs,
+    printer: &Printer,
+) -> Result<()> {
+    let crate::commands::RegistryPublishArgs {
+        store_path,
+        name,
+        version,
+        platform,
+        description,
+        homepage,
+        license,
+        maintainer,
+        sysroot,
+        previous,
+        source_drv,
+        image_payloads,
+        image_disks,
+        image_infos,
+        image_formats,
+        image_contract_schemas,
+        bless,
+        no_ca,
+        no_commit,
+        message,
+        key,
+        key_id,
+        registry,
+    } = args;
+    let request = registry_ops::PublishRequest {
+        store_path,
+        name_override: name.as_deref(),
+        version_override: version.as_deref(),
+        platform_override: platform.as_deref(),
+        description: description.as_deref(),
+        homepage: homepage.as_deref(),
+        license: license.as_deref(),
+        maintainer: maintainer.as_deref(),
+        sysroot: *sysroot,
+        previous: previous.as_deref(),
+        source_drv: source_drv.as_deref(),
+        image_payload_paths: image_payloads,
+        image_disk_paths: image_disks,
+        image_info_paths: image_infos,
+        image_formats,
+        image_contract_schemas,
+        bless: *bless,
+        no_ca: *no_ca,
+        no_commit: *no_commit,
+        message: message.as_deref(),
+        key: key.as_deref(),
+        key_id: key_id.as_deref(),
+        registry: registry.as_deref(),
+    };
+    registry_ops::publish(config, &request, printer).await
+}
+
+async fn dispatch_workflow(
+    config: &config::ApmConfig,
+    command: &RegistryCommand,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
+        RegistryCommand::Diff {
+            stat,
+            remote,
+            registry,
+        } => registry_ops::diff(config, *stat, *remote, registry.as_deref(), printer).await,
         RegistryCommand::Status { registry } => {
             registry_ops::status(config, registry.as_deref(), printer).await
         }
@@ -446,122 +530,46 @@ pub async fn run(
             )
             .await
         }
-        RegistryCommand::Channel { command } => {
-            registry_ops::run_channel(config, command, printer).await
-        }
-        RegistryCommand::Change { command } => {
-            registry_ops::run_change(config, command, printer).await
+        _ => unreachable!("non-workflow command routed to dispatch_workflow"),
+    }
+}
+
+async fn dispatch_changes(
+    config: &config::ApmConfig,
+    command: &ChangeCommand,
+    printer: &Printer,
+) -> Result<()> {
+    registry_ops::run_change(config, command, printer).await
+}
+
+async fn dispatch_store(
+    config: &config::ApmConfig,
+    command: &RegistryCommand,
+    dry_run: bool,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
+        RegistryCommand::Store { command } => {
+            registry_ops::run_store(config, command, printer).await
         }
         RegistryCommand::Cache { command } => {
             registry_ops::run_cache(config, command, dry_run, printer).await
-        }
-        RegistryCommand::Store { command } => {
-            registry_ops::run_store(config, command, printer).await
         }
         RegistryCommand::Origin { command } => {
             registry_ops::run_origin(config, command, printer).await
         }
         RegistryCommand::Web { command } => registry_ops::run_web(config, command, printer).await,
-        RegistryCommand::Stage { command } => {
-            registry_ops::run_stage(config, command, printer).await
-        }
-        RegistryCommand::Release(args) => {
-            let crate::commands::RegistryReleaseArgs {
-                semver,
-                stage,
-                stage_revision,
-                from_stage,
-                container_release,
-                container_signature_input,
-                container_layout,
-                container_repository,
-                store_path,
-                name,
-                version,
-                platform,
-                description,
-                homepage,
-                license,
-                maintainer,
-                sysroot,
-                previous,
-                source_drv,
-                image_payloads,
-                image_disks,
-                image_infos,
-                image_formats,
-                image_contract_schemas,
-                bless,
-                message,
-                channel,
-                init_channel,
-                count,
-                partitions,
-                key,
-                key_id,
-                rotate_from,
-                cache_key,
-                cache_url,
-                cache_priority,
-                no_skip,
-                upload_urls,
-                auth,
-                dry_run,
-                resume,
-                registry,
-                jobs,
-            } = args.as_ref();
-            registry_ops::release(
-                config,
-                &registry_ops::ReleaseRequest {
-                    semver,
-                    container_release: container_release.as_deref(),
-                    container_signature_input: container_signature_input.as_deref(),
-                    store_path: store_path.as_deref(),
-                    name: name.as_deref(),
-                    version_override: version.as_deref(),
-                    platform: platform.as_deref(),
-                    description: description.as_deref(),
-                    homepage: homepage.as_deref(),
-                    license: license.as_deref(),
-                    maintainer: maintainer.as_deref(),
-                    sysroot: *sysroot,
-                    previous: previous.as_deref(),
-                    source_drv: source_drv.as_deref(),
-                    image_payload_paths: image_payloads,
-                    image_disk_paths: image_disks,
-                    image_info_paths: image_infos,
-                    image_formats,
-                    image_contract_schemas,
-                    bless: *bless,
-                    message: message.as_deref(),
-                    channel: channel.as_deref(),
-                    init_channel: *init_channel,
-                    count: *count,
-                    partitions: partitions.as_deref(),
-                    key: key.as_deref(),
-                    key_id: key_id.as_deref(),
-                    rotate_from: rotate_from.as_deref(),
-                    cache_key: cache_key.as_deref(),
-                    cache_url: cache_url.as_deref(),
-                    cache_priority: *cache_priority,
-                    no_skip: *no_skip,
-                    upload_urls,
-                    auth,
-                    dry_run: *dry_run,
-                    resume: *resume,
-                    registry: registry.as_deref(),
-                    jobs: *jobs,
-                    container_layout: container_layout.as_deref(),
-                    container_repository: container_repository.as_deref(),
-                    stage: stage.as_deref(),
-                    stage_revision: *stage_revision,
-                    from_stage: from_stage.as_deref(),
-                },
-                printer,
-            )
-            .await
-        }
+        _ => unreachable!("non-store command routed to dispatch_store"),
+    }
+}
+
+async fn dispatch_release(
+    config: &config::ApmConfig,
+    command: &RegistryCommand,
+    printer: &Printer,
+) -> Result<()> {
+    match command {
+        RegistryCommand::Release(args) => dispatch_release_command(config, args, printer).await,
         RegistryCommand::Tag {
             name,
             message,
@@ -596,5 +604,114 @@ pub async fn run(
             )
             .await
         }
+        RegistryCommand::Channel { command } => {
+            registry_ops::run_channel(config, command, printer).await
+        }
+        RegistryCommand::Stage { command } => {
+            registry_ops::run_stage(config, command, printer).await
+        }
+        _ => unreachable!("non-release command routed to dispatch_release"),
     }
+}
+
+async fn dispatch_release_command(
+    config: &config::ApmConfig,
+    args: &crate::commands::RegistryReleaseArgs,
+    printer: &Printer,
+) -> Result<()> {
+    let crate::commands::RegistryReleaseArgs {
+        semver,
+        stage,
+        stage_revision,
+        from_stage,
+        container_release,
+        container_signature_input,
+        container_layout,
+        container_repository,
+        store_path,
+        name,
+        version,
+        platform,
+        description,
+        homepage,
+        license,
+        maintainer,
+        sysroot,
+        previous,
+        source_drv,
+        image_payloads,
+        image_disks,
+        image_infos,
+        image_formats,
+        image_contract_schemas,
+        bless,
+        message,
+        channel,
+        init_channel,
+        count,
+        partitions,
+        key,
+        key_id,
+        rotate_from,
+        cache_key,
+        cache_url,
+        cache_priority,
+        no_skip,
+        upload_urls,
+        auth,
+        dry_run,
+        resume,
+        registry,
+        jobs,
+    } = args;
+    registry_ops::release(
+        config,
+        &registry_ops::ReleaseRequest {
+            semver,
+            container_release: container_release.as_deref(),
+            container_signature_input: container_signature_input.as_deref(),
+            store_path: store_path.as_deref(),
+            name: name.as_deref(),
+            version_override: version.as_deref(),
+            platform: platform.as_deref(),
+            description: description.as_deref(),
+            homepage: homepage.as_deref(),
+            license: license.as_deref(),
+            maintainer: maintainer.as_deref(),
+            sysroot: *sysroot,
+            previous: previous.as_deref(),
+            source_drv: source_drv.as_deref(),
+            image_payload_paths: image_payloads,
+            image_disk_paths: image_disks,
+            image_info_paths: image_infos,
+            image_formats,
+            image_contract_schemas,
+            bless: *bless,
+            message: message.as_deref(),
+            channel: channel.as_deref(),
+            init_channel: *init_channel,
+            count: *count,
+            partitions: partitions.as_deref(),
+            key: key.as_deref(),
+            key_id: key_id.as_deref(),
+            rotate_from: rotate_from.as_deref(),
+            cache_key: cache_key.as_deref(),
+            cache_url: cache_url.as_deref(),
+            cache_priority: *cache_priority,
+            no_skip: *no_skip,
+            upload_urls,
+            auth,
+            dry_run: *dry_run,
+            resume: *resume,
+            registry: registry.as_deref(),
+            jobs: *jobs,
+            container_layout: container_layout.as_deref(),
+            container_repository: container_repository.as_deref(),
+            stage: stage.as_deref(),
+            stage_revision: *stage_revision,
+            from_stage: from_stage.as_deref(),
+        },
+        printer,
+    )
+    .await
 }

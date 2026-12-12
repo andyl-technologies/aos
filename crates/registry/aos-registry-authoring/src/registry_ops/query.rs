@@ -16,6 +16,23 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::store::StoreMap;
 use aos_registry_format::consumer::validate_package_name;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_package_toml_async(path: PathBuf) -> Result<String> {
+    tokio::task::spawn_blocking(move || read_package_toml_sync(&path))
+        .await
+        .context("package TOML reader worker panicked")?
+}
+
+fn read_package_toml_sync(path: &Path) -> Result<String> {
+    aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))
+}
 
 /// Parameters for [`unpublish`].
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +108,7 @@ pub async fn unpublish(
         .join(&letter)
         .join(format!("{package}.toml"));
 
-    if !toml_path.exists() {
+    if !tokio::fs::try_exists(&toml_path).await? {
         bail!("package '{package}' not found in registry");
     }
 
@@ -121,17 +138,13 @@ pub async fn unpublish(
     let mut status = "updated";
     if version.is_none() && platform.is_none() {
         // Remove the entire file.
-        std::fs::remove_file(&toml_path)?;
+        tokio::fs::remove_file(&toml_path).await?;
         package_file_removed = true;
         status = "removed";
         printer.info(&format!("Removed package '{package}' entirely."));
     } else {
         // Parse and selectively remove.
-        const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
-        let content = aos_fs::read_regular_to_string(
-            &toml_path,
-            aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
-        )?;
+        let content = read_package_toml_async(toml_path.clone()).await?;
         let mut toml_val: toml::Value = toml::from_str(&content)?;
 
         if let Some(versions) = toml_val.get_mut("versions").and_then(|v| v.as_array_mut()) {
@@ -193,7 +206,7 @@ pub async fn unpublish(
             }
 
             if versions.is_empty() {
-                std::fs::remove_file(&toml_path)?;
+                tokio::fs::remove_file(&toml_path).await?;
                 package_file_removed = true;
                 status = "removed";
                 printer.info(&format!(
@@ -201,11 +214,16 @@ pub async fn unpublish(
                 ));
             } else {
                 let rendered = toml::to_string_pretty(&toml_val)?;
-                aos_fs::write_atomic(
-                    &toml_path,
-                    rendered.as_bytes(),
-                    aos_fs::AtomicWriteOptions::new().mode(0o644),
-                )?;
+                let write_path = toml_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    aos_fs::write_atomic(
+                        &write_path,
+                        rendered.as_bytes(),
+                        aos_fs::AtomicWriteOptions::new().mode(0o644),
+                    )
+                })
+                .await
+                .context("package TOML writer worker panicked")??;
                 printer.info(&format!("Updated package '{package}'."));
             }
         }
@@ -353,11 +371,11 @@ pub async fn show(
         .join(&letter)
         .join(format!("{package}.toml"));
 
-    if !toml_path.exists() {
+    if !tokio::fs::try_exists(&toml_path).await? {
         bail!("package '{package}' not found in registry");
     }
 
-    let content = std::fs::read_to_string(&toml_path)?;
+    let content = read_package_toml_async(toml_path).await?;
     let toml_val: toml::Value = toml::from_str(&content)?;
     let selected_versions = selected_package_versions(&toml_val, version)?;
 
@@ -465,43 +483,21 @@ pub async fn packages(
 ) -> Result<()> {
     let dir = registry_dir(config, registry)?;
     let packages_dir = dir.join("packages");
+    let platform_owned = platform.map(ToString::to_string);
 
-    if !packages_dir.is_dir() {
+    let Some(pkgs) = tokio::task::spawn_blocking(move || {
+        scan_registry_packages(&packages_dir, platform_owned.as_deref(), outdated)
+    })
+    .await
+    .context("package listing worker panicked")??
+    else {
         if printer.mode() == OutputMode::Json {
             printer.json(&serde_json::json!([]));
             return Ok(());
         }
         printer.info("No packages found.");
         return Ok(());
-    }
-
-    let mut pkgs = Vec::new();
-    for letter_entry in std::fs::read_dir(&packages_dir)?.flatten() {
-        if !letter_entry.path().is_dir() {
-            continue;
-        }
-        for entry in std::fs::read_dir(letter_entry.path())?.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "toml") {
-                let content = std::fs::read_to_string(&path)?;
-                let name = aos_registry_client::registry::parse::validate_package_file_layout(
-                    &path, &content,
-                )
-                .with_context(|| format!("validating {}", path.display()))?;
-                let toml_val: toml::Value = toml::from_str(&content)?;
-                let versions = matching_package_versions(&toml_val, platform);
-                if outdated && versions.len() < 2 {
-                    continue;
-                }
-                let Some(version) = latest_version_string(&versions) else {
-                    continue;
-                };
-                pkgs.push((name, version));
-            }
-        }
-    }
-
-    pkgs.sort();
+    };
 
     if printer.mode() == OutputMode::Json {
         let packages_json = pkgs
@@ -529,6 +525,45 @@ pub async fn packages(
     Ok(())
 }
 
+fn scan_registry_packages(
+    packages_dir: &Path,
+    platform: Option<&str>,
+    outdated: bool,
+) -> Result<Option<Vec<(String, String)>>> {
+    if !packages_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let mut pkgs = Vec::new();
+    for letter_entry in std::fs::read_dir(packages_dir)?.flatten() {
+        if !letter_entry.path().is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(letter_entry.path())?.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let content = read_package_toml_sync(&path)?;
+                let name = aos_registry_client::registry::parse::validate_package_file_layout(
+                    &path, &content,
+                )
+                .with_context(|| format!("validating {}", path.display()))?;
+                let toml_val: toml::Value = toml::from_str(&content)?;
+                let versions = matching_package_versions(&toml_val, platform);
+                if outdated && versions.len() < 2 {
+                    continue;
+                }
+                let Some(version) = latest_version_string(&versions) else {
+                    continue;
+                };
+                pkgs.push((name, version));
+            }
+        }
+    }
+
+    pkgs.sort();
+    Ok(Some(pkgs))
+}
+
 /// One published store path discovered while scanning package TOMLs for
 /// `apr verify`.
 #[derive(Debug, Clone)]
@@ -536,6 +571,113 @@ struct RegistryVerifyStoreEntry {
     store_hash: String,
     store_path: String,
     package_name: String,
+}
+
+/// Diagnostic emitted while scanning package TOMLs during `apr verify`.
+enum VerifyDiagnostic {
+    Warning(String),
+    Error(String),
+}
+
+/// Result of scanning package TOML files for `apr verify`.
+struct VerifyPackageScan {
+    checked: u32,
+    errors: u32,
+    matched_package_filter: bool,
+    store_entries: Vec<RegistryVerifyStoreEntry>,
+    diagnostics: Vec<VerifyDiagnostic>,
+}
+
+fn scan_registry_packages_for_verify(
+    packages_dir: &Path,
+    package: Option<&str>,
+) -> Result<VerifyPackageScan> {
+    let mut scan = VerifyPackageScan {
+        checked: 0,
+        errors: 0,
+        matched_package_filter: package.is_none(),
+        store_entries: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+
+    if !packages_dir.is_dir() {
+        return Ok(scan);
+    }
+
+    for letter_entry in std::fs::read_dir(packages_dir)?.flatten() {
+        if !letter_entry.path().is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(letter_entry.path())?.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let path_matches_filter = match package {
+                    Some(filter) => path.file_stem().and_then(|stem| stem.to_str()) == Some(filter),
+                    None => true,
+                };
+                if !path_matches_filter {
+                    continue;
+                }
+                scan.matched_package_filter = true;
+                scan.checked += 1;
+                let content = read_package_toml_sync(&path)?;
+                match toml::from_str::<toml::Value>(&content) {
+                    Ok(val) => {
+                        if val.get("package").is_none() {
+                            scan.diagnostics.push(VerifyDiagnostic::Warning(format!(
+                                "{}: missing [package] section",
+                                path.display()
+                            )));
+                            scan.errors += 1;
+                            continue;
+                        }
+                        let pkg_name =
+                            match aos_registry_client::registry::parse::validate_package_file_layout(
+                                &path, &content,
+                            ) {
+                                Ok(name) => name,
+                                Err(e) => {
+                                    scan.diagnostics.push(VerifyDiagnostic::Warning(format!(
+                                        "{}: {e}",
+                                        path.display()
+                                    )));
+                                    scan.errors += 1;
+                                    continue;
+                                }
+                            };
+                        // Extract store hashes from all version/platform entries.
+                        if let Some(versions) = val.get("versions").and_then(|v| v.as_array()) {
+                            for ver in versions {
+                                if let Some(platforms) =
+                                    ver.get("platforms").and_then(|p| p.as_table())
+                                {
+                                    for (_plat, plat_val) in platforms {
+                                        if let Some(sp) =
+                                            plat_val.get("store_path").and_then(|s| s.as_str())
+                                        {
+                                            let hash = extract_hash(sp).to_string();
+                                            scan.store_entries.push(RegistryVerifyStoreEntry {
+                                                store_hash: hash,
+                                                store_path: sp.to_string(),
+                                                package_name: pkg_name.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        scan.diagnostics
+                            .push(VerifyDiagnostic::Error(format!("{}: {e}", path.display())));
+                        scan.errors += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(scan)
 }
 
 /// `apr verify` — checks registry-internal metadata consistency.
@@ -567,90 +709,27 @@ pub async fn verify(
         validate_package_name(package)?;
     }
 
-    let mut errors = 0u32;
-    let mut checked = 0u32;
-    let mut repaired = 0u32;
+    let package_owned = package.map(ToString::to_string);
+    let scan = tokio::task::spawn_blocking(move || {
+        scan_registry_packages_for_verify(&packages_dir, package_owned.as_deref())
+    })
+    .await
+    .context("package verification worker panicked")??;
 
-    // Collect all store path hashes from package TOMLs.
-    let mut all_store_entries: Vec<RegistryVerifyStoreEntry> = Vec::new();
-    let mut matched_package_filter = package.is_none();
-
-    // Verify package TOML files.
-    if packages_dir.is_dir() {
-        for letter_entry in std::fs::read_dir(&packages_dir)?.flatten() {
-            if !letter_entry.path().is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(letter_entry.path())?.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "toml") {
-                    let path_matches_filter = match package {
-                        Some(filter) => {
-                            path.file_stem().and_then(|stem| stem.to_str()) == Some(filter)
-                        }
-                        None => true,
-                    };
-                    if !path_matches_filter {
-                        continue;
-                    }
-                    matched_package_filter = true;
-                    checked += 1;
-                    let content = std::fs::read_to_string(&path)?;
-                    match toml::from_str::<toml::Value>(&content) {
-                        Ok(val) => {
-                            if val.get("package").is_none() {
-                                printer.warning(&format!(
-                                    "{}: missing [package] section",
-                                    path.display()
-                                ));
-                                errors += 1;
-                                continue;
-                            }
-                            let pkg_name =
-                                match aos_registry_client::registry::parse::validate_package_file_layout(
-                                    &path, &content,
-                                ) {
-                                    Ok(name) => name,
-                                    Err(e) => {
-                                        printer.warning(&format!("{}: {e}", path.display()));
-                                        errors += 1;
-                                        continue;
-                                    }
-                                };
-                            // Extract store hashes from all version/platform entries.
-                            if let Some(versions) = val.get("versions").and_then(|v| v.as_array()) {
-                                for ver in versions {
-                                    if let Some(platforms) =
-                                        ver.get("platforms").and_then(|p| p.as_table())
-                                    {
-                                        for (_plat, plat_val) in platforms {
-                                            if let Some(sp) =
-                                                plat_val.get("store_path").and_then(|s| s.as_str())
-                                            {
-                                                let hash = extract_hash(sp).to_string();
-                                                all_store_entries.push(RegistryVerifyStoreEntry {
-                                                    store_hash: hash.clone(),
-                                                    store_path: sp.to_string(),
-                                                    package_name: pkg_name.clone(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            printer.error(&format!("{}: {e}", path.display()));
-                            errors += 1;
-                        }
-                    }
-                }
-            }
+    for diagnostic in &scan.diagnostics {
+        match diagnostic {
+            VerifyDiagnostic::Warning(msg) => printer.warning(msg),
+            VerifyDiagnostic::Error(msg) => printer.error(msg),
         }
     }
 
+    let mut errors = scan.errors;
+    let checked = scan.checked;
+    let mut repaired = 0u32;
+    let all_store_entries = scan.store_entries;
+
     if let Some(filter) = package
-        && !matched_package_filter
+        && !scan.matched_package_filter
     {
         bail!("package '{filter}' not found in registry");
     }
@@ -688,7 +767,11 @@ pub async fn verify(
     // The store/ realisation graph, for coverage checks below. A
     // malformed graph is an error; an absent one downgrades to a warning
     // (legacy registry - consumers fall back to unauthenticated narinfo).
-    let store_graph = match StoreMap::load(&dir) {
+    let store_dir = dir.clone();
+    let store_graph_result = tokio::task::spawn_blocking(move || StoreMap::load(&store_dir))
+        .await
+        .context("store graph loader worker panicked")?;
+    let store_graph = match store_graph_result {
         Ok(map) => {
             if !map.is_present() {
                 printer.warning(
