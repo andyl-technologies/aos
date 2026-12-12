@@ -33,7 +33,7 @@ use super::verify::{
     SecureDestination, SecureImageSink, same_origin, validate_cache_url, validate_download_url,
     validate_filename, validate_sha256,
 };
-use super::{format_duration, human_bytes};
+use aos_core::fmt::{format_bytes_iec, format_duration_compact};
 
 pub(super) async fn download(args: &ImageDownloadArgs, printer: &Printer) -> Result<()> {
     let activity = printer.activity(&format!(
@@ -335,7 +335,7 @@ async fn download_image_bytes(
                 Err(CliError::Interrupted {
                     message: format!(
                         "download paused at {}; partial saved at {}; run the same command to resume",
-                        human_bytes(sink.position()?),
+                        format_bytes_iec(sink.position()?),
                         partial.display(),
                     ),
                 }
@@ -382,7 +382,11 @@ impl TransferObserver for ImageTransferObserver<'_> {
     }
 }
 
-pub(super) fn existing_final_matches(output: &Path, image: &SystemImage, printer: &Printer) -> Result<bool> {
+pub(super) fn existing_final_matches(
+    output: &Path,
+    image: &SystemImage,
+    printer: &Printer,
+) -> Result<bool> {
     let metadata = match fs::symlink_metadata(output) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -396,8 +400,8 @@ pub(super) fn existing_final_matches(output: &Path, image: &SystemImage, printer
     if metadata.len() != image.byte_size {
         bail!(
             "final image destination already exists but has size {}, expected {}; choose another --output or remove it explicitly",
-            human_bytes(metadata.len()),
-            human_bytes(image.byte_size),
+            format_bytes_iec(metadata.len()),
+            format_bytes_iec(image.byte_size),
         );
     }
 
@@ -432,7 +436,7 @@ fn print_download_summary(image: &SystemImage, output: &Path, printer: &Printer)
         "  {} · {} · {}",
         image.architecture,
         image.format,
-        human_bytes(image.byte_size),
+        format_bytes_iec(image.byte_size),
     ));
     printer.plain(&format!("  -> {}", absolute_path(output)?.display()));
     if image.boot_verification != "verified" {
@@ -477,8 +481,8 @@ fn print_download_result(
     printer.success(&format!(
         "{verb} {} · {} in {}",
         output.display(),
-        human_bytes(image.byte_size),
-        format_duration(elapsed),
+        format_bytes_iec(image.byte_size),
+        format_duration_compact(elapsed),
     ));
     printer.plain(&format!(
         "  Verified release · sha256:{}...",
@@ -487,7 +491,6 @@ fn print_download_result(
     println!("{}", path.display());
     Ok(())
 }
-
 
 pub(super) fn partial_path(output: &Path) -> Result<PathBuf> {
     let filename = output
@@ -732,4 +735,3 @@ mod tests {
         Ok(())
     }
 }
-

@@ -12,11 +12,9 @@ use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 use aos_proc::ProcessGroupGuard;
-use sha2::{Digest as _, Sha256};
 
 use crate::env::{aos_management_nix_env, aos_nix_env};
 
-const HASH_BUF_SIZE: usize = 64 * 1024;
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Default argv byte budget when batching store paths for `nix-store`.
@@ -153,10 +151,12 @@ struct ManagedChild {
 
 impl ManagedChild {
     fn spawn(command: &mut Command, description: &str) -> Result<Self> {
-        let mut guard = ProcessGroupGuard::spawn(command)
-            .with_context(|| format!("spawning {description}"))?;
+        let mut guard =
+            ProcessGroupGuard::spawn(command).with_context(|| format!("spawning {description}"))?;
         let stderr_reader = guard.take_stderr().map(|mut stderr| {
-            thread::spawn(move || aos_core::io::read_bounded_draining(&mut stderr, MAX_STDERR_BYTES))
+            thread::spawn(move || {
+                aos_core::io::read_bounded_draining(&mut stderr, MAX_STDERR_BYTES)
+            })
         });
         Ok(Self {
             guard: Some(guard),
@@ -174,11 +174,13 @@ impl ManagedChild {
         };
         let status = guard.wait().context("waiting for managed child process")?;
         let stderr_bytes = match self.stderr_reader.take() {
-            Some(handle) => handle
-                .join()
-                .map_err(|_| anyhow::anyhow!("managed child stderr drainer panicked"))?
-                .context("draining managed child stderr")?
-                .0,
+            Some(handle) => {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("managed child stderr drainer panicked"))?
+                    .context("draining managed child stderr")?
+                    .0
+            }
             None => Vec::new(),
         };
         Ok((status, String::from_utf8_lossy(&stderr_bytes).into_owned()))
@@ -293,8 +295,10 @@ impl NarDumpPipeline {
     pub fn spawn_stdout(self) -> Result<NarDumpStream> {
         let mut command = self.base_command();
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut managed =
-            ManagedChild::spawn(&mut command, &format!("nix-store --dump {}", self.store_path))?;
+        let mut managed = ManagedChild::spawn(
+            &mut command,
+            &format!("nix-store --dump {}", self.store_path),
+        )?;
         let stdout = managed
             .take_stdout()
             .context("nix-store --dump produced no stdout")?;
@@ -314,24 +318,10 @@ impl NarDumpPipeline {
     /// status fails.
     pub fn dump_and_hash(self) -> Result<(String, u64)> {
         let mut stream = self.spawn_stdout()?;
-        let mut hasher = Sha256::new();
-        let mut total = 0_u64;
-        let mut buffer = [0_u8; HASH_BUF_SIZE];
-        loop {
-            let count = stream
-                .read(&mut buffer)
-                .context("reading nix-store --dump stream for hashing")?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-            total = total
-                .checked_add(count as u64)
-                .context("NAR byte length overflow")?;
-        }
+        let (total, digest) = aos_core::digest::Sha256Digest::from_reader_counted(&mut stream)
+            .context("reading nix-store --dump stream for hashing")?;
         stream.finish()?;
-        let digest = aos_core::digest::encode_hex(&hasher.finalize());
-        Ok((format!("sha256:{digest}"), total))
+        Ok((digest.to_string(), total))
     }
 
     /// Dumps and compresses the store path according to `compression`,

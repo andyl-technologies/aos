@@ -8,7 +8,7 @@ use console::Style;
 use indicatif::MultiProgress;
 use serde::Serialize;
 
-use super::format::format_table;
+use super::format::format_styled_table;
 use super::progress::{ActivityProgress, ItemProgress, TransferProgress};
 
 /// Determines how the CLI renders output.
@@ -273,7 +273,7 @@ impl Printer {
         if matches!(self.mode, OutputMode::Quiet | OutputMode::Json) {
             return;
         }
-        for line in format_table(headers, rows, &self.style_bold) {
+        for line in format_styled_table(headers, rows, Some(&self.style_bold)) {
             self.write_human(line);
         }
     }

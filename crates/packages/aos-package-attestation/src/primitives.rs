@@ -7,9 +7,9 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use aos_core::digest::{Sha256Digest, decode_lower_hex_array, encode_hex, is_lower_hex_len};
 use aos_fs::{AtomicWriteOptions, write_atomic};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Schema identifier for canonical native generation-attestation records.
 pub const GENERATION_SCHEMA: &str = "aos.package.generation-attestation";
@@ -149,7 +149,7 @@ pub fn remove_file_durable_if_exists(path: &Path) -> Result<()> {
 pub fn read_hex(path: &Path) -> Result<String> {
     std::fs::read(path)
         .with_context(|| format!("reading {}", path.display()))
-        .map(hex::encode)
+        .map(|bytes| encode_hex(&bytes))
 }
 
 /// Serializes `record` as canonical JSON and atomically publishes it at `path`.
@@ -167,9 +167,7 @@ pub fn write_canonical_json_atomic<T: Serialize>(path: &Path, record: &T) -> Res
 /// Returns whether `s` is a canonical 64-character lowercase SHA-256 dm-verity root hash.
 #[must_use]
 pub fn is_verity_roothash(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    is_lower_hex_len(s, 64)
 }
 
 /// Computes the expected SHA-256 PCR 15 value after optional baseline, prior
@@ -185,30 +183,25 @@ pub fn expected_app_pcr_after(
     digest: &[u8; 32],
 ) -> Result<String> {
     let mut pcr = match baseline {
-        Some(value) => hex::decode(strip_sha256(value))
-            .with_context(|| format!("decoding PCR 15 baseline {value:?}"))?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("PCR 15 baseline is not SHA-256"))?,
+        Some(value) => decode_lower_hex_array::<32>(&strip_sha256(value).to_ascii_lowercase())
+            .with_context(|| format!("decoding PCR 15 baseline {value:?}"))?,
         None => [0_u8; 32],
     };
     for event in prior {
-        let decoded = hex::decode(strip_sha256(event))
+        let event = decode_lower_hex_array::<32>(&strip_sha256(event).to_ascii_lowercase())
             .with_context(|| format!("decoding prior PCR 15 event digest {event:?}"))?;
-        let event: [u8; 32] = decoded
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("prior PCR 15 event digest is not SHA-256"))?;
         pcr = extend_app_pcr(&pcr, &event);
     }
-    Ok(hex::encode(extend_app_pcr(&pcr, digest)))
+    Ok(encode_hex(&extend_app_pcr(&pcr, digest)))
 }
 
 /// Extends a 32-byte SHA-256 PCR register with `digest`.
 #[must_use]
 pub fn extend_app_pcr(pcr: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(*pcr);
-    hasher.update(digest);
-    hasher.finalize().into()
+    let mut combined = [0_u8; 64];
+    combined[..32].copy_from_slice(pcr);
+    combined[32..].copy_from_slice(digest);
+    *Sha256Digest::of_bytes(combined).as_bytes()
 }
 
 /// Strips a leading `sha256:` or `sha256-` prefix from a hex digest string.

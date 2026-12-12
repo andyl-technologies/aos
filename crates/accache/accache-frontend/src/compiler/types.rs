@@ -1,3 +1,5 @@
+//! Language classification, color-mode settings, and top-level parse outcomes.
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,8 +15,6 @@
 // limitations under the License.
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
-
-//! Language classification, color-mode settings, and top-level parse outcomes.
 
 use std::path::Path;
 
@@ -135,7 +135,7 @@ impl Language {
             Language::Cxx => Some("c++"),
             Language::CxxHeader => Some("c++-header"),
             Language::CxxPreprocessed => Some("c++-cpp-output"),
-            Language::Rust => None, // Let the compiler decide
+            Language::Rust => None,          // Let the compiler decide
             Language::GenericHeader => None, // Let the compiler decide
             Language::CxxModule => Some("c++-module"),
         }

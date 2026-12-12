@@ -10,7 +10,7 @@
 //! than raw JSON dumps.
 
 use anyhow::Result;
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{Printer, format_table};
 use serde::Serialize;
 
 /// Version of the stable JSON envelope emitted by every `aos hub` command.
@@ -292,50 +292,6 @@ pub(super) const fn topology_message_kind<T: HubCliResponse>() -> &'static str {
     T::CLI_KIND
 }
 
-/// Formats an aligned plain-text table from headers and rows.
-pub(super) fn format_aligned_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
-    let mut widths = headers
-        .iter()
-        .map(|header| header.len())
-        .collect::<Vec<_>>();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate() {
-            if let Some(width) = widths.get_mut(index) {
-                *width = (*width).max(cell.len());
-            }
-        }
-    }
-
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(format_table_row(
-        &headers
-            .iter()
-            .map(|header| (*header).to_string())
-            .collect::<Vec<_>>(),
-        &widths,
-    ));
-    for row in rows {
-        lines.push(format_table_row(row, &widths));
-    }
-    lines
-}
-
-fn format_table_row(cells: &[String], widths: &[usize]) -> String {
-    let mut line = String::new();
-    for (index, cell) in cells.iter().enumerate() {
-        if index > 0 {
-            line.push_str("  ");
-        }
-        let width = widths.get(index).copied().unwrap_or(0);
-        if index + 1 == cells.len() {
-            line.push_str(cell);
-        } else {
-            line.push_str(&format!("{cell:<width$}"));
-        }
-    }
-    line
-}
-
 /// Prints one generated Connect response in stable CLI form.
 ///
 /// Under `--json`, emits the stable `aos.hub.cli/v1` envelope unchanged. In
@@ -536,7 +492,7 @@ fn format_list_response(
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
-            lines.extend(format_aligned_table(&header_refs, &rows));
+            lines.extend(format_table(&header_refs, &rows));
             append_pagination_footer(outer, &mut lines);
             return lines;
         }

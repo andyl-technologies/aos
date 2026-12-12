@@ -7,10 +7,10 @@ mod verify;
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
+use aos_core::fmt::format_bytes_iec;
 use aos_hub_client::hub_types::SystemImage;
 
 use crate::cli::{ImageCommand, ImageSelectionArgs};
@@ -19,7 +19,6 @@ use crate::error::CliError;
 use self::discovery::{DEFAULT_DISCOVERY_RETRIES, hub_token, request_images, resolve_image};
 use self::download::download;
 use self::verify::reject_insecure_bearer;
-
 
 /// Runs an `aos image` command.
 ///
@@ -135,7 +134,6 @@ pub(super) fn validate_output_path(output: &Path) -> Result<()> {
     Ok(())
 }
 
-
 fn print_image_table(images: &[SystemImage], printer: &Printer) {
     printer.header(&format!(
         "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<12} {:<10}",
@@ -148,7 +146,7 @@ fn print_image_table(images: &[SystemImage], printer: &Printer) {
             image.architecture,
             image.format,
             image.compatible_targets.join(","),
-            human_bytes(image.byte_size),
+            format_bytes_iec(image.byte_size),
             image.release_verification,
             image.boot_verification,
         ));
@@ -160,31 +158,20 @@ fn print_image_details(image: &SystemImage, printer: &Printer) {
     printer.kv("Architecture", &image.architecture);
     printer.kv("Format", &image.format);
     printer.kv("Targets", &image.compatible_targets.join(", "));
-    printer.kv("Download size", &human_bytes(image.byte_size));
+    printer.kv("Download size", &format_bytes_iec(image.byte_size));
     printer.kv("Release signature", &image.release_verification);
     printer.kv("Boot payload", &image.boot_verification);
     printer.kv("SHA-256", &image.sha256);
     if !image.store_path.is_empty() {
         printer.kv("Store path", &image.store_path);
         printer.kv("NAR hash", &image.nar_hash);
-        printer.kv("NAR size", &human_bytes(image.nar_size));
+        printer.kv("NAR size", &format_bytes_iec(image.nar_size));
         if let Some(cache) = image.cache_urls.first() {
             printer.kv("Cache", cache);
         }
     }
     printer.kv("Filename", &image.filename);
 }
-
-
-pub(super) fn human_bytes(bytes: u64) -> String {
-    aos_core::fmt::format_bytes_iec(bytes)
-}
-
-pub(super) fn format_duration(duration: Duration) -> String {
-    aos_core::fmt::format_duration_compact(duration)
-}
-
-/// Descriptor-relative destination state for resumable, atomic downloads.
 
 #[cfg(test)]
 mod tests {

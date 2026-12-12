@@ -7,10 +7,14 @@
 mod c;
 mod dependencies;
 mod llvm;
+mod response_file;
 mod rust;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use rust::bypass_output_directory;
 
+use self::response_file::{RustArgfileFlags, response_inputs};
 use crate::{
     backend::safe_output,
     model::{DynamicOutputs, Manifest, command, fingerprint, hash},
@@ -156,7 +160,7 @@ fn parsed<T>(decision: CompilerArguments<T>) -> Result<T> {
     }
 }
 
-fn strings(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>> {
+pub(super) fn strings(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>> {
     args.into_iter()
         .map(|arg| {
             arg.into_string()
@@ -525,89 +529,6 @@ fn has_assembler_file_directive(bytes: &[u8]) -> bool {
         })
 }
 
-#[derive(Default)]
-struct RustArgfileFlags {
-    shell_argfiles: bool,
-    next_is_unstable_option: bool,
-}
-
-impl RustArgfileFlags {
-    fn observe(&mut self, argument: &str) {
-        if self.next_is_unstable_option {
-            self.shell_argfiles |= argument == "shell-argfiles";
-            self.next_is_unstable_option = false;
-        } else if argument == "-Z" {
-            self.next_is_unstable_option = true;
-        } else {
-            self.shell_argfiles |= argument == "-Zshell-argfiles";
-        }
-    }
-}
-
-fn response_inputs(
-    args: &[String],
-    rust: bool,
-    inputs: &mut BTreeSet<PathBuf>,
-    active: &mut BTreeSet<PathBuf>,
-    rust_flags: &mut RustArgfileFlags,
-    depth: usize,
-) -> Result<(Vec<String>, bool)> {
-    ensure!(depth < 64, "response-file nesting limit exceeded");
-    let mut expanded = Vec::new();
-    let mut nested_response = false;
-    for arg in args {
-        if rust
-            && rust_flags.shell_argfiles
-            && let Some(path) = arg.strip_prefix("@shell:")
-        {
-            // rustc treats tokens from any argfile as literal. Restrict the
-            // shell form to the top level so sccache's recursive expansion
-            // of ordinary @files cannot change that execution contract.
-            ensure!(depth == 0, "nested Rust shell argfile needs direct compilation");
-            let path = PathBuf::from(path);
-            inputs.insert(path.clone());
-            let data = fs::read_to_string(&path)?;
-            let arguments = accache_frontend::compiler::rust::split_rust_shell_response_file_args(&data)
-                .ok_or_else(|| anyhow::anyhow!("invalid Rust shell argfile quoting"))?;
-            let arguments = strings(arguments)?;
-            ensure!(
-                !arguments.iter().any(|argument| argument.starts_with('@')),
-                "literal @ argument in Rust shell argfile needs direct compilation"
-            );
-            for argument in arguments {
-                rust_flags.observe(&argument);
-                expanded.push(argument);
-            }
-            continue;
-        }
-        if let Some(path) = arg.strip_prefix('@') {
-            let path = PathBuf::from(path);
-            let canonical = path.canonicalize()?;
-            ensure!(active.insert(canonical.clone()), "recursive response file");
-            inputs.insert(path.clone());
-            let data = fs::read_to_string(&path)?;
-            // The sccache Rust frontend expands nested @files even though
-            // direct rustc leaves an inner @file as a literal argument.
-            let nested = if rust {
-                accache_frontend::compiler::rust::split_rust_response_file_args(&data)
-            } else {
-                accache_frontend::compiler::gcc::split_gnu_response_file_args(&data)
-            };
-            let (contents, nested_in_contents) =
-                response_inputs(&strings(nested)?, rust, inputs, active, rust_flags, depth + 1)?;
-            expanded.extend(contents);
-            nested_response |= depth > 0 || nested_in_contents;
-            active.remove(&canonical);
-        } else {
-            if rust {
-                rust_flags.observe(arg);
-            }
-            expanded.push(arg.clone());
-        }
-    }
-    Ok((expanded, nested_response))
-}
-
 #[cfg(test)]
 impl Invocation {
     pub(super) fn empty_for_test() -> Self {
@@ -650,108 +571,5 @@ pub(super) fn test_manifest(read_roots: Vec<String>) -> Manifest {
         remove_environment: Vec::new(),
         read_roots,
         llvm_options: BTreeMap::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn response_inputs_expands_nested_gnu_and_rust_argfiles_and_rejects_cycles() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let inner = dir.path().join("inner.rsp");
-        let outer = dir.path().join("outer.rsp");
-        fs::write(&inner, "-O2\n-DFOO=1\n").expect("write inner");
-        fs::write(&outer, format!("-c\n@{}\nfoo.c\n", inner.display())).expect("write outer");
-
-        let mut inputs = BTreeSet::new();
-        let (expanded, nested) = response_inputs(
-            &[format!("@{}", outer.display()), "-o".into(), "foo.o".into()],
-            false,
-            &mut inputs,
-            &mut BTreeSet::new(),
-            &mut RustArgfileFlags::default(),
-            0,
-        )
-        .expect("expand nested GNU response files");
-        assert!(nested);
-        assert_eq!(expanded, vec!["-c", "-O2", "-DFOO=1", "foo.c", "-o", "foo.o"]);
-        assert!(inputs.contains(&outer));
-        assert!(inputs.contains(&inner));
-
-        // Direct cycle between two response files must fail closed.
-        let cycle_a = dir.path().join("cycle_a.rsp");
-        let cycle_b = dir.path().join("cycle_b.rsp");
-        fs::write(&cycle_a, format!("@{}\n", cycle_b.display())).expect("write cycle_a");
-        fs::write(&cycle_b, format!("@{}\n", cycle_a.display())).expect("write cycle_b");
-
-        let err = response_inputs(
-            &[format!("@{}", cycle_a.display())],
-            true,
-            &mut BTreeSet::new(),
-            &mut BTreeSet::new(),
-            &mut RustArgfileFlags::default(),
-            0,
-        )
-        .expect_err("cyclic response files must fail");
-        assert!(err.to_string().contains("recursive response file"));
-    }
-
-    #[test]
-    fn response_inputs_handles_rust_shell_argfiles_and_rejects_nested_or_at_tokens() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let shell_rsp = dir.path().join("shell.rsp");
-        fs::write(&shell_rsp, "--crate-name demo '--remap-path-prefix=/a=/b'\n")
-            .expect("write shell rsp");
-
-        let mut inputs = BTreeSet::new();
-        let (expanded, nested) = response_inputs(
-            &[
-                "-Z".into(),
-                "shell-argfiles".into(),
-                format!("@shell:{}", shell_rsp.display()),
-            ],
-            true,
-            &mut inputs,
-            &mut BTreeSet::new(),
-            &mut RustArgfileFlags::default(),
-            0,
-        )
-        .expect("expand top-level @shell argfile");
-        assert!(!nested);
-        assert_eq!(
-            expanded,
-            vec!["-Z", "shell-argfiles", "--crate-name", "demo", "--remap-path-prefix=/a=/b"]
-        );
-        assert!(inputs.contains(&shell_rsp));
-
-        // Literal `@` inside a shell argfile must force direct compilation.
-        let literal_at = dir.path().join("literal_at.rsp");
-        fs::write(&literal_at, "@literal_token\n").expect("write literal_at");
-        let err = response_inputs(
-            &[
-                "-Zshell-argfiles".into(),
-                format!("@shell:{}", literal_at.display()),
-            ],
-            true,
-            &mut BTreeSet::new(),
-            &mut BTreeSet::new(),
-            &mut RustArgfileFlags::default(),
-            0,
-        )
-        .expect_err("literal @ inside @shell argfile must fail");
-        assert!(err.to_string().contains("literal @ argument"));
-    }
-
-    #[test]
-    fn has_assembler_file_directive_respects_word_boundaries() {
-        assert!(has_assembler_file_directive(b".include \"foo.s\"\n"));
-        assert!(has_assembler_file_directive(b"\t.incbin \"blob.bin\"\n"));
-        assert!(has_assembler_file_directive(
-            br#"__asm__("\n.include \"x.inc\"");"#
-        ));
-        assert!(!has_assembler_file_directive(b"secinfo[index].include = 1;"));
-        assert!(!has_assembler_file_directive(b".included_symbol:"));
     }
 }
