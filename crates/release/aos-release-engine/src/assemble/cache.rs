@@ -29,6 +29,13 @@ struct CacheEntry {
     narinfo_identity: (u64, Sha256Digest),
 }
 
+struct CacheIdMaps {
+    source_ids: BTreeMap<String, String>,
+    planned_ids: BTreeMap<String, Vec<String>>,
+    canonical_ids: BTreeMap<String, String>,
+    output_source_ids: BTreeMap<String, Vec<String>>,
+}
+
 pub(super) fn assemble(
     cache: &Path,
     report: &BuildReportV1,
@@ -37,7 +44,36 @@ pub(super) fn assemble(
 ) -> Result<CacheAssembly> {
     let entries = read_cache(cache, key)?;
     validate_report_paths(&entries, report)?;
+    stage_cache_metadata(cache, &entries, payload)?;
 
+    let ids = build_cache_id_maps(report, &entries)?;
+    stage_planned_outputs(report, &entries, &ids.canonical_ids, payload)?;
+    stage_sources(
+        report,
+        &entries,
+        &ids.source_ids,
+        &ids.canonical_ids,
+        payload,
+    )?;
+    stage_closure_entries(
+        &entries,
+        &ids.planned_ids,
+        &ids.source_ids,
+        &ids.canonical_ids,
+        payload,
+    )?;
+
+    Ok(CacheAssembly {
+        source_ids: ids.source_ids,
+        output_source_ids: ids.output_source_ids,
+    })
+}
+
+fn stage_cache_metadata(
+    cache: &Path,
+    entries: &BTreeMap<String, CacheEntry>,
+    payload: &mut PayloadBuilder,
+) -> Result<()> {
     payload.copy(
         &cache.join("nix-cache-info"),
         "cache/configuration".to_owned(),
@@ -60,7 +96,13 @@ pub(super) fn assemble(
             },
         )?;
     }
+    Ok(())
+}
 
+fn build_cache_id_maps(
+    report: &BuildReportV1,
+    entries: &BTreeMap<String, CacheEntry>,
+) -> Result<CacheIdMaps> {
     let source_ids = report
         .sources
         .iter()
@@ -81,6 +123,7 @@ pub(super) fn assemble(
                     .push(output.id.clone());
                 ids
             });
+
     let mut canonical_ids = BTreeMap::new();
     for (store_path, ids) in &planned_ids {
         let id = ids
@@ -118,11 +161,25 @@ pub(super) fn assemble(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
 
+    Ok(CacheIdMaps {
+        source_ids,
+        planned_ids,
+        canonical_ids,
+        output_source_ids,
+    })
+}
+
+fn stage_planned_outputs(
+    report: &BuildReportV1,
+    entries: &BTreeMap<String, CacheEntry>,
+    canonical_ids: &BTreeMap<String, String>,
+    payload: &mut PayloadBuilder,
+) -> Result<()> {
     for output in &report.outputs {
         let entry = entries
             .get(&output.store_path)
             .with_context(|| format!("cache lacks planned output {}", output.store_path))?;
-        let relationships = cache_relationships(entry, &entries, &canonical_ids)?;
+        let relationships = cache_relationships(entry, entries, canonical_ids)?;
         let attributes = ArtifactAttributes {
             platform: Some(output.platform),
             system_variant: None,
@@ -148,7 +205,16 @@ pub(super) fn assemble(
             attributes,
         )?;
     }
+    Ok(())
+}
 
+fn stage_sources(
+    report: &BuildReportV1,
+    entries: &BTreeMap<String, CacheEntry>,
+    source_ids: &BTreeMap<String, String>,
+    canonical_ids: &BTreeMap<String, String>,
+    payload: &mut PayloadBuilder,
+) -> Result<()> {
     for source in &report.sources {
         let entry = entries
             .get(&source.store_path)
@@ -159,7 +225,7 @@ pub(super) fn assemble(
             compression: compression(&entry.info.compression)?,
             store_path: Some(source.store_path.clone()),
             nar_hash: Some(nar_hash(&entry.info.nar_hash)?),
-            relationships: cache_relationships(entry, &entries, &canonical_ids)?,
+            relationships: cache_relationships(entry, entries, canonical_ids)?,
             expected: Some(nar_identity(entry)?),
             ..ArtifactAttributes::plain("application/x-nix-nar")
         };
@@ -175,12 +241,21 @@ pub(super) fn assemble(
             attributes,
         )?;
     }
+    Ok(())
+}
 
+fn stage_closure_entries(
+    entries: &BTreeMap<String, CacheEntry>,
+    planned_ids: &BTreeMap<String, Vec<String>>,
+    source_ids: &BTreeMap<String, String>,
+    canonical_ids: &BTreeMap<String, String>,
+    payload: &mut PayloadBuilder,
+) -> Result<()> {
     let direct = planned_ids
         .keys()
         .chain(source_ids.keys())
         .collect::<BTreeSet<_>>();
-    for (store_path, entry) in &entries {
+    for (store_path, entry) in entries {
         if direct.contains(store_path) {
             continue;
         }
@@ -188,7 +263,7 @@ pub(super) fn assemble(
         let attributes = ArtifactAttributes {
             media_type: "application/x-nix-nar".to_owned(),
             compression: compression(&entry.info.compression)?,
-            relationships: cache_relationships(entry, &entries, &canonical_ids)?,
+            relationships: cache_relationships(entry, entries, canonical_ids)?,
             expected: Some(nar_identity(entry)?),
             ..ArtifactAttributes::plain("application/x-nix-nar")
         };
@@ -204,11 +279,7 @@ pub(super) fn assemble(
             attributes,
         )?;
     }
-
-    Ok(CacheAssembly {
-        source_ids,
-        output_source_ids,
-    })
+    Ok(())
 }
 
 pub(super) fn attach_supply_chain_relationships(

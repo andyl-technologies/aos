@@ -38,13 +38,13 @@ use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::signing::exchange;
 use clap::{Parser, Subcommand};
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
 
 use crate::config::SignerConfigV1;
 use crate::keys::LoadedKey;
 
 /// Upper bound for canonical JSON evidence payloads accepted by `sign-evidence`.
-const MAX_EVIDENCE_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EVIDENCE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Opens `path` without following symlinks, verifies it is a regular file, and
 /// reads at most `max_bytes` bytes into memory.
@@ -167,42 +167,47 @@ fn sign_ed25519_batch(config: &SignerConfigV1) -> Result<()> {
     exchange::write_batch_response(&mut stdout, &responses)
 }
 
-fn read_evidence_payload(payload: &Path) -> Result<Vec<u8>> {
-    let descriptor = openat(
+fn write_evidence_envelope(output: &Path, envelope: &[u8]) -> Result<()> {
+    let parent = match output.parent() {
+        Some(path) if !path.as_os_str().is_empty() => path,
+        _ => Path::new("."),
+    };
+    let mut staged = tempfile::Builder::new()
+        .prefix(".aos-evidence-")
+        .tempfile_in(parent)
+        .with_context(|| format!("staging envelope in {}", parent.display()))?;
+    staged
+        .as_file_mut()
+        .write_all(envelope)
+        .with_context(|| format!("writing envelope {}", output.display()))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("syncing envelope {}", output.display()))?;
+
+    let temp_path = staged.into_temp_path();
+    renameat_with(
         rustix::fs::CWD,
-        payload,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        &*temp_path,
+        rustix::fs::CWD,
+        output,
+        RenameFlags::NOREPLACE,
+    )
+    .with_context(|| format!("publishing envelope {}", output.display()))?;
+    // Disable TempPath's drop-time unlink now that the staged file has been moved.
+    let _ = temp_path.keep();
+
+    let parent_fd = openat(
+        rustix::fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .with_context(|| format!("opening payload {}", payload.display()))?;
-    let file = File::from(descriptor);
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("inspecting payload {}", payload.display()))?;
-    if !metadata.is_file() {
-        bail!(
-            "evidence payload {} is not a regular file",
-            payload.display()
-        );
-    }
-    if metadata.len() > MAX_EVIDENCE_PAYLOAD_BYTES {
-        bail!(
-            "evidence payload {} exceeds the {MAX_EVIDENCE_PAYLOAD_BYTES}-byte limit",
-            payload.display()
-        );
-    }
-
-    let mut bytes = Vec::new();
-    file.take(MAX_EVIDENCE_PAYLOAD_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading payload {}", payload.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_EVIDENCE_PAYLOAD_BYTES {
-        bail!(
-            "evidence payload {} exceeds the {MAX_EVIDENCE_PAYLOAD_BYTES}-byte limit",
-            payload.display()
-        );
-    }
-    Ok(bytes)
+    .with_context(|| format!("opening parent directory {}", parent.display()))?;
+    File::from(parent_fd)
+        .sync_all()
+        .with_context(|| format!("syncing parent directory {}", parent.display()))?;
+    Ok(())
 }
 
 fn sign_evidence(
@@ -211,16 +216,10 @@ fn sign_evidence(
     payload: &Path,
     output: &Path,
 ) -> Result<()> {
-    let bytes = read_evidence_payload(payload)?;
+    let bytes = read_regular_file(payload, MAX_EVIDENCE_PAYLOAD_BYTES, "evidence payload")?;
     let envelope = envelope::sign_evidence(config, key_id, &bytes)?;
 
-    let mut file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .with_context(|| format!("creating envelope {}", output.display()))?;
-    file.write_all(&envelope)?;
-    file.sync_all()?;
+    write_evidence_envelope(output, &envelope)?;
     println!("Wrote signed evidence envelope {}", output.display());
     Ok(())
 }
@@ -257,22 +256,45 @@ mod tests {
 
         let valid = dir.path().join("payload.json");
         fs::write(&valid, br#"{"ok":true}"#)?;
-        assert_eq!(read_evidence_payload(&valid)?, br#"{"ok":true}"#);
+        assert_eq!(
+            read_regular_file(&valid, MAX_EVIDENCE_PAYLOAD_BYTES, "evidence payload")?,
+            br#"{"ok":true}"#
+        );
 
         let link = dir.path().join("payload-link.json");
         symlink(&valid, &link)?;
-        assert!(read_evidence_payload(&link).is_err());
+        assert!(read_regular_file(&link, MAX_EVIDENCE_PAYLOAD_BYTES, "evidence payload").is_err());
 
         let oversized = dir.path().join("oversized.json");
         let file = File::create(&oversized)?;
-        file.set_len(MAX_EVIDENCE_PAYLOAD_BYTES + 1)?;
-        let err = read_evidence_payload(&oversized)
+        file.set_len(MAX_EVIDENCE_PAYLOAD_BYTES as u64 + 1)?;
+        let err = read_regular_file(&oversized, MAX_EVIDENCE_PAYLOAD_BYTES, "evidence payload")
             .err()
             .context("expected oversized payload to be rejected")?;
         assert!(
             err.to_string().contains("exceeds"),
             "unexpected oversized payload error: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn write_evidence_envelope_publishes_atomically_without_overwriting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("envelope.json");
+
+        write_evidence_envelope(&output, br#"{"v":1}"#)?;
+        assert_eq!(fs::read(&output)?, br#"{"v":1}"#);
+
+        let err = write_evidence_envelope(&output, br#"{"v":2}"#)
+            .err()
+            .context("expected existing envelope not to be overwritten")?;
+        assert!(err.to_string().contains("publishing envelope"));
+        assert_eq!(fs::read(&output)?, br#"{"v":1}"#);
+
+        // No leftover staged tempfiles in the parent directory.
+        let entries: Vec<_> = fs::read_dir(dir.path())?.collect::<std::io::Result<_>>()?;
+        assert_eq!(entries.len(), 1);
         Ok(())
     }
 }

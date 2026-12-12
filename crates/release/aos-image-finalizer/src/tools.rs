@@ -167,42 +167,67 @@ impl PinnedTool {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        if maximum_output_bytes == 0 || output.symlink_metadata().is_ok() {
+        if maximum_output_bytes == 0 {
             bail!("exact-tool file output needs a nonzero limit and absent destination");
         }
-        let staged =
-            aos_fs::StagedFile::new(output, aos_fs::AtomicWriteOptions::new().mode(0o644))?;
-        let mut stderr = tempfile::tempfile()?;
-        let stdin = input
-            .map(open_regular_nofollow)
-            .transpose()?
-            .map_or_else(Stdio::null, Stdio::from);
+        let output_path = output.to_path_buf();
+        let input_path = input.map(Path::to_path_buf);
+        let (staged, stderr, stdin) = tokio::task::spawn_blocking(move || {
+            if output_path.symlink_metadata().is_ok() {
+                bail!("exact-tool file output needs a nonzero limit and absent destination");
+            }
+            let staged = aos_fs::StagedFile::new(
+                &output_path,
+                aos_fs::AtomicWriteOptions::new().mode(0o644),
+            )?;
+            let stderr = tempfile::tempfile()?;
+            let stdin = input_path
+                .as_deref()
+                .map(open_regular_nofollow)
+                .transpose()?
+                .map_or_else(Stdio::null, Stdio::from);
+            Ok::<_, anyhow::Error>((staged, stderr, stdin))
+        })
+        .await
+        .context("joining exact-tool staging worker")??;
+
         let status = self
             .execute(arguments, stdin, staged.as_file(), &stderr)
             .await?;
-        let stderr = read_captured_file(&mut stderr, MAX_DIAGNOSTIC_BYTES, "exact-tool stderr")?;
-        if !status.success() {
-            bail!(
-                "exact tool {} failed with {status}: {}",
-                self.executable.display(),
-                String::from_utf8_lossy(&stderr).trim()
-            );
-        }
-        let size_bytes = staged.as_file().metadata()?.len();
-        if size_bytes == 0 || size_bytes > maximum_output_bytes {
-            bail!("exact-tool file output is empty or exceeds its byte limit");
-        }
-        staged
-            .persist(
-                aos_fs::OverwritePolicy::FailIfExists,
-                aos_fs::Durability::Full,
-            )
-            .with_context(|| format!("installing exact-tool output {}", output.display()))?;
-        Ok(ToolFileOutput {
-            size_bytes,
-            stderr,
-            status,
+
+        let executable = self.executable.clone();
+        let output_path = output.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut stderr = stderr;
+            let stderr =
+                read_captured_file(&mut stderr, MAX_DIAGNOSTIC_BYTES, "exact-tool stderr")?;
+            if !status.success() {
+                bail!(
+                    "exact tool {} failed with {status}: {}",
+                    executable.display(),
+                    String::from_utf8_lossy(&stderr).trim()
+                );
+            }
+            let size_bytes = staged.as_file().metadata()?.len();
+            if size_bytes == 0 || size_bytes > maximum_output_bytes {
+                bail!("exact-tool file output is empty or exceeds its byte limit");
+            }
+            staged
+                .persist(
+                    aos_fs::OverwritePolicy::FailIfExists,
+                    aos_fs::Durability::Full,
+                )
+                .with_context(|| {
+                    format!("installing exact-tool output {}", output_path.display())
+                })?;
+            Ok(ToolFileOutput {
+                size_bytes,
+                stderr,
+                status,
+            })
         })
+        .await
+        .context("joining exact-tool persistence worker")?
     }
 
     async fn execute<I, S>(

@@ -212,6 +212,33 @@ fn check_input(
     graph: &ModuleGraph,
     dependencies: &mut BTreeSet<String>,
 ) -> Result<()> {
+    let contains_ref = check_input_at(value, expected, graph, dependencies, 1)?;
+    // Validate whole-document bounds and constraints once when the input tree is
+    // completely concrete. Constraints depending on deferred outputs are
+    // checked after substitution by Effect::check_input.
+    if !contains_ref {
+        ensure!(
+            expected.admits(&AbilityValue::new(value.clone())?),
+            "literal input violates its constraints"
+        );
+    }
+    Ok(())
+}
+
+/// Validates `value` against `expected` at structural `depth` and returns
+/// whether any deferred output reference was encountered in the subtree.
+fn check_input_at(
+    value: &Value,
+    expected: &OptionType,
+    graph: &ModuleGraph,
+    dependencies: &mut BTreeSet<String>,
+    depth: u32,
+) -> Result<bool> {
+    ensure!(
+        depth <= ABILITY_LIMITS_V1.max_structural_depth,
+        "input nesting depth exceeds its bound"
+    );
+
     if value.get("_type").and_then(Value::as_str) == Some("aos-effect-output") {
         let reference: OutputReference = serde_json::from_value(value.clone())?;
         ensure!(
@@ -219,21 +246,71 @@ fn check_input(
             "deferred input type does not match its consumer"
         );
         dependencies.insert(check_reference(&reference, graph)?);
-        return Ok(());
+        return Ok(true);
     }
 
+    let next_depth = depth.saturating_add(1);
     match (expected, value) {
-        (OptionType::Json, Value::Object(values)) => {
+        (
+            OptionType::Json
+            | OptionType::Submodule { .. }
+            | OptionType::AttrsOf { .. }
+            | OptionType::Map { .. }
+            | OptionType::TaggedUnion { .. }
+            | OptionType::Record { .. }
+            | OptionType::DocumentRecord { .. },
+            Value::Object(values),
+        ) => check_object_input(value, values, expected, graph, dependencies, next_depth),
+        (
+            OptionType::Json | OptionType::Set { .. } | OptionType::List { .. },
+            Value::Array(values),
+        ) => check_array_input(value, values, expected, graph, dependencies, next_depth),
+        (OptionType::OneOf { alternatives }, value) => {
+            check_alternatives(value, alternatives, false, graph, dependencies, next_depth)
+        }
+        (OptionType::DisjointUnion { variants }, value) => {
+            check_alternatives(value, variants, true, graph, dependencies, next_depth)
+        }
+        (OptionType::Refined { value: base, .. }, value) => {
+            let contains_ref = check_input_at(value, base, graph, dependencies, next_depth)?;
+            if !contains_ref {
+                ensure!(
+                    expected.admits(&AbilityValue::new(value.clone())?),
+                    "literal input violates its constraints"
+                );
+            }
+            Ok(contains_ref)
+        }
+        (
+            OptionType::Nullable { value: schema } | OptionType::Optional { value: schema },
+            value,
+        ) if !value.is_null() => check_input_at(value, schema, graph, dependencies, next_depth),
+        _ => {
+            ensure!(
+                expected.admits(&AbilityValue::new(value.clone())?),
+                "literal input has the wrong type"
+            );
+            Ok(false)
+        }
+    }
+}
+
+fn check_object_input(
+    whole: &Value,
+    values: &serde_json::Map<String, Value>,
+    expected: &OptionType,
+    graph: &ModuleGraph,
+    dependencies: &mut BTreeSet<String>,
+    next_depth: u32,
+) -> Result<bool> {
+    let mut contains_ref = false;
+    match expected {
+        OptionType::Json => {
             for value in values.values() {
-                check_input(value, expected, graph, dependencies)?;
+                contains_ref |= check_input_at(value, expected, graph, dependencies, next_depth)?;
             }
         }
-        (OptionType::Json, Value::Array(values)) => {
-            for value in values {
-                check_input(value, expected, graph, dependencies)?;
-            }
-        }
-        (OptionType::Submodule { fields, open }, Value::Object(values)) => {
+        OptionType::Submodule { fields, open } => {
             ensure!(
                 *open || values.len() == fields.len(),
                 "record field count {} does not match its contract ({})",
@@ -244,32 +321,29 @@ fn check_input(
                 let field = values
                     .get(name)
                     .ok_or_else(|| anyhow::anyhow!("missing input field {name}"))?;
-                check_input(field, schema, graph, dependencies)
+                contains_ref |= check_input_at(field, schema, graph, dependencies, next_depth)
                     .with_context(|| format!("field {name}"))?;
             }
         }
-        (OptionType::AttrsOf { value: schema, .. }, Value::Object(values)) => {
+        OptionType::AttrsOf { value: schema, .. } => {
             for value in values.values() {
-                check_input(value, schema, graph, dependencies)?;
+                contains_ref |= check_input_at(value, schema, graph, dependencies, next_depth)?;
             }
         }
-        (
-            OptionType::Map {
-                key,
-                value: schema,
-                max_entries,
-            },
-            Value::Object(values),
-        ) => {
+        OptionType::Map {
+            key,
+            value: schema,
+            max_entries,
+        } => {
             ensure!(
                 values.len() as u64 <= *max_entries && values.keys().all(|name| key.admits(name)),
                 "input map keys or cardinality violate its contract"
             );
             for value in values.values() {
-                check_input(value, schema, graph, dependencies)?;
+                contains_ref |= check_input_at(value, schema, graph, dependencies, next_depth)?;
             }
         }
-        (OptionType::TaggedUnion { tag, variants }, Value::Object(values)) => {
+        OptionType::TaggedUnion { tag, variants } => {
             let tag = values
                 .get(tag.as_str())
                 .and_then(Value::as_str)
@@ -279,15 +353,12 @@ fn check_input(
                 .find(|(name, _)| name.as_str() == tag)
                 .map(|(_, variant)| variant)
                 .ok_or_else(|| anyhow::anyhow!("unknown union discriminator"))?;
-            check_input(value, variant, graph, dependencies)?;
+            contains_ref = check_input_at(whole, variant, graph, dependencies, next_depth)?;
         }
-        (
-            OptionType::Record {
-                fields,
-                optional_fields,
-            },
-            Value::Object(values),
-        ) => {
+        OptionType::Record {
+            fields,
+            optional_fields,
+        } => {
             ensure!(
                 values
                     .keys()
@@ -296,7 +367,7 @@ fn check_input(
             );
             for (name, schema) in fields {
                 if let Some(value) = values.get(name.as_str()) {
-                    check_input(value, schema, graph, dependencies)?;
+                    contains_ref |= check_input_at(value, schema, graph, dependencies, next_depth)?;
                 } else {
                     ensure!(
                         optional_fields.contains(name),
@@ -305,14 +376,11 @@ fn check_input(
                 }
             }
         }
-        (
-            OptionType::DocumentRecord {
-                fields,
-                optional_fields,
-                key_max_length,
-            },
-            Value::Object(values),
-        ) => {
+        OptionType::DocumentRecord {
+            fields,
+            optional_fields,
+            key_max_length,
+        } => {
             ensure!(
                 values
                     .keys()
@@ -321,7 +389,7 @@ fn check_input(
             );
             for (name, schema) in fields {
                 if let Some(value) = values.get(name) {
-                    check_input(value, schema, graph, dependencies)?;
+                    contains_ref |= check_input_at(value, schema, graph, dependencies, next_depth)?;
                 } else {
                     ensure!(
                         optional_fields.contains(name),
@@ -330,54 +398,60 @@ fn check_input(
                 }
             }
         }
-        (OptionType::OneOf { alternatives }, value) => {
-            check_alternatives(value, alternatives, false, graph, dependencies)?;
-        }
-        (OptionType::DisjointUnion { variants }, value) => {
-            check_alternatives(value, variants, true, graph, dependencies)?;
-        }
-        (OptionType::Set { element }, Value::Array(values)) => {
+        _ => bail!("literal input has the wrong type"),
+    }
+    Ok(contains_ref)
+}
+
+fn check_array_input(
+    whole: &Value,
+    values: &[Value],
+    expected: &OptionType,
+    graph: &ModuleGraph,
+    dependencies: &mut BTreeSet<String>,
+    next_depth: u32,
+) -> Result<bool> {
+    let mut contains_ref = false;
+    match expected {
+        OptionType::Json => {
             for value in values {
-                check_input(value, element, graph, dependencies)?;
+                contains_ref |= check_input_at(value, expected, graph, dependencies, next_depth)?;
             }
         }
-        (OptionType::Refined { value: base, .. }, value) => {
-            check_input(value, base, graph, dependencies)?;
+        OptionType::Set { element } => {
+            for value in values {
+                contains_ref |= check_input_at(value, element, graph, dependencies, next_depth)?;
+            }
+            if !contains_ref {
+                ensure!(
+                    expected.admits(&AbilityValue::new(whole.clone())?),
+                    "literal input violates its constraints"
+                );
+            }
         }
-        (
-            OptionType::List {
-                element, max_items, ..
-            },
-            Value::Array(values),
-        ) => {
+        OptionType::List {
+            element,
+            max_items,
+            unique,
+            canonical_order,
+        } => {
             ensure!(
                 max_items.is_none_or(|maximum| values.len() as u64 <= maximum),
                 "input list exceeds its bound"
             );
             for value in values {
-                check_input(value, element, graph, dependencies)?;
+                contains_ref |= check_input_at(value, element, graph, dependencies, next_depth)?;
+            }
+            if !contains_ref && (*unique || *canonical_order) {
+                ensure!(
+                    expected.admits(&AbilityValue::new(whole.clone())?),
+                    "literal input violates its constraints"
+                );
             }
         }
-        (
-            OptionType::Nullable { value: schema } | OptionType::Optional { value: schema },
-            value,
-        ) if !value.is_null() => {
-            check_input(value, schema, graph, dependencies)?;
-        }
-        _ => ensure!(
-            expected.admits(&AbilityValue::new(value.clone())?),
-            "literal input has the wrong type"
-        ),
+        _ => bail!("literal input has the wrong type"),
     }
-    // Validate all concrete constraints before any execution. Constraints that
-    // depend on deferred values are checked after substitution by Effect::check_input.
-    if !contains_reference(value) {
-        ensure!(
-            expected.admits(&AbilityValue::new(value.clone())?),
-            "literal input violates its constraints"
-        );
-    }
-    Ok(())
+    Ok(contains_ref)
 }
 
 fn check_alternatives(
@@ -386,11 +460,16 @@ fn check_alternatives(
     disjoint: bool,
     graph: &ModuleGraph,
     dependencies: &mut BTreeSet<String>,
-) -> Result<()> {
+    next_depth: u32,
+) -> Result<bool> {
     let mut matching = Vec::new();
+    let mut contains_ref = false;
     for variant in variants {
         let mut candidate = BTreeSet::new();
-        if check_input(value, variant, graph, &mut candidate).is_ok() {
+        if let Ok(variant_has_ref) =
+            check_input_at(value, variant, graph, &mut candidate, next_depth)
+        {
+            contains_ref |= variant_has_ref;
             matching.push(candidate);
             if !disjoint {
                 break;
@@ -404,18 +483,7 @@ fn check_alternatives(
     for candidate in matching {
         dependencies.extend(candidate);
     }
-    Ok(())
-}
-
-fn contains_reference(value: &Value) -> bool {
-    if value.get("_type").and_then(Value::as_str) == Some("aos-effect-output") {
-        return true;
-    }
-    match value {
-        Value::Object(values) => values.values().any(contains_reference),
-        Value::Array(values) => values.iter().any(contains_reference),
-        _ => false,
-    }
+    Ok(contains_ref)
 }
 
 fn reference_fits(actual: &OptionType, expected: &OptionType) -> bool {

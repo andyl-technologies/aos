@@ -28,7 +28,7 @@ use aos_release_format::signing::{
 use super::evidence::{
     OwnedQualificationPersistRequest, bounded_timeout, executor_nonce, invoke_executor,
     persist_async, platform_paths, platform_values, report_filename, validate_nonce,
-    verify_executor_response,
+    verify_executor_response, write_artifact_atomic,
 };
 use crate::access::{self, SignerNeed};
 use crate::capture;
@@ -45,12 +45,7 @@ pub(super) async fn run_attempt(
     printer: &Printer,
     attempt: &Path,
 ) -> Result<()> {
-    let phase = match args.phase.as_str() {
-        "staging" => QualificationPhase::Staging,
-        "rollout" => QualificationPhase::Rollout,
-        "complete" => QualificationPhase::Complete,
-        _ => bail!("unknown qualification hold point"),
-    };
+    let phase = parse_phase(&args.phase)?;
     let bundle = verified_bundle(&args.bundle, &args.trusted_keys)?;
     let plan = &bundle.plan;
     let destination = plan.destination(&args.to)?;
@@ -63,22 +58,21 @@ pub(super) async fn run_attempt(
         _ => destination.surface,
     };
     let publication = SignedReceipt::read(&args.staging_receipt, "publication receipt")?;
-    let view_destination = receipt_destination(plan, destination, role)?;
-    let receipt = surface::verify_publication_receipt(
+    verify_qualification_publication(
         plan,
-        view_destination,
+        destination,
+        role,
         &publication,
-        &surface::key_map(&args.hub_receipt_keys)?,
+        &args.hub_receipt_keys,
+        &bundle,
     )?;
-    if receipt.bundle_digest != bundle.bundle_digest || receipt.manifest_digest != manifest_digest {
-        bail!("publication receipt does not bind the qualification input");
-    }
+
     let client = access::connect(plan, role, None, None, SignerNeed::None).await?;
     client.verify_identity().await?;
 
     validate_nonce(&args.executor_nonce, "executor nonce")?;
     validate_nonce(&args.authority_nonce, "authority nonce")?;
-    let (evidence, mut reports) = if args.report_input.is_none() {
+    let (evidence, reports) = if args.report_input.is_none() {
         collect_observations(
             args,
             &bundle,
@@ -98,6 +92,125 @@ pub(super) async fn run_attempt(
         resolved_args.qualified_at = crate::journal::now_utc();
     }
     let args = &resolved_args;
+    let ResolvedQualificationReport {
+        report,
+        report_bytes,
+        reports,
+    } = resolve_qualification_report(
+        args,
+        &bundle,
+        destination,
+        phase,
+        &publication,
+        evidence,
+        reports,
+    )?;
+
+    if args.prepare_only {
+        persist_async(OwnedQualificationPersistRequest {
+            output: args.output.clone(),
+            staging: publication.bytes.clone(),
+            report: report_bytes,
+            executor_reports: reports,
+            receipt: Vec::new(),
+            signed_receipt: Vec::new(),
+            signing_response: Vec::new(),
+            review_paths: Vec::new(),
+        })
+        .await?;
+        printer.success("Collected qualification observations for independent review; no authority signature was requested");
+        return Ok(());
+    }
+
+    qualification_transition::verify_reviews(
+        plan,
+        &destination.name,
+        &report_bytes,
+        &args.review_receipts,
+        &bundle.manifest_keys,
+    )?;
+    if phase != QualificationPhase::Staging {
+        return qualification_transition::sign(
+            AdmissionSigning {
+                args,
+                plan,
+                destination,
+                manifest_digest,
+                publication: &publication,
+                report: &report_bytes,
+                reports: &reports,
+                phase,
+            },
+            printer,
+        )
+        .await;
+    }
+
+    finalize_staging_approval(
+        StagingApprovalContext {
+            args,
+            plan,
+            destination,
+            manifest_digest,
+            publication: &publication,
+            report: &report,
+            report_bytes,
+            reports,
+        },
+        printer,
+    )
+    .await
+}
+
+fn parse_phase(phase: &str) -> Result<QualificationPhase> {
+    match phase {
+        "staging" => Ok(QualificationPhase::Staging),
+        "rollout" => Ok(QualificationPhase::Rollout),
+        "complete" => Ok(QualificationPhase::Complete),
+        _ => bail!("unknown qualification hold point"),
+    }
+}
+
+fn verify_qualification_publication(
+    plan: &ReleasePlan,
+    destination: &PlannedDestination,
+    role: SurfaceRole,
+    publication: &SignedReceipt,
+    hub_receipt_keys: &[String],
+    bundle: &VerifiedBundle,
+) -> Result<()> {
+    let view_destination = receipt_destination(plan, destination, role)?;
+    let receipt = surface::verify_publication_receipt(
+        plan,
+        view_destination,
+        publication,
+        &surface::key_map(hub_receipt_keys)?,
+    )?;
+    if receipt.bundle_digest != bundle.bundle_digest
+        || receipt.manifest_digest != bundle.summary.manifest_digest
+    {
+        bail!("publication receipt does not bind the qualification input");
+    }
+    Ok(())
+}
+
+struct ResolvedQualificationReport {
+    report: QualificationReport,
+    report_bytes: Vec<u8>,
+    reports: BTreeMap<String, Vec<u8>>,
+}
+
+fn resolve_qualification_report(
+    args: &ReleaseQualifyRunArgs,
+    bundle: &VerifiedBundle,
+    destination: &PlannedDestination,
+    phase: QualificationPhase,
+    publication: &SignedReceipt,
+    evidence: Vec<aos_release_format::evidence::TestResult>,
+    mut reports: BTreeMap<String, Vec<u8>>,
+) -> Result<ResolvedQualificationReport> {
+    let plan = &bundle.plan;
+    let manifest_digest = bundle.summary.manifest_digest;
     let report = match &args.report_input {
         Some(path) => {
             let bytes = capture::control_file(path, "prepared qualification report")?;
@@ -153,46 +266,38 @@ pub(super) async fn run_attempt(
             reports.insert(record.id.clone(), bytes);
         }
     }
+    Ok(ResolvedQualificationReport {
+        report,
+        report_bytes,
+        reports,
+    })
+}
 
-    if args.prepare_only {
-        persist_async(OwnedQualificationPersistRequest {
-            output: args.output.clone(),
-            staging: publication.bytes.clone(),
-            report: report_bytes.clone(),
-            executor_reports: reports.clone(),
-            receipt: Vec::new(),
-            signed_receipt: Vec::new(),
-            signing_response: Vec::new(),
-            review_paths: Vec::new(),
-        })
-        .await?;
-        printer.success("Collected qualification observations for independent review; no authority signature was requested");
-        return Ok(());
-    }
-    qualification_transition::verify_reviews(
+struct StagingApprovalContext<'a> {
+    args: &'a ReleaseQualifyRunArgs,
+    plan: &'a ReleasePlan,
+    destination: &'a PlannedDestination,
+    manifest_digest: Sha256Digest,
+    publication: &'a SignedReceipt,
+    report: &'a QualificationReport,
+    report_bytes: Vec<u8>,
+    reports: BTreeMap<String, Vec<u8>>,
+}
+
+async fn finalize_staging_approval(
+    context: StagingApprovalContext<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let StagingApprovalContext {
+        args,
         plan,
-        &destination.name,
-        &report_bytes,
-        &args.review_receipts,
-        &bundle.manifest_keys,
-    )?;
-    if phase != QualificationPhase::Staging {
-        return qualification_transition::sign(
-            AdmissionSigning {
-                args,
-                plan,
-                destination,
-                manifest_digest,
-                publication: &publication,
-                report: &report_bytes,
-                reports: &reports,
-                phase,
-            },
-            printer,
-        )
-        .await;
-    }
-
+        destination,
+        manifest_digest,
+        publication,
+        report,
+        report_bytes,
+        reports,
+    } = context;
     let receipt = StagingTestApproval {
         schema_version: aos_release_format::receipt::QUALIFICATION_RECEIPT.to_owned(),
         staging_receipt_digest: publication.digest,
@@ -211,7 +316,7 @@ pub(super) async fn run_attempt(
     persist_async(OwnedQualificationPersistRequest {
         output: args.output.clone(),
         staging: publication.bytes.clone(),
-        report: report_bytes.clone(),
+        report: report_bytes,
         executor_reports: reports,
         receipt: receipt_bytes,
         signed_receipt,
@@ -331,16 +436,16 @@ async fn collect_observations(
             .context("missing applicable executor identity")?;
         let request_bytes = canonical::to_vec(&request)?;
         let case_name = Sha256Digest::of_bytes(&request_bytes).hex();
-        tokio::fs::write(
+        write_artifact_atomic(
             attempt.join(format!("{case_name}-request.json")),
-            &request_bytes,
+            request_bytes,
         )
         .await?;
         let response = invoke_executor(executable, timeout, &request).await?;
         let response_bytes = canonical::to_vec(&response)?;
-        tokio::fs::write(
+        write_artifact_atomic(
             attempt.join(format!("{case_name}-response.json")),
-            &response_bytes,
+            response_bytes,
         )
         .await?;
         verify_executor_response(&request, identity, &response)?;

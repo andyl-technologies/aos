@@ -297,6 +297,79 @@ pub async fn run(nix: &NixRunner, printer: &Printer, request: &PrefetchRequest<'
         min_speed,
     } = *request;
     validate_args(packages, all, jobs)?;
+    let sources = select_prefetch_sources(nix, printer, packages, all)?;
+
+    if sources.is_empty() {
+        if printer.json_if_active(&serde_json::json!({
+            "prefetched": BTreeMap::<String, String>::new(),
+            "failed": Vec::<String>::new(),
+            "updated": 0usize,
+            "total_bytes": 0u64,
+            "elapsed_secs": 0.0f64,
+        })) {
+            return Ok(());
+        }
+        printer.success("All hashes are already populated.");
+        return Ok(());
+    }
+
+    printer.info(&format!(
+        "Prefetching {} source{} ({} parallel, connect {}s, min {}/s)...",
+        sources.len(),
+        if sources.len() == 1 { "" } else { "s" },
+        jobs,
+        connect_timeout,
+        HumanBytes(min_speed),
+    ));
+
+    let wall_start = Instant::now();
+    let speed_window = Duration::from_secs(15);
+
+    // Collect entries into a Vec for iteration order.
+    let entries: Vec<(String, SourceInfo)> = sources.into_iter().collect();
+    let results = prefetch_entries(
+        printer,
+        &entries,
+        jobs,
+        connect_timeout,
+        min_speed,
+        speed_window,
+    )
+    .await?;
+    let wall_elapsed = wall_start.elapsed();
+
+    let outcome = collect_prefetch_results(printer, &results);
+    // Apply file updates before emitting JSON so `--json --update` writes
+    // computed hashes rather than returning early.
+    let (update_count, update_errors) = if update && !outcome.hashes.is_empty() {
+        apply_hash_updates(nix, printer, &entries, &outcome.hashes)
+    } else {
+        (0, Vec::new())
+    };
+
+    emit_prefetch_summary(
+        printer,
+        &outcome,
+        results.len(),
+        update,
+        update_count,
+        &update_errors,
+        wall_elapsed,
+    )
+}
+
+struct PrefetchOutcome {
+    hashes: BTreeMap<String, String>,
+    failures: Vec<String>,
+    total_bytes: u64,
+}
+
+fn select_prefetch_sources(
+    nix: &NixRunner,
+    printer: &Printer,
+    packages: &[String],
+    all: bool,
+) -> Result<BTreeMap<String, SourceInfo>> {
     let eval_start = Instant::now();
     printer.info("Querying Nix for package source metadata...");
     let all_sources = discover_sources(nix)?;
@@ -336,55 +409,18 @@ pub async fn run(nix: &NixRunner, printer: &Printer, request: &PrefetchRequest<'
             sources.len(),
         ));
     }
+    Ok(sources)
+}
 
-    if sources.is_empty() {
-        if printer.json_if_active(&serde_json::json!({
-            "prefetched": BTreeMap::<String, String>::new(),
-            "failed": Vec::<String>::new(),
-            "updated": 0usize,
-            "total_bytes": 0u64,
-            "elapsed_secs": 0.0f64,
-        })) {
-            return Ok(());
-        }
-        printer.success("All hashes are already populated.");
-        return Ok(());
-    }
-
-    printer.info(&format!(
-        "Prefetching {} source{} ({} parallel, connect {}s, min {}/s)...",
-        sources.len(),
-        if sources.len() == 1 { "" } else { "s" },
-        jobs,
-        connect_timeout,
-        HumanBytes(min_speed),
-    ));
-
-    let wall_start = Instant::now();
-    let speed_window = Duration::from_secs(15);
-
-    // Collect entries into a Vec for iteration order.
-    let entries: Vec<(String, SourceInfo)> = sources.into_iter().collect();
-
-    let results = prefetch_entries(
-        printer,
-        &entries,
-        jobs,
-        connect_timeout,
-        min_speed,
-        speed_window,
-    )
-    .await?;
-
-    let wall_elapsed = wall_start.elapsed();
-
-    // Report results and accumulate verified hashes.
-
+fn collect_prefetch_results(
+    printer: &Printer,
+    results: &[(String, Result<FetchOk>)],
+) -> PrefetchOutcome {
     let mut hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    for (name, result) in &results {
+    for (name, result) in results {
         match result {
             Ok(ok) => {
                 total_bytes += ok.bytes;
@@ -409,46 +445,65 @@ pub async fn run(nix: &NixRunner, printer: &Printer, request: &PrefetchRequest<'
         }
     }
 
-    // Apply file updates before emitting JSON so `--json --update` writes
-    // computed hashes rather than returning early.
+    PrefetchOutcome {
+        hashes,
+        failures,
+        total_bytes,
+    }
+}
+
+fn apply_hash_updates(
+    nix: &NixRunner,
+    printer: &Printer,
+    entries: &[(String, SourceInfo)],
+    hashes: &BTreeMap<String, String>,
+) -> (usize, Vec<String>) {
+    // Build map of old hashes for precise matching in multi-hash files.
+    let old_hashes: BTreeMap<&str, &str> = entries
+        .iter()
+        .map(|(name, info)| (name.as_str(), info.hash.as_str()))
+        .collect();
 
     let mut update_count = 0usize;
     let mut update_errors: Vec<String> = Vec::new();
-    if update && !hashes.is_empty() {
-        // Build map of old hashes for precise matching in multi-hash files.
-        let old_hashes: BTreeMap<&str, &str> = entries
-            .iter()
-            .map(|(name, info)| (name.as_str(), info.hash.as_str()))
-            .collect();
-
-        for (name, hash) in &hashes {
-            let old_hash = old_hashes.get(name.as_str()).copied();
-            match update_package_hash(nix, name, old_hash, hash) {
-                Ok(true) => update_count += 1,
-                Ok(false) => {
-                    printer.warning(&format!(
-                        "could not find .nix file for '{name}' under pkgs/"
-                    ));
+    for (name, hash) in hashes {
+        let old_hash = old_hashes.get(name.as_str()).copied();
+        match update_package_hash(nix, name, old_hash, hash) {
+            Ok(true) => update_count += 1,
+            Ok(false) => {
+                printer.warning(&format!(
+                    "could not find .nix file for '{name}' under pkgs/"
+                ));
+            }
+            Err(err) => {
+                if printer.mode() != OutputMode::Json {
+                    printer.error(&format!("failed to update '{name}': {err:#}"));
                 }
-                Err(err) => {
-                    if printer.mode() != OutputMode::Json {
-                        printer.error(&format!("failed to update '{name}': {err:#}"));
-                    }
-                    update_errors.push(format!("{name}: {err:#}"));
-                }
+                update_errors.push(format!("{name}: {err:#}"));
             }
         }
     }
+    (update_count, update_errors)
+}
 
+fn emit_prefetch_summary(
+    printer: &Printer,
+    outcome: &PrefetchOutcome,
+    total_results: usize,
+    update: bool,
+    update_count: usize,
+    update_errors: &[String],
+    wall_elapsed: Duration,
+) -> Result<()> {
     if printer.json_if_active(&serde_json::json!({
-        "prefetched": hashes,
-        "failed": failures,
+        "prefetched": outcome.hashes,
+        "failed": outcome.failures,
         "updated": update_count,
         "update_errors": update_errors,
-        "total_bytes": total_bytes,
+        "total_bytes": outcome.total_bytes,
         "elapsed_secs": wall_elapsed.as_secs_f64(),
     })) {
-        if !failures.is_empty() || !update_errors.is_empty() {
+        if !outcome.failures.is_empty() || !update_errors.is_empty() {
             return Err(CliError::AlreadyReported { exit_code: 1 }.into());
         }
         return Ok(());
@@ -456,29 +511,28 @@ pub async fn run(nix: &NixRunner, printer: &Printer, request: &PrefetchRequest<'
 
     printer.header(&format!(
         "\nPrefetched {}/{} sources ({}, {:.1}s)",
-        hashes.len(),
-        results.len(),
-        HumanBytes(total_bytes),
+        outcome.hashes.len(),
+        total_results,
+        HumanBytes(outcome.total_bytes),
         wall_elapsed.as_secs_f64(),
     ));
 
-    if update && !hashes.is_empty() {
+    if update && !outcome.hashes.is_empty() {
         printer.success(&format!(
             "Updated {} hash{} in package .nix files",
             update_count,
             if update_count == 1 { "" } else { "es" },
         ));
-    } else if !hashes.is_empty() && !update {
+    } else if !outcome.hashes.is_empty() && !update {
         printer.info("Run with --update to write hashes back to package .nix files");
     }
 
-    if !failures.is_empty() {
-        anyhow::bail!("{} source(s) failed to prefetch", failures.len());
+    if !outcome.failures.is_empty() {
+        anyhow::bail!("{} source(s) failed to prefetch", outcome.failures.len());
     }
     if !update_errors.is_empty() {
         anyhow::bail!("{} package file(s) failed to update", update_errors.len());
     }
-
     Ok(())
 }
 

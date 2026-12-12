@@ -242,14 +242,18 @@ fn require_repeat_build_policy(registry: &str, report: &BuildReportV1) -> Result
     Ok(())
 }
 
-/// Assembles finalized package, registry, image, OCI, and evidence bytes.
-pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer) -> Result<()> {
-    if args.output.exists() {
-        bail!(
-            "release assembly output already exists: {}",
-            args.output.display()
-        );
-    }
+struct VerifiedAssemblyInputs {
+    plan_bytes: Vec<u8>,
+    plan: ReleasePlan,
+    plan_digest: Sha256Digest,
+    build_bytes: Vec<u8>,
+    report: BuildReportV1,
+    sbom_bytes: Vec<u8>,
+    advisory_bytes: Vec<u8>,
+    authorization_bytes: Vec<u8>,
+}
+
+fn load_and_verify_assembly_inputs(args: &ReleaseAssembleArgs) -> Result<VerifiedAssemblyInputs> {
     let completed = require_utc(&args.completed_at, "assembly completion time")?;
     let plan_bytes = read_canonical(&args.plan, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
@@ -289,6 +293,109 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
         bail!("contributor authorization differs from the release plan");
     }
 
+    Ok(VerifiedAssemblyInputs {
+        plan_bytes,
+        plan,
+        plan_digest,
+        build_bytes,
+        report,
+        sbom_bytes,
+        advisory_bytes,
+        authorization_bytes,
+    })
+}
+
+fn stage_evidence_artifacts(
+    args: &ReleaseAssembleArgs,
+    inputs: &VerifiedAssemblyInputs,
+    payload: &mut PayloadBuilder,
+) -> Result<()> {
+    payload.copy(
+        &args.build_report,
+        "provenance/build-report".to_owned(),
+        ArtifactKind::Provenance,
+        "evidence/build-report.json".to_owned(),
+        ArtifactAttributes::exact(
+            "application/vnd.aos.release.build-report.v1+json",
+            &inputs.build_bytes,
+        )?,
+    )?;
+    payload.copy(
+        &args.sbom,
+        "sbom/release".to_owned(),
+        ArtifactKind::Sbom,
+        "evidence/sbom.spdx.json".to_owned(),
+        ArtifactAttributes::exact("application/spdx+json", &inputs.sbom_bytes)?,
+    )?;
+    payload.copy(
+        &args.contributor_authorization,
+        "evidence/contributor-authorization".to_owned(),
+        ArtifactKind::Evidence,
+        "evidence/contributor-authorization.json".to_owned(),
+        ArtifactAttributes::exact("application/json", &inputs.authorization_bytes)?,
+    )?;
+    payload.copy(
+        &args.advisory_disposition,
+        "evidence/advisory-disposition".to_owned(),
+        ArtifactKind::Evidence,
+        "evidence/advisory-disposition.json".to_owned(),
+        ArtifactAttributes::exact(
+            "application/vnd.aos.release.advisory-disposition.v1+json",
+            &inputs.advisory_bytes,
+        )?,
+    )
+}
+
+fn build_manifest(
+    inputs: &VerifiedAssemblyInputs,
+    mut payload_artifacts: Vec<ArtifactRecord>,
+) -> Result<ReleaseManifestV1> {
+    let mut artifacts = vec![ArtifactRecord {
+        id: "control/release-plan".to_owned(),
+        kind: ArtifactKind::ReleasePlan,
+        platform: None,
+        system_variant: None,
+        image: None,
+        path: BundlePath::parse("release-plan.json")?,
+        size_bytes: u64::try_from(inputs.plan_bytes.len())?,
+        sha256: inputs.plan_digest,
+        media_type: "application/json".to_owned(),
+        compression: Compression::None,
+        derivation: None,
+        output: None,
+        store_path: None,
+        nar_hash: None,
+        relationships: Vec::new(),
+    }];
+    artifacts.append(&mut payload_artifacts);
+    artifacts.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let manifest = ReleaseManifestV1 {
+        schema_version: aos_release_format::RELEASE_MANIFEST_V2.to_owned(),
+        release_id: inputs.plan.release_id.clone(),
+        version: inputs.plan.version.clone(),
+        release_class: inputs.plan.release_class,
+        registry: inputs.plan.registry.clone(),
+        plan_digest: inputs.plan_digest,
+        source_commit: inputs.plan.source.commit.clone(),
+        packages: package_results(&inputs.plan),
+        images: image_results(&inputs.plan),
+        artifacts,
+    };
+    manifest.validate(&inputs.plan)?;
+    Ok(manifest)
+}
+
+/// Assembles finalized package, registry, image, OCI, and evidence bytes.
+pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer) -> Result<()> {
+    if args.output.exists() {
+        bail!(
+            "release assembly output already exists: {}",
+            args.output.display()
+        );
+    }
+    let inputs = load_and_verify_assembly_inputs(args)?;
+
     let parent = args
         .output
         .parent()
@@ -302,44 +409,11 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
     fs::create_dir(&assembled)?;
     let mut payload = PayloadBuilder::new(assembled.join("payload"))?;
 
-    payload.copy(
-        &args.build_report,
-        "provenance/build-report".to_owned(),
-        ArtifactKind::Provenance,
-        "evidence/build-report.json".to_owned(),
-        ArtifactAttributes::exact(
-            "application/vnd.aos.release.build-report.v1+json",
-            &build_bytes,
-        )?,
-    )?;
-    payload.copy(
-        &args.sbom,
-        "sbom/release".to_owned(),
-        ArtifactKind::Sbom,
-        "evidence/sbom.spdx.json".to_owned(),
-        ArtifactAttributes::exact("application/spdx+json", &sbom_bytes)?,
-    )?;
-    payload.copy(
-        &args.contributor_authorization,
-        "evidence/contributor-authorization".to_owned(),
-        ArtifactKind::Evidence,
-        "evidence/contributor-authorization.json".to_owned(),
-        ArtifactAttributes::exact("application/json", &authorization_bytes)?,
-    )?;
-    payload.copy(
-        &args.advisory_disposition,
-        "evidence/advisory-disposition".to_owned(),
-        ArtifactKind::Evidence,
-        "evidence/advisory-disposition.json".to_owned(),
-        ArtifactAttributes::exact(
-            "application/vnd.aos.release.advisory-disposition.v1+json",
-            &advisory_bytes,
-        )?,
-    )?;
+    stage_evidence_artifacts(args, &inputs, &mut payload)?;
 
-    let cache_key = cache_key(&args.cache_key, &plan)?;
-    let cache = cache::assemble(&args.cache, &report, &cache_key, &mut payload)?;
-    let license_bytes = license_inventory(plan_digest, &report, &cache.source_ids)?;
+    let cache_key = cache_key(&args.cache_key, &inputs.plan)?;
+    let cache = cache::assemble(&args.cache, &inputs.report, &cache_key, &mut payload)?;
+    let license_bytes = license_inventory(inputs.plan_digest, &inputs.report, &cache.source_ids)?;
     payload.write(
         &license_bytes,
         "license/release-inventory".to_owned(),
@@ -352,53 +426,18 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
     registry::assemble(
         &args.registry,
         &args.registry_result,
-        &plan,
-        plan_digest,
+        &inputs.plan,
+        inputs.plan_digest,
         &mut payload,
     )?;
-    images::assemble(&args.image_sets, &plan, nix, &mut payload)?;
+    images::assemble(&args.image_sets, &inputs.plan, nix, &mut payload)?;
     if let Some(container) = &args.container {
-        oci::assemble(container, &args.registry, &plan, &mut payload)?;
+        oci::assemble(container, &args.registry, &inputs.plan, &mut payload)?;
     } else {
         oci::require_absent(&args.registry)?;
     }
 
-    let packages = package_results(&plan);
-    let images = image_results(&plan);
-    let mut artifacts = vec![ArtifactRecord {
-        id: "control/release-plan".to_owned(),
-        kind: ArtifactKind::ReleasePlan,
-        platform: None,
-        system_variant: None,
-        image: None,
-        path: BundlePath::parse("release-plan.json")?,
-        size_bytes: u64::try_from(plan_bytes.len())?,
-        sha256: plan_digest,
-        media_type: "application/json".to_owned(),
-        compression: Compression::None,
-        derivation: None,
-        output: None,
-        store_path: None,
-        nar_hash: None,
-        relationships: Vec::new(),
-    }];
-    artifacts.append(&mut payload.artifacts);
-    artifacts.sort_by(|left, right| left.id.cmp(&right.id));
-
-    let manifest = ReleaseManifestV1 {
-        schema_version: aos_release_format::RELEASE_MANIFEST_V2.to_owned(),
-        release_id: plan.release_id.clone(),
-        version: plan.version.clone(),
-        release_class: plan.release_class,
-        registry: plan.registry.clone(),
-        plan_digest,
-        source_commit: plan.source.commit.clone(),
-        packages,
-        images,
-        artifacts,
-    };
-    manifest.validate(&plan)?;
-
+    let manifest = build_manifest(&inputs, payload.artifacts)?;
     let manifest_bytes = canonical::to_vec(&manifest)?;
     crate::write_new_file_mode(
         &assembled.join("release-manifest-payload.json"),
@@ -418,7 +457,7 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.assembly-result/v1",
-        "release_id": plan.release_id,
+        "release_id": inputs.plan.release_id,
         "artifacts": manifest.artifacts.len(),
         "payload": args.output.join("payload"),
         "manifest_payload": args.output.join("release-manifest-payload.json"),

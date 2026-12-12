@@ -187,12 +187,23 @@ fn persist_publication(
     )
 }
 
-async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Result<()> {
+struct VerifiedRefreshInputs {
+    plan: ReleasePlan,
+    plan_digest: Sha256Digest,
+    root: TufEnvelopeV1<RootMetadataV1>,
+    snapshot: TufEnvelopeV1<SnapshotMetadataV1>,
+    continuity: Option<(TufEnvelopeV1<TimestampMetadataV1>, TimestampContinuity)>,
+    now: SystemTime,
+}
+
+fn load_and_verify_refresh_inputs(
+    args: &ReleaseTimestampRefreshArgs,
+) -> Result<VerifiedRefreshInputs> {
     let plan_bytes = capture::control_file(&args.plan, "release plan")?;
     canonical::require_canonical(&plan_bytes, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
-    let destination = plan.destination(&args.to)?;
+    let _ = plan.destination(&args.to)?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
 
     let root: TufEnvelopeV1<RootMetadataV1> = read_canonical(&args.root, "TUF root")?;
@@ -224,10 +235,10 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     // The prior timestamp fixes the continuity mode: the same snapshot is a
     // renewal, a newer snapshot is a later release on the same surface, and
     // anything else (an older or conflicting snapshot) fails closed.
-    let continuity = match &previous {
+    let continuity = match previous {
         Some(previous) => {
             let mode = TimestampContinuity::between(&previous.signed, &snapshot)?;
-            verify_prior_timestamp_for_continuity(previous, &root.signed, &snapshot, mode)?;
+            verify_prior_timestamp_for_continuity(&previous, &root.signed, &snapshot, mode)?;
             if Some(args.version) != previous.signed.version.checked_add(1) {
                 bail!("timestamp refresh version must increase by exactly one");
             }
@@ -240,28 +251,123 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
             None
         }
     };
-    let previous_version = continuity
+
+    Ok(VerifiedRefreshInputs {
+        plan,
+        plan_digest,
+        root,
+        snapshot,
+        continuity,
+        now,
+    })
+}
+
+fn write_prepared_timestamp_request(
+    args: &ReleaseTimestampRefreshArgs,
+    destination_name: &str,
+    snapshot_version: u64,
+    expected_request: &SigningRequestV1,
+    printer: &Printer,
+) -> Result<()> {
+    let request_digest = expected_request.digest()?;
+    sign_share::write_new_canonical(&args.output, expected_request, "timestamp signing request")?;
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.timestamp-signing-request-result/v1",
+        "destination": destination_name,
+        "version": args.version,
+        "snapshot_version": snapshot_version,
+        "request_digest": request_digest,
+        "threshold": expected_request.threshold,
+        "eligible_key_ids": expected_request.eligible_key_ids,
+        "output": args.output,
+    })) {
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Prepared timestamp {} signing request for {} ({} of {} signatures required) at {}",
+        args.version,
+        destination_name,
+        expected_request.threshold,
+        expected_request.eligible_key_ids.len(),
+        args.output.display()
+    ));
+    Ok(())
+}
+
+async fn sign_timestamp_locally(
+    args: &ReleaseTimestampRefreshArgs,
+    plan: &ReleasePlan,
+    plan_digest: Sha256Digest,
+    provider_revision: &str,
+    signed: &TimestampMetadataV1,
+    payload: &[u8],
+    signing_keys: Vec<(TrustedEd25519Key, String)>,
+) -> Result<Vec<TufSignatureV1>> {
+    let signer = ExternalSigner::resolve(
+        args.signer_executable.as_deref(),
+        args.signer_config.as_deref(),
+        Duration::from_secs(args.signer_timeout_seconds),
+    )?;
+    let payload_digest = metadata_signing_digest(TufRole::Timestamp, signed)?;
+    let mut signatures = Vec::with_capacity(signing_keys.len());
+    let mut nonces = BTreeSet::new();
+    for (key, identity) in signing_keys {
+        let nonce = fresh_nonce(&mut nonces)?;
+        let request = SigningRequest {
+            schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
+            request_id: format!("timestamp-{}", &nonce[..20]),
+            nonce,
+            registry: plan.registry.clone(),
+            release_id: plan.release_id.clone(),
+            plan_digest,
+            manifest_digest: None,
+            role: SignerRole::TufTimestamp,
+            key_id: key.key_id.clone(),
+            provider_revision: provider_revision.to_owned(),
+            algorithm: SignatureAlgorithm::Ed25519,
+            operation: SigningOperation::SignPayload,
+            context: SigningContext::Tuf {
+                metadata_role: "timestamp".to_owned(),
+                metadata_version: args.version,
+            },
+            payload_digest,
+            approval_policy_digest: plan.restricted_operator_policy_digest,
+        };
+        let response = signer
+            .sign_ed25519(&request, payload, &key, &identity)
+            .await?;
+        signatures.push(TufSignatureV1 { request, response });
+    }
+    Ok(signatures)
+}
+
+async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Result<()> {
+    let inputs = load_and_verify_refresh_inputs(args)?;
+    let destination = inputs.plan.destination(&args.to)?;
+    let previous_version = inputs
+        .continuity
         .as_ref()
         .map(|(previous, _)| previous.signed.version);
 
     let signed = timestamp_metadata(
-        &plan.registry,
+        &inputs.plan.registry,
         args.version,
         args.issued_at.clone(),
         args.expires.clone(),
-        &snapshot,
+        &inputs.snapshot,
     )?;
     let payload = canonical::to_vec(&signed)?;
-    let requirement = plan
+    let requirement = inputs
+        .plan
         .signers
         .iter()
         .find(|requirement| requirement.role == SignerRole::TufTimestamp)
         .context("release plan lacks the timestamp signer policy")?;
-    super::tuf::require_policy_match(&root.signed, &plan, TufRole::Timestamp)?;
+    super::tuf::require_policy_match(&inputs.root.signed, &inputs.plan, TufRole::Timestamp)?;
 
     let expected_request = SigningRequestV1::for_tuf(&TufSigningRequestParams {
-        plan: &plan,
-        plan_digest,
+        plan: &inputs.plan,
+        plan_digest: inputs.plan_digest,
         manifest_digest: None,
         role: TufRole::Timestamp,
         metadata_version: args.version,
@@ -271,37 +377,22 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     })?;
 
     if args.prepare_only {
-        let request_digest = expected_request.digest()?;
-        sign_share::write_new_canonical(
-            &args.output,
+        return write_prepared_timestamp_request(
+            args,
+            &destination.name,
+            inputs.snapshot.signed.version,
             &expected_request,
-            "timestamp signing request",
-        )?;
-        if printer.json_if_active(&serde_json::json!({
-            "schema_version": "aos.release.timestamp-signing-request-result/v1",
-            "destination": destination.name,
-            "version": args.version,
-            "snapshot_version": snapshot.signed.version,
-            "request_digest": request_digest,
-            "threshold": expected_request.threshold,
-            "eligible_key_ids": expected_request.eligible_key_ids,
-            "output": args.output,
-        })) {
-            return Ok(());
-        }
-        printer.success(&format!(
-            "Prepared timestamp {} signing request for {} ({} of {} signatures required) at {}",
-            args.version,
-            destination.name,
-            expected_request.threshold,
-            expected_request.eligible_key_ids.len(),
-            args.output.display()
-        ));
-        return Ok(());
+            printer,
+        );
     }
 
     let has_shares = !args.signature_shares.is_empty();
-    let signing_keys = timestamp_signing_keys(&root.signed, &plan, &args.signing_keys, has_shares)?;
+    let signing_keys = timestamp_signing_keys(
+        &inputs.root.signed,
+        &inputs.plan,
+        &args.signing_keys,
+        has_shares,
+    )?;
     let signatures = if has_shares {
         let trusted_keys: Vec<TrustedEd25519Key> =
             signing_keys.iter().map(|(key, _)| key.clone()).collect();
@@ -316,52 +407,32 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
             .collect::<Result<Vec<_>>>()?;
         aggregate_tuf_signatures(&expected_request, &shares, &trusted_keys, &identities)?
     } else {
-        let signer = ExternalSigner::resolve(
-            args.signer_executable.as_deref(),
-            args.signer_config.as_deref(),
-            Duration::from_secs(args.signer_timeout_seconds),
-        )?;
-        let payload_digest = metadata_signing_digest(TufRole::Timestamp, &signed)?;
-        let mut signatures = Vec::with_capacity(signing_keys.len());
-        let mut nonces = BTreeSet::new();
-        for (key, identity) in signing_keys {
-            let nonce = fresh_nonce(&mut nonces)?;
-            let request = SigningRequest {
-                schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
-                request_id: format!("timestamp-{}", &nonce[..20]),
-                nonce,
-                registry: plan.registry.clone(),
-                release_id: plan.release_id.clone(),
-                plan_digest,
-                manifest_digest: None,
-                role: SignerRole::TufTimestamp,
-                key_id: key.key_id.clone(),
-                provider_revision: requirement.provider_revision.clone(),
-                algorithm: SignatureAlgorithm::Ed25519,
-                operation: SigningOperation::SignPayload,
-                context: SigningContext::Tuf {
-                    metadata_role: "timestamp".to_owned(),
-                    metadata_version: args.version,
-                },
-                payload_digest,
-                approval_policy_digest: plan.restricted_operator_policy_digest,
-            };
-            let response = signer
-                .sign_ed25519(&request, &payload, &key, &identity)
-                .await?;
-            signatures.push(TufSignatureV1 { request, response });
-        }
-        signatures
+        sign_timestamp_locally(
+            args,
+            &inputs.plan,
+            inputs.plan_digest,
+            &requirement.provider_revision,
+            &signed,
+            &payload,
+            signing_keys,
+        )
+        .await?
     };
 
     let envelope = TufEnvelopeV1 { signed, signatures };
-    verify_timestamp(&envelope, &root.signed, &snapshot, previous_version, now)?;
-    if let Some((previous, mode)) = &continuity {
-        verify_timestamp_succession(&previous.signed, &envelope.signed, &snapshot, *mode)?;
+    verify_timestamp(
+        &envelope,
+        &inputs.root.signed,
+        &inputs.snapshot,
+        previous_version,
+        inputs.now,
+    )?;
+    if let Some((previous, mode)) = &inputs.continuity {
+        verify_timestamp_succession(&previous.signed, &envelope.signed, &inputs.snapshot, *mode)?;
     }
     crate::write_new_file(&args.output, &canonical::to_vec(&envelope)?)?;
 
-    let continuity_name = match continuity.map(|(_, mode)| mode) {
+    let continuity_name = match inputs.continuity.map(|(_, mode)| mode) {
         None => "first",
         Some(TimestampContinuity::SameSnapshot) => "same-snapshot",
         Some(TimestampContinuity::NewSnapshot) => "new-snapshot",
@@ -369,7 +440,7 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.timestamp-refresh-result/v1",
         "version": envelope.signed.version,
-        "snapshot_version": snapshot.signed.version,
+        "snapshot_version": inputs.snapshot.signed.version,
         "continuity": continuity_name,
         "signature_count": envelope.signatures.len(),
         "output": args.output,
@@ -379,7 +450,7 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     printer.success(&format!(
         "Signed timestamp {} for snapshot {} ({continuity_name}) at {}",
         envelope.signed.version,
-        snapshot.signed.version,
+        inputs.snapshot.signed.version,
         args.output.display()
     ));
     Ok(())

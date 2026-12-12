@@ -74,6 +74,15 @@ pub(crate) fn verify_executor_response(
     Ok(())
 }
 
+pub(super) async fn write_artifact_atomic(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(&path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o600))
+            .with_context(|| format!("atomically writing {}", path.display()))
+    })
+    .await
+    .context("joining atomic artifact write worker")?
+}
+
 pub(super) async fn invoke_executor(
     executable: &Path,
     timeout: Duration,
@@ -115,8 +124,8 @@ pub(crate) async fn invoke_scenario(
     };
 
     if directory != Path::new("/") {
-        tokio::fs::write(directory.join("scenario-stdout"), &output.stdout).await?;
-        tokio::fs::write(directory.join("scenario-stderr"), &output.stderr).await?;
+        write_artifact_atomic(directory.join("scenario-stdout"), output.stdout.clone()).await?;
+        write_artifact_atomic(directory.join("scenario-stderr"), output.stderr.clone()).await?;
     }
     if !output.status.success() {
         bail!(

@@ -82,10 +82,8 @@ pub(super) async fn execute(
         store,
         plan,
         confinement,
-        verbose,
-        quiet,
-        printer,
         stream,
+        ..
     } = *ctx;
     if matches!(run.state, RunState::PolicyValid | RunState::QuickGated) {
         return patch::verified_record(store, run);
@@ -94,16 +92,7 @@ pub(super) async fn execute(
         bail!("run is not at a deterministic materialization boundary");
     }
     let root = std::path::PathBuf::from(&run.worktree);
-    if let Some(record) = store.read_materialization(run.run_id.as_str())? {
-        patch::verify_recorded_patch(&root, &record)?;
-        if run.state == RunState::Materializing {
-            store.transition(
-                run,
-                RunState::PolicyValid,
-                ActorClass::Controller,
-                state::now_unix()?,
-            )?;
-        }
+    if let Some(record) = resume_recorded_materialization(store, run, &root)? {
         return Ok(record);
     }
     if run.state == RunState::Materializing {
@@ -114,7 +103,7 @@ pub(super) async fn execute(
         .detect()
         .context("verifying local materialization confinement")?;
     let scratch = store.scratch_directory(run.run_id.as_str(), "materialize")?;
-    let (_, confinement) = artifacts::confined_nix_json(
+    let (_, confinement_record) = artifacts::confined_nix_json(
         &root,
         &scratch,
         backend.as_ref(),
@@ -137,115 +126,25 @@ pub(super) async fn execute(
         )?;
     }
 
-    let mut sources = Vec::new();
-    let mut unit_mutations = Vec::with_capacity(plan.units.len());
     let total_units = u64::try_from(plan.units.len()).unwrap_or(u64::MAX);
-    stream.emit(
-        "materialize",
-        Some(&run.run_id),
-        TaskStatus::Running,
-        "Resolving planned upstream sources and hashes",
-        Some(0),
-        Some(total_units),
-    )?;
-    for (unit_index, unit) in plan.units.iter().enumerate() {
-        let activity = printer.activity(&format!("Resolve sources: {}", unit.unit_id));
-        let resolved = sources::resolve_sources(store, &root, &scratch, unit).await?;
-        activity.finish();
-        stream.emit(
-            "materialize",
-            Some(&run.run_id),
-            TaskStatus::Running,
-            &format!("Resolved sources for {}", unit.unit_id),
-            Some(u64::try_from(unit_index + 1).unwrap_or(total_units)),
-            Some(total_units),
-        )?;
-        let mut mutations = unit.semantic_mutations.clone();
-        for source in &resolved {
-            let intent = unit
-                .sources
-                .iter()
-                .find(|intent| intent.component == source.component && intent.slot == source.slot)
-                .ok_or_else(|| anyhow::anyhow!("resolved source was not authorized by the plan"))?;
-            mutations.push(SemanticMutation {
-                owner: mutation_owner(unit)?.to_string(),
-                field_path: vec![
-                    "components".to_string(),
-                    source.component.to_string(),
-                    "sources".to_string(),
-                    source.slot.to_string(),
-                    "hash".to_string(),
-                ],
-                expected: intent.expected_hash.clone(),
-                replacement: source.hash.clone(),
-            });
-        }
-        sources.extend(resolved);
-        unit_mutations.push((unit, mutations));
-    }
+    let (sources, unit_mutations) =
+        resolve_plan_sources(ctx, run, &root, &scratch, total_units).await?;
     let mutations = unit_mutations
         .iter()
         .flat_map(|(_, mutations)| mutations.iter().cloned())
         .collect::<Vec<_>>();
     let originals = capture_owner_files(&root, &mutations)?;
-    let preimages = originals
-        .iter()
-        .map(|(path, mode, contents)| {
-            Ok(MaterializationPreimage {
-                path: path
-                    .strip_prefix(&root)
-                    .context("materialization owner escaped its worktree")?
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("materialization owner is not UTF-8"))?
-                    .to_string(),
-                mode: *mode,
-                contents: String::from_utf8(contents.clone())
-                    .context("materialization owner is not UTF-8")?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let preimages = build_preimages(&root, &originals)?;
     store.write_materialization_intent(run, &preimages)?;
-    let materialized = (|| {
-        let mutation_activity = printer.activity("Apply exact package metadata updates");
-        for (unit, mutations) in &unit_mutations {
-            apply_mutations(&root, unit.unit_id.as_str(), mutations)?;
-        }
-        mutation_activity.finish();
-        let mut resolved_artifacts = Vec::new();
-        for unit in &plan.units {
-            resolved_artifacts.extend(artifacts::resolve_artifacts(
-                &root,
-                &scratch,
-                backend.as_ref(),
-                unit,
-                verbose,
-                quiet,
-                printer,
-            )?);
-        }
-        let verification = printer.activity("Verify candidate inventory and artifact closure");
-        stream.emit(
-            "policy",
-            Some(&run.run_id),
-            TaskStatus::Running,
-            "Verifying candidate inventory, artifact closure, and diff policy",
-            None,
-            None,
-        )?;
-        verify::verify_post_inventory(&root, plan, backend.as_ref(), &scratch, verbose, quiet)?;
-        verify::verify_post_artifacts(
-            &root,
-            plan,
-            &resolved_artifacts,
-            backend.as_ref(),
-            &scratch,
-            verbose,
-            quiet,
-        )?;
-        verification.finish();
-        Ok::<_, anyhow::Error>(resolved_artifacts)
-    })();
-    let resolved_artifacts = match materialized {
+
+    let resolved_artifacts = match apply_and_verify_materialization(
+        ctx,
+        run,
+        &root,
+        &scratch,
+        backend.as_ref(),
+        &unit_mutations,
+    ) {
         Ok(artifacts) => artifacts,
         Err(error) => {
             restore_owner_files(&originals)?;
@@ -276,7 +175,7 @@ pub(super) async fn execute(
         attempt: 0,
         sources,
         artifacts: resolved_artifacts,
-        confinement,
+        confinement: confinement_record,
         patch_digest: Sha256Digest::separated("aos.package-update-patch/v1", &patch_bytes),
         changed_paths,
         completed_at_unix: state::now_unix()?,
@@ -290,6 +189,160 @@ pub(super) async fn execute(
         state::now_unix()?,
     )?;
     Ok(record)
+}
+
+fn resume_recorded_materialization(
+    store: &StateStore,
+    run: &mut PackageUpdateRunV1,
+    root: &Path,
+) -> Result<Option<MaterializationRecordV1>> {
+    let Some(record) = store.read_materialization(run.run_id.as_str())? else {
+        return Ok(None);
+    };
+    patch::verify_recorded_patch(root, &record)?;
+    if run.state == RunState::Materializing {
+        store.transition(
+            run,
+            RunState::PolicyValid,
+            ActorClass::Controller,
+            state::now_unix()?,
+        )?;
+    }
+    Ok(Some(record))
+}
+
+async fn resolve_plan_sources<'a>(
+    ctx: &MaterializeContext<'a>,
+    run: &PackageUpdateRunV1,
+    root: &Path,
+    scratch: &Path,
+    total_units: u64,
+) -> Result<(
+    Vec<aos_package_maintenance::run::MaterializedSource>,
+    Vec<(&'a PackageUpdateUnitPlan, Vec<SemanticMutation>)>,
+)> {
+    let mut sources = Vec::new();
+    let mut unit_mutations = Vec::with_capacity(ctx.plan.units.len());
+    ctx.stream.emit(
+        "materialize",
+        Some(&run.run_id),
+        TaskStatus::Running,
+        "Resolving planned upstream sources and hashes",
+        Some(0),
+        Some(total_units),
+    )?;
+    for (unit_index, unit) in ctx.plan.units.iter().enumerate() {
+        let activity = ctx
+            .printer
+            .activity(&format!("Resolve sources: {}", unit.unit_id));
+        let resolved = sources::resolve_sources(ctx.store, root, scratch, unit).await?;
+        activity.finish();
+        ctx.stream.emit(
+            "materialize",
+            Some(&run.run_id),
+            TaskStatus::Running,
+            &format!("Resolved sources for {}", unit.unit_id),
+            Some(u64::try_from(unit_index + 1).unwrap_or(total_units)),
+            Some(total_units),
+        )?;
+        let mut mutations = unit.semantic_mutations.clone();
+        for source in &resolved {
+            let intent = unit
+                .sources
+                .iter()
+                .find(|intent| intent.component == source.component && intent.slot == source.slot)
+                .ok_or_else(|| anyhow::anyhow!("resolved source was not authorized by the plan"))?;
+            mutations.push(SemanticMutation {
+                owner: mutation_owner(unit)?.to_string(),
+                field_path: vec![
+                    "components".to_string(),
+                    source.component.to_string(),
+                    "sources".to_string(),
+                    source.slot.to_string(),
+                    "hash".to_string(),
+                ],
+                expected: intent.expected_hash.clone(),
+                replacement: source.hash.clone(),
+            });
+        }
+        sources.extend(resolved);
+        unit_mutations.push((unit, mutations));
+    }
+    Ok((sources, unit_mutations))
+}
+
+fn build_preimages(
+    root: &Path,
+    originals: &[(std::path::PathBuf, u32, Vec<u8>)],
+) -> Result<Vec<MaterializationPreimage>> {
+    originals
+        .iter()
+        .map(|(path, mode, contents)| {
+            Ok(MaterializationPreimage {
+                path: path
+                    .strip_prefix(root)
+                    .context("materialization owner escaped its worktree")?
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("materialization owner is not UTF-8"))?
+                    .to_string(),
+                mode: *mode,
+                contents: String::from_utf8(contents.clone())
+                    .context("materialization owner is not UTF-8")?,
+            })
+        })
+        .collect()
+}
+
+fn apply_and_verify_materialization(
+    ctx: &MaterializeContext<'_>,
+    run: &PackageUpdateRunV1,
+    root: &Path,
+    scratch: &Path,
+    backend: &dyn super::confinement::ConfinementBackend,
+    unit_mutations: &[(&PackageUpdateUnitPlan, Vec<SemanticMutation>)],
+) -> Result<Vec<aos_package_maintenance::run::MaterializedArtifact>> {
+    let mutation_activity = ctx.printer.activity("Apply exact package metadata updates");
+    for (unit, mutations) in unit_mutations {
+        apply_mutations(root, unit.unit_id.as_str(), mutations)?;
+    }
+    mutation_activity.finish();
+
+    let mut resolved_artifacts = Vec::new();
+    for unit in &ctx.plan.units {
+        resolved_artifacts.extend(artifacts::resolve_artifacts(
+            root,
+            scratch,
+            backend,
+            unit,
+            ctx.verbose,
+            ctx.quiet,
+            ctx.printer,
+        )?);
+    }
+
+    let verification = ctx
+        .printer
+        .activity("Verify candidate inventory and artifact closure");
+    ctx.stream.emit(
+        "policy",
+        Some(&run.run_id),
+        TaskStatus::Running,
+        "Verifying candidate inventory, artifact closure, and diff policy",
+        None,
+        None,
+    )?;
+    verify::verify_post_inventory(root, ctx.plan, backend, scratch, ctx.verbose, ctx.quiet)?;
+    verify::verify_post_artifacts(
+        root,
+        ctx.plan,
+        &resolved_artifacts,
+        backend,
+        scratch,
+        ctx.verbose,
+        ctx.quiet,
+    )?;
+    verification.finish();
+    Ok(resolved_artifacts)
 }
 
 fn reconcile_interrupted_materialization(

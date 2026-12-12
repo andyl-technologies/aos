@@ -50,69 +50,86 @@ pub(super) fn parse_options(command: &MaintainMigrateArgs) -> Result<MigrateOpti
     })
 }
 
-pub(super) fn execute_migration(
-    repo_root: &Path,
-    targets: &[String],
-    options: &MigrateOptions,
-) -> Result<(
-    MigrateReport,
-    CommandDisposition,
-    Vec<Diagnostic>,
-    Vec<NextAction>,
-)> {
-    let mut files = Vec::with_capacity(targets.len());
-    let mut pending_writes = Vec::new();
-    let mut all_warnings = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut seen_paths = BTreeSet::new();
-    let mut combined_patch = String::new();
-    let mut has_errors = false;
-    let mut has_unmigrated = false;
+struct MigrationBatch {
+    files: Vec<FileMigrationRecord>,
+    pending_writes: Vec<PendingWrite>,
+    warnings: Vec<String>,
+    diagnostics: Vec<Diagnostic>,
+    seen_paths: BTreeSet<String>,
+    combined_patch: String,
+    has_errors: bool,
+    has_unmigrated: bool,
+}
 
-    for target in targets {
+impl MigrationBatch {
+    fn new(capacity: usize) -> Self {
+        Self {
+            files: Vec::with_capacity(capacity),
+            pending_writes: Vec::new(),
+            warnings: Vec::new(),
+            diagnostics: Vec::new(),
+            seen_paths: BTreeSet::new(),
+            combined_patch: String::new(),
+            has_errors: false,
+            has_unmigrated: false,
+        }
+    }
+
+    fn record_error(
+        &mut self,
+        code: &str,
+        target: &str,
+        path: Option<String>,
+        status: FileStatus,
+        message: String,
+    ) {
+        self.has_errors = true;
+        let label = path.as_deref().unwrap_or(target);
+        self.diagnostics.push(diagnostic(
+            code,
+            DiagnosticSeverity::Error,
+            &format!("{label}: {message}"),
+        ));
+        self.files.push(error_record(target, path, status, message));
+    }
+
+    fn process_target(&mut self, repo_root: &Path, target: &str, options: &MigrateOptions) {
         let resolved = match resolve_target(repo_root, target) {
             Ok(resolved) => resolved,
             Err(error) => {
-                has_errors = true;
-                let message = format!("{error:#}");
-                diagnostics.push(diagnostic(
+                self.record_error(
                     "maintain.migrate-target-error",
-                    DiagnosticSeverity::Error,
-                    &format!("{target}: {message}"),
-                ));
-                files.push(error_record(target, None, FileStatus::Error, message));
-                continue;
+                    target,
+                    None,
+                    FileStatus::Error,
+                    format!("{error:#}"),
+                );
+                return;
             }
         };
 
-        if !seen_paths.insert(resolved.relative.clone()) {
-            continue;
+        if !self.seen_paths.insert(resolved.relative.clone()) {
+            return;
         }
 
         let source = match read_bounded_recipe(&resolved.absolute) {
             Ok(source) => source,
             Err(error) => {
-                has_errors = true;
-                let message = format!("{error:#}");
-                diagnostics.push(diagnostic(
+                self.record_error(
                     "maintain.migrate-read-failed",
-                    DiagnosticSeverity::Error,
-                    &format!("{}: {message}", resolved.relative),
-                ));
-                files.push(error_record(
                     target,
                     Some(resolved.relative),
                     FileStatus::Error,
-                    message,
-                ));
-                continue;
+                    format!("{error:#}"),
+                );
+                return;
             }
         };
 
         match inspect_and_migrate(&resolved.relative, &source, options) {
             Ok(InspectionOutcome::AlreadyMigrated { helper }) => {
-                files.push(FileMigrationRecord {
-                    target: target.clone(),
+                self.files.push(FileMigrationRecord {
+                    target: target.to_string(),
                     path: Some(resolved.relative),
                     status: FileStatus::AlreadyMigrated,
                     helper: Some(helper.as_str().to_string()),
@@ -126,103 +143,118 @@ pub(super) fn execute_migration(
                 });
             }
             Ok(InspectionOutcome::Migrated(planned)) => {
-                has_unmigrated = true;
-                for warning in &planned.warnings {
-                    let prefixed = format!("{}: {warning}", resolved.relative);
-                    all_warnings.push(prefixed.clone());
-                    diagnostics.push(diagnostic(
-                        "maintain.migrate-warning",
-                        DiagnosticSeverity::Warning,
-                        &prefixed,
-                    ));
-                }
-
-                if !planned.patch.is_empty() {
-                    if !combined_patch.is_empty() && !combined_patch.ends_with('\n') {
-                        combined_patch.push('\n');
-                    }
-                    combined_patch.push_str(&planned.patch);
-                }
-
-                let file_status = match options.mode {
-                    MigrateMode::Preview | MigrateMode::Write => FileStatus::Preview,
-                    MigrateMode::Check => FileStatus::NeedsMigration,
-                };
-
-                let record_index = files.len();
-                files.push(FileMigrationRecord {
-                    target: target.clone(),
-                    path: Some(resolved.relative.clone()),
-                    status: file_status,
-                    helper: Some(planned.helper.as_str().to_string()),
-                    provider: Some(planned.provider),
-                    unit_id: Some(planned.unit_id),
-                    version: Some(planned.version),
-                    repository: planned.repository,
-                    warnings: planned.warnings,
-                    error: None,
-                    patch: Some(planned.patch),
-                });
-
-                if options.mode == MigrateMode::Write {
-                    pending_writes.push(PendingWrite {
-                        abs_path: resolved.absolute,
-                        formatted_source: planned.formatted_source,
-                        record_index,
-                    });
-                }
+                self.record_migrated(target, resolved, planned, options.mode);
             }
             Ok(InspectionOutcome::Unsupported(reason)) => {
-                has_errors = true;
-                has_unmigrated = true;
-                diagnostics.push(diagnostic(
+                self.has_unmigrated = true;
+                self.record_error(
                     "maintain.migrate-unsupported",
-                    DiagnosticSeverity::Error,
-                    &format!("{}: {reason}", resolved.relative),
-                ));
-                files.push(error_record(
                     target,
                     Some(resolved.relative),
                     FileStatus::Unsupported,
                     reason,
-                ));
+                );
             }
             Err(error) => {
-                has_errors = true;
-                let message = format!("{error:#}");
-                diagnostics.push(diagnostic(
+                self.record_error(
                     "maintain.migrate-failed",
-                    DiagnosticSeverity::Error,
-                    &format!("{}: {message}", resolved.relative),
-                ));
-                files.push(error_record(
                     target,
                     Some(resolved.relative),
                     FileStatus::Error,
-                    message,
-                ));
+                    format!("{error:#}"),
+                );
             }
         }
     }
 
+    fn record_migrated(
+        &mut self,
+        target: &str,
+        resolved: super::ResolvedTarget,
+        planned: super::PlannedMigration,
+        mode: MigrateMode,
+    ) {
+        self.has_unmigrated = true;
+        for warning in &planned.warnings {
+            let prefixed = format!("{}: {warning}", resolved.relative);
+            self.warnings.push(prefixed.clone());
+            self.diagnostics.push(diagnostic(
+                "maintain.migrate-warning",
+                DiagnosticSeverity::Warning,
+                &prefixed,
+            ));
+        }
+
+        if !planned.patch.is_empty() {
+            if !self.combined_patch.is_empty() && !self.combined_patch.ends_with('\n') {
+                self.combined_patch.push('\n');
+            }
+            self.combined_patch.push_str(&planned.patch);
+        }
+
+        let file_status = match mode {
+            MigrateMode::Preview | MigrateMode::Write => FileStatus::Preview,
+            MigrateMode::Check => FileStatus::NeedsMigration,
+        };
+
+        let record_index = self.files.len();
+        self.files.push(FileMigrationRecord {
+            target: target.to_string(),
+            path: Some(resolved.relative),
+            status: file_status,
+            helper: Some(planned.helper.as_str().to_string()),
+            provider: Some(planned.provider),
+            unit_id: Some(planned.unit_id),
+            version: Some(planned.version),
+            repository: planned.repository,
+            warnings: planned.warnings,
+            error: None,
+            patch: Some(planned.patch),
+        });
+
+        if mode == MigrateMode::Write {
+            self.pending_writes.push(PendingWrite {
+                abs_path: resolved.absolute,
+                formatted_source: planned.formatted_source,
+                record_index,
+            });
+        }
+    }
+}
+
+pub(super) fn execute_migration(
+    repo_root: &Path,
+    targets: &[String],
+    options: &MigrateOptions,
+) -> Result<(
+    MigrateReport,
+    CommandDisposition,
+    Vec<Diagnostic>,
+    Vec<NextAction>,
+)> {
+    let mut batch = MigrationBatch::new(targets.len());
+    for target in targets {
+        batch.process_target(repo_root, target, options);
+    }
+
     // In `--write` mode, fail closed on any error/unsupported target without
     // writing partial changes across the batch.
-    if options.mode == MigrateMode::Write && !has_errors {
-        for write in pending_writes {
+    if options.mode == MigrateMode::Write && !batch.has_errors {
+        for write in batch.pending_writes {
             atomic_write_verified(&write.abs_path, &write.formatted_source)?;
-            if let Some(record) = files.get_mut(write.record_index) {
+            if let Some(record) = batch.files.get_mut(write.record_index) {
                 record.status = FileStatus::Migrated;
             }
         }
     }
 
-    let provider = summarize_provider(&files);
+    let provider = summarize_provider(&batch.files);
     let (status, disposition, next_actions) = finalize_outcome(
         options.mode,
         targets,
-        has_errors,
-        has_unmigrated,
-        &mut diagnostics,
+        batch.has_errors,
+        batch.has_unmigrated,
+        &mut batch.diagnostics,
     );
 
     let report = MigrateReport {
@@ -231,12 +263,12 @@ pub(super) fn execute_migration(
         mode: options.mode.as_str(),
         status,
         provider,
-        files,
-        patch: combined_patch,
-        warnings: all_warnings,
+        files: batch.files,
+        patch: batch.combined_patch,
+        warnings: batch.warnings,
     };
 
-    Ok((report, disposition, diagnostics, next_actions))
+    Ok((report, disposition, batch.diagnostics, next_actions))
 }
 
 fn error_record(

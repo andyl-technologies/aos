@@ -27,6 +27,83 @@ const RECIPE_SCHEMA_V3: &str = "aos.image.assembly-recipe/v3";
 const MAX_RECIPE_BYTES: u64 = 1024 * 1024;
 const MAX_DEPLOYMENT_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Static unsigned input files required in every Linux image assembly directory.
+const ASSEMBLY_FILE_SPECS: &[(&str, AssemblyFileKind, &str)] = &[
+    (
+        "bootloader",
+        AssemblyFileKind::Bootloader,
+        "inputs/systemd-boot.efi",
+    ),
+    (
+        "enrollment",
+        AssemblyFileKind::FirmwareEnrollment,
+        "inputs/firmware-enrollment.tar",
+    ),
+    ("initrd", AssemblyFileKind::Initrd, "inputs/initrd.img"),
+    ("kernel", AssemblyFileKind::Kernel, "inputs/vmlinuz"),
+    (
+        "kernel-config",
+        AssemblyFileKind::KernelConfig,
+        "inputs/kernel.config",
+    ),
+    (
+        "module-certificate",
+        AssemblyFileKind::ModuleCertificate,
+        "trust/module-signing.crt",
+    ),
+    (
+        "os-release",
+        AssemblyFileKind::OsRelease,
+        "inputs/os-release",
+    ),
+    (
+        "pcr-public-key",
+        AssemblyFileKind::PcrPublicKey,
+        "trust/pcr-public.pem",
+    ),
+    (
+        "recovery-initrd-a",
+        AssemblyFileKind::RecoveryInitrdA,
+        "inputs/recovery-initrd-a.img",
+    ),
+    (
+        "recovery-initrd-b",
+        AssemblyFileKind::RecoveryInitrdB,
+        "inputs/recovery-initrd-b.img",
+    ),
+    (
+        "recovery-os-release-a",
+        AssemblyFileKind::RecoveryOsReleaseA,
+        "inputs/recovery-os-release-a",
+    ),
+    (
+        "recovery-os-release-b",
+        AssemblyFileKind::RecoveryOsReleaseB,
+        "inputs/recovery-os-release-b",
+    ),
+    (
+        "root-filesystem",
+        AssemblyFileKind::RootFilesystem,
+        "inputs/root.img",
+    ),
+    (
+        "secure-boot-certificate",
+        AssemblyFileKind::SecureBootCertificate,
+        "trust/secure-boot-db.crt",
+    ),
+    ("uki-stub", AssemblyFileKind::UkiStub, "inputs/uki-stub.efi"),
+    (
+        "verity-root-hash",
+        AssemblyFileKind::VerityRootHash,
+        "inputs/root.roothash",
+    ),
+    (
+        "verity-tree",
+        AssemblyFileKind::VerityTree,
+        "inputs/root.verity",
+    ),
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AssemblyRecipeV1 {
@@ -81,149 +158,12 @@ struct SignerRoles {
 pub fn capture_unsigned_assembly(
     root: &Path,
     release_id: &str,
-    mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
+    resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
 ) -> Result<UnsignedImageAssemblyV1> {
-    let recipe_path = root.join("assembly-recipe.json");
-    let recipe_bytes = capture_control_file(&recipe_path, "image assembly recipe")?;
-    canonical::require_canonical(&recipe_bytes, "image assembly recipe")?;
-    let recipe: AssemblyRecipeV1 = canonical::from_slice(&recipe_bytes, "image assembly recipe")?;
-    if recipe.schema_version != RECIPE_SCHEMA_V3 {
-        bail!("unsupported image assembly recipe schema");
-    }
-    if [
-        recipe.command_lines.slot_a.to_string(),
-        recipe.command_lines.slot_b.to_string(),
-        recipe.command_lines.recovery.to_string(),
-        recipe.signer_roles.secure_boot.to_string(),
-        recipe.signer_roles.module.to_string(),
-        recipe.signer_roles.pcr.to_string(),
-    ]
-    .iter()
-    .any(|value| value.is_empty())
-    {
-        bail!("image assembly recipe has an empty command line or signer role");
-    }
+    let recipe = load_assembly_recipe(root)?;
+    let (files, initrd_contract) = capture_assembly_files(root, recipe.platform)?;
+    let tools = resolve_assembly_tools(recipe.tools, resolve_owner_nar_hash)?;
 
-    let specifications = [
-        (
-            "bootloader",
-            AssemblyFileKind::Bootloader,
-            "inputs/systemd-boot.efi",
-        ),
-        (
-            "enrollment",
-            AssemblyFileKind::FirmwareEnrollment,
-            "inputs/firmware-enrollment.tar",
-        ),
-        ("initrd", AssemblyFileKind::Initrd, "inputs/initrd.img"),
-        ("kernel", AssemblyFileKind::Kernel, "inputs/vmlinuz"),
-        (
-            "kernel-config",
-            AssemblyFileKind::KernelConfig,
-            "inputs/kernel.config",
-        ),
-        (
-            "module-certificate",
-            AssemblyFileKind::ModuleCertificate,
-            "trust/module-signing.crt",
-        ),
-        (
-            "os-release",
-            AssemblyFileKind::OsRelease,
-            "inputs/os-release",
-        ),
-        (
-            "pcr-public-key",
-            AssemblyFileKind::PcrPublicKey,
-            "trust/pcr-public.pem",
-        ),
-        (
-            "recovery-initrd-a",
-            AssemblyFileKind::RecoveryInitrdA,
-            "inputs/recovery-initrd-a.img",
-        ),
-        (
-            "recovery-initrd-b",
-            AssemblyFileKind::RecoveryInitrdB,
-            "inputs/recovery-initrd-b.img",
-        ),
-        (
-            "recovery-os-release-a",
-            AssemblyFileKind::RecoveryOsReleaseA,
-            "inputs/recovery-os-release-a",
-        ),
-        (
-            "recovery-os-release-b",
-            AssemblyFileKind::RecoveryOsReleaseB,
-            "inputs/recovery-os-release-b",
-        ),
-        (
-            "root-filesystem",
-            AssemblyFileKind::RootFilesystem,
-            "inputs/root.img",
-        ),
-        (
-            "secure-boot-certificate",
-            AssemblyFileKind::SecureBootCertificate,
-            "trust/secure-boot-db.crt",
-        ),
-        ("uki-stub", AssemblyFileKind::UkiStub, "inputs/uki-stub.efi"),
-        (
-            "verity-root-hash",
-            AssemblyFileKind::VerityRootHash,
-            "inputs/root.roothash",
-        ),
-        (
-            "verity-tree",
-            AssemblyFileKind::VerityTree,
-            "inputs/root.verity",
-        ),
-    ];
-    let mut files = specifications
-        .into_iter()
-        .map(|(id, kind, relative)| {
-            let path = BundlePath::parse(relative)?;
-            let (size_bytes, sha256) = capture_regular_file(&root.join(relative))?;
-            Ok(AssemblyFileV1 {
-                id: id.to_owned(),
-                kind,
-                path,
-                size_bytes,
-                sha256,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let relative = "inputs/initrd-stage-contract.json";
-    let contract_bytes = capture_control_file(&root.join(relative), "initrd stage contract")?;
-    canonical::require_canonical(&contract_bytes, "initrd stage contract")?;
-    let initrd_contract: InitrdStageContractV1 =
-        canonical::from_slice(&contract_bytes, "initrd stage contract")?;
-    files.push(AssemblyFileV1 {
-        id: "initrd-contract".to_owned(),
-        kind: AssemblyFileKind::InitrdContract,
-        path: BundlePath::parse(relative)?,
-        size_bytes: u64::try_from(contract_bytes.len())?,
-        sha256: Sha256Digest::of_bytes(&contract_bytes),
-    });
-    for stage in ["initrd", "host"] {
-        files.extend(capture_deployment(root, stage, recipe.platform)?);
-    }
-    files.sort_by(|left, right| left.id.cmp(&right.id));
-
-    let tools = recipe
-        .tools
-        .into_iter()
-        .map(|(id, tool)| {
-            let owner_nar_hash = resolve_owner_nar_hash(&tool.executable)
-                .with_context(|| format!("resolving owner NAR hash for tool {id}"))?;
-            Ok(AssemblyToolV1 {
-                id,
-                executable: tool.executable,
-                owner_nar_hash,
-                environment: tool.environment,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
     let assembly = UnsignedImageAssemblyV1 {
         schema_version: UNSIGNED_IMAGE_ASSEMBLY_V3.to_owned(),
         release_id: release_id.to_owned(),
@@ -252,6 +192,88 @@ pub fn capture_unsigned_assembly(
     };
     assembly.validate()?;
     Ok(assembly)
+}
+
+fn load_assembly_recipe(root: &Path) -> Result<AssemblyRecipeV1> {
+    let recipe_path = root.join("assembly-recipe.json");
+    let recipe_bytes = capture_control_file(&recipe_path, "image assembly recipe")?;
+    canonical::require_canonical(&recipe_bytes, "image assembly recipe")?;
+    let recipe: AssemblyRecipeV1 = canonical::from_slice(&recipe_bytes, "image assembly recipe")?;
+    if recipe.schema_version != RECIPE_SCHEMA_V3 {
+        bail!("unsupported image assembly recipe schema");
+    }
+    if [
+        recipe.command_lines.slot_a.as_str(),
+        recipe.command_lines.slot_b.as_str(),
+        recipe.command_lines.recovery.as_str(),
+        recipe.signer_roles.secure_boot.as_str(),
+        recipe.signer_roles.module.as_str(),
+        recipe.signer_roles.pcr.as_str(),
+    ]
+    .iter()
+    .any(|value| value.is_empty())
+    {
+        bail!("image assembly recipe has an empty command line or signer role");
+    }
+    Ok(recipe)
+}
+
+fn capture_assembly_files(
+    root: &Path,
+    platform: Platform,
+) -> Result<(Vec<AssemblyFileV1>, InitrdStageContractV1)> {
+    let mut files = ASSEMBLY_FILE_SPECS
+        .iter()
+        .map(|&(id, kind, relative)| {
+            let path = BundlePath::parse(relative)?;
+            let (size_bytes, sha256) = capture_regular_file(&root.join(relative))?;
+            Ok(AssemblyFileV1 {
+                id: id.to_owned(),
+                kind,
+                path,
+                size_bytes,
+                sha256,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let relative = "inputs/initrd-stage-contract.json";
+    let contract_bytes = capture_control_file(&root.join(relative), "initrd stage contract")?;
+    canonical::require_canonical(&contract_bytes, "initrd stage contract")?;
+    let initrd_contract: InitrdStageContractV1 =
+        canonical::from_slice(&contract_bytes, "initrd stage contract")?;
+    files.push(AssemblyFileV1 {
+        id: "initrd-contract".to_owned(),
+        kind: AssemblyFileKind::InitrdContract,
+        path: BundlePath::parse(relative)?,
+        size_bytes: u64::try_from(contract_bytes.len())?,
+        sha256: Sha256Digest::of_bytes(&contract_bytes),
+    });
+
+    for stage in ["initrd", "host"] {
+        files.extend(capture_deployment(root, stage, platform)?);
+    }
+    files.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok((files, initrd_contract))
+}
+
+fn resolve_assembly_tools(
+    tools: BTreeMap<String, RecipeTool>,
+    mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
+) -> Result<Vec<AssemblyToolV1>> {
+    tools
+        .into_iter()
+        .map(|(id, tool)| {
+            let owner_nar_hash = resolve_owner_nar_hash(&tool.executable)
+                .with_context(|| format!("resolving owner NAR hash for tool {id}"))?;
+            Ok(AssemblyToolV1 {
+                id,
+                executable: tool.executable,
+                owner_nar_hash,
+                environment: tool.environment,
+            })
+        })
+        .collect()
 }
 
 fn capture_deployment(root: &Path, stage: &str, platform: Platform) -> Result<Vec<AssemblyFileV1>> {
